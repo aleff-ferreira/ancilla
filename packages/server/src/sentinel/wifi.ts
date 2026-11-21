@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DisconnectClass, FailureClass, Finding, FindingKind, PowerEvent, SentinelEvent, Severity, SignalEvent, WlanEvent } from "./types.js";
 
 /** A short, stable stand-in for a name inside a key or an id: names are data, and data does not become part of an identifier. */
-function tag(text: string): string {
+export function tag(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 8);
 }
 

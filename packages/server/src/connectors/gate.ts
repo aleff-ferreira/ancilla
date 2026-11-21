@@ -1,5 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { ConflictError, ValidationError } from "../assistant/store.js";
+import { canonical, hashOf } from "../canonical.js";
 import { maskArgs, type AuditLog, type WritePhase } from "./audit.js";
 import { redact, type Target, type WriteClass } from "./manifest.js";
 
@@ -27,24 +28,8 @@ export const ARGS_MAX = 20_000;
 
 // ------------------------------------------------------------------------------------------------------------------- the hash
 
-/** The arguments as one text that is the same whatever order the keys came in. */
-export function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    const object = value as Record<string, unknown>;
-    return `{${Object.keys(object)
-      .filter((key) => object[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-/** What an approval is bound to: the connector, the tool and every argument. */
-export function hashOf(connector: string, tool: string, args: Record<string, unknown>): string {
-  return createHash("sha256").update(canonical({ connector, tool, args })).digest("hex");
-}
+// The canonical text and the hash live in `../canonical.ts`, which the Sentinel shares; they are re-exported so every import of them from here still works.
+export { canonical, hashOf };
 
 /** A copy of the arguments that holds plain data only: this copy is what is shown, hashed and sent. */
 export function detach(args: unknown): Record<string, unknown> {

@@ -30,7 +30,7 @@ describe("the Sentinel through the server", () => {
   it("answers under /api/assistant/desktop with Watch and Act off, and nothing running", async () => {
     const base = await start();
     const status = await get(base, "/api/assistant/desktop");
-    assert.deepEqual(status.settings, { watch: false, act: false });
+    assert.deepEqual(status.settings, { watch: false, act: false, dryRun: false });
     assert.equal(status.watching, false);
     assert.equal(status.collector.state, "off");
     assert.deepEqual(status.open, []);
@@ -40,7 +40,7 @@ describe("the Sentinel through the server", () => {
     const base = await start();
     const changed = await send(base, "/api/assistant/desktop/settings", { act: true }, "PATCH");
     assert.equal(changed.status, 200);
-    assert.deepEqual(changed.json.settings, { watch: false, act: true });
+    assert.deepEqual(changed.json.settings, { watch: false, act: true, dryRun: false });
     assert.equal((await get(base, "/api/assistant/desktop")).settings.act, true);
     const refused = await send(base, "/api/assistant/desktop/settings", { elevate: true }, "PATCH");
     assert.equal(refused.status, 400);

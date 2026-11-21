@@ -1,8 +1,9 @@
 # Desktop mode: the Sentinel
 
-Status: preview, Windows only, off until you switch it on. This is the first part of Desktop mode: a watcher that reads what
-Windows records about Wi-Fi and power, judges it with fixed rules, and keeps a history and an audit. It acts on nothing yet;
-standing orders that are approved on the screen come in the next part. There is no model in it.
+Status: preview, Windows only, off until you switch it on. This is Desktop mode so far: a watcher that reads what Windows
+records about Wi-Fi and power, judges it with fixed rules, and keeps a history and an audit, and one standing order that
+keeps Wi-Fi connected by itself once you have approved it (see "The order"). The approval card and the settings screens are
+not built yet, so the order is approved through the routes below. There is no model in it.
 
 ## What it reads, and what it never does
 
@@ -53,12 +54,64 @@ hash of the line before it, so an edited, removed or reordered line breaks the c
 says where. The newest hash is also kept in the history, so a file cut short is noticed. This guards against corruption and
 against a bug or a tool rewriting history. It is not a defense against a process running as you with both files in reach.
 
+## The order: keep Wi-Fi connected
+
+You approve the order once, and after that it acts alone: no question at the moment of a drop, no trial period. Nothing runs
+unless three things hold: the Sentinel is watching, **Act** is on, and the order on file is the one you approved. It reads
+`manifest` in plain words on its card (`GET .../order` returns `summary`): the networks it keeps connected, an optional backup
+network, what sets it off, and its limits. The approval is bound to the SHA-256 of that manifest (the same canonical hashing
+the connector gate uses, in `packages/server/src/canonical.ts`), so editing any field is a new manifest that waits for its own
+approval, and revoking takes the approval back at once. **Dry run** (`dryRun`, off by default) keeps everything the same except
+that no command is started: each one is written to the audit as "would have run".
+
+**What sets it off.** A real drop that is still open after the 15 s hold (not a blip, not a disconnect near a sleep or a resume,
+not one you made), a connection attempt stuck for over 20 s, or a link that has read "not connected" for 2 minutes with nothing
+in the log to explain it (not after your own disconnect, not within 105 s of a resume).
+
+**What it does, and for how long.** It looks at the link first (the health check below). When the Wi-Fi itself has failed, it
+reconnects: `netsh wlan connect name=<profile>`, preceded by `netsh wlan disconnect` when an attempt is stuck or the gateway is
+silent. It never gives up: the pause after each attempt is 5 s, then 15 s, then 45 s, then 2 minutes for as long as it takes. The
+attempts climb a ladder: three reconnects, then restarting the adapter and restarting the Wi-Fi service (both need
+administrator rights, which it never asks for, so each is written to the audit as "unavailable: needs the admin helper"), then
+a move to the backup network you named ("no fallback configured" when there is none), and round again. Each look, each rung and
+each notice is a line in the audit.
+
+**The health check.** One read-only PowerShell run (`probe.ps1`): the present physical Wi-Fi adapter and whether it is up, a ping
+to its gateway, and what Windows says about the internet on that connection (`IPv4Connectivity`). A link passes when it is up and
+Windows says the internet is reachable, or, when Windows cannot say, the gateway answers. A link whose gateway answers while the
+internet is out is the router's or the provider's problem: the order says so and keeps looking, and does not disconnect it. A PC
+with no Wi-Fi adapter, or with more than one, gets a notice and no action: it does not guess which to touch.
+
+**Telling you.** One notice (critical) when everything it can do has failed or the link has been down 5 minutes, whichever comes
+first; another every 30 minutes while it is down, with only the newest left open; and one when the link is back, with how long it
+was down. A short outage that was mended before the first full pass of the ladder produces only a closed line for the digest.
+None of this pauses the retries, and none of it is a question.
+
+**What it will not do.** Each is a check in code with a test that fails when the check is removed. It never touches a connection
+that passes the health check, and never one that connected while it was looking. It acts only on networks the manifest names
+(the command is built from the manifest's own text, never from what an event says, and the runner checks again). The runner
+starts `netsh.exe` by its full path, with the arguments as a list and no shell, and accepts exactly two shapes:
+`wlan connect name=<profile>` and `wlan disconnect`. A profile name with a quote, a backslash, a control character or outer
+spaces is refused. It deletes no profile, resets no network, changes no adapter or power setting, types no credential and
+asks for no elevation. When you disconnect the network yourself while it works, it stands aside.
+
+**Measured live** (the PC above, standard user, three cycles): the order saw the drop, waited the 15 s hold, looked (1.4 s for
+the probe), ran one `netsh wlan connect` that exited 0 with no prompt, and noted the recovery 22.1 s after the disconnect, each
+time. Three things the live run showed: Windows logs a `netsh wlan disconnect` as reason code 2 ("by the user"), so the order
+ignores a user-class disconnect for 30 s after its own command; `netsh wlan connect` on a profile that is already connected is
+not a no-op (it re-associates: a disconnect with reason 3, a new attempt, a new connection, 0.1 to 3.4 s), which is why the order
+never reconnects a link that passes the check; and a PC that reinstalled its Wi-Fi driver lists "Not Present" copies of the card,
+which the probe leaves out.
+
 ## The interface
 
-Under `/api/assistant/desktop` (same authentication as the rest of `/api`): `GET` the status, `PATCH /settings` with
-`{"watch": true}` (and `act`, which does nothing yet), `GET /findings?open=1`, `GET /digest`, `GET /history?days=14&offset=-180`
-(findings per day in a time zone; `offset` is minutes east of UTC), `GET /audit` and `GET /audit/verify`. Both settings start
-off. Switching Watch on is refused off Windows.
+Under `/api/assistant/desktop` (same authentication as the rest of `/api`): `GET` the status (it includes the order),
+`PATCH /settings` with `{"watch": true}`, `{"act": true}` or `{"dryRun": true}`, `GET /findings?open=1`, `GET /digest`,
+`GET /history?days=14&offset=-180` (findings per day in a time zone; `offset` is minutes east of UTC), `GET /audit` and
+`GET /audit/verify`. The order: `GET /order`, `PUT /order` with `{"profiles": ["Home"], "fallback": "Phone"}` (the rest has
+defaults; it saves and returns the pin and the card text, and approves nothing), `POST /order/approve` with `{"pin": "..."}` (the
+pin that was shown; any other is refused) and `DELETE /order/approval`. All settings start off. Switching Watch on is refused
+off Windows.
 
 ## Measured
 
@@ -77,6 +130,11 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
 ## Limits
 
 - It runs inside the Ancilla server, so it stops when the app does. Watching with the window closed needs a start at logon,
-  which is not built.
+  which is not built. After a reboot nobody is logged in, so nothing of the Sentinel runs until you log in (Windows' own
+  auto-connect still works then); a fixed-command watchdog at system level would cover that and needs the administrator helper
+  that is not decided.
+- The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
+  a PC that is asleep, and has no card or settings screen yet: it is approved through the routes above.
+- The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.
 - The reason codes are the ones Windows 11 writes. A code the table does not know is never acted on.
 - Not measured: Defender or other security software that blocks a PowerShell script; an adapter that is not Wi-Fi.

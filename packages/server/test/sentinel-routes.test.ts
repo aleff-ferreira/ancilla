@@ -45,7 +45,7 @@ describe("the Sentinel's routes", () => {
     const reply = await call("GET", "");
     assert.equal(reply.status, 200);
     const status = reply.body as StatusView;
-    assert.deepEqual(status.settings, { watch: false, act: false });
+    assert.deepEqual(status.settings, { watch: false, act: false, dryRun: false });
     assert.equal(status.watching, false);
     assert.equal(status.supported, true);
   });
@@ -54,7 +54,7 @@ describe("the Sentinel's routes", () => {
     const { call, collector } = rig();
     const on = await call("PATCH", "/settings", { watch: true });
     assert.equal(on.status, 200);
-    assert.deepEqual((on.body as { settings: unknown }).settings, { watch: true, act: false });
+    assert.deepEqual((on.body as { settings: unknown }).settings, { watch: true, act: false, dryRun: false });
     assert.equal(collector.hooks !== null, true, "the collector started");
     assert.equal(((await call("GET", "")).body as StatusView).watching, true);
     for (const body of [{ watch: "yes" }, { elevate: true }, {}]) {

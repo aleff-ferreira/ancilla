@@ -58,7 +58,18 @@ export interface SignalEvent {
 
 export type SentinelEvent = WlanEvent | PowerEvent | SignalEvent;
 
-export type FindingKind = "wifi-blip" | "wifi-drop" | "wifi-stuck" | "wifi-flapping" | "wifi-weak-signal" | "wifi-down" | "wifi-cannot-connect";
+export type FindingKind =
+  | "wifi-blip"
+  | "wifi-drop"
+  | "wifi-stuck"
+  | "wifi-flapping"
+  | "wifi-weak-signal"
+  | "wifi-down"
+  | "wifi-cannot-connect"
+  // What the standing order says about itself: it could not fix a link that is down (repeated), it did, or it needs the person to look.
+  | "order-down"
+  | "order-recovered"
+  | "order-attention";
 
 /** Something the Sentinel concluded, in plain words. `key` identifies the condition: a condition that is still true updates its finding. */
 export interface Finding {
@@ -89,8 +100,10 @@ export interface CollectorStatus {
 export interface Settings {
   /** The Sentinel watches the machine. Off until the person turns it on. */
   watch: boolean;
-  /** Approved standing orders may run by themselves. Off until the person turns it on. */
+  /** An approved standing order may run by itself. Off until the person turns it on. */
   act: boolean;
+  /** The order does everything except run its commands: each is audited as "would have run". Off by default; it can only make the order do less. */
+  dryRun: boolean;
 }
 
-export const DEFAULT_SETTINGS: Settings = { watch: false, act: false };
+export const DEFAULT_SETTINGS: Settings = { watch: false, act: false, dryRun: false };

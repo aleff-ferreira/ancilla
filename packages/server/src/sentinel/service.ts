@@ -1,16 +1,22 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConflictError, ValidationError } from "../assistant/store.js";
 import { SentinelAudit, type AuditRecord, type ChainCheck } from "./audit.js";
 import type { Collector } from "./collector.js";
+import { PowerShellProbe, type Probe } from "./health.js";
 import { History, type DayStats } from "./history.js";
+import { Keeper, type KeeperView } from "./keeper.js";
+import { NetshRunner, NO_ADMIN_HELPER, type AdminHelper } from "./netsh.js";
+import { namedProfiles, OrderError, OrderStore, parseManifest, type OrderView } from "./order.js";
 import { DEFAULT_SETTINGS, type CollectorStatus, type Finding, type PowerEvent, type SentinelEvent, type Settings, type WlanEvent } from "./types.js";
 import { replay, WifiIntent, type WifiStats, type WifiView } from "./wifi.js";
 
 /**
  * The Sentinel: watches the machine with no model in the loop. It starts the collector when the person has switched Watch on,
  * keeps what the OS log said in its own history, judges it with the intent rules, and writes what it concluded to the history
- * and to the hash-chained audit. It tells the screens when something changed and acts on nothing by itself: orders come later.
+ * and to the hash-chained audit. It tells the screens when something changed. The one thing it acts on is the standing order
+ * the person approved (keep Wi-Fi connected), by itself, through the keeper, and only while Act is on.
  */
 
 export interface SentinelDeps {
@@ -21,9 +27,13 @@ export interface SentinelDeps {
   /** Runs `fn` after `ms` and returns a function that cancels it. A test supplies its own so that time is its to move. */
   schedule?: (ms: number, fn: () => void) => () => void;
   /** Tells the screens that something changed. */
-  emit?: (event: { type: "desktop"; reason: "finding" | "settings" | "status"; id?: string }) => void;
+  emit?: (event: { type: "desktop"; reason: "finding" | "settings" | "status" | "order"; id?: string }) => void;
   log?: (line: string) => void;
   platform?: NodeJS.Platform;
+  /** The command runner, the health probe and the admin helper: a test stands its own in; the defaults are the real `netsh`, the PowerShell probe and no helper. */
+  runner?: Pick<NetshRunner, "run">;
+  probe?: Probe;
+  helper?: AdminHelper;
 }
 
 export interface StatusView {
@@ -36,6 +46,8 @@ export interface StatusView {
   open: Finding[];
   /** The newest audit record's number: the whole chain is checked on request. */
   auditHead: number;
+  /** The standing order: what was approved (and whether it still is), and what it is doing now. */
+  order: OrderView & { keeper: KeeperView };
 }
 
 export interface Digest {
@@ -48,6 +60,8 @@ export interface Digest {
   weakSignal: number;
   down: number;
   cannotConnect: number;
+  /** Notices the standing order raised: it could not fix a link, or needed a look. Its recoveries are findings too and are counted in `total` only. */
+  orderNotices: number;
 }
 
 /** The longest a timer waits: the engine is looked at least this often, and old history is forgotten at the same pace. */
@@ -74,12 +88,12 @@ export function watchWanted(dir: string | null): boolean {
 export function parseSettingsPatch(body: Record<string, unknown>): Partial<Settings> {
   const patch: Partial<Settings> = {};
   for (const key of Object.keys(body)) {
-    if (key !== "watch" && key !== "act") throw new ValidationError(key, `${key} is not a setting`);
+    if (key !== "watch" && key !== "act" && key !== "dryRun") throw new ValidationError(key, `${key} is not a setting`);
     const value = body[key];
     if (typeof value !== "boolean") throw new ValidationError(key, `${key} must be true or false`);
     patch[key] = value;
   }
-  if (Object.keys(patch).length === 0) throw new ValidationError("watch", "say which setting to change: watch or act");
+  if (Object.keys(patch).length === 0) throw new ValidationError("watch", "say which setting to change: watch, act or dryRun");
   return patch;
 }
 
@@ -87,6 +101,8 @@ export class SentinelService {
   private readonly history: History;
   private readonly audit: SentinelAudit;
   private readonly engine: WifiIntent;
+  private readonly order: OrderStore;
+  private readonly keeper: Keeper;
   private readonly now: () => number;
   private readonly schedule: (ms: number, fn: () => void) => () => void;
   private readonly platform: NodeJS.Platform;
@@ -132,6 +148,37 @@ export class SentinelService {
     );
     this.engine = new WifiIntent((finding) => this.onFinding(finding));
     this.current = this.loadSettings();
+    this.order = new OrderStore(this.history);
+    const runner =
+      deps.runner ??
+      new NetshRunner({
+        // The runner connects only to the networks of the order that is approved right now: with none approved it refuses every connect.
+        profiles: () => {
+          const manifest = this.order.approvedManifest();
+          return manifest ? namedProfiles(manifest) : [];
+        },
+        now: this.now,
+        platform: this.platform,
+      });
+    this.keeper = new Keeper({
+      now: this.now,
+      schedule: this.schedule,
+      runner,
+      probe: deps.probe ?? new PowerShellProbe({ dir: deps.dir ?? join(tmpdir(), "ancilla-sentinel"), platform: this.platform }),
+      helper: deps.helper ?? NO_ADMIN_HELPER,
+      view: () => this.engine.view(),
+      armed: () => {
+        // The order may act only while the Sentinel watches, the person has switched Act on, and the manifest on file is the one they approved.
+        if (!this.watching || !this.current.act) return null;
+        const manifest = this.order.approvedManifest();
+        return manifest ? { manifest, dryRun: this.current.dryRun } : null;
+      },
+      audit: (kind, data) => {
+        this.audit.append(kind, data);
+      },
+      finding: (finding) => this.record(finding),
+      ...(deps.log ? { log: deps.log } : {}),
+    });
   }
 
   // ---------------------------------------------------------------------------------------------------------------- settings
@@ -149,7 +196,7 @@ export class SentinelService {
     if (!path) return { ...DEFAULT_SETTINGS };
     try {
       const saved = JSON.parse(readFileSync(path, "utf8")) as Partial<Settings>;
-      return { watch: saved.watch === true, act: saved.act === true };
+      return { watch: saved.watch === true, act: saved.act === true, dryRun: saved.dryRun === true };
     } catch {
       return { ...DEFAULT_SETTINGS };
     }
@@ -166,25 +213,68 @@ export class SentinelService {
       writeFileSync(`${path}.tmp`, JSON.stringify(this.current), { mode: 0o600 });
       renameSync(`${path}.tmp`, path);
     }
-    if (before.watch !== this.current.watch || before.act !== this.current.act) {
-      this.audit.append("settings", { watch: this.current.watch, act: this.current.act, was: { watch: before.watch, act: before.act } });
+    if (before.watch !== this.current.watch || before.act !== this.current.act || before.dryRun !== this.current.dryRun) {
+      this.audit.append("settings", {
+        watch: this.current.watch,
+        act: this.current.act,
+        dryRun: this.current.dryRun,
+        was: { watch: before.watch, act: before.act, dryRun: before.dryRun },
+      });
     }
     if (this.current.watch) this.watch();
     else this.unwatch();
+    this.keeper.refresh();
     this.deps.emit?.({ type: "desktop", reason: "settings" });
     return this.settings();
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------- the order
+
+  orderView(): OrderView & { keeper: KeeperView } {
+    return { ...this.order.view(), keeper: this.keeper.view() };
+  }
+
+  /** Saves the order the person is looking at. It is not approved: an approval is for a pin, and this is a new one unless nothing changed. */
+  saveOrder(body: unknown): OrderView & { keeper: KeeperView } {
+    const manifest = parseManifest(body);
+    const view = this.order.save(manifest);
+    this.audit.append("order-saved", { pin: view.pin, profiles: manifest.profiles.length, fallback: manifest.fallback !== null, triggers: manifest.triggers, approved: view.approved });
+    this.keeper.refresh();
+    this.deps.emit?.({ type: "desktop", reason: "order" });
+    return this.orderView();
+  }
+
+  /** The person's approval, for exactly the pin they were shown. After it the order acts by itself while Act is on. */
+  approveOrder(pin: unknown): OrderView & { keeper: KeeperView } {
+    if (typeof pin !== "string") throw new OrderError("pin", "send the pin of the order that was shown");
+    const view = this.order.approve(pin, this.now());
+    this.audit.append("order-approved", { pin: view.pin });
+    this.keeper.refresh();
+    this.deps.emit?.({ type: "desktop", reason: "order" });
+    return this.orderView();
+  }
+
+  revokeOrder(): OrderView & { keeper: KeeperView } {
+    const before = this.order.view();
+    this.order.revoke();
+    if (before.approved) this.audit.append("order-revoked", { pin: before.pin });
+    this.keeper.refresh();
+    this.deps.emit?.({ type: "desktop", reason: "order" });
+    return this.orderView();
   }
 
   // ---------------------------------------------------------------------------------------------------------------- lifecycle
 
   /** Called once when the server is up: watches when the person has asked it to. */
   start(): void {
-    this.audit.append("start", { watch: this.current.watch, act: this.current.act });
+    this.audit.append("start", { watch: this.current.watch, act: this.current.act, dryRun: this.current.dryRun });
     if (this.current.watch) this.watch();
+    this.keeper.refresh();
   }
 
   close(): void {
     this.unwatch();
+    this.keeper.stop();
     this.audit.append("stop");
     this.history.close();
   }
@@ -241,6 +331,8 @@ export class SentinelService {
       this.futureNoted = true;
       return;
     }
+    // The keeper sees every event first: what a drop finding is about (its network) must be known when the finding falls due.
+    this.guard("an order observation", () => this.keeper.observe(event));
     if (event.kind === "signal") {
       this.history.addSignal(event);
       this.engine.ingest(event);
@@ -272,7 +364,14 @@ export class SentinelService {
     this.deps.emit?.({ type: "desktop", reason: "status" });
   }
 
+  /** A finding of the intent rules: kept, told to the screens, and given to the keeper, which may act on a drop that is still open or an attempt that is stuck. */
   private onFinding(finding: Finding): void {
+    this.record(finding);
+    this.guard("an order trigger", () => this.keeper.onFinding(finding));
+  }
+
+  /** A finding, from the rules or from the order itself: kept in the history and the audit and told to the screens. It never goes back to the keeper. */
+  private record(finding: Finding): void {
     this.history.upsertFinding(finding);
     if (finding.resolvedAt !== null) this.audit.append("resolved", { id: finding.id, kind: finding.kind });
     else if (finding.count === 1) this.audit.append("finding", { id: finding.id, kind: finding.kind, severity: finding.severity, title: finding.title });
@@ -333,6 +432,7 @@ export class SentinelService {
       stats: this.engine.stats,
       open: this.engine.openFindings(),
       auditHead: this.audit.recent(1)[0]?.seq ?? 0,
+      order: this.orderView(),
     };
   }
 
@@ -343,7 +443,7 @@ export class SentinelService {
   /** What the last day held, in counts: the minor findings are reported here, not one by one. */
   digest(): Digest {
     const since = this.now() - 86_400_000;
-    const digest: Digest = { since, total: 0, blips: 0, drops: 0, stuck: 0, flapping: 0, weakSignal: 0, down: 0, cannotConnect: 0 };
+    const digest: Digest = { since, total: 0, blips: 0, drops: 0, stuck: 0, flapping: 0, weakSignal: 0, down: 0, cannotConnect: 0, orderNotices: 0 };
     for (const finding of this.history.findings({ since, limit: 500 })) {
       digest.total++;
       if (finding.kind === "wifi-blip") digest.blips++;
@@ -352,7 +452,8 @@ export class SentinelService {
       else if (finding.kind === "wifi-flapping") digest.flapping++;
       else if (finding.kind === "wifi-weak-signal") digest.weakSignal++;
       else if (finding.kind === "wifi-down") digest.down++;
-      else digest.cannotConnect++;
+      else if (finding.kind === "wifi-cannot-connect") digest.cannotConnect++;
+      else if (finding.kind === "order-down" || finding.kind === "order-attention") digest.orderNotices++;
     }
     return digest;
   }

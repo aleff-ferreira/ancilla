@@ -270,7 +270,7 @@ describe("the Sentinel", () => {
   it("starts with Watch and Act off, and does nothing until told to", () => {
     const r = rig();
     r.service.start();
-    assert.deepEqual(r.service.settings(), { watch: false, act: false });
+    assert.deepEqual(r.service.settings(), { watch: false, act: false, dryRun: false });
     assert.equal(r.collector.starts, 0);
     assert.equal(r.service.status().watching, false);
     assert.equal(r.live().length, 0);
@@ -282,7 +282,7 @@ describe("the Sentinel", () => {
     assert.equal(r.collector.starts, 1);
     assert.equal(r.collector.startedWith, null);
     assert.equal(r.service.status().watching, true);
-    assert.deepEqual(r.service.recentAudit(1)[0]?.data, { watch: true, act: false, was: { watch: false, act: false } });
+    assert.deepEqual(r.service.recentAudit(1)[0]?.data, { watch: true, act: false, dryRun: false, was: { watch: false, act: false, dryRun: false } });
     assert.ok(r.emitted.some((event) => event.reason === "settings"));
     r.service.setSettings({ watch: true });
     assert.equal(r.collector.starts, 1, "already watching");
@@ -322,7 +322,7 @@ describe("the Sentinel", () => {
     first.service.close();
     assert.equal(watchWanted(dir), true);
     const second = rig({ dir });
-    assert.deepEqual(second.service.settings(), { watch: true, act: true });
+    assert.deepEqual(second.service.settings(), { watch: true, act: true, dryRun: false });
     second.service.start();
     assert.equal(second.collector.starts, 1);
     assert.equal(second.collector.startedWith, first.clock.t - 5 * MIN);
@@ -364,7 +364,7 @@ describe("the Sentinel", () => {
     const found = r.service.findings();
     assert.deepEqual(found.map((f) => f.kind).sort(), ["wifi-blip", "wifi-drop"]);
     assert.ok(found.every((f) => f.resolvedAt !== null));
-    assert.deepEqual(r.service.digest(), { since: r.clock.t - day, total: 2, blips: 1, drops: 1, stuck: 0, flapping: 0, weakSignal: 0, down: 0, cannotConnect: 0 });
+    assert.deepEqual(r.service.digest(), { since: r.clock.t - day, total: 2, blips: 1, drops: 1, stuck: 0, flapping: 0, weakSignal: 0, down: 0, cannotConnect: 0, orderNotices: 0 });
     assert.equal(r.service.daily(2, 0).reduce((sum, d) => sum + d.drops + d.blips, 0), 2);
     assert.deepEqual(r.service.recentAudit(1)[0]?.kind, "backfill");
     assert.ok(r.emitted.some((event) => event.reason === "status"));
@@ -482,7 +482,7 @@ describe("the Sentinel", () => {
   it("reports what the screens need", () => {
     const r = rig();
     const status = r.service.status();
-    assert.deepEqual(Object.keys(status).sort(), ["auditHead", "collector", "open", "settings", "stats", "supported", "watching", "wifi"]);
+    assert.deepEqual(Object.keys(status).sort(), ["auditHead", "collector", "open", "order", "settings", "stats", "supported", "watching", "wifi"]);
     assert.equal(status.supported, true);
     assert.equal(status.wifi.state, "unknown");
   });

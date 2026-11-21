@@ -1,10 +1,11 @@
 import type { AssistantReply, AssistantRequest } from "../assistant/routes.js";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
+import { OrderError } from "./order.js";
 import { parseSettingsPatch, type SentinelService } from "./service.js";
 
 /**
  * The Sentinel's HTTP surface, under `/api/assistant/desktop`: what it sees and has concluded, the history by day, the audit and
- * a check of its chain, and the two settings. Like the assistant's it is a function from a request to a reply; authentication,
+ * a check of its chain, the settings, and the standing order with its approval. Like the assistant's it is a function from a request to a reply; authentication,
  * host checks and CORS are in front of it, for every `/api` request.
  */
 
@@ -15,7 +16,7 @@ export function isSentinelPath(path: string): boolean {
 }
 
 function failure(error: unknown): AssistantReply {
-  if (error instanceof ValidationError) return { status: 400, body: { error: error.message, kind: "invalid", field: error.field } };
+  if (error instanceof ValidationError || error instanceof OrderError) return { status: 400, body: { error: error.message, kind: "invalid", field: error.field } };
   if (error instanceof ConflictError) return { status: 409, body: { error: error.message, kind: "conflict" } };
   if (error instanceof NotFoundError) return { status: 404, body: { error: error.message, kind: "not_found" } };
   throw error;
@@ -42,6 +43,11 @@ export async function handleSentinel(service: SentinelService, req: AssistantReq
     if (req.method === "GET" && sub === "/history") {
       return { status: 200, body: { days: service.daily(wholeNumber(req.query.get("days"), 14, 1, 120), wholeNumber(req.query.get("offset"), 0, -840, 840)) } };
     }
+    // The standing order: read it, save the one being looked at, approve exactly the pin that was shown (the card is the person's consent), take the approval back.
+    if (req.method === "GET" && sub === "/order") return { status: 200, body: { order: service.orderView() } };
+    if (req.method === "PUT" && sub === "/order") return { status: 200, body: { order: service.saveOrder(await req.body()) } };
+    if (req.method === "POST" && sub === "/order/approve") return { status: 200, body: { order: service.approveOrder((await req.body())["pin"]) } };
+    if (req.method === "DELETE" && sub === "/order/approval") return { status: 200, body: { order: service.revokeOrder() } };
     if (req.method === "GET" && sub === "/audit") return { status: 200, body: { entries: service.recentAudit(wholeNumber(req.query.get("limit"), 50, 1, 200)) } };
     if (req.method === "GET" && sub === "/audit/verify") return { status: 200, body: { check: service.verifyAudit() } };
     return { status: 404, body: { error: "Nothing is here.", kind: "not_found" } };

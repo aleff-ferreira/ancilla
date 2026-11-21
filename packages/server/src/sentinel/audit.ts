@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { canonical } from "../connectors/gate.js";
+import { canonical } from "../canonical.js";
 
 /**
  * What the Sentinel concluded and did, one line each, chained by hash: every record holds the hash of the one before it, so a
