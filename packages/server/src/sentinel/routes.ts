@@ -1,5 +1,5 @@
 import type { AssistantReply, AssistantRequest } from "../assistant/routes.js";
-import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
+import { ConflictError, NotFoundError, ValidationError } from "../errors.js";
 import { OrderError } from "./order.js";
 import { parseSettingsPatch, type SentinelService } from "./service.js";
 
@@ -15,7 +15,8 @@ export function isSentinelPath(path: string): boolean {
   return path === PREFIX || path.startsWith(`${PREFIX}/`);
 }
 
-function failure(error: unknown): AssistantReply {
+/** An error a handler raised, as the reply that says so; an error that is not one of ours is raised again. */
+export function failure(error: unknown): AssistantReply {
   if (error instanceof ValidationError || error instanceof OrderError) return { status: 400, body: { error: error.message, kind: "invalid", field: error.field } };
   if (error instanceof ConflictError) return { status: 409, body: { error: error.message, kind: "conflict" } };
   if (error instanceof NotFoundError) return { status: 404, body: { error: error.message, kind: "not_found" } };

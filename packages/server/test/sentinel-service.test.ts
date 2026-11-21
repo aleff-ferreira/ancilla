@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, describe, it } from "node:test";
-import { ConflictError, ValidationError } from "../src/assistant/store.js";
+import { ConflictError, ValidationError } from "../src/errors.js";
 import { COLLECTOR_SCRIPT } from "../src/sentinel/collector-script.js";
 import { PowerShellCollector, type ChildLike, type Collector, type CollectorHooks, type SpawnFn } from "../src/sentinel/collector.js";
 import { LINE_MAX } from "../src/sentinel/events.js";
 import { parseSettingsPatch, SentinelService, watchWanted } from "../src/sentinel/service.js";
-import type { CollectorStatus, SentinelEvent } from "../src/sentinel/types.js";
+import type { CollectorStatus, PresenceSample, SentinelEvent } from "../src/sentinel/types.js";
 import { HOUR, LogBuilder, MIN, SEC, T0 } from "./sentinel-fixtures.js";
 
 /**
@@ -79,7 +79,7 @@ describe("the collector process", () => {
     assert.equal(rig.calls.length, 1);
     const args = rig.calls[0]?.args ?? [];
     assert.deepEqual(args.slice(0, 7), ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", join(rig.dir, "collector.ps1")]);
-    assert.deepEqual(args.slice(7), ["-ParentPid", "4242", "-SampleSeconds", "30", "-Since", new Date(T0 - 3 * HOUR).toISOString()]);
+    assert.deepEqual(args.slice(7), ["-ParentPid", "4242", "-SampleSeconds", "30", "-PresenceSeconds", "10", "-Since", new Date(T0 - 3 * HOUR).toISOString()]);
     assert.equal(readFileSync(join(rig.dir, "collector.ps1"), "utf8"), COLLECTOR_SCRIPT);
     assert.equal(rig.collector.status().state, "starting");
     rig.last().stdout.write('{"t":"hello","v":1}\n');
@@ -203,9 +203,10 @@ describe("the collector process", () => {
   });
 
   it("runs the real script on Windows, reads the log back and stops cleanly", { skip: process.platform !== "win32", timeout: 120_000 }, async () => {
-    const collector = new PowerShellCollector({ dir: temp() });
+    const collector = new PowerShellCollector({ dir: temp(), presenceSeconds: 5 });
     let ready = false;
-    collector.start({ event: () => undefined, status: () => undefined, ready: () => void (ready = true) }, Date.now() - HOUR);
+    const readings: PresenceSample[] = [];
+    collector.start({ event: () => undefined, status: () => undefined, ready: () => void (ready = true), presence: (sample) => void readings.push(sample) }, Date.now() - HOUR);
     try {
       const until = Date.now() + 90_000;
       while (!ready && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
@@ -213,6 +214,15 @@ describe("the collector process", () => {
       const status = collector.status();
       assert.equal(status.state, "running");
       assert.ok("wlan" in status.sources && "power" in status.sources, JSON.stringify(status.sources));
+      // The first reading of presence follows the history by a few seconds: whether a lock screen is up, and the time since the last input.
+      const readingsUntil = Date.now() + 60_000;
+      while (readings.length === 0 && Date.now() < readingsUntil) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.ok(readings.length > 0, "no reading of presence arrived");
+      const first = readings[0] as PresenceSample;
+      assert.ok(Math.abs(first.at - Date.now()) < 120_000, "stamped with this machine's time");
+      assert.equal(typeof first.locked, "boolean");
+      assert.ok(first.idleMs !== null || (collector.status().sources["presence"]?.detail ?? "").includes("idle time cannot be read"), "an idle time, or the reason there is none");
+      assert.equal(collector.status().sources["presence"]?.ok, true, JSON.stringify(collector.status().sources));
     } finally {
       collector.stop();
     }
@@ -482,8 +492,9 @@ describe("the Sentinel", () => {
   it("reports what the screens need", () => {
     const r = rig();
     const status = r.service.status();
-    assert.deepEqual(Object.keys(status).sort(), ["auditHead", "collector", "open", "order", "settings", "stats", "supported", "watching", "wifi"]);
+    assert.deepEqual(Object.keys(status).sort(), ["auditHead", "collector", "open", "order", "presence", "settings", "stats", "supported", "watching", "wifi"]);
     assert.equal(status.supported, true);
     assert.equal(status.wifi.state, "unknown");
+    assert.deepEqual(status.presence, { state: "unknown", since: null, reason: null, locked: null, idleMs: null });
   });
 });

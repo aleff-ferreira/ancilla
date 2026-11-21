@@ -1,4 +1,4 @@
-import type { PowerEvent, SentinelEvent, SignalEvent, WlanEvent } from "./types.js";
+import type { PowerEvent, PresenceSample, SentinelEvent, SignalEvent, WlanEvent } from "./types.js";
 
 /**
  * The line protocol between the collector script and the server: one JSON object per line on the script's stdout. Everything in
@@ -12,6 +12,7 @@ export type CollectorLine =
   /** The history asked for has been sent: what follows is live. */
   | { kind: "ready" }
   | { kind: "bye" }
+  | { kind: "presence"; sample: PresenceSample }
   | { kind: "event"; event: SentinelEvent };
 
 /** A line longer than this is dropped whole: a collector never writes one. */
@@ -81,6 +82,15 @@ function signal(o: Record<string, unknown>): SignalEvent | null {
   };
 }
 
+/** The longest time since the last input that Windows can report: a 32-bit count of milliseconds. */
+const IDLE_MAX = 4_294_967_295;
+
+function presence(o: Record<string, unknown>): PresenceSample | null {
+  const at = instant(o["at"]);
+  if (at === null) return null;
+  return { at, locked: typeof o["locked"] === "boolean" ? o["locked"] : null, idleMs: number(o["idle"], 0, IDLE_MAX) };
+}
+
 /** One line of the collector, or null when it is not a line this server understands (the collector is never trusted to be right). */
 export function parseLine(line: string): CollectorLine | null {
   if (line.length === 0 || line.length > LINE_MAX) return null;
@@ -114,6 +124,10 @@ export function parseLine(line: string): CollectorLine | null {
     case "signal": {
       const event = signal(o);
       return event ? { kind: "event", event } : null;
+    }
+    case "presence": {
+      const sample = presence(o);
+      return sample ? { kind: "presence", sample } : null;
     }
     default:
       return null;

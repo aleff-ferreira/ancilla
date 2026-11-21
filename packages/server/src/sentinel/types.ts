@@ -58,6 +58,17 @@ export interface SignalEvent {
 
 export type SentinelEvent = WlanEvent | PowerEvent | SignalEvent;
 
+/**
+ * One reading of whether the person is at the machine, taken every few seconds by the collector: whether a lock screen is up in
+ * this session and how long ago the last key or mouse movement was. Either is null when this machine cannot say. Numbers and
+ * flags only. A reading is not kept: only the changes it causes (away, back) are.
+ */
+export interface PresenceSample {
+  at: number;
+  locked: boolean | null;
+  idleMs: number | null;
+}
+
 export type FindingKind =
   | "wifi-blip"
   | "wifi-drop"
@@ -69,7 +80,9 @@ export type FindingKind =
   // What the standing order says about itself: it could not fix a link that is down (repeated), it did, or it needs the person to look.
   | "order-down"
   | "order-recovered"
-  | "order-attention";
+  | "order-attention"
+  // What happened while the person was away, written when they come back.
+  | "away-summary";
 
 /** Something the Sentinel concluded, in plain words. `key` identifies the condition: a condition that is still true updates its finding. */
 export interface Finding {

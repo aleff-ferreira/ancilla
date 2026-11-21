@@ -1,10 +1,11 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { ConflictError, NotFoundError, ValidationError } from "../errors.js";
 import { avatarBytes, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES, parseAvatarInput, parseAvatarPatch, type AvatarData, type AvatarKind } from "./avatars.js";
 import { assembleContext } from "./context.js";
 import { fromBlob, toBlob } from "./embed.js";
 import { extractCandidates, type ExtractContext } from "./extract.js";
-import { ASSISTANT_ID, DEFAULT_PROFILE, applyProfilePatch, normalizeProfile, parseGoalInput, parseProfilePatch, ValidationError, type ProfilePatch } from "./profile.js";
+import { ASSISTANT_ID, DEFAULT_PROFILE, applyProfilePatch, normalizeProfile, parseGoalInput, parseProfilePatch, type ProfilePatch } from "./profile.js";
 import { asksAboutMemory, asksForEverything, rankMemories, scopeKey, visibleScopes, type Hit } from "./rank.js";
 import { resolve, type Resolution } from "./resolve.js";
 import { FTS_DDL, LATEST_VERSION, migrate, schemaVersion } from "./schema.js";
@@ -49,23 +50,8 @@ import {
 export type Row = Record<string, unknown>;
 export type Param = string | number | null | Uint8Array;
 
-export class ConflictError extends Error {
-  readonly code = "conflict";
-  constructor(message: string, readonly detail: { current?: number; duplicateOf?: string } = {}) {
-    super(message);
-    this.name = "ConflictError";
-  }
-}
-
-export class NotFoundError extends Error {
-  readonly code = "not_found";
-  constructor(what: string) {
-    super(`${what} was not found`);
-    this.name = "NotFoundError";
-  }
-}
-
-export { ValidationError };
+// The classes live in `../errors.ts` (no imports there); they are re-exported so that every importer sees the same ones.
+export { ConflictError, NotFoundError, ValidationError };
 
 export type Change =
   | { type: "created"; id: string; kind: MemoryKind; text: string; status: MemoryStatus; supersedes: string[]; rule: string }

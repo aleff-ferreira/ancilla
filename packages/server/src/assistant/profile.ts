@@ -1,4 +1,5 @@
 import { isProviderId } from "@ancilla/daemon";
+import { ValidationError } from "../errors.js";
 import { looksSecret } from "./secrets.js";
 import type { AssistantCharacter, AssistantModelPreference, AssistantProfile, AvatarForm, AvatarLook, Autonomy, CharacterPresence, FigureSpec, Goal, VoiceArchetype } from "./types.js";
 
@@ -61,13 +62,8 @@ export const DEFAULT_PROFILE: AssistantProfile = {
   updatedAt: 0,
 };
 
-export class ValidationError extends Error {
-  readonly code = "invalid";
-  constructor(readonly field: string, message: string) {
-    super(message);
-    this.name = "ValidationError";
-  }
-}
+// The class lives in `../errors.ts` (no imports there) and is re-exported for the code that imports it from here.
+export { ValidationError };
 
 const VERBOSITY = ["concise", "balanced", "detailed"] as const;
 const TONES = ["plain", "warm", "formal"] as const;

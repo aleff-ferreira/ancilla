@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { COLLECTOR_SCRIPT } from "./collector-script.js";
 import { LINE_MAX, parseLine } from "./events.js";
-import type { CollectorState, CollectorStatus, SentinelEvent } from "./types.js";
+import type { CollectorState, CollectorStatus, PresenceSample, SentinelEvent } from "./types.js";
 
 /**
  * Runs the collector script as a child process and turns its lines into events. The child is read-only and is restarted with a
@@ -17,6 +17,8 @@ export interface CollectorHooks {
   status(status: CollectorStatus): void;
   /** The log's history has all been sent (it can be empty): what follows is live. */
   ready(): void;
+  /** A reading of whether the person is at the machine, every few seconds. */
+  presence?(sample: PresenceSample): void;
 }
 
 export interface Collector {
@@ -45,6 +47,8 @@ export interface PowerShellOptions {
   /** The process whose end ends the child. */
   parentPid?: number;
   sampleSeconds?: number;
+  /** Seconds between readings of presence (lock screen, idle time); 0 turns them off. */
+  presenceSeconds?: number;
   now?: () => number;
   /** The pause before restart number `attempt` (1 first). A test makes it short. */
   pauseMs?: (attempt: number) => number;
@@ -150,6 +154,8 @@ export class PowerShellCollector implements Collector {
         String(this.options.parentPid ?? process.pid),
         "-SampleSeconds",
         String(this.options.sampleSeconds ?? 30),
+        "-PresenceSeconds",
+        String(this.options.presenceSeconds ?? 10),
         "-Since",
         new Date(this.since ?? this.now() - 45 * 86_400_000).toISOString(),
       ];
@@ -219,6 +225,8 @@ export class PowerShellCollector implements Collector {
         this.hooks?.status(this.status());
       } else if (line.kind === "ready") {
         this.hooks?.ready();
+      } else if (line.kind === "presence") {
+        this.hooks?.presence?.(line.sample);
       } else if (line.kind === "event") {
         this.hooks?.event(line.event);
       }

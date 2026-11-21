@@ -37,13 +37,19 @@
     ],
     "resources": [
       "resources/server.cjs",
+      "resources/sentinel.cjs",
       "resources/asr-worker.cjs",
       "resources/frontend",
       "resources/legal"
     ],
     "targets": [
       "nsis"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "./nsis/hooks.nsh"
+      }
+    }
   },
   "plugins": {
     "updater": {

@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConflictError, ValidationError } from "../assistant/store.js";
+import { ConflictError, ValidationError } from "../errors.js";
+import { awayFinding, Presence, summarize, type Absence, type PresenceRules, type PresenceView } from "./away.js";
 import { SentinelAudit, type AuditRecord, type ChainCheck } from "./audit.js";
 import type { Collector } from "./collector.js";
 import { PowerShellProbe, type Probe } from "./health.js";
@@ -10,7 +11,7 @@ import { Keeper, type KeeperView } from "./keeper.js";
 import { NetshRunner, NO_ADMIN_HELPER, type AdminHelper } from "./netsh.js";
 import { namedProfiles, OrderError, OrderStore, parseManifest, type OrderView } from "./order.js";
 import { TcpReach, type Reach } from "./reach.js";
-import { DEFAULT_SETTINGS, type CollectorStatus, type Finding, type PowerEvent, type SentinelEvent, type Settings, type WlanEvent } from "./types.js";
+import { DEFAULT_SETTINGS, type CollectorStatus, type Finding, type PowerEvent, type PresenceSample, type SentinelEvent, type Settings, type WlanEvent } from "./types.js";
 import { replay, WifiIntent, type WifiStats, type WifiView } from "./wifi.js";
 
 /**
@@ -28,9 +29,11 @@ export interface SentinelDeps {
   /** Runs `fn` after `ms` and returns a function that cancels it. A test supplies its own so that time is its to move. */
   schedule?: (ms: number, fn: () => void) => () => void;
   /** Tells the screens that something changed. */
-  emit?: (event: { type: "desktop"; reason: "finding" | "settings" | "status" | "order"; id?: string }) => void;
+  emit?: (event: { type: "desktop"; reason: "finding" | "settings" | "status" | "order" | "presence"; id?: string }) => void;
   log?: (line: string) => void;
   platform?: NodeJS.Platform;
+  /** When the person counts as away and when as back: a test shortens these. */
+  presence?: Partial<PresenceRules>;
   /** The command runner, the health probe, the TCP check of the internet and the admin helper: a test stands its own in; the defaults are the real `netsh`, the PowerShell probe, plain TCP connections and no helper. */
   runner?: Pick<NetshRunner, "run">;
   probe?: Probe;
@@ -50,6 +53,8 @@ export interface StatusView {
   auditHead: number;
   /** The standing order: what was approved (and whether it still is), and what it is doing now. */
   order: OrderView & { keeper: KeeperView };
+  /** Whether the person is at the machine, from the lock screen and the time since the last input. */
+  presence: PresenceView;
 }
 
 export interface Digest {
@@ -105,6 +110,7 @@ export class SentinelService {
   private readonly engine: WifiIntent;
   private readonly order: OrderStore;
   private readonly keeper: Keeper;
+  private readonly presence: Presence;
   private readonly now: () => number;
   private readonly schedule: (ms: number, fn: () => void) => () => void;
   private readonly platform: NodeJS.Platform;
@@ -149,6 +155,7 @@ export class SentinelService {
       deps.log,
     );
     this.engine = new WifiIntent((finding) => this.onFinding(finding));
+    this.presence = new Presence({ away: (absence) => this.onAway(absence), back: (absence, at) => this.onBack(absence, at) }, deps.presence, this.savedAbsence());
     this.current = this.loadSettings();
     this.order = new OrderStore(this.history);
     const runner =
@@ -225,7 +232,11 @@ export class SentinelService {
       });
     }
     if (this.current.watch) this.watch();
-    else this.unwatch();
+    else {
+      // Switching Watch off ends the look at presence too: nobody saw the rest of the absence, so none is claimed or summarized.
+      if (before.watch) this.forgetAbsence();
+      this.unwatch();
+    }
     this.keeper.refresh();
     this.deps.emit?.({ type: "desktop", reason: "settings" });
     return this.settings();
@@ -296,6 +307,7 @@ export class SentinelService {
       {
         event: (event) => this.guard("an event", () => this.onEvent(event)),
         ready: () => this.guard("the history read", () => this.onReady()),
+        presence: (sample) => this.guard("a presence reading", () => this.onPresence(sample)),
         status: (status) =>
           this.guard("a status", () => {
             if (status.state === "failed" && this.lastState !== "failed") this.audit.append("collector", { state: status.state, error: status.lastError });
@@ -336,6 +348,11 @@ export class SentinelService {
     }
     // The keeper sees every event first: what a drop finding is about (its network) must be known when the finding falls due.
     this.guard("an order observation", () => this.keeper.observe(event));
+    // A machine that goes to sleep has nobody at it; one that wakes is not yet known to have somebody (a reading says so).
+    if (event.kind === "power" && !event.backfill) {
+      if (event.change === "sleep") this.presence.sleep(event.at);
+      else this.presence.resume();
+    }
     if (event.kind === "signal") {
       this.history.addSignal(event);
       this.engine.ingest(event);
@@ -379,6 +396,69 @@ export class SentinelService {
     if (finding.resolvedAt !== null) this.audit.append("resolved", { id: finding.id, kind: finding.kind });
     else if (finding.count === 1) this.audit.append("finding", { id: finding.id, kind: finding.kind, severity: finding.severity, title: finding.title });
     this.deps.emit?.({ type: "desktop", reason: "finding", id: finding.id });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------- presence
+
+  /** An absence an earlier run saw begin and did not see end, kept in the history so that a restart (or a hand-over to the standalone Sentinel) goes on with it. */
+  private savedAbsence(): Absence | null {
+    try {
+      const text = this.history.meta("away");
+      if (!text) return null;
+      const saved = JSON.parse(text) as { since?: unknown; reason?: unknown };
+      if (typeof saved.since !== "number" || (saved.reason !== "locked" && saved.reason !== "idle" && saved.reason !== "sleep")) return null;
+      return { since: saved.since, reason: saved.reason };
+    } catch {
+      return null;
+    }
+  }
+
+  private onPresence(sample: PresenceSample): void {
+    if (sample.at > this.now() + FUTURE_MS) return;
+    this.presence.sample(sample);
+  }
+
+  private onAway(absence: Absence): void {
+    this.history.setMeta("away", JSON.stringify(absence));
+    this.audit.append("away", { reason: absence.reason, since: absence.since });
+    this.deps.emit?.({ type: "desktop", reason: "presence" });
+  }
+
+  /** The person is back. The Sentinel has carried on the same all along; this records it and, after a long enough absence, says what happened. */
+  private onBack(absence: Absence, at: number): void {
+    this.history.setMeta("away", "");
+    const awayMs = Math.max(0, at - absence.since);
+    if (awayMs < this.presence.rules.summaryAfterMs) {
+      this.audit.append("back", { reason: absence.reason, awayMs });
+    } else {
+      const counts = summarize({
+        absence,
+        until: at,
+        findings: this.history.findings({ since: absence.since, limit: 500 }),
+        events: this.history.events(absence.since, at),
+        reconnects: this.audit.recent(500).filter((record) => record.kind === "order-rung" && record.at >= absence.since && record.data["status"] === "ran").length,
+      });
+      const finding = awayFinding(absence, at, counts);
+      this.history.upsertFinding(finding);
+      this.audit.append("back", {
+        reason: absence.reason,
+        awayMs,
+        drops: counts.drops,
+        blips: counts.blips,
+        reconnects: counts.reconnects,
+        longestOutageMs: counts.longestOutageMs,
+        stillDown: counts.stillDown,
+      });
+      this.deps.emit?.({ type: "desktop", reason: "finding", id: finding.id });
+    }
+    this.deps.emit?.({ type: "desktop", reason: "presence" });
+  }
+
+  private forgetAbsence(): void {
+    if (!this.presence.current()) return;
+    this.presence.forget();
+    this.history.setMeta("away", "");
+    this.audit.append("away-forgotten", { why: "Watch was switched off" });
   }
 
   // ------------------------------------------------------------------------------------------------------------------ timers
@@ -436,6 +516,7 @@ export class SentinelService {
       open: this.engine.openFindings(),
       auditHead: this.audit.recent(1)[0]?.seq ?? 0,
       order: this.orderView(),
+      presence: this.presence.view(),
     };
   }
 

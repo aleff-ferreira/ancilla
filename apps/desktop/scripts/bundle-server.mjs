@@ -36,6 +36,7 @@ function isCargoAvailable() {
 async function prepareResourceDirectories() {
   await fs.rm(path.join(tauriResourcesDir, "frontend"), { recursive: true, force: true });
   await fs.rm(path.join(tauriResourcesDir, "server.cjs"), { force: true });
+  await fs.rm(path.join(tauriResourcesDir, "sentinel.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "asr-worker.cjs"), { force: true });
   await fs.mkdir(legalStagingDir, { recursive: true });
 }
@@ -110,6 +111,19 @@ async function buildServerBundle() {
   });
 }
 
+// The Sentinel as a process of its own, started at sign-in by the task the person switches on in Settings. It runs on node's built-in
+// modules only (packages/server/test/sentinel-standalone-imports.test.ts keeps it so), so the single file is all it needs.
+async function buildSentinelBundle() {
+  await esbuild.build({
+    entryPoints: [path.join(repositoryRoot, "packages", "server", "src", "sentinel", "main.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: path.join(tauriResourcesDir, "sentinel.cjs"),
+    logLevel: "info",
+  });
+}
+
 async function buildAsrWorkerBundle() {
   const asrEntry = path.join(repositoryRoot, "packages", "server", "src", "voice", "engines", "asr-worker.ts");
   const asrOutput = path.join(tauriResourcesDir, "asr-worker.cjs");
@@ -128,6 +142,7 @@ await prepareResourceDirectories();
 await stageFrontendAssets();
 await stageLegalArtifacts();
 await buildServerBundle();
+await buildSentinelBundle();
 await buildAsrWorkerBundle();
 
 console.log("bundled desktop resources into src-tauri/resources");
