@@ -4,6 +4,7 @@ import type { AdminHelper } from "../src/sentinel/netsh.js";
 import { namedProfiles } from "../src/sentinel/order.js";
 import {
   auditKinds,
+  BEYOND,
   commands,
   connectTimes,
   DOWN,
@@ -18,6 +19,7 @@ import {
   PHONE,
   power,
   reading,
+  type Rig,
   SEC,
   stuckFinding,
   userDisconnect,
@@ -198,20 +200,6 @@ describe("invariant: a connection that passes the health check is never touched"
     r.drop();
     await r.clock.advance(5 * MIN);
     assert.equal(r.calls.length, 0);
-  });
-
-  it("does not disconnect a link whose gateway answers, however long the internet is out: it tells the person and keeps looking", async () => {
-    const r = keeperRig();
-    r.state.probe = { wireless: 1, up: true, gateway: "answers", internet: "none" };
-    r.state.view = { state: "connected", profile: HOME, ssid: HOME, since: r.clock.t - 10 * MIN, signal: null };
-    r.drop();
-    await r.clock.advance(3 * 60 * MIN);
-    assert.equal(r.calls.length, 0, "no disconnect, no connect");
-    assert.ok(auditKinds(r, "order-refused").some((entry) => String(entry["reason"]).includes("beyond the Wi-Fi")));
-    const notices = open(r.findings, "order-down");
-    assert.equal(notices.length, 1);
-    assert.match(notices[0]?.detail ?? "", /beyond the Wi-Fi link/);
-    assert.ok(r.state.probeCalls > 50, "it keeps looking");
   });
 
   it("leaves alone a link that connected between the look and the command", async () => {
@@ -520,5 +508,205 @@ describe("armed or not", () => {
     await r.clock.advance(60 * MIN);
     assert.equal(r.calls.length, before);
     assert.equal(r.clock.pending, 0);
+  });
+});
+
+describe("the internet is out and the Wi-Fi link works", () => {
+  /** A link that is connected, whose gateway answers, while Windows says the internet is not reachable and every plain TCP connection fails. The periodic look is on. */
+  const halfDead = (options: Parameters<typeof keeperRig>[0] = {}): Rig => {
+    const r = keeperRig(options);
+    r.state.probe = BEYOND;
+    r.state.reach = "failed";
+    r.state.view = { state: "connected", profile: HOME, ssid: HOME, since: r.clock.t - 60 * MIN, signal: null };
+    r.keeper.refresh();
+    return r;
+  };
+  const bounces = (r: Rig, since: number): number[] => r.calls.filter((call) => call.args[1] === "disconnect").map((call) => call.at - since);
+
+  it("does nothing while the internet works, and costs one TCP connection every 30 seconds and no PowerShell", async () => {
+    const r = keeperRig();
+    r.keeper.refresh();
+    await r.clock.advance(60 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.state.probeCalls, 0, "the probe is not run for an internet that works");
+    assert.equal(r.state.reachCalls, 120, "one TCP check at each look");
+    assert.equal(r.keeper.view().internetDownSince, null);
+    assert.equal(auditKinds(r, "order-episode").length, 0);
+    assert.ok(r.state.reachSeen.every((seen) => seen.join(",") === "1.1.1.1:443,8.8.8.8:443"), "it asks the addresses of the manifest");
+  });
+
+  it("does nothing for the first 3 minutes of a missing internet, then tells the person and reconnects once", async () => {
+    const r = halfDead();
+    const start = r.clock.t;
+    // The first failed check is at +30 s, so 3 minutes of continuous loss is at +210 s.
+    await r.clock.advance(209 * SEC);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.keeper.view().episode, null);
+    assert.equal(r.keeper.view().internetDownSince, start + 30 * SEC);
+    assert.equal(r.state.probeCalls, 0);
+    await r.clock.advance(SEC);
+    assert.deepEqual(commands(r), ["wlan disconnect", `wlan connect name=${HOME}`], "exactly one reconnect: a disconnect, then a connect");
+    assert.deepEqual(r.calls.map((call) => call.at - start), [210 * SEC, 210 * SEC]);
+    const notices = ofKind(r.findings, "order-down");
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0]?.severity, "warn");
+    assert.equal(notices[0]?.title, "The internet is down beyond the Wi-Fi link");
+    assert.match(notices[0]?.detail ?? "", /The internet has been out for 3 min/);
+    assert.match(notices[0]?.detail ?? "", /beyond the Wi-Fi link/);
+    assert.doesNotMatch(notices[0]?.detail ?? "", new RegExp(HOME), "no network name in what is said");
+    assert.deepEqual(r.audit.map((entry) => entry.kind).filter((kind) => kind === "order-notice" || kind === "order-rung"), ["order-notice", "order-rung"], "told first, then reconnected");
+    const rung = auditKinds(r, "order-rung")[0];
+    assert.equal(rung?.["why"], "internet");
+    assert.deepEqual(rung?.["argv"], [["wlan", "disconnect"], ["wlan", "connect", `name=${HOME}`]]);
+    assert.equal(auditKinds(r, "order-episode")[0]?.["trigger"], "internet");
+  });
+
+  it("reconnects at most once every 10 minutes after that, for as long as it lasts, and does nothing in between", async () => {
+    const r = halfDead();
+    const start = r.clock.t;
+    await r.clock.advance(60 * MIN);
+    const times = bounces(r, start);
+    assert.deepEqual(times, [210 * SEC, 810 * SEC, 1410 * SEC, 2010 * SEC, 2610 * SEC, 3210 * SEC]);
+    assert.equal(r.calls.length, times.length * 2, "every bounce is one disconnect and one connect, and there is nothing else");
+    await r.clock.advance(599 * MIN);
+    assert.equal(r.keeper.view().episode !== null, true, "it is still at it after ten hours");
+    // 659 minutes in all: the first at 3 min 30 s, then one every 10 minutes, the last at 210 s + 65 x 600 s = 39,210 s.
+    assert.equal(bounces(r, start).length, 66, "one every ten minutes");
+    assert.equal(open(r.findings, "order-down").length, 1, "one notice open, however long");
+  });
+
+  it("leaves the link alone when Windows says local network only but one connection succeeds, even in the middle of a drop", async () => {
+    const r = halfDead();
+    r.state.probe = { ...BEYOND, internet: "local" };
+    r.state.reach = "connected";
+    await r.clock.advance(60 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.state.probeCalls, 0);
+    r.drop();
+    await r.clock.advance(5 * MIN);
+    assert.equal(r.calls.length, 0, "the drop is over as far as the internet is concerned: nothing is touched");
+    assert.equal(r.keeper.view().episode, null);
+  });
+
+  it("believes Windows when it says the internet works while every connection fails, and does not raise it again until one succeeds", async () => {
+    const r = halfDead();
+    r.state.probe = HEALTHY;
+    await r.clock.advance(60 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.state.probeCalls, 1, "it looked once, believed Windows and stayed quiet");
+    assert.deepEqual(auditKinds(r, "order-end").map((entry) => entry["reason"]), ["no problem found"]);
+    assert.equal(r.findings.length, 0, "nothing is said to the person about a false alarm");
+    r.state.reach = "connected";
+    await r.clock.advance(MIN);
+    r.state.reach = "failed";
+    await r.clock.advance(5 * MIN);
+    assert.equal(r.state.probeCalls, 2, "after a connection succeeded, a new loss is looked at again");
+  });
+
+  it("asks the proof again a moment before the command, and does nothing if the internet came back", async () => {
+    const r = halfDead();
+    r.state.onReach = () => {
+      if (r.keeper.view().episode?.notices === 1) r.state.reach = "connected";
+    };
+    // The episode begins at +210 s; the next periodic check (+240 s) sees the connection and looks again 3 s later.
+    await r.clock.advance(4 * MIN + 10 * SEC);
+    assert.equal(r.calls.length, 0, "the last check connected: no disconnect");
+    assert.ok(auditKinds(r, "order-refused").some((entry) => String(entry["reason"]).includes("not proven down")));
+    assert.equal(r.keeper.view().episode, null);
+    assert.equal(ofKind(r.findings, "order-recovered").length, 1, "and the next look found it well");
+  });
+
+  it("leaves a link alone that connected between the look and the command", async () => {
+    const r = halfDead();
+    r.state.onProbe = () => {
+      r.state.view = { state: "connected", profile: HOME, ssid: HOME, since: r.clock.t, signal: null };
+    };
+    await r.clock.advance(4 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.ok(auditKinds(r, "order-refused").some((entry) => String(entry["reason"]).includes("came back while the order was looking")));
+    assert.ok(r.state.probeCalls < 5, "a refusal waits the usual pause, it does not spin");
+  });
+
+  it("does not touch a network the order does not name, and says so once", async () => {
+    const r = halfDead();
+    r.state.view = { state: "connected", profile: "CafeWiFi", ssid: "CafeWiFi", since: r.clock.t - MIN, signal: null };
+    await r.clock.advance(30 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.keeper.view().episode, null);
+    assert.equal(auditKinds(r, "order-refused").filter((entry) => entry["trigger"] === "internet").length, 1);
+  });
+
+  it("says what it would do in a dry run, at the same times, and runs nothing", async () => {
+    const r = halfDead({ dryRun: true });
+    const start = r.clock.t;
+    await r.clock.advance(15 * MIN);
+    assert.equal(r.calls.length, 0);
+    const would = r.audit.filter((entry) => entry.kind === "order-rung" && entry.data["status"] === "would-run");
+    assert.deepEqual(would.map((entry) => entry.at - start), [210 * SEC, 810 * SEC]);
+    assert.deepEqual(would[0]?.data["argv"], [["wlan", "disconnect"], ["wlan", "connect", `name=${HOME}`]]);
+  });
+
+  it("counts the loss from the wake after a sleep, not from before it", async () => {
+    const r = halfDead();
+    const start = r.clock.t;
+    await r.clock.advance(100 * SEC);
+    r.keeper.observe(power("resume", r.clock.t));
+    assert.equal(r.keeper.view().internetDownSince, null);
+    await r.clock.advance(289 * SEC);
+    assert.equal(r.calls.length, 0, "Windows reconnects by itself for a minute and a half after a resume");
+    await r.clock.advance(SEC);
+    assert.deepEqual(bounces(r, start), [390 * SEC], "105 s of quiet, then 3 minutes of loss counted from the first check after it");
+  });
+
+  it("leaves a gateway that does not answer to the ladder: the Wi-Fi's own failure is not the ten-minute rule", async () => {
+    const r = halfDead();
+    r.state.probe = { wireless: 1, up: true, gateway: "silent", internet: "none" };
+    const start = r.clock.t;
+    await r.clock.advance(230 * SEC);
+    assert.deepEqual(connectTimes(r, start), [210 * SEC, 215 * SEC, 230 * SEC], "5 s, then 15 s");
+    assert.equal(auditKinds(r, "order-look")[0]?.["health"], "down");
+  });
+
+  it("recovers when the internet is back, as soon as the next check connects", async () => {
+    const r = halfDead();
+    const start = r.clock.t;
+    await r.clock.advance(4 * MIN);
+    assert.equal(bounces(r, start).length, 1);
+    r.state.probe = HEALTHY;
+    r.state.reach = "connected";
+    await r.clock.advance(34 * SEC);
+    assert.equal(r.keeper.view().episode, null);
+    const recovered = ofKind(r.findings, "order-recovered");
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0]?.severity, "warn", "the person was told it was out, so they are told it is back");
+    assert.match(recovered[0]?.detail ?? "", /^Down for 4 min 3 s\. The order reconnected the network once\.$/, "counted from the first failed check at +30 s, not from the episode at +210 s");
+    assert.equal(open(r.findings, "order-down").length, 0);
+    assert.equal(r.clock.pending, 1, "only the periodic look is left");
+  });
+
+  it("does not reconnect a link that came back from a drop without its internet until the loss has lasted 3 minutes", async () => {
+    const r = keeperRig();
+    r.state.probe = BEYOND;
+    r.state.reach = "failed";
+    r.state.view = { state: "connected", profile: HOME, ssid: HOME, since: r.clock.t - 60 * MIN, signal: null };
+    const start = r.clock.t;
+    r.drop();
+    await r.clock.advance(179 * SEC);
+    assert.equal(r.calls.length, 0, "the loss is 3 minutes old only at +180 s, counted from the first failed check");
+    assert.equal(ofKind(r.findings, "order-down").length, 0);
+    await r.clock.advance(SEC);
+    assert.deepEqual(bounces(r, start), [180 * SEC]);
+    assert.equal(ofKind(r.findings, "order-down").length, 1);
+  });
+
+  it("does not watch the internet when the manifest does not ask for it, and a drop that ends beyond the Wi-Fi only keeps looking", async () => {
+    const r = halfDead({ manifest: { triggers: ["drop", "stuck", "unhealthy"] } });
+    await r.clock.advance(30 * MIN);
+    assert.equal(r.state.reachCalls, 0);
+    assert.equal(r.calls.length, 0);
+    r.drop();
+    await r.clock.advance(30 * MIN);
+    assert.equal(r.calls.length, 0);
+    assert.ok(r.state.probeCalls >= 10, "it kept looking");
   });
 });

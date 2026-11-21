@@ -44,7 +44,10 @@ describe("pinning", () => {
       { profiles: [HOME, "Office"], fallback: null },
       { profiles: [HOME, "Office"], fallback: "Other" },
       { profiles: [HOME, "Office"], fallback: PHONE, triggers: ["drop", "stuck"] },
-      ...Object.entries({ stuckMs: 30_000, backoffMs: [5000, 15_000], steadyMs: 180_000, notifyAfterMs: 600_000, renotifyMs: 3_600_000 }).map(([key, value]) => ({ profiles: [HOME, "Office"], fallback: PHONE, limits: { [key]: value } })),
+      { profiles: [HOME, "Office"], fallback: PHONE, triggers: ["drop", "stuck", "unhealthy"] },
+      { profiles: [HOME, "Office"], fallback: PHONE, endpoints: ["9.9.9.9:443", "1.1.1.1:443"] },
+      { profiles: [HOME, "Office"], fallback: PHONE, endpoints: ["1.1.1.1:443", "8.8.8.8:53"] },
+      ...Object.entries({ stuckMs: 30_000, backoffMs: [5000, 15_000], steadyMs: 180_000, notifyAfterMs: 600_000, renotifyMs: 3_600_000, upstreamAfterMs: 240_000, upstreamEveryMs: 900_000 }).map(([key, value]) => ({ profiles: [HOME, "Office"], fallback: PHONE, limits: { [key]: value } })),
     ];
     for (const edit of edits) pins.add(pinOf(parseManifest(edit)));
     assert.equal(pins.size, edits.length + 1, "every edit is its own pin");
@@ -59,8 +62,9 @@ describe("the manifest", () => {
       id: "keep-wifi-connected",
       profiles: [HOME],
       fallback: null,
-      triggers: ["drop", "stuck", "unhealthy"],
-      limits: { stuckMs: 20_000, backoffMs: [5000, 15_000, 45_000], steadyMs: 120_000, notifyAfterMs: 300_000, renotifyMs: 1_800_000 },
+      triggers: ["drop", "stuck", "unhealthy", "internet"],
+      endpoints: ["1.1.1.1:443", "8.8.8.8:443"],
+      limits: { stuckMs: 20_000, backoffMs: [5000, 15_000, 45_000], steadyMs: 120_000, notifyAfterMs: 300_000, renotifyMs: 1_800_000, upstreamAfterMs: 180_000, upstreamEveryMs: 600_000 },
     });
     assert.deepEqual(namedProfiles(parseManifest({ profiles: [HOME], fallback: PHONE })), [HOME, PHONE]);
     assert.deepEqual(parseManifest({ profiles: [HOME], triggers: ["stuck", "drop"] }).triggers, ["drop", "stuck"]);
@@ -99,16 +103,31 @@ describe("the manifest", () => {
       { profiles: [HOME], limits: { stuckMs: 1000 } },
       { profiles: [HOME], limits: { notifyAfterMs: 1000 } },
       { profiles: [HOME], limits: { renotifyMs: 1000 } },
+      { profiles: [HOME], limits: { upstreamAfterMs: 1000 } },
+      { profiles: [HOME], limits: { upstreamEveryMs: 1000 } },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443"] },
+      { profiles: [HOME], endpoints: [] },
+      { profiles: [HOME], endpoints: "1.1.1.1:443" },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "1.1.1.1:443"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443", "208.67.222.222:443", "1.0.0.1:443"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "192.168.1.1:443"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "127.0.0.1:443"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "example.com:443"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", "8.8.8.8"] },
+      { profiles: [HOME], endpoints: ["1.1.1.1:443", 8888] },
     ];
     for (const input of bad) assert.throws(() => parseManifest(input), OrderError, JSON.stringify(input));
   });
 
   it("says in plain words exactly what the pin covers, so that what is approved is what was read", () => {
     const lines = summary(parseManifest({ profiles: [HOME, "Office"], fallback: PHONE })).join("\n");
-    for (const must of [`"${HOME}", "Office"`, `backup network "${PHONE}"`, "5 s, 15 s, 45 s", "every 2 min", "never gives up", "over 20 s", "5 min", "every 30 min", "administrator rights", "never touches a connection that works", "never types a password", "deletes no profile", "audit"]) {
+    for (const must of [`"${HOME}", "Office"`, `backup network "${PHONE}"`, "5 s, 15 s, 45 s", "every 2 min", "never gives up", "over 20 s", "5 min", "every 30 min", "administrator rights", "never touches a connection that works", "never types a password", "deletes no profile", "audit", "1.1.1.1:443 and 8.8.8.8:443", "plain TCP connection (nothing is sent)", "every one of those fails", "if one connects, it touches nothing", "After 3 min of that it tells you and reconnects", "at most every 10 min"]) {
       assert.ok(lines.includes(must), must);
     }
     assert.ok(summary(parseManifest({ profiles: [HOME] })).join("\n").includes("no backup network"));
+    assert.ok(summary(parseManifest({ profiles: [HOME], triggers: ["drop"] })).join("\n").includes("does not act when only the internet is out"));
+    const custom = summary(parseManifest({ profiles: [HOME], endpoints: ["9.9.9.9:443", "1.0.0.1:80"], limits: { upstreamAfterMs: 300_000, upstreamEveryMs: 1_800_000 } })).join("\n");
+    for (const must of ["9.9.9.9:443 and 1.0.0.1:80", "After 5 min of that", "at most every 30 min"]) assert.ok(custom.includes(must), must);
     const slow = summary(parseManifest({ profiles: [HOME], limits: { backoffMs: [10_000], steadyMs: 300_000, notifyAfterMs: 600_000, renotifyMs: 3_600_000, stuckMs: 30_000 } })).join("\n");
     for (const must of ["10 s, then every 5 min", "10 min", "every 1 h", "over 30 s"]) assert.ok(slow.includes(must) || slow.includes(must.replace("1 h", "60 min")), must);
   });
@@ -223,6 +242,7 @@ function serviceRig() {
     emit: (event) => void emitted.push(event),
     runner: { run: (argv) => runner.run(argv) },
     probe: { check: () => Promise.resolve((probe.calls++, probe.result)) },
+    reach: { check: () => Promise.resolve("connected") },
   });
   const call = (method: string, sub: string, body: Record<string, unknown> = {}) => handleSentinel(service, { method, path: `/api/assistant/desktop${sub}`, query: new URLSearchParams(), body: async () => body });
   const send = (...events: SentinelEvent[]): void => events.forEach((event) => collector.hooks?.event(event));

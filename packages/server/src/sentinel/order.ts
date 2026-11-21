@@ -1,5 +1,6 @@
 import { pinOf } from "../canonical.js";
 import { validProfile } from "./netsh.js";
+import { DEFAULT_ENDPOINTS, MAX_ENDPOINTS, MIN_ENDPOINTS, validEndpoint } from "./reach.js";
 import { spoken } from "./wifi.js";
 
 /** A manifest or an approval that is not acceptable. It is the order's own error, so that the order runs without the assistant's code behind it; the routes answer it with a 400. */
@@ -22,7 +23,7 @@ export class OrderError extends Error {
  */
 
 export const ORDER_ID = "keep-wifi-connected";
-export const TRIGGERS = ["drop", "stuck", "unhealthy"] as const;
+export const TRIGGERS = ["drop", "stuck", "unhealthy", "internet"] as const;
 export type TriggerKind = (typeof TRIGGERS)[number];
 
 export interface OrderLimits {
@@ -34,6 +35,9 @@ export interface OrderLimits {
   /** The first notice when the link has been down this long (or when everything the order can do has failed, if that comes first), and another this often after. */
   notifyAfterMs: number;
   renotifyMs: number;
+  /** When the Wi-Fi link works and only the internet is out: after this long of continuous loss the person is told and the link is reconnected, and then at most this often. */
+  upstreamAfterMs: number;
+  upstreamEveryMs: number;
 }
 
 export interface OrderManifest {
@@ -43,6 +47,8 @@ export interface OrderManifest {
   /** A network to move to when the others cannot be reached, or null. */
   fallback: string | null;
   triggers: TriggerKind[];
+  /** Public addresses (`ip:port`) the internet is checked against with a plain TCP connection, nothing sent. It is down only when every one fails. */
+  endpoints: string[];
   limits: OrderLimits;
 }
 
@@ -52,6 +58,8 @@ export const DEFAULT_LIMITS: OrderLimits = {
   steadyMs: 120_000,
   notifyAfterMs: 5 * 60_000,
   renotifyMs: 30 * 60_000,
+  upstreamAfterMs: 3 * 60_000,
+  upstreamEveryMs: 10 * 60_000,
 };
 
 const MAX_PROFILES = 4;
@@ -73,7 +81,7 @@ export function parseManifest(input: unknown): OrderManifest {
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw new OrderError("order", "the order must be an object");
   const body = input as Record<string, unknown>;
   for (const key of Object.keys(body)) {
-    if (key !== "id" && key !== "profiles" && key !== "fallback" && key !== "triggers" && key !== "limits") throw new OrderError(key, `${key} is not part of the order`);
+    if (key !== "id" && key !== "profiles" && key !== "fallback" && key !== "triggers" && key !== "endpoints" && key !== "limits") throw new OrderError(key, `${key} is not part of the order`);
   }
   if (body["id"] !== undefined && body["id"] !== ORDER_ID) throw new OrderError("id", `the only order is ${ORDER_ID}`);
   const rawProfiles = body["profiles"];
@@ -88,6 +96,16 @@ export function parseManifest(input: unknown): OrderManifest {
     if (!Array.isArray(raw) || raw.length === 0 || raw.some((kind) => !TRIGGERS.includes(kind as TriggerKind))) throw new OrderError("triggers", `triggers are some of: ${TRIGGERS.join(", ")}`);
     triggers = TRIGGERS.filter((kind) => raw.includes(kind));
   }
+  let endpoints: string[] = [...DEFAULT_ENDPOINTS];
+  if (body["endpoints"] !== undefined) {
+    const raw = body["endpoints"];
+    // At least two, so that one address that is down or blocked cannot make a working internet look down; all of them public IPv4 addresses with a port.
+    if (!Array.isArray(raw) || raw.length < MIN_ENDPOINTS || raw.length > MAX_ENDPOINTS || raw.some((endpoint) => !validEndpoint(endpoint))) {
+      throw new OrderError("endpoints", `endpoints are ${MIN_ENDPOINTS} to ${MAX_ENDPOINTS} public IPv4 addresses with a port, like 1.1.1.1:443`);
+    }
+    endpoints = raw as string[];
+    if (new Set(endpoints).size !== endpoints.length) throw new OrderError("endpoints", "an address is listed twice");
+  }
   const given = body["limits"] === undefined ? {} : body["limits"];
   if (typeof given !== "object" || given === null || Array.isArray(given)) throw new OrderError("limits", "limits must be an object");
   const limits = { ...DEFAULT_LIMITS, ...(given as Record<string, unknown>) } as Record<string, unknown>;
@@ -100,12 +118,16 @@ export function parseManifest(input: unknown): OrderManifest {
     profiles,
     fallback,
     triggers,
+    endpoints,
     limits: {
       stuckMs: bounded("limits.stuckMs", limits["stuckMs"], 10_000, 120_000),
       backoffMs: backoff.map((ms, index) => bounded(`limits.backoffMs[${index}]`, ms, 5_000, 600_000)),
       steadyMs: bounded("limits.steadyMs", limits["steadyMs"], 30_000, 3_600_000),
       notifyAfterMs: bounded("limits.notifyAfterMs", limits["notifyAfterMs"], 60_000, 3_600_000),
       renotifyMs: bounded("limits.renotifyMs", limits["renotifyMs"], 300_000, 86_400_000),
+      // A reconnect with the Wi-Fi link working costs the local network a few seconds, so it waits at least a minute to be sure and is at most every five.
+      upstreamAfterMs: bounded("limits.upstreamAfterMs", limits["upstreamAfterMs"], 60_000, 3_600_000),
+      upstreamEveryMs: bounded("limits.upstreamEveryMs", limits["upstreamEveryMs"], 300_000, 86_400_000),
     },
   };
 }
@@ -127,7 +149,10 @@ export function summary(manifest: OrderManifest): string[] {
     manifest.fallback === null ? "If that is not enough it has no backup network to move to." : `If that is not enough it also tries the backup network "${manifest.fallback}".`,
     "Restarting the adapter or the Wi-Fi service needs administrator rights, which it never asks for: it says so instead.",
     `It tells you when the connection has been down for ${spoken(limits.notifyAfterMs)} or everything it can do has failed, again every ${spoken(limits.renotifyMs)} while it is down, and when it is back.`,
-    "It never touches a connection that works, never types a password, changes no setting and deletes no profile. Every attempt is written to the audit.",
+    manifest.triggers.includes("internet")
+      ? `When the Wi-Fi link works and only the internet is out, it looks about every 30 seconds by opening a plain TCP connection (nothing is sent) to ${manifest.endpoints.join(" and ")}. The internet counts as down only when Windows says it is not reachable and every one of those fails: if one connects, it touches nothing. After ${spoken(limits.upstreamAfterMs)} of that it tells you and reconnects the network (a few seconds without the local network), then again at most every ${spoken(limits.upstreamEveryMs)} for as long as it lasts.`
+      : "It does not act when only the internet is out.",
+    "It never touches a connection that works (a working internet included), never types a password, changes no setting and deletes no profile. Every attempt is written to the audit.",
   ];
   return lines;
 }

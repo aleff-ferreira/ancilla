@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultExec, type Exec } from "./netsh.js";
+import type { ReachResult } from "./reach.js";
 import type { WifiView } from "./wifi.js";
 
 /**
  * The health check: is the Wi-Fi link good enough to be left alone? It decides whether the order may touch the network at all.
  * A link passes when the adapter is associated and Windows itself says the internet is reachable (or, when it cannot say, the
  * gateway answers a ping). A link whose gateway answers while the internet is not reachable has a problem beyond the Wi-Fi (the
- * router's uplink, the provider), which a disconnect cannot fix and would only interrupt the local network for: that is
- * reported, never acted on. The adapter being down, an attempt stuck, or a gateway that is silent while the internet is not
- * reachable are the Wi-Fi's own failures.
+ * router's uplink, the provider): that is "upstream", and only a second proof makes it so. Windows can say "local network only"
+ * on a network that blocks its own probe, so the internet counts as down only when Windows says so AND a plain TCP connection to
+ * every public address of the manifest fails; one that connects means the internet is up and the link is left alone. The adapter
+ * being down, an attempt stuck, or a gateway that is silent while the internet is not reachable are the Wi-Fi's own failures.
  */
 
 export interface ProbeResult {
@@ -37,10 +39,17 @@ export type Health =
 
 export interface HealthInput {
   probe: ProbeResult | null;
+  /** What plain TCP connections to the manifest's public addresses said, when they were tried ("untried" when they were not). Only read when Windows says the internet is not reachable. */
+  reach: ReachResult;
   view: WifiView;
   now: number;
   /** A connection attempt this old is stuck; a link that came up this recently is given the time to finish. */
   stuckMs: number;
+}
+
+/** Whether a look needs the TCP proof: the adapter is up, its gateway answers, and Windows says the internet is not reachable. Nothing else does. */
+export function needsReach(probe: ProbeResult | null): boolean {
+  return probe !== null && probe.wireless === 1 && probe.up && probe.gateway === "answers" && (probe.internet === "none" || probe.internet === "local");
 }
 
 /** What the event log and the adapter readings say about the adapter, for when no probe could be taken. */
@@ -68,7 +77,11 @@ export function assess(input: HealthInput): Health {
   if (!probe) return { kind: "healthy" };
   // Windows itself says the internet works: a gateway that does not answer a ping (some networks refuse it) is not a broken link.
   if (probe.internet === "internet") return { kind: "healthy" };
-  if (probe.gateway === "answers") return probe.internet === "unknown" ? { kind: "healthy" } : { kind: "upstream", internet: probe.internet };
+  if (probe.gateway === "answers") {
+    // The internet is down only when Windows says it is not reachable AND every plain TCP connection failed: the hint alone can be wrong on a network that blocks Windows' own probe.
+    // One connection that succeeds, or no proof at all, leaves the link alone.
+    return (probe.internet === "none" || probe.internet === "local") && input.reach === "failed" ? { kind: "upstream", internet: probe.internet } : { kind: "healthy" };
+  }
   // Associated, but the gateway does not answer. A link that has only just come up is still being given its address.
   if (view.state !== "connected") return { kind: "settling", why: "the connection is still being set up" };
   if (now - (view.since ?? now) < stuckMs) return { kind: "settling", why: "the link has only just come up" };

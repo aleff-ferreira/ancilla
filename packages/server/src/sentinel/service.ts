@@ -9,6 +9,7 @@ import { History, type DayStats } from "./history.js";
 import { Keeper, type KeeperView } from "./keeper.js";
 import { NetshRunner, NO_ADMIN_HELPER, type AdminHelper } from "./netsh.js";
 import { namedProfiles, OrderError, OrderStore, parseManifest, type OrderView } from "./order.js";
+import { TcpReach, type Reach } from "./reach.js";
 import { DEFAULT_SETTINGS, type CollectorStatus, type Finding, type PowerEvent, type SentinelEvent, type Settings, type WlanEvent } from "./types.js";
 import { replay, WifiIntent, type WifiStats, type WifiView } from "./wifi.js";
 
@@ -30,9 +31,10 @@ export interface SentinelDeps {
   emit?: (event: { type: "desktop"; reason: "finding" | "settings" | "status" | "order"; id?: string }) => void;
   log?: (line: string) => void;
   platform?: NodeJS.Platform;
-  /** The command runner, the health probe and the admin helper: a test stands its own in; the defaults are the real `netsh`, the PowerShell probe and no helper. */
+  /** The command runner, the health probe, the TCP check of the internet and the admin helper: a test stands its own in; the defaults are the real `netsh`, the PowerShell probe, plain TCP connections and no helper. */
   runner?: Pick<NetshRunner, "run">;
   probe?: Probe;
+  reach?: Reach;
   helper?: AdminHelper;
 }
 
@@ -165,6 +167,7 @@ export class SentinelService {
       schedule: this.schedule,
       runner,
       probe: deps.probe ?? new PowerShellProbe({ dir: deps.dir ?? join(tmpdir(), "ancilla-sentinel"), platform: this.platform }),
+      reach: deps.reach ?? new TcpReach(),
       helper: deps.helper ?? NO_ADMIN_HELPER,
       view: () => this.engine.view(),
       armed: () => {

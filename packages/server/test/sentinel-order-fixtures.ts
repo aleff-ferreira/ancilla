@@ -1,4 +1,5 @@
 import type { ProbeResult } from "../src/sentinel/health.js";
+import type { ReachResult } from "../src/sentinel/reach.js";
 import { Keeper, type Armed } from "../src/sentinel/keeper.js";
 import { NetshRunner, NO_ADMIN_HELPER, type AdminHelper } from "../src/sentinel/netsh.js";
 import { namedProfiles, parseManifest } from "../src/sentinel/order.js";
@@ -55,6 +56,8 @@ export class FakeClock {
 }
 
 export const DOWN: ProbeResult = { wireless: 1, up: false, gateway: "none", internet: "none" };
+/** The Wi-Fi link works and its gateway answers, and Windows says the internet is not reachable: half of what a half-dead link looks like. */
+export const BEYOND: ProbeResult = { wireless: 1, up: true, gateway: "answers", internet: "none" };
 export const HEALTHY: ProbeResult = { wireless: 1, up: true, gateway: "answers", internet: "internet" };
 
 export function wlan(id: WlanEvent["id"], at: number, fields: Partial<WlanEvent> = {}): WlanEvent {
@@ -96,6 +99,11 @@ export function keeperRig(options: RigOptions = {}) {
     armed: { manifest, dryRun: options.dryRun === true } as Armed | null,
     probe: DOWN as ProbeResult | null | "throw",
     probeCalls: 0,
+    /** What a plain TCP check of the internet says. The internet works unless a test says otherwise. */
+    reach: "connected" as ReachResult | "throw",
+    reachCalls: 0,
+    reachSeen: [] as string[][],
+    onReach: undefined as (() => void) | undefined,
     onProbe: undefined as (() => void) | undefined,
     view: { state: "disconnected", profile: HOME, ssid: HOME, since: clock.t, signal: null } as WifiView,
     execCode: 0 as number | null,
@@ -124,6 +132,15 @@ export function keeperRig(options: RigOptions = {}) {
         state.onProbe?.();
         if (state.probe === "throw") throw new Error("the probe failed");
         return state.probe;
+      },
+    },
+    reach: {
+      check: async (endpoints) => {
+        state.reachCalls++;
+        state.reachSeen.push([...endpoints]);
+        state.onReach?.();
+        if (state.reach === "throw") throw new Error("the check failed");
+        return state.reach;
       },
     },
     helper: options.helper ?? NO_ADMIN_HELPER,

@@ -78,17 +78,34 @@ each notice is a line in the audit.
 
 **The health check.** One read-only PowerShell run (`probe.ps1`): the present physical Wi-Fi adapter and whether it is up, a ping
 to its gateway, and what Windows says about the internet on that connection (`IPv4Connectivity`). A link passes when it is up and
-Windows says the internet is reachable, or, when Windows cannot say, the gateway answers. A link whose gateway answers while the
-internet is out is the router's or the provider's problem: the order says so and keeps looking, and does not disconnect it. A PC
-with no Wi-Fi adapter, or with more than one, gets a notice and no action: it does not guess which to touch.
+Windows says the internet is reachable, or, when Windows cannot say, the gateway answers. A PC with no Wi-Fi adapter, or with
+more than one, gets a notice and no action: it does not guess which to touch.
+
+**When only the internet is out.** A half-dead Wi-Fi link looks like this: connected, the router answers, nothing beyond it does.
+A reconnect is what a person would try, so the order does, but only on proof and never fast. The internet counts as down only
+when Windows says it is not reachable **and** a plain TCP connection (opened and closed at once, nothing sent) to every address
+in the manifest fails. The defaults are `1.1.1.1:443` and `8.8.8.8:443`; the manifest takes two to four public IPv4 addresses
+with a port, never a name (a broken DNS must not pass for a broken internet) and never a private or reserved range (it would
+answer when the internet does not). If either connects, or Windows says the internet works, nothing is touched. While the order
+is armed it makes one such connection every 30 s (a second only when the first fails) and runs PowerShell only once the loss has
+lasted 3 minutes. After 3 minutes of continuous loss (counted while awake, from the first failed check, not across a sleep) it
+tells you and reconnects: `wlan disconnect`, then `wlan connect name=<profile>`, a few seconds without the local network. It
+asks the same proof once more a moment before the command, and it will not reconnect a link that connected while it was
+looking. It reconnects again at most every 10 minutes, for as long as the loss lasts, and the person is told again every 30
+minutes. A gateway that does not answer is the Wi-Fi's own failure and goes up the ladder above instead. Both times are in the
+manifest (`upstreamAfterMs`, `upstreamEveryMs`) with floors of 1 minute and 5 minutes, and a manifest without the `internet`
+trigger makes the order only look. A network that blocks those addresses while the internet works (Windows says so) is looked
+at once and then left alone until a connection succeeds.
 
 **Telling you.** One notice (critical) when everything it can do has failed or the link has been down 5 minutes, whichever comes
 first; another every 30 minutes while it is down, with only the newest left open; and one when the link is back, with how long it
-was down. A short outage that was mended before the first full pass of the ladder produces only a closed line for the digest.
-None of this pauses the retries, and none of it is a question.
+was down. When only the internet is out the notice is a warning ("The internet is down beyond the Wi-Fi link"), raised at the
+3-minute mark just before the reconnect, with the same 30-minute repeat. A short outage that was mended before the first full
+pass of the ladder produces only a closed line for the digest. None of this pauses the retries, and none of it is a question.
 
 **What it will not do.** Each is a check in code with a test that fails when the check is removed. It never touches a connection
-that passes the health check, and never one that connected while it was looking. It acts only on networks the manifest names
+that passes the health check (a working internet included, by Windows' word or by one TCP connection that succeeds), and never
+one that connected while it was looking or whose internet came back a moment before the command. It acts only on networks the manifest names
 (the command is built from the manifest's own text, never from what an event says, and the runner checks again). The runner
 starts `netsh.exe` by its full path, with the arguments as a list and no shell, and accepts exactly two shapes:
 `wlan connect name=<profile>` and `wlan disconnect`. A profile name with a quote, a backslash, a control character or outer
@@ -136,5 +153,12 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
 - The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
   a PC that is asleep, and has no card or settings screen yet: it is approved through the routes above.
 - The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.
+- The reconnect for a missing internet was not run live: a half-dead link cannot be made without changing a firewall or network
+  setting. It is proven on a fake clock (3 minutes, then every 10, the second proof, the guards), and the TCP part was run live,
+  read-only, against the two default addresses.
+- The health check is about IPv4 (the gateway, `IPv4Connectivity`, IPv4 addresses): a network with no IPv4 at all looks down to it.
+  A network behind a captive portal looks like a missing internet (connected, the router answers, nothing beyond it), so do not
+  name one in the order: it would be reconnected every 10 minutes. Each reconnect costs the local network a few seconds, and a
+  provider outage means one every 10 minutes for as long as it lasts.
 - The reason codes are the ones Windows 11 writes. A code the table does not know is never acted on.
 - Not measured: Defender or other security software that blocks a PowerShell script; an adapter that is not Wi-Fi.

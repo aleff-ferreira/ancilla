@@ -3,8 +3,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import { assess, parseProbe, PowerShellProbe, PROBE_SCRIPT, type HealthInput, type ProbeResult } from "../src/sentinel/health.js";
+import { assess, needsReach, parseProbe, PowerShellProbe, PROBE_SCRIPT, type HealthInput, type ProbeResult } from "../src/sentinel/health.js";
 import { connectArgv, defaultExec, disconnectArgv, NetshRunner, NO_ADMIN_HELPER, refusalFor, Refused, validProfile, type Exec } from "../src/sentinel/netsh.js";
+import type { ReachResult } from "../src/sentinel/reach.js";
 import type { SignalEvent } from "../src/sentinel/types.js";
 import type { WifiView } from "../src/sentinel/wifi.js";
 import { HOME, reading } from "./sentinel-order-fixtures.js";
@@ -122,7 +123,7 @@ describe("the command runner", () => {
 describe("the health check", () => {
   const T = 1_000_000;
   const view = (state: WifiView["state"], since: number | null = T - 10 * 60_000, signal: SignalEvent | null = null): WifiView => ({ state, profile: HOME, ssid: HOME, since, signal });
-  const input = (probe: ProbeResult | null, wifi: WifiView, now = T): HealthInput => ({ probe, view: wifi, now, stuckMs: 20_000 });
+  const input = (probe: ProbeResult | null, wifi: WifiView, now = T, reach: ReachResult = "untried"): HealthInput => ({ probe, reach, view: wifi, now, stuckMs: 20_000 });
   const probe = (fields: Partial<ProbeResult> = {}): ProbeResult => ({ wireless: 1, up: true, gateway: "answers", internet: "internet", ...fields });
 
   it("passes a link that is associated and that Windows says reaches the internet, whatever the gateway does with a ping", () => {
@@ -132,8 +133,24 @@ describe("the health check", () => {
     assert.deepEqual(assess(input(probe({ internet: "unknown" }), view("connected"))), { kind: "healthy" }, "when Windows cannot say, a gateway that answers is enough");
   });
 
-  it("calls a link whose gateway answers and whose internet is out upstream: not the Wi-Fi's failure, and not one a disconnect would fix", () => {
-    for (const internet of ["none", "local"] as const) assert.deepEqual(assess(input(probe({ internet }), view("connected"))), { kind: "upstream", internet });
+  it("calls a link upstream only when Windows says the internet is out AND every plain TCP connection failed", () => {
+    for (const internet of ["none", "local"] as const) {
+      assert.deepEqual(assess(input(probe({ internet }), view("connected"), T, "failed")), { kind: "upstream", internet });
+      // Windows can say "local network only" on a network that blocks its own probe: one connection that succeeds, or no proof at all, leaves the link alone.
+      assert.deepEqual(assess(input(probe({ internet }), view("connected"), T, "connected")), { kind: "healthy" });
+      assert.deepEqual(assess(input(probe({ internet }), view("connected"), T, "untried")), { kind: "healthy" });
+    }
+    // When Windows says the internet works, or cannot say, no TCP result makes the link anything but healthy.
+    assert.deepEqual(assess(input(probe(), view("connected"), T, "failed")), { kind: "healthy" });
+    assert.deepEqual(assess(input(probe({ internet: "unknown" }), view("connected"), T, "failed")), { kind: "healthy" });
+  });
+
+  it("asks for the TCP proof only when the adapter is up, its gateway answers and Windows says the internet is out", () => {
+    assert.equal(needsReach(probe({ internet: "none" })), true);
+    assert.equal(needsReach(probe({ internet: "local" })), true);
+    for (const no of [null, probe(), probe({ internet: "unknown" }), probe({ internet: "none", up: false }), probe({ internet: "none", gateway: "silent" }), probe({ internet: "none", gateway: "none" }), probe({ internet: "none", wireless: 2 })]) {
+      assert.equal(needsReach(no), false, JSON.stringify(no));
+    }
   });
 
   it("calls an adapter that is not associated down, and says whether an attempt is stuck", () => {
