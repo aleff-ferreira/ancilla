@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import type { DesktopEvent } from "../src/sentinel/attach.js";
@@ -92,6 +92,27 @@ describe("the host of the Sentinel", () => {
     first.host.close();
     assert.equal((await second.host.handle(get())).status, 200, "free again once the first lets go");
     second.host.close();
+  });
+
+  it("answers the saved settings without starting the Sentinel, so that a screen that only looks leaves nothing behind, and the live ones once it runs", async () => {
+    const idle = hostRig();
+    const reply = await idle.host.handle(get(`${PATH}/settings`));
+    assert.equal(reply.status, 200);
+    assert.deepEqual((reply.body as { settings: unknown }).settings, { watch: false, act: false, dryRun: false });
+    assert.equal((reply.body as { supported: boolean }).supported, process.platform === "win32");
+    assert.equal(idle.collectors.length, 0, "no Sentinel was made");
+    assert.equal(existsSync(join(idle.dir as string, "instance.lock")), false, "no lock was taken");
+    assert.equal(existsSync(join(idle.dir as string, "history.sqlite")), false, "and no history was opened");
+
+    // Watch left on is read from the file too: the app can tell that it is on without being the one that starts it.
+    const saved = hostRig({ watch: true });
+    assert.equal(settingsOf((await saved.host.handle(get(`${PATH}/settings`))).body).watch, true);
+    assert.equal(saved.collectors.length, 0);
+    // Anything else asks the Sentinel itself, which is then made; from then on the settings are its own.
+    assert.equal((await saved.host.handle(get(PATH))).status, 200);
+    assert.equal(saved.collectors.length, 1);
+    assert.equal(settingsOf((await saved.host.handle(get(`${PATH}/settings`))).body).watch, true);
+    assert.equal(saved.collectors.length, 1, "and it is not made twice");
   });
 
   it("starts watching at boot only when Watch was left on", async () => {

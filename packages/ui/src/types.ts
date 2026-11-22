@@ -1372,6 +1372,12 @@ export interface DesktopSettingsView {
   dryRun: boolean;
 }
 
+/** What `GET /desktop/settings` answers: the saved settings, and whether this machine can be watched. Asking it starts nothing. */
+export interface DesktopSettingsReply {
+  settings: DesktopSettingsView;
+  supported: boolean;
+}
+
 export interface DesktopOrderLimitsView {
   stuckMs: number;
   backoffMs: number[];

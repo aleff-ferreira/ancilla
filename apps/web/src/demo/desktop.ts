@@ -104,6 +104,7 @@ export class DemoDesktop {
       };
       return status;
     }
+    if (method === "GET" && sub === "/settings") return { settings: { ...this.settings }, supported: true };
     if (method === "PATCH" && sub === "/settings") {
       for (const key of ["watch", "act", "dryRun"] as const) if (typeof body[key] === "boolean") this.settings[key] = body[key];
       return { settings: { ...this.settings } };

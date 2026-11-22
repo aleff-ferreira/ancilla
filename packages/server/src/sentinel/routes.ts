@@ -32,6 +32,8 @@ export async function handleSentinel(service: SentinelService, req: AssistantReq
   const sub = req.path.slice(PREFIX.length);
   try {
     if (req.method === "GET" && sub === "") return { status: 200, body: service.status() };
+    // The settings and whether this machine can be watched: all a screen needs to show the switches (the host answers this from the saved file when no Sentinel is running).
+    if (req.method === "GET" && sub === "/settings") return { status: 200, body: { settings: service.settings(), supported: service.supported() } };
     if (req.method === "PATCH" && sub === "/settings") return { status: 200, body: { settings: service.setSettings(parseSettingsPatch(await req.body())) } };
     if (req.method === "GET" && sub === "/findings") {
       const since = req.query.get("since");

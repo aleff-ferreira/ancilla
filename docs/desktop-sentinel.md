@@ -197,6 +197,13 @@ Sentinel can take up to 20 seconds, so the switch shows progress and the request
 Windows, no bundle in this install, another process holds the Sentinel, it did not start in time) is shown in the server's own
 words. On a computer that is not Windows every switch is off and says why.
 
+**Looking starts nothing.** Any request to the Sentinel except `GET /settings` makes the server open its history, take the lock
+and start its heartbeat, on every platform. So the app, at start and whenever the stream comes back, and the Settings section ask
+for the saved settings first, and read anything else only when Watch is on; the Settings section never reads the status. Only the
+Desktop tab, which a person opens on purpose, and a click on a switch start the Sentinel on a machine that never had Desktop mode
+on. If Watch is switched off later, the screens forget what they had seen and drop the digest, and a switch-on starts with a first
+reading again.
+
 **The order card.** It reads, in plain words written by the server from the order itself: that you approve once and the order then
 acts alone (when the connection drops it reconnects by itself, whether you are at the PC or away, and nothing is asked at that
 moment, no password, no administrator rights, no click); the networks it keeps; the optional backup network ("No backup network
@@ -231,7 +238,8 @@ found waits on the Desktop tab.
 ## The interface
 
 Under `/api/assistant/desktop` (same authentication as the rest of `/api`): `GET` the status (it includes the order),
-`PATCH /settings` with `{"watch": true}`, `{"act": true}` or `{"dryRun": true}`, `GET /findings?open=1`, `GET /digest`,
+`GET /settings` (the saved settings and whether this machine can be watched: while no Sentinel is running the host answers it from
+the saved file and starts nothing, and any other request starts the Sentinel), `PATCH /settings` with `{"watch": true}`, `{"act": true}` or `{"dryRun": true}`, `GET /findings?open=1`, `GET /digest`,
 `GET /history?days=14&offset=-180` (findings per day in a time zone; `offset` is minutes east of UTC), `GET /audit` and
 `GET /audit/verify`, and `GET /profiles` (`{"connected": "Home" | null, "known": [{"name": "Home", "lastSeen": ...}]}`: read only,
 from the status of the link and the Sentinel's own history, no command is run). The order: `GET /order`, `PUT /order` with `{"profiles": ["Home"], "fallback": "Phone"}` (the rest has
@@ -273,10 +281,13 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   parsed into an in-memory task (a logon trigger for the account, a 5-minute repetition, the account's own token, least privilege, no
   time limit, one instance, restart after failure every minute 999 times). The Sentinel the task had started was still running
   1.5 s after the task was ended and removed, which is why the launch script now passes `--parent-pid`.
-- The screens: 54 tests of the words, requests, routing and notifications (plus 1 server test for the profile list); 21 deliberate
-  breaks of the compiled code, one per behavior (the wifi-down demotion, a first reading that is news, a finding said twice, the
-  sticky flag, the batch, the digest hour, an approval offered for an edited order, a stale order shown, a wrong pin, the
-  standalone call built by another switch, the dry-run default, the profile filter), each made a test fail.
+- The screens: 59 tests of the words, requests, routing and notifications (plus 3 server tests: the profile list, the settings
+  route, and that the host answers the saved settings without starting the Sentinel); 28 deliberate breaks of the compiled code,
+  one per behavior (the wifi-down demotion, a first reading that is news, a finding said twice, the sticky flag, the batch, the
+  digest hour, an approval offered for an edited order, a stale order shown, a wrong pin, the standalone call built by another
+  switch, the dry-run default, the profile filter, a boot read that does not ask whether Watch is on, a digest asked for after Watch
+  was switched off, a host that starts the Sentinel to answer the saved settings, a Settings section that reads the status), each
+  made a test fail.
 
 ## Limits
 

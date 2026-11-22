@@ -24,6 +24,7 @@ class SentinelClient {
   async assistant<T>(method: string, path: string): Promise<T> {
     this.calls.push(`${method} ${path}`);
     if (this.down) throw new Error("There is no Sentinel here.");
+    if (path === "/desktop/settings") return { settings: this.statusReply.settings, supported: true } as T;
     if (path === "/desktop") return this.statusReply as T;
     if (path.startsWith("/desktop/findings")) return { findings: this.findings } as T;
     if (path === "/desktop/digest") return { digest: this.digest } as T;
@@ -210,7 +211,8 @@ describe("the Sentinel's findings, told to the person", () => {
     (controller as unknown as { onEvent(e: AncillaEvent): void }).onEvent(event);
     await settle();
     assert.equal(controller.store.get().assistantRev, before + 1);
-    assert.deepEqual(client.calls.slice(0, 2).sort(), ["GET /desktop", "GET /desktop/findings?limit=100"]);
+    assert.equal(client.calls[0], "GET /desktop/settings", "the saved settings are asked first");
+    assert.deepEqual(client.calls.slice(1, 3).sort(), ["GET /desktop", "GET /desktop/findings?limit=100"]);
   });
 
   it("says nothing, and breaks nothing, when there is no Sentinel to hear from, and what it finds on coming back is its first reading", async () => {
@@ -222,6 +224,47 @@ describe("the Sentinel's findings, told to the person", () => {
     client.findings = [finding({ severity: "critical", kind: "order-down", title: "Wi-Fi is down" })];
     await read();
     assert.equal(shown.length, 0, "the first good reading is not news");
+  });
+});
+
+describe("a machine whose owner has not switched Watch on", () => {
+  it("is asked for nothing but its saved settings, at boot and whenever the Sentinel says something changed, so that looking never starts the Sentinel", async () => {
+    const { client, controller, shown, read, settle, live, clock } = rig();
+    client.statusReply = status({ settings: settings({ watch: false }) });
+    await read();
+    (controller as unknown as { onEvent(e: AncillaEvent): void }).onEvent({ type: "desktop", reason: "settings" });
+    await settle();
+    assert.deepEqual([...new Set(client.calls)], ["GET /desktop/settings"], "the status, the findings and the digest were never asked for");
+    assert.equal(shown.length, 0);
+    assert.equal(live(nextDigestAt(clock.now) - clock.now).length, 0, "and no digest is waiting");
+  });
+
+  it("begins with a first reading again when Watch is switched back on, and drops the digest when it is switched off", async () => {
+    const { client, shown, read, live, clock } = rig();
+    client.findings = [finding({ severity: "critical", kind: "order-down", title: "Wi-Fi is down" })];
+    await read();
+    const wait = () => nextDigestAt(clock.now) - clock.now;
+    assert.equal(live(wait()).length, 1);
+    client.statusReply = status({ settings: settings({ watch: false }) });
+    await read();
+    assert.equal(live(wait()).length, 0, "the digest was cancelled");
+    client.statusReply = status({ watching: true, settings: settings({ watch: true }) });
+    client.findings = [finding({ severity: "critical", kind: "order-down", title: "Wi-Fi is still down" }), ...client.findings];
+    await read();
+    assert.equal(shown.length, 0, "what is there when Watch comes back on is a first reading, not news");
+  });
+
+  it("does not ask for the digest when Watch was switched off after it was set up, and sets none up for tomorrow", async () => {
+    const { client, shown, read, live, fire, clock } = rig();
+    await read();
+    const due = live(nextDigestAt(clock.now) - clock.now)[0];
+    client.digest = { ...NONE, total: 3, drops: 3 };
+    client.statusReply = status({ settings: settings({ watch: false }) });
+    clock.now = nextDigestAt(clock.now);
+    await fire(due);
+    assert.equal(client.calls.includes("GET /desktop/digest"), false);
+    assert.equal(shown.length, 0);
+    assert.equal(live(nextDigestAt(clock.now) - clock.now).length, 0);
   });
 });
 

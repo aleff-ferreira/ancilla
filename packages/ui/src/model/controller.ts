@@ -1,7 +1,7 @@
 import { errorKind, errorMessage, noAnswer, type AncillaClient } from "../client.js";
 import type {
   ApprovalMode, ApprovalRequest, AssistantEventView, AssistantStatusView, AssistantWaitingView,
-  DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSeverity, DesktopStatusView,
+  DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
   AttachmentView, GoalAction, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
   ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, ProjectView,
   ProviderAccountView, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
@@ -2053,12 +2053,19 @@ if (rev === this.yoloSettingsRev) {
   async readDesktop(): Promise<void> {
     const rev = ++this.desktopRead;
     try {
+      // Reading the status makes the server start the Sentinel (a database, a lock, a heartbeat). A read nobody asked for, at boot or
+      // after the stream was lost, must not do that on a machine whose owner never switched Desktop mode on: the saved settings are
+      // read first (that starts nothing), and the rest only when Watch is on.
+      if (!(await this.desktopWatching())) {
+        if (rev === this.desktopRead && !this.disposed) this.desktopIdle();
+        return;
+      }
       const [status, listed] = await Promise.all([
         this.client.assistant<DesktopStatusView>("GET", "/desktop"),
         this.client.assistant<{ findings: DesktopFindingView[] }>("GET", "/desktop/findings?limit=100"),
       ]);
       if (rev !== this.desktopRead || this.disposed) return;
-      this.noteDesktop(listed.findings, status.order.keeper.armed, status.supported && status.watching);
+      this.noteDesktop(listed.findings, status.order.keeper.armed);
     } catch {
       /* no Sentinel to hear from */
     }
@@ -2069,11 +2076,12 @@ if (rev === this.yoloSettingsRev) {
    * the daily digest; the summary of an absence is said once, when the person is back. What was already there when the app began is
    * not news, and a finding is said again only if it gets worse.
    */
-  private noteDesktop(findings: DesktopFindingView[], armed: boolean, watching: boolean): void {
+  private noteDesktop(findings: DesktopFindingView[], armed: boolean): void {
     const before = this.desktopSeen;
     const { seen, routed } = routeDesktop(before, findings, armed);
     this.desktopSeen = seen;
-    if (watching) this.armDigest();
+    // Only a reading made while Watch is on gets here, so the next digest is set up now.
+    this.armDigest();
     const manager = this.notifications;
     if (!before || !manager) return;
     for (const id of before.keys()) {
@@ -2109,8 +2117,25 @@ if (rev === this.yoloSettingsRev) {
     }, nextDigestAt(now) - now);
   }
 
+  /** Whether Watch is saved as on. Asking starts nothing. */
+  private async desktopWatching(): Promise<boolean> {
+    const { settings } = await this.client.assistant<DesktopSettingsReply>("GET", "/desktop/settings");
+    return settings.watch === true;
+  }
+
+  /** Watch is off (or was never on): there is nothing to hear and nothing to keep, and a later switch-on begins with a first reading, which is not news. */
+  private desktopIdle(): void {
+    this.desktopSeen = null;
+    if (this.desktopDigestTimer !== null) {
+      this.platform.cancel(this.desktopDigestTimer);
+      this.desktopDigestTimer = null;
+    }
+  }
+
   private async tellDigest(): Promise<void> {
     try {
+      // Watch may have been switched off since the digest was set up: asking for the digest would start the Sentinel again.
+      if (!(await this.desktopWatching())) return;
       const { digest } = await this.client.assistant<{ digest: DesktopDigestView }>("GET", "/desktop/digest");
       const line = digestLine(digest);
       if (line) void this.notifications?.announce({ kind: "desktop", level: "digest", line }, () => this.openDesktop());

@@ -4,7 +4,7 @@ import { RemoteGone, RemoteSentinel, type DesktopEvent } from "./attach.js";
 import { InstanceLock, type LockInfo } from "./lock.js";
 import type { Registrar, RegistrarStatus } from "./registrar.js";
 import { failure, handleSentinel } from "./routes.js";
-import { watchWanted, type SentinelService } from "./service.js";
+import { savedSettings, watchWanted, type SentinelService } from "./service.js";
 
 /**
  * Which process runs the Sentinel, seen from the app's server. Only one may (the lock): the server's own, which dies with the
@@ -26,6 +26,8 @@ export interface HostDeps {
   registrar?: Registrar | null;
   /** Why the standalone Sentinel cannot be offered, in a sentence; null when it can. */
   unavailable?: string | null;
+  /** The platform this host answers for: the process's own, unless a test says otherwise. */
+  platform?: NodeJS.Platform;
   /** A test replaces these. */
   makeLock?: () => InstanceLock;
   connect?: typeof RemoteSentinel.connect;
@@ -75,6 +77,11 @@ export class SentinelHost {
   async handle(req: AssistantRequest): Promise<AssistantReply> {
     try {
       if (req.path === `${PREFIX}/standalone`) return await this.standaloneRoute(req);
+      // What was saved can be read without starting anything. Any other request makes this process take the lock and open the history,
+      // so a screen that only looks (the app at boot, Settings) asks this first and goes on only when Desktop mode is on.
+      if (req.method === "GET" && req.path === `${PREFIX}/settings` && !this.local && !this.remote) {
+        return { status: 200, body: { settings: savedSettings(this.deps.dir), supported: (this.deps.platform ?? process.platform) === "win32" } };
+      }
       let owner = await this.owner();
       if (owner.kind === "remote") {
         try {

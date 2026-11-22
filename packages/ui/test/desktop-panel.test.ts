@@ -216,6 +216,16 @@ describe("what happened while the person was away", () => {
   });
 });
 
+describe("what looking at Settings starts", () => {
+  it("is nothing: the Settings section reads only the saved settings, and the whole status is read only by the Desktop tab", () => {
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "components");
+    assert.match(readFileSync(join(root, "settings", "DesktopSection.js"), "utf8"), /DesktopSwitches,\s*\{\s*light:\s*true/);
+    const panel = readFileSync(join(root, "assistant", "DesktopPanel.js"), "utf8");
+    assert.match(panel, /useDesktopSwitches\(props\.bump,\s*props\.changed,\s*props\.light === true\)/);
+    assert.match(panel, /useDesktopSwitches\(props\.bump,\s*props\.changed\);/, "the tab asks for the status");
+  });
+});
+
 describe("what registers something on this PC", () => {
   // The standalone call writes a start at sign-in. Only the switch's own handler may build it: found by reading the compiled screens.
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "src");

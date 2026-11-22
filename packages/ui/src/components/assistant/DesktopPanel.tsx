@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { errorMessage } from "../../client.js";
-import { desktopRequests, digestLine, isEdited, networkChoices, standaloneLine, startingPick, type DesktopRequest } from "../../model/desktop.js";
-import type { DesktopDigestView, DesktopFindingView, DesktopOrderView, DesktopProfilesView, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "../../types.js";
+import { desktopRequests, digestLine, isEdited, networkChoices, standaloneLine, startingPick, switchesReads, type DesktopRequest } from "../../model/desktop.js";
+import type { DesktopDigestView, DesktopFindingView, DesktopOrderView, DesktopProfilesView, DesktopSettingsReply, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "../../types.js";
 import { Row, Section } from "../settings/SettingsPage.js";
 import { Button, Spinner, Toggle } from "../ui/primitives.js";
 import { ago, useAssistantCall, useAssistantData } from "./api.js";
@@ -77,10 +77,16 @@ export function DesktopSwitchesView(props: SwitchesProps) {
   );
 }
 
-/** What the switches read and do, for the Settings page and for this tab: one place, so that they never disagree. */
-export function useDesktopSwitches(bump: number, changed: () => void): { status: DesktopStatusView | null; standalone: DesktopStandaloneView | null; props: SwitchesProps | null; loadError: string | null } {
+/**
+ * What the switches read and do, for the Settings page and for this tab: one place, so that they never disagree. `light` is for a
+ * page that only shows the switches: it reads the saved settings, which starts nothing, instead of the status, which starts the
+ * Sentinel on a machine whose owner never asked for it.
+ */
+export function useDesktopSwitches(bump: number, changed: () => void, light = false): { status: DesktopStatusView | null; standalone: DesktopStandaloneView | null; props: SwitchesProps | null; loadError: string | null } {
   const call = useAssistantCall();
-  const status = useAssistantData<DesktopStatusView>("/desktop", bump);
+  const reads = switchesReads(light);
+  const full = useAssistantData<DesktopStatusView>(reads.status, bump);
+  const saved = useAssistantData<DesktopSettingsReply>(reads.settings, bump);
   const standalone = useAssistantData<{ standalone: DesktopStandaloneView }>("/desktop/standalone", bump);
   const [busy, setBusy] = useState<SwitchBusy>(null);
   const [error, setError] = useState<string | null>(null);
@@ -99,13 +105,16 @@ export function useDesktopSwitches(bump: number, changed: () => void): { status:
     },
     [changed],
   );
-  const data = status.data;
-  const props: SwitchesProps | null = data
+  const basis = light
+    ? saved.data
+      ? { supported: saved.data.supported, settings: saved.data.settings, watching: saved.data.settings.watch, collectorError: null }
+      : null
+    : full.data
+      ? { supported: full.data.supported, settings: full.data.settings, watching: full.data.watching, collectorError: full.data.collector.state === "failed" ? full.data.collector.lastError : null }
+      : null;
+  const props: SwitchesProps | null = basis
     ? {
-        supported: data.supported,
-        settings: data.settings,
-        watching: data.watching,
-        collectorError: data.collector.state === "failed" ? data.collector.lastError : null,
+        ...basis,
         standalone: standalone.data?.standalone ?? null,
         busy,
         error,
@@ -115,12 +124,12 @@ export function useDesktopSwitches(bump: number, changed: () => void): { status:
         onStandalone: (on) => void run("standalone", () => send(call, desktopRequests.standalone(on))),
       }
     : null;
-  return { status: data, standalone: standalone.data?.standalone ?? null, props, loadError: status.error };
+  return { status: light ? null : full.data, standalone: standalone.data?.standalone ?? null, props, loadError: light ? saved.error : full.error };
 }
 
-/** The same three switches inside the Settings page. */
-export function DesktopSwitches(props: { bump: number; changed: () => void }) {
-  const { props: switches, loadError } = useDesktopSwitches(props.bump, props.changed);
+/** The same three switches inside the Settings page, which only reads the saved settings: looking at Settings starts nothing. */
+export function DesktopSwitches(props: { bump: number; changed: () => void; light?: boolean }) {
+  const { props: switches, loadError } = useDesktopSwitches(props.bump, props.changed, props.light === true);
   if (!switches) return loadError ? <Notice tone="error">{loadError}</Notice> : <p className="mt-6 text-sm text-subtle">Looking at Desktop mode...</p>;
   return <DesktopSwitchesView {...switches} />;
 }

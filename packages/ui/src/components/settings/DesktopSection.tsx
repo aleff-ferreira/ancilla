@@ -7,5 +7,6 @@ import { DesktopSwitches } from "../assistant/DesktopPanel.js";
  */
 export function DesktopSection() {
   const [bump, setBump] = useState(0);
-  return <DesktopSwitches bump={bump} changed={() => setBump((n) => n + 1)} />;
+  // Only the saved settings are read here: a look at Settings must not start the Sentinel on a machine that never switched it on.
+  return <DesktopSwitches light bump={bump} changed={() => setBump((n) => n + 1)} />;
 }

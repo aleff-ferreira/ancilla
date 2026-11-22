@@ -50,6 +50,14 @@ describe("the Sentinel's routes", () => {
     assert.equal(status.supported, true);
   });
 
+  it("answers the settings and whether this machine can be watched, and the same after a change", async () => {
+    const { call } = rig();
+    assert.deepEqual((await call("GET", "/settings")).body, { settings: { watch: false, act: false, dryRun: false }, supported: true });
+    await call("PATCH", "/settings", { act: true });
+    assert.deepEqual(((await call("GET", "/settings")).body as { settings: unknown }).settings, { watch: false, act: true, dryRun: false });
+    assert.equal(((await rig("linux").call("GET", "/settings")).body as { supported: boolean }).supported, false);
+  });
+
   it("changes a setting, and refuses what it does not know, what is not a boolean, and Watch off Windows", async () => {
     const { call, collector } = rig();
     const on = await call("PATCH", "/settings", { watch: true });

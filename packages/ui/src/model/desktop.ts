@@ -52,6 +52,15 @@ export function commandLines(manifest: DesktopManifestView): string[] {
   return [...names.map((name) => `netsh wlan connect name="${name}"`), "netsh wlan disconnect"];
 }
 
+/**
+ * Which reads the switches make. Any read of the Sentinel's status makes the server start it (a database, a lock, a heartbeat), so a
+ * page that only shows the switches (Settings) asks for the saved settings, which starts nothing; the Desktop tab, which the person
+ * opened on purpose, reads the whole status.
+ */
+export function switchesReads(light: boolean): { status: string | null; settings: string | null } {
+  return light ? { status: null, settings: "/desktop/settings" } : { status: "/desktop", settings: null };
+}
+
 // ----------------------------------------------------------------------------------------------------- the choices
 
 export interface NetworkChoice {

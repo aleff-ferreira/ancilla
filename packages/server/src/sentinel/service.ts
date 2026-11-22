@@ -82,14 +82,23 @@ const RESUME_GRACE_MS = 20_000;
 const FUTURE_MS = 5 * 60_000;
 const BATCH_MAX = 50_000;
 
+/**
+ * The settings as saved in the Sentinel's folder, read without opening anything (all off when there are none): so that an idle
+ * Sentinel leaves no file behind, and a screen that only wants to know whether Desktop mode is on does not start it.
+ */
+export function savedSettings(dir: string | null): Settings {
+  if (!dir) return { ...DEFAULT_SETTINGS };
+  try {
+    const saved = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")) as Partial<Settings>;
+    return { watch: saved.watch === true, act: saved.act === true, dryRun: saved.dryRun === true };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
 /** Whether the saved settings ask for Watch: read at server start, before anything is opened, so that an idle Sentinel leaves no file behind. */
 export function watchWanted(dir: string | null): boolean {
-  if (!dir) return false;
-  try {
-    return (JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")) as Partial<Settings>).watch === true;
-  } catch {
-    return false;
-  }
+  return savedSettings(dir).watch;
 }
 
 export function parseSettingsPatch(body: Record<string, unknown>): Partial<Settings> {
@@ -202,14 +211,12 @@ export class SentinelService {
   }
 
   private loadSettings(): Settings {
-    const path = this.settingsPath();
-    if (!path) return { ...DEFAULT_SETTINGS };
-    try {
-      const saved = JSON.parse(readFileSync(path, "utf8")) as Partial<Settings>;
-      return { watch: saved.watch === true, act: saved.act === true, dryRun: saved.dryRun === true };
-    } catch {
-      return { ...DEFAULT_SETTINGS };
-    }
+    return savedSettings(this.deps.dir);
+  }
+
+  /** Whether this machine is one the Sentinel can watch (Windows). */
+  supported(): boolean {
+    return this.platform === "win32";
   }
 
   /** Changes Watch or Act. Both start off. Switching Watch on or off starts or stops the collector at once. */

@@ -15,6 +15,7 @@ import {
   spokenMs,
   standaloneLine,
   startingPick,
+  switchesReads,
 } from "../src/model/desktop.js";
 import type { DesktopSeverity } from "../src/types.js";
 import { finding, manifest, noOrder, order, settings, standalone } from "./desktop-fixtures.js";
@@ -112,6 +113,13 @@ describe("what stands between the person and an order that acts by itself", () =
     assert.deepEqual(missingForArmed(order({ approved: true }), settings({ watch: true, act: true }), true), []);
     // Watch is saved on but the Sentinel is not watching yet (it is starting, or its reader stopped): that is still missing.
     assert.deepEqual(missingForArmed(order({ approved: true }), settings({ watch: true, act: true }), false), ["switch Watch on"]);
+  });
+});
+
+describe("what the switches read", () => {
+  it("is the saved settings for a page that only shows them (that starts nothing), and the whole status for the tab that was opened on purpose", () => {
+    assert.deepEqual(switchesReads(true), { status: null, settings: "/desktop/settings" });
+    assert.deepEqual(switchesReads(false), { status: "/desktop", settings: null });
   });
 });
 
