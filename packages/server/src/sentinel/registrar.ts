@@ -121,7 +121,8 @@ export function launchScript(paths: RegistrarPaths): string {
     `$bundle = ${quote(paths.bundle)}`,
     `$dir = ${quote(paths.dir)}`,
     "if (-not (Test-Path -LiteralPath $node) -or -not (Test-Path -LiteralPath $bundle)) { exit 0 }",
-    "$p = Start-Process -FilePath $node -ArgumentList @(('\"' + $bundle + '\"'), '--dir', ('\"' + $dir + '\"')) -WindowStyle Hidden -PassThru -Wait",
+    // The Sentinel is told which process started it and ends, cleanly, when that one is gone: Task Scheduler ends this script, and what the script started is not always ended with it.
+    "$p = Start-Process -FilePath $node -ArgumentList @(('\"' + $bundle + '\"'), '--dir', ('\"' + $dir + '\"'), '--parent-pid', [string]$PID) -WindowStyle Hidden -PassThru -Wait",
     "exit $p.ExitCode",
     "",
   ].join("\r\n");

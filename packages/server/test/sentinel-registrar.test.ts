@@ -67,6 +67,7 @@ describe("the task that starts the Sentinel at sign-in", () => {
     assert.match(script, /\$node = 'C:\\O''Brien\\node\.exe'/);
     assert.match(script, /\$bundle = 'C:\\x\\sentinel\.cjs''; calc; '''/);
     assert.match(script, /-WindowStyle Hidden -PassThru -Wait/);
+    assert.match(script, /'--parent-pid', \[string\]\$PID\)/, "the Sentinel is told which process started it, so that it ends with it");
     assert.match(script, /exit \$p\.ExitCode/);
     assert.match(script, /exit 0 \}/, "an install that is gone is not an error to restart");
     assert.ok(script.includes("\r\n"));

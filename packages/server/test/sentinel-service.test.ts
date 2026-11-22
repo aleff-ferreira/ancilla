@@ -221,6 +221,9 @@ describe("the collector process", () => {
       const first = readings[0] as PresenceSample;
       assert.ok(Math.abs(first.at - Date.now()) < 120_000, "stamped with this machine's time");
       assert.equal(typeof first.locked, "boolean");
+      // The script says how the readings go (the `presence` source) right after the first one, so it may arrive a moment later.
+      const sourceUntil = Date.now() + 15_000;
+      while (collector.status().sources["presence"] === undefined && Date.now() < sourceUntil) await new Promise((resolve) => setTimeout(resolve, 50));
       assert.ok(first.idleMs !== null || (collector.status().sources["presence"]?.detail ?? "").includes("idle time cannot be read"), "an idle time, or the reason there is none");
       assert.equal(collector.status().sources["presence"]?.ok, true, JSON.stringify(collector.status().sources));
     } finally {

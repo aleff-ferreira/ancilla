@@ -40,7 +40,8 @@ export const LOCK_FILE = "instance.lock";
 export const STALE_MS = 20_000;
 export const BEAT_MS = 5_000;
 
-function processExists(pid: number): boolean {
+/** Whether a process with this id exists (one this account may not signal still counts). */
+export function processExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

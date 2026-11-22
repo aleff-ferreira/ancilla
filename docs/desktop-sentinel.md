@@ -77,7 +77,10 @@ switch is the next part). That registers, for your own account and with your own
 - a **scheduled task** named "Ancilla Sentinel": at your sign-in, no time limit, not stopped on battery, one instance at a time,
   restarted by Windows after a failure (every minute, up to 999 times) and started again every 5 minutes if it is not running. It
   runs `launch.ps1` through PowerShell without a window (a console window would otherwise stay open), and that script starts the node
-  of this install on `sentinel.cjs` hidden and waits for it, so that the task is seen running and its exit code is the Sentinel's;
+  of this install on `sentinel.cjs` hidden and waits for it, so that the task is seen running and its exit code is the Sentinel's.
+  The script also passes its own process id (`--parent-pid`), and the Sentinel ends cleanly, within 2 s, when that process is gone:
+  in the live check the Sentinel the script had started was still running 1.5 s after its task was ended, so ending the script is
+  not relied on to end the Sentinel;
 - or, where Windows refuses a task to a standard account, a value in **your own Run key**, `HKCU\...\Run\Ancilla Sentinel`, that
   starts the same script at sign-in. Nothing restarts it there if it stops, and the answer says so.
 
@@ -215,6 +218,16 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   presence); presence readings reached the app over loopback with the token ("here", not locked, idle times of 0 to 1.6 s while
   the person worked); it stopped cleanly when asked (exit 0, lock released, no process left) and the audit chain verified.
   Presence costs: 0.26 s once to compile the idle stub, 2 ms per `GetLastInputInfo` call, about 8 ms per `LogonUI` lookup.
+- The same Sentinel as the single bundled file built the way the desktop script builds it (esbuild, one 135 KB file, 21 inputs, all
+  of them in `sentinel/`, `canonical.ts` and `errors.ts`; it requires only node's own modules), run with the Ancilla node from a
+  folder with no `node_modules` anywhere above it: it held the lock after 0.4 s, took 35 to 38 MB, showed live presence over
+  loopback and stopped cleanly.
+- The registration, run once live with the person's yes, as a standard account (not an administrator, no prompt): `schtasks
+  /Create` from the generated XML was accepted (so the Run key fallback was not needed and not exercised), `/Run` started the
+  Sentinel and it took the lock, and `/Delete` removed the task. Task Scheduler had also accepted the same XML when it was only
+  parsed into an in-memory task (a logon trigger for the account, a 5-minute repetition, the account's own token, least privilege, no
+  time limit, one instance, restart after failure every minute 999 times). The Sentinel the task had started was still running
+  1.5 s after the task was ended and removed, which is why the launch script now passes `--parent-pid`.
 
 ## Limits
 
@@ -222,14 +235,14 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   from sign-in to sign-out: after a reboot nobody is logged in, so nothing of the Sentinel runs until you log in (Windows' own
   auto-connect still works then); a fixed-command watchdog at system level would cover that and needs the administrator helper
   that is not decided. A PC that is asleep, shut down or signed out is not watched.
-- Not run live on this PC, because each one is persistent configuration or would lock your screen: the registration itself (a
-  standard account may be refused a logon task by a policy, which is why the Run key exists, and the Windows build decides whether
-  the task XML is accepted: it was checked only by parsing it into an in-memory task, nothing was registered), the lock screen
-  reading (a `LogonUI.exe` in your session is how Windows 10 and 11 show it, but it was not seen here because the session never
-  locked the screen; only "not locked" and idle times were read), what the installer hooks do (they need an installer to run in; the
-  release rehearsal builds one and shows whether the script compiles), and the start at sign-in after an actual sign-out.
+- Not run live: the lock screen reading (a `LogonUI.exe` in your session is how Windows 10 and 11 show it, but it was not seen here
+  because the session never locked the screen; only "not locked" and idle times were read); a machine whose policy refuses a
+  logon task to a standard account (here it was accepted, so the Run key fallback has only been tested against a command double);
+  what the installer hooks do (they need an installer to run in; the release rehearsal builds one and shows whether the script
+  compiles); the start at sign-in after an actual sign-out; and the Sentinel ending with its task after `--parent-pid` was added
+  (the real-process test shows it ends within seconds of its launcher; the live check was not repeated).
 - A console window can flash at sign-in: the launch script starts the Sentinel hidden, but PowerShell creates its own console
-  before it can hide itself. Not observed, because the task was not registered here.
+  before it can hide itself. Not observed: the live check started the task by hand, not at a sign-in.
 - The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
   a PC that is asleep, and has no card or settings screen yet: it is approved through the routes above.
 - The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.

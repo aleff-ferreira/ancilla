@@ -300,6 +300,27 @@ describe("the standalone entry as a process of its own", () => {
     }
   });
 
+  it("ends by itself, cleanly, when the process that started it is gone", async () => {
+    const dir = temp();
+    const entry = join(__dirname, "..", "src", "sentinel", "main.js");
+    // Stands in for the launch script: a process that lives until the test ends it.
+    const launcher = spawn(process.execPath, ["-e", "setTimeout(() => undefined, 120000)"], { stdio: "ignore" });
+    const child = spawn(process.execPath, [entry, "--dir", dir, "--parent-pid", String(launcher.pid)], { stdio: "ignore" });
+    const exited = new Promise<number | null>((resolveExit) => child.on("exit", (code) => resolveExit(code)));
+    try {
+      await until("the process to hold the lock", () => new InstanceLock({ dir, mode: "server" }).holder()?.pid === child.pid, 20_000);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 2_600));
+      assert.equal(child.exitCode, null, "it goes on while the process that started it is there");
+      launcher.kill();
+      // A Sentinel that does not notice must fail this test, not hang it.
+      assert.equal(await Promise.race([exited, new Promise<string>((resolveWait) => setTimeout(() => resolveWait("it did not exit"), 15_000).unref())]), 0);
+      assert.equal(new InstanceLock({ dir, mode: "server" }).holder(), null, "and lets the lock go");
+    } finally {
+      launcher.kill();
+      child.kill();
+    }
+  });
+
   it("refuses to start without a folder", async () => {
     const child = spawn(process.execPath, [join(__dirname, "..", "src", "sentinel", "main.js")], { stdio: "ignore" });
     assert.equal(await new Promise<number | null>((resolveExit) => child.on("exit", (code) => resolveExit(code))), 2);
