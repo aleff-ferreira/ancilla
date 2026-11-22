@@ -41,10 +41,11 @@ env:
 
     **Deep Research:** investigate questions with parallel workers, follow their searches and sources, and save cited reports as PDF, Word or HTML. **Crew:** follow ordinary prompts and tools alongside workflows, native agents and background tasks, with timelines, live status and controls for work that needs you.
 
-    **New in 0.30.0**
-    - **A model on this computer can talk fast.** A voice call now keeps what a local model has already read of its prompt, tells a model that thinks first (Qwen3.5) not to, and gives a small model seven tools plus a router for status and memory questions in English, Portuguese and Spanish. On a graphics card its first token arrives in about 40 to 150 ms instead of 600 to 700 ms. Browsing and project work stay with the Assistant's model.
-    - **Calls on Muse stop losing their answers.** A note the harness leaves in a thread is never spoken or stored, and a slow brain is asked once for a thought, not once per pause, so a cough after your question no longer loses it.
-    - **A flight recorder for calls.** One line of words and numbers per turn says why a call thought you had finished, what it heard and how long the model took, and is deleted with its conversation.
+    **New in 0.31.0**
+    - **Desktop mode, a Windows preview that is off until you switch it on.** A Sentinel watches Wi-Fi and power and keeps a history on your computer. Switch Watch on in Settings or on the new **Desktop** tab of the Assistant page; nothing starts until you do.
+    - **An order that keeps your Wi-Fi connected by itself.** You approve it once, for the networks you name, and switch on **Let the approved order act**. It then reconnects a dropped network without asking, tries again for as long as it takes, and leaves a connection that works alone. It never asks for administrator rights, so restarting the adapter or the Wi-Fi service reports "unavailable", and it cannot act before you sign in.
+    - **It can keep running after you close the window, if you allow it.** The **Keep running when the window is closed** switch first asks you in a dialog, and only the dialog's confirm button creates a scheduled task for your own account (or an entry in your own Run list where Windows refuses the task). Switching it off or uninstalling Ancilla removes it; the uninstaller's part has not yet been run on a real PC.
+    - **A pilot for stopping and correcting the assistant by voice, off by default.** Switch on **Speak over it to stop it (pilot)** in Assistant, Voice. A "stop" said over its voice pauses it within about 0.1 s and the words decide what happens next. It works in English, and it often misses short Portuguese stop words, which is why it is a pilot.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

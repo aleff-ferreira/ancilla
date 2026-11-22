@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.30.0:** a model on this computer can talk fast in a voice call (the prompt stays read, and a small model gets seven tools and a router for status and memory questions), calls on Muse stop losing their answers, and a flight recorder explains each turn of a call.
-> [Read the release notes](docs/CHANGELOG.md#0300).
+> **New in 0.31.0:** Desktop mode, a Windows preview that is off until you switch it on (a Sentinel that watches Wi-Fi and power, and an order you approve once that keeps Wi-Fi connected by itself, run from a new Desktop tab), and a pilot for stopping and correcting the assistant by voice, also off by default.
+> [Read the release notes](docs/CHANGELOG.md#0310).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
