@@ -363,7 +363,7 @@ export class WebAncillaClient implements AncillaClient {
     return callDaemon<ResearchSettings>("PATCH", "/api/research-settings", settingsPatch);
   }
 
-  public async assistant<T>(verb: "GET" | "POST" | "PATCH" | "DELETE", subRoute: string, requestPayload?: unknown): Promise<T> {
+  public async assistant<T>(verb: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", subRoute: string, requestPayload?: unknown): Promise<T> {
     return callDaemon<T>(verb, `/api/assistant${subRoute}`, requestPayload);
   }
 

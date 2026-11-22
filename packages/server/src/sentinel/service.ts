@@ -6,9 +6,9 @@ import { awayFinding, Presence, summarize, type Absence, type PresenceRules, typ
 import { SentinelAudit, type AuditRecord, type ChainCheck } from "./audit.js";
 import type { Collector } from "./collector.js";
 import { PowerShellProbe, type Probe } from "./health.js";
-import { History, type DayStats } from "./history.js";
+import { EVENT_KEEP_MS, History, type DayStats } from "./history.js";
 import { Keeper, type KeeperView } from "./keeper.js";
-import { NetshRunner, NO_ADMIN_HELPER, type AdminHelper } from "./netsh.js";
+import { NetshRunner, NO_ADMIN_HELPER, validProfile, type AdminHelper } from "./netsh.js";
 import { namedProfiles, OrderError, OrderStore, parseManifest, type OrderView } from "./order.js";
 import { TcpReach, type Reach } from "./reach.js";
 import { DEFAULT_SETTINGS, type CollectorStatus, type Finding, type PowerEvent, type PresenceSample, type SentinelEvent, type Settings, type WlanEvent } from "./types.js";
@@ -522,6 +522,16 @@ export class SentinelService {
 
   findings(options: { open?: boolean; since?: number; limit?: number } = {}): Finding[] {
     return this.history.findings(options);
+  }
+
+  /**
+   * The networks the person can name in the order: the one this machine is connected to now, and the ones its Wi-Fi log mentions
+   * (names exactly as the log wrote them). Read only, and nothing is run to find them. A name the order could not use is left out.
+   */
+  wifiProfiles(): { connected: string | null; known: Array<{ name: string; lastSeen: number }> } {
+    const now = this.engine.view();
+    const connected = now.state === "connected" && validProfile(now.profile) ? now.profile : null;
+    return { connected, known: this.history.wifiProfiles(this.now() - EVENT_KEEP_MS, 30).filter((entry) => validProfile(entry.name)) };
   }
 
   /** What the last day held, in counts: the minor findings are reported here, not one by one. */

@@ -101,6 +101,31 @@ describe("the Sentinel's routes", () => {
     assert.equal(service.verifyAudit().ok, true);
   });
 
+  it("lists the networks the order can be told to keep: the connected one, and the ones the Wi-Fi log mentions that the order could use", async () => {
+    const { call, collector, clock } = rig();
+    assert.deepEqual((await call("GET", "/profiles")).body, { connected: null, known: [] });
+    await call("PATCH", "/settings", { watch: true });
+    const base = clock.t - 20 * MIN;
+    const b = new LogBuilder();
+    b.attempt(base, 500, "ok", { profile: "Example Phone" });
+    b.disconnect(base + MIN, 0, { profile: "Example Phone" });
+    // A name with a quote could not be used by the order, and a log line with no profile says nothing: neither is offered.
+    b.attempt(base + 2 * MIN, 500, "ok", { profile: 'Bad "name"' });
+    b.disconnect(base + 3 * MIN, 0, { profile: 'Bad "name"' });
+    b.wlan(8003, base + 4 * MIN, { profile: "", code: 0 });
+    b.attempt(base + 5 * MIN, 500, "ok", { profile: "Example Home" });
+    for (const event of b.events) collector.hooks?.event(event);
+    const listed = (await call("GET", "/profiles")).body as { connected: string | null; known: Array<{ name: string; lastSeen: number }> };
+    assert.equal(listed.connected, "Example Home");
+    assert.deepEqual(listed.known.map((entry) => entry.name), ["Example Home", "Example Phone"], "the newest mention first");
+    assert.equal(listed.known[1]?.lastSeen, base + MIN);
+    const gone = new LogBuilder();
+    gone.disconnect(base + 8 * MIN, 0, { profile: "Example Home" });
+    for (const event of gone.events) collector.hooks?.event(event);
+    assert.equal(((await call("GET", "/profiles")).body as { connected: string | null }).connected, null, "a network that is not connected now is not called connected");
+    assert.equal((await call("POST", "/profiles")).status, 404);
+  });
+
   it("says nothing is here for the rest", async () => {
     const { call } = rig();
     assert.equal((await call("GET", "/nothing")).status, 404);

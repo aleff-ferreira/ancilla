@@ -1840,7 +1840,7 @@ export class DemoAncillaClient implements AncillaClient {
     return { ...run };
   }
 
-  async assistant<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  async assistant<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     return this.assistantController.handle<T>(method, path, body);
   }
 

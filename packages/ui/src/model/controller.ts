@@ -1,12 +1,14 @@
 import { errorKind, errorMessage, noAnswer, type AncillaClient } from "../client.js";
 import type {
   ApprovalMode, ApprovalRequest, AssistantEventView, AssistantStatusView, AssistantWaitingView,
+  DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSeverity, DesktopStatusView,
   AttachmentView, GoalAction, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
   ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, ProjectView,
   ProviderAccountView, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
   ResearchRunView, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
   UserInputRequest, ViewEvent, WorkflowAction,
 } from "../types.js";
+import { digestLine, nextDigestAt, routeDesktop } from "./desktop.js";
 import { describeTool, modelDisplayName } from "./format.js";
 import { canStopAgent, pendingKey, researchRunIdOf, turnIdOf, runLive, crewBusy, crewView, type AgentVM } from "./crew.js";
 import { fileKey, fileTarget, type LineRange } from "./files.js";
@@ -55,6 +57,9 @@ export interface Platform {
 }
 
 export const RESEARCH_EXPORT_WORD: Record<ResearchExportFormat, string> = { pdf: "PDF", docx: "Word", html: "HTML" };
+
+/** Warnings from the Sentinel are held this long so that a few that come together are one notice. */
+export const DESKTOP_BATCH_MS = 60_000;
 
 const STORAGE_PREFS_KEY = "ancilla.prefs.v1";
 const DRAFT_STORAGE_PREFIX = "ancilla.draft.";
@@ -386,6 +391,13 @@ export class AncillaController {
   private researchSettingsRev: number = 0;
   private assistantGlanceRev: number = 0;
   private waitingSeen: Map<string, string> | null = null;
+  /** The Sentinel's findings the last reading held, by id (null until the first reading, which is not news). */
+  private desktopSeen: Map<string, DesktopSeverity> | null = null;
+  private desktopRead: number = 0;
+  /** Warnings waiting to be said together, and the timer that says them. */
+  private desktopBatch: DesktopFindingView[] = [];
+  private desktopBatchTimer: unknown = null;
+  private desktopDigestTimer: unknown = null;
   private sandboxSettingsChain: Promise<void> = Promise.resolve();
   private yoloSettingsRev: number = 0;
   private yoloSettingsChain: Promise<void> = Promise.resolve();
@@ -545,6 +557,8 @@ export class AncillaController {
       this.loginPollHandle,
       this.providerLoginPollHandle,
       this.linuxSetupPollHandle,
+      this.desktopBatchTimer,
+      this.desktopDigestTimer,
     ];
     for (const h of scheduledTimers) {
       if (h !== null) {
@@ -552,6 +566,8 @@ export class AncillaController {
       }
     }
 
+    this.desktopBatchTimer = null;
+    this.desktopDigestTimer = null;
     this.staleHandle = null;
     this.resyncHandle = null;
     this.loginPollHandle = null;
@@ -632,6 +648,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
       void this.loadAccounts();
       void this.loadProviders();
       void this.loadAssistantGlance();
+      void this.readDesktop();
     } catch (err) {
       if (this.disposed || currentRev !== this.bootRev) return;
       this.update((st) => ({ ...st, boot: "error", bootError: errorMessage(err) }));
@@ -1838,6 +1855,8 @@ if (rev === this.yoloSettingsRev) {
         if (connectionPreviouslyDropped && this.state.boot === "ready") {
           this.resyncAfterLost();
           void this.loadAssistantGlance();
+          // Whatever the Sentinel found while the stream was down is news now.
+          void this.readDesktop();
         }
         break;
       }
@@ -1973,6 +1992,10 @@ if (rev === this.yoloSettingsRev) {
         this.assistantChanged(event);
         break;
       }
+      case "desktop": {
+        this.desktopChanged(event);
+        break;
+      }
       case "sessions-changed": {
         this.scheduleRefresh();
         break;
@@ -2015,8 +2038,97 @@ if (rev === this.yoloSettingsRev) {
     }
   }
 
+  // ------------------------------------------------------------------------------------------------------- Desktop mode
+
+  /** The Sentinel says something changed: open pages read it again, and whatever is news is told. */
+  private desktopChanged(_event: DesktopEventView): void {
+    this.update((s) => ({ ...s, assistantRev: s.assistantRev + 1 }));
+    void this.readDesktop();
+  }
+
+  /**
+   * Reads what the Sentinel has found and tells the person what is news (`routeDesktop` decides which, and how loudly). A server
+   * with no Sentinel answers 404, and one that cannot be reached says nothing: neither is an error to show.
+   */
+  async readDesktop(): Promise<void> {
+    const rev = ++this.desktopRead;
+    try {
+      const [status, listed] = await Promise.all([
+        this.client.assistant<DesktopStatusView>("GET", "/desktop"),
+        this.client.assistant<{ findings: DesktopFindingView[] }>("GET", "/desktop/findings?limit=100"),
+      ]);
+      if (rev !== this.desktopRead || this.disposed) return;
+      this.noteDesktop(listed.findings, status.order.keeper.armed, status.supported && status.watching);
+    } catch {
+      /* no Sentinel to hear from */
+    }
+  }
+
+  /**
+   * Critical findings are said at once and stay up; warnings are collected for a minute and said together; the minor ones wait for
+   * the daily digest; the summary of an absence is said once, when the person is back. What was already there when the app began is
+   * not news, and a finding is said again only if it gets worse.
+   */
+  private noteDesktop(findings: DesktopFindingView[], armed: boolean, watching: boolean): void {
+    const before = this.desktopSeen;
+    const { seen, routed } = routeDesktop(before, findings, armed);
+    this.desktopSeen = seen;
+    if (watching) this.armDigest();
+    const manager = this.notifications;
+    if (!before || !manager) return;
+    for (const id of before.keys()) {
+      if (!seen.has(id)) manager.forget(id);
+    }
+    const open = (): void => this.openDesktop();
+    for (const finding of routed.sticky) {
+      void manager.announce({ kind: "desktop", level: "sticky", id: finding.id, title: finding.title, detail: finding.detail }, open);
+    }
+    if (routed.away) {
+      void manager.announce({ kind: "desktop", level: "away", id: routed.away.id, title: routed.away.title, detail: routed.away.detail }, open);
+    }
+    if (routed.batch.length > 0) {
+      this.desktopBatch.push(...routed.batch);
+      this.desktopBatchTimer ??= this.platform.schedule(() => this.flushDesktopBatch(), DESKTOP_BATCH_MS);
+    }
+  }
+
+  private flushDesktopBatch(): void {
+    this.desktopBatchTimer = null;
+    const titles = this.desktopBatch.map((finding) => finding.title);
+    this.desktopBatch = [];
+    if (titles.length > 0) void this.notifications?.announce({ kind: "desktop", level: "batch", titles }, () => this.openDesktop());
+  }
+
+  /** The next daily digest: 09:00 by this machine's clock, and only while the Sentinel is watching. */
+  private armDigest(): void {
+    if (this.desktopDigestTimer !== null) return;
+    const now = this.platform.now();
+    this.desktopDigestTimer = this.platform.schedule(() => {
+      this.desktopDigestTimer = null;
+      void this.tellDigest();
+    }, nextDigestAt(now) - now);
+  }
+
+  private async tellDigest(): Promise<void> {
+    try {
+      const { digest } = await this.client.assistant<{ digest: DesktopDigestView }>("GET", "/desktop/digest");
+      const line = digestLine(digest);
+      if (line) void this.notifications?.announce({ kind: "desktop", level: "digest", line }, () => this.openDesktop());
+    } catch {
+      /* a digest is a roll-up: tomorrow's comes anyway */
+    }
+    // Reading again sets the next one up, if the Sentinel is still watching.
+    void this.readDesktop();
+  }
+
+  /** Where pressing a notice from the Sentinel leads: the assistant's Desktop tab. */
+  private openDesktop(): void {
+    wantAssistantTab("desktop");
+    this.navigate({ kind: "assistant" });
+  }
+
   /** One call of the assistant's HTTP surface, for its page. */
-  assistant<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  assistant<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     return this.client.assistant<T>(method, path, body);
   }
 

@@ -11,6 +11,7 @@ import {
   TrashIcon,
 } from "../ui/icons.js";
 import { forgetVoiceStatus } from "../voice/talk.js";
+import { DesktopSection } from "./DesktopSection.js";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
@@ -1765,6 +1766,8 @@ export function SettingsPage() {
             voiceBrainModel={voiceBrainModel}
             onSaveVoiceModel={saveVoiceModel}
           />
+
+          <DesktopSection />
 
           <AccountsSection
             accounts={accounts}

@@ -10,7 +10,8 @@ export type NotifyPermission = "granted" | "denied" | "default";
 export interface Notifier {
   permission(): Promise<NotifyPermission>;
   request(): Promise<NotifyPermission>;
-  show(note: { title: string; body: string; tag: string; onClick?: () => void }): Promise<void>;
+  /** `sticky` asks for a notice that stays until the person acts on it (where the system allows it): a critical one, such as the Wi-Fi being down while they are away. */
+  show(note: { title: string; body: string; tag: string; onClick?: () => void; sticky?: boolean }): Promise<void>;
 }
 
 export interface NotifySettings {
@@ -24,7 +25,13 @@ export type NotifyEvent =
   | { kind: "finished"; sessionId: string; thread: string; failed: boolean }
   | { kind: "goal"; sessionId: string; thread: string; status: string }
   | { kind: "finishedMany"; count: number; failed: number }
-  | { kind: "task"; taskId: string; cause: AssistantWaitingView["cause"]; title: string };
+  | { kind: "task"; taskId: string; cause: AssistantWaitingView["cause"]; title: string }
+  // What the Sentinel found on the PC. Critical findings stay up (`sticky`), warnings are said together (`batch`), the minor ones
+  // come once a day (`digest`), and a summary of an absence is said once when the person is back (`away`).
+  | { kind: "desktop"; level: "sticky"; id: string; title: string; detail: string }
+  | { kind: "desktop"; level: "batch"; titles: string[] }
+  | { kind: "desktop"; level: "digest"; line: string }
+  | { kind: "desktop"; level: "away"; id: string; title: string; detail: string };
 
 const SUPPRESSION_WINDOW_MS = 20_000;
 const MAX_TASK_TITLE_LEN = 60;
@@ -60,11 +67,38 @@ function eventKey(ev: NotifyEvent): string {
   if (ev.kind === "task") {
     return `task:${ev.taskId}`;
   }
+  if (ev.kind === "desktop") {
+    // A finding's id ends its key, so that `forget(id)` clears it when the finding is over.
+    return ev.level === "sticky" || ev.level === "away" ? `desktop-${ev.level}:${ev.id}` : `desktop-${ev.level}`;
+  }
   return `${ev.kind}:${ev.sessionId}`;
+}
+
+/** Findings are the Sentinel's own words and carry no network names; a stray control character or a very long line is cut anyway. */
+function desktopText(raw: string, limit: number): string {
+  const text = raw.replace(/\p{C}+/gu, " ").replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
+}
+
+function desktopPayload(ev: Extract<NotifyEvent, { kind: "desktop" }>): { title: string; body: string } {
+  switch (ev.level) {
+    case "sticky":
+      return { title: desktopText(ev.title, 80), body: desktopText(ev.detail, 220) };
+    case "away":
+      return { title: desktopText(ev.title, 80), body: desktopText(ev.detail, 220) };
+    case "batch":
+      return ev.titles.length === 1
+        ? { title: "Your PC needs a look", body: desktopText(ev.titles[0] ?? "", 160) }
+        : { title: `Your PC needs a look (${ev.titles.length} things)`, body: desktopText(ev.titles.slice(0, 3).join("; "), 200) };
+    case "digest":
+      return { title: "Your PC, in the last day", body: desktopText(ev.line, 220) };
+  }
 }
 
 function buildNotificationPayload(ev: NotifyEvent): { title: string; body: string } {
   switch (ev.kind) {
+    case "desktop":
+      return desktopPayload(ev);
     case "task":
       return resolveTaskNotification(ev.cause, formatQuotedTitle(ev.title));
     case "approval":
@@ -123,6 +157,7 @@ export class NotificationManager {
         body: content.body,
         tag: dedupeKey,
         ...(onClick ? { onClick } : {}),
+        ...(event.kind === "desktop" && event.level === "sticky" ? { sticky: true } : {}),
       });
     } catch {
       // Ignored: notification display errors do not disrupt workflow state.

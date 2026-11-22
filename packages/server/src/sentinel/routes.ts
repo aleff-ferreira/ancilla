@@ -41,6 +41,8 @@ export async function handleSentinel(service: SentinelService, req: AssistantReq
       return { status: 200, body: { findings: service.findings(options) } };
     }
     if (req.method === "GET" && sub === "/digest") return { status: 200, body: { digest: service.digest() } };
+    // The networks the order can be told to keep: the connected one and the ones the Wi-Fi log mentions. Read only.
+    if (req.method === "GET" && sub === "/profiles") return { status: 200, body: service.wifiProfiles() };
     if (req.method === "GET" && sub === "/history") {
       return { status: 200, body: { days: service.daily(wholeNumber(req.query.get("days"), 14, 1, 120), wholeNumber(req.query.get("offset"), 0, -840, 840)) } };
     }

@@ -164,7 +164,7 @@ export interface AncillaClient {
   searchFiles(workingDirectory: string, searchQuery: string): Promise<FileEntry[]>;
   openFileExternally(workingDirectory: string, targetFilePath: string): Promise<void>;
   fileUrl(workingDirectory: string, targetFilePath: string): string;
-  assistant<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
+  assistant<T>(httpVerb: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voice?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   browser?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voiceSocketUrl?(): string | null;

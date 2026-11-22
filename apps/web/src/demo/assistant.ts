@@ -25,6 +25,7 @@ import type {
   MemoryListView,
   MemoryStatus,
 } from "@ancilla/ui";
+import { DemoDesktop } from "./desktop.js";
 
 /**
  * The assistant in the browser demo: the same HTTP surface as the real one, answered from a small set of notes and
@@ -204,9 +205,11 @@ export class DemoAssistant {
   }
 
   async handle<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const out = this.route(method, path, (body ?? {}) as Record<string, unknown>);
+    const out = await this.route(method, path, (body ?? {}) as Record<string, unknown>);
     return JSON.parse(JSON.stringify(out)) as T;
   }
+
+  private readonly desktop = new DemoDesktop();
 
   private siteRules: Array<{ origin: string; decision: "allow" | "block"; at: number }> = [
     { origin: "https://en.wikipedia.org", decision: "allow", at: Date.now() - 3 * DAY },
@@ -517,6 +520,7 @@ export class DemoAssistant {
     const [path, query = ""] = fullPath.split("?");
     const q = new URLSearchParams(query);
     if (path === "/connectors" || path.startsWith("/connectors/")) return this.connectorRoute(method, path.slice("/connectors".length), body);
+    if (path === "/desktop" || path.startsWith("/desktop/")) return this.desktop.route(method, path.slice("/desktop".length), q, body);
     const bump = (): void => {
       this.epoch += 1;
     };

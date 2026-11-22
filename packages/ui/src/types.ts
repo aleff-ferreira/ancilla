@@ -1337,6 +1337,134 @@ export interface AssistantEventView {
   taskId?: string;
 }
 
+// --- Desktop mode: the Sentinel (watches the PC with no model in the loop) and its standing order ---
+
+export type DesktopSeverity = "minor" | "warn" | "critical";
+export type DesktopFindingKind =
+  | "wifi-blip"
+  | "wifi-drop"
+  | "wifi-stuck"
+  | "wifi-flapping"
+  | "wifi-weak-signal"
+  | "wifi-down"
+  | "wifi-cannot-connect"
+  | "order-down"
+  | "order-recovered"
+  | "order-attention"
+  | "away-summary";
+
+export interface DesktopFindingView {
+  id: string;
+  key: string;
+  kind: DesktopFindingKind;
+  severity: DesktopSeverity;
+  title: string;
+  detail: string;
+  at: number;
+  updatedAt: number;
+  resolvedAt: number | null;
+  count: number;
+}
+
+export interface DesktopSettingsView {
+  watch: boolean;
+  act: boolean;
+  dryRun: boolean;
+}
+
+export interface DesktopOrderLimitsView {
+  stuckMs: number;
+  backoffMs: number[];
+  steadyMs: number;
+  notifyAfterMs: number;
+  renotifyMs: number;
+  upstreamAfterMs: number;
+  upstreamEveryMs: number;
+}
+
+/** What the standing order may do: the networks it keeps connected, an optional backup network, and when it acts. Hashed into the pin the approval is for. */
+export interface DesktopManifestView {
+  id: string;
+  profiles: string[];
+  fallback: string | null;
+  triggers: string[];
+  endpoints: string[];
+  limits: DesktopOrderLimitsView;
+}
+
+export interface DesktopOrderView {
+  manifest: DesktopManifestView | null;
+  pin: string | null;
+  approved: boolean;
+  approvedAt: number | null;
+  /** The card's text, in plain words, built by the server from the manifest. */
+  summary: string[];
+  keeper: {
+    /** Act is on, the order is approved and the Sentinel is watching: the order may act by itself. */
+    armed: boolean;
+    dryRun: boolean;
+    episode: { since: number; trigger: string; attempts: number; actions: number; notices: number; cycles: number } | null;
+    recoveries: number;
+    internetDownSince: number | null;
+  };
+}
+
+export interface DesktopPresenceView {
+  state: "unknown" | "here" | "away";
+  since: number | null;
+  reason: "locked" | "idle" | "sleep" | null;
+  locked: boolean | null;
+  idleMs: number | null;
+}
+
+export interface DesktopStatusView {
+  supported: boolean;
+  settings: DesktopSettingsView;
+  watching: boolean;
+  collector: { state: "off" | "starting" | "running" | "failed" | "unsupported"; lastError: string | null };
+  wifi: { state: "unknown" | "connected" | "connecting" | "disconnected"; profile: string; ssid: string; since: number | null };
+  open: DesktopFindingView[];
+  order: DesktopOrderView;
+  presence: DesktopPresenceView;
+}
+
+/** The "keep running when the window is closed" state: whether it can be offered, whether it is on, and who is running the Sentinel right now. */
+export interface DesktopStandaloneView {
+  available: boolean;
+  reason: string | null;
+  registered: boolean;
+  via: "task" | "run-key" | null;
+  stale: boolean;
+  owner: "this-app" | "standalone" | "other" | "nobody";
+  note: string | null;
+}
+
+/** The networks the order can be told to keep: the one this PC is connected to now, and the ones its Wi-Fi log mentions. */
+export interface DesktopProfilesView {
+  connected: string | null;
+  known: { name: string; lastSeen: number }[];
+}
+
+export interface DesktopDigestView {
+  since: number;
+  total: number;
+  blips: number;
+  drops: number;
+  stuck: number;
+  flapping: number;
+  weakSignal: number;
+  down: number;
+  cannotConnect: number;
+  orderNotices: number;
+}
+
+/** The Sentinel says something changed: a finding was written or ended, a setting, the order or the person's presence changed. */
+export interface DesktopEventView {
+  type: "desktop";
+  reason: "finding" | "settings" | "status" | "order" | "presence";
+  id?: string;
+}
+
 export interface ServerHelloEvent {
   type: "hello";
   version: string;
@@ -1405,6 +1533,7 @@ export interface ServerConnectionEvent {
 
 export type AncillaEvent =
   | AssistantEventView
+  | DesktopEventView
   | ServerHelloEvent
   | ServerMspEvent
   | ServerSessionStatusEvent

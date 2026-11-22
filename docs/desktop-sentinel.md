@@ -71,8 +71,9 @@ before) and stops when asked. A standalone process that finds the app's Sentinel
 app letting go: that is how the order carries on after the window closes. A process that finds its lock taken over (the machine
 slept longer than the lock allows) stops acting at once and waits.
 
-It starts at sign-in only if **you** switch it on (`POST /api/assistant/desktop/standalone` with `{"enable": true}`; the Settings
-switch is the next part). That registers, for your own account and with your own rights, with no administrator prompt:
+It starts at sign-in only if **you** switch it on (the **Keep running when the window is closed** switch, which sends
+`POST /api/assistant/desktop/standalone` with `{"enable": true}` and nothing else does). That registers, for your own account and
+with your own rights, with no administrator prompt:
 
 - a **scheduled task** named "Ancilla Sentinel": at your sign-in, no time limit, not stopped on battery, one instance at a time,
   restarted by Windows after a failure (every minute, up to 999 times) and started again every 5 minutes if it is not running. It
@@ -184,12 +185,56 @@ not a no-op (it re-associates: a disconnect with reason 3, a new attempt, a new 
 never reconnects a link that passes the check; and a PC that reinstalled its Wi-Fi driver lists "Not Present" copies of the card,
 which the probe leaves out.
 
+## The screens
+
+Everything starts off, and the screens say so. They are in two places that read and change the same state: the **Desktop** tab of
+the Assistant page, and a **Desktop mode** section of Settings that holds only the three switches.
+
+**The switches.** *Watch the Wi-Fi* (the Sentinel reads the Windows log), *Let the approved order act* (Act: the order may run by
+itself), and *Keep running when the window is closed* (registers the start at sign-in, see above). The last is sent only from a
+click on its own switch (a test reads the compiled screens and fails if anything else builds that call); starting the background
+Sentinel can take up to 20 seconds, so the switch shows progress and the request is not cut off at 10 seconds, and a refusal (not
+Windows, no bundle in this install, another process holds the Sentinel, it did not start in time) is shown in the server's own
+words. On a computer that is not Windows every switch is off and says why.
+
+**The order card.** It reads, in plain words written by the server from the order itself: that you approve once and the order then
+acts alone (when the connection drops it reconnects by itself, whether you are at the PC or away, and nothing is asked at that
+moment, no password, no administrator rights, no click); the networks it keeps; the optional backup network ("No backup network
+configured" when empty); the order's text; the commands it runs, exactly `netsh wlan connect name="..."` for each network named
+and `netsh wlan disconnect`, "and nothing else"; its limits; and the fingerprint (the first 12 characters of the pin) that the
+approval is for. **Approve, once** sends the pin that was on the card (`POST /order/approve`), and the server refuses it if the
+order changed after it was read. The card lists the PC's networks with the connected one marked and ticked by default; ticking
+another, adding one by name or typing a backup does not change what is approved: it shows **Save and read the order**, which saves
+the edit (`PUT /order`, which keeps the limits and triggers of the saved order) and shows the new text with its new fingerprint,
+and only then offers **Approve, once** again. While the picks differ from the saved order the card shows no stale order and no
+approval. *Take the approval back* undoes it. A **Rehearse only** switch (dry run, off by default) makes the order do everything
+except run its commands. Below the card the tab states what is still missing before the order acts ("approve the order, then
+switch Watch on, then switch Act on") and, when armed, "acting by itself".
+
+**The networks to choose from** come from `GET /profiles`: the network this PC is connected to now, and the profile names its
+Wi-Fi log mentions (the Sentinel keeps events for 90 days), newest first, as the log wrote them. It runs no command, so the
+`netsh` allowlist did not grow. A network the PC has not met in 90 days is added by typing its name; the server checks every
+name (1 to 64 characters, no quotes, backslashes or control characters) and refuses the order otherwise.
+
+**Notifications.** While the app is open the Sentinel's events (`{"type": "desktop"}` on the event stream) are read again and
+diffed by finding id; what was already there when the app opened is not news, and a finding is said once and again only if it gets
+worse. **Critical** findings are raised at once and ask to stay until you act (`requireInteraction` in a browser; the desktop
+shell's notification does not offer it). **Warnings** are held for a minute and said together as one notice. **Minor** findings
+are never raised: they wait for a **daily digest** at 09:00 by the machine's clock, which is told only when the last day held
+something and only while the Sentinel is watching. The summary of an absence is shown once when you are back, and stays on the Desktop
+tab until you press *Got it*. One outage gives one critical: while the order is armed, the engine's own "Wi-Fi is down" is
+history and the order's notice ("Wi-Fi is down and the order has not fixed it") is the one that is raised; with no armed order the
+engine's finding is the critical one. Pressing a notice opens the Desktop tab. These notices need the Ancilla window (or the web
+page) to be open: the background Sentinel has no screen of its own, so with the window closed the order carries on and what it
+found waits on the Desktop tab.
+
 ## The interface
 
 Under `/api/assistant/desktop` (same authentication as the rest of `/api`): `GET` the status (it includes the order),
 `PATCH /settings` with `{"watch": true}`, `{"act": true}` or `{"dryRun": true}`, `GET /findings?open=1`, `GET /digest`,
 `GET /history?days=14&offset=-180` (findings per day in a time zone; `offset` is minutes east of UTC), `GET /audit` and
-`GET /audit/verify`. The order: `GET /order`, `PUT /order` with `{"profiles": ["Home"], "fallback": "Phone"}` (the rest has
+`GET /audit/verify`, and `GET /profiles` (`{"connected": "Home" | null, "known": [{"name": "Home", "lastSeen": ...}]}`: read only,
+from the status of the link and the Sentinel's own history, no command is run). The order: `GET /order`, `PUT /order` with `{"profiles": ["Home"], "fallback": "Phone"}` (the rest has
 defaults; it saves and returns the pin and the card text, and approves nothing), `POST /order/approve` with `{"pin": "..."}` (the
 pin that was shown; any other is refused) and `DELETE /order/approval`. All settings start off. Switching Watch on is refused
 off Windows. The status also carries `presence` (`state` unknown, here or away, since when, why, the last reading), and the
@@ -228,6 +273,10 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   parsed into an in-memory task (a logon trigger for the account, a 5-minute repetition, the account's own token, least privilege, no
   time limit, one instance, restart after failure every minute 999 times). The Sentinel the task had started was still running
   1.5 s after the task was ended and removed, which is why the launch script now passes `--parent-pid`.
+- The screens: 54 tests of the words, requests, routing and notifications (plus 1 server test for the profile list); 21 deliberate
+  breaks of the compiled code, one per behavior (the wifi-down demotion, a first reading that is news, a finding said twice, the
+  sticky flag, the batch, the digest hour, an approval offered for an edited order, a stale order shown, a wrong pin, the
+  standalone call built by another switch, the dry-run default, the profile filter), each made a test fail.
 
 ## Limits
 
@@ -244,7 +293,12 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
 - A console window can flash at sign-in: the launch script starts the Sentinel hidden, but PowerShell creates its own console
   before it can hide itself. Not observed: the live check started the task by hand, not at a sign-in.
 - The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
-  a PC that is asleep, and has no card or settings screen yet: it is approved through the routes above.
+  a PC that is asleep.
+- Not run on the real PC: the Settings switch itself (the live registration above was run by a script, not from a click on the
+  switch), and whether a critical notice stays on screen in the desktop shell (the notification plugin it uses takes no "stay"
+  flag; a browser does). The screens were checked in the web demo, where the routes are answered from made-up networks, and by
+  tests.
+- The notices come from the open window: with it closed the order still acts, and the summary and findings wait on the Desktop tab.
 - The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.
 - The reconnect for a missing internet was not run live: a half-dead link cannot be made without changing a firewall or network
   setting. It is proven on a fake clock (3 minutes, then every 10, the second proof, the guards), and the TCP part was run live,

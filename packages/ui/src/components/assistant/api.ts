@@ -4,9 +4,9 @@ import { errorMessage } from "../../client.js";
 import type { MemoryKind, MemoryScopeView } from "../../types.js";
 
 /** One call of the assistant's HTTP surface. */
-export function useAssistantCall(): <T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => Promise<T> {
+export function useAssistantCall(): <T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown) => Promise<T> {
   const controller = useController();
-  return useCallback(<T,>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => controller.assistant<T>(method, path, body), [controller]);
+  return useCallback(<T,>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown) => controller.assistant<T>(method, path, body), [controller]);
 }
 
 /** Says that this page's own call changed the profile as a side effect: open pages read it again (see `Controller.assistantMoved`). */

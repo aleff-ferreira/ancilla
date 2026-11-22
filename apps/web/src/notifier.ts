@@ -35,8 +35,9 @@ function createBrowserNotificationProvider(): Notifier | undefined {
       }
     },
     // Display notification banner
-    async show({ title, body, tag, onClick }) {
-      const banner = new Notification(title, { body, tag });
+    async show({ title, body, tag, onClick, sticky }) {
+      // A critical notice stays on screen until it is dealt with, where the browser allows it.
+      const banner = new Notification(title, { body, tag, ...(sticky ? { requireInteraction: true } : {}) });
       if (onClick) {
         banner.onclick = () => {
           window.focus();

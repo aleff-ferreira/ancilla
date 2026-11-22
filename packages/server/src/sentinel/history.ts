@@ -146,6 +146,14 @@ export class History {
     return (this.db.prepare("SELECT payload FROM events WHERE at >= ? AND at <= ? ORDER BY at, id").all(since, until) as Array<{ payload: string }>).map((row) => JSON.parse(row.payload) as WlanEvent | PowerEvent);
   }
 
+  /** The Wi-Fi profile names the OS log mentions since `since`, the most recently mentioned first: the networks this machine has connected to or tried. */
+  wifiProfiles(since: number, limit: number): Array<{ name: string; lastSeen: number }> {
+    const rows = this.db
+      .prepare("SELECT json_extract(payload, '$.profile') AS name, MAX(at) AS last FROM events WHERE source = 'wlan' AND at >= ? GROUP BY name ORDER BY last DESC, name LIMIT ?")
+      .all(since, limit) as Array<{ name: string | null; last: number }>;
+    return rows.flatMap((row) => (typeof row.name === "string" && row.name !== "" ? [{ name: row.name, lastSeen: row.last }] : []));
+  }
+
   /** Keeps an adapter reading, at most one a minute. */
   addSignal(event: SignalEvent): void {
     if (event.at - this.lastSignalAt < SIGNAL_EVERY_MS && event.at >= this.lastSignalAt) return;
