@@ -3,11 +3,13 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AwaySummaryView, DesktopSwitchesView, type SwitchesProps } from "../src/components/assistant/DesktopPanel.js";
+import { AwaySummaryView, DesktopSwitchesView, KeepRunningDialog, type SwitchesProps } from "../src/components/assistant/DesktopPanel.js";
 import { OrderCardView, type OrderCardProps } from "../src/components/assistant/OrderCard.js";
-import type { NetworkChoice } from "../src/model/desktop.js";
+import { Modal } from "../src/components/ui/overlays.js";
+import { Button, Toggle } from "../src/components/ui/primitives.js";
+import { keepRunningControls, type DesktopRequest, type NetworkChoice } from "../src/model/desktop.js";
 import { finding, noOrder, order, settings, standalone } from "./desktop-fixtures.js";
 
 /**
@@ -52,10 +54,34 @@ const SWITCHES: SwitchesProps = {
   standalone: standalone(),
   busy: null,
   error: null,
+  asking: false,
   onWatch: () => undefined,
   onAct: () => undefined,
   onStandalone: () => undefined,
+  onConfirmKeep: () => undefined,
+  onCancelKeep: () => undefined,
 };
+
+// The views that have no hooks are plain functions of their props: call them and walk the element tree they return, so that a
+// press can be tried with no DOM.
+const elementsOf = (node: ReactNode): ReactElement[] => {
+  if (Array.isArray(node)) return node.flatMap(elementsOf);
+  if (!isValidElement(node)) return [];
+  const element = node as ReactElement;
+  return [element, ...elementsOf((element.props as { children?: ReactNode }).children)];
+};
+const textOf = (node: ReactNode): string => {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return isValidElement(node) ? textOf(((node as ReactElement).props as { children?: ReactNode }).children) : "";
+};
+const propsOf = (element: ReactElement | undefined): Record<string, unknown> => {
+  assert.ok(element, "the element is in the tree");
+  return element.props as Record<string, unknown>;
+};
+const KEEP_LABEL = "Keep running when the window is closed";
+const keepSwitch = (tree: ReactNode): ReactElement | undefined => elementsOf(tree).find((element) => element.type === Toggle && propsOf(element)["label"] === KEEP_LABEL);
+const buttonNamed = (tree: ReactNode, name: string): ReactElement | undefined => elementsOf(tree).find((element) => element.type === Button && textOf(propsOf(element)["children"] as ReactNode) === name);
 
 const switchesOf = (html: string): Array<{ label: string; checked: boolean; disabled: boolean }> =>
   [...html.matchAll(/<button[^>]*role="switch"[^>]*>/g)].map((match) => ({
@@ -202,6 +228,127 @@ describe("the switches", () => {
   });
 });
 
+describe("turning on keep running: ask first", () => {
+  // What the hook does with the controls: `state.asking` is the dialog, `state.sent` the calls that would reach the server.
+  const harness = () => {
+    const state = { asking: false, sent: [] as DesktopRequest[] };
+    const controls = () => keepRunningControls(state.asking, (asking) => void (state.asking = asking), (request) => void state.sent.push(request));
+    return { state, controls };
+  };
+  const ON: DesktopRequest = { method: "POST", path: "/desktop/standalone", body: { enable: true } };
+  const OFF: DesktopRequest = { method: "POST", path: "/desktop/standalone", body: { enable: false } };
+
+  it("flipping the switch on only opens the dialog: nothing is sent", () => {
+    const { state, controls } = harness();
+    controls().onSwitch(true);
+    assert.equal(state.asking, true);
+    assert.deepEqual(state.sent, []);
+    controls().onSwitch(true);
+    assert.deepEqual(state.sent, [], "flipping it again changes nothing");
+  });
+
+  it("confirming sends enable: true, once, and closes the dialog", () => {
+    const { state, controls } = harness();
+    controls().onSwitch(true);
+    controls().onConfirm();
+    assert.deepEqual(state.sent, [ON]);
+    assert.equal(state.asking, false);
+    controls().onConfirm();
+    assert.deepEqual(state.sent, [ON], "a second click while the dialog closes sends nothing");
+  });
+
+  it("a confirm with no dialog open sends nothing", () => {
+    const { state, controls } = harness();
+    controls().onConfirm();
+    assert.deepEqual(state.sent, []);
+  });
+
+  it("cancelling sends nothing, closes the dialog, and the switch stays off", () => {
+    const { state, controls } = harness();
+    controls().onSwitch(true);
+    const open = renderToStaticMarkup(createElement(DesktopSwitchesView, { ...SWITCHES, asking: state.asking }));
+    assert.equal(switchesOf(open)[2]?.checked, false, "the switch shows what is set up, not what was asked: it is still off while the dialog is open");
+    controls().onCancel();
+    assert.equal(state.asking, false);
+    assert.deepEqual(state.sent, []);
+    assert.equal(switchesOf(renderToStaticMarkup(createElement(DesktopSwitchesView, { ...SWITCHES, asking: state.asking })))[2]?.checked, false);
+    controls().onConfirm();
+    assert.deepEqual(state.sent, [], "and the dialog's button no longer does anything");
+  });
+
+  it("flipping the switch off acts at once, with no dialog", () => {
+    const { state, controls } = harness();
+    controls().onSwitch(false);
+    assert.deepEqual(state.sent, [OFF]);
+    assert.equal(state.asking, false);
+  });
+});
+
+describe("the confirmation dialog", () => {
+  const dialog = (over: { open?: boolean; onConfirm?: () => void; onCancel?: () => void } = {}) => KeepRunningDialog({ open: true, onConfirm: () => undefined, onCancel: () => undefined, ...over });
+
+  it("says in plain words what will be created, and how it goes away", () => {
+    const tree = dialog();
+    assert.equal(tree.type, Modal);
+    assert.equal(propsOf(tree)["title"], "Keep the Sentinel running when the window is closed?");
+    assert.equal(propsOf(tree)["description"], "This changes your Windows sign-in, so it asks first.");
+    const body = textOf(propsOf(tree)["children"] as ReactNode);
+    assert.match(body, /It creates a scheduled task named "Ancilla Sentinel", for your own Windows account only\./);
+    assert.match(body, /starts the Sentinel when you sign in, with your own rights and no administrator prompt, and Windows starts it again if it stops\./);
+    assert.match(body, /If Windows does not allow the task, it adds a start entry to your own Run list instead\./);
+    assert.match(body, /nothing restarts it there if it stops\./);
+    assert.match(body, /Turning the switch off removes the task or the entry, and so does uninstalling Ancilla\./);
+    assert.match(body, /Starting it can take up to 20 seconds\./);
+  });
+
+  it("is open when asked to be, and closed otherwise", () => {
+    assert.equal(propsOf(dialog({ open: true }))["open"], true);
+    assert.equal(propsOf(dialog({ open: false }))["open"], false);
+  });
+
+  it("has a cancel button and a confirm button, each wired to its own handler", () => {
+    const seen: string[] = [];
+    const tree = dialog({ onConfirm: () => void seen.push("confirm"), onCancel: () => void seen.push("cancel") });
+    (propsOf(buttonNamed(tree, "Cancel"))["onClick"] as () => void)();
+    assert.deepEqual(seen, ["cancel"]);
+    (propsOf(buttonNamed(tree, "Set it up and keep it running"))["onClick"] as () => void)();
+    assert.deepEqual(seen, ["cancel", "confirm"]);
+    assert.equal(elementsOf(propsOf(tree)["children"] as ReactNode).filter((element) => element.type === Button).length, 2);
+  });
+
+  it("counts Escape and a click outside the dialog as no", () => {
+    const seen: string[] = [];
+    const close = propsOf(dialog({ onConfirm: () => void seen.push("confirm"), onCancel: () => void seen.push("cancel") }))["onOpenChange"] as (open: boolean) => void;
+    close(false);
+    assert.deepEqual(seen, ["cancel"]);
+    close(true);
+    assert.deepEqual(seen, ["cancel"], "being opened is not an answer");
+  });
+});
+
+describe("both places that have the switch", () => {
+  it("show the same dialog: the view that the tab and Settings both render holds it, wired to the same handlers as the switch", () => {
+    const seen: string[] = [];
+    const view = DesktopSwitchesView({ ...SWITCHES, asking: true, onStandalone: (on) => void seen.push(`flip ${on}`), onConfirmKeep: () => void seen.push("confirm"), onCancelKeep: () => void seen.push("cancel") });
+    const dialogs = elementsOf(view).filter((element) => element.type === KeepRunningDialog);
+    assert.equal(dialogs.length, 1);
+    assert.equal(propsOf(dialogs[0])["open"], true);
+    (propsOf(dialogs[0])["onConfirm"] as () => void)();
+    (propsOf(dialogs[0])["onCancel"] as () => void)();
+    (propsOf(keepSwitch(view))["onChange"] as (on: boolean) => void)(true);
+    assert.deepEqual(seen, ["confirm", "cancel", "flip true"]);
+    assert.equal(propsOf(elementsOf(DesktopSwitchesView(SWITCHES)).find((element) => element.type === KeepRunningDialog))["open"], false, "closed until the switch asks");
+  });
+
+  it("are both built from the one view and the one hook", () => {
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "components");
+    const panel = readFileSync(join(root, "assistant", "DesktopPanel.js"), "utf8");
+    assert.equal(panel.match(/DesktopSwitchesView,\s*\{\s*\.\.\.switches\s*\}/g)?.length, 2, "the tab and the Settings wrapper render the same view");
+    assert.equal(panel.match(/KeepRunningDialog,\s*\{/g)?.length, 1, "and the dialog is made in that one view only");
+    assert.match(readFileSync(join(root, "settings", "DesktopSection.js"), "utf8"), /DesktopSwitches,/, "Settings has no switches of its own");
+  });
+});
+
 describe("what happened while the person was away", () => {
   it("shows the summary, when they came back, and a way to say it was read", () => {
     const away = finding({ kind: "away-summary", severity: "warn", title: "While you were away (47 min)", detail: "The Wi-Fi dropped twice. Ancilla reconnected it twice.", resolvedAt: 1, updatedAt: 1_000_000 });
@@ -235,12 +382,17 @@ describe("what registers something on this PC", () => {
       return statSync(path).isDirectory() ? sources(path) : name.endsWith(".js") ? [path] : [];
     });
 
-  it("is built in one place, and called from one place: the keep-running switch's handler", () => {
+  it("is built in one place, and reached from one place: the keep-running controls, wired to the switch and to the dialog", () => {
     const callers = sources(root).filter((path) => /desktopRequests\.standalone\(/.test(readFileSync(path, "utf8")));
-    assert.deepEqual(callers.map((path) => path.slice(root.length + 1).replace(/\\/g, "/")), ["components/assistant/DesktopPanel.js"]);
+    assert.deepEqual(callers.map((path) => path.slice(root.length + 1).replace(/\\/g, "/")), ["model/desktop.js"]);
+    // Twice there: off from the switch and on from the confirm button (the tests above pin which is which).
+    assert.equal(readFileSync(join(root, "model", "desktop.js"), "utf8").match(/desktopRequests\.standalone\(/g)?.length, 2);
     const panel = readFileSync(join(root, "components", "assistant", "DesktopPanel.js"), "utf8");
-    assert.equal(panel.match(/desktopRequests\.standalone\(/g)?.length, 1);
-    assert.match(panel, /onStandalone:\s*\(on\)\s*=>\s*void run\("standalone",\s*\(\)\s*=>\s*send\(call,\s*desktopRequests\.standalone\(on\)\)\)/);
+    assert.equal(panel.match(/keepRunningControls\(/g)?.length, 1);
+    assert.match(panel, /keepRunningControls\(asking,\s*setAsking,\s*\(request\)\s*=>\s*void run\("standalone",\s*\(\)\s*=>\s*send\(call,\s*request\)\)\)/);
+    assert.match(panel, /onStandalone:\s*keep\.onSwitch/);
+    assert.match(panel, /onConfirmKeep:\s*keep\.onConfirm/);
+    assert.match(panel, /onCancelKeep:\s*keep\.onCancel/);
     // Nothing reads the path as a literal elsewhere to call it by hand.
     const literal = sources(root).filter((path) => /"\/desktop\/standalone"/.test(readFileSync(path, "utf8")));
     assert.deepEqual(literal.map((path) => path.slice(root.length + 1).replace(/\\/g, "/")).sort(), ["components/assistant/DesktopPanel.js", "model/desktop.js"]);

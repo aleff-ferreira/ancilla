@@ -116,8 +116,8 @@ export interface DesktopRequest {
 /**
  * Every call the Desktop screens make that changes something, written out once so that what is sent can be checked: a switch is a
  * patch of one setting; saving the order sends the order as it was edited; approving sends the pin of the order that was shown (the
- * server refuses it if the order changed since); the standalone call registers a start at sign-in and is only ever built for the
- * switch's own click.
+ * server refuses it if the order changed since); the standalone call registers a start at sign-in and is only ever built by
+ * `keepRunningControls`: to turn it on from the confirmation dialog's button, to turn it off from the switch.
  */
 export const desktopRequests = {
   setting: (patch: Partial<DesktopSettingsView>): DesktopRequest => ({ method: "PATCH", path: "/desktop/settings", body: patch }),
@@ -154,6 +154,40 @@ export function standaloneLine(view: DesktopStandaloneView | null): string {
   const how = view.via === "run-key" ? "starts when you sign in" : "starts when you sign in, and again if it stops";
   const who = view.owner === "standalone" ? "It is running in the background now." : view.owner === "this-app" ? "It will take over when you close the window." : view.owner === "other" ? "Another Ancilla process is running it now." : "It is not running yet.";
   return `On: it ${how}. ${who}${view.stale ? " It is set up for another install of Ancilla: switch it off and on again to fix that." : ""}`;
+}
+
+export interface KeepRunningControls {
+  /** The switch was flipped. */
+  onSwitch(on: boolean): void;
+  /** The confirm button of the dialog. */
+  onConfirm(): void;
+  /** The cancel button, Escape, or a click outside the dialog. */
+  onCancel(): void;
+}
+
+/**
+ * What the "keep running when the window is closed" switch and its confirmation dialog do. Setting up a start at sign-in changes the
+ * person's Windows account, so turning the switch ON only opens the dialog (`setAsking(true)`): the call is made by the dialog's
+ * confirm button and by nothing else, and cancelling sends nothing. Turning the switch OFF only takes that start away, so it acts at
+ * once. A confirm with no dialog open (a second click while the dialog is closing) sends nothing, so one confirmation is one call.
+ */
+export function keepRunningControls(asking: boolean, setAsking: (asking: boolean) => void, send: (request: DesktopRequest) => void): KeepRunningControls {
+  return {
+    onSwitch: (on) => {
+      if (on) {
+        setAsking(true);
+        return;
+      }
+      setAsking(false);
+      send(desktopRequests.standalone(false));
+    },
+    onConfirm: () => {
+      if (!asking) return;
+      setAsking(false);
+      send(desktopRequests.standalone(true));
+    },
+    onCancel: () => setAsking(false),
+  };
 }
 
 // -------------------------------------------------------------------------------------------------- the notifications

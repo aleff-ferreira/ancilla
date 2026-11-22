@@ -1,8 +1,9 @@
 import { useCallback, useState } from "react";
 import { errorMessage } from "../../client.js";
-import { desktopRequests, digestLine, isEdited, networkChoices, standaloneLine, startingPick, switchesReads, type DesktopRequest } from "../../model/desktop.js";
+import { desktopRequests, digestLine, isEdited, keepRunningControls, networkChoices, standaloneLine, startingPick, switchesReads, type DesktopRequest } from "../../model/desktop.js";
 import type { DesktopDigestView, DesktopFindingView, DesktopOrderView, DesktopProfilesView, DesktopSettingsReply, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "../../types.js";
 import { Row, Section } from "../settings/SettingsPage.js";
+import { Modal } from "../ui/overlays.js";
 import { Button, Spinner, Toggle } from "../ui/primitives.js";
 import { ago, useAssistantCall, useAssistantData } from "./api.js";
 import { OrderCardView, type OrderBusy } from "./OrderCard.js";
@@ -28,12 +29,21 @@ export interface SwitchesProps {
   standalone: DesktopStandaloneView | null;
   busy: SwitchBusy;
   error: string | null;
+  /** The confirmation dialog of the "keep running" switch is open. */
+  asking: boolean;
   onWatch(on: boolean): void;
   onAct(on: boolean): void;
+  /** The "keep running" switch was flipped: on only opens the dialog, off acts at once. */
   onStandalone(on: boolean): void;
+  onConfirmKeep(): void;
+  onCancelKeep(): void;
 }
 
-/** Watch, Act and "keep running when the window is closed". The last one registers a start at sign-in, so it is sent only from the person's own click. */
+/**
+ * Watch, Act and "keep running when the window is closed". The last one sets up a start at sign-in, so turning it on opens a
+ * dialog that says what will be created, and only that dialog's confirm button sets it up. The tab and the Settings page both
+ * render this view, so they show the same dialog.
+ */
 export function DesktopSwitchesView(props: SwitchesProps) {
   const off = !props.supported;
   const busy = props.busy !== null;
@@ -73,7 +83,43 @@ export function DesktopSwitchesView(props: SwitchesProps) {
           </div>
         ) : null}
       </Section>
+      <KeepRunningDialog open={props.asking} onConfirm={props.onConfirmKeep} onCancel={props.onCancelKeep} />
     </>
+  );
+}
+
+/**
+ * What the person is asked before the Sentinel is set to start at sign-in: what will be created on their Windows account, in plain
+ * words, and how it is taken away. The switch only opens this. The confirm button is the one thing that sets it up; the cancel
+ * button, Escape and a click outside all mean no, and send nothing.
+ */
+export function KeepRunningDialog(props: { open: boolean; onConfirm(): void; onCancel(): void }) {
+  return (
+    <Modal
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!open) props.onCancel();
+      }}
+      title="Keep the Sentinel running when the window is closed?"
+      description="This changes your Windows sign-in, so it asks first."
+    >
+      <ul className="mt-3 list-disc space-y-1.5 pl-5 text-sm text-muted">
+        <li>
+          It creates a scheduled task named &quot;Ancilla Sentinel&quot;, for your own Windows account only. The task starts the Sentinel when you sign in, with your own rights and no administrator prompt, and Windows starts it again if it stops.
+        </li>
+        <li>If Windows does not allow the task, it adds a start entry to your own Run list instead. That starts the Sentinel at sign-in too, but nothing restarts it there if it stops.</li>
+        <li>Turning the switch off removes the task or the entry, and so does uninstalling Ancilla.</li>
+        <li>What runs is the same plain-rules Sentinel as in this window, in a small process of its own. It has no AI in it. Starting it can take up to 20 seconds.</li>
+      </ul>
+      <div className="mt-5 flex justify-end gap-2">
+        <Button variant="ghost" onClick={props.onCancel}>
+          Cancel
+        </Button>
+        <Button variant="accent" onClick={props.onConfirm}>
+          Set it up and keep it running
+        </Button>
+      </div>
+    </Modal>
   );
 }
 
@@ -90,6 +136,7 @@ export function useDesktopSwitches(bump: number, changed: () => void, light = fa
   const standalone = useAssistantData<{ standalone: DesktopStandaloneView }>("/desktop/standalone", bump);
   const [busy, setBusy] = useState<SwitchBusy>(null);
   const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
   const run = useCallback(
     async (which: Exclude<SwitchBusy, null>, work: () => Promise<unknown>): Promise<void> => {
       setBusy(which);
@@ -112,16 +159,21 @@ export function useDesktopSwitches(bump: number, changed: () => void, light = fa
     : full.data
       ? { supported: full.data.supported, settings: full.data.settings, watching: full.data.watching, collectorError: full.data.collector.state === "failed" ? full.data.collector.lastError : null }
       : null;
+  // The one call that registers something on this PC: only the confirm button of the dialog sends it (turning the switch off sends
+  // the call that removes it). It can take up to 20 s, which the switch shows as progress.
+  const keep = keepRunningControls(asking, setAsking, (request) => void run("standalone", () => send(call, request)));
   const props: SwitchesProps | null = basis
     ? {
         ...basis,
         standalone: standalone.data?.standalone ?? null,
         busy,
         error,
+        asking,
         onWatch: (on) => void run("watch", () => send(call, desktopRequests.setting({ watch: on }))),
         onAct: (on) => void run("act", () => send(call, desktopRequests.setting({ act: on }))),
-        // The one call that registers something on this PC: only the person's click on this switch reaches it. It can take up to 20 s.
-        onStandalone: (on) => void run("standalone", () => send(call, desktopRequests.standalone(on))),
+        onStandalone: keep.onSwitch,
+        onConfirmKeep: keep.onConfirm,
+        onCancelKeep: keep.onCancel,
       }
     : null;
   return { status: light ? null : full.data, standalone: standalone.data?.standalone ?? null, props, loadError: light ? saved.error : full.error };

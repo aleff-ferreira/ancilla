@@ -4,8 +4,8 @@ Status: preview, Windows only, off until you switch it on. This is Desktop mode 
 records about Wi-Fi and power, judges it with fixed rules, and keeps a history and an audit, one standing order that keeps
 Wi-Fi connected by itself once you have approved it (see "The order"), a way to keep all of that running when the Ancilla window
 is closed (see "Keeping it running when the window is closed"), and a note of what happened while you were away (see "Away").
-The approval card and the settings screens are not built yet, so the order is approved, and the background Sentinel is switched
-on, through the routes below. There is no model in it.
+The screens (see "The screens") approve the order and switch the background Sentinel on, through the routes below. There is no
+model in it.
 
 ## What it reads, and what it never does
 
@@ -71,9 +71,10 @@ before) and stops when asked. A standalone process that finds the app's Sentinel
 app letting go: that is how the order carries on after the window closes. A process that finds its lock taken over (the machine
 slept longer than the lock allows) stops acting at once and waits.
 
-It starts at sign-in only if **you** switch it on (the **Keep running when the window is closed** switch, which sends
-`POST /api/assistant/desktop/standalone` with `{"enable": true}` and nothing else does). That registers, for your own account and
-with your own rights, with no administrator prompt:
+It starts at sign-in only if **you** switch it on and confirm (the **Keep running when the window is closed** switch opens a
+dialog that says what will be created, and only the dialog's confirm button sends `POST /api/assistant/desktop/standalone` with
+`{"enable": true}`; nothing else does). That registers, for your own account and with your own rights, with no administrator
+prompt:
 
 - a **scheduled task** named "Ancilla Sentinel": at your sign-in, no time limit, not stopped on battery, one instance at a time,
   restarted by Windows after a failure (every minute, up to 999 times) and started again every 5 minutes if it is not running. It
@@ -191,11 +192,18 @@ Everything starts off, and the screens say so. They are in two places that read 
 the Assistant page, and a **Desktop mode** section of Settings that holds only the three switches.
 
 **The switches.** *Watch the Wi-Fi* (the Sentinel reads the Windows log), *Let the approved order act* (Act: the order may run by
-itself), and *Keep running when the window is closed* (registers the start at sign-in, see above). The last is sent only from a
-click on its own switch (a test reads the compiled screens and fails if anything else builds that call); starting the background
-Sentinel can take up to 20 seconds, so the switch shows progress and the request is not cut off at 10 seconds, and a refusal (not
-Windows, no bundle in this install, another process holds the Sentinel, it did not start in time) is shown in the server's own
-words. On a computer that is not Windows every switch is off and says why.
+itself), and *Keep running when the window is closed* (registers the start at sign-in, see above). The last one takes two steps,
+because it changes your Windows sign-in. Turning it on only opens a dialog, the same one in the tab and in Settings, that says in
+plain words what will be created: a scheduled task named "Ancilla Sentinel" for your own account, which starts the Sentinel at
+sign-in with your own rights and no administrator prompt, and which Windows starts again if it stops; your own Run list instead,
+if Windows refuses the task (nothing restarts it there); and that turning the switch off, or uninstalling Ancilla, removes it.
+Only the dialog's confirm button sends the call, once. Cancel, Escape and a click outside the dialog send nothing and leave the
+switch off (the switch shows what is set up, not what was asked). Turning the switch off only takes the start away, so it acts at
+once, with no dialog. The decision is a plain function (`keepRunningControls` in `packages/ui/src/model/desktop.ts`), and a test
+reads the compiled screens and fails if anything else builds the call. After the confirmation, starting the background Sentinel
+can take up to 20 seconds, so the switch shows progress and the request is not cut off at 10 seconds, and a refusal (not Windows,
+no bundle in this install, another process holds the Sentinel, it did not start in time) is shown in the server's own words. On a
+computer that is not Windows every switch is off and says why.
 
 **Looking starts nothing.** Any request to the Sentinel except `GET /settings` makes the server open its history, take the lock
 and start its heartbeat, on every platform. So the app, at start and whenever the stream comes back, and the Settings section ask
@@ -288,6 +296,16 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   switch, the dry-run default, the profile filter, a boot read that does not ask whether Watch is on, a digest asked for after Watch
   was switched off, a host that starts the Sentinel to answer the saved settings, a Settings section that reads the status), each
   made a test fail.
+- The confirmation of the keep-running switch: 11 more tests (a flip only opens the dialog and sends nothing; the confirm sends
+  `enable: true` once, and a second click while the dialog closes sends nothing; Cancel, Escape and a click outside send nothing
+  and the switch stays off; flipping off acts at once; the dialog's words; the tab and Settings render the one view that holds
+  it), and 27 deliberate breaks of the compiled code (a flip that sends, a confirm that sends nothing, `enable: false` or twice, a
+  cancel that sends, an Escape that registers, buttons wired to each other, a dialog that is always open or missing from one
+  place, the words about the task name, the restart, the Run list and the uninstall), each made a test fail. In the web demo, with
+  its fake client and nothing registered, a headless browser flipped the switch: the dialog opened and the switch stayed off;
+  2.6 s after Cancel, and after Escape, the switch was still off with no progress shown (a stray call would have turned it on after
+  1.5 s); a confirm closed the dialog, showed the progress line and 2.8 s later the switch was on; flipping it off showed progress
+  at once with no dialog. The same dialog opened from the Settings section.
 
 ## Limits
 
@@ -305,10 +323,10 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   before it can hide itself. Not observed: the live check started the task by hand, not at a sign-in.
 - The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
   a PC that is asleep.
-- Not run on the real PC: the Settings switch itself (the live registration above was run by a script, not from a click on the
-  switch), and whether a critical notice stays on screen in the desktop shell (the notification plugin it uses takes no "stay"
-  flag; a browser does). The screens were checked in the web demo, where the routes are answered from made-up networks, and by
-  tests.
+- Not run on the real PC: the Settings switch itself and its confirmation dialog (the live registration above was run by a
+  script, not from a click on the switch), and whether a critical notice stays on screen in the desktop shell (the notification
+  plugin it uses takes no "stay" flag; a browser does). The screens were checked in the web demo, where the routes are answered
+  from made-up networks, and by tests.
 - The notices come from the open window: with it closed the order still acts, and the summary and findings wait on the Desktop tab.
 - The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.
 - The reconnect for a missing internet was not run live: a half-dead link cannot be made without changing a firewall or network
