@@ -1,15 +1,15 @@
 import { errorKind, errorMessage, noAnswer, type AncillaClient } from "../client.js";
 import type {
   ApprovalMode, ApprovalRequest, AssistantEventView, AssistantStatusView, AssistantWaitingView,
-  DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
-  AttachmentView, GoalAction, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
+  CloudRootEntry, DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
+  AttachmentView, GitHubRepoList, GoalAction, GoogleDriveFolderList, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
   ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, ProjectView,
   ProviderAccountView, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
   ResearchRunView, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
   UserInputRequest, ViewEvent, WorkflowAction,
 } from "../types.js";
 import { digestLine, nextDigestAt, routeDesktop } from "./desktop.js";
-import { describeTool, modelDisplayName } from "./format.js";
+import { basename, describeTool, modelDisplayName } from "./format.js";
 import { canStopAgent, pendingKey, researchRunIdOf, turnIdOf, runLive, crewBusy, crewView, type AgentVM } from "./crew.js";
 import { fileKey, fileTarget, type LineRange } from "./files.js";
 import { goalPrompt } from "./goal.js";
@@ -28,9 +28,9 @@ import { addEcho, applyEvents, emptyFold, foldFromLoad, promptIds, promptLanded,
 import {
   FILES_WIDTH_MAX, FILES_WIDTH_MIN, CREW_WIDTH_MAX, CREW_WIDTH_MIN, Store, ZOOM_MAX, ZOOM_MIN,
   ZOOM_STEPS, defaultModelForScope, defaultPrefs, emptyCrewPanel, initialState, patchDefaultModelForScope,
-  revivePrefs, type AppState, type CodeTheme, type ComposerPicker, type FilePanel, type GroupBy,
-  type Prefs, type Route, type SidePanel, type SkillsState, type CrewFilter, type CrewPanelState,
-  type ThemePref, type ThreadState, type Toast,
+  revivePrefs, type AddProjectOpenState, type AppState, type ArchivedThreadsOpenState, type CodeTheme,
+  type ComposerPicker, type FilePanel, type GroupBy, type Prefs, type Route, type SidePanel, type SkillsState,
+  type CrewFilter, type CrewPanelState, type ThemePref, type ThreadState, type Toast,
 } from "./store.js";
 import { NotificationManager, type NotifyEvent, type Notifier } from "./notify.js";
 import { wantAssistantTab } from "./wantedTab.js";
@@ -4540,16 +4540,282 @@ if (updated) {
     });
   }
 
-  private async unarchive(session: SessionSummary): Promise<void> {
-    try { const restored = await this.client.updateSession(session.sessionId, { archived: false });
-      
-this.upsertSession(restored ?? { ...session, archived: false });
+  async unarchive(sessionOrId: SessionSummary | string): Promise<boolean> {
+    const targetId = typeof sessionOrId === "string" ? sessionOrId : sessionOrId.sessionId;
+    const fallbackSummary = typeof sessionOrId === "string" ? null : sessionOrId;
+    try {
+      const restored = await this.client.updateSession(targetId, { archived: false });
+      const resolved = restored ?? (fallbackSummary ? { ...fallbackSummary, archived: false } : null);
+      if (resolved) {
+        this.upsertSession(resolved);
+      }
+      await this.refresh();
+      return true;
     } catch (err) {
       this.toast("error", "Could not restore the thread", errorMessage(err));
+      return false;
+    }
+  }
+
+  async listArchivedSessions(): Promise<SessionSummary[]> {
+    const all = await this.client.listSessions({ archived: true });
+    return all.filter((s) => s.archived && s.origin !== "research-worker");
+  }
+
+  async renameArchivedSession(sessionId: string, title: string): Promise<SessionSummary | null> {
+    const sanitized = title.trim();
+    if (!sanitized) return null;
+    try {
+      return await this.client.updateSession(sessionId, { title: sanitized });
+    } catch (err) {
+      this.toast("error", "Could not rename the thread", errorMessage(err));
+      return null;
+    }
+  }
+
+  async deleteSessionPermanently(sessionId: string): Promise<boolean> {
+    if (!this.client.deleteSession) {
+      this.toast("error", "Could not delete the thread", "This server does not support permanent thread deletion.");
+      return false;
+    }
+    try {
+      await this.client.deleteSession(sessionId);
+      this.update((st) => {
+        if (!st.sessions[sessionId]) return st;
+        const nextSessions = { ...st.sessions };
+        delete nextSessions[sessionId];
+        return { ...st, sessions: nextSessions };
+      });
+      this.forget(sessionId);
+      if (this.state.route.kind === "thread" && this.state.route.sessionId === sessionId) {
+        this.navigate({ kind: "home" });
+      }
+      this.toast("info", "Thread deleted permanently");
+      return true;
+    } catch (err) {
+      this.toast("error", "Could not delete the thread", errorMessage(err));
+      return false;
+    }
+  }
+
+  async moveSession(sessionId: string, targetCwd: string, options: { create?: boolean } = {}): Promise<boolean> {
+    const destCwd = targetCwd.trim();
+    const existing = this.state.sessions[sessionId];
+    if (!destCwd || !existing) return false;
+    if (existing.cwd === destCwd && !options.create) {
+      this.setAddProjectOpen(false);
+      return true;
+    }
+    const existingThread = this.state.threads[sessionId];
+    if (this.mayBeBusy(sessionId, existingThread) || existingThread?.researchRuns.some(researchLive)) {
+      this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
+      return false;
+    }
+
+    const busyKey = `moveSession:${sessionId}`;
+    if (this.state.busy[busyKey]) return false;
+    this.setBusy(busyKey, true);
+
+    const knownProject = projectForCwd(this.state.projects, destCwd);
+    if (knownProject) {
+      this.upsertSession({ ...existing, cwd: destCwd });
+    }
+
+    try {
+      const updated = await this.client.updateSession(sessionId, {
+        cwd: destCwd,
+        ...(options.create ? { create: true } : {}),
+      });
+      await this.refresh();
+      if (updated) {
+        this.upsertSession(updated);
+      }
+      this.setAddProjectOpen(false);
+      this.toast("info", `Moved thread to ${basename(updated?.cwd ?? destCwd)}`, existing.title);
+      return true;
+    } catch (err) {
+      this.upsertSession(existing);
+      this.toast("error", "Could not move the thread", errorMessage(err));
+      return false;
+    } finally {
+      this.setBusy(busyKey, false);
+    }
+  }
+
+  async archiveSettledThreads(projectCwd: string): Promise<number> {
+    const proj = this.state.projects.find((p) => p.cwd === projectCwd) ?? projectForCwd(this.state.projects, projectCwd);
+    const folderSet = new Set(proj ? proj.folders.map((f) => f.cwd) : [projectCwd]);
+    const settledSessions = Object.values(this.state.sessions).filter(
+      (s) =>
+        folderSet.has(s.cwd) &&
+        s.settled &&
+        !this.mayBeBusy(s.sessionId, this.state.threads[s.sessionId]) &&
+        !this.state.threads[s.sessionId]?.researchRuns.some(researchLive),
+    );
+    if (settledSessions.length === 0 && !this.client.archiveSettledSessions) {
+      return 0;
+    }
+
+    try {
+      let count = 0;
+      if (this.client.archiveSettledSessions) {
+        const res = await this.client.archiveSettledSessions(projectCwd);
+        count = res.archivedCount;
+      } else {
+        await Promise.all(
+          settledSessions.map((s) => this.client.updateSession(s.sessionId, { archived: true })),
+        );
+        count = settledSessions.length;
+      }
+
+      if (count > 0) {
+        const settledIds = new Set(settledSessions.map((s) => s.sessionId));
+        for (const id of settledIds) {
+          this.forget(id);
+        }
+        await this.refresh();
+        const activeRoute = this.state.route;
+        if (
+          activeRoute.kind === "thread" &&
+          (settledIds.has(activeRoute.sessionId) || !this.state.sessions[activeRoute.sessionId])
+        ) {
+          this.navigate({ kind: "new", cwd: projectCwd });
+        }
+        this.toast(
+          "info",
+          `Archived ${count} settled thread${count === 1 ? "" : "s"}`,
+          proj?.displayName,
+          {
+            label: "Archived threads",
+            run: () => this.setArchivedThreadsOpen({ projectCwd }),
+          },
+        );
+      }
+      return count;
+    } catch (err) {
+      this.toast("error", "Could not archive settled threads", errorMessage(err));
+      return 0;
     }
   }
 
   listDirectory(path: string): Promise<import("../types.js").DirectoryListing> { return this.client.listDirectory(path); }
+
+  async listCloudRoots(): Promise<CloudRootEntry[]> {
+    if (!this.client.listCloudRoots) return [];
+    try {
+      return await this.client.listCloudRoots();
+    } catch {
+      return [];
+    }
+  }
+
+  async listGoogleDriveFolders(opts?: { parentId?: string; q?: string }): Promise<GoogleDriveFolderList> {
+    if (!this.client.listGoogleDriveFolders) {
+      return { connected: false, folders: [], error: null };
+    }
+    return this.client.listGoogleDriveFolders(opts);
+  }
+
+  async syncGoogleDriveFolder(input: {
+    folderIdOrUrl: string;
+    destinationPath?: string;
+    attachToCwd?: string;
+    repointCwd?: string;
+    moveSessionId?: string;
+  }): Promise<boolean> {
+    if (!this.client.syncGoogleDriveFolder) {
+      this.toast("error", "Google Drive sync is unavailable", "Update the Ancilla server to sync Google Drive folders.");
+      return false;
+    }
+    if (input.moveSessionId) {
+      const targetSess = this.state.sessions[input.moveSessionId];
+      const targetThread = this.state.threads[input.moveSessionId];
+      if (!targetSess) return false;
+      if (this.mayBeBusy(input.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive)) {
+        this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
+        return false;
+      }
+    }
+    if (this.state.busy["syncCloudFolder"]) return false;
+    this.setBusy("syncCloudFolder", true);
+    try {
+      const { moveSessionId, ...syncPayload } = input;
+      const outcome = await this.client.syncGoogleDriveFolder(syncPayload);
+      if (moveSessionId) {
+        const moved = await this.client.updateSession(moveSessionId, { cwd: outcome.cwd });
+        if (moved) {
+          this.upsertSession(moved);
+        }
+      }
+      if (input.repointCwd && this.state.prefs.lastProject === input.repointCwd) {
+        this.setPrefs({ lastProject: outcome.cwd });
+      }
+      await this.refresh();
+      this.setAddProjectOpen(false);
+      const countText = `${outcome.syncedFiles} file${outcome.syncedFiles === 1 ? "" : "s"} synced`;
+      this.toast(
+        "success",
+        moveSessionId
+          ? `Synced & moved thread to ${basename(outcome.cwd)}`
+          : input.repointCwd
+            ? "Folder updated from Google Drive"
+            : input.attachToCwd
+              ? "Google Drive folder added"
+              : "Google Drive project synced",
+        outcome.warning ? `${countText}. ${outcome.warning}` : `${countText} to ${outcome.cwd}`,
+      );
+      if (!input.attachToCwd && !input.repointCwd && !moveSessionId) {
+        this.newThread(outcome.cwd);
+      }
+      return true;
+    } catch (err) {
+      this.toast("error", "Could not sync Google Drive folder", errorMessage(err));
+      return false;
+    } finally {
+      this.setBusy("syncCloudFolder", false);
+    }
+  }
+
+  async resyncGoogleDriveFolder(cwd: string): Promise<boolean> {
+    if (!this.client.resyncGoogleDriveFolder) return false;
+    const busyKey = `resyncCloud:${cwd}`;
+    if (this.state.busy[busyKey]) return false;
+    this.setBusy(busyKey, true);
+    try {
+      const outcome = await this.client.resyncGoogleDriveFolder(cwd);
+      await this.refresh();
+      this.toast(
+        "success",
+        "Synced from Google Drive",
+        outcome.warning
+          ? `${outcome.syncedFiles} files synced. ${outcome.warning}`
+          : `${outcome.syncedFiles} file${outcome.syncedFiles === 1 ? "" : "s"} up to date.`,
+      );
+      return true;
+    } catch (err) {
+      this.toast("error", "Could not sync from Google Drive", errorMessage(err));
+      return false;
+    } finally {
+      this.setBusy(busyKey, false);
+    }
+  }
+
+  async listGitHubRepos(q?: string): Promise<GitHubRepoList> {
+    if (!this.client.listGitHubRepos) {
+      return { connected: false, repos: [] };
+    }
+    try {
+      return await this.client.listGitHubRepos(q);
+    } catch (err) {
+      return { connected: false, repos: [], error: errorMessage(err) };
+    }
+  }
+
+  openConnectors(): void {
+    this.setAddProjectOpen(false);
+    wantAssistantTab("connectors");
+    this.navigate({ kind: "assistant" });
+  }
 
   async revealPath(path: string): Promise<void> { try { await this.client.revealPath(path);
      } catch (err) {
@@ -4557,18 +4823,57 @@ this.upsertSession(restored ?? { ...session, archived: false });
     }
   }
 
-  async cloneProject(url: string, path: string): Promise<boolean> {
+  async cloneProject(
+    url: string,
+    path: string,
+    options: { attachToCwd?: string; repointCwd?: string; moveSessionId?: string } = {},
+  ): Promise<boolean> {
+    if (options.moveSessionId) {
+      const targetSess = this.state.sessions[options.moveSessionId];
+      const targetThread = this.state.threads[options.moveSessionId];
+      if (!targetSess) return false;
+      if (this.mayBeBusy(options.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive)) {
+        this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
+        return false;
+      }
+    }
     if (this.state.busy["cloneProject"]) return false;
     this.setBusy("cloneProject", true);
 
-    try { const cloneResult = await this.client.cloneProject(url, path);
-      
-await this.refresh();
+    try {
+      const { moveSessionId, ...cloneOpts } = options;
+      const hasExtraOpts = Boolean(cloneOpts.attachToCwd || cloneOpts.repointCwd);
+      const cloneResult = hasExtraOpts
+        ? await this.client.cloneProject(url, path, cloneOpts)
+        : await this.client.cloneProject(url, path);
+
+      if (moveSessionId) {
+        const moved = await this.client.updateSession(moveSessionId, { cwd: cloneResult.cwd });
+        if (moved) {
+          this.upsertSession(moved);
+        }
+      }
+      if (options.repointCwd && this.state.prefs.lastProject === options.repointCwd) {
+        this.setPrefs({ lastProject: cloneResult.cwd });
+      }
+      await this.refresh();
       this.setAddProjectOpen(false);
 
       const msgDetail = cloneResult.warning ? `Muse could not list its threads yet: ${cloneResult.warning}` : cloneResult.cwd;
-      this.toast("info", "Repository cloned", msgDetail);
-      this.newThread(cloneResult.cwd);
+      this.toast(
+        "info",
+        moveSessionId
+          ? `Repository cloned & thread moved to ${basename(cloneResult.cwd)}`
+          : options.repointCwd
+            ? "Repository cloned & folder updated"
+            : options.attachToCwd
+              ? "Repository cloned to project"
+              : "Repository cloned",
+        msgDetail,
+      );
+      if (!options.attachToCwd && !options.repointCwd && !moveSessionId) {
+        this.newThread(cloneResult.cwd);
+      }
       return true;
     } catch (cloneErr) {
       this.toast("error", "Could not clone the repository", errorMessage(cloneErr)); return false;
@@ -4678,14 +4983,17 @@ this.toast("info", `Removed ${targetProject.displayName} from the sidebar`, "Its
     }
   }
 
-  async addProjectFolder(cwd: string, path: string): Promise<boolean> {
+  async addProjectFolder(cwd: string, path: string, options: { create?: boolean } = {}): Promise<boolean> {
     const folderPath = path.trim();
     if (!folderPath || this.state.busy["addProject"]) return false;
     this.setBusy("addProject", true);
 
-    try { const addedData = await this.client.addProjectFolder(cwd, folderPath);
-      
-this.update((st) => ({
+    try {
+      const addedData = options.create
+        ? await this.client.addProjectFolder(cwd, folderPath, options)
+        : await this.client.addProjectFolder(cwd, folderPath);
+
+      this.update((st) => ({
         ...st,
         projects: st.projects.map((p) => (p.cwd === cwd ? addedData.project : p)),
       }));
@@ -4699,6 +5007,114 @@ this.update((st) => ({
     } catch (err) {
       this.toast("error", "Could not add that folder", errorMessage(err)); return false;
     } finally { this.setBusy("addProject", false); }
+  }
+
+  async renameProject(cwd: string, displayName: string | null): Promise<boolean> {
+    if (!this.client.renameProject) return false;
+    const trimmed = displayName === null ? null : displayName.trim();
+    const nextLabel = trimmed && trimmed.length > 0 ? trimmed.slice(0, 120) : null;
+    const previousProjects = this.state.projects;
+
+    const existingProject = previousProjects.find((p) => p.cwd === cwd);
+    const existingFolder = previousProjects.flatMap((p) => p.folders).find((f) => f.cwd === cwd);
+    if (nextLabel !== null && (existingProject?.displayName === nextLabel || existingFolder?.displayName === nextLabel)) {
+      return true;
+    }
+    if (nextLabel === null && !existingProject?.customName && !existingFolder?.customName) {
+      return true;
+    }
+
+    const optimisticLabel = nextLabel ?? basename(cwd);
+    this.update((st) => ({
+      ...st,
+      projects: st.projects.map((proj) => ({
+        ...proj,
+        ...(proj.cwd === cwd
+          ? { displayName: optimisticLabel, customName: nextLabel !== null ? true : undefined }
+          : {}),
+        folders: proj.folders.map((f) =>
+          f.cwd === cwd
+            ? { ...f, displayName: optimisticLabel, customName: nextLabel !== null ? true : undefined }
+            : f,
+        ),
+      })),
+    }));
+
+    try {
+      const updated = await this.client.renameProject(cwd, nextLabel);
+      this.update((st) => ({
+        ...st,
+        projects: st.projects.map((p) => (p.cwd === updated.cwd ? updated : p)),
+      }));
+      return true;
+    } catch (err) {
+      this.update((st) => ({ ...st, projects: previousProjects }));
+      this.toast("error", "Could not rename the folder", errorMessage(err));
+      return false;
+    }
+  }
+
+  async repointProjectFolder(
+    oldCwd: string,
+    newPath: string,
+    options: { create?: boolean } = {},
+  ): Promise<boolean> {
+    const cleanNewPath = newPath.trim();
+    if (!cleanNewPath || !this.client.repointProjectFolder || this.state.busy["addProject"]) {
+      return false;
+    }
+    this.setBusy("addProject", true);
+    try {
+      const outcome = await this.client.repointProjectFolder(oldCwd, cleanNewPath, options);
+      if (this.state.prefs.lastProject === oldCwd) {
+        this.setPrefs({ lastProject: outcome.newCwd });
+      }
+      const collapsed = this.state.prefs.collapsedProjects;
+      if (collapsed.includes(oldCwd)) {
+        this.setPrefs({ collapsedProjects: collapsed.map((c) => (c === oldCwd ? outcome.newCwd : c)) });
+      }
+      if (this.state.route.kind === "new" && this.state.route.cwd === oldCwd) {
+        this.navigate({ kind: "new", cwd: outcome.newCwd });
+      }
+      this.setAddProjectOpen(false);
+      await this.refresh();
+      this.toast(
+        "info",
+        "Folder path updated",
+        outcome.warning ? `Muse could not list its threads yet: ${outcome.warning}` : outcome.newCwd,
+      );
+      return true;
+    } catch (err) {
+      this.toast("error", "Could not change that folder path", errorMessage(err));
+      return false;
+    } finally {
+      this.setBusy("addProject", false);
+    }
+  }
+
+  async promoteProjectFolder(projectCwd: string, folderCwd: string): Promise<boolean> {
+    if (!this.client.promoteProjectFolder) return false;
+    try {
+      const updated = await this.client.promoteProjectFolder(projectCwd, folderCwd);
+      if (this.state.prefs.lastProject === projectCwd) {
+        this.setPrefs({ lastProject: updated.cwd });
+      }
+      const collapsed = this.state.prefs.collapsedProjects;
+      if (collapsed.includes(projectCwd)) {
+        this.setPrefs({ collapsedProjects: collapsed.map((c) => (c === projectCwd ? updated.cwd : c)) });
+      }
+      const shelves = this.state.prefs.openShelves;
+      const oldShelf = `project:${projectCwd}`;
+      if (shelves.includes(oldShelf)) {
+        this.setPrefs({ openShelves: shelves.map((s) => (s === oldShelf ? `project:${updated.cwd}` : s)) });
+      }
+      await this.refresh();
+      this.toast("info", `${basename(updated.cwd)} is now the main folder`, updated.displayName);
+      return true;
+    } catch (err) {
+      this.toast("error", "Could not change the main folder", errorMessage(err));
+      return false;
+    }
   }
 
   async removeProjectFolder(cwd: string, path: string): Promise<void> {
@@ -5936,7 +6352,15 @@ this.update((st) => {
 
   setPaletteOpen(open: boolean): void { this.update((st) => (st.paletteOpen === open ? st : { ...st, paletteOpen: open })); }
 
-  setAddProjectOpen(open: boolean | { folderFor: string }): void { this.update((st) => (st.addProjectOpen === open ? st : { ...st, addProjectOpen: open })); }
+  setAddProjectOpen(open: AddProjectOpenState): void { this.update((st) => (st.addProjectOpen === open ? st : { ...st, addProjectOpen: open })); }
+
+  setArchivedThreadsOpen(open: ArchivedThreadsOpenState): void {
+    this.update((st) => (st.archivedThreadsOpen === open ? st : { ...st, archivedThreadsOpen: open }));
+  }
+
+  setRenamingSessionId(sessionId: string | null): void {
+    this.update((st) => ((st.renamingSessionId ?? null) === sessionId ? st : { ...st, renamingSessionId: sessionId }));
+  }
 
   setWhatsNewOpen(open: boolean): void { this.update((st) => (st.whatsNewOpen === open ? st : { ...st, whatsNewOpen: open })); }
 

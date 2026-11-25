@@ -1259,6 +1259,12 @@ export class CanonicalSessionRuntime implements CommandConnection {
           const mode = asRecord(snap["approvalMode"])?.["mode"];
           if (isApprovalMode(mode)) session.approvalMode = mode;
         }
+      }
+      if (ev.method === "session/workspaceChanged") {
+        const nextRoot = str(ev.params["workspaceRoot"]);
+        if (nextRoot) {
+          session.workspaceRoot = nextRoot;
+        }
       } else if (ev.method === "session/modelChanged") {
         session.modelId = str(ev.params["modelId"]) ?? session.modelId;
       } else if (ev.method === "session/approvalModeChanged") {

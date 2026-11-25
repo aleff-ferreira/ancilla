@@ -14,13 +14,14 @@ function GitBranchHeaderChip({ branch }: { branch: string | null }) {
   );
 }
 
-import { ArchiveIcon, ArrowsInIcon, CodeIcon, CopyIcon, DotsThreeIcon, FolderIcon, FolderOpenIcon, GitBranchIcon, GlobeIcon, LockIcon, NotePencilIcon, PencilSimpleIcon, ShieldSlashIcon, SquareHalfBottomIcon, SquareIcon, TreeStructureIcon } from "../ui/icons.js";
+import { ArchiveIcon, ArrowUUpLeftIcon, ArrowsInIcon, CheckIcon, CodeIcon, CopyIcon, DotsThreeIcon, FolderIcon, FolderOpenIcon, FolderPlusIcon, GitBranchIcon, GitForkIcon, GlobeIcon, LockIcon, NotePencilIcon, PencilSimpleIcon, ShieldSlashIcon, SquareHalfBottomIcon, SquareIcon, TreeStructureIcon } from "../ui/icons.js";
 import { AnimatePresence, motion } from "motion/react";
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { CaptionSpacer, useOverlayDragProps } from "../../app/frame.js";
-import { basename } from "../../model/format.js";
+import { basename, shortenPath } from "../../model/format.js";
 import { goalView } from "../../model/goal.js";
+import { projectForCwd } from "../../model/status.js";
 import { taskPlanItems, taskPlanView } from "../../model/taskPlan.js";
 import { agentFeedRecovered, agentNumbers, markAgentFeed, type AgentFeedMark } from "../../model/agents.js";
 import { runLive, crewBusy, crewTurnKey, crewView, type CrewVM } from "../../model/crew.js";
@@ -31,13 +32,13 @@ import { Composer, ComposerFooter } from "../composer/Composer.js";
 import { TelemetryPills } from "../composer/TelemetryPills.js";
 import { ApprovalPanel, PlanPanel, QuestionPanel, QueuedList, ReadOnlyNotice, StalledNotice } from "../requests/Requests.js";
 import { GoalPanel } from "./GoalPanel.js";
-import { revealLabel } from "../sidebar/Sidebar.js";
+import { ThreadMoveSubmenu, revealLabel } from "../sidebar/Sidebar.js";
 import { NeedsYouChip, CrewStatus, CrewToggle, focusRequestPanel, headerRun, staleAge, useLanded } from "../crew/HeaderChips.js";
 import { CrewDockCard, primaryRun } from "../crew/CrewCard.js";
 import { ThreadPresence } from "../assistant/companion/ThreadPresence.js";
 import { planPlace } from "../../model/runCard.js";
 import { CrewPanel } from "../crew/CrewPanel.js";
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Tip } from "../ui/overlays.js";
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuOption, MenuRadioGroup, MenuSeparator, MenuTrigger, Tip } from "../ui/overlays.js";
 import { IconButton, MOD } from "../ui/primitives.js";
 import { FilesPanel } from "../files/FilesPanel.js";
 import { BrowserPanel } from "../browser/BrowserPanel.js";
@@ -154,33 +155,155 @@ export function ThreadView(props: { sessionId: string }) {
 
 function TitleField(props: { initial: string; onDone: (value: string | null) => void }) {
   const [val, setVal] = useState(props.initial);
-  const handleKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") props.onDone(val.trim() || null);
-    else if (e.key === "Escape") props.onDone(null);
+  const finishedRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const finish = (nextValue: string | null) => {
+    if (!finishedRef.current) {
+      finishedRef.current = true;
+      props.onDone(nextValue);
+    }
   };
 
-  return ( <input
+  const handleKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(val.trim() || null);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(null);
+    }
+  };
+
+  return (
+    <input
+      ref={inputRef}
       autoFocus
       type="text"
       value={val}
+      onFocus={(e) => e.currentTarget.select()}
       onChange={(e) => setVal(e.currentTarget.value)}
       onKeyDown={handleKey}
-      onBlur={() => props.onDone(val.trim() || null)}
-      className="h-6 rounded bg-sunken px-1.5 font-medium text-xs text-fg outline-none focus-visible:ring-1 focus-visible:ring-focus" />
+      onBlur={() => finish(val.trim() || null)}
+      className="h-6 rounded bg-sunken px-1.5 font-medium text-xs text-fg outline-none focus-visible:ring-1 focus-visible:ring-focus"
+    />
   );
 }
 
-function ProjectFolderBadge({ cwd }: { cwd: string }) {
+function ProjectFolderBadge({
+  session,
+  running,
+}: {
+  session: SessionSummary;
+  running: boolean;
+}) {
   const ctrl = useController();
-  return ( <Menu>
+  const projects = useApp((s) => s.projects);
+  const { cwd } = session;
+
+  const ownerProject = useMemo(() => projectForCwd(projects, cwd), [projects, cwd]);
+  const currentFolder = useMemo(
+    () => ownerProject?.folders.find((f) => f.cwd === cwd) ?? null,
+    [ownerProject, cwd],
+  );
+  const badgeLabel = currentFolder?.displayName ?? basename(cwd);
+
+  const destinationFolders = useMemo(() => {
+    const out: Array<{ cwd: string; label: string; description: string }> = [];
+    if (ownerProject) {
+      for (const f of ownerProject.folders) {
+        out.push({
+          cwd: f.cwd,
+          label: f.displayName,
+          description: shortenPath(f.cwd, 40),
+        });
+      }
+    }
+    for (const p of projects) {
+      if (ownerProject && p.cwd === ownerProject.cwd) continue;
+      for (const f of p.folders) {
+        out.push({
+          cwd: f.cwd,
+          label: p.folders.length > 1 ? `${p.displayName} / ${f.displayName}` : p.displayName,
+          description: shortenPath(f.cwd, 40),
+        });
+      }
+    }
+    return out;
+  }, [projects, ownerProject]);
+
+  return (
+    <Menu>
       <MenuTrigger asChild>
-        <button type="button" title={cwd} className="flex min-w-0 shrink items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-subtle transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-hover">
-          <FolderIcon size={12} className="shrink-0" /><span className="truncate">{basename(cwd)}</span>
+        <button
+          type="button"
+          title={cwd}
+          className="flex min-w-0 shrink items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-subtle transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-hover"
+        >
+          <FolderIcon size={12} className="shrink-0" />
+          <span className="truncate">{badgeLabel}</span>
         </button>
       </MenuTrigger>
-      <MenuContent>
+      <MenuContent className="w-[290px]">
+        <MenuLabel>{shortenPath(cwd, 42)}</MenuLabel>
+        <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(cwd)}>
+          Copy path
+        </MenuItem>
+        <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(cwd, "files")}>
+          {revealLabel()}
+        </MenuItem>
+        <MenuItem icon={<CodeIcon size={14} />} onSelect={() => void ctrl.openFolder(cwd, "editor")}>
+          Open in VS Code
+        </MenuItem>
+        <MenuSeparator />
+        <MenuLabel>{running ? "Move thread (wait for turn to finish)" : "Move thread to…"}</MenuLabel>
+        {destinationFolders.length > 0 ? (
+          <MenuRadioGroup
+            value={cwd}
+            onValueChange={(nextCwd) => {
+              if (!running && nextCwd && nextCwd !== cwd) {
+                void ctrl.moveSession(session.sessionId, nextCwd);
+              }
+            }}
+          >
+            {destinationFolders.map((dest) => (
+              <MenuOption
+                key={dest.cwd}
+                value={dest.cwd}
+                icon={<FolderIcon size={14} />}
+                label={dest.label}
+                description={dest.description}
+                disabled={running}
+              />
+            ))}
+          </MenuRadioGroup>
+        ) : null}
+        <MenuItem
+          icon={<FolderPlusIcon size={14} />}
+          disabled={running}
+          onSelect={() => ctrl.setAddProjectOpen({ moveSessionId: session.sessionId })}
+        >
+          New / other folder…
+        </MenuItem>
+        {ownerProject ? (
+          <MenuItem
+            icon={<FolderPlusIcon size={14} />}
+            onSelect={() => ctrl.setAddProjectOpen({ folderFor: ownerProject.cwd })}
+          >
+            Add folder to {ownerProject.displayName}…
+          </MenuItem>
+        ) : null}
+        <MenuSeparator />
         <MenuItem icon={<NotePencilIcon size={14} />} onSelect={() => ctrl.newThread(cwd)}>
-          New thread in {basename(cwd)}
+          New thread in {badgeLabel}
         </MenuItem>
       </MenuContent>
     </Menu>
@@ -203,25 +326,80 @@ function OpenInEditorButton({ cwd }: { cwd: string | null }) {
 }
 
 function ThreadHeaderMenu({
-  sessionId,
-  cwd,
+  session,
+  running,
+  busy,
   onRename,
   isReadOnly,
 }: {
-  sessionId: string;
-  cwd: string | null;
+  session: SessionSummary;
+  running: boolean;
+  busy: boolean;
   onRename: () => void;
   isReadOnly: boolean;
 }) {
   const ctrl = useController();
-  return ( <Menu><Tip label="More"><MenuTrigger asChild><IconButton label="Thread actions"><DotsThreeIcon size={16} /></IconButton></MenuTrigger></Tip>
-      <MenuContent align="end">
-        <MenuItem icon={<PencilSimpleIcon size={14} />} onSelect={onRename}>Rename</MenuItem>
-        <MenuItem icon={<ArrowsInIcon size={14} />} onSelect={() => void ctrl.compact(sessionId)} disabled={isReadOnly}>Compact context</MenuItem>
-        {cwd ? <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(cwd, "files")}>{revealLabel()}</MenuItem> : null}
-        <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(sessionId)}>Copy session ID</MenuItem>
+  const { sessionId, cwd } = session;
+  const isTurnBusy = running || busy;
+  const supportsFork = session.capabilities?.supportsFork !== false;
+
+  return (
+    <Menu>
+      <Tip label="More">
+        <MenuTrigger asChild>
+          <IconButton label="Thread actions">
+            <DotsThreeIcon size={16} />
+          </IconButton>
+        </MenuTrigger>
+      </Tip>
+      <MenuContent align="end" className="min-w-[216px]">
+        <MenuItem icon={<PencilSimpleIcon size={14} />} onSelect={onRename}>
+          Rename
+        </MenuItem>
+        {supportsFork ? (
+          <MenuItem
+            icon={<GitForkIcon size={14} />}
+            disabled={isReadOnly}
+            onSelect={() => void ctrl.fork(sessionId)}
+          >
+            Fork thread
+          </MenuItem>
+        ) : null}
+        <ThreadMoveSubmenu session={session} disabled={isTurnBusy} />
+        <MenuItem icon={<ArrowsInIcon size={14} />} onSelect={() => void ctrl.compact(sessionId)} disabled={isReadOnly}>
+          Compact context
+        </MenuItem>
         <MenuSeparator />
-        <MenuItem icon={<ArchiveIcon size={14} />} onSelect={() => void ctrl.archive(sessionId)}>Archive thread</MenuItem></MenuContent></Menu>
+        {cwd ? (
+          <>
+            <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(cwd, "files")}>
+              {revealLabel()}
+            </MenuItem>
+            <MenuItem icon={<CodeIcon size={14} />} onSelect={() => void ctrl.openFolder(cwd, "editor")}>
+              Open in VS Code
+            </MenuItem>
+          </>
+        ) : null}
+        <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(sessionId)}>
+          Copy session ID
+        </MenuItem>
+        <MenuSeparator />
+        <MenuItem
+          icon={session.settled ? <ArrowUUpLeftIcon size={14} /> : <CheckIcon size={14} />}
+          disabled={isTurnBusy && !session.settled}
+          onSelect={() => void ctrl.setSettled(sessionId, !session.settled)}
+        >
+          {session.settled ? "Un-settle thread" : "Settle thread"}
+        </MenuItem>
+        <MenuItem
+          icon={<ArchiveIcon size={14} />}
+          disabled={busy}
+          onSelect={() => void ctrl.archive(sessionId)}
+        >
+          Archive thread
+        </MenuItem>
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -236,6 +414,8 @@ function ThreadHeader(props: {
   const ctrl = useController();
   const { session, thread } = props;
   const [isRenamingTitle, setIsRenamingTitle] = useState(false);
+  const externalRenameRequested = useApp((s) => s.renamingSessionId === session.sessionId);
+  const showTitleInput = isRenamingTitle || externalRenameRequested;
 
   const fold = thread?.fold ?? null;
   const pendingRequestsCount = fold ? Object.keys(fold.approvals).length + Object.keys(fold.userInputs).length : 0;
@@ -277,6 +457,7 @@ function ThreadHeader(props: {
 
   const handleTitleDone = (title: string | null) => {
     setIsRenamingTitle(false);
+    ctrl.setRenamingSessionId(null);
     if (title !== null) {
       void ctrl.rename(session.sessionId, title);
     }
@@ -286,14 +467,14 @@ function ThreadHeader(props: {
       <TrafficLightSpacer />
       <SidebarToggle />
       <div className="flex min-w-0 flex-1 items-center gap-2 pl-1">
-        {isRenamingTitle ? (
+        {showTitleInput ? (
           <TitleField initial={session.title} onDone={handleTitleDone} />
         ) : (
           <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-0 flex-1 cursor-text truncate overflow-hidden text-sm font-semibold text-nowrap text-ellipsis text-fg">{session.title}</h1>
         )}
         {session.cwd ? (
           <span className="hidden min-w-0 shrink @min-[420px]:flex">
-            <ProjectFolderBadge cwd={session.cwd} />
+            <ProjectFolderBadge session={session} running={props.running || props.busy} />
           </span>
         ) : null}
         {fold?.meta.branch ? <GitBranchHeaderChip branch={fold.meta.branch} /> : null}
@@ -330,8 +511,9 @@ function ThreadHeader(props: {
       <OpenInEditorButton cwd={session.cwd} />
 
       <ThreadHeaderMenu
-        sessionId={session.sessionId}
-        cwd={session.cwd}
+        session={session}
+        running={props.running}
+        busy={props.busy}
         onRename={() => setIsRenamingTitle(true)}
         isReadOnly={Boolean(thread?.readOnly)} />
       <CaptionSpacer />

@@ -161,14 +161,79 @@ export interface LinuxDesktopStatus {
   installedPath: string | null;
 }
 
+export type CloudRootKind =
+  | "onedrive"
+  | "google_drive"
+  | "dropbox"
+  | "icloud"
+  | "box"
+  | "nextcloud"
+  | "wsl"
+  | "network";
+
+export interface CloudRootEntry {
+  id: string;
+  kind: CloudRootKind;
+  label: string;
+  path: string;
+}
+
+export interface CloudFolderMeta {
+  version: 1;
+  provider: "google_drive";
+  folderId: string;
+  folderName: string;
+  webViewLink: string | null;
+  syncedAt: string;
+  fileCount: number;
+}
+
+export interface GoogleDriveFolderEntry {
+  id: string;
+  name: string;
+  modifiedTime: string | null;
+  webViewLink: string | null;
+}
+
+export interface GoogleDriveFolderList {
+  connected: boolean;
+  folders: GoogleDriveFolderEntry[];
+  error: string | null;
+}
+
+export interface GoogleDriveSyncResult {
+  cwd: string;
+  project: ProjectView;
+  syncedFiles: number;
+  warning: string | null;
+}
+
+export interface GitHubRepoEntry {
+  fullName: string;
+  cloneUrl: string;
+  private: boolean;
+  description: string | null;
+  updatedAt: string | null;
+}
+
+export interface GitHubRepoList {
+  connected: boolean;
+  repos: GitHubRepoEntry[];
+  error?: string | null;
+}
+
 export interface ProjectFolder {
   cwd: string;
   displayName: string;
+  customName?: boolean;
+  cloud?: CloudFolderMeta | null;
 }
 
 export interface ProjectView {
   cwd: string;
   displayName: string;
+  customName?: boolean;
+  cloud?: CloudFolderMeta | null;
   pinned: boolean;
   activityAt: string;
   defaultProviderId?: ProviderId;

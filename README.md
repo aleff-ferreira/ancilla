@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.32.0:** the Persistent Cognitive Core (`SleepWorker` offline consolidation, bi-temporal entity-relation graph recall with Int8 vectors and three-layer cryptographic erasure, capability-typed DAG execution with persisted `CapabilityGuard` approvals, a Unified Attention Inbox, resident system tray and `CompanionHud`, OS keychain secret encryption, focus-gated notifications, and resumable Deep Research runs).
-> [Read the release notes](docs/CHANGELOG.md#0320).
+> **New in 0.33.0:** inline project and subfolder renaming, changing or promoting project folder paths, synced cloud drive and WSL root discovery (OneDrive, Google Drive Desktop, Dropbox, iCloud), connected Google Drive folder sync and GitHub repository browsing, moving and forking threads across folders, bulk-archiving settled threads, and an Archived Threads manager.
+> [Read the release notes](docs/CHANGELOG.md#0330).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

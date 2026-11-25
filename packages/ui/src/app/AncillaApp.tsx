@@ -6,6 +6,7 @@
 import React, { Suspense, lazy, useEffect, useState, type ReactElement } from "react";
 import type { AncillaClient } from "../client.js";
 import { AddProjectDialog } from "../components/sidebar/AddProjectDialog.js";
+import { ArchivedThreadsModal } from "../components/sidebar/ArchivedThreadsModal.js";
 import { WhatsNew } from "../components/app/WhatsNew.js";
 import { BootError, BootScreen, NewThread, Onboarding, Welcome } from "../components/home/Home.js";
 import { CommandPalette } from "../components/palette/CommandPalette.js";
@@ -102,6 +103,7 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
           <ActivityDrawerHost />
           <CommandPalette />
           <AddProjectDialog />
+          <ArchivedThreadsModal />
           <WhatsNew />
           <CallDock />
           <Toasts />

@@ -556,6 +556,39 @@ export class ConnectorRegistry {
     return this.manifests().filter((m) => this.ready(m.id).ok).map((m) => m.id);
   }
 
+  /**
+   * Internal server-only token accessor for explicit user-initiated cloud folder browsing and sync.
+   * Refreshes expiring OAuth credentials automatically and never exposes the token in HTTP responses.
+   */
+  async validAccessToken(
+    id: string,
+  ): Promise<{ ok: true; token: string } | { ok: false; connected: boolean; error: string }> {
+    let manifest: ConnectorManifest;
+    try {
+      manifest = this.manifest(id);
+    } catch {
+      return { ok: false, connected: false, error: "Unknown connector." };
+    }
+    const entry = this.connectedEntry(id);
+    if (!entry) {
+      return { ok: false, connected: false, error: `${manifest.name} is not connected.` };
+    }
+    if (entry.mode === "off") {
+      return { ok: false, connected: true, error: `${manifest.name} is switched off under Assistant, Connectors.` };
+    }
+    try {
+      const token = await this.ensureFreshToken(id, manifest);
+      if (!token) {
+        return { ok: false, connected: false, error: `${manifest.name} is not connected.` };
+      }
+      return { ok: true, token };
+    } catch (error) {
+      const known = this.deps.secrets.knownSecrets?.(id) ?? [];
+      const raw = error instanceof Error ? error.message : String(error);
+      return { ok: false, connected: true, error: cut(redact(raw, known), 200) };
+    }
+  }
+
   /** Opens a connection for one task, refreshing an expiring OAuth token first and laying our tool list over the server's. */
   async open(id: string, run: SessionRun = UNATTENDED): Promise<ConnectorSession> {
     const manifest = this.manifest(id);

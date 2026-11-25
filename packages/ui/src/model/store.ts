@@ -252,6 +252,16 @@ export interface Toast {
   readonly action?: { label: string; run: () => void };
 }
 
+export type AddProjectSource = "local" | "cloud" | "git" | "github" | "gdrive";
+
+export type AddProjectOpenState =
+  | boolean
+  | { readonly folderFor: string; readonly initialSource?: AddProjectSource }
+  | { readonly repointFor: string; readonly projectCwd: string; readonly initialSource?: AddProjectSource }
+  | { readonly moveSessionId: string; readonly initialSource?: AddProjectSource };
+
+export type ArchivedThreadsOpenState = boolean | { readonly projectCwd: string };
+
 export interface AppState {
   readonly boot: "loading" | "ready" | "error";
   readonly bootError: string | null;
@@ -285,7 +295,9 @@ export interface AppState {
   readonly prefs: Prefs;
   readonly toasts: Toast[];
   readonly paletteOpen: boolean;
-  readonly addProjectOpen: boolean | { folderFor: string };
+  readonly addProjectOpen: AddProjectOpenState;
+  readonly archivedThreadsOpen: ArchivedThreadsOpenState;
+  readonly renamingSessionId?: string | null;
   readonly whatsNewOpen: boolean;
   readonly busy: Record<string, true>;
   readonly bypassAll: boolean;
@@ -392,6 +404,8 @@ export function initialState(prefs: Prefs): AppState {
     toasts: [],
     paletteOpen: Boolean(false),
     addProjectOpen: Boolean(false),
+    archivedThreadsOpen: Boolean(false),
+    renamingSessionId: null,
     whatsNewOpen: Boolean(false),
     busy: {},
     bypassAll: Boolean(false),

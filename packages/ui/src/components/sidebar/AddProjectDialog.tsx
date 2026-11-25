@@ -11,74 +11,180 @@ import {
 import {
   ArrowElbowLeftUpIcon,
   ArrowLeftIcon,
+  CloudArrowDownIcon,
+  CloudIcon,
   FolderIcon,
   FolderPlusIcon,
   LinkIcon,
+  LockIcon,
+  PlugsIcon,
+  TerminalWindowIcon,
 } from "../ui/icons.js";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
+import { basename } from "../../model/format.js";
 import {
   cloneUrl,
+  driveFolderUrl,
   isFullPath,
   parentFolder,
+  parseDriveFolderId,
   repoName,
   sameFolder,
   splitBrowsePath,
   withTrailingSeparator,
 } from "../../model/paths.js";
-import type { DirectoryListing } from "../../types.js";
+import type { AddProjectOpenState, AddProjectSource } from "../../model/store.js";
+import type {
+  CloudRootEntry,
+  DirectoryListing,
+  GitHubRepoEntry,
+  GoogleDriveFolderEntry,
+} from "../../types.js";
 import { Modal } from "../ui/overlays.js";
-import { Kbd, MOD, Spinner, cn } from "../ui/primitives.js";
+import { Button, Kbd, MOD, Spinner, cn } from "../ui/primitives.js";
 
 type RemoteProvider = "git" | "github";
+
+export type WizardTargetMode =
+  | { kind: "project"; initialSource?: AddProjectSource }
+  | { kind: "folder"; folderFor: string; initialSource?: AddProjectSource }
+  | { kind: "repoint"; repointFor: string; projectCwd: string; initialSource?: AddProjectSource }
+  | { kind: "moveSession"; moveSessionId: string; initialSource?: AddProjectSource };
 
 type ProjectDialogStep =
   | { type: "sources" }
   | { type: "browse"; startingPath?: string }
+  | { type: "cloudRoots" }
+  | { type: "gdrive"; initialInput?: string }
   | { type: "remote"; provider: RemoteProvider }
   | { type: "destination"; targetUrl: string; repoFolderName: string };
 
 const FIELD_INPUT_STYLE =
   "h-11 flex-1 min-w-0 bg-transparent text-[15px] text-fg outline-none placeholder:text-subtle";
 
+export function resolveWizardTarget(openState: AddProjectOpenState): WizardTargetMode | null {
+  if (!openState) return null;
+  if (openState === true) return { kind: "project" };
+  if ("folderFor" in openState) {
+    return { kind: "folder", folderFor: openState.folderFor, initialSource: openState.initialSource };
+  }
+  if ("repointFor" in openState) {
+    return {
+      kind: "repoint",
+      repointFor: openState.repointFor,
+      projectCwd: openState.projectCwd,
+      initialSource: openState.initialSource,
+    };
+  }
+  return {
+    kind: "moveSession",
+    moveSessionId: openState.moveSessionId,
+    initialSource: openState.initialSource,
+  };
+}
+
+function initialStepForSource(source?: AddProjectSource): ProjectDialogStep {
+  if (source === "local") return { type: "browse" };
+  if (source === "cloud") return { type: "cloudRoots" };
+  if (source === "gdrive") return { type: "gdrive" };
+  if (source === "github") return { type: "remote", provider: "github" };
+  if (source === "git") return { type: "remote", provider: "git" };
+  return { type: "sources" };
+}
+
 export function AddProjectDialog(): JSX.Element {
   const ctrl = useController();
   const modalFlag = useApp((state) => state.addProjectOpen);
-  const isOpen = modalFlag !== false;
-  const parentFolderTarget = typeof modalFlag === "object" ? modalFlag.folderFor : null;
+  const projects = useApp((state) => state.projects);
+  const sessions = useApp((state) => state.sessions);
+  const target = resolveWizardTarget(modalFlag);
+  const isOpen = target !== null;
+
+  const dialogTitle = useMemo(() => {
+    if (!target) return "Add a project";
+    if (target.kind === "folder") {
+      const proj = projects.find((p) => p.cwd === target.folderFor);
+      return `Add a folder to ${proj?.displayName ?? basename(target.folderFor)}`;
+    }
+    if (target.kind === "repoint") {
+      const proj = projects.find((p) => p.cwd === target.projectCwd);
+      const folder = proj?.folders.find((f) => f.cwd === target.repointFor);
+      return `Change folder for ${folder?.displayName ?? proj?.displayName ?? basename(target.repointFor)}`;
+    }
+    if (target.kind === "moveSession") {
+      const sess = sessions[target.moveSessionId];
+      return sess ? `Move “${sess.title}” to folder` : "Move thread to folder";
+    }
+    return "Add a project";
+  }, [target, projects, sessions]);
 
   return (
     <Modal
       open={isOpen}
       onOpenChange={(next) => ctrl.setAddProjectOpen(next)}
-      title={parentFolderTarget ? "Add a folder to the project" : "Add a project"}
-      className="top-[12vh] w-[min(640px,calc(100vw-32px))] overflow-hidden"
+      title={dialogTitle}
+      className="top-[10vh] w-[min(640px,calc(100vw-32px))] overflow-hidden"
       hideTitle
       bare
     >
-      {isOpen ? <ProjectWizardOrchestrator folderFor={parentFolderTarget} /> : null}
+      {target ? <ProjectWizardOrchestrator target={target} title={dialogTitle} /> : null}
     </Modal>
   );
 }
 
 interface ProjectWizardOrchestratorProps {
-  folderFor: string | null;
+  target: WizardTargetMode;
+  title: string;
 }
 
-function ProjectWizardOrchestrator({ folderFor }: ProjectWizardOrchestratorProps): JSX.Element {
+export function ProjectWizardOrchestrator({ target, title }: ProjectWizardOrchestratorProps): JSX.Element {
+  const ctrl = useController();
   const currentProjects = useApp((state) => state.projects);
+  const sessions = useApp((state) => state.sessions);
 
   const [activeStep, setActiveStep] = useState<ProjectDialogStep>(() =>
-    folderFor ? { type: "browse" } : { type: "sources" },
+    initialStepForSource(target.initialSource),
   );
 
   const [initialBaseDirectory] = useState(() => {
-    if (folderFor) return parentFolder(folderFor) ?? "~/";
+    if (target.kind === "folder") return parentFolder(target.folderFor) ?? "~/";
+    if (target.kind === "repoint") return parentFolder(target.repointFor) ?? "~/";
+    if (target.kind === "moveSession") {
+      const sessCwd = sessions[target.moveSessionId]?.cwd;
+      if (sessCwd) return parentFolder(sessCwd) ?? "~/";
+    }
     if (currentProjects.length > 0 && currentProjects[0]?.cwd) {
       return parentFolder(currentProjects[0].cwd) ?? "~/";
     }
     return "~/";
   });
+
+  const subtitle = useMemo(() => {
+    if (target.kind === "repoint") return `Current path: ${target.repointFor}`;
+    if (target.kind === "folder") return `Grouped under ${target.folderFor}`;
+    if (target.kind === "moveSession") {
+      const sess = sessions[target.moveSessionId];
+      return sess ? `Currently in ${sess.cwd}` : null;
+    }
+    return null;
+  }, [target, sessions]);
+
+  const executeDriveSync = async (folderIdOrUrl: string): Promise<void> => {
+    if (target.kind === "moveSession") {
+      await ctrl.syncGoogleDriveFolder({ folderIdOrUrl, moveSessionId: target.moveSessionId });
+      return;
+    }
+    if (target.kind === "repoint") {
+      await ctrl.syncGoogleDriveFolder({ folderIdOrUrl, repointCwd: target.repointFor });
+      return;
+    }
+    if (target.kind === "folder") {
+      await ctrl.syncGoogleDriveFolder({ folderIdOrUrl, attachToCwd: target.folderFor });
+      return;
+    }
+    await ctrl.syncGoogleDriveFolder({ folderIdOrUrl });
+  };
 
   const launchCloneFlow = (gitUrl: string): void => {
     setActiveStep({
@@ -88,29 +194,53 @@ function ProjectWizardOrchestrator({ folderFor }: ProjectWizardOrchestratorProps
     });
   };
 
-  if (folderFor) {
-    return (
-      <DirectoryBrowserView
-        key="folder"
-        initialPath={initialBaseDirectory}
-        cloneSourceUrl={null}
-        targetProjectCwd={folderFor}
-      />
-    );
-  }
-
   if (activeStep.type === "sources") {
     return (
       <SourceSelectionStep
+        title={title}
+        subtitle={subtitle}
         onSelectSource={(sourceKey) => {
           if (sourceKey === "local") {
             setActiveStep({ type: "browse" });
+          } else if (sourceKey === "cloud") {
+            setActiveStep({ type: "cloudRoots" });
+          } else if (sourceKey === "gdrive") {
+            setActiveStep({ type: "gdrive" });
           } else {
             setActiveStep({ type: "remote", provider: sourceKey });
           }
         }}
         onDirectPath={(folderPath) => setActiveStep({ type: "browse", startingPath: folderPath })}
         onStartClone={launchCloneFlow}
+        onStartDriveSync={(driveInput) => setActiveStep({ type: "gdrive", initialInput: driveInput })}
+      />
+    );
+  }
+
+  if (activeStep.type === "cloudRoots") {
+    return (
+      <CloudRootsStep
+        title={title}
+        onNavigateBack={() => setActiveStep({ type: "sources" })}
+        onOpenRoot={(rootPath) =>
+          setActiveStep({
+            type: "browse",
+            startingPath: withTrailingSeparator(rootPath, rootPath.includes("\\") ? "\\" : "/"),
+          })
+        }
+        onOpenLocal={() => setActiveStep({ type: "browse" })}
+        onOpenGoogleDrive={() => setActiveStep({ type: "gdrive" })}
+      />
+    );
+  }
+
+  if (activeStep.type === "gdrive") {
+    return (
+      <GoogleDriveStep
+        title={title}
+        initialInput={activeStep.initialInput}
+        onNavigateBack={() => setActiveStep({ type: "sources" })}
+        onSyncFolder={(folderIdOrUrl) => void executeDriveSync(folderIdOrUrl)}
       />
     );
   }
@@ -129,6 +259,8 @@ function ProjectWizardOrchestrator({ folderFor }: ProjectWizardOrchestratorProps
     return (
       <DirectoryBrowserView
         key="destination"
+        title={title}
+        target={target}
         initialPath={`${initialBaseDirectory}${activeStep.repoFolderName}`}
         cloneSourceUrl={activeStep.targetUrl}
         onNavigateBack={() => setActiveStep({ type: "sources" })}
@@ -138,7 +270,9 @@ function ProjectWizardOrchestrator({ folderFor }: ProjectWizardOrchestratorProps
 
   return (
     <DirectoryBrowserView
-      key="browse"
+      key={`browse:${activeStep.startingPath ?? "default"}`}
+      title={title}
+      target={target}
       initialPath={activeStep.startingPath ?? initialBaseDirectory}
       cloneSourceUrl={null}
       onNavigateBack={() => setActiveStep({ type: "sources" })}
@@ -154,8 +288,12 @@ function GitHubLogoIcon(): JSX.Element {
   );
 }
 
+function GoogleDriveLogoIcon(): JSX.Element {
+  return <CloudArrowDownIcon size={17} className="shrink-0" />;
+}
+
 interface SourceOptionDescriptor {
-  id: "local" | RemoteProvider;
+  id: "local" | "cloud" | "gdrive" | RemoteProvider;
   label: string;
   description: string;
   icon: ReactNode;
@@ -165,68 +303,126 @@ const KNOWN_SOURCES: readonly SourceOptionDescriptor[] = [
   {
     id: "local",
     label: "Local folder",
-    description: "Browse a folder on disk",
+    description: "Browse a folder on disk or create a new folder",
     icon: <FolderPlusIcon size={17} />,
   },
   {
-    id: "git",
-    label: "Git URL",
-    description: "Clone from a remote URL",
-    icon: <LinkIcon size={17} />,
+    id: "cloud",
+    label: "Synced cloud drives & WSL",
+    description: "Browse OneDrive, Google Drive Desktop, Dropbox, iCloud, or WSL folders",
+    icon: <CloudIcon size={17} />,
+  },
+  {
+    id: "gdrive",
+    label: "Google Drive folder",
+    description: "Browse your connected Google Drive or paste a Drive folder link to sync",
+    icon: <GoogleDriveLogoIcon />,
   },
   {
     id: "github",
     label: "GitHub repository",
-    description: "Clone GitHub owner/repo",
+    description: "Pick from your connected GitHub repositories or type owner/repo",
     icon: <GitHubLogoIcon />,
+  },
+  {
+    id: "git",
+    label: "Git URL",
+    description: "Clone from any HTTPS or SSH repository URL",
+    icon: <LinkIcon size={17} />,
   },
 ];
 
 interface SourceSelectionStepProps {
-  onSelectSource: (sourceId: "local" | RemoteProvider) => void;
+  title: string;
+  subtitle: string | null;
+  onSelectSource: (sourceId: "local" | "cloud" | "gdrive" | RemoteProvider) => void;
   onDirectPath: (path: string) => void;
   onStartClone: (url: string) => void;
+  onStartDriveSync: (driveInput: string) => void;
 }
 
 function SourceSelectionStep({
+  title,
+  subtitle,
   onSelectSource,
   onDirectPath,
   onStartClone,
+  onStartDriveSync,
 }: SourceSelectionStepProps): JSX.Element {
+  const ctrl = useController();
   const isWindows = useApp((state) => state.env?.platform === "win32");
   const [typedQuery, setTypedQuery] = useState("");
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const [cloudRoots, setCloudRoots] = useState<CloudRootEntry[]>([]);
   const optionListId = useId();
 
-  const detectedClone = typedQuery.trim() ? cloneUrl(typedQuery) : null;
+  useEffect(() => {
+    let mounted = true;
+    void ctrl.listCloudRoots().then((roots) => {
+      if (mounted) setCloudRoots(roots);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [ctrl]);
+
+  const trimmedQuery = typedQuery.trim();
+  const detectedDriveId = trimmedQuery ? driveFolderUrl(trimmedQuery) : null;
+  const detectedClone = trimmedQuery && !detectedDriveId ? cloneUrl(trimmedQuery) : null;
 
   interface SelectionRow {
-    id: "local" | RemoteProvider | "clone";
+    id: string;
     label: string;
     description: string;
     icon: ReactNode;
+    activate: () => void;
   }
 
-  const selectionRows: SelectionRow[] = detectedClone
-    ? [
+  const selectionRows: SelectionRow[] = useMemo(() => {
+    if (detectedDriveId) {
+      return [
+        {
+          id: "drive-link",
+          label: `Sync Google Drive folder (${detectedDriveId})`,
+          description: "Download this Google Drive folder into your workspace",
+          icon: <GoogleDriveLogoIcon />,
+          activate: () => onStartDriveSync(trimmedQuery),
+        },
+      ];
+    }
+    if (detectedClone) {
+      return [
         {
           id: "clone",
           label: `Clone ${detectedClone}`,
           description: "Next, pick where to clone it",
           icon: <LinkIcon size={17} />,
+          activate: () => onStartClone(detectedClone),
         },
-      ]
-    : [...KNOWN_SOURCES];
-
-  const boundedIndex = Math.min(focusedIndex, selectionRows.length - 1);
-
-  const triggerSelection = (rowId: SelectionRow["id"]): void => {
-    if (rowId === "clone") {
-      if (detectedClone) onStartClone(detectedClone);
-    } else {
-      onSelectSource(rowId);
+      ];
     }
-  };
+
+    const baseRows: SelectionRow[] = KNOWN_SOURCES.map((src) => ({
+      id: src.id,
+      label: src.label,
+      description: src.description,
+      icon: src.icon,
+      activate: () => onSelectSource(src.id),
+    }));
+
+    const rootRows: SelectionRow[] = cloudRoots.slice(0, 4).map((root) => ({
+      id: `root-${root.id}`,
+      label: root.label,
+      description: root.path,
+      icon: root.kind === "wsl" ? <TerminalWindowIcon size={17} /> : <CloudIcon size={17} />,
+      activate: () =>
+        onDirectPath(withTrailingSeparator(root.path, root.path.includes("\\") ? "\\" : "/")),
+    }));
+
+    return [...baseRows, ...rootRows];
+  }, [detectedDriveId, detectedClone, cloudRoots, trimmedQuery, onSelectSource, onDirectPath, onStartClone, onStartDriveSync]);
+
+  const boundedIndex = Math.max(0, Math.min(focusedIndex, selectionRows.length - 1));
 
   const handleInputKeyDown = (evt: KeyboardEvent<HTMLInputElement>): void => {
     if (evt.key === "ArrowDown") {
@@ -237,17 +433,17 @@ function SourceSelectionStep({
       setFocusedIndex(Math.max(0, boundedIndex - 1));
     } else if (evt.key === "Enter") {
       evt.preventDefault();
-      const item = selectionRows[boundedIndex];
-      if (item) triggerSelection(item.id);
+      selectionRows[boundedIndex]?.activate();
     }
   };
 
   const placeholderLabel = isWindows
-    ? "Type a folder path like D:\\Projects, or paste a Git URL"
-    : "Type a folder path like ~/code, or paste a Git URL";
+    ? "Type D:\\Projects, paste a Git URL, or paste a Google Drive link"
+    : "Type ~/code, paste a Git URL, or paste a Google Drive link";
 
   return (
     <>
+      <ContextBanner title={title} subtitle={subtitle} />
       <DialogHeader icon={<FolderPlusIcon size={17} />}>
         <input
           autoFocus
@@ -255,7 +451,7 @@ function SourceSelectionStep({
           spellCheck={false}
           autoComplete="off"
           placeholder={placeholderLabel}
-          aria-label="Folder path or Git URL"
+          aria-label="Folder path, Git URL, or Google Drive link"
           role="combobox"
           aria-expanded
           aria-controls={optionListId}
@@ -274,41 +470,48 @@ function SourceSelectionStep({
         />
       </DialogHeader>
 
-      <section className="p-1.5">
+      <section className="max-h-[min(24rem,58vh)] overflow-y-auto p-1.5">
         <p className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-subtle">
-          {detectedClone ? "Repository" : "Sources"}
+          {detectedDriveId ? "Google Drive" : detectedClone ? "Repository" : "Sources"}
         </p>
 
-        <ul id={optionListId} role="listbox" aria-label={detectedClone ? "Repository" : "Sources"} className="list-none p-0 m-0">
-          {selectionRows.map((rowItem, index) => (
-            <li
-              key={rowItem.id}
-              id={`${optionListId}-${rowItem.id}`}
-              role="option"
-              aria-selected={index === boundedIndex}
-              onMouseMove={() => setFocusedIndex(index)}
-              onClick={() => triggerSelection(rowItem.id)}
-              className={cn(
-                "flex cursor-default items-center gap-3 rounded-lg px-2.5 py-2",
-                index === boundedIndex && "bg-hover",
-              )}
-            >
-              <span className="flex size-5 shrink-0 items-center justify-center text-muted">
-                {rowItem.icon}
-              </span>
-              <article className="flex-1 min-w-0">
-                <span className="block truncate text-sm text-fg">{rowItem.label}</span>
-                <span className="block text-xs text-muted">{rowItem.description}</span>
-              </article>
-            </li>
-          ))}
+        <ul id={optionListId} role="listbox" aria-label="Sources" className="list-none p-0 m-0">
+          {selectionRows.map((rowItem, index) => {
+            const isQuickRootHeader = !detectedDriveId && !detectedClone && index === KNOWN_SOURCES.length;
+            return (
+              <li key={rowItem.id} className="list-none">
+                {isQuickRootHeader ? (
+                  <p className="px-2.5 pt-2.5 pb-1 text-xs font-medium text-subtle">Detected Cloud &amp; WSL drives</p>
+                ) : null}
+                <div
+                  id={`${optionListId}-${rowItem.id}`}
+                  role="option"
+                  aria-selected={index === boundedIndex}
+                  onMouseMove={() => setFocusedIndex(index)}
+                  onClick={rowItem.activate}
+                  className={cn(
+                    "flex cursor-default items-center gap-3 rounded-lg px-2.5 py-2",
+                    index === boundedIndex && "bg-hover",
+                  )}
+                >
+                  <span className="flex size-5 shrink-0 items-center justify-center text-muted">
+                    {rowItem.icon}
+                  </span>
+                  <article className="flex-1 min-w-0">
+                    <span className="block truncate text-sm text-fg">{rowItem.label}</span>
+                    <span className="block truncate text-xs text-muted">{rowItem.description}</span>
+                  </article>
+                </div>
+              </li>
+            );
+          })}
         </ul>
 
-        {typedQuery.trim() && !detectedClone && (
+        {trimmedQuery && !detectedClone && !detectedDriveId && (
           <p className="px-2.5 py-2 text-xs text-muted">
             {isWindows
-              ? "Start with a drive like D:\\ or with ~/ to browse folders."
-              : "Start with / or ~/ to browse folders."}
+              ? "Start with a drive like D:\\ or ~/ to browse folders, or paste a Git / Google Drive URL."
+              : "Start with / or ~/ to browse folders, or paste a Git / Google Drive URL."}
           </p>
         )}
       </section>
@@ -317,6 +520,409 @@ function SourceSelectionStep({
         hints={[
           { label: "Navigate", keys: ["↑", "↓"] },
           { label: "Select", keys: ["Enter"] },
+          { label: "Close", keys: ["Esc"] },
+        ]}
+      />
+    </>
+  );
+}
+
+function ContextBanner({ title, subtitle }: { title: string; subtitle?: string | null }): JSX.Element | null {
+  if (title === "Add a project" && !subtitle) return null;
+  return (
+    <div className="border-b border-line bg-sunken/60 px-4 py-2">
+      <p className="truncate text-xs font-medium text-fg">{title}</p>
+      {subtitle ? <p className="truncate font-mono text-2xs text-subtle">{subtitle}</p> : null}
+    </div>
+  );
+}
+
+function CloudRootsStep({
+  title,
+  onNavigateBack,
+  onOpenRoot,
+  onOpenLocal,
+  onOpenGoogleDrive,
+}: {
+  title: string;
+  onNavigateBack: () => void;
+  onOpenRoot: (path: string) => void;
+  onOpenLocal: () => void;
+  onOpenGoogleDrive: () => void;
+}): JSX.Element {
+  const ctrl = useController();
+  const [roots, setRoots] = useState<CloudRootEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const headerFocusRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    headerFocusRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    void ctrl.listCloudRoots().then((found) => {
+      if (active) {
+        setRoots(found);
+        setLoading(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [ctrl]);
+
+  const boundedIdx = Math.max(0, Math.min(selectedIdx, Math.max(0, roots.length - 1)));
+
+  return (
+    <>
+      <ContextBanner title={title} />
+      <DialogHeader onBack={onNavigateBack}>
+        <div
+          ref={headerFocusRef}
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setSelectedIdx((prev) => Math.min(roots.length - 1, prev + 1));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setSelectedIdx((prev) => Math.max(0, prev - 1));
+            } else if (e.key === "Enter" && roots[boundedIdx]) {
+              e.preventDefault();
+              onOpenRoot(roots[boundedIdx]!.path);
+            } else if (e.key === "Backspace") {
+              e.preventDefault();
+              onNavigateBack();
+            }
+          }}
+          className="flex flex-1 items-center text-sm font-medium text-fg outline-none"
+        >
+          Synced cloud drives &amp; WSL folders
+        </div>
+      </DialogHeader>
+
+      <section className="h-[min(22rem,55vh)] overflow-y-auto p-2">
+        {loading ? (
+          <div className="flex h-36 items-center justify-center gap-2 text-sm text-muted">
+            <Spinner size={14} /> Scanning cloud drives and WSL mounts…
+          </div>
+        ) : roots.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+            <CloudIcon size={24} className="text-subtle" />
+            <div>
+              <p className="text-sm font-medium text-fg">No synced cloud folders detected on disk</p>
+              <p className="mt-1 text-xs leading-relaxed text-muted">
+                Desktop sync folders from OneDrive, Google Drive for Desktop, Dropbox, iCloud Drive, Box, Nextcloud, and WSL appear here automatically when present.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" variant="primary" onClick={onOpenGoogleDrive}>
+                <CloudArrowDownIcon size={14} /> Sync from Google Drive
+              </Button>
+              <Button size="sm" variant="ghost" onClick={onOpenLocal}>
+                <FolderIcon size={14} /> Browse local disk
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <ul role="listbox" aria-label="Cloud and WSL drives" className="flex flex-col gap-0.5 list-none p-0 m-0">
+            {roots.map((root, idx) => (
+              <li
+                key={root.id}
+                role="option"
+                aria-selected={idx === boundedIdx}
+                onMouseMove={() => setSelectedIdx(idx)}
+                onClick={() => onOpenRoot(root.path)}
+                className={cn(
+                  "flex cursor-default items-center gap-3 rounded-lg px-3 py-2",
+                  idx === boundedIdx && "bg-hover",
+                )}
+              >
+                <span className="flex size-5 shrink-0 items-center justify-center text-muted">
+                  {root.kind === "wsl" ? <TerminalWindowIcon size={17} /> : <CloudIcon size={17} />}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-fg">{root.label}</p>
+                  <p className="truncate font-mono text-xs text-subtle">{root.path}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <DialogFooter
+        hints={[
+          { label: "Navigate", keys: ["↑", "↓"] },
+          { label: "Browse drive", keys: ["Enter"] },
+          { label: "Back", keys: ["Backspace"] },
+          { label: "Close", keys: ["Esc"] },
+        ]}
+      />
+    </>
+  );
+}
+
+export function GoogleDriveStep({
+  title,
+  initialInput,
+  initialListing,
+  onNavigateBack,
+  onSyncFolder,
+}: {
+  title: string;
+  initialInput?: string;
+  initialListing?: { connected: boolean; folders: GoogleDriveFolderEntry[]; error: string | null };
+  onNavigateBack: () => void;
+  onSyncFolder: (folderIdOrUrl: string) => void;
+}): JSX.Element {
+  const ctrl = useController();
+  const isSyncBusy = useApp((s) => Boolean(s.busy["syncCloudFolder"]));
+
+  const [inputValue, setInputValue] = useState(initialInput ?? "");
+  const [parentStack, setParentStack] = useState<Array<{ id: string; name: string }>>([]);
+  const [folders, setFolders] = useState<GoogleDriveFolderEntry[]>(() => initialListing?.folders ?? []);
+  const [connected, setConnected] = useState<boolean | null>(() =>
+    initialListing !== undefined ? initialListing.connected : null,
+  );
+  const [error, setError] = useState<string | null>(() => initialListing?.error ?? null);
+  const [loading, setLoading] = useState(() => initialListing === undefined);
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [focusedFolderIdx, setFocusedFolderIdx] = useState(0);
+
+  const currentParent = parentStack[parentStack.length - 1] ?? null;
+  const directFolderId = parseDriveFolderId(inputValue);
+  const isUrlInput = Boolean(driveFolderUrl(inputValue));
+
+  useEffect(() => {
+    let active = true;
+    const searchQ = !isUrlInput ? inputValue.trim() : "";
+    setLoading(true);
+    setError(null);
+
+    const timer = setTimeout(() => {
+      ctrl
+        .listGoogleDriveFolders({
+          parentId: searchQ ? undefined : currentParent?.id,
+          q: searchQ || undefined,
+        })
+        .then((res) => {
+          if (!active) return;
+          setConnected(res.connected);
+          setFolders(res.folders);
+          setFocusedFolderIdx(0);
+          setError(res.error);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setError(errorMessage(err));
+          setLoading(false);
+        });
+    }, searchQ ? 180 : 0);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [ctrl, currentParent?.id, inputValue, isUrlInput]);
+
+  const boundedFolderIdx = Math.max(0, Math.min(focusedFolderIdx, Math.max(0, folders.length - 1)));
+  const highlightedFolder = !isUrlInput && connected && folders.length > 0 ? (folders[boundedFolderIdx] ?? null) : null;
+  const effectiveTargetId =
+    selectedFolderId ??
+    (isUrlInput ? directFolderId : highlightedFolder?.id ?? directFolderId);
+
+  const triggerSync = (): void => {
+    if (isSyncBusy || !effectiveTargetId) return;
+    onSyncFolder(effectiveTargetId);
+  };
+
+  return (
+    <>
+      <ContextBanner title={title} />
+      <DialogHeader
+        onBack={onNavigateBack}
+        action={
+          <ActionButton
+            label="Sync folder"
+            keys={["Enter"]}
+            busy={isSyncBusy}
+            disabled={!effectiveTargetId}
+            onClick={triggerSync}
+          />
+        }
+      >
+        <input
+          autoFocus
+          value={inputValue}
+          spellCheck={false}
+          autoComplete="off"
+          aria-label="Google Drive folder URL or search"
+          placeholder="Search Drive folders or paste a drive.google.com/drive/folders/… link"
+          onChange={(e) => {
+            setInputValue(e.currentTarget.value);
+            setSelectedFolderId(null);
+            setFocusedFolderIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && folders.length > 0 && !isUrlInput) {
+              e.preventDefault();
+              const nextIdx = Math.min(folders.length - 1, boundedFolderIdx + 1);
+              setFocusedFolderIdx(nextIdx);
+              setSelectedFolderId(folders[nextIdx]?.id ?? null);
+            } else if (e.key === "ArrowUp" && folders.length > 0 && !isUrlInput) {
+              e.preventDefault();
+              const prevIdx = Math.max(0, boundedFolderIdx - 1);
+              setFocusedFolderIdx(prevIdx);
+              setSelectedFolderId(folders[prevIdx]?.id ?? null);
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              triggerSync();
+            } else if (e.key === "Backspace" && inputValue === "") {
+              e.preventDefault();
+              if (parentStack.length > 0) {
+                setParentStack((prev) => prev.slice(0, -1));
+              } else {
+                onNavigateBack();
+              }
+            }
+          }}
+          className={FIELD_INPUT_STYLE}
+        />
+      </DialogHeader>
+
+      <section className="h-[min(22rem,55vh)] overflow-y-auto p-2.5">
+        {connected === false ? (
+          <div className="mb-3 rounded-xl border border-line bg-sunken/70 p-4">
+            <p className="text-sm font-medium text-fg">Connect Google Drive to browse and sync folders</p>
+            <p className="mt-1 text-xs leading-relaxed text-muted">
+              {error ?? "Sign in with Google Drive in Assistant → Connectors so Ancilla can list and download your Drive folders directly."}
+            </p>
+            <div className="mt-3">
+              <Button size="sm" variant="primary" onClick={() => ctrl.openConnectors()}>
+                <PlugsIcon size={14} /> Connect Google Drive in Connectors
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {isUrlInput && directFolderId ? (
+          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs">
+            <span className="truncate text-fg">
+              Ready to sync Google Drive folder <strong className="font-mono">{directFolderId}</strong>
+            </span>
+            <Button size="sm" variant="primary" loading={isSyncBusy} onClick={triggerSync}>
+              Sync folder
+            </Button>
+          </div>
+        ) : null}
+
+        {parentStack.length > 0 ? (
+          <div className="mb-1.5 flex items-center gap-1.5 px-2 text-xs text-muted">
+            <button
+              type="button"
+              onClick={() => setParentStack([])}
+              className="hover:text-fg hover:underline"
+            >
+              All folders
+            </button>
+            {parentStack.map((crumb, i) => (
+              <span key={crumb.id} className="inline-flex items-center gap-1.5">
+                <span>/</span>
+                <button
+                  type="button"
+                  onClick={() => setParentStack((prev) => prev.slice(0, i + 1))}
+                  className="max-w-[140px] truncate font-medium text-fg hover:underline"
+                >
+                  {crumb.name}
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {loading ? (
+          <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted">
+            <Spinner size={14} /> Loading Google Drive folders…
+          </div>
+        ) : error && connected !== false ? (
+          <p className="px-2 py-3 text-sm text-danger-text">{error}</p>
+        ) : connected && folders.length === 0 ? (
+          <p className="px-2 py-4 text-sm text-muted">
+            {inputValue.trim()
+              ? isUrlInput
+                ? `Ready to sync folder ID ${directFolderId}. Press Enter or click Sync folder.`
+                : "No Google Drive folders match that search."
+              : "No folders found here."}
+          </p>
+        ) : connected ? (
+          <ul role="listbox" aria-label="Google Drive folders" className="flex flex-col gap-0.5 list-none p-0 m-0">
+            {folders.map((folder, idx) => {
+              const isSelected = selectedFolderId ? selectedFolderId === folder.id : (!isUrlInput && idx === boundedFolderIdx);
+              return (
+                <li
+                  key={folder.id}
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseMove={() => setFocusedFolderIdx(idx)}
+                  onClick={() => {
+                    setFocusedFolderIdx(idx);
+                    setSelectedFolderId(folder.id);
+                  }}
+                  onDoubleClick={() => {
+                    setSelectedFolderId(null);
+                    setInputValue("");
+                    setParentStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
+                  }}
+                  className={cn(
+                    "flex cursor-default items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm",
+                    isSelected ? "bg-active text-fg" : "text-fg hover:bg-hover",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <FolderIcon size={16} className="shrink-0 text-muted" />
+                    <span className="truncate font-medium">{folder.name}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedFolderId(null);
+                        setInputValue("");
+                        setParentStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
+                      }}
+                      className="rounded px-2 py-0.5 text-xs text-muted hover:bg-raised hover:text-fg"
+                    >
+                      Open
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSyncBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSyncFolder(folder.id);
+                      }}
+                      className="rounded bg-raised px-2 py-0.5 text-xs font-medium text-fg shadow-btn hover:bg-hover"
+                    >
+                      Sync
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+      </section>
+
+      <DialogFooter
+        hints={[
+          { label: "Sync selected", keys: ["Enter"] },
+          { label: "Back", keys: ["Backspace"] },
           { label: "Close", keys: ["Esc"] },
         ]}
       />
@@ -335,14 +941,52 @@ function RemoteRepositoryStep({
   onNavigateBack,
   onProceedWithUrl,
 }: RemoteRepositoryStepProps): JSX.Element {
+  const ctrl = useController();
   const [gitAddress, setGitAddress] = useState("");
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
+  const [repos, setRepos] = useState<GitHubRepoEntry[]>([]);
+  const [githubConnected, setGithubConnected] = useState<boolean | null>(null);
+  const [loadingRepos, setLoadingRepos] = useState(provider === "github");
+  const [focusedRepoIdx, setFocusedRepoIdx] = useState(0);
+
   const normalizedUrl = cloneUrl(gitAddress);
   const isGitHubMode = provider === "github";
 
+  useEffect(() => {
+    if (!isGitHubMode) return;
+    let active = true;
+    setLoadingRepos(true);
+    void ctrl.listGitHubRepos().then((res) => {
+      if (!active) return;
+      setGithubConnected(res.connected);
+      setRepos(res.repos);
+      setFocusedRepoIdx(0);
+      setLoadingRepos(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [ctrl, isGitHubMode]);
+
+  const filteredRepos = useMemo(() => {
+    if (!isGitHubMode) return [];
+    const q = gitAddress.trim().toLowerCase();
+    if (!q) return repos;
+    return repos.filter(
+      (r) => r.fullName.toLowerCase().includes(q) || Boolean(r.description?.toLowerCase().includes(q)),
+    );
+  }, [isGitHubMode, repos, gitAddress]);
+
+  const boundedRepoIdx = Math.max(0, Math.min(focusedRepoIdx, Math.max(0, filteredRepos.length - 1)));
+  const selectedRepo = isGitHubMode && !normalizedUrl ? (filteredRepos[boundedRepoIdx] ?? null) : null;
+
   const submitAddress = (): void => {
     setHasAttemptedSubmit(true);
-    if (normalizedUrl) onProceedWithUrl(normalizedUrl);
+    if (normalizedUrl) {
+      onProceedWithUrl(normalizedUrl);
+    } else if (selectedRepo) {
+      onProceedWithUrl(selectedRepo.cloneUrl);
+    }
   };
 
   return (
@@ -353,7 +997,7 @@ function RemoteRepositoryStep({
           <ActionButton
             label="Continue"
             keys={["Enter"]}
-            disabled={!normalizedUrl}
+            disabled={!normalizedUrl && !selectedRepo}
             onClick={submitAddress}
           />
         }
@@ -364,10 +1008,19 @@ function RemoteRepositoryStep({
           spellCheck={false}
           autoComplete="off"
           aria-label={isGitHubMode ? "GitHub repository" : "Git URL"}
-          placeholder={isGitHubMode ? "owner/repo" : "https://github.com/owner/repo.git"}
-          onChange={(e) => setGitAddress(e.currentTarget.value)}
+          placeholder={isGitHubMode ? "Filter your GitHub repositories or type owner/repo" : "https://github.com/owner/repo.git"}
+          onChange={(e) => {
+            setGitAddress(e.currentTarget.value);
+            setFocusedRepoIdx(0);
+          }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (e.key === "ArrowDown" && isGitHubMode && filteredRepos.length > 0) {
+              e.preventDefault();
+              setFocusedRepoIdx((prev) => Math.min(filteredRepos.length - 1, prev + 1));
+            } else if (e.key === "ArrowUp" && isGitHubMode && filteredRepos.length > 0) {
+              e.preventDefault();
+              setFocusedRepoIdx((prev) => Math.max(0, prev - 1));
+            } else if (e.key === "Enter") {
               e.preventDefault();
               submitAddress();
             } else if (e.key === "Backspace" && gitAddress === "") {
@@ -379,23 +1032,71 @@ function RemoteRepositoryStep({
         />
       </DialogHeader>
 
-      <main className="px-4 py-5 text-sm">
-        {hasAttemptedSubmit && !normalizedUrl ? (
-          <p className="text-danger-text">
+      <main className="max-h-[min(22rem,55vh)] overflow-y-auto px-4 py-4 text-sm">
+        {hasAttemptedSubmit && !normalizedUrl && !selectedRepo ? (
+          <p className="mb-2 text-danger-text">
             {isGitHubMode
-              ? "Type the repository in owner/repo format."
+              ? "Type the repository in owner/repo format or select a repository below."
               : "That does not look like a Git URL or owner/repo format."}
           </p>
         ) : (
           <p className="leading-relaxed text-muted">
             {isGitHubMode
-              ? "Type the repository in owner/repo format (private repos use Git credentials)."
+              ? "Pick one of your connected GitHub repositories below, or type any owner/repo."
               : "Paste an HTTPS or SSH repository URL, or owner/repo, then choose where to clone."}
           </p>
         )}
         {normalizedUrl && (
           <p className="mt-1.5 truncate font-mono text-xs text-subtle">{normalizedUrl}</p>
         )}
+
+        {isGitHubMode ? (
+          <div className="mt-3">
+            {loadingRepos ? (
+              <div className="flex items-center gap-2 py-3 text-xs text-muted">
+                <Spinner size={12} /> Loading connected GitHub repositories…
+              </div>
+            ) : githubConnected && filteredRepos.length > 0 ? (
+              <ul role="listbox" aria-label="Connected GitHub repositories" className="flex flex-col gap-0.5 list-none p-0 m-0">
+                {filteredRepos.map((repo, idx) => {
+                  const isRepoSelected = !normalizedUrl && idx === boundedRepoIdx;
+                  return (
+                  <li
+                    key={repo.fullName}
+                    role="option"
+                    aria-selected={isRepoSelected}
+                    onMouseMove={() => setFocusedRepoIdx(idx)}
+                    onClick={() => onProceedWithUrl(repo.cloneUrl)}
+                    className={cn(
+                      "flex cursor-default items-center justify-between gap-3 rounded-lg px-2.5 py-2",
+                      isRepoSelected ? "bg-hover" : "hover:bg-hover",
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <GitHubLogoIcon />
+                        <span className="truncate font-medium text-fg">{repo.fullName}</span>
+                        {repo.private ? <LockIcon size={12} className="shrink-0 text-subtle" aria-label="Private" /> : null}
+                      </div>
+                      {repo.description ? (
+                        <p className="mt-0.5 truncate text-xs text-muted">{repo.description}</p>
+                      ) : null}
+                    </div>
+                    <span className="shrink-0 text-xs font-medium text-brand-text">Clone</span>
+                  </li>
+                  );
+                })}
+              </ul>
+            ) : githubConnected === false ? (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken/60 px-3 py-2.5 text-xs text-muted">
+                <span>Connect GitHub in Connectors to browse your repositories directly.</span>
+                <Button size="sm" variant="ghost" onClick={() => ctrl.openConnectors()}>
+                  <PlugsIcon size={13} /> Connect GitHub
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </main>
 
       <DialogFooter
@@ -460,9 +1161,10 @@ function useDirectoryListing(
 }
 
 interface DirectoryBrowserViewProps {
+  title: string;
+  target: WizardTargetMode;
   initialPath: string;
   cloneSourceUrl: string | null;
-  targetProjectCwd?: string | null;
   onNavigateBack?: () => void;
 }
 
@@ -516,19 +1218,30 @@ function DirectoryBrowserRow({
 }
 
 function DirectoryBrowserView({
+  title,
+  target,
   initialPath,
   cloneSourceUrl,
-  targetProjectCwd,
   onNavigateBack,
 }: DirectoryBrowserViewProps): JSX.Element {
   const ctrl = useController();
   const loadedProjects = useApp((state) => state.projects);
+  const targetProjectCwd = target.kind === "folder" ? target.folderFor : null;
+  const repointTargetCwd = target.kind === "repoint" ? target.repointFor : null;
+  const moveSessionId = target.kind === "moveSession" ? target.moveSessionId : null;
+
   const targetProject = targetProjectCwd
     ? (loadedProjects.find((p) => p.cwd === targetProjectCwd) ?? null)
-    : null;
+    : target.kind === "repoint"
+      ? (loadedProjects.find((p) => p.cwd === target.projectCwd) ?? null)
+      : null;
+
   const currentPlatform = useApp((state) => state.env?.platform ?? "");
   const isOperationActive = useApp((state) =>
-    Boolean(state.busy[cloneSourceUrl ? "cloneProject" : "addProject"]),
+    Boolean(
+      state.busy[cloneSourceUrl ? "cloneProject" : "addProject"] ||
+        (moveSessionId ? state.busy[`moveSession:${moveSessionId}`] : false),
+    ),
   );
 
   const [pathInputText, setPathInputText] = useState(initialPath);
@@ -570,14 +1283,24 @@ function DirectoryBrowserView({
     };
   }, [activeListing, leaf, isWin]);
 
-  const existingProjectMatch =
-    !cloneSourceUrl && resolvedTarget
-      ? targetProjectCwd
-        ? targetProject && targetProject.folders.some((f) => sameFolder(f.cwd, resolvedTarget.path))
-          ? targetProject
-          : null
-        : (loadedProjects.find((p) => p.folders.some((f) => sameFolder(f.cwd, resolvedTarget.path))) ?? null)
-      : null;
+  const existingProjectMatch = useMemo(() => {
+    if (cloneSourceUrl || !resolvedTarget) return null;
+    if (targetProjectCwd) {
+      return targetProject && targetProject.folders.some((f) => sameFolder(f.cwd, resolvedTarget.path))
+        ? targetProject
+        : null;
+    }
+    if (repointTargetCwd) {
+      if (sameFolder(repointTargetCwd, resolvedTarget.path)) return null;
+      return targetProject && targetProject.folders.some((f) => sameFolder(f.cwd, resolvedTarget.path))
+        ? targetProject
+        : null;
+    }
+    if (moveSessionId) {
+      return null;
+    }
+    return loadedProjects.find((p) => p.folders.some((f) => sameFolder(f.cwd, resolvedTarget.path))) ?? null;
+  }, [cloneSourceUrl, resolvedTarget, targetProjectCwd, repointTargetCwd, moveSessionId, targetProject, loadedProjects]);
 
   useEffect(() => {
     const el = inputDomRef.current;
@@ -608,12 +1331,38 @@ function DirectoryBrowserView({
     if (!resolvedTarget || isOperationActive) return;
 
     if (cloneSourceUrl) {
-      void ctrl.cloneProject(cloneSourceUrl, resolvedTarget.path);
-    } else if (targetProjectCwd) {
-      if (!existingProjectMatch && resolvedTarget.exists) {
-        void ctrl.addProjectFolder(targetProjectCwd, resolvedTarget.path);
+      if (moveSessionId) {
+        void ctrl.cloneProject(cloneSourceUrl, resolvedTarget.path, { moveSessionId });
+      } else if (repointTargetCwd) {
+        void ctrl.cloneProject(cloneSourceUrl, resolvedTarget.path, { repointCwd: repointTargetCwd });
+      } else if (targetProjectCwd) {
+        void ctrl.cloneProject(cloneSourceUrl, resolvedTarget.path, { attachToCwd: targetProjectCwd });
+      } else {
+        void ctrl.cloneProject(cloneSourceUrl, resolvedTarget.path);
       }
-    } else if (existingProjectMatch) {
+      return;
+    }
+
+    if (moveSessionId) {
+      void ctrl.moveSession(moveSessionId, resolvedTarget.path, { create: !resolvedTarget.exists });
+      return;
+    }
+
+    if (repointTargetCwd) {
+      if (!existingProjectMatch) {
+        void ctrl.repointProjectFolder(repointTargetCwd, resolvedTarget.path, { create: !resolvedTarget.exists });
+      }
+      return;
+    }
+
+    if (targetProjectCwd) {
+      if (!existingProjectMatch) {
+        void ctrl.addProjectFolder(targetProjectCwd, resolvedTarget.path, { create: !resolvedTarget.exists });
+      }
+      return;
+    }
+
+    if (existingProjectMatch) {
       ctrl.setAddProjectOpen(false);
       const matchedCwd =
         existingProjectMatch.folders.find((f) => sameFolder(f.cwd, resolvedTarget.path))?.cwd ??
@@ -659,21 +1408,35 @@ function DirectoryBrowserView({
     }
   };
 
+  const willCreateNew = Boolean(resolvedTarget && !resolvedTarget.exists && !cloneSourceUrl);
+
   const primaryBtnText = cloneSourceUrl
     ? "Clone"
-    : targetProjectCwd
-      ? existingProjectMatch
-        ? "Already added"
-        : "Add folder"
-      : existingProjectMatch
-        ? "Open"
-        : resolvedTarget && !resolvedTarget.exists
-          ? "Create & Add"
-          : "Add";
+    : moveSessionId
+      ? willCreateNew
+        ? "Create & Move"
+        : "Move here"
+      : repointTargetCwd
+        ? existingProjectMatch
+          ? "Already added"
+          : willCreateNew
+            ? "Create & Use"
+            : "Use folder"
+        : targetProjectCwd
+          ? existingProjectMatch
+            ? "Already added"
+            : willCreateNew
+              ? "Create & Add"
+              : "Add folder"
+          : existingProjectMatch
+            ? "Open"
+            : willCreateNew
+              ? "Create & Add"
+              : "Add";
 
   const isActionDisabled =
     !resolvedTarget ||
-    (targetProjectCwd !== null && targetProjectCwd !== undefined && (Boolean(existingProjectMatch) || !resolvedTarget.exists));
+    ((targetProjectCwd !== null || repointTargetCwd !== null) && Boolean(existingProjectMatch));
 
   const hasRowFocus = selectedRowIdx >= 0;
 
@@ -696,21 +1459,17 @@ function DirectoryBrowserView({
         <Spinner size={12} /> Loading folders
       </span>
     );
-  } else if (targetProjectCwd && existingProjectMatch) {
+  } else if ((targetProjectCwd || repointTargetCwd) && existingProjectMatch) {
     footerStatusFeedback = `This folder is already part of ${targetProject?.displayName ?? "the project"}.`;
   } else if (activeListing && !activeListing.exists) {
     footerStatusFeedback = cloneSourceUrl
       ? "This folder does not exist yet. Cloning creates it."
-      : targetProjectCwd
-        ? "This folder does not exist."
-        : "This folder does not exist yet. Press Enter to create it and add it.";
+      : "This folder does not exist yet. Press Enter to create it.";
   } else if (activeListing && folderRowItems.length === 0) {
     footerStatusFeedback = leaf
       ? cloneSourceUrl
         ? `Cloning creates ${leaf} here.`
-        : targetProjectCwd
-          ? `No folder starts with “${leaf}”.`
-          : `No folder starts with “${leaf}”. Press Enter to create it.`
+        : `No folder starts with “${leaf}”. Press Enter to create it.`
       : "No folders here.";
   }
 
@@ -718,6 +1477,7 @@ function DirectoryBrowserView({
 
   return (
     <>
+      <ContextBanner title={title} />
       <DialogHeader
         onBack={onNavigateBack}
         icon={<FolderPlusIcon size={17} />}
@@ -757,9 +1517,13 @@ function DirectoryBrowserView({
         <p className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-subtle">
           {cloneSourceUrl
             ? "Clone into"
-            : targetProject
-              ? `Add a folder to ${targetProject.displayName}`
-              : "Folders"}
+            : moveSessionId
+              ? "Choose destination folder"
+              : repointTargetCwd
+                ? "Choose replacement folder"
+                : targetProject
+                  ? `Add a folder to ${targetProject.displayName}`
+                  : "Folders"}
         </p>
 
         <ul ref={listboxDomRef} id={listboxElemId} role="listbox" aria-label="Folders" className="list-none p-0 m-0">

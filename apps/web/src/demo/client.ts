@@ -6,8 +6,9 @@
 import { AncillaError, parseModelCatalog, researchLive } from "@ancilla/ui";
 import type {
   AccountView, AncillaClient, AncillaEvent, ApprovalDecisionInput, ApprovalMode,
-  ApprovalRequest, AttachmentView, DirectoryListing, EnvironmentStatus, EventHandler,
-  FileContent, FileEntry, FileListing, GoalAction, LiveView, ModelCatalog, ModelOption,
+  ApprovalRequest, AttachmentView, CloudRootEntry, DirectoryListing, EnvironmentStatus, EventHandler,
+  FileContent, FileEntry, FileListing, GitHubRepoList, GoalAction, GoogleDriveFolderList,
+  GoogleDriveSyncResult, LiveView, ModelCatalog, ModelOption,
   MspItem, OutputRange, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
   ResearchRunView, ResearchSettings, ResearchWorkerView, SandboxSettings, SessionSummary,
   ShellRun, SkillCatalog, TaskAction, TitleSettings, TranscriptLoad, TurnOptions,
@@ -509,7 +510,11 @@ export class DemoAncillaClient implements AncillaClient {
     this.dispatchToSubscribers({ type: "sessions-changed" });
     return { cwd: cleanCwd, warning: null };
   }
-  async addProjectFolder(cwd: string, path: string): Promise<{ project: ProjectView; warning: string | null }> {
+  async addProjectFolder(
+    cwd: string,
+    path: string,
+    _opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; warning: string | null }> {
     const cleanFolder = this.normalizeFolderPath(path);
     const parentProject = this.registeredProjects.find((p) => p.cwd === cwd);
     if (!parentProject) {
@@ -557,9 +562,220 @@ export class DemoAncillaClient implements AncillaClient {
     this.dispatchToSubscribers({ type: "sessions-changed" });
     return { ...parentProject };
   }
-  async cloneProject(_url: string, path: string): Promise<{ cwd: string; warning: string | null }> {
-    const created = await this.addProject(path);
-    return { ...created, warning: "Nothing was cloned: this is the demo, so the project starts empty." };
+  async cloneProject(
+    _url: string,
+    path: string,
+    opts?: { attachToCwd?: string; repointCwd?: string },
+  ): Promise<{ cwd: string; project?: ProjectView; warning: string | null }> {
+    const cleanPath = this.normalizeFolderPath(path);
+    const demoWarn = "Nothing was cloned: this is the demo, so the project starts empty.";
+    if (opts?.repointCwd) {
+      const repointed = await this.repointProjectFolder(opts.repointCwd, cleanPath, { create: true });
+      return { cwd: repointed.newCwd, project: repointed.project, warning: demoWarn };
+    }
+    if (opts?.attachToCwd) {
+      const attached = await this.addProjectFolder(opts.attachToCwd, cleanPath);
+      return { cwd: cleanPath, project: attached.project, warning: demoWarn };
+    }
+    const created = await this.addProject(cleanPath);
+    const project = this.registeredProjects.find((p) => p.cwd === created.cwd);
+    return { ...created, ...(project ? { project } : {}), warning: demoWarn };
+  }
+  async renameProject(cwd: string, displayName: string | null): Promise<ProjectView> {
+    const trimmed = displayName?.trim() ?? "";
+    let matchedRoot: ProjectView | null = null;
+    this.registeredProjects = this.registeredProjects.map((proj) => {
+      const isRoot = proj.cwd === cwd;
+      const hasFolder = proj.folders.some((f) => f.cwd === cwd);
+      if (!isRoot && !hasFolder) return proj;
+      const nextName = trimmed || extractBaseName(cwd);
+      const nextCustom = trimmed.length > 0 ? true : undefined;
+      const updated: ProjectView = {
+        ...proj,
+        ...(isRoot ? { displayName: nextName, customName: nextCustom } : {}),
+        folders: proj.folders.map((f) =>
+          f.cwd === cwd ? { ...f, displayName: nextName, customName: nextCustom } : f,
+        ),
+      };
+      matchedRoot = updated;
+      return updated;
+    });
+    if (!matchedRoot) {
+      throw new Error("Unknown project folder.");
+    }
+    this.dispatchToSubscribers({ type: "sessions-changed" });
+    return matchedRoot;
+  }
+  async repointProjectFolder(
+    oldCwd: string,
+    newPath: string,
+    _opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; oldCwd: string; newCwd: string; warning: string | null }> {
+    const cleanNew = this.normalizeFolderPath(newPath);
+    let updatedRoot: ProjectView | null = null;
+    this.registeredProjects = this.registeredProjects.map((proj) => {
+      const isRoot = proj.cwd === oldCwd;
+      const hasFolder = proj.folders.some((f) => f.cwd === oldCwd);
+      if (!isRoot && !hasFolder) return proj;
+      const updated: ProjectView = {
+        ...proj,
+        ...(isRoot
+          ? {
+              cwd: cleanNew,
+              displayName: proj.customName ? proj.displayName : extractBaseName(cleanNew),
+            }
+          : {}),
+        folders: proj.folders.map((f) =>
+          f.cwd === oldCwd
+            ? { ...f, cwd: cleanNew, displayName: f.customName ? f.displayName : extractBaseName(cleanNew) }
+            : f,
+        ),
+      };
+      updatedRoot = updated;
+      return updated;
+    });
+    if (!updatedRoot) {
+      throw new Error("Unknown project folder.");
+    }
+    for (const thread of this.activeThreads.values()) {
+      if (thread.summary.cwd === oldCwd) {
+        thread.summary = { ...thread.summary, cwd: cleanNew };
+      }
+    }
+    this.dispatchToSubscribers({ type: "sessions-changed" });
+    return { project: updatedRoot, oldCwd, newCwd: cleanNew, warning: null };
+  }
+  async promoteProjectFolder(projectCwd: string, folderCwd: string): Promise<ProjectView> {
+    const projIdx = this.registeredProjects.findIndex((p) => p.cwd === projectCwd);
+    const proj = projIdx >= 0 ? this.registeredProjects[projIdx] : null;
+    const promotedFolder = proj?.folders.find((f, i) => i > 0 && f.cwd === folderCwd);
+    if (!proj || !promotedFolder) {
+      throw new Error("That folder is not part of this project.");
+    }
+    const oldPrimary = proj.folders[0]!;
+    const transferCustom = Boolean(proj.customName && !promotedFolder.customName);
+    const nextPrimary = {
+      ...promotedFolder,
+      displayName: transferCustom ? proj.displayName : promotedFolder.displayName,
+      ...(transferCustom ? { customName: true } : {}),
+    };
+    const demotedOldPrimary = {
+      ...oldPrimary,
+      displayName: transferCustom ? extractBaseName(projectCwd) : oldPrimary.displayName,
+      customName: transferCustom ? undefined : oldPrimary.customName,
+    };
+    const restFolders = proj.folders.filter((f, i) => i > 0 && f.cwd !== folderCwd);
+    const updated: ProjectView = {
+      ...proj,
+      cwd: folderCwd,
+      displayName: nextPrimary.displayName,
+      customName: nextPrimary.customName,
+      cloud: nextPrimary.cloud ?? null,
+      folders: [nextPrimary, demotedOldPrimary, ...restFolders],
+    };
+    this.registeredProjects[projIdx] = updated;
+    this.dispatchToSubscribers({ type: "sessions-changed" });
+    return { ...updated };
+  }
+  async archiveSettledSessions(projectCwd: string, sessionIds?: string[]): Promise<{ archivedCount: number }> {
+    const proj = this.registeredProjects.find((p) => p.cwd === projectCwd || p.folders.some((f) => f.cwd === projectCwd));
+    const folderSet = new Set(proj ? proj.folders.map((f) => f.cwd) : [projectCwd]);
+    const filterIds = sessionIds ? new Set(sessionIds) : null;
+    let count = 0;
+    for (const thread of this.activeThreads.values()) {
+      const s = thread.summary;
+      if (
+        !s.archived &&
+        s.settled &&
+        !s.live?.activeTurnId &&
+        folderSet.has(s.cwd) &&
+        (!filterIds || filterIds.has(s.sessionId))
+      ) {
+        thread.summary = { ...s, archived: true };
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      this.dispatchToSubscribers({ type: "sessions-changed" });
+    }
+    return { archivedCount: count };
+  }
+  async listCloudRoots(): Promise<CloudRootEntry[]> {
+    return [
+      { id: "google_drive:/home/demo/Google Drive", kind: "google_drive", label: "Google Drive", path: `${HOME}/notes` },
+      { id: "onedrive:/home/demo/OneDrive", kind: "onedrive", label: "OneDrive", path: `${HOME}/code` },
+    ];
+  }
+  async listGoogleDriveFolders(opts?: { parentId?: string; q?: string }): Promise<GoogleDriveFolderList> {
+    const sample: GoogleDriveFolderList["folders"] = [
+      { id: "demo-specs-01", name: "Product Specs", modifiedTime: iso(this.baselineTimestamp), webViewLink: "https://drive.google.com/drive/folders/demo-specs-01" },
+      { id: "demo-notes-02", name: "Engineering Notes", modifiedTime: iso(this.baselineTimestamp - DAY), webViewLink: "https://drive.google.com/drive/folders/demo-notes-02" },
+    ];
+    const q = opts?.q?.trim().toLowerCase() ?? "";
+    const filtered = opts?.parentId ? [] : q ? sample.filter((f) => f.name.toLowerCase().includes(q)) : sample;
+    return { connected: true, folders: filtered, error: null };
+  }
+  async syncGoogleDriveFolder(input: {
+    folderIdOrUrl: string;
+    destinationPath?: string;
+    attachToCwd?: string;
+    repointCwd?: string;
+  }): Promise<GoogleDriveSyncResult> {
+    const slug = input.folderIdOrUrl.replace(/[^A-Za-z0-9_-]+/g, "-").slice(-16) || "drive-folder";
+    const destCwd = input.destinationPath ? this.normalizeFolderPath(input.destinationPath) : `${HOME}/cloud/${slug}`;
+    const cloudMeta = {
+      version: 1 as const,
+      provider: "google_drive" as const,
+      folderId: slug,
+      folderName: slug,
+      webViewLink: `https://drive.google.com/drive/folders/${slug}`,
+      syncedAt: iso(Date.now()),
+      fileCount: 3,
+    };
+    if (input.repointCwd) {
+      const rep = await this.repointProjectFolder(input.repointCwd, destCwd);
+      this.registeredProjects = this.registeredProjects.map((p) => {
+        if (p.cwd !== rep.project.cwd) return p;
+        const nextFolders = p.folders.map((f) => (f.cwd === destCwd ? { ...f, cloud: cloudMeta } : f));
+        return {
+          ...p,
+          ...(p.cwd === destCwd ? { cloud: cloudMeta } : {}),
+          folders: nextFolders,
+        };
+      });
+      const updatedProj = this.registeredProjects.find((p) => p.cwd === rep.project.cwd) ?? rep.project;
+      return { cwd: destCwd, project: { ...updatedProj }, syncedFiles: 3, warning: null };
+    }
+    if (input.attachToCwd) {
+      const attached = await this.addProjectFolder(input.attachToCwd, destCwd);
+      this.registeredProjects = this.registeredProjects.map((p) =>
+        p.cwd === attached.project.cwd
+          ? {
+              ...p,
+              folders: p.folders.map((f) => (f.cwd === destCwd ? { ...f, cloud: cloudMeta } : f)),
+            }
+          : p,
+      );
+      const updatedProj = this.registeredProjects.find((p) => p.cwd === attached.project.cwd) ?? attached.project;
+      return { cwd: destCwd, project: { ...updatedProj }, syncedFiles: 3, warning: null };
+    }
+    await this.addProject(destCwd);
+    const proj = this.registeredProjects.find((p) => p.cwd === destCwd)!;
+    proj.cloud = cloudMeta;
+    proj.folders = proj.folders.map((f, i) => (i === 0 ? { ...f, cloud: cloudMeta } : f));
+    return { cwd: destCwd, project: { ...proj }, syncedFiles: 3, warning: null };
+  }
+  async resyncGoogleDriveFolder(cwd: string): Promise<{ cwd: string; syncedFiles: number; syncedAt: string }> {
+    return { cwd, syncedFiles: 3, syncedAt: iso(Date.now()) };
+  }
+  async listGitHubRepos(q?: string): Promise<GitHubRepoList> {
+    const sample: GitHubRepoList["repos"] = [
+      { fullName: "demo/atlas-api", cloneUrl: "https://github.com/demo/atlas-api.git", private: false, description: "HTTP gateway and event stream", updatedAt: iso(this.baselineTimestamp) },
+      { fullName: "demo/lumen-web", cloneUrl: "https://github.com/demo/lumen-web.git", private: true, description: "Frontend workspace UI", updatedAt: iso(this.baselineTimestamp - HOUR) },
+    ];
+    const query = q?.trim().toLowerCase() ?? "";
+    const repos = query ? sample.filter((r) => r.fullName.toLowerCase().includes(query)) : sample;
+    return { connected: true, repos };
   }
   async listDirectory(path: string): Promise<DirectoryListing> {
     const sampleTree: Record<string, string[]> = {
@@ -702,7 +918,7 @@ export class DemoAncillaClient implements AncillaClient {
   }
   async updateSession(
     sessionId: string,
-    patch: { title?: string; archived?: boolean; settled?: boolean },
+    patch: { title?: string; archived?: boolean; settled?: boolean; cwd?: string },
   ): Promise<SessionSummary | null> {
     const thread = this.activeThreads.get(sessionId);
     if (!thread) {
@@ -711,6 +927,11 @@ export class DemoAncillaClient implements AncillaClient {
     const currentIso = iso(Date.now());
     let updated: SessionSummary = { ...thread.summary };
 
+    if (patch.cwd !== undefined && patch.cwd.trim()) {
+      const destCwd = this.normalizeFolderPath(patch.cwd);
+      await this.addProject(destCwd);
+      updated = { ...updated, cwd: destCwd };
+    }
     if (patch.title !== undefined) {
       updated = { ...updated, title: patch.title, titleSource: "user" };
     }
@@ -725,6 +946,11 @@ export class DemoAncillaClient implements AncillaClient {
 
     thread.summary = updated;
     return updated;
+  }
+  async deleteSession(sessionId: string): Promise<void> {
+    this.abortSessionTimers(sessionId);
+    this.activeThreads.delete(sessionId);
+    this.dispatchToSubscribers({ type: "sessions-changed" });
   }
   async forkSession(sessionId: string): Promise<SessionSummary> {
     const parentSession = this.activeThreads.get(sessionId);

@@ -16,13 +16,17 @@ import type {
   ApprovalDecisionInput,
   ApprovalMode,
   AttachmentView,
+  CloudRootEntry,
   DirectoryListing,
   EnvironmentStatus,
   EventHandler,
   FileContent,
   FileEntry,
   FileListing,
+  GitHubRepoList,
   GoalAction,
+  GoogleDriveFolderList,
+  GoogleDriveSyncResult,
   LinuxSetupView,
   ModelCatalog,
   ModelOption,
@@ -267,16 +271,68 @@ export class WebAncillaClient implements AncillaClient {
     return { cwd: outcome.project.cwd, warning: outcome.warning };
   }
 
-  public async cloneProject(repoUrl: string, destPath: string): Promise<{ cwd: string; warning: string | null }> {
-    const outcome = await callDaemon<{ project: { cwd: string }; warning: string | null }>("POST", "/api/projects/clone", {
+  public async cloneProject(
+    repoUrl: string,
+    destPath: string,
+    opts?: { attachToCwd?: string; repointCwd?: string },
+  ): Promise<{ cwd: string; project?: ProjectView; warning: string | null }> {
+    const outcome = await callDaemon<{
+      cwd?: string;
+      project: ProjectView;
+      warning: string | null;
+    }>("POST", "/api/projects/clone", {
       url: repoUrl,
       path: destPath,
+      ...(opts?.attachToCwd ? { attachToCwd: opts.attachToCwd } : {}),
+      ...(opts?.repointCwd ? { repointCwd: opts.repointCwd } : {}),
     });
-    return { cwd: outcome.project.cwd, warning: outcome.warning };
+    return {
+      cwd: outcome.cwd ?? outcome.project.cwd,
+      project: outcome.project,
+      warning: outcome.warning ?? null,
+    };
   }
 
   public listDirectory(targetDir: string): Promise<DirectoryListing> {
     return callDaemon<DirectoryListing>("GET", `/api/fs/list?path=${uriEncode(targetDir)}`);
+  }
+
+  public async listCloudRoots(): Promise<CloudRootEntry[]> {
+    const res = await callDaemon<{ roots: CloudRootEntry[] }>("GET", "/api/fs/cloud-roots");
+    return res.roots ?? [];
+  }
+
+  public listGoogleDriveFolders(opts?: { parentId?: string; q?: string }): Promise<GoogleDriveFolderList> {
+    const queryParts = [
+      opts?.parentId ? `parentId=${uriEncode(opts.parentId)}` : "",
+      opts?.q ? `q=${uriEncode(opts.q)}` : "",
+    ]
+      .filter(Boolean)
+      .join("&");
+    return callDaemon<GoogleDriveFolderList>(
+      "GET",
+      `/api/projects/cloud/gdrive/folders${queryParts ? `?${queryParts}` : ""}`,
+    );
+  }
+
+  public syncGoogleDriveFolder(input: {
+    folderIdOrUrl: string;
+    destinationPath?: string;
+    attachToCwd?: string;
+    repointCwd?: string;
+  }): Promise<GoogleDriveSyncResult> {
+    return callDaemon<GoogleDriveSyncResult>("POST", "/api/projects/cloud/gdrive/sync", input);
+  }
+
+  public resyncGoogleDriveFolder(
+    cwd: string,
+  ): Promise<{ cwd: string; syncedFiles: number; syncedAt: string; warning?: string | null }> {
+    return callDaemon("POST", "/api/projects/cloud/gdrive/resync", { cwd });
+  }
+
+  public listGitHubRepos(q?: string): Promise<GitHubRepoList> {
+    const query = q ? `?q=${uriEncode(q)}` : "";
+    return callDaemon<GitHubRepoList>("GET", `/api/projects/cloud/github/repos${query}`);
   }
 
   public async revealPath(destinationPath: string): Promise<void> {
@@ -287,10 +343,64 @@ export class WebAncillaClient implements AncillaClient {
     await callDaemon("DELETE", `/api/projects?cwd=${uriEncode(projectDir)}`);
   }
 
-  public async addProjectFolder(projectDir: string, subfolderPath: string): Promise<{ project: ProjectView; warning: string | null }> {
+  public async renameProject(projectOrFolderCwd: string, displayName: string | null): Promise<ProjectView> {
+    const res = await callDaemon<{ project: ProjectView }>("PATCH", "/api/projects", {
+      cwd: projectOrFolderCwd,
+      displayName,
+    });
+    return res.project;
+  }
+
+  public async repointProjectFolder(
+    folderCwd: string,
+    newPath: string,
+    opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; oldCwd: string; newCwd: string; warning: string | null }> {
+    const res = await callDaemon<{
+      project: ProjectView;
+      oldCwd: string;
+      newCwd: string;
+      warning?: string | null;
+    }>("PATCH", "/api/projects/folder-path", {
+      cwd: folderCwd,
+      path: newPath,
+      ...(opts?.create ? { create: true } : {}),
+    });
+    return {
+      project: res.project,
+      oldCwd: res.oldCwd,
+      newCwd: res.newCwd,
+      warning: res.warning ?? null,
+    };
+  }
+
+  public async promoteProjectFolder(projectCwd: string, folderCwd: string): Promise<ProjectView> {
+    const res = await callDaemon<{ project: ProjectView }>("POST", "/api/projects/folders/promote", {
+      cwd: projectCwd,
+      path: folderCwd,
+    });
+    return res.project;
+  }
+
+  public async archiveSettledSessions(
+    projectCwd: string,
+    sessionIds?: string[],
+  ): Promise<{ archivedCount: number }> {
+    return callDaemon<{ archivedCount: number }>("POST", "/api/projects/archive-settled", {
+      cwd: projectCwd,
+      ...(sessionIds ? { sessionIds } : {}),
+    });
+  }
+
+  public async addProjectFolder(
+    projectDir: string,
+    subfolderPath: string,
+    opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; warning: string | null }> {
     const added = await callDaemon<{ project: ProjectView; warning?: string | null }>("POST", "/api/projects/folders", {
       cwd: projectDir,
       path: subfolderPath,
+      ...(opts?.create ? { create: true } : {}),
     });
     return { project: added.project, warning: added.warning ?? null };
   }
@@ -467,9 +577,16 @@ export class WebAncillaClient implements AncillaClient {
     return callDaemon<TranscriptLoad>("POST", `/api/sessions/${uriEncode(sessionKey)}/resume`, loadOpts ?? {});
   }
 
-  public async updateSession(sessionKey: string, updatePatch: { title?: string; archived?: boolean }): Promise<SessionSummary | null> {
+  public async updateSession(
+    sessionKey: string,
+    updatePatch: { title?: string; archived?: boolean; settled?: boolean; cwd?: string; create?: boolean },
+  ): Promise<SessionSummary | null> {
     const outcome = await callDaemon<{ session: SessionSummary | null }>("PATCH", `/api/sessions/${uriEncode(sessionKey)}`, updatePatch);
     return outcome.session;
+  }
+
+  public async deleteSession(sessionKey: string): Promise<void> {
+    await callDaemon("DELETE", `/api/sessions/${uriEncode(sessionKey)}`);
   }
 
   public async sendTurn(

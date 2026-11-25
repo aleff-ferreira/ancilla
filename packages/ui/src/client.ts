@@ -5,9 +5,10 @@
 
 import type {
   AccountLoginProgress, AccountLoginResult, AccountView, AccountsHealth,
-  AncillaEvent, ApprovalMode, AttachmentView, DirectoryListing,
+  AncillaEvent, ApprovalMode, AttachmentView, CloudRootEntry, DirectoryListing,
   EnvironmentStatus, FileContent, FileEntry, FileListing,
-  GoalAction, IfBusy, LinuxSetupView, ModelCatalog,
+  GitHubRepoList, GoalAction, GoogleDriveFolderList, GoogleDriveSyncResult,
+  IfBusy, LinuxSetupView, ModelCatalog,
   ModelOption, OutgoingAttachment, OutputRange, PlanUsageReport,
   ProjectView, ProviderAccountView, ProviderId, ProviderLoginResult,
   ProvidersCatalogView, ReasoningEffort, ResearchConfig, ResearchExport,
@@ -72,11 +73,37 @@ export interface AncillaClient {
   repairLinuxStorage?(targetAccountId?: string | null): Promise<LinuxSetupView>;
   listProjects(): Promise<ProjectView[]>;
   addProject(directoryPath: string, opts?: { create?: boolean }): Promise<{ cwd: string; warning: string | null }>;
-  cloneProject(repositoryUrl: string, destinationPath: string): Promise<{ cwd: string; warning: string | null }>;
+  cloneProject(
+    repositoryUrl: string,
+    destinationPath: string,
+    opts?: { attachToCwd?: string; repointCwd?: string },
+  ): Promise<{ cwd: string; project?: ProjectView; warning: string | null }>;
   listDirectory(folderPath: string): Promise<DirectoryListing>;
+  listCloudRoots?(): Promise<CloudRootEntry[]>;
+  listGoogleDriveFolders?(opts?: { parentId?: string; q?: string }): Promise<GoogleDriveFolderList>;
+  syncGoogleDriveFolder?(input: {
+    folderIdOrUrl: string;
+    destinationPath?: string;
+    attachToCwd?: string;
+    repointCwd?: string;
+  }): Promise<GoogleDriveSyncResult>;
+  resyncGoogleDriveFolder?(cwd: string): Promise<{ cwd: string; syncedFiles: number; syncedAt: string; warning?: string | null }>;
+  listGitHubRepos?(q?: string): Promise<GitHubRepoList>;
   revealPath(targetLocation: string): Promise<void>;
   hideProject(projectCwd: string): Promise<void>;
-  addProjectFolder(projectCwd: string, folderToAdd: string): Promise<{ project: ProjectView; warning: string | null }>;
+  renameProject?(projectOrFolderCwd: string, displayName: string | null): Promise<ProjectView>;
+  repointProjectFolder?(
+    folderCwd: string,
+    newPath: string,
+    opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; oldCwd: string; newCwd: string; warning: string | null }>;
+  promoteProjectFolder?(projectCwd: string, folderCwd: string): Promise<ProjectView>;
+  archiveSettledSessions?(projectCwd: string, sessionIds?: string[]): Promise<{ archivedCount: number }>;
+  addProjectFolder(
+    projectCwd: string,
+    folderToAdd: string,
+    opts?: { create?: boolean },
+  ): Promise<{ project: ProjectView; warning: string | null }>;
   removeProjectFolder(projectCwd: string, folderToRemove: string): Promise<ProjectView>;
   setPinned(projectCwd: string, isPinned: boolean): Promise<void>;
   setProjectOrder(orderedCwds: string[]): Promise<void>;
@@ -89,7 +116,11 @@ export interface AncillaClient {
   ): Promise<SessionSummary>;
   loadTranscript(targetSessionId: string, loadOpts?: { refresh?: boolean }): Promise<TranscriptLoad>;
   assetUrl(resourcePath: string): string;
-  updateSession(targetSessionId: string, delta: { title?: string; archived?: boolean; settled?: boolean }): Promise<SessionSummary | null>;
+  updateSession(
+    targetSessionId: string,
+    delta: { title?: string; archived?: boolean; settled?: boolean; cwd?: string; create?: boolean },
+  ): Promise<SessionSummary | null>;
+  deleteSession?(targetSessionId: string): Promise<void>;
   sendTurn(targetSessionId: string, promptText: string, turnOpts?: TurnOptions): Promise<{ turnId: string | null; disposition: string | null; attachments?: AttachmentView[] }>;
   interruptTurn(targetSessionId: string, turnIdToHalt?: string): Promise<void>;
   unqueueTurn(targetSessionId: string, queuedTurnId: string): Promise<void>;

@@ -1,12 +1,13 @@
 import {
-  ArchiveIcon, ArrowClockwiseIcon, ArrowLineDownIcon, ArrowUUpLeftIcon, ArrowsClockwiseIcon,
-  BrainIcon, CaretRightIcon, ChartBarIcon, CheckIcon, CodeIcon, CopyIcon, DotsThreeIcon,
-  DownloadSimpleIcon, FolderIcon, FolderOpenIcon, FolderPlusIcon, FunnelSimpleIcon,
-  GearSixIcon, GitBranchIcon, MagnifyingGlassIcon, MonitorIcon, MoonIcon, NotePencilIcon,
+  ArchiveIcon, ArrowClockwiseIcon, ArrowCounterClockwiseIcon, ArrowLineDownIcon, ArrowSquareOutIcon,
+  ArrowUUpLeftIcon, ArrowsClockwiseIcon, ArrowsLeftRightIcon, BrainIcon, CaretRightIcon, ChartBarIcon,
+  CheckIcon, CloudArrowDownIcon, CloudIcon, CodeIcon, CopyIcon, DotsThreeIcon,
+  DownloadSimpleIcon, FolderIcon, FolderOpenIcon, FolderPlusIcon, FolderStarIcon, FunnelSimpleIcon,
+  GearSixIcon, GitBranchIcon, GitForkIcon, MagnifyingGlassIcon, MonitorIcon, MoonIcon, NotePencilIcon,
   PauseIcon, PencilSimpleIcon, PlayIcon, PushPinIcon, PushPinSlashIcon, ShieldSlashIcon,
   SidebarSimpleIcon, StackIcon, SunIcon, TargetIcon, XIcon,
 } from "../ui/icons.js";
-import { memo, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { shallowEqual, useApp, useController, useNow } from "../../app/context.js";
 import { useOverlayDragProps, useTitlebarOverlay } from "../../app/frame.js";
 import { basename, formatElapsed, relativeTime } from "../../model/format.js";
@@ -18,13 +19,14 @@ import {
 } from "../../model/status.js";
 import { CODE_THEMES, DEFAULT_SIDEBAR_WIDTH, type CodeTheme } from "../../model/store.js";
 import { providerBadgeName } from "../../model/models.js";
+import { researchLive } from "../../model/research.js";
 import type { UpdateState } from "../../model/updates.js";
-import type { ProjectView, ProviderId, SessionSummary } from "../../types.js";
+import type { ProjectFolder, ProjectView, ProviderId, SessionSummary } from "../../types.js";
 import {
   Menu, MenuCheck, MenuContent, MenuItem, MenuOption, MenuRadioGroup,
-  MenuSeparator, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger, Tip,
+  MenuSeparator, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger, Modal, Tip,
 } from "../ui/overlays.js";
-import { IconButton, Logo, MOD, Shortcut, Spinner, cn, isMac } from "../ui/primitives.js";
+import { Button, IconButton, Logo, MOD, Shortcut, Spinner, cn, isMac } from "../ui/primitives.js";
 import { StatusGlyph } from "../ui/StatusGlyph.js";
 import type { SidebarCrewSummary } from "../../model/crew.js";
 import { ActivityButton } from "../crew/ActivityBadge.js";
@@ -299,13 +301,22 @@ function SessionMetaDetails({
   const objectiveTone = activeObjective ? statusLabel(activeObjective.status).tone : null;
   const isGoalActive = activeObjective !== null && (objectiveTone === "active" || objectiveTone === "paused" || objectiveTone === "attention");
 
+  const folderDisplayName = useApp((s) => {
+    if (!displayProject) return null;
+    for (const p of s.projects) {
+      const f = p.folders.find((item) => item.cwd === session.cwd);
+      if (f) return f.displayName;
+    }
+    return null;
+  });
+
   if (!displayProject && !gitBranch && !isGoalActive && !crewSummary) {
     return null;
   }
 
   return (
     <span className="flex min-w-0 items-center gap-2 text-xs text-subtle">
-      {displayProject ? <span className="truncate">{basename(session.cwd)}</span> : null}
+      {displayProject ? <span className="truncate">{folderDisplayName ?? basename(session.cwd)}</span> : null}
       {isGoalActive && activeObjective ? (
         <span
           className={cn(
@@ -351,6 +362,16 @@ function ProviderSessionBadge({ accountId, providerId }: { accountId: string | n
 
 function ThreadRenameInput({ defaultValue, onCommit }: { defaultValue: string; onCommit: (text: string | null) => void }) {
   const isFinished = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
   const commitChange = (val: string | null) => {
     if (!isFinished.current) {
       isFinished.current = true;
@@ -360,38 +381,156 @@ function ThreadRenameInput({ defaultValue, onCommit }: { defaultValue: string; o
 
   return (
     <input
+      ref={inputRef}
       autoFocus
       defaultValue={defaultValue}
       aria-label="Thread title"
       onFocus={(e) => e.currentTarget.select()}
       onBlur={(e) => commitChange(e.currentTarget.value)}
       onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-        if (e.key === "Enter") commitChange(e.currentTarget.value);
-        else if (e.key === "Escape") commitChange(null);
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitChange(e.currentTarget.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          commitChange(null);
+        }
       }}
       className="relative z-10 h-6 min-w-0 flex-1 rounded-md bg-raised px-1.5 text-sm text-fg outline-none shadow-[0_0_0_1.5px_var(--focus-ring)]"
     />
   );
 }
 
-function ThreadActionMenu({ session, onTriggerRename }: { session: SessionSummary; onTriggerRename: () => void }) {
+export function ThreadMoveSubmenu({
+  session,
+  disabled = false,
+}: {
+  session: SessionSummary;
+  disabled?: boolean;
+}) {
   const ctrl = useController();
-  const threadOptions = [
-    { label: "Rename", icon: <PencilSimpleIcon size={14} />, act: onTriggerRename },
-    { label: "Copy session ID", icon: <CopyIcon size={14} />, act: () => void navigator.clipboard?.writeText(session.sessionId) },
-    { label: revealLabel(), icon: <FolderOpenIcon size={14} />, act: () => void ctrl.openFolder(session.cwd, "files") },
-  ];
+  const projects = useApp((s) => s.projects);
+
+  const folderOptions = useMemo(() => {
+    const out: Array<{ cwd: string; label: string }> = [];
+    for (const proj of projects) {
+      if (proj.folders.length <= 1) {
+        out.push({ cwd: proj.cwd, label: proj.displayName });
+      } else {
+        proj.folders.forEach((folder, idx) => {
+          out.push({
+            cwd: folder.cwd,
+            label: idx === 0 ? `${proj.displayName} (${folder.displayName})` : `${proj.displayName} / ${folder.displayName}`,
+          });
+        });
+      }
+    }
+    return out;
+  }, [projects]);
+
+  if (disabled) {
+    return (
+      <Tip label="Stop the running turn before moving this thread to another folder.">
+        <span className="block">
+          <MenuItem icon={<ArrowsLeftRightIcon size={14} />} disabled hint="turn running">
+            Move to…
+          </MenuItem>
+        </span>
+      </Tip>
+    );
+  }
+
+  return (
+    <MenuSection>
+      <MenuSectionTrigger icon={<ArrowsLeftRightIcon size={14} />}>
+        Move to…
+      </MenuSectionTrigger>
+      <MenuSectionContent className="min-w-[230px]">
+        {folderOptions.length > 0 ? (
+          <>
+            <MenuRadioGroup
+              value={session.cwd}
+              onValueChange={(targetCwd) => {
+                if (targetCwd && targetCwd !== session.cwd) {
+                  void ctrl.moveSession(session.sessionId, targetCwd);
+                }
+              }}
+            >
+              {folderOptions.map((opt) => (
+                <MenuOption
+                  key={opt.cwd}
+                  value={opt.cwd}
+                  icon={<FolderIcon size={14} />}
+                  label={opt.label}
+                />
+              ))}
+            </MenuRadioGroup>
+            <MenuDivider />
+          </>
+        ) : null}
+        <MenuItem
+          icon={<FolderPlusIcon size={14} />}
+          onSelect={() => ctrl.setAddProjectOpen({ moveSessionId: session.sessionId })}
+        >
+          New / other folder…
+        </MenuItem>
+      </MenuSectionContent>
+    </MenuSection>
+  );
+}
+
+function ThreadActionMenu({
+  session,
+  status,
+  onTriggerRename,
+}: {
+  session: SessionSummary;
+  status: SidebarEntry["status"];
+  onTriggerRename: () => void;
+}) {
+  const ctrl = useController();
+  const hasLiveResearch = useApp((s) => Boolean(s.threads[session.sessionId]?.researchRuns.some(researchLive)));
+  const isTurnBusy = isLive(status) || hasLiveResearch;
+  const supportsFork = session.capabilities?.supportsFork !== false;
+
   return (
     <DropdownMenu>
       <MenuOpenTrigger asChild>
         <IconButton size="xs" label="Thread actions"><DotsThreeIcon size={14} /></IconButton>
       </MenuOpenTrigger>
       <MenuFlyout align="end">
-        {threadOptions.map((item) => (
-          <MenuItem key={item.label} icon={item.icon} onSelect={item.act}>{item.label}</MenuItem>
-        ))}
+        <MenuItem icon={<PencilSimpleIcon size={14} />} onSelect={onTriggerRename}>Rename</MenuItem>
+        {supportsFork ? (
+          <MenuItem icon={<GitForkIcon size={14} />} onSelect={() => void ctrl.fork(session.sessionId)}>
+            Fork thread
+          </MenuItem>
+        ) : null}
+        <ThreadMoveSubmenu session={session} disabled={isTurnBusy} />
         <MenuDivider />
-        <MenuItem icon={<ArchiveIcon size={14} />} onSelect={() => void ctrl.archive(session.sessionId)}>Archive thread</MenuItem>
+        <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(session.cwd, "files")}>
+          {revealLabel()}
+        </MenuItem>
+        <MenuItem icon={<CodeIcon size={14} />} onSelect={() => void ctrl.openFolder(session.cwd, "editor")}>
+          Open in VS Code
+        </MenuItem>
+        <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(session.sessionId)}>
+          Copy session ID
+        </MenuItem>
+        <MenuDivider />
+        <MenuItem
+          icon={session.settled ? <ArrowUUpLeftIcon size={14} /> : <CheckIcon size={14} />}
+          disabled={isTurnBusy && !session.settled}
+          onSelect={() => void ctrl.setSettled(session.sessionId, !session.settled)}
+        >
+          {session.settled ? "Un-settle thread" : "Settle thread"}
+        </MenuItem>
+        <MenuItem
+          icon={<ArchiveIcon size={14} />}
+          disabled={hasLiveResearch}
+          onSelect={() => void ctrl.archive(session.sessionId)}
+        >
+          Archive thread
+        </MenuItem>
       </MenuFlyout>
     </DropdownMenu>
   );
@@ -505,7 +644,7 @@ export const ThreadRow = memo(
                 ) : !isLive(status) ? (
                   <TipIconButton tip="Settle" label="Settle thread" icon={<CheckIcon size={14} />} onClick={() => void ctrl.setSettled(session.sessionId, true)} />
                 ) : null}
-                <ThreadActionMenu session={session} onTriggerRename={() => setEditingTitle(true)} />
+                <ThreadActionMenu session={session} status={status} onTriggerRename={() => setEditingTitle(true)} />
               </div>
             </>
           ) : null}
@@ -522,71 +661,332 @@ export const ThreadRow = memo(
     prevProps.settled === nextProps.settled,
 );
 
-function ProjectActionMenu({ project }: { project: ProjectView }) {
+function ProjectRenameInput({
+  defaultValue,
+  onCommit,
+}: {
+  defaultValue: string;
+  onCommit: (nextName: string | null, cancelled?: boolean) => void;
+}) {
+  const isFinished = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const finish = (val: string | null, cancelled = false) => {
+    if (!isFinished.current) {
+      isFinished.current = true;
+      onCommit(val, cancelled);
+    }
+  };
+
+  return (
+    <input
+      ref={inputRef}
+      data-no-reorder
+      autoFocus
+      defaultValue={defaultValue}
+      aria-label="Project name"
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={(e) => finish(e.currentTarget.value, false)}
+      onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          finish(e.currentTarget.value, false);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(null, true);
+        }
+      }}
+      className="relative z-10 h-6 min-w-0 flex-1 rounded-md bg-raised px-1.5 text-sm font-medium text-fg outline-none shadow-[0_0_0_1.5px_var(--focus-ring)]"
+    />
+  );
+}
+
+function RenameFolderModal({
+  folder,
+  onClose,
+}: {
+  folder: ProjectFolder | null;
+  onClose: () => void;
+}) {
   const ctrl = useController();
+  const [name, setName] = useState(folder?.displayName ?? "");
+
+  return (
+    <Modal
+      open={folder !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title="Rename folder"
+      description={folder ? folder.cwd : undefined}
+    >
+      {folder ? (
+        <form
+          className="mt-3 flex flex-col gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void ctrl.renameProject(folder.cwd, name.trim() || null);
+            onClose();
+          }}
+        >
+          <input
+            autoFocus
+            type="text"
+            value={name}
+            aria-label="Folder display name"
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setName(e.currentTarget.value)}
+            placeholder={basename(folder.cwd)}
+            className="h-9 w-full rounded-lg bg-sunken px-3 text-sm text-fg outline-none shadow-[0_0_0_1px_var(--border-strong)] focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+          />
+          <div className="flex items-center justify-between gap-2">
+            {folder.customName ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  void ctrl.renameProject(folder.cwd, null);
+                  onClose();
+                }}
+              >
+                Reset name
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm">
+                Save
+              </Button>
+            </div>
+          </div>
+        </form>
+      ) : null}
+    </Modal>
+  );
+}
+
+function ProjectActionMenu({
+  project,
+  settledCount,
+  onTriggerRename,
+  onRenameFolder,
+}: {
+  project: ProjectView;
+  settledCount: number;
+  onTriggerRename: () => void;
+  onRenameFolder: (folder: ProjectFolder) => void;
+}) {
+  const ctrl = useController();
+  const isResyncing = useApp((s) => Boolean(s.busy[`resyncCloud:${project.cwd}`]));
   const pinItem = {
     caption: project.pinned ? "Unpin" : "Pin to top",
     icon: project.pinned ? <PushPinSlashIcon size={14} /> : <PushPinIcon size={14} />,
     handleSelect: () => void ctrl.togglePin(project.cwd),
   };
 
-  const projectActionGroups = [
-    [
-      { id: "new", icon: <NotePencilIcon size={14} />, text: "New thread", act: () => ctrl.newThread(project.cwd) },
-      { id: "pin", icon: pinItem.icon, text: pinItem.caption, act: pinItem.handleSelect },
-    ],
-    [
-      { id: "reveal", icon: <FolderOpenIcon size={14} />, text: revealLabel(), act: () => void ctrl.openFolder(project.cwd, "files") },
-      { id: "code", icon: <CodeIcon size={14} />, text: "Open in VS Code", act: () => void ctrl.openFolder(project.cwd, "editor") },
-      { id: "copy", icon: <CopyIcon size={14} />, text: "Copy path", act: () => void navigator.clipboard?.writeText(project.cwd) },
-      { id: "refresh", icon: <ArrowsClockwiseIcon size={14} />, text: "Refresh threads", act: () => void ctrl.refreshProject(project.cwd) },
-    ],
-  ];
-
   return (
     <DropdownMenu>
       <MenuOpenTrigger asChild>
         <IconButton size="xs" label={`${project.displayName} actions`}><DotsThreeIcon size={14} /></IconButton>
       </MenuOpenTrigger>
-      <MenuFlyout align="end">
-        {projectActionGroups[0]!.map((it) => (
-          <MenuItem key={it.id} icon={it.icon} onSelect={it.act}>{it.text}</MenuItem>
-        ))}
+      <MenuFlyout align="end" className="min-w-[224px]">
+        <MenuItem icon={<NotePencilIcon size={14} />} onSelect={() => ctrl.newThread(project.cwd)}>
+          New thread
+        </MenuItem>
+        <MenuItem icon={<PencilSimpleIcon size={14} />} onSelect={onTriggerRename}>
+          Rename project
+        </MenuItem>
+        {project.customName ? (
+          <MenuItem
+            icon={<ArrowCounterClockwiseIcon size={14} />}
+            onSelect={() => void ctrl.renameProject(project.cwd, null)}
+          >
+            Reset project name
+          </MenuItem>
+        ) : null}
+        <MenuItem icon={pinItem.icon} onSelect={pinItem.handleSelect}>
+          {pinItem.caption}
+        </MenuItem>
         <MenuDivider />
-        {projectActionGroups[1]!.map((it) => (
-          <MenuItem key={it.id} icon={it.icon} onSelect={it.act}>{it.text}</MenuItem>
-        ))}
+        <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(project.cwd, "files")}>
+          {revealLabel()}
+        </MenuItem>
+        <MenuItem icon={<CodeIcon size={14} />} onSelect={() => void ctrl.openFolder(project.cwd, "editor")}>
+          Open in VS Code
+        </MenuItem>
+        <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(project.cwd)}>
+          Copy path
+        </MenuItem>
+        <MenuItem icon={<ArrowsClockwiseIcon size={14} />} onSelect={() => void ctrl.refreshProject(project.cwd)}>
+          Refresh threads
+        </MenuItem>
+        {project.cloud?.provider === "google_drive" ? (
+          <>
+            <MenuItem
+              icon={<CloudArrowDownIcon size={14} />}
+              disabled={isResyncing}
+              onSelect={() => void ctrl.resyncGoogleDriveFolder(project.cwd)}
+            >
+              Sync from Google Drive
+            </MenuItem>
+            {project.cloud.webViewLink ? (
+              <MenuItem
+                icon={<ArrowSquareOutIcon size={14} />}
+                onSelect={() => window.open(project.cloud!.webViewLink!, "_blank", "noopener,noreferrer")}
+              >
+                Open in Google Drive
+              </MenuItem>
+            ) : null}
+          </>
+        ) : null}
         <MenuDivider />
-        <MenuItem icon={<FolderPlusIcon size={14} />} onSelect={() => ctrl.setAddProjectOpen({ folderFor: project.cwd })}>Add folder…</MenuItem>
-        {project.folders.length > 1 ? <ProjectSubfoldersMenu project={project} /> : null}
+        <MenuItem icon={<FolderPlusIcon size={14} />} onSelect={() => ctrl.setAddProjectOpen({ folderFor: project.cwd })}>
+          Add folder…
+        </MenuItem>
+        <MenuItem
+          icon={<ArrowsLeftRightIcon size={14} />}
+          onSelect={() => ctrl.setAddProjectOpen({ repointFor: project.cwd, projectCwd: project.cwd })}
+        >
+          Change folder…
+        </MenuItem>
+        {project.folders.length > 1 ? (
+          <ProjectSubfoldersMenu project={project} onRenameFolder={onRenameFolder} />
+        ) : null}
         <MenuDivider />
-        <MenuItem icon={<XIcon size={14} />} tone="danger" onSelect={() => void ctrl.hideProject(project.cwd)}>Remove from sidebar</MenuItem>
+        {settledCount > 0 ? (
+          <MenuItem
+            icon={<ArchiveIcon size={14} />}
+            hint={String(settledCount)}
+            onSelect={() => void ctrl.archiveSettledThreads(project.cwd)}
+          >
+            Archive settled threads
+          </MenuItem>
+        ) : null}
+        <MenuItem
+          icon={<ArchiveIcon size={14} />}
+          onSelect={() => ctrl.setArchivedThreadsOpen({ projectCwd: project.cwd })}
+        >
+          Archived threads…
+        </MenuItem>
+        <MenuItem icon={<XIcon size={14} />} tone="danger" onSelect={() => void ctrl.hideProject(project.cwd)}>
+          Remove from sidebar
+        </MenuItem>
       </MenuFlyout>
     </DropdownMenu>
   );
 }
 
-function ProjectSubfoldersMenu({ project }: { project: ProjectView }) {
+function ProjectSubfoldersMenu({
+  project,
+  onRenameFolder,
+}: {
+  project: ProjectView;
+  onRenameFolder: (folder: ProjectFolder) => void;
+}) {
   const ctrl = useController();
+  const busyMap = useApp((s) => s.busy);
   return (
     <MenuSection>
       <MenuSectionTrigger icon={<FolderIcon size={14} />} hint={String(project.folders.length)}>Folders</MenuSectionTrigger>
-      <MenuSectionContent>
+      <MenuSectionContent className="min-w-[220px]">
         {project.folders.map((folder, folderIdx) => {
           const isPrimary = folderIdx === 0;
           return (
             <MenuSection key={folder.cwd}>
-              <MenuSectionTrigger icon={isPrimary ? <FolderOpenIcon size={14} /> : <FolderIcon size={14} />} hint={isPrimary ? "main" : undefined}>
+              <MenuSectionTrigger
+                icon={
+                  folder.cloud ? (
+                    <CloudIcon size={14} />
+                  ) : isPrimary ? (
+                    <FolderOpenIcon size={14} />
+                  ) : (
+                    <FolderIcon size={14} />
+                  )
+                }
+                hint={isPrimary ? "main" : undefined}
+              >
                 {folder.displayName}
               </MenuSectionTrigger>
-              <MenuSectionContent>
-                <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(folder.cwd, "files")}>{revealLabel()}</MenuItem>
-                <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(folder.cwd)}>Copy path</MenuItem>
+              <MenuSectionContent className="min-w-[220px]">
+                <MenuItem icon={<NotePencilIcon size={14} />} onSelect={() => ctrl.newThread(folder.cwd)}>
+                  New thread here
+                </MenuItem>
+                <MenuItem icon={<PencilSimpleIcon size={14} />} onSelect={() => onRenameFolder(folder)}>
+                  Rename folder…
+                </MenuItem>
+                {folder.customName ? (
+                  <MenuItem
+                    icon={<ArrowCounterClockwiseIcon size={14} />}
+                    onSelect={() => void ctrl.renameProject(folder.cwd, null)}
+                  >
+                    Reset name
+                  </MenuItem>
+                ) : null}
+                <MenuItem
+                  icon={<ArrowsLeftRightIcon size={14} />}
+                  onSelect={() => ctrl.setAddProjectOpen({ repointFor: folder.cwd, projectCwd: project.cwd })}
+                >
+                  Change folder path…
+                </MenuItem>
+                {!isPrimary ? (
+                  <MenuItem
+                    icon={<FolderStarIcon size={14} />}
+                    onSelect={() => void ctrl.promoteProjectFolder(project.cwd, folder.cwd)}
+                  >
+                    Make main folder
+                  </MenuItem>
+                ) : null}
+                {folder.cloud?.provider === "google_drive" ? (
+                  <>
+                    <MenuItem
+                      icon={<CloudArrowDownIcon size={14} />}
+                      disabled={Boolean(busyMap[`resyncCloud:${folder.cwd}`])}
+                      onSelect={() => void ctrl.resyncGoogleDriveFolder(folder.cwd)}
+                    >
+                      Sync from Google Drive
+                    </MenuItem>
+                    {folder.cloud.webViewLink ? (
+                      <MenuItem
+                        icon={<ArrowSquareOutIcon size={14} />}
+                        onSelect={() => window.open(folder.cloud!.webViewLink!, "_blank", "noopener,noreferrer")}
+                      >
+                        Open in Google Drive
+                      </MenuItem>
+                    ) : null}
+                  </>
+                ) : null}
+                <MenuDivider />
+                <MenuItem icon={<FolderOpenIcon size={14} />} onSelect={() => void ctrl.openFolder(folder.cwd, "files")}>
+                  {revealLabel()}
+                </MenuItem>
+                <MenuItem icon={<CodeIcon size={14} />} onSelect={() => void ctrl.openFolder(folder.cwd, "editor")}>
+                  Open in VS Code
+                </MenuItem>
+                <MenuItem icon={<CopyIcon size={14} />} onSelect={() => void navigator.clipboard?.writeText(folder.cwd)}>
+                  Copy path
+                </MenuItem>
+                {!isPrimary && <MenuDivider />}
                 {!isPrimary && (
-                  <MenuDivider />
-                )}
-                {!isPrimary && (
-                  <MenuItem icon={<XIcon size={14} />} tone="danger" onSelect={() => void ctrl.removeProjectFolder(project.cwd, folder.cwd)}>Remove from project</MenuItem>
+                  <MenuItem
+                    icon={<XIcon size={14} />}
+                    tone="danger"
+                    onSelect={() => void ctrl.removeProjectFolder(project.cwd, folder.cwd)}
+                  >
+                    Remove from project
+                  </MenuItem>
                 )}
               </MenuSectionContent>
             </MenuSection>
@@ -715,7 +1115,19 @@ function StatusGroupSection({
   );
 }
 
-function ProjectHeaderActions({ project, onNewThread }: { project: ProjectView; onNewThread: () => void }) {
+function ProjectHeaderActions({
+  project,
+  settledCount,
+  onNewThread,
+  onTriggerRename,
+  onRenameFolder,
+}: {
+  project: ProjectView;
+  settledCount: number;
+  onNewThread: () => void;
+  onTriggerRename: () => void;
+  onRenameFolder: (folder: ProjectFolder) => void;
+}) {
   return (
     <div data-no-reorder className="flex shrink-0 items-center opacity-0 transition-opacity duration-100 group-hover/project:opacity-100 focus-within:opacity-100 has-[[data-state=open]]:opacity-100">
       <TipIconButton
@@ -724,7 +1136,12 @@ function ProjectHeaderActions({ project, onNewThread }: { project: ProjectView; 
         icon={<NotePencilIcon size={13} />}
         onClick={onNewThread}
       />
-      <ProjectActionMenu project={project} />
+      <ProjectActionMenu
+        project={project}
+        settledCount={settledCount}
+        onTriggerRename={onTriggerRename}
+        onRenameFolder={onRenameFolder}
+      />
     </div>
   );
 }
@@ -735,7 +1152,10 @@ export const ProjectSection = memo(function ProjectSection(props: ProjectSection
   const noWindowDragProps = useOverlayDragProps("off");
   const dragTriggeredTracker = useRef(false);
   const [showAllThreads, setShowAllThreads] = useState(false);
+  const [editingProjectName, setEditingProjectName] = useState(false);
+  const [renamingFolder, setRenamingFolder] = useState<ProjectFolder | null>(null);
   const { project, entries } = group;
+  const projectCloud = project.cloud ?? project.folders.find((f) => f.cloud)?.cloud ?? null;
 
   const activeThreadIndex = entries.findIndex((e) => e.session.sessionId === activeId);
   const runningSessionsTotal = entries.filter((e) => isLive(e.status)).length;
@@ -818,19 +1238,64 @@ export const ProjectSection = memo(function ProjectSection(props: ProjectSection
         onClickCapture={preventClickOnDrag}
         className="group/project flex h-8 cursor-grab items-center gap-0.5 rounded-md pr-1 transition-colors duration-100 hover:bg-hover active:cursor-grabbing"
       >
-        <button type="button" aria-expanded={!collapsed} onClick={() => ctrl.toggleProjectCollapsed(project.cwd)} className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-1.5 text-left" title={projectFolderPathsString}>
-          <CaretRightIcon size={13} className={cn("shrink-0 text-subtle transition-transform duration-150 ease-out", !collapsed && "rotate-90")} />
-          {collapsed ? <FolderIcon size={15} className="shrink-0 text-subtle" /> : <FolderOpenIcon size={15} className="shrink-0 text-subtle" />}
-          <span className="truncate text-sm font-medium text-fg">{project.displayName}</span>
-          {project.pinned ? <PushPinIcon size={11} className="shrink-0 text-subtle" aria-label="Pinned" /> : null}
-          {collapsed && group.attention > 0 ? (
-            <span className="mr-1 ml-auto size-1.5 shrink-0 rounded-full bg-warn" aria-label={`${group.attention} need you`} />
-          ) : collapsed && group.running > 0 ? (
-            <Spinner size={10} className="mr-1 ml-auto text-accent-text" label="Working" />
-          ) : null}
-        </button>
-        <ProjectHeaderActions project={project} onNewThread={() => ctrl.newThread(project.cwd)} />
+        {editingProjectName ? (
+          <div data-no-reorder className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-1.5 pr-1">
+            <CaretRightIcon size={13} className={cn("shrink-0 text-subtle transition-transform duration-150 ease-out", !collapsed && "rotate-90")} />
+            {collapsed ? <FolderIcon size={15} className="shrink-0 text-subtle" /> : <FolderOpenIcon size={15} className="shrink-0 text-subtle" />}
+            <ProjectRenameInput
+              defaultValue={project.displayName}
+              onCommit={(nextName, cancelled) => {
+                setEditingProjectName(false);
+                if (!cancelled) {
+                  void ctrl.renameProject(project.cwd, nextName && nextName.trim() ? nextName.trim() : null);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={() => ctrl.toggleProjectCollapsed(project.cwd)}
+            onDoubleClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setEditingProjectName(true);
+            }}
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-1.5 text-left"
+            title={projectFolderPathsString}
+          >
+            <CaretRightIcon size={13} className={cn("shrink-0 text-subtle transition-transform duration-150 ease-out", !collapsed && "rotate-90")} />
+            {collapsed ? <FolderIcon size={15} className="shrink-0 text-subtle" /> : <FolderOpenIcon size={15} className="shrink-0 text-subtle" />}
+            <span className="truncate text-sm font-medium text-fg">{project.displayName}</span>
+            {projectCloud ? (
+              <Tip label={`Synced from Google Drive (${projectCloud.folderName})`}>
+                <span className="flex shrink-0 text-subtle" aria-label="Google Drive folder">
+                  <CloudIcon size={12} />
+                </span>
+              </Tip>
+            ) : null}
+            {project.pinned ? <PushPinIcon size={11} className="shrink-0 text-subtle" aria-label="Pinned" /> : null}
+            {collapsed && group.attention > 0 ? (
+              <span className="mr-1 ml-auto size-1.5 shrink-0 rounded-full bg-warn" aria-label={`${group.attention} need you`} />
+            ) : collapsed && group.running > 0 ? (
+              <Spinner size={10} className="mr-1 ml-auto text-accent-text" label="Working" />
+            ) : null}
+          </button>
+        )}
+        {!editingProjectName ? (
+          <ProjectHeaderActions
+            project={project}
+            settledCount={group.settled.length}
+            onNewThread={() => ctrl.newThread(project.cwd)}
+            onTriggerRename={() => setEditingProjectName(true)}
+            onRenameFolder={(folder) => setRenamingFolder(folder)}
+          />
+        ) : null}
       </div>
+      {renamingFolder ? (
+        <RenameFolderModal key={renamingFolder.cwd} folder={renamingFolder} onClose={() => setRenamingFolder(null)} />
+      ) : null}
       {!collapsed ? (
         <ul className="flex flex-col gap-px pt-px">
           {visibleEntriesList.map((entry) => (

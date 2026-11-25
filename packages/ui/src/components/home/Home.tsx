@@ -96,6 +96,10 @@ function FolderSelectorMenu({
               return <MenuOption key={folderNode.cwd} value={folderNode.cwd} label={folderNode.displayName} description={pathPreview} />;
             })}
           </MenuRadioGroup>
+          <MenuSeparator />
+          <MenuItem icon={<FolderPlusIcon size={14} />} onSelect={() => ctrl.setAddProjectOpen({ folderFor: project.cwd })}>
+            <span>Add folder…</span>
+          </MenuItem>
         </MenuContent>
       </Menu>
     </nav>

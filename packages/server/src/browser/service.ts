@@ -776,7 +776,10 @@ export class BrowserService {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       const rt = this.runtime;
-      if (!rt) return;
+      if (!rt) {
+        if (this.starting) this.touch();
+        return;
+      }
       // Someone watching (a screencast) or a dialog/upload waiting keeps it open; the next idle period asks again.
       if (this.uploads.size > 0 || [...rt.tabs.values()].some((t) => t.screencast || t.dialog || t.uploading)) {
         this.touch();
@@ -802,7 +805,9 @@ export class BrowserService {
         this.starting = null;
       });
     }
-    return this.starting;
+    const rt = await this.starting;
+    this.touch();
+    return rt;
   }
 
   private profileDirFor(browser: FoundBrowser, primaryKind: FoundBrowser["kind"]): string {

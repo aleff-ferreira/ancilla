@@ -30,10 +30,20 @@ export const MenuSub = DropdownMenu.Sub;
 const MENU_BOX_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(360px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-xl bg-raised p-1 text-sm text-fg shadow-pop outline-none";
 const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2 py-1.5 outline-none select-none data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
+function guardCloseAutoFocus(evt: Event) {
+  if (typeof document === "undefined") return;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLInputElement) && !(active instanceof HTMLTextAreaElement)) return;
+  const currentContent = evt.currentTarget instanceof Node ? evt.currentTarget : null;
+  if (!currentContent || !currentContent.contains(active)) {
+    evt.preventDefault();
+  }
+}
+
 export type MenuContentProps = { children: ReactNode; align?: "start" | "center" | "end"; side?: "top" | "right" | "bottom" | "left"; className?: string; sideOffset?: number };
 
 export function MenuContent({ children, align = "start", side = "bottom", className, sideOffset = 6 }: MenuContentProps) {
-  return <DropdownMenu.Portal><DropdownMenu.Content align={align} side={side} sideOffset={sideOffset} {...FLOATING} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.Content></DropdownMenu.Portal>;
+  return <DropdownMenu.Portal><DropdownMenu.Content align={align} side={side} sideOffset={sideOffset} {...FLOATING} onCloseAutoFocus={guardCloseAutoFocus} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.Content></DropdownMenu.Portal>;
 }
 
 export type MenuItemProps = { icon?: ReactNode; children: ReactNode; hint?: ReactNode; tone?: "default" | "danger"; disabled?: boolean; keepOpen?: boolean; onSelect?: () => void };
@@ -184,7 +194,7 @@ export function Modal({ open, onOpenChange, title, description, children, classN
   return <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
         <ScrimOverlay />
-        <RDialog.Content onOpenAutoFocus={guardAutoFocus} onFocusOutside={guardFocusOutside} className={modalClasses}>
+        <RDialog.Content onOpenAutoFocus={guardAutoFocus} onCloseAutoFocus={guardCloseAutoFocus} onFocusOutside={guardFocusOutside} className={modalClasses}>
           <RDialog.Title className={cn("text-lg font-semibold tracking-[-0.01em]", hideTitle && "sr-only")}>{title}</RDialog.Title>
           {descElement}
           {children}

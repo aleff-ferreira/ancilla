@@ -94,7 +94,16 @@ import { DEFAULT_HOST_WAITS, HOST_START_TIMEOUT_ENV, closeInBackground, resolveH
 /** The database Ancilla keeps in its data dir. */
 export const DB_FILE = "ancilla.db";
 import { BOOT_BUDGET_MS, OWNER_POLL_MS, claimOwnerLock, defaultOwnerLockDeps, type OwnerLock, type OwnerLockDeps } from "./ownerLock.js";
-import { PathError, createDirectory, listDirectory, resolveUserPath, type PathContext } from "./paths.js";
+import { PathError, createDirectory, discoverCloudRoots, listDirectory, resolveUserPath, type PathContext } from "./paths.js";
+import {
+  CloudFolderError,
+  listConnectedGitHubRepos,
+  listGoogleDriveFolders,
+  parseDriveFolderInput,
+  readCloudFolderMeta,
+  sanitizeDriveSegment,
+  syncGoogleDriveFolderToDisk,
+} from "./cloudFolders.js";
 import { SHELL_TIMEOUT_MS, runCapture, stopPendingCaptures, type PendingCaptures } from "./runCapture.js";
 import { wslSpawnEnv } from "./runtimeConfig.js";
 import { SseBroadcaster } from "./sse.js";
@@ -177,7 +186,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.32.0";
+export const ANCILLA_VERSION = "0.33.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -292,6 +301,8 @@ export interface ServerOptions {
   publicHealth?: boolean;
   residentMode?: boolean;
   tokenFile?: string | null;
+  connectorFetch?: typeof fetch;
+  connectorOpener?: import("./connectors/connection.js").Opener;
 }
 
 interface StartToken {
@@ -578,7 +589,7 @@ const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 export { deriveTitle };
 
 function errorInfo(err: unknown): { status: number; message: string; kind: string | null } {
-  if (err instanceof HttpError) {
+  if (err instanceof HttpError || err instanceof CloudFolderError) {
     return { status: err.status, message: err.message, kind: null };
   }
   const errorObj = err as { kind?: unknown; message?: unknown };
@@ -1008,9 +1019,11 @@ export class AncillaServer {
       | "publicHealth"
       | "residentMode"
       | "tokenFile"
+      | "connectorFetch"
+      | "connectorOpener"
     >
   > &
-    Pick<ServerOptions, "staticDir" | "token" | "findNativeMuse" | "hmacSessionCookies" | "publicHealth" | "residentMode" | "tokenFile"> & {
+    Pick<ServerOptions, "staticDir" | "token" | "findNativeMuse" | "hmacSessionCookies" | "publicHealth" | "residentMode" | "tokenFile" | "connectorFetch" | "connectorOpener"> & {
       platform: string;
       distro?: string;
       musePath?: string | null;
@@ -1097,6 +1110,8 @@ export class AncillaServer {
       publicHealth: serverOpts.publicHealth,
       residentMode: serverOpts.residentMode,
       tokenFile: serverOpts.tokenFile ?? null,
+      connectorFetch: serverOpts.connectorFetch,
+      connectorOpener: serverOpts.connectorOpener,
       allowOrigins: serverOpts.allowOrigins ? [...serverOpts.allowOrigins] : [],
       allowHosts: serverOpts.allowHosts ? [...serverOpts.allowHosts] : [],
       platform: serverOpts.platform ?? process.platform,
@@ -1252,7 +1267,18 @@ export class AncillaServer {
       const log = (line: string): void => this.log(line);
       const audit = new AuditLog(folder ? join(folder, "activity.jsonl") : null, log);
       const secrets = new FileSecretStore(folder ? join(folder, "secrets.json") : null, () => Date.now(), log, this.masterKey);
-      this.connectorState = { registry: new ConnectorRegistry({ file: folder ? join(folder, "connectors.json") : null, secrets, audit, open: makeOpener(ANCILLA_VERSION), log }), audit };
+      const opener = this.options.connectorOpener ?? makeOpener(ANCILLA_VERSION, this.options.connectorFetch);
+      this.connectorState = {
+        registry: new ConnectorRegistry({
+          file: folder ? join(folder, "connectors.json") : null,
+          secrets,
+          audit,
+          open: opener,
+          ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+          log,
+        }),
+        audit,
+      };
     }
     return this.connectorState;
   }
@@ -3173,6 +3199,240 @@ export class AncillaServer {
       return (true);
     }
 
+    if (path === "/api/projects" && method === "PATCH") {
+      const patchBody = await this.readBody(req);
+      const rawCwd = str(patchBody["cwd"]);
+      if (!rawCwd || !rawCwd.trim()) {
+        throw new HttpError(400, "cwd is required.");
+      }
+      const rawDisplayName =
+        patchBody["displayName"] === null || patchBody["displayName"] === undefined
+          ? null
+          : typeof patchBody["displayName"] === "string"
+            ? patchBody["displayName"]
+            : null;
+      const renamedProject = this.store.renameProject(normalizeCwd(rawCwd), rawDisplayName);
+      if (!renamedProject) {
+        throw new HttpError(404, "Unknown project folder.");
+      }
+      this.notifySessionsChange();
+      this.json(res, 200, { project: this.projectView(renamedProject) });
+      return (true);
+    }
+
+    if (path === "/api/projects/folder-path" && method === "PATCH") {
+      const repointBody = await this.readBody(req);
+      const rawOldCwd = str(repointBody["cwd"]);
+      const rawNewPath = str(repointBody["path"]);
+      if (!rawOldCwd || !rawNewPath || !rawNewPath.trim()) {
+        throw new HttpError(400, "cwd and path are required.");
+      }
+      const normalizedOldCwd = normalizeCwd(rawOldCwd);
+      if (!this.store.getProject(normalizedOldCwd)) {
+        throw new HttpError(404, "Unknown project folder.");
+      }
+      const canonicalNewCwd = await this.canonicalCwd(rawNewPath, repointBody["create"] === true);
+      const repointOutcome = await this.applyRepointProjectFolder(normalizedOldCwd, canonicalNewCwd);
+      this.json(res, 200, repointOutcome);
+      return (true);
+    }
+
+    if (path === "/api/projects/folders/promote" && method === "POST") {
+      const promoteBody = await this.readBody(req);
+      const rawProjectCwd = str(promoteBody["cwd"]);
+      const rawFolderPath = str(promoteBody["path"]);
+      if (!rawProjectCwd || !rawFolderPath || !rawFolderPath.trim()) {
+        throw new HttpError(400, "cwd and path are required.");
+      }
+      const promoted = this.store.promoteProjectFolder(normalizeCwd(rawProjectCwd), normalizeCwd(rawFolderPath));
+      this.notifySessionsChange();
+      this.json(res, 200, { project: this.projectView(promoted) });
+      return (true);
+    }
+
+    if (path === "/api/projects/archive-settled" && method === "POST") {
+      const archiveBody = await this.readBody(req);
+      const rawProjectCwd = str(archiveBody["cwd"]);
+      if (!rawProjectCwd || !rawProjectCwd.trim()) {
+        throw new HttpError(400, "cwd is required.");
+      }
+      const normalizedCwd = normalizeCwd(rawProjectCwd);
+      const rootProject = this.store.projectForFolder(normalizedCwd) ?? this.store.getProject(normalizedCwd);
+      if (!rootProject) {
+        throw new HttpError(404, "Unknown project.");
+      }
+      const filterIds = Array.isArray(archiveBody["sessionIds"])
+        ? new Set(archiveBody["sessionIds"].filter((item): item is string => typeof item === "string" && item.length > 0))
+        : null;
+      const eligibleIds: string[] = [];
+      for (const folderEntry of rootProject.folders) {
+        const folderProj = this.store.getProject(folderEntry.cwd);
+        if (!folderProj) continue;
+        for (const sess of this.store.listSessionsByProject(folderProj.id)) {
+          if (
+            sess.settledOverride === "settled" &&
+            !this.isBusy(sess.id) &&
+            !this.hasLiveResearch(sess.id) &&
+            (!filterIds || filterIds.has(sess.id))
+          ) {
+            eligibleIds.push(sess.id);
+          }
+        }
+      }
+      const archivedCount = this.store.archiveSessions(eligibleIds);
+      if (archivedCount > 0) {
+        this.notifySessionsChange();
+      }
+      this.json(res, 200, { archivedCount });
+      return (true);
+    }
+
+    if (path === "/api/projects/cloud/gdrive/folders" && method === "GET") {
+      const { registry, audit } = this.connectorsFor();
+      const parentId = url.searchParams.get("parentId");
+      const searchQ = url.searchParams.get("q");
+      const folderListing = await listGoogleDriveFolders({
+        registry,
+        audit,
+        parentId,
+        query: searchQ,
+        ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+      });
+      this.json(res, 200, folderListing);
+      return (true);
+    }
+
+    if (path === "/api/projects/cloud/gdrive/sync" && method === "POST") {
+      const syncBody = await this.readBody(req);
+      const rawFolderInput = str(syncBody["folderIdOrUrl"])?.trim() ?? "";
+      if (!rawFolderInput) {
+        throw new HttpError(400, "folderIdOrUrl is required.");
+      }
+      const parsedFolderId = parseDriveFolderInput(rawFolderInput);
+      if (!parsedFolderId) {
+        throw new HttpError(400, "Enter a valid Google Drive folder URL or folder ID.");
+      }
+      const destinationPath = str(syncBody["destinationPath"])?.trim() ?? "";
+      const attachToCwd = str(syncBody["attachToCwd"])?.trim() ?? "";
+      const repointCwd = str(syncBody["repointCwd"])?.trim() ?? "";
+
+      if (repointCwd) {
+        const normalizedRepoint = normalizeCwd(repointCwd);
+        if (!this.store.getProject(normalizedRepoint)) {
+          throw new HttpError(404, "Unknown project folder.");
+        }
+        this.assertFolderNotBusy(normalizedRepoint);
+      }
+      if (attachToCwd && !this.store.getProject(normalizeCwd(attachToCwd))) {
+        throw new HttpError(404, "Unknown project folder.");
+      }
+
+      const { registry, audit } = this.connectorsFor();
+      let syncedDisplayCwd = "";
+      const syncOutcome = await syncGoogleDriveFolderToDisk({
+        registry,
+        audit,
+        folderId: parsedFolderId,
+        ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+        resolveDestinationDir: async (folderMeta) => {
+          if (destinationPath) {
+            const resolvedDest = resolveUserPath(destinationPath, await this.pathContext(destinationPath));
+            syncedDisplayCwd = normalizeCwd(resolvedDest.display);
+            return resolvedDest.local;
+          }
+          const baseRoot =
+            this.options.dataDir === ":memory:"
+              ? join(tmpdir(), `ancilla-cloud-${this.instanceId}`)
+              : resolve(this.options.dataDir);
+          const defaultDir = resolve(
+            baseRoot,
+            "cloud-folders",
+            `${sanitizeDriveSegment(folderMeta.name, "drive-folder")}-${folderMeta.id.slice(0, 8)}`,
+          );
+          syncedDisplayCwd = normalizeCwd(defaultDir);
+          return defaultDir;
+        },
+      });
+
+      const finalSyncedCwd = syncedDisplayCwd || normalizeCwd(syncOutcome.localDir);
+      if (repointCwd) {
+        const repointed = await this.applyRepointProjectFolder(normalizeCwd(repointCwd), finalSyncedCwd);
+        const combinedWarning = [syncOutcome.warning, repointed["warning"]].filter(Boolean).join(" ") || null;
+        this.json(res, 200, {
+          cwd: finalSyncedCwd,
+          project: repointed["project"],
+          syncedFiles: syncOutcome.meta.fileCount,
+          warning: combinedWarning,
+        });
+        return (true);
+      }
+
+      if (attachToCwd) {
+        const attached = await this.applyAttachProjectFolder(normalizeCwd(attachToCwd), finalSyncedCwd);
+        const combinedWarning = [syncOutcome.warning, attached["warning"]].filter(Boolean).join(" ") || null;
+        this.json(res, 200, {
+          cwd: finalSyncedCwd,
+          project: attached["project"],
+          syncedFiles: syncOutcome.meta.fileCount,
+          warning: combinedWarning,
+        });
+        return (true);
+      }
+
+      const added = await this.addProjectFolder(finalSyncedCwd);
+      const combinedWarning = [syncOutcome.warning, added["warning"]].filter(Boolean).join(" ") || null;
+      this.json(res, 200, {
+        cwd: finalSyncedCwd,
+        project: added["project"],
+        syncedFiles: syncOutcome.meta.fileCount,
+        warning: combinedWarning,
+      });
+      return (true);
+    }
+
+    if (path === "/api/projects/cloud/gdrive/resync" && method === "POST") {
+      const resyncBody = await this.readBody(req);
+      const rawCwd = str(resyncBody["cwd"])?.trim() ?? "";
+      if (!rawCwd) {
+        throw new HttpError(400, "cwd is required.");
+      }
+      const normalizedCwd = normalizeCwd(rawCwd);
+      const localDir = await this.localRootFor(normalizedCwd);
+      const existingMeta = readCloudFolderMeta(localDir);
+      if (!existingMeta) {
+        throw new HttpError(400, "That folder is not linked to a Google Drive folder.");
+      }
+      const { registry, audit } = this.connectorsFor();
+      const resynced = await syncGoogleDriveFolderToDisk({
+        registry,
+        audit,
+        folderId: existingMeta.folderId,
+        ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+        resolveDestinationDir: async () => localDir,
+      });
+      this.notifySessionsChange();
+      this.json(res, 200, {
+        cwd: normalizedCwd,
+        syncedFiles: resynced.meta.fileCount,
+        syncedAt: resynced.meta.syncedAt,
+        warning: resynced.warning,
+      });
+      return (true);
+    }
+
+    if (path === "/api/projects/cloud/github/repos" && method === "GET") {
+      const { registry, audit } = this.connectorsFor();
+      const repoListing = await listConnectedGitHubRepos({
+        registry,
+        audit,
+        query: url.searchParams.get("q"),
+        version: ANCILLA_VERSION,
+        ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+      });
+      this.json(res, 200, repoListing);
+      return (true);
+    }
+
     if (path === "/api/projects/folders" && method === "POST") {
       const bodyData = await this.readBody(req);
       const rawProjectCwd = str(bodyData["cwd"]);
@@ -3186,19 +3446,9 @@ export class AncillaServer {
         const notFoundFolder = "Unknown project folder.";
         throw new HttpError(404, notFoundFolder);
       }
-      const canonicalSubfolder = await this.canonicalCwd(rawFolderPath, false);
-      const updatedProject = this.store.addProjectFolder(normalizedProjectCwd, canonicalSubfolder);
-      let discoveryWarning: string | null = null;
-      try {
-        await this.discover(canonicalSubfolder);
-      } catch (discErr) {
-        discoveryWarning = errorInfo(discErr).message;
-      }
-      this.notifySessionsChange();
-      this.json(res, 200, {
-        project: this.projectView(this.store.getProject(normalizedProjectCwd) ?? updatedProject),
-        warning: discoveryWarning,
-      });
+      const canonicalSubfolder = await this.canonicalCwd(rawFolderPath, bodyData["create"] === true);
+      const attachOutcome = await this.applyAttachProjectFolder(normalizedProjectCwd, canonicalSubfolder);
+      this.json(res, 200, attachOutcome);
       return (true);
     }
 
@@ -3219,6 +3469,8 @@ export class AncillaServer {
       const cloneBody = await this.readBody(req);
       const remoteRepoUrl = str(cloneBody["url"])?.trim() ?? "";
       const targetDirectory = str(cloneBody["path"])?.trim() ?? "";
+      const attachToCwd = str(cloneBody["attachToCwd"])?.trim() ?? "";
+      const repointCwd = str(cloneBody["repointCwd"])?.trim() ?? "";
       if (!remoteRepoUrl || !targetDirectory) {
         const missingArgs = "url and path are required.";
         throw new HttpError(400, missingArgs);
@@ -3230,9 +3482,40 @@ export class AncillaServer {
         const invalidGitUrl = "That does not look like a Git URL.";
         throw new HttpError(400, invalidGitUrl);
       }
+      if (repointCwd) {
+        const normalizedRepoint = normalizeCwd(repointCwd);
+        if (!this.store.getProject(normalizedRepoint)) {
+          throw new HttpError(404, "Unknown project folder.");
+        }
+        this.assertFolderNotBusy(normalizedRepoint);
+      }
+      if (attachToCwd && !this.store.getProject(normalizeCwd(attachToCwd))) {
+        throw new HttpError(404, "Unknown project folder.");
+      }
       const clonedLocalCwd = normalizeCwd(await this.cloneRepository(remoteRepoUrl, targetDirectory));
+      if (repointCwd) {
+        const repointResult = await this.applyRepointProjectFolder(normalizeCwd(repointCwd), clonedLocalCwd);
+        this.json(res, 200, repointResult);
+        return (true);
+      }
+      if (attachToCwd) {
+        const attachResult = await this.applyAttachProjectFolder(normalizeCwd(attachToCwd), clonedLocalCwd);
+        this.json(res, 200, attachResult);
+        return (true);
+      }
       const addProjectResult = await this.addProjectFolder(clonedLocalCwd);
       this.json(res, 200, addProjectResult);
+      return (true);
+    }
+
+    if (path === "/api/fs/cloud-roots" && method === "GET") {
+      const pathCtx: PathContext = {
+        platform: this.options.platform ?? process.platform,
+        home: this.options.home ?? homedir(),
+        distro: this.options.distro ?? this.envCache?.value.defaultDistro ?? null,
+      };
+      const roots = await discoverCloudRoots(pathCtx);
+      this.json(res, 200, { roots });
       return (true);
     }
 
@@ -3472,6 +3755,27 @@ export class AncillaServer {
       const targetSessionId = this.segment(sessionActionMatch[1] as string);
       const routeAction = sessionActionMatch[2];
 
+      if (!routeAction && method === "DELETE") {
+        const sessionRecord = this.store.findSession(targetSessionId);
+        if (!sessionRecord) {
+          throw new HttpError(404, "Unknown session.");
+        }
+        if (this.isBusy(targetSessionId) || this.hasLiveResearch(targetSessionId)) {
+          throw new HttpError(409, "Stop the running turn before deleting this thread.");
+        }
+        this.live.delete(targetSessionId);
+        this.sessionHosts.delete(targetSessionId);
+        this.sessionListeners.delete(targetSessionId);
+        this.modelTrials.delete(targetSessionId);
+        this.effortApplied.delete(targetSessionId);
+        this.approvalModeApplied.delete(targetSessionId);
+        this.notifyStats.delete(targetSessionId);
+        this.store.deleteSession(targetSessionId);
+        this.notifySessionsChange();
+        this.json(res, 200, { ok: true as const });
+        return (true);
+      }
+
       if (!routeAction && method === "PATCH") {
         const patchPayload = await this.readBody(req);
         const sessionRecord = this.store.findSession(targetSessionId);
@@ -3479,6 +3783,24 @@ export class AncillaServer {
           const sessionErr = "Unknown session.";
           throw new HttpError(404, sessionErr);
         }
+        const rawTargetCwd = typeof patchPayload["cwd"] === "string" ? patchPayload["cwd"].trim() : "";
+        let effectiveCwd = sessionRecord.cwd;
+
+        if (rawTargetCwd) {
+          const canonicalTargetCwd = await this.canonicalCwd(rawTargetCwd, patchPayload["create"] === true);
+          if (canonicalTargetCwd !== sessionRecord.cwd) {
+            if (this.isBusy(targetSessionId) || this.hasLiveResearch(targetSessionId)) {
+              throw new HttpError(409, "Stop the running turn before moving this thread to another folder.");
+            }
+            const movedSession = this.store.moveSession(targetSessionId, canonicalTargetCwd);
+            effectiveCwd = movedSession?.cwd ?? canonicalTargetCwd;
+            await this.detachSessionsFromOldHosts(
+              [movedSession?.session ?? sessionRecord.session],
+              effectiveCwd,
+            );
+          }
+        }
+
         const newTitle =
           typeof patchPayload["title"] === "string" ? patchPayload["title"].trim().slice(0, 200) : undefined;
         const newSettled =
@@ -3515,7 +3837,7 @@ export class AncillaServer {
         });
         this.notifySessionsChange();
         this.json(res, 200, {
-          session: updatedRecord ? this.summary(updatedRecord, sessionRecord.cwd) : null,
+          session: updatedRecord ? this.summary(updatedRecord, effectiveCwd) : null,
         });
         return (true);
       }
@@ -4414,12 +4736,29 @@ export class AncillaServer {
       const liveSessionState = this.liveFor(targetSessionId);
       const dispatchActivityRevision = ++liveSessionState.activityRevision;
 
-      const turnAck = await sessionManagerInstance.sendTurn(targetSessionId, finalPromptText, {
+      const turnOptions = {
         displayText: str(turnRequestBody["displayText"]) ?? (turnMemoryData?.prefix ? messageText : undefined),
         ifBusy: typeof busyPolicy === "string" ? busyPolicy : undefined,
         reasoningEffort: typeof effortSetting === "string" ? effortSetting : undefined,
         images: attachmentPayload.images,
-      });
+      };
+      let turnAck: Awaited<ReturnType<SessionManager["sendTurn"]>>;
+      try {
+        turnAck = await sessionManagerInstance.sendTurn(targetSessionId, finalPromptText, turnOptions);
+      } catch (sendErr) {
+        if (errorInfo(sendErr).kind !== "sessionNotLoaded") {
+          throw sendErr;
+        }
+        const resumed = asRecord(await sessionManagerInstance.resumeSession(targetSessionId, true));
+        const chosenModel = this.store.getSession(targetSessionId)?.chosenModelId ?? null;
+        await this.restoreChosenModel(
+          sessionManagerInstance,
+          targetSessionId,
+          chosenModel,
+          asRecord(resumed?.["session"]),
+        );
+        turnAck = await sessionManagerInstance.sendTurn(targetSessionId, finalPromptText, turnOptions);
+      }
 
       attachmentPayload.accepted();
       const savedAttachmentViews: Record<string, unknown>[] = [];
@@ -5186,16 +5525,127 @@ export class AncillaServer {
   }
 
   private projectView(projectRecord: Project): Record<string, unknown> {
+    const foldersWithCloud = projectRecord.folders.map((folderItem) => {
+      const cloudMeta = readCloudFolderMeta(this.syncLocalRootFor(folderItem.cwd));
+      return {
+        cwd: folderItem.cwd,
+        displayName: folderItem.displayName,
+        ...(folderItem.customName ? { customName: true } : {}),
+        ...(cloudMeta ? { cloud: cloudMeta } : {}),
+      };
+    });
+    const primaryCloud = foldersWithCloud[0]?.cloud ?? readCloudFolderMeta(this.syncLocalRootFor(projectRecord.cwd));
     const viewRecord: Record<string, unknown> = {
       cwd: projectRecord.cwd,
       displayName: projectRecord.displayName,
+      ...(projectRecord.customName ? { customName: true } : {}),
+      ...(primaryCloud ? { cloud: primaryCloud } : {}),
       pinned: projectRecord.pinned,
       activityAt: projectRecord.activityAt,
       defaultProviderId: projectRecord.defaultProviderId,
       defaultAccountId: projectRecord.defaultAccountId,
-      folders: projectRecord.folders,
+      folders: foldersWithCloud,
     };
     return (viewRecord);
+  }
+
+  private async applyAttachProjectFolder(
+    normalizedProjectCwd: string,
+    canonicalSubfolder: string,
+  ): Promise<Record<string, unknown>> {
+    const updatedProject = this.store.addProjectFolder(normalizedProjectCwd, canonicalSubfolder);
+    let discoveryWarning: string | null = null;
+    try {
+      await this.discover(canonicalSubfolder);
+    } catch (discErr) {
+      discoveryWarning = errorInfo(discErr).message;
+    }
+    this.notifySessionsChange();
+    const resolved = this.store.getProject(normalizedProjectCwd) ?? updatedProject;
+    return {
+      cwd: canonicalSubfolder,
+      project: this.projectView(resolved),
+      warning: discoveryWarning,
+    };
+  }
+
+  private assertFolderNotBusy(normalizedFolderCwd: string): void {
+    const folderProject = this.store.getProject(normalizedFolderCwd);
+    if (!folderProject) return;
+    for (const sess of this.store.listSessionsByProject(folderProject.id, { includeArchived: true })) {
+      if (this.isBusy(sess.id) || this.hasLiveResearch(sess.id)) {
+        throw new HttpError(409, "Stop the running turn before changing this folder's path.");
+      }
+    }
+  }
+
+  private async detachSessionsFromOldHosts(
+    sessions: readonly SessionRecord[],
+    newCwd: string,
+  ): Promise<void> {
+    const detachedHostKeys = new Set<string>();
+    for (const sess of sessions) {
+      const oldHostKey = this.sessionHosts.get(sess.id);
+      if (oldHostKey) {
+        detachedHostKeys.add(oldHostKey);
+      }
+      this.sessionHosts.delete(sess.id);
+      this.effortApplied.delete(sess.id);
+      this.approvalModeApplied.delete(sess.id);
+
+      const providerId = this.normalizeProviderId(sess.providerId);
+      if (providerId !== "muse") {
+        const nextWorkspaceRoot =
+          providerId === "api" ? await this.localRootFor(newCwd) : this.cliHostPathFor(newCwd, providerId);
+        this.store.appendSessionEvent(sess.id, "session/workspaceChanged", {
+          workspaceRoot: nextWorkspaceRoot,
+        });
+      }
+    }
+
+    const activeBoundHostKeys = new Set(this.sessionHosts.values());
+    for (const oldKey of detachedHostKeys) {
+      if (activeBoundHostKeys.has(oldKey)) continue;
+      const oldHost = this.hosts.get(oldKey);
+      if (oldHost && this.isHostIdle(oldHost)) {
+        this.forgetHost(oldHost, "Workspace folder changed.");
+        await this.closeHost(oldHost);
+      }
+    }
+  }
+
+  private async applyRepointProjectFolder(
+    normalizedOldCwd: string,
+    canonicalNewCwd: string,
+  ): Promise<Record<string, unknown>> {
+    if (normalizedOldCwd !== canonicalNewCwd) {
+      this.assertFolderNotBusy(normalizedOldCwd);
+    }
+    const updatedProject = this.store.repointProjectFolder(normalizedOldCwd, canonicalNewCwd);
+    const folderProject = this.store.getProject(canonicalNewCwd);
+    if (folderProject && normalizedOldCwd !== canonicalNewCwd) {
+      await this.detachSessionsFromOldHosts(
+        this.store.listSessionsByProject(folderProject.id, { includeArchived: true }),
+        canonicalNewCwd,
+      );
+    }
+    this.skillCache.delete(normalizedOldCwd);
+    this.skillCache.delete(canonicalNewCwd);
+    let discoveryWarning: string | null = null;
+    try {
+      await this.discover(canonicalNewCwd);
+    } catch (discErr) {
+      discoveryWarning = errorInfo(discErr).message;
+    }
+    this.notifySessionsChange();
+    const finalProject = this.store.projectForFolder(canonicalNewCwd) ?? updatedProject;
+    return {
+      cwd: canonicalNewCwd,
+      project: this.projectView(finalProject),
+      oldCwd: normalizedOldCwd,
+      newCwd: canonicalNewCwd,
+      warning: discoveryWarning,
+    };
   }
 
   private async addProjectFolder(workspaceCwd: string): Promise<Record<string, unknown>> {
@@ -5226,11 +5676,75 @@ export class AncillaServer {
       throw new HttpError(409, folderInUseErr);
     }
     await mkdir((context.platform === "win32" ? win32 : posix).dirname(resolvedTargetPath.local), { recursive: true });
-    if (context.platform === "win32" && resolvedTargetPath.flavor === "posix" && !resolvedTargetPath.display.startsWith("/mnt/")) {
-      const spawnEnv = wslSpawnEnv({ ...process.env, GIT_TERMINAL_PROMPT: "0" }, this.options.wslEnv, ["GIT_TERMINAL_PROMPT/u"]);
-      await runProcess("wsl.exe", ["-d", context.distro ?? "", "--", "git", "clone", "--", remoteRepoUrl, resolvedTargetPath.display], CLONE_TIMEOUT_MS, spawnEnv);
+    let githubToken: string | null = null;
+    if (/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(remoteRepoUrl)) {
+      const ghAuth = await this.connectorsFor().registry.validAccessToken("github");
+      if (ghAuth.ok) {
+        githubToken = ghAuth.token;
+      }
+    }
+
+    const executeGitClone = async (token: string | null): Promise<void> => {
+      const extraHeader = token
+        ? `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`
+        : null;
+      const gitAuthEnv: Record<string, string> = extraHeader
+        ? {
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+            GIT_CONFIG_VALUE_0: extraHeader,
+          }
+        : {};
+      try {
+        if (context.platform === "win32" && resolvedTargetPath.flavor === "posix" && !resolvedTargetPath.display.startsWith("/mnt/")) {
+          const forwardKeys = [
+            "GIT_TERMINAL_PROMPT/u",
+            ...(extraHeader ? ["GIT_CONFIG_COUNT/u", "GIT_CONFIG_KEY_0/u", "GIT_CONFIG_VALUE_0/u"] : []),
+          ];
+          const spawnEnv = wslSpawnEnv(
+            { ...process.env, GIT_TERMINAL_PROMPT: "0", ...gitAuthEnv },
+            this.options.wslEnv,
+            forwardKeys,
+          );
+          await runProcess(
+            "wsl.exe",
+            ["-d", context.distro ?? "", "--", "git", "clone", "--", remoteRepoUrl, resolvedTargetPath.display],
+            CLONE_TIMEOUT_MS,
+            spawnEnv,
+          );
+        } else {
+          const mergedEnv = extraHeader
+            ? {
+                ...process.env,
+                GIT_TERMINAL_PROMPT: "0",
+                WSLENV: [process.env["WSLENV"], "GIT_TERMINAL_PROMPT/u"].filter(Boolean).join(":"),
+                ...gitAuthEnv,
+              }
+            : undefined;
+          await runProcess("git", ["clone", "--", remoteRepoUrl, resolvedTargetPath.local], CLONE_TIMEOUT_MS, mergedEnv);
+        }
+      } catch (err) {
+        if (token && err instanceof HttpError) {
+          const redactedMsg = err.message
+            .split(token)
+            .join("[redacted]")
+            .split(extraHeader ?? token)
+            .join("[redacted]");
+          throw new HttpError(err.status, redactedMsg);
+        }
+        throw err;
+      }
+    };
+
+    if (githubToken) {
+      try {
+        await executeGitClone(githubToken);
+      } catch {
+        await rm(resolvedTargetPath.local, { recursive: true, force: true }).catch(() => undefined);
+        await executeGitClone(null);
+      }
     } else {
-      await runProcess("git", ["clone", "--", remoteRepoUrl, resolvedTargetPath.local], CLONE_TIMEOUT_MS);
+      await executeGitClone(null);
     }
     return resolvedTargetPath.display;
   }
@@ -6340,14 +6854,27 @@ export class AncillaServer {
       if (!sessionData || !targetSessionId) {
         continue;
       }
-
-      const rootPath = this.storePathFor(firstString(sessionData, ["workspaceRoot"]) ?? searchDir ?? "");
-      if (!rootPath) {
+      if (this.store.isSessionDeleted(targetSessionId)) {
         continue;
       }
 
-      const projRecord = this.store.upsertProject(rootPath);
-      const existingSession = this.store.getSession(targetSessionId);
+      const existingMatch = this.store.findSession(targetSessionId);
+      const existingSession = existingMatch?.session ?? null;
+      let effectiveProjectId: number;
+      let effectiveProjectCwd: string;
+
+      if (existingMatch) {
+        effectiveProjectId = existingMatch.session.projectId;
+        effectiveProjectCwd = existingMatch.cwd;
+      } else {
+        const rootPath = this.storePathFor(firstString(sessionData, ["workspaceRoot"]) ?? searchDir ?? "");
+        if (!rootPath) {
+          continue;
+        }
+        const projRecord = this.store.upsertProject(rootPath);
+        effectiveProjectId = projRecord.id;
+        effectiveProjectCwd = projRecord.cwd;
+      }
 
       const keepExistingTitle =
         existingSession?.titleSource === "user" ||
@@ -6365,7 +6892,7 @@ export class AncillaServer {
 
       const storedRow = this.store.recordSession({
         id: targetSessionId,
-        projectId: projRecord.id,
+        projectId: effectiveProjectId,
         origin: existingSession?.origin ?? "tui",
         title: assignedTitle ?? undefined,
         titleSource: assignedTitle ? "auto" : undefined,
@@ -6413,7 +6940,7 @@ export class AncillaServer {
         this.queueTitle(targetSessionId);
       }
 
-      outputViews.push(this.summary(currentRecord, projRecord.cwd));
+      outputViews.push(this.summary(currentRecord, effectiveProjectCwd));
     }
 
     this.notifySessionsChange();

@@ -18,6 +18,7 @@ import { ArrowUpIcon } from "@phosphor-icons/react/dist/csr/ArrowUp";
 import { ArrowsClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowsClockwise";
 import { ArrowsInIcon } from "@phosphor-icons/react/dist/csr/ArrowsIn";
 import { ArrowsInSimpleIcon } from "@phosphor-icons/react/dist/csr/ArrowsInSimple";
+import { ArrowsLeftRightIcon } from "@phosphor-icons/react/dist/csr/ArrowsLeftRight";
 import { ArrowsOutCardinalIcon } from "@phosphor-icons/react/dist/csr/ArrowsOutCardinal";
 import { ArrowsOutSimpleIcon } from "@phosphor-icons/react/dist/csr/ArrowsOutSimple";
 import { BinocularsIcon } from "@phosphor-icons/react/dist/csr/Binoculars";
@@ -35,6 +36,8 @@ import { CircleDashedIcon } from "@phosphor-icons/react/dist/csr/CircleDashed";
 import { CircleIcon } from "@phosphor-icons/react/dist/csr/Circle";
 import { ClockCounterClockwiseIcon } from "@phosphor-icons/react/dist/csr/ClockCounterClockwise";
 import { ClockIcon } from "@phosphor-icons/react/dist/csr/Clock";
+import { CloudArrowDownIcon } from "@phosphor-icons/react/dist/csr/CloudArrowDown";
+import { CloudIcon } from "@phosphor-icons/react/dist/csr/Cloud";
 import { CodeIcon } from "@phosphor-icons/react/dist/csr/Code";
 import { CopyIcon } from "@phosphor-icons/react/dist/csr/Copy";
 import { CpuIcon } from "@phosphor-icons/react/dist/csr/Cpu";
@@ -57,6 +60,7 @@ import { FlowArrowIcon } from "@phosphor-icons/react/dist/csr/FlowArrow";
 import { FolderIcon } from "@phosphor-icons/react/dist/csr/Folder";
 import { FolderOpenIcon } from "@phosphor-icons/react/dist/csr/FolderOpen";
 import { FolderPlusIcon } from "@phosphor-icons/react/dist/csr/FolderPlus";
+import { FolderStarIcon } from "@phosphor-icons/react/dist/csr/FolderStar";
 import { FunnelSimpleIcon } from "@phosphor-icons/react/dist/csr/FunnelSimple";
 import { GaugeIcon } from "@phosphor-icons/react/dist/csr/Gauge";
 import { GearSixIcon } from "@phosphor-icons/react/dist/csr/GearSix";
@@ -112,6 +116,7 @@ import { SquareHalfIcon } from "@phosphor-icons/react/dist/csr/SquareHalf";
 import { SquareIcon } from "@phosphor-icons/react/dist/csr/Square";
 import { SquaresFourIcon } from "@phosphor-icons/react/dist/csr/SquaresFour";
 import { StackIcon } from "@phosphor-icons/react/dist/csr/Stack";
+import { StarIcon } from "@phosphor-icons/react/dist/csr/Star";
 import { StopCircleIcon } from "@phosphor-icons/react/dist/csr/StopCircle";
 import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { TargetIcon } from "@phosphor-icons/react/dist/csr/Target";
@@ -145,6 +150,7 @@ export {
   ArrowsClockwiseIcon,
   ArrowsInIcon,
   ArrowsInSimpleIcon,
+  ArrowsLeftRightIcon,
   ArrowsOutCardinalIcon,
   ArrowsOutSimpleIcon,
   BinocularsIcon,
@@ -162,6 +168,8 @@ export {
   CircleIcon,
   ClockCounterClockwiseIcon,
   ClockIcon,
+  CloudArrowDownIcon,
+  CloudIcon,
   CodeIcon,
   CopyIcon,
   CpuIcon,
@@ -184,6 +192,7 @@ export {
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
+  FolderStarIcon,
   FunnelSimpleIcon,
   GaugeIcon,
   GearSixIcon,
@@ -239,6 +248,7 @@ export {
   SquareIcon,
   SquaresFourIcon,
   StackIcon,
+  StarIcon,
   StopCircleIcon,
   SunIcon,
   TargetIcon,

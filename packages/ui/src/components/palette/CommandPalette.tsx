@@ -1,5 +1,6 @@
 import { Command } from "cmdk";
 import {
+  ArchiveIcon,
   ArrowClockwiseIcon,
   ArrowCounterClockwiseIcon,
   ArrowsClockwiseIcon,
@@ -13,6 +14,7 @@ import {
   MonitorIcon,
   MoonIcon,
   NotePencilIcon,
+  PencilSimpleIcon,
   PulseIcon,
   ShieldSlashIcon,
   SidebarSimpleIcon,
@@ -22,7 +24,7 @@ import {
 import { useCallback, useMemo, type ReactNode } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { basename, relativeTime } from "../../model/format.js";
-import { threadStatus } from "../../model/status.js";
+import { projectForCwd, threadStatus } from "../../model/status.js";
 import { Modal } from "../ui/overlays.js";
 import { MOD, Shortcut } from "../ui/primitives.js";
 import { StatusGlyph } from "../ui/StatusGlyph.js";
@@ -79,6 +81,7 @@ interface ActionCommand {
 
 function ThreadPaletteRow({
   session,
+  project,
   threadFold,
   lastSeenTimestamp,
   baselineCommit,
@@ -86,6 +89,7 @@ function ThreadPaletteRow({
   onActivate,
 }: {
   session: SessionSummary;
+  project: ProjectView | null;
   threadFold: any;
   lastSeenTimestamp?: string | null;
   baselineCommit: string;
@@ -98,14 +102,20 @@ function ThreadPaletteRow({
     baseline: baselineCommit,
     active: false,
   });
-  const directoryName = basename(session.cwd);
+  const folder = project?.folders.find((f) => f.cwd === session.cwd) ?? null;
+  const directoryName = folder?.displayName ?? project?.displayName ?? basename(session.cwd);
   const isSecuritySandboxOff = Boolean(session.sandboxDisabled);
+  const searchKeywords = [
+    directoryName,
+    basename(session.cwd),
+    ...(project ? [project.displayName, ...project.folders.map((f) => f.displayName)] : []),
+  ];
 
   return (
     <PaletteRow
       key={session.sessionId}
       value={`${session.title} ${session.sessionId}`}
-      keywords={[directoryName]}
+      keywords={searchKeywords}
       icon={
         currentStatus === "idle" ? (
           <span className="size-[7px] rounded-full bg-line-strong" />
@@ -129,11 +139,16 @@ function ThreadPaletteRow({
 }
 
 function ProjectPaletteRow({ project, onActivate }: { project: ProjectView; onActivate: () => void }) {
+  const folderKeywords = [
+    project.displayName,
+    ...project.folders.flatMap((f) => [f.displayName, f.cwd]),
+  ];
   return (
     <PaletteRow
       key={project.cwd}
       icon={<FolderIcon size={15} />}
       value={`New thread in ${project.displayName} ${project.cwd}`}
+      keywords={folderKeywords}
       onSelect={onActivate}
     >
       <span className="truncate font-normal">New thread in {project.displayName}</span>
@@ -147,6 +162,7 @@ export function CommandPalette() {
   const isOpen = useApp((state) => state.paletteOpen);
   const sessionRecords = useApp((state) => state.sessions) as Record<string, SessionSummary>;
   const projectList = useApp((state) => state.projects);
+  const activeRoute = useApp((state) => state.route);
   const threadMap = useApp((state) => state.threads);
   const baselineCommit = useApp((state) => state.prefs.baseline);
   const lastSeenMap = useApp((state) => state.prefs.lastSeen);
@@ -165,6 +181,9 @@ export function CommandPalette() {
     actionCallback();
   }, [controller]);
 
+  const activeThreadId = activeRoute.kind === "thread" ? activeRoute.sessionId : null;
+  const activeSession = activeThreadId ? (sessionRecords[activeThreadId] ?? null) : null;
+
   const actionCatalog: ActionCommand[] = [
     {
       id: "action-new-thread",
@@ -174,10 +193,38 @@ export function CommandPalette() {
       shortcutKeys: [MOD, "Shift", "O"],
     },
     {
+      id: "action-rename-thread",
+      title: "Rename current thread",
+      icon: <PencilSimpleIcon size={15} />,
+      execute: () => {
+        if (activeThreadId) controller.setRenamingSessionId(activeThreadId);
+      },
+      searchTerms: ["title", "name", "thread"],
+      displayed: Boolean(activeSession),
+    },
+    {
+      id: "action-fork-thread",
+      title: "Fork current thread",
+      icon: <GitForkIcon size={15} />,
+      execute: () => {
+        if (activeThreadId) void controller.fork(activeThreadId);
+      },
+      searchTerms: ["branch", "duplicate", "clone", "thread"],
+      displayed: Boolean(activeSession && activeSession.capabilities?.supportsFork !== false),
+    },
+    {
       id: "action-add-project",
       title: "Add project",
       icon: <FolderPlusIcon size={15} />,
       execute: () => controller.setAddProjectOpen(true),
+      searchTerms: ["folder", "cloud", "google drive", "github", "clone"],
+    },
+    {
+      id: "action-archived-threads",
+      title: "Archived threads",
+      icon: <ArchiveIcon size={15} />,
+      execute: () => controller.setArchivedThreadsOpen(true),
+      searchTerms: ["restore", "unarchive", "deleted", "history"],
     },
     {
       id: "action-refresh-threads",
@@ -320,6 +367,7 @@ export function CommandPalette() {
                 <ThreadPaletteRow
                   key={sessionItem.sessionId}
                   session={sessionItem}
+                  project={projectForCwd(projectList, sessionItem.cwd)}
                   threadFold={threadMap[sessionItem.sessionId]?.fold ?? null}
                   lastSeenTimestamp={lastSeenMap[sessionItem.sessionId] ?? null}
                   baselineCommit={baselineCommit}

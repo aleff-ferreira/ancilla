@@ -77,6 +77,9 @@ export function sameFolder(a: string, b: string): boolean {
  */
 export function cloneUrl(input: string): string | null {
   const raw = input.trim();
+  if (/^(https?:\/\/)?(drive|docs)\.google\.com\//i.test(raw)) {
+    return null;
+  }
   const shorthandMatch = /^([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(raw);
   if (shorthandMatch) {
     const [, owner, repo] = shorthandMatch;
@@ -90,6 +93,41 @@ export function cloneUrl(input: string): string | null {
     return raw;
   }
 
+  return null;
+}
+
+/**
+ * Extracts a Google Drive folder ID when the input is a Google Drive URL (`drive.google.com/drive/folders/...`).
+ */
+export function driveFolderUrl(input: string): string | null {
+  const raw = input.trim();
+  if (!raw) return null;
+  const candidate = /^drive\.google\.com\//i.test(raw) ? `https://${raw}` : raw;
+  if (!/^https?:\/\//i.test(candidate)) return null;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "drive.google.com" && host !== "docs.google.com") return null;
+    const folderMatch = /\/folders\/([A-Za-z0-9_-]{4,160})/.exec(parsed.pathname);
+    if (folderMatch?.[1]) return folderMatch[1];
+    const queryId = parsed.searchParams.get("id")?.trim() ?? "";
+    if (/^[A-Za-z0-9_-]{4,160}$/.test(queryId)) return queryId;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts a Google Drive folder ID from either a Drive URL or a raw Drive folder ID token.
+ */
+export function parseDriveFolderId(input: string): string | null {
+  const fromUrl = driveFolderUrl(input);
+  if (fromUrl) return fromUrl;
+  const trimmed = input.trim();
+  if (trimmed === "root" || (/^[A-Za-z0-9_-]{12,160}$/.test(trimmed) && /[0-9_-]/.test(trimmed))) {
+    return trimmed;
+  }
   return null;
 }
 

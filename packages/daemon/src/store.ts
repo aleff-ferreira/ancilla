@@ -49,6 +49,7 @@ export interface Project {
   id: number;
   cwd: string;
   displayName: string;
+  customName?: boolean;
   pinned: boolean;
   hidden: boolean;
   createdAt: string;
@@ -66,6 +67,7 @@ export interface Project {
 export interface ProjectFolder {
   cwd: string;
   displayName: string;
+  customName?: boolean;
 }
 
 /** Error thrown when an invalid project folder hierarchy or grouping is requested. */
@@ -305,6 +307,10 @@ CREATE TABLE IF NOT EXISTS session_events (
   at TEXT NOT NULL,
   PRIMARY KEY (session_id, seq)
 );
+CREATE TABLE IF NOT EXISTS deleted_sessions (
+  session_id TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_shell_runs_session ON shell_runs(session_id, at);
 CREATE INDEX IF NOT EXISTS idx_usage_at ON usage(at);
@@ -338,6 +344,7 @@ const MIGRATIONS: { table: string; column: string; ddl: string }[] = [
   { table: "projects", column: "default_provider_id", ddl: "ALTER TABLE projects ADD COLUMN default_provider_id TEXT NOT NULL DEFAULT 'muse'" },
   { table: "usage", column: "provider_id", ddl: "ALTER TABLE usage ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'muse'" },
   { table: "sessions", column: "host_posture", ddl: "ALTER TABLE sessions ADD COLUMN host_posture TEXT" },
+  { table: "projects", column: "custom_name", ddl: "ALTER TABLE projects ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0" },
 ];
 
 type Row = Record<string, string | number | null>;
@@ -1046,6 +1053,203 @@ export class AncillaStore {
     return this.getProject(projectCwd)!;
   }
 
+  renameProject(cwd: string, displayName: string | null): Project | null {
+    const existing = this.db.prepare(`SELECT id FROM projects WHERE cwd = ?`).get(cwd) as Row | undefined;
+    if (!existing) {
+      return null;
+    }
+    const trimmed = typeof displayName === "string" ? displayName.trim().slice(0, 120).trim() : "";
+    const timestamp = nowIso();
+    if (!trimmed) {
+      this.db
+        .prepare(`UPDATE projects SET display_name = ?, custom_name = 0, updated_at = ? WHERE cwd = ?`)
+        .run(displayNameFor(cwd), timestamp, cwd);
+    } else {
+      this.db
+        .prepare(`UPDATE projects SET display_name = ?, custom_name = 1, updated_at = ? WHERE cwd = ?`)
+        .run(trimmed, timestamp, cwd);
+    }
+    return this.projectForFolder(cwd);
+  }
+
+  repointProjectFolder(oldCwd: string, newCwd: string): Project {
+    return this.transaction(() => {
+      if (!newCwd.trim()) {
+        throw new ProjectFolderError("Folder path is required.");
+      }
+      const targetRow = this.db
+        .prepare(`SELECT id, parent_id, hidden, display_name, custom_name FROM projects WHERE cwd = ?`)
+        .get(oldCwd) as Row | undefined;
+      if (!targetRow) {
+        throw new ProjectFolderError("Unknown project folder.");
+      }
+      if (oldCwd === newCwd) {
+        return this.projectForFolder(oldCwd)!;
+      }
+
+      const targetId = Number(targetRow["id"]);
+      const targetParentId =
+        targetRow["parent_id"] !== null && targetRow["parent_id"] !== undefined
+          ? Number(targetRow["parent_id"])
+          : null;
+      const targetRootId = targetParentId ?? targetId;
+      const targetRootRow = this.db
+        .prepare(`SELECT hidden FROM projects WHERE id = ?`)
+        .get(targetRootId) as Row | undefined;
+      const targetVisible = Number(targetRootRow?.["hidden"] ?? 0) === 0;
+
+      const existingRow = this.db
+        .prepare(`SELECT id, parent_id, hidden, display_name FROM projects WHERE cwd = ?`)
+        .get(newCwd) as Row | undefined;
+
+      if (existingRow) {
+        const existingId = Number(existingRow["id"]);
+        const existingParentId =
+          existingRow["parent_id"] !== null && existingRow["parent_id"] !== undefined
+            ? Number(existingRow["parent_id"])
+            : null;
+
+        if (
+          existingId === targetParentId ||
+          existingParentId === targetId ||
+          (targetParentId !== null && existingParentId === targetParentId)
+        ) {
+          throw new ProjectFolderError("That folder is already part of this project.");
+        }
+
+        const childCount = this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM projects WHERE parent_id = ?`)
+          .get(existingId) as Row;
+        if (Number(childCount["cnt"] ?? 0) > 0) {
+          throw new ProjectFolderError(
+            `${String(existingRow["display_name"])} is a project with folders of its own. Remove its folders first.`,
+          );
+        }
+
+        if (existingParentId !== null) {
+          const parentRow = this.db
+            .prepare(`SELECT display_name, hidden FROM projects WHERE id = ?`)
+            .get(existingParentId) as Row | undefined;
+          if (!parentRow || Number(parentRow["hidden"] ?? 0) === 0) {
+            const ownerLabel = parentRow?.["display_name"] ? String(parentRow["display_name"]) : "another project";
+            throw new ProjectFolderError(
+              `${String(existingRow["display_name"])} is already a folder of ${ownerLabel}. Remove it there first.`,
+            );
+          }
+        }
+
+        if (Number(existingRow["hidden"] ?? 0) === 0 && existingParentId === null && targetVisible) {
+          const activeSessions = this.db
+            .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ? AND archived = 0`)
+            .get(existingId) as Row;
+          if (Number(activeSessions["cnt"] ?? 0) > 0) {
+            throw new ProjectFolderError("That folder is already open as another project in the sidebar.");
+          }
+        }
+
+        this.db.prepare(`UPDATE sessions SET project_id = ? WHERE project_id = ?`).run(targetId, existingId);
+        this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(existingId);
+      }
+
+      const timestamp = nowIso();
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET cwd = ?,
+               display_name = CASE WHEN custom_name = 1 THEN display_name ELSE ? END,
+               hidden = 0,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(newCwd, displayNameFor(newCwd), timestamp, targetId);
+
+      this.revealProject(newCwd);
+      return this.projectForFolder(newCwd)!;
+    });
+  }
+
+  promoteProjectFolder(projectCwd: string, folderCwd: string): Project {
+    return this.transaction(() => {
+      const rootRow = this.db
+        .prepare(
+          `SELECT id, cwd, display_name, custom_name, pinned, position, hidden, default_provider_id, default_account_id, parent_id
+           FROM projects WHERE cwd = ?`,
+        )
+        .get(projectCwd) as Row | undefined;
+
+      if (!rootRow) {
+        throw new ProjectFolderError("Unknown project.");
+      }
+      if (rootRow["parent_id"] !== null && rootRow["parent_id"] !== undefined) {
+        throw new ProjectFolderError(`${String(rootRow["display_name"])} is itself a folder of another project.`);
+      }
+      if (projectCwd.trim() === folderCwd.trim()) {
+        throw new ProjectFolderError("That folder is already the main folder of this project.");
+      }
+
+      const subRow = this.db
+        .prepare(`SELECT id, cwd, display_name, custom_name, parent_id FROM projects WHERE cwd = ?`)
+        .get(folderCwd) as Row | undefined;
+
+      if (!subRow || Number(subRow["parent_id"]) !== Number(rootRow["id"])) {
+        throw new ProjectFolderError("That folder is not part of this project.");
+      }
+
+      const rootId = Number(rootRow["id"]);
+      const subId = Number(subRow["id"]);
+      const rootCustom = Number(rootRow["custom_name"] ?? 0) === 1;
+      const subCustom = Number(subRow["custom_name"] ?? 0) === 1;
+      const transferCustomName = rootCustom && !subCustom ? 1 : 0;
+      const timestamp = nowIso();
+
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET parent_id = NULL,
+               pinned = ?,
+               position = ?,
+               hidden = ?,
+               default_provider_id = ?,
+               default_account_id = ?,
+               display_name = CASE WHEN ? = 1 AND custom_name = 0 THEN ? ELSE display_name END,
+               custom_name = CASE WHEN ? = 1 AND custom_name = 0 THEN 1 ELSE custom_name END,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          Number(rootRow["pinned"] ?? 0),
+          rootRow["position"] ?? null,
+          Number(rootRow["hidden"] ?? 0),
+          String(rootRow["default_provider_id"] ?? "muse"),
+          rootRow["default_account_id"] ?? null,
+          transferCustomName,
+          String(rootRow["display_name"]),
+          transferCustomName,
+          timestamp,
+          subId,
+        );
+
+      this.db
+        .prepare(`UPDATE projects SET parent_id = ?, position = COALESCE(position, 0) + 1 WHERE parent_id = ? AND id <> ?`)
+        .run(subId, rootId, subId);
+
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET parent_id = ?,
+               pinned = 0,
+               position = 0,
+               display_name = CASE WHEN ? = 1 THEN ? ELSE display_name END,
+               custom_name = CASE WHEN ? = 1 THEN 0 ELSE custom_name END,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(subId, transferCustomName, displayNameFor(projectCwd), transferCustomName, timestamp, rootId);
+
+      return this.getProject(folderCwd)!;
+    });
+  }
+
   addShellRun(input: ShellRunRecord): ShellRunRecord {
     this.db
       .prepare(
@@ -1455,6 +1659,9 @@ export class AncillaStore {
 
   recordSession(input: RecordSessionInput): SessionRecord {
     const timestamp = nowIso();
+    if (input.origin === "ancilla") {
+      this.db.prepare(`DELETE FROM deleted_sessions WHERE session_id = ?`).run(input.id);
+    }
     const prior = this.getSession(input.id);
     if (!prior) {
       const source = input.titleSource ?? (input.title ? "auto" : "placeholder");
@@ -1599,6 +1806,73 @@ export class AncillaStore {
     return retrieved;
   }
 
+  moveSession(sessionId: string, targetCwd: string): { session: SessionRecord; cwd: string } | null {
+    return this.transaction(() => {
+      const session = this.getSession(sessionId);
+      if (!session) {
+        return null;
+      }
+      const destProj = this.upsertProject(targetCwd);
+      this.revealProject(targetCwd);
+      this.db
+        .prepare(`UPDATE sessions SET project_id = ?, updated_at = ? WHERE id = ?`)
+        .run(destProj.id, nowIso(), sessionId);
+      return this.findSession(sessionId);
+    });
+  }
+
+  isSessionDeleted(sessionId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS ok FROM deleted_sessions WHERE session_id = ?`)
+      .get(sessionId) as Row | undefined;
+    return Boolean(row);
+  }
+
+  deleteSession(sessionId: string): boolean {
+    return this.transaction(() => {
+      if (!this.getSession(sessionId)) {
+        return false;
+      }
+      this.db.prepare(`DELETE FROM research_events WHERE run_id IN (SELECT id FROM research_runs WHERE session_id = ?)`).run(sessionId);
+      this.db.prepare(`DELETE FROM research_workers WHERE run_id IN (SELECT id FROM research_runs WHERE session_id = ?)`).run(sessionId);
+      this.db.prepare(`DELETE FROM research_runs WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM turns WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM attachments WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM shell_runs WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM session_events WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM usage_coverage WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(sessionId);
+      this.db
+        .prepare(
+          `INSERT INTO deleted_sessions (session_id, deleted_at) VALUES (?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET deleted_at = excluded.deleted_at`,
+        )
+        .run(sessionId, nowIso());
+      return true;
+    });
+  }
+
+  archiveSessions(sessionIds: readonly string[]): number {
+    return this.transaction(() => {
+      const uniqueIds = [...new Set(sessionIds.filter((id) => typeof id === "string" && id.length > 0))];
+      if (uniqueIds.length === 0) {
+        return 0;
+      }
+      const timestamp = nowIso();
+      let totalChanged = 0;
+      const chunkSize = 200;
+      for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+        const chunk = uniqueIds.slice(offset, offset + chunkSize);
+        const marks = chunk.map(() => "?").join(", ");
+        const result = this.db
+          .prepare(`UPDATE sessions SET archived = 1, updated_at = ? WHERE archived = 0 AND id IN (${marks})`)
+          .run(timestamp, ...chunk);
+        totalChanged += Number(result.changes ?? 0);
+      }
+      return totalChanged;
+    });
+  }
+
   listSettleCandidates(before: string): SessionRecord[] {
     const sql = `SELECT * FROM sessions
          WHERE settled_override IS NULL AND archived = 0 AND COALESCE(activity_at, updated_at) < ?`;
@@ -1690,9 +1964,11 @@ export class AncillaStore {
   }
 
   private foldersOf(projectRow: Row): ProjectFolder[] {
+    const primaryCustom = Number(projectRow["custom_name"] ?? 0) === 1;
     const primaryFolder: ProjectFolder = {
       cwd: String(projectRow["cwd"]),
       displayName: String(projectRow["display_name"]),
+      ...(primaryCustom ? { customName: true } : {}),
     };
     const hasParentLink = projectRow["parent_id"] !== null && projectRow["parent_id"] !== undefined;
     if (hasParentLink) {
@@ -1701,7 +1977,7 @@ export class AncillaStore {
 
     const subRows = this.db
       .prepare(
-        `SELECT cwd, display_name
+        `SELECT cwd, display_name, custom_name
          FROM projects
          WHERE parent_id = ?
          ORDER BY (position IS NULL), position ASC, created_at ASC, id ASC`,
@@ -1711,6 +1987,7 @@ export class AncillaStore {
     const subFolders = subRows.map((child): ProjectFolder => ({
       cwd: String(child["cwd"]),
       displayName: String(child["display_name"]),
+      ...(Number(child["custom_name"] ?? 0) === 1 ? { customName: true } : {}),
     }));
 
     return [primaryFolder, ...subFolders];
@@ -1741,10 +2018,12 @@ export class AncillaStore {
     const createdTimestamp = String(rawRow["created_at"]);
     const activeTimestamp = String(rawRow["activity_at"] ?? createdTimestamp);
 
+    const hasCustomName = Number(rawRow["custom_name"] ?? 0) === 1;
     const projectObj: Project = {
       id: Number(rawRow["id"]),
       cwd: String(rawRow["cwd"]),
       displayName: String(rawRow["display_name"]),
+      ...(hasCustomName ? { customName: true } : {}),
       pinned: Number(rawRow["pinned"]) === 1,
       hidden: Number(rawRow["hidden"] ?? 0) === 1,
       createdAt: createdTimestamp,
