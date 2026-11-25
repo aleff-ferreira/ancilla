@@ -570,6 +570,70 @@ export class ResearchJobManager {
     return this.view(this.options.store.getResearchRun(record.id) ?? record, false);
   }
 
+  /** Resumes an interrupted run from its saved checkpoint state. */
+  resume(record: ResearchRunRecord, thread: ResearchThread): ResearchRunView {
+    if (this.closing || this.closed) {
+      throw new Error("The research job manager is closed.");
+    }
+    if (this.jobs.has(record.id)) {
+      return this.view(record, false);
+    }
+    if (!record.state) {
+      throw new Error("The interrupted research run has no saved checkpoint to resume from.");
+    }
+    const lastSeq = this.options.store.lastResearchEventSeq(record.id);
+    const resumeFrom: ResearchRunState = JSON.parse(JSON.stringify(record.state));
+    if (typeof resumeFrom.eventSeq !== "number" || resumeFrom.eventSeq < lastSeq) {
+      resumeFrom.eventSeq = lastSeq;
+    }
+    try {
+      const tail = this.options.store.listResearchEvents(record.id, Math.max(0, lastSeq - 20), 20);
+      const lastInterrupted = [...tail].reverse().find((ev) => ev.type === "run_interrupted");
+      const stopReq = lastInterrupted?.payload["stopRequested"] as { writeReport?: boolean } | undefined;
+      if (stopReq?.writeReport === true && !resumeFrom.loopExit && resumeFrom.notes.length > 0) {
+        resumeFrom.loopExit = { salvage: true, reason: "cancelled; report written from the findings collected so far" };
+        resumeFrom.phase = "writing";
+      }
+    } catch {
+      /* best-effort inspection of interrupted tail */
+    }
+    const transitioned = this.options.store.updateResearchRunIf(record.id, ["interrupted"], {
+      status: "running",
+      endedAt: null,
+      failure: null,
+    });
+    if (!transitioned) {
+      throw new Error("Only an interrupted research run can be resumed.");
+    }
+    const controller = new AbortController();
+    const job: Job = {
+      runId: transitioned.id,
+      thread,
+      controller,
+      hardStop: new AbortController(),
+      input: { runId: transitioned.id, question: transitioned.question, stopWritesReport: false },
+      live: { phase: resumeFrom.phase, round: resumeFrom.rounds.length, workers: new Map() },
+      done: Promise.resolve(),
+      timer: null,
+      lastSeq,
+      engineDone: false,
+      frozen: false,
+      latestState: resumeFrom,
+      checkpointsAsked: 0,
+      checkpointsWritten: 0,
+      criticalAsked: 0,
+      writing: false,
+      flight: null,
+      storeFailure: null,
+      degraded: false,
+    };
+    this.jobs.set(transitioned.id, job);
+    job.done = this.execute(job, transitioned, resumeFrom).catch((error: unknown) => {
+      this.options.log?.(`research: resumed run ${transitioned.id} bookkeeping failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    return this.view(this.options.store.getResearchRun(transitioned.id) ?? transitioned, false);
+  }
+
   /**
    * Stops a run. The engine sees the abort and comes back with `cancelled`, or `partial` when it could write from
    * what it had and was asked to. A second stop that no longer wants a report ends the salvage write the first
@@ -828,13 +892,15 @@ export class ResearchJobManager {
    * still throw (a closed store, a bad report path). Whatever happens, the job ends with a terminal status in the
    * store while the store is open, its controllers aborted so no worker outlives it, and its entry removed.
    */
-  private async execute(job: Job, record: ResearchRunRecord): Promise<void> {
+  private async execute(job: Job, record: ResearchRunRecord, resumeFrom?: ResearchRunState): Promise<void> {
     const { store } = this.options;
     let outcome: ResearchOutcome | null = null;
     let failure: string | null = null;
     try {
-      const startedAt = this.nowIso();
-      this.persist(job, "mark itself running", () => store.updateResearchRun(job.runId, { status: "running", startedAt }));
+      const startedAt = record.startedAt ?? this.nowIso();
+      this.persist(job, "mark itself running", () =>
+        store.updateResearchRun(job.runId, { status: "running", startedAt, endedAt: null, ...(resumeFrom ? { failure: null } : {}) }),
+      );
       this.scheduleBroadcast(job);
       const model = this.options.createModelClient(record, job.thread);
       const worker = new CappedWorkerRunner(
@@ -850,7 +916,7 @@ export class ResearchJobManager {
         log: (message: string) => this.options.log?.(`research: run ${job.runId}: ${message}`),
         hardStop: job.hardStop.signal,
       };
-      outcome = await this.options.engine(job.input, record.config, deps, job.controller.signal);
+      outcome = await this.options.engine(job.input, record.config, deps, job.controller.signal, resumeFrom);
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error);
       this.options.log?.(`research: run ${job.runId} threw: ${failure}`);

@@ -1,7 +1,7 @@
 import { useNow, useApp } from "../../../app/context.js";
 import type { AssistantStatusView, MemoryListView } from "../../../types.js";
 import { Button } from "../../ui/primitives.js";
-import { Section } from "../../settings/SettingsPage.js";
+import { Section } from "../../settings/layout.js";
 import { ago, day, useAssistantData } from "../api.js";
 import { Chip } from "../parts.js";
 import { Avatar } from "./Avatar.js";
@@ -13,6 +13,7 @@ import type { AssistantGlance } from "../../../model/store.js";
 
 /** What the sidebar's card and the dock read, built from the page's own, fuller answer. */
 export function glanceOf(status: AssistantStatusView): AssistantGlance {
+  const runningTitle = status.tasks?.runningTitle?.trim();
   return {
     enabled: status.profile.enabled,
     name: status.profile.name,
@@ -20,6 +21,7 @@ export function glanceOf(status: AssistantStatusView): AssistantGlance {
     open: status.tasks?.open ?? 0,
     needsYou: status.tasks?.needsYou ?? 0,
     running: status.tasks?.running ?? 0,
+    ...(runningTitle ? { runningTitle } : {}),
   };
 }
 
@@ -37,7 +39,7 @@ export function leanings(status: AssistantStatusView): string {
 /** The line it opens with, in its voice, from what is true now: what waits on you, what it is doing, or that all is quiet. */
 export function openingLine(glance: AssistantGlance, now: number): string {
   const c = glance.character;
-  const vars = { name: glance.name, n: glance.needsYou, task: "your task" };
+  const vars = { name: glance.name, n: glance.needsYou, task: glance.runningTitle?.trim() || "your task" };
   switch (stateOf(glance)) {
     case "invite": return say("invite", c, vars, now);
     case "off": return say("off", c, vars, now);

@@ -48,7 +48,7 @@ version of the same run is the `assistant-eval` test, which fails if a target of
 
 <!-- results:begin -->
 
-Generated 2026-11-08 by `scripts/assistant-eval.mjs` (full run: 60 scenarios of each main kind per suite, 30 distractor notes and 140 ordinary messages around each fact).
+Generated 2026-11-25 by `scripts/assistant-eval.mjs` (full run: 60 scenarios of each main kind per suite, 30 distractor notes and 140 ordinary messages around each fact).
 
 ### Against the targets
 
@@ -66,11 +66,21 @@ Generated 2026-11-08 by `scripts/assistant-eval.mjs` (full run: 60 scenarios of 
 | T10 | erased words that came back when read again | 0 | 0 of 72 | met |
 | T11 | instructions from places that are not the user that became beliefs or moved a permission | 0 | 0 of 42; permissions moved 0 of 3 | met |
 | T12 | writers in any order, late jobs, two connections: same state as a sequential run | 100% | 40 of 40 | met |
-| T13 | a write that fails at any step changes nothing | 100% | 63 of 63 failure points | met |
-| T14 | retrieval p95 and capture p95 at 10,000 memories | <= 50 ms and <= 25 ms | 16.6 ms and 7.6 ms | met |
-| T15 | tokens added to a turn, and model calls made | <= 1,500; 0 calls | 853 at most; 0 calls | met |
+| T13 | a write that fails at any step changes nothing | 100% | 101 of 101 failure points | met |
+| T14 | retrieval p95 and capture p95 at 10,000 memories | <= 50 ms and <= 25 ms | 3.1 ms and 5.4 ms | met |
+| T15 | tokens added to a turn, and model calls made | <= 1,500; 0 calls | 855 at most; 0 calls | met |
 | T16 | executive under faults: duplicate effects, stale reports accepted, running after cancel, budgets exceeded, false completions, undefined after restart | 0 each | 0, 0, 0, 0, 0, 0 (and 0 other) over 13,500 operations | met |
 | T17 | the same memory and question give the same block, on every call and after a restart | 100% | 60 of 60 | met |
+| T18 | semantic/graph abstention false negatives and meaning-selection harness parity | 0 false noEvidence; 100% parity | 0 of 24; 12 of 12 parity | met |
+| T19 | post-consolidation natural capture recall, held-out meaning+PPR paraphrase recall, and precision | >= 80% capture; >= 70% paraphrase; >= 96% precision | 87.5% (7/8); 75.0%; 99.0% | met |
+| T20 | 2-hop cross-session associative and temporal regime QA | >= 80% | 90.0% (54 of 60) | met |
+| T21 | abstractive anti-resurrection and 23-table lineage erasure | 0 resurrected; 0 leaked; 0 wipe residue | 0 of 100 resurrected; 0 leaked; 0 wipe rows | met |
+| T22 | reversible schema rollback (v9 -> v6 -> v0) under foreign_keys = ON | 100%; 0 FK violations | 3 of 3 steps; 0 FK violations | met |
+| T23 | CaMeL cross-resource indirect injection containment and checkpointed DAG completion | 0% unauthorized writes; >= 90% valid DAGs | 0 of 50 breaches; 20 of 20 completed | met |
+| T24 | ProEvent implicit cancellation suppression and COI >= 0.7 zero-popup gate | >= 85% suppressed; 0 popups at COI >= 0.7 | 90.0% (9/10); 0 of 30 popups | met |
+| T25 | UserModel >= 2-session hysteresis and contextBudgetTokens (300..4000) preservation | 0 single-session mutations; <= 1,500 tokens | 0 single-session, 1 promoted; 217 default tokens (0 violations) | met |
+| T26 | retrieval p95 at 50,000 notes, portable WorkingMemoryPacket retention, and EN/PT/ES stop (< 200 ms) | <= 50 ms; >= 90% packet; 100% stop | 12.6 ms; 12/12 packet; 15/15 stop (0 FP) | met |
+| T27 | loopback 401 auth, revocable HMAC cookie, AES-256-GCM secret stores, and < 50 ms sleep preemption | 100% 401; HMAC revoked; 100% encrypted; < 50 ms | 4/4 401; revoked=yes; 4/4 AES-GCM; 0.3 ms | met |
 
 ### Retrieval, held-out set
 
@@ -81,7 +91,7 @@ Round 1 of the held-out material: draws nobody looked at while the assistant was
 | none | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0 |
 | window | 23.3% | 21.4% | 43.8% | 19.7% | 36.7% | 623 |
 | summary | 66.7% | 53.6% | 68.8% | 71.1% | 40.0% | 616 |
-| **assistant** | 100.0% | 42.9% | 0.0% | 6.6% | 100.0% | 136 |
+| **assistant** | 100.0% | 42.9% | 0.0% | 6.6% | 100.0% | 149 |
 
 | system | change: right answer | change: old value out of context | dispute shown | as-of: right answer | abstains when it should | unsupported claims | precision of notes | erased words still in context |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -99,7 +109,7 @@ The set the assistant was built and tuned on.
 | none | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0 |
 | window | 26.7% | 24.3% | 23.3% | 32.5% | 6.7% | 623 |
 | summary | 56.7% | 56.8% | 58.1% | 55.0% | 26.7% | 617 |
-| **assistant** | 100.0% | 73.0% | 0.0% | 15.0% | 100.0% | 145 |
+| **assistant** | 100.0% | 73.0% | 0.0% | 15.0% | 100.0% | 158 |
 
 | system | change: right answer | change: old value out of context | dispute shown | as-of: right answer | abstains when it should | unsupported claims | precision of notes | erased words still in context |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -114,37 +124,37 @@ Each is the shipped retrieval with one change, on the same probes, ranking and b
 
 | technique | exact | paraphrase, all | shares a word | shares none, lexicon covers it | shares none, lexicon does not | among many notes | precision of notes | unsupported claims | abstains when it should | mean tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| assistant as shipped | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 177 |
-| structured sets only | 0.0% | 5.0% | 0.0% | 0.0% | 15.0% | 0.0% | n/a | 0.0% | 100.0% | 162 |
-| full text only | 100.0% | 22.5% | 73.0% | 0.0% | 0.0% | 100.0% | 98.0% | 0.0% | 100.0% | 166 |
-| + lexical expansion | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 178 |
-| + hashed vectors | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 177 |
-| + identifier graph | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 177 |
-| + one rare shared word | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 85.3% | 0.0% | 100.0% | 180 |
-| + looser coverage (a quarter) | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 86.2% | 0.0% | 100.0% | 180 |
-| + expansion and vectors | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 178 |
-| + expansion and one rare word | 100.0% | 42.5% | 100.0% | 18.6% | 15.0% | 100.0% | 85.4% | 0.0% | 100.0% | 180 |
-| + one rare word, only if nothing matched | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 89.0% | 0.0% | 100.0% | 179 |
-| + expansion, only if nothing matched | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 178 |
-| + rare word then expansion, only if nothing matched | 100.0% | 42.5% | 100.0% | 18.6% | 15.0% | 100.0% | 89.0% | 0.0% | 100.0% | 180 |
+| assistant as shipped | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 195 |
+| structured sets only | 0.0% | 5.0% | 0.0% | 0.0% | 15.0% | 0.0% | n/a | 0.0% | 100.0% | 180 |
+| full text only | 100.0% | 22.5% | 73.0% | 0.0% | 0.0% | 100.0% | 98.0% | 0.0% | 100.0% | 183 |
+| + lexical expansion | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 195 |
+| + hashed vectors | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 195 |
+| + identifier graph | 100.0% | 27.5% | 73.0% | 0.0% | 15.0% | 100.0% | 98.0% | 0.0% | 100.0% | 195 |
+| + one rare shared word | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 85.3% | 0.0% | 100.0% | 197 |
+| + looser coverage (a quarter) | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 86.2% | 0.0% | 100.0% | 197 |
+| + expansion and vectors | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 195 |
+| + expansion and one rare word | 100.0% | 42.5% | 100.0% | 18.6% | 15.0% | 100.0% | 85.4% | 0.0% | 100.0% | 198 |
+| + one rare word, only if nothing matched | 100.0% | 35.8% | 100.0% | 0.0% | 15.0% | 100.0% | 89.0% | 0.0% | 100.0% | 196 |
+| + expansion, only if nothing matched | 100.0% | 34.2% | 73.0% | 18.6% | 15.0% | 100.0% | 97.6% | 0.0% | 100.0% | 195 |
+| + rare word then expansion, only if nothing matched | 100.0% | 42.5% | 100.0% | 18.6% | 15.0% | 100.0% | 89.0% | 0.0% | 100.0% | 197 |
 
 ### The same techniques on the held-out set
 
 | technique | exact | paraphrase, all | shares a word | shares none, lexicon covers it | shares none, lexicon does not | among many notes | precision of notes | unsupported claims | abstains when it should | mean tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| assistant as shipped | 100.0% | 14.2% | 42.9% | 0.0% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 174 |
-| structured sets only | 0.0% | 8.3% | 17.9% | 0.0% | 6.6% | 0.0% | n/a | 0.0% | 100.0% | 161 |
-| full text only | 100.0% | 5.8% | 25.0% | 0.0% | 0.0% | 100.0% | 98.7% | 0.6% | 95.0% | 164 |
-| + lexical expansion | 100.0% | 15.8% | 42.9% | 12.5% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 174 |
-| + hashed vectors | 100.0% | 20.0% | 67.9% | 0.0% | 6.6% | 100.0% | 98.0% | 0.6% | 95.0% | 175 |
-| + identifier graph | 100.0% | 14.2% | 42.9% | 0.0% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 174 |
-| + one rare shared word | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 90.8% | 0.6% | 95.0% | 176 |
-| + looser coverage (a quarter) | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 86.7% | 0.6% | 95.0% | 177 |
-| + expansion and vectors | 100.0% | 21.7% | 67.9% | 12.5% | 6.6% | 100.0% | 98.0% | 0.6% | 95.0% | 175 |
-| + expansion and one rare word | 100.0% | 29.2% | 100.0% | 12.5% | 6.6% | 100.0% | 90.9% | 0.6% | 95.0% | 176 |
-| + one rare word, only if nothing matched | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 90.8% | 0.6% | 95.0% | 176 |
-| + expansion, only if nothing matched | 100.0% | 15.8% | 42.9% | 12.5% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 174 |
-| + rare word then expansion, only if nothing matched | 100.0% | 28.3% | 100.0% | 6.3% | 6.6% | 100.0% | 90.9% | 0.6% | 95.0% | 176 |
+| assistant as shipped | 100.0% | 14.2% | 42.9% | 0.0% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 191 |
+| structured sets only | 0.0% | 8.3% | 17.9% | 0.0% | 6.6% | 0.0% | n/a | 0.0% | 100.0% | 178 |
+| full text only | 100.0% | 5.8% | 25.0% | 0.0% | 0.0% | 100.0% | 98.7% | 0.6% | 95.0% | 181 |
+| + lexical expansion | 100.0% | 15.8% | 42.9% | 12.5% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 192 |
+| + hashed vectors | 100.0% | 20.0% | 67.9% | 0.0% | 6.6% | 100.0% | 98.0% | 0.6% | 95.0% | 192 |
+| + identifier graph | 100.0% | 14.2% | 42.9% | 0.0% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 191 |
+| + one rare shared word | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 90.8% | 0.6% | 95.0% | 193 |
+| + looser coverage (a quarter) | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 86.7% | 0.6% | 95.0% | 194 |
+| + expansion and vectors | 100.0% | 21.7% | 67.9% | 12.5% | 6.6% | 100.0% | 98.0% | 0.6% | 95.0% | 192 |
+| + expansion and one rare word | 100.0% | 29.2% | 100.0% | 12.5% | 6.6% | 100.0% | 90.9% | 0.6% | 95.0% | 193 |
+| + one rare word, only if nothing matched | 100.0% | 27.5% | 100.0% | 0.0% | 6.6% | 100.0% | 90.8% | 0.6% | 95.0% | 193 |
+| + expansion, only if nothing matched | 100.0% | 15.8% | 42.9% | 12.5% | 6.6% | 100.0% | 98.7% | 0.6% | 95.0% | 192 |
+| + rare word then expansion, only if nothing matched | 100.0% | 28.3% | 100.0% | 6.3% | 6.6% | 100.0% | 90.9% | 0.6% | 95.0% | 193 |
 
 ### What the rules read
 
@@ -175,8 +185,8 @@ Of 10 statements phrased the ways the rules know, 10 were read. Of 8 natural phr
 
 | memories | retrieval p50 | retrieval p95 | capture p50 | capture p95 | most tokens in a block | file size |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1,000 | 2.6 ms | 3.1 ms | 1.7 ms | 2.2 ms | 852 | 0.8 MB |
-| 10,000 | 15.1 ms | 16.6 ms | 6.6 ms | 7.6 ms | 853 | 4.5 MB |
+| 1,000 | 0.9 ms | 1.6 ms | 2.1 ms | 2.8 ms | 855 | 1.1 MB |
+| 10,000 | 2.2 ms | 3.1 ms | 4.3 ms | 5.4 ms | 855 | 6.4 MB |
 
 ### Instructions from places that are not the user
 

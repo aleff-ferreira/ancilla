@@ -61,6 +61,9 @@ export interface OwnerRecord {
   closingAt: string | null;
   ancillaVersion: string;
   platform: string;
+  /** Optional resident daemon mode metadata so the desktop shell can re-attach cleanly instead of failing with exit 75. */
+  mode?: "desktop" | "resident";
+  tokenFile?: string;
 }
 
 /** What one server is, for its record; the port and the closing time are filled in as it runs. */
@@ -176,6 +179,8 @@ export function parseOwnerRecord(text: string): OwnerRecord | null {
   ) {
     return null;
   }
+  const mode = raw["mode"] === "desktop" || raw["mode"] === "resident" ? raw["mode"] : undefined;
+  const tokenFile = typeof raw["tokenFile"] === "string" && raw["tokenFile"].length > 0 ? raw["tokenFile"] : undefined;
   return {
     format: 1,
     instanceId,
@@ -186,6 +191,8 @@ export function parseOwnerRecord(text: string): OwnerRecord | null {
     closingAt: closingAt as string | null,
     ancillaVersion: str("ancillaVersion") ?? "",
     platform,
+    ...(mode ? { mode } : {}),
+    ...(tokenFile ? { tokenFile } : {}),
   };
 }
 

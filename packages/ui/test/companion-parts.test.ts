@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ControllerProvider } from "../src/app/context.js";
 import { Onboarding } from "../src/components/assistant/Onboarding.js";
+import { taskAwaitsApproval } from "../src/components/assistant/parts.js";
+import { TaskRow } from "../src/components/assistant/TasksPanel.js";
 import { CompanionChip, chipSub } from "../src/components/assistant/companion/CompanionChip.js";
 import { CompanionHero, glanceOf, leanings, openingLine } from "../src/components/assistant/companion/Companion.js";
 import { mergeChange, mergeCharacter, tidyQuirks } from "../src/components/assistant/companion/draft.js";
@@ -106,6 +111,15 @@ describe("where the assistant stands", () => {
 
   it("builds what the sidebar reads from the page's own answer", () => {
     assert.deepEqual(glanceOf(status(CHARACTER, { tasks: { open: 4, needsYou: 2, running: 1 } })), { enabled: true, name: "Ancilla", character: CHARACTER, open: 4, needsYou: 2, running: 1 });
+    assert.deepEqual(glanceOf(status(CHARACTER, { tasks: { open: 1, needsYou: 0, running: 1, runningTitle: "Audit dependencies" } })), {
+      enabled: true,
+      name: "Ancilla",
+      character: CHARACTER,
+      open: 1,
+      needsYou: 0,
+      running: 1,
+      runningTitle: "Audit dependencies",
+    });
     assert.deepEqual(glanceOf(status(CHARACTER, { tasks: undefined }, false)), { enabled: false, name: "Ancilla", character: CHARACTER, open: 0, needsYou: 0, running: 0 });
   });
 
@@ -113,9 +127,11 @@ describe("where the assistant stands", () => {
     const quiet = openingLine(glance(), NOON);
     const waiting = openingLine(glance({ needsYou: 2 }), NOON);
     const busy = openingLine(glance({ running: 1 }), NOON);
+    const busyNamed = openingLine(glance({ running: 1, runningTitle: "Audit dependencies" }), NOON);
     assert.notEqual(quiet, waiting);
     assert.notEqual(quiet, busy);
-    for (const line of [quiet, waiting, busy, openingLine(glance({ character: UNSET }), NOON), openingLine(glance({ enabled: false }), NOON)]) {
+    assert.match(busyNamed, /Audit dependencies/, "names the live running task when known");
+    for (const line of [quiet, waiting, busy, busyNamed, openingLine(glance({ character: UNSET }), NOON), openingLine(glance({ enabled: false }), NOON)]) {
       assert.ok(line.length > 0 && !/[{}]/.test(line) && /^[\x20-\x7e]+$/.test(line), `a clean line of plain text: ${line}`);
     }
     assert.match(waiting, /2/, "it says how many wait on you");
@@ -311,5 +327,66 @@ describe("what a control may change about the character", () => {
   it("does not count a habit left empty, and keeps no more than four", () => {
     assert.deepEqual(tidyQuirks(["  a ", "", "   ", "b", "c", "d", "e"]), ["a", "b", "c", "d"]);
     assert.deepEqual(tidyQuirks([]), []);
+  });
+
+  it("keeps AssistantPage and VoicePanel lazy chunks decoupled from SettingsPage", () => {
+    const srcComponents = fileURLToPath(new URL("../../src/components", import.meta.url));
+    const assistantDir = join(srcComponents, "assistant");
+    const assistantFiles = readdirSync(assistantDir)
+      .filter((f) => f.endsWith(".tsx") || f.endsWith(".ts"))
+      .map((f) => join(assistantDir, f));
+    const checkedFiles = [...assistantFiles, join(srcComponents, "voice", "VoicePanel.tsx")];
+    for (const file of checkedFiles) {
+      const source = readFileSync(file, "utf8");
+      assert.doesNotMatch(source, /SettingsPage/, `${file} must not import SettingsPage`);
+    }
+  });
+
+  it("renders Approve and Decline (never Resume) on CapabilityGuard, coalesced schedule, and VoI holds in TaskRow", () => {
+    const capTask = {
+      id: "t_cap_1",
+      title: "Send status update",
+      goal: "Process external report and post status update",
+      goalId: null,
+      status: "paused" as const,
+      reason: "Approval required: Tainted external data requires explicit approval [a1b2c3d4e5f6]",
+      origin: "user" as const,
+      scheduleId: null,
+      cwd: "/work/atlas",
+      project: "/work/atlas",
+      account: null,
+      sessionId: null,
+      allowWrites: true,
+      maxTurns: 8,
+      maxMinutes: 20,
+      turnsUsed: 0,
+      fence: 1,
+      retryAt: null,
+      failures: 0,
+      startedAt: NOON - 5_000,
+      finishedAt: null,
+      result: "",
+      createdAt: NOON - 10_000,
+      updatedAt: NOON - 1_000,
+      progress: { done: 1, total: 2 },
+    };
+    assert.equal(taskAwaitsApproval(capTask), true);
+    assert.equal(taskAwaitsApproval({ ...capTask, reason: "Paused by you." }), false);
+
+    const html = inApp(
+      appState(),
+      createElement(TaskRow, {
+        task: capTask,
+        now: NOON,
+        open: false,
+        onToggle: () => undefined,
+        changed: () => undefined,
+        bump: 0,
+      }),
+    );
+    assert.match(html, /Needs your approval/);
+    assert.match(html, />Approve</);
+    assert.match(html, />Decline</);
+    assert.doesNotMatch(html, />Resume</);
   });
 });

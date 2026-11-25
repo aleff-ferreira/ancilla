@@ -8,13 +8,14 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Emitter;
 
+mod activity;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 
@@ -137,6 +138,9 @@ struct Quit {
     /// Set by the Linux reopen before `app.exit`, and by an exit with a code other than 0 (the updater's, a
     /// restart's): those are not user quits and get no graceful stop.
     immediate: AtomicBool,
+    /// Set on `RunEvent::ExitRequested` (`Cmd+Q`) and Tray *Quit Ancilla* so `WindowEvent::CloseRequested` allows
+    /// `"main"` to close instead of hiding to tray.
+    allow_window_destroy: AtomicBool,
     /// A copy of Ancilla to start from the Exit event, once the sidecar is dead and the plugins have let go of
     /// their names: the Linux reopen, or a second launch that arrived while this one was quitting.
     relaunch: Mutex<Option<Command>>,
@@ -211,7 +215,106 @@ impl Quit {
     fn exits_at_once(&self) -> bool {
         self.immediate.load(Ordering::SeqCst)
     }
+
+    fn allow_destroy(&self) {
+        self.allow_window_destroy.store(true, Ordering::SeqCst);
+    }
+
+    fn allows_destroy(&self) -> bool {
+        self.allow_window_destroy.load(Ordering::SeqCst)
+    }
 }
+
+#[derive(Default)]
+struct ResidentState {
+    tray_ready: AtomicBool,
+    voice_call_active: AtomicBool,
+    linux_camera_consent: AtomicBool,
+    tearing_down_webview: AtomicBool,
+    suppress_last_window_exit: AtomicBool,
+    reattached_external: AtomicBool,
+    hidden_seq: AtomicU64,
+    authenticated_url: Mutex<Option<String>>,
+}
+
+impl ResidentState {
+    fn is_tray_ready(&self) -> bool {
+        self.tray_ready.load(Ordering::SeqCst)
+    }
+
+    fn set_tray_ready(&self, ready: bool) {
+        self.tray_ready.store(ready, Ordering::SeqCst);
+    }
+
+    fn is_voice_call_active(&self) -> bool {
+        self.voice_call_active.load(Ordering::SeqCst)
+    }
+
+    fn bump_hidden_seq(&self) -> u64 {
+        self.hidden_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn current_hidden_seq(&self) -> u64 {
+        self.hidden_seq.load(Ordering::SeqCst)
+    }
+
+    fn mark_webview_teardown(&self) {
+        self.tearing_down_webview.store(true, Ordering::SeqCst);
+    }
+
+    fn take_webview_teardown(&self) -> bool {
+        self.tearing_down_webview.swap(false, Ordering::SeqCst)
+    }
+
+    fn mark_suppress_last_window_exit(&self) {
+        self.suppress_last_window_exit.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_suppress_last_window_exit(&self) {
+        self.suppress_last_window_exit.store(false, Ordering::SeqCst);
+    }
+
+    fn take_suppress_last_window_exit(&self) -> bool {
+        self.suppress_last_window_exit.swap(false, Ordering::SeqCst)
+    }
+
+    fn has_active_backend(&self) -> bool {
+        locked(&self.authenticated_url).is_some()
+    }
+
+    fn should_hide_main_to_tray(&self, quit: &Quit) -> bool {
+        self.is_tray_ready() && self.has_active_backend() && !quit.allows_destroy() && quit.phase() == QuitPhase::Idle
+    }
+}
+
+/// Crisp 16x16 RGBA tray glyph (amber-on-charcoal companion badge) requiring zero external image decoder crates.
+static TRAY_ICON_RGBA: [u8; 16 * 16 * 4] = {
+    let mut px = [0u8; 16 * 16 * 4];
+    let mut y = 0usize;
+    while y < 16 {
+        let mut x = 0usize;
+        while x < 16 {
+            let idx = (y * 16 + x) * 4;
+            let dx = (x as i32) - 7;
+            let dy = (y as i32) - 7;
+            let dist2 = dx * dx + dy * dy;
+            if dist2 <= 20 {
+                px[idx] = 245;
+                px[idx + 1] = 176;
+                px[idx + 2] = 65;
+                px[idx + 3] = 255;
+            } else if dist2 <= 45 {
+                px[idx] = 36;
+                px[idx + 1] = 40;
+                px[idx + 2] = 48;
+                px[idx + 3] = 240;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    px
+};
 
 /// Begins the graceful stop once, on its own thread; the window is already gone when this runs. Later calls do
 /// nothing: the stop thread ends the app itself when the server has closed or the grace has passed. Answers
@@ -254,7 +357,7 @@ fn relaunch_command(app: &tauri::AppHandle) -> Option<Command> {
 /// A second launch, forwarded by the running copy's single-instance plugin: focus the window, or, while this copy
 /// is quitting, remember to start a fresh one once the stop is over.
 fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
-    tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    tauri_plugin_single_instance::init(|app, argv, _cwd| {
         let Some(quit) = app.try_state::<Quit>() else {
             return;
         };
@@ -264,11 +367,11 @@ fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             }
             return;
         }
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+        if argv.iter().any(|arg| arg == "--hud") {
+            let _ = toggle_companion_hud_window(app);
+            return;
         }
+        show_or_recreate_main_window(app);
     })
 }
 
@@ -394,6 +497,8 @@ struct OwnerRecord {
     closing_at: Option<String>,
     ancilla_version: Option<String>,
     platform: Option<String>,
+    mode: Option<String>,
+    token_file: Option<String>,
 }
 
 impl OwnerRecord {
@@ -417,6 +522,31 @@ impl OwnerRecord {
     fn from_another_platform(&self) -> bool {
         self.platform.as_deref().is_some_and(|platform| platform != NODE_PLATFORM)
     }
+
+    /// Re-attach URL when a live same-platform resident daemon owns the data folder.
+    fn resident_attach_url(&self) -> Option<String> {
+        if self.from_another_platform() || self.closing_at.is_some() {
+            return None;
+        }
+        if self.mode.as_deref() != Some("resident") {
+            return None;
+        }
+        let base = self.url()?;
+        if let Some(tf) = self.token_file.as_deref() {
+            let tok = std::fs::read_to_string(tf).ok()?;
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some(append_token_query(&base, trimmed));
+        }
+        Some(base)
+    }
+}
+
+fn append_token_query(base_url: &str, token: &str) -> String {
+    let clean_base = base_url.trim_end_matches('/');
+    format!("{clean_base}/?token={token}")
 }
 
 fn read_owner_record(data_dir: &Path) -> Option<OwnerRecord> {
@@ -605,6 +735,7 @@ fn find_node(resource_dir: &Path) -> Option<PathBuf> {
         return Some(local_runtime);
     }
 
+    #[allow(unused_mut)]
     let mut candidate_list = vec![PathBuf::from("node")];
 
     #[cfg(unix)]
@@ -801,11 +932,37 @@ fn parse_listening_url(line: &str) -> Option<String> {
 }
 
 /// The server's arguments, the watchdog flag last.
+#[cfg(test)]
 fn server_args(server: &Path, port: u16, frontend: Option<&Path>, data: Option<&Path>) -> Vec<OsString> {
+    server_args_secured(server, port, frontend, data, None, None, None)
+}
+
+/// The server's arguments with optional `--token` and `--master-key-fd` / `--master-key-file` placed before
+/// `--data-dir <data> --close-on-stdin-eof` so `--data-dir <data> --close-on-stdin-eof` is always the final tail.
+fn server_args_secured(
+    server: &Path,
+    port: u16,
+    frontend: Option<&Path>,
+    data: Option<&Path>,
+    token: Option<&str>,
+    master_key_fd: Option<i32>,
+    master_key_file: Option<&Path>,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![server.into(), "--port".into(), port.to_string().into()];
     if let Some(frontend) = frontend {
         args.push("--static".into());
         args.push(frontend.into());
+    }
+    if let Some(tok) = token {
+        args.push("--token".into());
+        args.push(tok.into());
+    }
+    if let Some(fd) = master_key_fd {
+        args.push("--master-key-fd".into());
+        args.push(fd.to_string().into());
+    } else if let Some(mk_path) = master_key_file {
+        args.push("--master-key-file".into());
+        args.push(mk_path.into());
     }
     if let Some(data) = data {
         args.push("--data-dir".into());
@@ -832,6 +989,8 @@ fn spawn_server(
     frontend: Option<&Path>,
     data: Option<&Path>,
     port: u16,
+    token: &str,
+    master_key: Option<&[u8; 32]>,
 ) -> Result<(Sidecar, String), StartFailure> {
     let mut server_process = command(node);
 
@@ -840,7 +999,61 @@ fn spawn_server(
         server_process.env("PATH", custom_path);
     }
 
-    server_process.args(server_args(server, port, frontend, data));
+    #[cfg(unix)]
+    let unix_mk_pipe = master_key
+        .and_then(activity::create_master_key_pipe)
+        .filter(|pipe_file| {
+            use std::os::unix::io::AsRawFd;
+            pipe_file.as_raw_fd() >= 3
+        });
+    #[cfg(unix)]
+    let mk_fd: Option<i32> = unix_mk_pipe.as_ref().map(|pipe_file| {
+        use std::os::unix::io::AsRawFd;
+        pipe_file.as_raw_fd()
+    });
+    #[cfg(unix)]
+    if let Some(pipe_fd) = mk_fd {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn dup(oldfd: std::ffi::c_int) -> std::ffi::c_int;
+            fn dup2(oldfd: std::ffi::c_int, newfd: std::ffi::c_int) -> std::ffi::c_int;
+            fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe {
+            server_process.pre_exec(move || {
+                // Clear FD_CLOEXEC in-place on `pipe_fd` without touching fd 3 (`Command::spawn` fail_pipe / other descriptors).
+                let tmp_fd = dup(pipe_fd);
+                if tmp_fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if dup2(tmp_fd, pipe_fd) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let _ = close(tmp_fd);
+                    return Err(err);
+                }
+                let _ = close(tmp_fd);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let mk_fd: Option<i32> = None;
+
+    let handoff_file = if mk_fd.is_none() {
+        master_key.and_then(|mk| activity::write_one_time_master_key_file(data, mk))
+    } else {
+        None
+    };
+    server_process.env("ANCILLA_SERVER_TOKEN", token);
+    server_process.args(server_args_secured(
+        server,
+        port,
+        frontend,
+        data,
+        None,
+        mk_fd,
+        handoff_file.as_deref(),
+    ));
 
     let log_file_handle = app
         .path()
@@ -854,10 +1067,29 @@ fn spawn_server(
         .stdout(Stdio::piped())
         .stderr(log_file_handle.map(Stdio::from).unwrap_or_else(Stdio::null));
 
-    let mut sidecar_instance = Sidecar::spawn(&mut server_process).map_err(|_| StartFailure::Failed)?;
+    let mut sidecar_instance = match Sidecar::spawn(&mut server_process) {
+        Ok(sc) => sc,
+        Err(_) => {
+            #[cfg(unix)]
+            drop(unix_mk_pipe);
+            if let Some(path) = &handoff_file {
+                activity::wipe_and_remove_master_key_file(path);
+            }
+            return Err(StartFailure::Failed);
+        }
+    };
+    #[cfg(unix)]
+    drop(unix_mk_pipe);
 
     if let Some(announced_address) = wait_for_url(&mut sidecar_instance.child) {
+        if let Some(path) = &handoff_file {
+            activity::wipe_and_remove_master_key_file(path);
+        }
         return Ok((sidecar_instance, announced_address));
+    }
+
+    if let Some(path) = &handoff_file {
+        activity::wipe_and_remove_master_key_file(path);
     }
 
     let mut termination_status = None;
@@ -887,17 +1119,42 @@ fn boot_server(app: &tauri::AppHandle) -> Result<String, BootError> {
         .filter(|dir| std::fs::create_dir_all(dir).is_ok())
         .map(|dir| plain_path(&dir));
 
+    let boot_token = activity::generate_hex_secret(32);
+    let master_key = activity::load_or_create_master_key(persistent_data_dir.as_deref());
     let quit_coordinator = app.state::<Quit>();
-    let (active_sidecar, active_url) = start_with_retry(
+    let resident_state = app.state::<ResidentState>();
+
+    let start_result = start_with_retry(
         stable_port(persistent_data_dir.as_deref()),
         fresh_port,
         || quit_coordinator.phase() != QuitPhase::Idle,
-        |candidate_port| spawn_server(app, &node_executable, &server_bundle, static_frontend.as_deref(), persistent_data_dir.as_deref(), candidate_port),
-    )
-    .map_err(|boot_err| match boot_err {
-        BootError::DataDirOwned(_) => BootError::DataDirOwned(persistent_data_dir.as_deref().and_then(read_owner_record)),
-        other_err => other_err,
-    })?;
+        |candidate_port| {
+            spawn_server(
+                app,
+                &node_executable,
+                &server_bundle,
+                static_frontend.as_deref(),
+                persistent_data_dir.as_deref(),
+                candidate_port,
+                &boot_token,
+                master_key.as_ref(),
+            )
+        },
+    );
+
+    let (active_sidecar, active_url) = match start_result {
+        Ok(started) => started,
+        Err(BootError::DataDirOwned(_)) => {
+            let owner = persistent_data_dir.as_deref().and_then(read_owner_record);
+            if let Some(attached_url) = owner.as_ref().and_then(OwnerRecord::resident_attach_url) {
+                resident_state.reattached_external.store(true, Ordering::SeqCst);
+                *locked(&resident_state.authenticated_url) = Some(attached_url.clone());
+                return Ok(attached_url);
+            }
+            return Err(BootError::DataDirOwned(owner));
+        }
+        Err(other_err) => return Err(other_err),
+    };
 
     remember_port(persistent_data_dir.as_deref(), &active_url);
     let child_state = app.state::<ServerChild>();
@@ -908,7 +1165,276 @@ fn boot_server(app: &tauri::AppHandle) -> Result<String, BootError> {
     }
 
     app.resources_table().add(ServerGuard(child_state.0.clone()));
-    Ok(active_url)
+    let authenticated_url = append_token_query(&active_url, &boot_token);
+    *locked(&resident_state.authenticated_url) = Some(authenticated_url.clone());
+    Ok(authenticated_url)
+}
+
+#[cfg(target_os = "linux")]
+fn attach_linux_media_permissions(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
+    let app_clone = app.clone();
+    let _ = window.with_webview(move |webview_handle| {
+        use glib::prelude::Cast;
+        use webkit2gtk::{
+            PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+            UserMediaPermissionRequestExt, WebViewExt,
+        };
+        let webview_inner = webview_handle.inner();
+        if let Some(engine_settings) = webview_inner.settings() {
+            engine_settings.set_enable_media_stream(true);
+        }
+        webview_inner.connect_permission_request(move |wv_ref, permission_req| {
+            let Some(user_media_req) = permission_req.downcast_ref::<UserMediaPermissionRequest>() else {
+                return false;
+            };
+            let is_localhost_uri = wv_ref
+                .uri()
+                .and_then(|u_str| Url::parse(u_str.as_str()).ok())
+                .map(|parsed_u| {
+                    matches!(parsed_u.scheme(), "http" | "https")
+                        && matches!(parsed_u.host_str(), Some("127.0.0.1") | Some("localhost"))
+                })
+                .unwrap_or(false);
+            let allow_video = app_clone
+                .try_state::<ResidentState>()
+                .map(|st| st.linux_camera_consent.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            let audio_ok = user_media_req.is_for_audio_device() && (!user_media_req.is_for_video_device() || allow_video);
+            let video_ok = allow_video && user_media_req.is_for_video_device();
+            if is_localhost_uri && (audio_ok || video_ok) {
+                permission_req.allow();
+            } else {
+                permission_req.deny();
+            }
+            true
+        });
+    });
+}
+
+fn build_main_window(app: &tauri::AppHandle, initial_url: Url) -> tauri::Result<tauri::WebviewWindow> {
+    let mut window_config = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
+        .title("Ancilla")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(880.0, 560.0)
+        .disable_drag_drop_handler()
+        .on_new_window(|nav_url, _win_features| {
+            if is_external_link(&nav_url) {
+                let _ = tauri_plugin_opener::open_url(nav_url.as_str(), None::<&str>);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_navigation(|dest_url| {
+            if is_external_link(dest_url) {
+                let _ = tauri_plugin_opener::open_url(dest_url.as_str(), None::<&str>);
+                return false;
+            }
+            true
+        });
+
+    if CUSTOM_FRAME {
+        window_config = window_config.decorations(false).initialization_script(FRAME_SCRIPT);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        window_config = window_config.initialization_script(format!(
+            "window.__ANCILLA_LINUX_INSTALL__ = '{}';",
+            linux_desktop::installation_kind()
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        window_config = window_config
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0))
+            .initialization_script(OVERLAY_SCRIPT);
+    }
+
+    let win = window_config.build()?;
+    #[cfg(target_os = "linux")]
+    attach_linux_media_permissions(&win, app);
+    Ok(win)
+}
+
+fn show_or_recreate_main_window(app: &tauri::AppHandle) {
+    if let Some(resident) = app.try_state::<ResidentState>() {
+        resident.bump_hidden_seq();
+        resident.clear_suppress_last_window_exit();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let target_url = app
+        .try_state::<ResidentState>()
+        .and_then(|st| locked(&st.authenticated_url).clone())
+        .unwrap_or_else(splash_page_url);
+    if let Ok(parsed) = target_url.parse::<Url>() {
+        if let Ok(win) = build_main_window(app, parsed) {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn hud_url_from_authenticated(auth_url: &str) -> Option<Url> {
+    let mut parsed = auth_url.parse::<Url>().ok()?;
+    parsed.set_fragment(Some("/hud"));
+    Some(parsed)
+}
+
+fn toggle_companion_hud_window(app: &tauri::AppHandle) -> Result<bool, String> {
+    if let Some(existing) = app.get_webview_window("companion-hud") {
+        let visible = existing.is_visible().unwrap_or(false);
+        if visible {
+            let _ = existing.hide();
+            return Ok(false);
+        }
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(true);
+    }
+    let auth_url = app
+        .try_state::<ResidentState>()
+        .and_then(|st| locked(&st.authenticated_url).clone())
+        .ok_or_else(|| "Ancilla server is still starting.".to_string())?;
+    let hud_url = hud_url_from_authenticated(&auth_url).ok_or_else(|| "Invalid HUD URL.".to_string())?;
+    let mut builder = WebviewWindowBuilder::new(app, "companion-hud", WebviewUrl::External(hud_url))
+        .title("Ancilla Companion")
+        .inner_size(400.0, 500.0)
+        .min_inner_size(340.0, 400.0)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(true)
+        .disable_drag_drop_handler()
+        .on_new_window(|nav_url, _| {
+            if is_external_link(&nav_url) {
+                let _ = tauri_plugin_opener::open_url(nav_url.as_str(), None::<&str>);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_navigation(|dest_url| {
+            if is_external_link(dest_url) {
+                let _ = tauri_plugin_opener::open_url(dest_url.as_str(), None::<&str>);
+                return false;
+            }
+            true
+        });
+    if CUSTOM_FRAME {
+        builder = builder.initialization_script(FRAME_SCRIPT);
+    }
+    let win = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    attach_linux_media_permissions(&win, app);
+    #[cfg(not(target_os = "linux"))]
+    let _ = &win;
+    Ok(true)
+}
+
+#[tauri::command]
+fn toggle_companion_hud(app: tauri::AppHandle) -> Result<bool, String> {
+    toggle_companion_hud_window(&app)
+}
+
+#[tauri::command]
+fn open_main_workspace(app: tauri::AppHandle) {
+    show_or_recreate_main_window(&app);
+}
+
+#[tauri::command]
+fn set_voice_call_active(app: tauri::AppHandle, active: bool) {
+    if let Some(resident) = app.try_state::<ResidentState>() {
+        resident.voice_call_active.store(active, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+fn set_linux_camera_consent(app: tauri::AppHandle, enabled: bool) {
+    if let Some(resident) = app.try_state::<ResidentState>() {
+        resident.linux_camera_consent.store(enabled, Ordering::SeqCst);
+    }
+}
+
+fn install_tray_icon(app: &tauri::App) {
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_desktop::session_bus_likely() || !activity::linux_tray_watcher_available() {
+            return;
+        }
+    }
+
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let Ok(open_item) = MenuItemBuilder::with_id("tray-open", "Open Ancilla").build(app) else {
+        return;
+    };
+    let Ok(hud_item) = MenuItemBuilder::with_id("tray-hud", "Summon Companion HUD").build(app) else {
+        return;
+    };
+    let Ok(quit_item) = MenuItemBuilder::with_id("tray-quit", "Quit Ancilla").build(app) else {
+        return;
+    };
+    let Ok(tray_menu) = MenuBuilder::new(app)
+        .item(&open_item)
+        .item(&hud_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+    else {
+        return;
+    };
+
+    let tray_built = TrayIconBuilder::with_id("ancilla-tray")
+        .icon(tauri::image::Image::new(&TRAY_ICON_RGBA, 16, 16))
+        .tooltip("Ancilla")
+        .menu(&tray_menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().0.as_str() {
+            "tray-open" => show_or_recreate_main_window(app_handle),
+            "tray-hud" => {
+                let _ = toggle_companion_hud_window(app_handle);
+            }
+            "tray-quit" => {
+                let quit_ctrl = app_handle.state::<Quit>();
+                quit_ctrl.allow_destroy();
+                if let Some(hud) = app_handle.get_webview_window("companion-hud") {
+                    let _ = hud.close();
+                }
+                match app_handle.get_webview_window("main") {
+                    Some(main_win) => {
+                        let _ = main_win.close();
+                    }
+                    None => {
+                        if !begin_graceful_quit(app_handle) {
+                            app_handle.exit(0);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_or_recreate_main_window(tray.app_handle());
+            }
+        })
+        .build(app);
+
+    if tray_built.is_ok() {
+        app.state::<ResidentState>().set_tray_ready(true);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -924,6 +1450,9 @@ fn install_zoom_menu(app: &tauri::App) -> tauri::Result<()> {
     let item_zoom_reset = MenuItemBuilder::with_id("zoom-reset", "Actual Size")
         .accelerator("CmdOrCtrl+0")
         .build(app)?;
+    let item_hud = MenuItemBuilder::with_id("summon-hud", "Summon Companion HUD")
+        .accelerator("CmdOrCtrl+Shift+Space")
+        .build(app)?;
 
     let item_quit = MenuItemBuilder::with_id("quit", "Quit Ancilla")
         .accelerator("CmdOrCtrl+Q")
@@ -931,6 +1460,8 @@ fn install_zoom_menu(app: &tauri::App) -> tauri::Result<()> {
 
     let app_submenu = SubmenuBuilder::new(app, "Ancilla")
         .about(None)
+        .separator()
+        .item(&item_hud)
         .separator()
         .hide()
         .hide_others()
@@ -975,12 +1506,24 @@ fn install_zoom_menu(app: &tauri::App) -> tauri::Result<()> {
             "zoom-in" => "in",
             "zoom-out" => "out",
             "zoom-reset" => "reset",
+            "summon-hud" => {
+                let _ = toggle_companion_hud_window(app_handle);
+                return;
+            }
             "quit" => {
+                app_handle.state::<Quit>().allow_destroy();
+                if let Some(hud) = app_handle.get_webview_window("companion-hud") {
+                    let _ = hud.close();
+                }
                 match app_handle.get_webview_window("main") {
                     Some(main_win) => {
                         let _ = main_win.close();
                     }
-                    None => app_handle.exit(0),
+                    None => {
+                        if !begin_graceful_quit(app_handle) {
+                            app_handle.exit(0);
+                        }
+                    }
                 }
                 return;
             }
@@ -990,6 +1533,52 @@ fn install_zoom_menu(app: &tauri::App) -> tauri::Result<()> {
     });
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn install_windows_global_hud_hotkey(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        struct Msg {
+            hwnd: isize,
+            message: u32,
+            w_param: usize,
+            l_param: isize,
+            time: u32,
+            pt: Point,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+            fn GetMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        }
+        const MOD_ALT: u32 = 0x0001;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        const VK_SPACE: u32 = 0x20;
+        const WM_HOTKEY: u32 = 0x0312;
+        unsafe {
+            let ok_primary = RegisterHotKey(0, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE) != 0;
+            let ok_fallback = RegisterHotKey(0, 2, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE) != 0;
+            if !ok_primary && !ok_fallback {
+                return;
+            }
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                if msg.message == WM_HOTKEY {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = toggle_companion_hud_window(&handle);
+                    });
+                }
+            }
+        }
+    });
 }
 
 fn is_external_link(url: &Url) -> bool {
@@ -1036,6 +1625,24 @@ fn main() {
             linux_desktop::linux_installation_status,
             linux_desktop::install_linux_launcher,
             linux_desktop::relaunch_installed_linux,
+            toggle_companion_hud,
+            open_main_workspace,
+            set_voice_call_active,
+            set_linux_camera_consent,
+            activity::desktop_activity_snapshot,
+            activity::capture_active_window_context,
+        ]);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        app_builder = app_builder.invoke_handler(tauri::generate_handler![
+            toggle_companion_hud,
+            open_main_workspace,
+            set_voice_call_active,
+            set_linux_camera_consent,
+            activity::desktop_activity_snapshot,
+            activity::capture_active_window_context,
         ]);
     }
 
@@ -1047,6 +1654,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ServerChild(Arc::new(Mutex::new(None))))
         .manage(Quit::default())
+        .manage(ResidentState::default())
         .manage(ErrorPage::default())
         .register_uri_scheme_protocol(PAGE_SCHEME, |context, request| {
             let page_state = context.app_handle().state::<ErrorPage>();
@@ -1057,82 +1665,13 @@ fn main() {
             #[cfg(target_os = "macos")]
             install_zoom_menu(app)?;
 
+            install_tray_icon(app);
+
+            #[cfg(windows)]
+            install_windows_global_hud_hotkey(app.handle().clone());
+
             let splash_address = splash_page_url().parse()?;
-            let mut window_config = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(splash_address))
-                .title("Ancilla")
-                .inner_size(1280.0, 820.0)
-                .min_inner_size(880.0, 560.0)
-                .disable_drag_drop_handler()
-                .on_new_window(|nav_url, _win_features| {
-                    if is_external_link(&nav_url) {
-                        let _ = tauri_plugin_opener::open_url(nav_url.as_str(), None::<&str>);
-                    }
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .on_navigation(|dest_url| {
-                    if is_external_link(dest_url) {
-                        let _ = tauri_plugin_opener::open_url(dest_url.as_str(), None::<&str>);
-                        return false;
-                    }
-                    true
-                });
-
-            if CUSTOM_FRAME {
-                window_config = window_config.decorations(false).initialization_script(FRAME_SCRIPT);
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                window_config = window_config.initialization_script(format!(
-                    "window.__ANCILLA_LINUX_INSTALL__ = '{}';",
-                    linux_desktop::installation_kind()
-                ));
-            }
-
-            #[cfg(target_os = "macos")]
-            {
-                window_config = window_config
-                    .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true)
-                    .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0))
-                    .initialization_script(OVERLAY_SCRIPT);
-            }
-
-            let primary_window = window_config.build()?;
-
-            #[cfg(target_os = "linux")]
-            {
-                let _ = primary_window.with_webview(|webview_handle| {
-                    use glib::prelude::Cast;
-                    use webkit2gtk::{
-                        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
-                        UserMediaPermissionRequestExt, WebViewExt,
-                    };
-                    let webview_inner = webview_handle.inner();
-                    if let Some(engine_settings) = webview_inner.settings() {
-                        engine_settings.set_enable_media_stream(true);
-                    }
-                    webview_inner.connect_permission_request(|wv_ref, permission_req| {
-                        let Some(user_media_req) = permission_req.downcast_ref::<UserMediaPermissionRequest>() else {
-                            return false;
-                        };
-                        let is_localhost_uri = wv_ref
-                            .uri()
-                            .and_then(|u_str| Url::parse(u_str.as_str()).ok())
-                            .map(|parsed_u| {
-                                matches!(parsed_u.scheme(), "http" | "https")
-                                    && matches!(parsed_u.host_str(), Some("127.0.0.1") | Some("localhost"))
-                            })
-                            .unwrap_or(false);
-                        if is_localhost_uri && user_media_req.is_for_audio_device() && !user_media_req.is_for_video_device() {
-                            permission_req.allow();
-                        } else {
-                            permission_req.deny();
-                        }
-                        true
-                    });
-                });
-            }
+            let primary_window = build_main_window(app.handle(), splash_address)?;
 
             let async_app_handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -1156,9 +1695,76 @@ fn main() {
             Ok(())
         })
         .on_window_event(|win_handle, win_event| {
+            let app_handle = win_handle.app_handle();
+            let quit = app_handle.state::<Quit>();
+            let resident = app_handle.state::<ResidentState>();
+
+            if win_handle.label() == "companion-hud" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = win_event {
+                    if !quit.allows_destroy() && quit.phase() == QuitPhase::Idle {
+                        api.prevent_close();
+                        let _ = win_handle.hide();
+                    }
+                }
+                return;
+            }
+
             if win_handle.label() == "main" {
-                if let tauri::WindowEvent::Destroyed = win_event {
-                    begin_graceful_quit(win_handle.app_handle());
+                match win_event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        if resident.should_hide_main_to_tray(&quit) {
+                            api.prevent_close();
+                            let _ = win_handle.hide();
+                            let seq = resident.bump_hidden_seq();
+                            let timer_app = app_handle.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(activity::IDLE_WEBVIEW_TEARDOWN_DELAY);
+                                let main_thread_app = timer_app.clone();
+                                let _ = timer_app.run_on_main_thread(move || {
+                                    let Some(res_state) = main_thread_app.try_state::<ResidentState>() else {
+                                        return;
+                                    };
+                                    let Some(quit_state) = main_thread_app.try_state::<Quit>() else {
+                                        return;
+                                    };
+                                    if quit_state.phase() != QuitPhase::Idle || quit_state.allows_destroy() {
+                                        return;
+                                    }
+                                    if res_state.current_hidden_seq() != seq || res_state.is_voice_call_active() {
+                                        return;
+                                    }
+                                    if let Some(main_win) = main_thread_app.get_webview_window("main") {
+                                        if !main_win.is_visible().unwrap_or(true) {
+                                            res_state.mark_webview_teardown();
+                                            let _ = main_win.destroy();
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        if resident.take_webview_teardown() && !quit.allows_destroy() {
+                            let has_other_window = app_handle.get_webview_window("companion-hud").is_some()
+                                || app_handle.webview_windows().keys().any(|k| k != "main");
+                            if !has_other_window {
+                                resident.mark_suppress_last_window_exit();
+                                let cleanup_app = app_handle.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                    let inner_app = cleanup_app.clone();
+                                    let _ = cleanup_app.run_on_main_thread(move || {
+                                        if let Some(res_state) = inner_app.try_state::<ResidentState>() {
+                                            res_state.clear_suppress_last_window_exit();
+                                        }
+                                    });
+                                });
+                            }
+                            return;
+                        }
+                        begin_graceful_quit(app_handle);
+                    }
+                    _ => {}
                 }
             }
         })
@@ -1166,12 +1772,21 @@ fn main() {
         .expect("Ancilla failed to start")
         .run(|app_ref, app_event| match app_event {
             tauri::RunEvent::ExitRequested { code, api, .. } => {
+                let resident_state = app_ref.state::<ResidentState>();
                 let quit_controller = app_ref.state::<Quit>();
+                if code.is_none() && !quit_controller.allows_destroy() && resident_state.take_suppress_last_window_exit() {
+                    api.prevent_exit();
+                    return;
+                }
+                quit_controller.allow_destroy();
                 if code.is_some_and(|c| c != 0) {
                     quit_controller.exit_at_once();
                 }
                 if quit_controller.exits_at_once() {
                     return;
+                }
+                if let Some(hud) = app_ref.get_webview_window("companion-hud") {
+                    let _ = hud.close();
                 }
                 match quit_controller.phase() {
                     QuitPhase::Stopped => {}
@@ -1216,8 +1831,9 @@ mod tests {
     use super::{
         bundled_node, bundled_node_in, classify_exit, error_page_url, find_resource, fresh_port, owned_page, page_response,
         parse_listening_url, plain_path, read_owner_record, remember_port, rotate_server_log, server_args, splash_page_url,
-        stable_port, start_with_retry, AtExit, Began, BootError, OwnerRecord, Quit, QuitPhase, Sidecar, StartFailure, StopOutcome,
-        ERROR_PATH, OWNER_FILE, PORT_FILE, READY_LINE_DEADLINE, SIDECAR_STOP_GRACE, SPLASH_PAGE, SPLASH_PATH, STDIN_WATCHDOG_FLAG,
+        stable_port, start_with_retry, AtExit, Began, BootError, OwnerRecord, Quit, QuitPhase, ResidentState, Sidecar,
+        StartFailure, StopOutcome, ERROR_PATH, OWNER_FILE, PORT_FILE, READY_LINE_DEADLINE, SIDECAR_STOP_GRACE, SPLASH_PAGE,
+        SPLASH_PATH, STDIN_WATCHDOG_FLAG, TRAY_ICON_RGBA,
     };
     #[cfg(unix)]
     use super::{latest_nvm_node, prepend_to_path, select_probe_path, well_known_nodes_in};
@@ -1494,6 +2110,68 @@ mod tests {
         let bare = server_args(Path::new("server.cjs"), 1, None, None);
         assert_eq!(bare.last().map(|arg| arg.as_os_str()), Some(std::ffi::OsStr::new("--close-on-stdin-eof")));
         assert_eq!(bare.len(), 4);
+
+        let expected_tail: Vec<OsString> = ["--data-dir", "/data", STDIN_WATCHDOG_FLAG].into_iter().map(OsString::from).collect();
+
+        let secured_fd = super::server_args_secured(
+            Path::new("/app/server.cjs"),
+            4100,
+            Some(Path::new("/app/frontend")),
+            Some(Path::new("/data")),
+            Some("tok_hex"),
+            Some(3),
+            Some(Path::new("/data/.mk")),
+        );
+        assert_eq!(&secured_fd[secured_fd.len() - 3..], expected_tail.as_slice());
+        assert!(secured_fd.contains(&OsString::from("--token")));
+        assert!(secured_fd.contains(&OsString::from("--master-key-fd")));
+        assert!(!secured_fd.contains(&OsString::from("--master-key-file")));
+
+        let secured_file = super::server_args_secured(
+            Path::new("/app/server.cjs"),
+            4100,
+            Some(Path::new("/app/frontend")),
+            Some(Path::new("/data")),
+            Some("tok_hex"),
+            None,
+            Some(Path::new("/data/.mk")),
+        );
+        assert_eq!(&secured_file[secured_file.len() - 3..], expected_tail.as_slice());
+        assert!(secured_file.contains(&OsString::from("--master-key-file")));
+    }
+
+    #[test]
+    fn resident_attach_and_hud_urls_preserve_authentication() {
+        let dir = TempDir::new("resident-owner");
+        let tok_file = dir.path().join("resident.token");
+        std::fs::write(&tok_file, "secret123\n").unwrap();
+        let rec = OwnerRecord {
+            host: Some("127.0.0.1".into()),
+            port: Some(3127),
+            platform: Some(super::NODE_PLATFORM.into()),
+            mode: Some("resident".into()),
+            token_file: Some(tok_file.to_string_lossy().into_owned()),
+            ..OwnerRecord::default()
+        };
+        assert_eq!(rec.resident_attach_url().as_deref(), Some("http://127.0.0.1:3127/?token=secret123"));
+        let missing_tok_rec = OwnerRecord {
+            token_file: Some(dir.path().join("missing.token").to_string_lossy().into_owned()),
+            ..rec
+        };
+        assert_eq!(missing_tok_rec.resident_attach_url(), None);
+        let hud = super::hud_url_from_authenticated("http://127.0.0.1:3127/?token=secret123").unwrap();
+        assert_eq!(hud.as_str(), "http://127.0.0.1:3127/?token=secret123#/hud");
+
+        let quit = Quit::default();
+        assert!(!quit.allows_destroy());
+        quit.allow_destroy();
+        assert!(quit.allows_destroy());
+
+        let resident = super::ResidentState::default();
+        assert!(!resident.take_suppress_last_window_exit());
+        resident.mark_suppress_last_window_exit();
+        assert!(resident.take_suppress_last_window_exit());
+        assert!(!resident.take_suppress_last_window_exit());
     }
 
     #[test]
@@ -1639,6 +2317,32 @@ mod tests {
             prepend_to_path(&prepend, Some(OsString::from("/usr/local/bin:/usr/bin"))),
             OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin")
         );
-        assert_eq!(prepend_to_path(&prepend, None), OsString::from("/opt/homebrew/bin:/usr/local/bin"));
+        assert_eq!(
+            prepend_to_path(&prepend, None),
+            OsString::from("/opt/homebrew/bin:/usr/local/bin")
+        );
+    }
+
+    #[test]
+    fn resident_suppress_flag_and_static_tray_icon_behave_deterministically() {
+        let resident = ResidentState::default();
+        assert!(!resident.take_suppress_last_window_exit());
+        resident.mark_suppress_last_window_exit();
+        resident.clear_suppress_last_window_exit();
+        assert!(!resident.take_suppress_last_window_exit());
+        resident.mark_suppress_last_window_exit();
+        assert!(resident.take_suppress_last_window_exit());
+        assert!(!resident.take_suppress_last_window_exit());
+
+        let quit = Quit::default();
+        resident.set_tray_ready(true);
+        assert!(!resident.should_hide_main_to_tray(&quit), "error or splash window without active backend must quit, never hide to tray");
+        *super::locked(&resident.authenticated_url) = Some("http://127.0.0.1:4100/?token=abc".into());
+        assert!(resident.should_hide_main_to_tray(&quit));
+        quit.allow_destroy();
+        assert!(!resident.should_hide_main_to_tray(&quit));
+
+        let static_slice: &'static [u8] = &TRAY_ICON_RGBA;
+        assert_eq!(static_slice.len(), 16 * 16 * 4);
     }
 }

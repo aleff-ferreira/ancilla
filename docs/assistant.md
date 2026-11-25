@@ -1,10 +1,8 @@
 # The assistant
 
-Ancilla's assistant is a memory and a task executive that sit beside Muse. The memory keeps what you told it, with the
-exact words, so a thread no longer starts from nothing. The executive takes work you approve and sees it through, one
-step at a time, in a thread you can open. It adds no model of its own and no second runtime: Muse still does all the
-thinking, on your plan. It is also someone: you give it a name, a face and a voice in a short first meeting, and it is
-the same character in the sidebar, on its own page and beside the composer (see [the assistant as a
+Ancilla's assistant is a persistent memory, companion identity, and capability-typed task executive across all configured providers. The memory keeps what you told it, with the
+exact words, so a thread no longer starts from nothing. The executive takes work you approve and sees it through, step by step, in threads, connectors, and browser sessions you can inspect. Synchronous turn capture makes zero extra model calls, while background consolidation and tasks run under your chosen provider and budget. It is also someone: you give it a name, a face and a voice in a short first meeting, and it is
+the same character in the sidebar, on its own page, in the global companion HUD, and beside the composer (see [the assistant as a
 character](#the-assistant-as-a-character)).
 
 It is **off until you switch it on**, and until you do there is no file on disk and no code of it running.

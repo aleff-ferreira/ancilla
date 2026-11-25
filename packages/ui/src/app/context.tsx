@@ -27,6 +27,9 @@ export function useController(): AncillaController {
   }
   return instance;
 }
+export function useOptionalController(): AncillaController | null {
+  return useContext(ControllerContext);
+}
 export function shallowEqual<T>(a: T, b: T): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {

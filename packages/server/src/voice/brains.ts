@@ -37,6 +37,8 @@ export interface BrainContext {
   onModelResolved?: (modelId: string | null, label: string) => void;
   /** Called when a Muse turn settles early on `agentMessage` completion before `turn/completed`. */
   onEarlySettle?: (savedMs: number) => void;
+  /** Optional WorkingMemoryAdapter compactor for 48k MuseThreadBrain rotation. */
+  workingMemoryCompactor?: (sessionId: string, earlier: readonly import("./brain.js").ChatMessage[]) => string | null;
 }
 
 export interface ResolvedApiAccount {
@@ -154,6 +156,7 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
       model: choice.model,
       ...(context.onModelResolved ? { onModelResolved: (m) => context.onModelResolved?.(m, thread.label) } : {}),
       ...(context.onEarlySettle ? { onEarlySettle: context.onEarlySettle } : {}),
+      ...(context.workingMemoryCompactor ? { workingMemoryCompactor: context.workingMemoryCompactor } : {}),
     });
     return { brain: withTextTools(thread), problem: null, thread };
   }
@@ -192,6 +195,7 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
       model: choice.model,
       ...(context.onModelResolved ? { onModelResolved: (m) => context.onModelResolved?.(m, thread.label) } : {}),
       ...(context.onEarlySettle ? { onEarlySettle: context.onEarlySettle } : {}),
+      ...(context.workingMemoryCompactor ? { workingMemoryCompactor: context.workingMemoryCompactor } : {}),
     });
     return { brain: withTextTools(thread), problem: null, thread };
   }

@@ -339,10 +339,322 @@ CREATE INDEX avatar_packs_updated ON avatar_packs (updated_at DESC);
 `,
     down: `DROP TABLE IF EXISTS avatar_packs;`,
   },
+  {
+    version: 7,
+    name: "resident sleep and cursors",
+    up: `
+CREATE INDEX memory_items_always ON memory_items (assistant_id, status, scope_kind, scope_key, updated_at DESC)
+  WHERE pinned = 1 OR kind = 'constraint' OR kind = 'working' OR (kind = 'commitment' AND commitment = 'open');
+
+CREATE TABLE ingest_cursors (
+  stream TEXT PRIMARY KEY,
+  last_rowid INTEGER NOT NULL DEFAULT 0,
+  last_ts INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE consolidation_queue (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  scheduled_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX consolidation_queue_due ON consolidation_queue (status, scheduled_at);
+`,
+    down: `
+DROP INDEX IF EXISTS consolidation_queue_due;
+DROP TABLE IF EXISTS consolidation_queue;
+DROP TABLE IF EXISTS ingest_cursors;
+DROP INDEX IF EXISTS memory_items_always;
+`,
+  },
+  {
+    version: 8,
+    name: "cls bi-temporal graph and user model",
+    up: `
+ALTER TABLE memory_vectors ADD COLUMN vec_i8 BLOB;
+ALTER TABLE memory_vectors ADD COLUMN scale REAL;
+
+CREATE TABLE episodic_events (
+  id TEXT PRIMARY KEY,
+  stream TEXT NOT NULL,
+  source_key TEXT NOT NULL UNIQUE,
+  session_id TEXT,
+  conversation_id TEXT REFERENCES conversations (id) ON DELETE SET NULL,
+  utterance_id INTEGER REFERENCES utterances (id) ON DELETE SET NULL,
+  source_id TEXT REFERENCES memory_sources (id) ON DELETE SET NULL,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  identifiers TEXT NOT NULL DEFAULT '[]',
+  occurred_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX episodic_events_scope ON episodic_events (scope_kind, scope_key, occurred_at DESC);
+CREATE INDEX episodic_events_occurred ON episodic_events (occurred_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts USING fts5(ref UNINDEXED, summary, prefix = '3 4', tokenize = 'unicode61 remove_diacritics 2');
+
+CREATE TABLE memory_nodes (
+  id TEXT PRIMARY KEY,
+  assistant_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  label TEXT NOT NULL,
+  canonical TEXT NOT NULL,
+  node_kind TEXT NOT NULL DEFAULT 'entity',
+  merged_into TEXT REFERENCES memory_nodes (id) ON DELETE SET NULL,
+  weight REAL NOT NULL DEFAULT 1.0,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  UNIQUE (assistant_id, scope_kind, scope_key, canonical)
+);
+CREATE INDEX memory_nodes_scope ON memory_nodes (assistant_id, scope_kind, scope_key, canonical);
+
+CREATE TABLE memory_mentions (
+  node_id TEXT NOT NULL REFERENCES memory_nodes (id) ON DELETE CASCADE,
+  item_id TEXT REFERENCES memory_items (id) ON DELETE CASCADE,
+  event_id TEXT REFERENCES episodic_events (id) ON DELETE CASCADE,
+  weight REAL NOT NULL DEFAULT 1.0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX memory_mentions_node ON memory_mentions (node_id);
+CREATE INDEX memory_mentions_item ON memory_mentions (item_id) WHERE item_id IS NOT NULL;
+CREATE INDEX memory_mentions_event ON memory_mentions (event_id) WHERE event_id IS NOT NULL;
+
+CREATE TABLE memory_edges (
+  id TEXT PRIMARY KEY,
+  assistant_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  src_node_id TEXT NOT NULL REFERENCES memory_nodes (id) ON DELETE CASCADE,
+  dst_node_id TEXT NOT NULL REFERENCES memory_nodes (id) ON DELETE CASCADE,
+  relation TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 1.0,
+  valid_from INTEGER NOT NULL,
+  valid_to INTEGER,
+  superseded_by TEXT REFERENCES memory_edges (id) ON DELETE SET NULL,
+  source_item_id TEXT REFERENCES memory_items (id) ON DELETE SET NULL,
+  source_event_id TEXT REFERENCES episodic_events (id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX memory_edges_src ON memory_edges (assistant_id, scope_kind, scope_key, src_node_id);
+CREATE INDEX memory_edges_dst ON memory_edges (assistant_id, scope_kind, scope_key, dst_node_id);
+CREATE INDEX memory_edges_item ON memory_edges (source_item_id) WHERE source_item_id IS NOT NULL;
+
+CREATE TABLE mem_scenes (
+  id TEXT PRIMARY KEY,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX mem_scenes_scope ON mem_scenes (scope_kind, scope_key, ended_at DESC);
+
+CREATE TABLE scene_members (
+  scene_id TEXT NOT NULL REFERENCES mem_scenes (id) ON DELETE CASCADE,
+  member_kind TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  PRIMARY KEY (scene_id, member_kind, member_id)
+);
+CREATE INDEX scene_members_target ON scene_members (member_kind, member_id);
+
+CREATE TABLE derived_artifacts (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX derived_artifacts_target ON derived_artifacts (kind, target_id);
+
+CREATE TABLE artifact_lineage (
+  artifact_id TEXT NOT NULL REFERENCES derived_artifacts (id) ON DELETE CASCADE,
+  source_kind TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  PRIMARY KEY (artifact_id, source_kind, source_id)
+);
+CREATE INDEX artifact_lineage_source ON artifact_lineage (source_kind, source_id);
+
+CREATE TABLE user_model_blocks (
+  block_key TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0.5,
+  observation_count INTEGER NOT NULL DEFAULT 0,
+  session_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE user_model_observations (
+  id TEXT PRIMARY KEY,
+  block_key TEXT NOT NULL REFERENCES user_model_blocks (block_key) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  claim_text TEXT NOT NULL,
+  polarity INTEGER NOT NULL DEFAULT 1,
+  source_item_id TEXT REFERENCES memory_items (id) ON DELETE CASCADE,
+  source_event_id TEXT REFERENCES episodic_events (id) ON DELETE CASCADE,
+  observed_at INTEGER NOT NULL
+);
+CREATE INDEX user_model_obs_block ON user_model_observations (block_key, claim_key);
+CREATE INDEX user_model_obs_item ON user_model_observations (source_item_id) WHERE source_item_id IS NOT NULL;
+
+CREATE TABLE working_packets (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL,
+  token_estimate INTEGER NOT NULL DEFAULT 0,
+  packet_json TEXT NOT NULL,
+  source_item_ids TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX working_packets_session ON working_packets (session_id, created_at DESC);
+`,
+    down: `
+DROP TABLE IF EXISTS episodic_fts;
+DROP INDEX IF EXISTS working_packets_session;
+DROP TABLE IF EXISTS working_packets;
+DROP INDEX IF EXISTS user_model_obs_item;
+DROP INDEX IF EXISTS user_model_obs_block;
+DROP TABLE IF EXISTS user_model_observations;
+DROP TABLE IF EXISTS user_model_blocks;
+DROP INDEX IF EXISTS artifact_lineage_source;
+DROP TABLE IF EXISTS artifact_lineage;
+DROP INDEX IF EXISTS derived_artifacts_target;
+DROP TABLE IF EXISTS derived_artifacts;
+DROP INDEX IF EXISTS scene_members_target;
+DROP TABLE IF EXISTS scene_members;
+DROP INDEX IF EXISTS mem_scenes_scope;
+DROP TABLE IF EXISTS mem_scenes;
+DROP INDEX IF EXISTS memory_mentions_event;
+DROP INDEX IF EXISTS memory_mentions_item;
+DROP INDEX IF EXISTS memory_mentions_node;
+DROP TABLE IF EXISTS memory_mentions;
+DROP INDEX IF EXISTS memory_edges_item;
+DROP INDEX IF EXISTS memory_edges_dst;
+DROP INDEX IF EXISTS memory_edges_src;
+DROP TABLE IF EXISTS memory_edges;
+DROP INDEX IF EXISTS memory_nodes_scope;
+DROP TABLE IF EXISTS memory_nodes;
+DROP INDEX IF EXISTS episodic_events_occurred;
+DROP INDEX IF EXISTS episodic_events_scope;
+DROP TABLE IF EXISTS episodic_events;
+ALTER TABLE memory_vectors DROP COLUMN scale;
+ALTER TABLE memory_vectors DROP COLUMN vec_i8;
+`,
+  },
+  {
+    version: 9,
+    name: "camel dag executive stigmergy and skills",
+    up: `
+ALTER TABLE task_steps ADD COLUMN step_kind TEXT NOT NULL DEFAULT 'provider_turn';
+ALTER TABLE task_steps ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE task_steps ADD COLUMN capability_spec TEXT;
+ALTER TABLE task_steps ADD COLUMN output_schema TEXT;
+ALTER TABLE task_steps ADD COLUMN output_json TEXT;
+ALTER TABLE task_steps ADD COLUMN taint_tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE task_steps ADD COLUMN fallback_on_fail TEXT;
+ALTER TABLE task_steps ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 2;
+CREATE INDEX task_steps_retry ON task_steps (task_id, status, step_kind);
+
+CREATE TABLE procedural_skills (
+  id TEXT PRIMARY KEY,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  trigger_pattern TEXT NOT NULL,
+  steps_json TEXT NOT NULL,
+  verifier TEXT,
+  source_task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+  superseded_by TEXT REFERENCES procedural_skills (id) ON DELETE SET NULL,
+  verified_runs INTEGER NOT NULL DEFAULT 0,
+  failed_runs INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  source_item_ids TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX procedural_skills_scope ON procedural_skills (scope_kind, scope_key, status);
+
+CREATE TABLE pro_events (
+  id TEXT PRIMARY KEY,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'upcoming',
+  due_at INTEGER,
+  utility REAL NOT NULL DEFAULT 0.5,
+  source_item_id TEXT REFERENCES memory_items (id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+  schedule_id TEXT REFERENCES schedules (id) ON DELETE SET NULL,
+  supersedes_id TEXT REFERENCES pro_events (id) ON DELETE SET NULL,
+  surfaced_at INTEGER,
+  resolved_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX pro_events_status ON pro_events (status, due_at);
+CREATE INDEX pro_events_scope ON pro_events (scope_kind, scope_key, status);
+
+CREATE TABLE pulse_briefings (
+  id TEXT PRIMARY KEY,
+  scope_kind TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'pulse',
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  coi_at_creation REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unread',
+  pro_event_id TEXT REFERENCES pro_events (id) ON DELETE CASCADE,
+  scene_id TEXT REFERENCES mem_scenes (id) ON DELETE SET NULL,
+  source_item_ids TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  read_at INTEGER
+);
+CREATE INDEX pulse_briefings_unread ON pulse_briefings (status, created_at DESC);
+`,
+    down: `
+DROP INDEX IF EXISTS pulse_briefings_unread;
+DROP TABLE IF EXISTS pulse_briefings;
+DROP INDEX IF EXISTS pro_events_scope;
+DROP INDEX IF EXISTS pro_events_status;
+DROP TABLE IF EXISTS pro_events;
+DROP INDEX IF EXISTS procedural_skills_scope;
+DROP TABLE IF EXISTS procedural_skills;
+DROP INDEX IF EXISTS task_steps_retry;
+ALTER TABLE task_steps DROP COLUMN max_retries;
+ALTER TABLE task_steps DROP COLUMN fallback_on_fail;
+ALTER TABLE task_steps DROP COLUMN taint_tags;
+ALTER TABLE task_steps DROP COLUMN output_json;
+ALTER TABLE task_steps DROP COLUMN output_schema;
+ALTER TABLE task_steps DROP COLUMN capability_spec;
+ALTER TABLE task_steps DROP COLUMN depends_on;
+ALTER TABLE task_steps DROP COLUMN step_kind;
+`,
+  },
 ];
 
 /** The full text index. Kept apart from the migrations because it is built by hand, and rebuilt when it cannot be trusted. */
-export const FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(ref UNINDEXED, text, tokenize = 'unicode61 remove_diacritics 2')`;
+export const FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(ref UNINDEXED, text, prefix = '3 4', tokenize = 'unicode61 remove_diacritics 2')`;
+export const EPISODIC_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts USING fts5(ref UNINDEXED, summary, prefix = '3 4', tokenize = 'unicode61 remove_diacritics 2')`;
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 
@@ -388,6 +700,7 @@ export function rollbackTo(db: DatabaseSync, target: number): number {
     if (step.version > schemaVersion(db) || step.version <= target) continue;
     atomically(db, () => {
       if (step.version === 1) db.exec("DROP TABLE IF EXISTS memory_fts");
+      if (step.version === 8) db.exec("DROP TABLE IF EXISTS episodic_fts");
       db.exec(step.down);
       db.exec(`PRAGMA user_version = ${step.version - 1}`);
     });

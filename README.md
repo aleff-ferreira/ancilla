@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.31.0:** Desktop mode, a Windows preview that is off until you switch it on (a Sentinel that watches Wi-Fi and power, and an order you approve once that keeps Wi-Fi connected by itself, run from a new Desktop tab), and a pilot for stopping and correcting the assistant by voice, also off by default.
-> [Read the release notes](docs/CHANGELOG.md#0310).
+> **New in 0.32.0:** the Persistent Cognitive Core (`SleepWorker` offline consolidation, bi-temporal entity-relation graph recall with Int8 vectors and three-layer cryptographic erasure, capability-typed DAG execution with persisted `CapabilityGuard` approvals, a Unified Attention Inbox, resident system tray and `CompanionHud`, OS keychain secret encryption, focus-gated notifications, and resumable Deep Research runs).
+> [Read the release notes](docs/CHANGELOG.md#0320).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
@@ -66,8 +66,9 @@ confirm one. When no source could be cited at all, the run ends as a partial rep
 
 ![A completed research report with linked citations and document export controls](docs/assets/research-report.png)
 
-Reports and source registries are saved under `.ancilla/research/<runId>/` in the project. Run history persists across
-restarts; **resuming an interrupted research run is not available yet**. You can start it again from its question.
+Reports and source registries are saved under `.ancilla/research/<runId>/` in the project. Run history and phase
+checkpoints persist across restarts, so an interrupted research run can be resumed from its last completed checkpoint
+(`POST /api/research/:id/resume`) or started fresh from its question.
 Downloading a document saves an additional copy to your chosen location. Browsers without a save picker use their
 download settings; enable **Ask where to save** in that browser to choose a destination for each download.
 The [research implementation notes](docs/deep-research-plan.md#12-implementation-notes-what-the-build-changed)
@@ -197,9 +198,10 @@ establish subscription allowance. See [subscription data sources](docs/subscript
 ## Install
 
 Download the installer for your platform from the
-[latest release](https://github.com/aleff-ferreira/ancilla/releases/latest). Ancilla bundles its own Node.js, so the
-only runtime requirement is the `muse` CLI. Ancilla reuses a login you already have; there is no separate Ancilla account
-to create. Connect a new login directly from the app:
+[latest release](https://github.com/aleff-ferreira/ancilla/releases/latest). Ancilla bundles its own Node.js and works
+with the `muse` CLI, other local coding CLIs (`codex`, `claude`, `gemini`, `copilot`, `opencode`), or direct cloud and
+local HTTP model endpoints configured in **Settings → Providers**. Ancilla reuses logins you already have; there is no
+separate Ancilla account to create. To connect a Muse login directly from the app:
 
 1. **Install Muse if needed.** On Linux, choose **Install Muse Code** in Ancilla; the app downloads Meta's installer
    and shows any browser approval it needs. On Windows and macOS, setup shows the command for your selected runtime;

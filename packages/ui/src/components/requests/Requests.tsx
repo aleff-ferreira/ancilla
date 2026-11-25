@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useId, type FormEvent, type ReactNode } from "react";
-import { useApp, useController } from "../../app/context.js";
+import { useApp, useController, useOptionalController } from "../../app/context.js";
 import { describeApproval, formatFullDate } from "../../model/format.js";
 import { stepSegs, type Glyph } from "../../model/runCard.js";
 import type { TaskPlanView } from "../../model/taskPlan.js";
@@ -62,6 +62,11 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
   const req = props.request;
   const isOperationBusy = useApp((st) => Boolean(st.busy[`approval:${req.approvalId}`]));
   const isThreadArmed = useApp((st) => st.bypassAll || st.bypassThreads.includes(req.sessionId));
+  const actorName = useApp((st) => {
+    const pid = st.sessions[req.sessionId]?.providerId;
+    if (!pid || pid === "muse") return "Muse";
+    return st.providers?.find((p) => p.id === pid)?.displayName ?? pid;
+  });
   const desc = describeApproval(req);
   const choiceList = req.availableChoices ?? [];
   const primaryApprovedChoice = choiceList.find((c) => c.decision === "approved") ?? choiceList[0];
@@ -117,7 +122,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
           <ShieldWarningIcon size={15} />
         </div>
         <article className="flex-1 min-w-0">
-          <h3 className="text-sm font-semibold text-fg">Muse wants to {lowerFirstChar(desc.title)}</h3>
+          <h3 className="text-sm font-semibold text-fg">{actorName} wants to {lowerFirstChar(desc.title)}</h3>
           <p className="mt-0.5 text-xs text-muted">
             {req.protectedWrite ? "This touches a protected path. " : ""}
             {req.judgeEscalated ? "A safety check flagged it for you to review. " : ""}
@@ -143,7 +148,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
           }}
         >
           <label htmlFor={`fb-${req.approvalId}`} className="block text-xs font-medium text-muted/90">
-            Tell Muse what to do instead (optional)
+            Tell {actorName} what to do instead (optional)
           </label>
           <textarea
             id={`fb-${req.approvalId}`}
@@ -669,10 +674,21 @@ export interface StalledNoticeProps {
   historySync?: { checkedAt: number; progressAt: number | null };
   busy: boolean;
   onRetry: () => void;
+  providerName?: string;
 }
 
-export function StalledNotice({ historySync, busy, onRetry }: StalledNoticeProps) {
+export function StalledNotice({ historySync, busy, onRetry, providerName }: StalledNoticeProps) {
   const hasHistorySync = historySync !== undefined;
+  const optCtrl = useOptionalController();
+  const actorName = (() => {
+    if (providerName) return providerName;
+    if (!optCtrl) return "Muse";
+    const st = optCtrl.store.get();
+    const sid = st.route.kind === "thread" ? st.route.sessionId : null;
+    const pid = sid ? st.sessions[sid]?.providerId : null;
+    if (!pid || pid === "muse") return "Muse";
+    return st.providers?.find((p) => p.id === pid)?.displayName ?? pid;
+  })();
 
   return (
     <aside className="grid grid-cols-[15px_minmax(0,1fr)] items-start gap-x-3 gap-y-2 rounded-2xl bg-sunken px-4 py-3 shadow-[0_0_0_1px_var(--border)] @min-[520px]:grid-cols-[15px_minmax(0,1fr)_auto]">
@@ -687,10 +703,10 @@ export function StalledNotice({ historySync, busy, onRetry }: StalledNoticeProps
         </p>
         <p className="mt-0.5 text-xs text-muted">
           {hasHistorySync ? (
-            "Muse’s live feed is unavailable. Ancilla checks saved progress automatically without resending your task."
+            `${actorName}’s live feed is unavailable. Ancilla checks saved progress automatically without resending your task.`
           ) : (
             <>
-              Live updates are unavailable. Muse may still be working, or may already have finished.
+              Live updates are unavailable. {actorName} may still be working, or may already have finished.
               Ancilla checks saved results without sending your task again. You can refresh the results now.
             </>
           )}

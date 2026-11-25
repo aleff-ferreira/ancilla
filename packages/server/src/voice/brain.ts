@@ -24,9 +24,14 @@ export interface ToolCall {
   thoughtSignature?: string;
 }
 
+export interface ChatImage {
+  base64Data: string;
+  mediaType: string;
+}
+
 export type ChatMessage =
   | { role: "system"; content: string }
-  | { role: "user"; content: string; rawUserText?: string }
+  | { role: "user"; content: string; rawUserText?: string; images?: readonly ChatImage[] }
   | { role: "assistant"; content: string; toolCalls?: ToolCall[] }
   | { role: "tool"; toolCallId: string; name: string; content: string; spokenNarration?: string };
 
@@ -182,6 +187,19 @@ function formatToolContent(m: Extract<ChatMessage, { role: "tool" }>): string {
 function wireMessages(messages: ChatMessage[]): unknown[] {
   return messages.map((m) => {
     switch (m.role) {
+      case "user":
+        if (m.images && m.images.length > 0) {
+          const parts: Array<Record<string, unknown>> = [];
+          if (m.content !== "") parts.push({ type: "text", text: m.content });
+          for (const img of m.images) {
+            parts.push({
+              type: "image_url",
+              image_url: { url: `data:${img.mediaType};base64,${img.base64Data}` },
+            });
+          }
+          return { role: "user", content: parts };
+        }
+        return { role: "user", content: m.content };
       case "assistant":
         return m.toolCalls && m.toolCalls.length > 0
           ? { role: "assistant", content: m.content === "" ? null : m.content, tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })) }
@@ -356,6 +374,7 @@ export interface AnthropicOptions {
 
 type AnthropicBlock =
   | { type: "text"; text: string }
+  | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
   | { type: "tool_result"; tool_use_id: string; content: string };
 
@@ -382,7 +401,12 @@ function anthropicMessages(messages: ChatMessage[]): { system: string | null; me
     if (m.role === "system") {
       if (m.content.trim() !== "") systems.push(m.content);
     } else if (m.role === "user") {
-      if (m.content !== "") push("user", [{ type: "text", text: m.content }]);
+      const blocks: AnthropicBlock[] = [];
+      for (const img of m.images ?? []) {
+        blocks.push({ type: "image", source: { type: "base64", media_type: img.mediaType, data: img.base64Data } });
+      }
+      if (m.content !== "") blocks.push({ type: "text", text: m.content });
+      push("user", blocks);
     } else if (m.role === "assistant") {
       const blocks: AnthropicBlock[] = [];
       if (m.content !== "") blocks.push({ type: "text", text: m.content });
@@ -575,6 +599,7 @@ export interface GoogleGenAiOptions {
 
 type GeminiPart =
   | { text: string }
+  | { inlineData: { mimeType: string; data: string } }
   | { functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature?: string }
   | { functionResponse: { name: string; response: Record<string, unknown> } };
 
@@ -594,7 +619,12 @@ function geminiMessages(messages: ChatMessage[]): {
     if (m.role === "system") {
       if (m.content.trim() !== "") systems.push(m.content);
     } else if (m.role === "user") {
-      if (m.content !== "") push("user", [{ text: m.content }]);
+      const parts: GeminiPart[] = [];
+      for (const img of m.images ?? []) {
+        parts.push({ inlineData: { mimeType: img.mediaType, data: img.base64Data } });
+      }
+      if (m.content !== "") parts.push({ text: m.content });
+      push("user", parts);
     } else if (m.role === "assistant") {
       const parts: GeminiPart[] = [];
       if (m.content !== "") parts.push({ text: m.content });

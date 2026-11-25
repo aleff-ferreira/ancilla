@@ -36,7 +36,7 @@ class MockEventSource {
   }
 }
 /** Sets up global browser environment mocks for window, localStorage, fetch and EventSource. */
-function setupMockBrowser(config: { search?: string; stored?: Record<string, string> } = {}) {
+function setupMockBrowser(config: { search?: string; stored?: Record<string, string>; tauri?: boolean } = {}) {
   const store: Record<string, string> = { ...(config.stored ?? {}) };
   const routeReplacements: string[] = [];
   const interceptedCalls: CapturedHttpRequest[] = [];
@@ -46,6 +46,9 @@ function setupMockBrowser(config: { search?: string; stored?: Record<string, str
     getItem: (storageKey: string) => (storageKey in store ? (store[storageKey] as string) : null),
     setItem: (storageKey: string, storageValue: string) => {
       store[storageKey] = storageValue;
+    },
+    removeItem: (storageKey: string) => {
+      delete store[storageKey];
     },
   };
   const mockHistory = {
@@ -63,6 +66,7 @@ function setupMockBrowser(config: { search?: string; stored?: Record<string, str
       hash: "",
     },
     history: mockHistory,
+    ...(config.tauri ? { __TAURI_INTERNALS__: {} } : {}),
   };
   // Stub global fetch implementation
   hostContext["fetch"] = async (target: string, init?: RequestInit) => {
@@ -124,6 +128,33 @@ describe("web client transport suite", () => {
     assert.equal(resolveDaemon().token, "secret");
     assert.deepEqual(JSON.parse(env.storage["ancilla:daemon"] as string), { base: "", token: "secret" });
     assert.deepEqual(env.replaced, ["/"]);
+  });
+  it("purges legacy localStorage tokens in Tauri WebViews and reloads cleanly via session cookie", async () => {
+    const firstBoot = setupMockBrowser({
+      tauri: true,
+      search: "?token=fresh_boot_token",
+      stored: { "ancilla:daemon": JSON.stringify({ base: "http://127.0.0.1:9999", token: "stale_legacy_token" }) },
+    });
+    const { currentDaemon: initialDaemon } = await loadFreshWebClient();
+    assert.deepEqual(initialDaemon(), { base: "", token: "fresh_boot_token" });
+    assert.equal(firstBoot.storage["ancilla:daemon"], undefined);
+    assert.deepEqual(firstBoot.replaced, ["/"]);
+
+    // Simulate reload (F5 / Cmd+R) after ?token= was stripped, including if an older entry lingered in localStorage
+    const reloadEnv = setupMockBrowser({
+      tauri: true,
+      search: "",
+      stored: { "ancilla:daemon": JSON.stringify({ base: "", token: "stale_same_origin_token" }) },
+    });
+    const { currentDaemon: reloadedDaemon, WebAncillaClient } = await loadFreshWebClient();
+    assert.deepEqual(reloadedDaemon(), { base: "", token: null });
+    assert.equal(reloadEnv.storage["ancilla:daemon"], undefined);
+
+    const client = new WebAncillaClient();
+    await client.listProjects();
+    const lastCall = reloadEnv.calls.at(-1);
+    assert.equal(lastCall?.url, "/api/projects");
+    assert.equal((lastCall?.init?.headers as Record<string, string>)["authorization"], undefined);
   });
   it("sends authentication token via header rather than path query", async () => {
     const env = setupMockBrowser({ stored: { "ancilla:daemon": JSON.stringify({ base: "", token: "secret" }) } });

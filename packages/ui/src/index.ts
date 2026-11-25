@@ -15,3 +15,4 @@ export * from "./model/notify.js";
 
 export { Avatar, type AvatarProps } from "./components/assistant/companion/Avatar.js";
 export { AvatarGallery } from "./components/assistant/companion/AvatarGallery.js";
+export { CompanionHud } from "./components/assistant/CompanionHud.js";

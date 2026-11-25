@@ -73,3 +73,16 @@ export function Notice(props: { tone?: "info" | "error"; children: ReactNode }) 
     </p>
   );
 }
+
+/** Matches server `awaitsApproval(task)` across voice proposals, `CapabilityGuard` SHA-256 holds, coalesced schedules, and VoI holds. */
+export function taskAwaitsApproval(task: {
+  origin: string;
+  status: string;
+  startedAt: number | null;
+  reason?: string;
+}): boolean {
+  return (
+    task.status === "paused" &&
+    ((task.origin === "voice" && task.startedAt === null) || Boolean(task.reason?.startsWith("Approval required:")))
+  );
+}

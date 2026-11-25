@@ -1,4 +1,7 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { validateCheckCommand } from "./brain-step.js";
+import { DAG_STEP_KINDS, validateDagTopology, validateVerifyCommandSpec, type DagStepKind } from "./planner.js";
 import { nextRun, SCHEDULE_LIMITS, validZone, type ScheduleKind } from "./schedule.js";
 import { looksSecret } from "./secrets.js";
 import { ConflictError, NotFoundError, ValidationError, type MemoryStore, type Param, type Row } from "./store.js";
@@ -26,13 +29,14 @@ export type TaskOrigin = "user" | "suggestion" | "schedule" | "voice" | "browse"
  * A change the voice proposed that the user has not approved yet: paused, never started, and only the user's approval (a
  * click on the screen) lets it run. A resume, a retry or a restart does not: each refuses it or leaves it alone.
  */
-export function awaitsApproval(task: Pick<Task, "origin" | "status" | "startedAt">): boolean {
-  return task.origin === "voice" && task.status === "paused" && task.startedAt === null;
+export function awaitsApproval(task: Pick<Task, "origin" | "status" | "startedAt"> & { reason?: string }): boolean {
+  return task.status === "paused" && ((task.origin === "voice" && task.startedAt === null) || Boolean(task.reason?.startsWith("Approval required:")));
 }
 
 export type Verifier =
   | { type: "file_exists"; path: string }
   | { type: "file_contains"; path: string; text: string }
+  | { type: "command"; program: string; args: string[] }
   | { type: "manual" };
 
 export interface StepSpec {
@@ -40,6 +44,12 @@ export interface StepSpec {
   prompt?: string | null;
   effect?: Effect;
   verifier?: Verifier | null;
+  stepKind?: DagStepKind;
+  dependsOn?: number[];
+  capabilitySpec?: Record<string, unknown> | null;
+  outputSchema?: Record<string, unknown> | null;
+  fallbackOnFail?: string | null;
+  maxRetries?: number;
 }
 
 export interface TaskStep {
@@ -56,6 +66,14 @@ export interface TaskStep {
   attempts: number;
   startedAt: number | null;
   finishedAt: number | null;
+  stepKind: DagStepKind;
+  dependsOn: number[];
+  capabilitySpec: Record<string, unknown> | null;
+  outputSchema: Record<string, unknown> | null;
+  outputJson: Record<string, unknown> | null;
+  taintTags: string[];
+  fallbackOnFail: string | null;
+  maxRetries: number;
 }
 
 export interface TaskAttempt {
@@ -129,7 +147,18 @@ export interface NewTask {
   maxMinutes: number;
   origin: TaskOrigin;
   scheduleId: string | null;
-  steps: { title: string; prompt: string | null; effect: Effect; verifier: Verifier | null }[];
+  steps: {
+    title: string;
+    prompt: string | null;
+    effect: Effect;
+    verifier: Verifier | null;
+    stepKind?: DagStepKind;
+    dependsOn?: number[];
+    capabilitySpec?: Record<string, unknown> | null;
+    outputSchema?: Record<string, unknown> | null;
+    fallbackOnFail?: string | null;
+    maxRetries?: number;
+  }[];
   /** Set for a proposal: the task is made paused with this as its reason, and nothing starts it until the user approves it. */
   hold?: string;
 }
@@ -149,7 +178,7 @@ export interface Schedule {
   endAt: number | null;
   maxRuns: number | null;
   runs: number;
-  catchUp: "once" | "skip";
+  catchUp: "once" | "skip" | "coalesce";
   allowWrites: boolean;
   steps: StepSpec[];
   enabled: boolean;
@@ -208,24 +237,60 @@ export function parseVerifier(value: unknown, field: string): Verifier {
   const v = obj(value, field);
   if (v["type"] === "file_exists") return { type: "file_exists", path: projectPath(v["path"], `${field}.path`) };
   if (v["type"] === "file_contains") return { type: "file_contains", path: projectPath(v["path"], `${field}.path`), text: words(v["text"], `${field}.text`, 500) };
+  if (v["type"] === "command") {
+    const checked = validateCheckCommand(words(v["program"], `${field}.program`, 80), v["args"]);
+    if (!checked.ok) throw new ValidationError(field, checked.reason);
+    return { type: "command", program: checked.program, args: checked.args };
+  }
   if (v["type"] === "manual") return { type: "manual" };
-  throw new ValidationError(field, `${field}.type must be file_exists, file_contains or manual`);
+  throw new ValidationError(field, `${field}.type must be file_exists, file_contains, command or manual`);
 }
 
 export function parseSteps(value: unknown, field: string, allowWrites: boolean): StepSpec[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 12) throw new ValidationError(field, `${field} must list between 1 and 12 steps`);
-  return value.map((raw, i) => {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 16) throw new ValidationError(field, `${field} must list between 1 and 16 steps`);
+  const parsed = value.map((raw, i) => {
     const o = obj(raw, `${field}[${i}]`);
-    const effect = o["effect"] === undefined ? (allowWrites ? "write" : "read") : o["effect"];
+    const stepKindRaw = o["stepKind"] ?? "provider_turn";
+    if (typeof stepKindRaw !== "string" || !DAG_STEP_KINDS.includes(stepKindRaw as DagStepKind)) {
+      throw new ValidationError(`${field}[${i}].stepKind`, `stepKind must be one of ${DAG_STEP_KINDS.join(", ")}`);
+    }
+    const stepKind = stepKindRaw as DagStepKind;
+    const defaultEffect: Effect =
+      stepKind === "connector_write" || stepKind === "browser_act"
+        ? "write"
+        : stepKind === "connector_read" || stepKind === "browser_extract" || stepKind === "verify_command"
+          ? "read"
+          : allowWrites
+            ? "write"
+            : "read";
+    const effect = o["effect"] === undefined ? defaultEffect : o["effect"];
     if (effect !== "read" && effect !== "write") throw new ValidationError(`${field}[${i}].effect`, "effect must be read or write");
-    if (effect === "write" && !allowWrites) throw new ValidationError(`${field}[${i}].effect`, "this task may not change anything: project writes are off for it");
+    if (effect === "write" && !allowWrites && stepKind === "provider_turn") {
+      throw new ValidationError(`${field}[${i}].effect`, "this task may not change anything: project writes are off for it");
+    }
+    const dependsOnRaw = o["dependsOn"];
+    let dependsOn: number[] = [];
+    if (dependsOnRaw !== undefined) {
+      if (!Array.isArray(dependsOnRaw) || dependsOnRaw.some((d) => typeof d !== "number" || !Number.isInteger(d))) {
+        throw new ValidationError(`${field}[${i}].dependsOn`, "dependsOn must be an array of step indices");
+      }
+      dependsOn = dependsOnRaw as number[];
+    }
     return {
       title: words(o["title"], `${field}[${i}].title`, 200),
       prompt: o["prompt"] === undefined || o["prompt"] === null ? null : words(o["prompt"], `${field}[${i}].prompt`, 4000),
-      effect,
+      effect: effect as Effect,
       verifier: o["verifier"] === undefined || o["verifier"] === null ? null : parseVerifier(o["verifier"], `${field}[${i}].verifier`),
+      stepKind,
+      dependsOn,
+      capabilitySpec: o["capabilitySpec"] && typeof o["capabilitySpec"] === "object" && !Array.isArray(o["capabilitySpec"]) ? (o["capabilitySpec"] as Record<string, unknown>) : null,
+      outputSchema: o["outputSchema"] && typeof o["outputSchema"] === "object" && !Array.isArray(o["outputSchema"]) ? (o["outputSchema"] as Record<string, unknown>) : null,
+      fallbackOnFail: typeof o["fallbackOnFail"] === "string" ? words(o["fallbackOnFail"], `${field}[${i}].fallbackOnFail`, 200) : null,
+      maxRetries: o["maxRetries"] === undefined ? 2 : whole(o["maxRetries"], `${field}[${i}].maxRetries`, 0, 5),
     };
   });
+  validateDagTopology(parsed.map((p) => ({ dependsOn: p.dependsOn ?? [] })));
+  return parsed;
 }
 
 export interface ParsedLimits {
@@ -264,7 +329,18 @@ export function parseTaskSpec(rawInput: unknown, profile: AssistantProfile, proj
     ...limits,
     origin: "user",
     scheduleId: null,
-    steps: steps.map((st) => ({ title: st.title, prompt: st.prompt ?? null, effect: st.effect ?? (limits.allowWrites ? "write" : "read"), verifier: st.verifier ?? null })),
+    steps: steps.map((st) => ({
+      title: st.title,
+      prompt: st.prompt ?? null,
+      effect: st.effect ?? (limits.allowWrites ? "write" : "read"),
+      verifier: st.verifier ?? null,
+      ...(st.stepKind !== undefined ? { stepKind: st.stepKind } : {}),
+      ...(st.dependsOn !== undefined ? { dependsOn: st.dependsOn } : {}),
+      ...(st.capabilitySpec !== undefined ? { capabilitySpec: st.capabilitySpec } : {}),
+      ...(st.outputSchema !== undefined ? { outputSchema: st.outputSchema } : {}),
+      ...(st.fallbackOnFail !== undefined ? { fallbackOnFail: st.fallbackOnFail } : {}),
+      ...(st.maxRetries !== undefined ? { maxRetries: st.maxRetries } : {}),
+    })),
   };
 }
 
@@ -281,7 +357,7 @@ export interface NewSchedule {
   startAt: number | null;
   endAt: number | null;
   maxRuns: number | null;
-  catchUp: "once" | "skip";
+  catchUp: "once" | "skip" | "coalesce";
   allowWrites: boolean;
   steps: StepSpec[];
 }
@@ -306,7 +382,9 @@ export function parseScheduleSpec(rawInput: unknown, profile: AssistantProfile, 
   if (kind === "daily") atMinute = whole(raw["atMinute"], "atMinute", 0, 1439);
   const limits = taskLimits(raw, profile);
   const catchUp = raw["catchUp"] === undefined ? "skip" : raw["catchUp"];
-  if (catchUp !== "once" && catchUp !== "skip") throw new ValidationError("catchUp", "catchUp must be once or skip");
+  if (catchUp !== "once" && catchUp !== "skip" && catchUp !== "coalesce") {
+    throw new ValidationError("catchUp", "catchUp must be once, skip or coalesce");
+  }
   const cwd = words(raw["cwd"], "cwd", 1000);
   const steps = raw["steps"] === undefined ? [] : parseSteps(raw["steps"], "steps", limits.allowWrites);
   return {
@@ -319,11 +397,40 @@ export function parseScheduleSpec(rawInput: unknown, profile: AssistantProfile, 
 
 // ---------------------------------------------------------------------------------------------------- the store
 
+function parseJsonObj(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonArr<T>(raw: unknown): T[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function toStep(r: Row): TaskStep {
+  const kindRaw = typeof r.step_kind === "string" ? r.step_kind : "provider_turn";
   return {
     id: String(r.id), taskId: String(r.task_id), ord: n(r.ord), title: String(r.title), prompt: s(r.prompt), effect: r.effect as Effect,
     verifier: r.verifier ? (JSON.parse(String(r.verifier)) as Verifier) : null, status: r.status as StepStatus, evidence: String(r.evidence), verified: n(r.verified) === 1,
     attempts: n(r.attempts), startedAt: nn(r.started_at), finishedAt: nn(r.finished_at),
+    stepKind: DAG_STEP_KINDS.includes(kindRaw as DagStepKind) ? (kindRaw as DagStepKind) : "provider_turn",
+    dependsOn: parseJsonArr<number>(r.depends_on),
+    capabilitySpec: parseJsonObj(r.capability_spec),
+    outputSchema: parseJsonObj(r.output_schema),
+    outputJson: parseJsonObj(r.output_json),
+    taintTags: parseJsonArr<string>(r.taint_tags),
+    fallbackOnFail: s(r.fallback_on_fail),
+    maxRetries: r.max_retries !== undefined && r.max_retries !== null ? n(r.max_retries) : 2,
   };
 }
 
@@ -338,7 +445,7 @@ function toSchedule(r: Row): Schedule {
   return {
     id: String(r.id), title: String(r.title), goal: String(r.goal), cwd: String(r.cwd), project: String(r.project), account: s(r.account), kind: r.kind as ScheduleKind,
     everyMinutes: nn(r.every_minutes), atMinute: nn(r.at_minute), tz: String(r.tz), startAt: nn(r.start_at), endAt: nn(r.end_at), maxRuns: nn(r.max_runs), runs: n(r.runs),
-    catchUp: r.catch_up as "once" | "skip", allowWrites: n(r.allow_writes) === 1, steps: JSON.parse(String(r.steps)) as StepSpec[], enabled: n(r.enabled) === 1, note: String(r.note),
+    catchUp: (r.catch_up === "once" || r.catch_up === "coalesce" ? r.catch_up : "skip") as "once" | "skip" | "coalesce", allowWrites: n(r.allow_writes) === 1, steps: JSON.parse(String(r.steps)) as StepSpec[], enabled: n(r.enabled) === 1, note: String(r.note),
     nextRunAt: nn(r.next_run_at), lastRunAt: nn(r.last_run_at), lastTaskId: s(r.last_task_id), createdAt: n(r.created_at), updatedAt: n(r.updated_at),
   };
 }
@@ -368,8 +475,32 @@ export class TaskStore {
         "INSERT INTO tasks (id, title, goal, goal_id, status, reason, origin, schedule_id, cwd, project, account, allow_writes, max_turns, max_minutes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [taskId, spec.title, spec.goal, spec.goalId, spec.hold === undefined ? "queued" : "paused", spec.hold ?? "Waiting for its turn", spec.origin, spec.scheduleId, spec.cwd, spec.project, spec.account, spec.allowWrites ? 1 : 0, spec.maxTurns, spec.maxMinutes, now, now],
       );
+      const v9 = this.store.schema().version >= 9;
       spec.steps.forEach((step, ord) => {
-        this.store.run("INSERT INTO task_steps (id, task_id, ord, title, prompt, effect, verifier, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')", [id("st"), taskId, ord, step.title, step.prompt, step.effect, step.verifier ? JSON.stringify(step.verifier) : null]);
+        const effectiveEffect: Effect =
+          step.stepKind === "connector_write" || step.stepKind === "browser_act" ? "write" : step.effect;
+        if (v9) {
+          this.store.run(
+            "INSERT INTO task_steps (id, task_id, ord, title, prompt, effect, verifier, status, step_kind, depends_on, capability_spec, output_schema, fallback_on_fail, max_retries) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            [
+              id("st"),
+              taskId,
+              ord,
+              step.title,
+              step.prompt,
+              effectiveEffect,
+              step.verifier ? JSON.stringify(step.verifier) : null,
+              step.stepKind ?? "provider_turn",
+              JSON.stringify(step.dependsOn ?? []),
+              step.capabilitySpec ? JSON.stringify(step.capabilitySpec) : null,
+              step.outputSchema ? JSON.stringify(step.outputSchema) : null,
+              step.fallbackOnFail ?? null,
+              step.maxRetries ?? 2,
+            ],
+          );
+        } else {
+          this.store.run("INSERT INTO task_steps (id, task_id, ord, title, prompt, effect, verifier, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')", [id("st"), taskId, ord, step.title, step.prompt, effectiveEffect, step.verifier ? JSON.stringify(step.verifier) : null]);
+        }
       });
       this.event(taskId, "created", null, `${spec.origin}: ${spec.steps.length} step${spec.steps.length === 1 ? "" : "s"}`);
       this.checkpoint(taskId);
@@ -458,6 +589,85 @@ export class TaskStore {
     this.store.run("INSERT INTO task_events (task_id, at, kind, attempt_id, detail) VALUES (?, ?, ?, ?, ?)", [taskId, this.now(), kind, attemptId, detail.slice(0, 300)]);
   }
 
+  recordPendingCapabilityApproval(taskId: string, stepId: string, hash: string): void {
+    this.store.write(() => {
+      const cur = this.pendingCapabilityApproval(taskId);
+      if (cur && cur.stepId === stepId && cur.hash === hash) return;
+      this.event(taskId, "capability-approval-pending", null, JSON.stringify({ stepId, hash }));
+    });
+  }
+
+  pendingCapabilityApproval(taskId: string): { stepId: string; hash: string } | null {
+    const row = this.store.get(
+      "SELECT kind, detail FROM task_events WHERE task_id = ? AND kind IN ('capability-approval-pending', 'capability-approval-granted', 'capability-approval-consumed') ORDER BY id DESC LIMIT 1",
+      [taskId],
+    );
+    if (!row || String(row.kind) !== "capability-approval-pending") return null;
+    try {
+      const parsed = JSON.parse(String(row.detail)) as { stepId?: unknown; hash?: unknown };
+      if (typeof parsed.stepId === "string" && typeof parsed.hash === "string" && parsed.hash.length > 0) {
+        return { stepId: parsed.stepId, hash: parsed.hash };
+      }
+    } catch {
+      // Ignore malformed detail.
+    }
+    return null;
+  }
+
+  grantCapabilityApproval(taskId: string, stepId: string, hash: string): void {
+    this.store.write(() => {
+      this.event(taskId, "capability-approval-granted", null, JSON.stringify({ stepId, hash }));
+    });
+  }
+
+  consumeCapabilityApproval(taskId: string, stepId: string, hash: string): void {
+    this.store.write(() => {
+      this.event(taskId, "capability-approval-consumed", null, JSON.stringify({ stepId, hash }));
+    });
+  }
+
+  hasUnconsumedCapabilityApproval(taskId: string, stepId: string, hash: string): boolean {
+    const rows = this.store.all(
+      "SELECT kind, detail FROM task_events WHERE task_id = ? AND kind IN ('capability-approval-granted', 'capability-approval-consumed') ORDER BY id ASC",
+      [taskId],
+    );
+    let balance = 0;
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(String(r.detail)) as { stepId?: unknown; hash?: unknown };
+        if (parsed.stepId === stepId && parsed.hash === hash) {
+          balance += String(r.kind) === "capability-approval-granted" ? 1 : -1;
+        }
+      } catch {
+        // Ignore malformed detail.
+      }
+    }
+    return balance > 0;
+  }
+
+  pauseForCapabilityApproval(taskId: string, stepId: string, hash: string, reason: string): Task {
+    return this.store.write(() => {
+      this.recordPendingCapabilityApproval(taskId, stepId, hash);
+      return this.setStatus(taskId, "paused", reason, { retryAt: null });
+    });
+  }
+
+  approveAndQueue(taskId: string): Task {
+    return this.store.write(() => {
+      const pendingCap = this.pendingCapabilityApproval(taskId);
+      if (pendingCap) {
+        this.grantCapabilityApproval(taskId, pendingCap.stepId, pendingCap.hash);
+      }
+      this.event(
+        taskId,
+        "approved",
+        null,
+        pendingCap ? `the user approved capability ${pendingCap.hash.slice(0, 12)}` : "the user approved it on the screen",
+      );
+      return this.setStatus(taskId, "queued", "Approved by you.", { retryAt: null });
+    });
+  }
+
   /** The task as it stands, kept at every change of state: what a restart reads to know where it was. */
   checkpoint(taskId: string): void {
     const task = this.get(taskId);
@@ -504,16 +714,47 @@ export class TaskStore {
     });
   }
 
-  updateStep(stepId: string, patch: { status?: StepStatus; evidence?: string; verified?: boolean }): void {
+  updateStep(
+    stepId: string,
+    patch: {
+      status?: StepStatus;
+      evidence?: string;
+      verified?: boolean;
+      outputJson?: Record<string, unknown> | null;
+      taintTags?: string[];
+      attempts?: number;
+    },
+  ): void {
     this.store.write(() => {
       const step = this.step(stepId);
       if (!step) return;
       const now = this.now();
       const status = patch.status ?? step.status;
-      this.store.run("UPDATE task_steps SET status = ?, evidence = ?, verified = ?, started_at = COALESCE(started_at, ?), finished_at = ? WHERE id = ?", [
-        status, (patch.evidence ?? step.evidence).slice(0, 400), (patch.verified ?? step.verified) ? 1 : 0, status === "running" ? now : null,
-        ["done", "failed", "skipped", "cancelled", "unknown"].includes(status) ? now : null, stepId,
-      ]);
+      const v9 = this.store.schema().version >= 9;
+      if (v9) {
+        const nextOutput = patch.outputJson !== undefined ? patch.outputJson : step.outputJson;
+        const nextTaints = patch.taintTags !== undefined ? patch.taintTags : step.taintTags;
+        const nextAttempts = patch.attempts !== undefined ? patch.attempts : step.attempts;
+        this.store.run(
+          "UPDATE task_steps SET status = ?, evidence = ?, verified = ?, attempts = ?, output_json = ?, taint_tags = ?, started_at = COALESCE(started_at, ?), finished_at = ? WHERE id = ?",
+          [
+            status,
+            (patch.evidence ?? step.evidence).slice(0, 400),
+            (patch.verified ?? step.verified) ? 1 : 0,
+            nextAttempts,
+            nextOutput ? JSON.stringify(nextOutput) : null,
+            JSON.stringify(nextTaints),
+            status === "running" ? now : null,
+            ["done", "failed", "skipped", "cancelled", "unknown"].includes(status) ? now : null,
+            stepId,
+          ],
+        );
+      } else {
+        this.store.run("UPDATE task_steps SET status = ?, evidence = ?, verified = ?, started_at = COALESCE(started_at, ?), finished_at = ? WHERE id = ?", [
+          status, (patch.evidence ?? step.evidence).slice(0, 400), (patch.verified ?? step.verified) ? 1 : 0, status === "running" ? now : null,
+          ["done", "failed", "skipped", "cancelled", "unknown"].includes(status) ? now : null, stepId,
+        ]);
+      }
     });
   }
 
@@ -650,9 +891,44 @@ export interface FileRead {
   size: number;
 }
 
-/** A deterministic check of one result, read from the project's own files. Never a model's opinion. */
-export async function runVerifier(verifier: Verifier, read: (path: string) => Promise<FileRead>): Promise<{ ok: boolean; manual: boolean; evidence: string }> {
+export function runVerifyExec(program: string, args: readonly string[], cwd: string): Promise<{ exitCode: number; output: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      program,
+      [...args],
+      { cwd, timeout: 60_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        const combined = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
+        if (!err) {
+          resolve({ exitCode: 0, output: combined });
+          return;
+        }
+        const code = typeof (err as { code?: unknown }).code === "number" ? Number((err as { code: number }).code) : 1;
+        resolve({ exitCode: code === 0 ? 1 : code, output: combined || err.message });
+      },
+    );
+  });
+}
+
+/** A deterministic check of one result, read from the project's own files or safe test/typecheck runner. Never a model's opinion. */
+export async function runVerifier(
+  verifier: Verifier,
+  read: (path: string) => Promise<FileRead>,
+  cwd?: string,
+): Promise<{ ok: boolean; manual: boolean; evidence: string }> {
   if (verifier.type === "manual") return { ok: false, manual: true, evidence: "Waiting for you to confirm the result." };
+  if (verifier.type === "command") {
+    if (!cwd) {
+      return { ok: false, manual: true, evidence: `Waiting for verification command: ${verifier.program} ${verifier.args.join(" ")}` };
+    }
+    const valid = validateVerifyCommandSpec({ program: verifier.program, args: verifier.args });
+    const res = await runVerifyExec(valid.program, valid.args, cwd);
+    const label = `${valid.program} ${valid.args.join(" ")}`.trim();
+    const tail = res.output ? ` (${res.output.replace(/\s+/g, " ").slice(0, 180)})` : "";
+    return res.exitCode === 0
+      ? { ok: true, manual: false, evidence: `${label} exited 0${tail}.` }
+      : { ok: false, manual: false, evidence: `${label} exited with code ${res.exitCode}${tail}.` };
+  }
   let file: FileRead;
   try {
     file = await read(verifier.path);

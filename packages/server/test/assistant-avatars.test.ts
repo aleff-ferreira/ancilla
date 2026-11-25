@@ -322,9 +322,10 @@ describe("the avatar library", () => {
   });
 
   it("is schema step 6, which rolls back on its own and leaves the rest intact", () => {
-    assert.equal(LATEST_VERSION, 6);
+    assert.equal(LATEST_VERSION, 9);
     const db = new DatabaseSync(":memory:");
-    assert.equal(migrate(db), 6);
+    db.exec("PRAGMA foreign_keys = ON");
+    assert.equal(migrate(db, 6), 6);
     const tables = () => (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables().includes("avatar_packs"));
     assert.ok((db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'avatar_packs_updated'").get() as unknown) !== undefined);
@@ -335,8 +336,10 @@ describe("the avatar library", () => {
     assert.equal(tables().includes("avatar_packs"), false);
     assert.ok(tables().includes("memory_vectors"), "step 5 is still there");
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM assistant_profile").get() as { n: number }).n, 1, "and so is the profile");
-    assert.equal(migrate(db), 6);
+    assert.equal(migrate(db, 6), 6);
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM avatar_packs").get() as { n: number }).n, 0);
+    assert.equal(migrate(db), 9);
+    assert.equal(rollbackTo(db, 0), 0);
     db.close();
   });
 });

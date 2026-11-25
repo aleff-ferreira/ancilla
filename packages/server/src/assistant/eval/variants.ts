@@ -196,6 +196,15 @@ function embedSync(url: string, model: string, texts: readonly string[]): Float3
   return out;
 }
 
+/** Synchronous cached `/embeddings` lookup for live evaluation runs when `ANCILLA_EVAL_EMBED_URL` is provided. */
+export function embedCachedSync(url: string, model: string, texts: readonly string[]): Float32Array[] {
+  const missing = [...new Set(texts.filter((t) => !MEANING_CACHE.has(t)))];
+  if (missing.length > 0) {
+    embedSync(url, model, missing).forEach((v, i) => MEANING_CACHE.set(missing[i] as string, v));
+  }
+  return texts.map((t) => MEANING_CACHE.get(t) as Float32Array);
+}
+
 /** Every note in the question's scopes with its cosine to the question, nearest first. */
 function nearestByMeaning(store: MemoryStore, url: string, model: string, queryPrefix: string, query: RetrievalQuery): { id: string; item: MemoryItem; cosine: number }[] {
   const items = everything(store).filter((item) => query.scopes.some((s) => s.kind === item.scope.kind && s.key === item.scope.key));
@@ -219,7 +228,7 @@ export function withMeaningSelection(store: MemoryStore, url: string, model: str
   return (hits: Hit[], query: RetrievalQuery): Hit[] => {
     const base = Math.min(selection.bar, selection.floor);
     const chosen = selectByMeaning(nearestByMeaning(store, url, model, queryPrefix, query), known(hits), selection);
-    return [...hits, ...chosen.map((n) => hitFor(n.item, meaningScore(n.cosine, base)))];
+    return [...hits, ...chosen.map((n) => ({ item: n.item, lexical: meaningScore(n.cosine, base), by: "meaning" as const }))];
   };
 }
 

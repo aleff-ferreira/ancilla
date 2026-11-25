@@ -3,12 +3,22 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ConflictError, NotFoundError, ValidationError } from "../errors.js";
 import { avatarBytes, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES, parseAvatarInput, parseAvatarPatch, type AvatarData, type AvatarKind } from "./avatars.js";
 import { assembleContext } from "./context.js";
-import { fromBlob, toBlob } from "./embed.js";
+import { dequantizeInt8, fromBlob, quantizeInt8, toBlob } from "./embed.js";
 import { extractCandidates, type ExtractContext } from "./extract.js";
+import {
+  eraseItemsFromGraph,
+  extractGraphNodes,
+  graphExpandHits,
+  indexItemInGraph,
+  listUserModelBlocks,
+  projectUserModelSlice,
+  recomputeUserModelBlock,
+  supersedeItemInGraph,
+} from "./graph.js";
 import { ASSISTANT_ID, DEFAULT_PROFILE, applyProfilePatch, normalizeProfile, parseGoalInput, parseProfilePatch, type ProfilePatch } from "./profile.js";
-import { asksAboutMemory, asksForEverything, rankMemories, scopeKey, visibleScopes, type Hit } from "./rank.js";
+import { asksAboutMemory, asksForEverything, itemTokenSet, rankMemories, scopeKey, visibleScopes, type Hit } from "./rank.js";
 import { resolve, type Resolution } from "./resolve.js";
-import { FTS_DDL, LATEST_VERSION, migrate, schemaVersion } from "./schema.js";
+import { EPISODIC_FTS_DDL, FTS_DDL, LATEST_VERSION, migrate, schemaVersion } from "./schema.js";
 import { looksSecret } from "./secrets.js";
 import { STOPWORDS, containment, digest, fold, identifiersOf, squash, stem, tokenSet } from "./text.js";
 import {
@@ -302,6 +312,8 @@ export class MemoryStore {
   }
 
   close(): void {
+    this.alwaysMemo.clear();
+    this.vectorMemo = null;
     this.statements.clear();
     this.db.close();
   }
@@ -316,21 +328,26 @@ export class MemoryStore {
 
   private setUpIndex(): void {
     if (!this.fts) return;
+    let needsRebuild = false;
     try {
       const existing = this.db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'")
         .get() as { sql?: string } | undefined;
-      if (existing?.sql && /\bporter\b/i.test(existing.sql)) {
+      if (existing?.sql && (/\bporter\b/i.test(existing.sql) || !/\bprefix\b/i.test(existing.sql))) {
         this.db.exec("DROP TABLE IF EXISTS memory_fts");
+        needsRebuild = true;
       }
       this.db.exec(FTS_DDL);
+      if (schemaVersion(this.db) >= 8) {
+        this.db.exec(EPISODIC_FTS_DDL);
+      }
     } catch {
       this.fts = false;
       return;
     }
     const items = Number(this.get("SELECT COUNT(*) AS n FROM memory_items WHERE status != 'deleted'")?.n ?? 0);
     const rows = Number(this.get("SELECT COUNT(*) AS n FROM memory_fts")?.n ?? 0);
-    if (items !== rows) this.rebuildIndex();
+    if (needsRebuild || items !== rows) this.rebuildIndex();
   }
 
   private setUpMeta(): void {
@@ -392,6 +409,8 @@ export class MemoryStore {
       this.db.exec("COMMIT");
       return out;
     } catch (error) {
+      this.alwaysMemo.clear();
+      this.vectorMemo = null;
       try {
         this.db.exec("ROLLBACK");
       } catch {
@@ -414,6 +433,8 @@ export class MemoryStore {
 
   /** Moves every time something a cache could hold has changed. */
   private bump(): void {
+    this.alwaysStamp += 1;
+    this.alwaysMemo.clear();
     this.run("UPDATE assistant_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'epoch'");
   }
 
@@ -430,32 +451,71 @@ export class MemoryStore {
     return createHmac("sha256", this.salt).update(`${scopeKey(scope)}\u0000${digest(text)}`).digest("hex").slice(0, 32);
   }
 
+  /** Salted source-turn fingerprint (`HMAC-SHA256(salt, "src\0" + sourceKey)`), preventing abstractive resurrection of deleted turns. */
+  sourceFp(sourceKey: string): string {
+    return createHmac("sha256", this.salt).update(`src\u0000${sourceKey}`).digest("hex").slice(0, 32);
+  }
+
+  recordSourceTombstone(sourceKey: string, at = this.now(), reason = "forgotten source"): void {
+    const fingerprint = this.sourceFp(sourceKey);
+    this.run(
+      "INSERT INTO memory_tombstones (fingerprint, scope, created_at, reason) VALUES (?, 'source:', ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET created_at = excluded.created_at, reason = excluded.reason",
+      [fingerprint, at, reason.slice(0, 80)],
+    );
+  }
+
+  isSourceTombstoned(sourceKey: string): boolean {
+    return this.get("SELECT 1 AS x FROM memory_tombstones WHERE fingerprint = ?", [this.sourceFp(sourceKey)]) !== undefined;
+  }
+
+  isContentTombstoned(text: string, scope: Scope): boolean {
+    return this.get("SELECT 1 AS x FROM memory_tombstones WHERE fingerprint = ?", [this.fp(text, scope)]) !== undefined;
+  }
+
   // ------------------------------------------------------------------------------------------------ the index
 
   private indexText(text: string, slot: string | null): string {
     return slot ? `${text} ${slot.replace(/[._]+/g, " ")}` : text;
   }
 
-  private indexItem(itemId: string, text: string, slot: string | null): void {
+  private indexItem(itemId: string, text: string, slot: string | null, isNew = false): void {
     // The words changed (or the note is new), so what its meaning was computed from is gone: it is computed again.
     this.vectorStamp += 1;
-    this.run("DELETE FROM memory_vectors WHERE item_id = ?", [itemId]);
+    this.alwaysStamp += 1;
+    this.alwaysMemo.clear();
+    if (!isNew) this.run("DELETE FROM memory_vectors WHERE item_id = ?", [itemId]);
     if (!this.fts) return;
-    this.run("DELETE FROM memory_fts WHERE ref = ?", [itemId]);
-    this.run("INSERT INTO memory_fts (ref, text) VALUES (?, ?)", [itemId, this.indexText(text, slot)]);
+    const ridRow = this.get("SELECT rowid AS rid FROM memory_items WHERE id = ?", [itemId]);
+    const rid = ridRow?.rid !== undefined ? Number(ridRow.rid) : null;
+    if (!isNew) {
+      if (rid !== null) this.run("DELETE FROM memory_fts WHERE rowid = ?", [rid]);
+      else this.run("DELETE FROM memory_fts WHERE ref = ?", [itemId]);
+    }
+    if (rid !== null) {
+      this.run("INSERT INTO memory_fts (rowid, ref, text) VALUES (?, ?, ?)", [rid, itemId, this.indexText(text, slot)]);
+    } else {
+      this.run("INSERT INTO memory_fts (ref, text) VALUES (?, ?)", [itemId, this.indexText(text, slot)]);
+    }
   }
 
   private unindexItem(itemId: string): void {
     // A vector can be turned back into much of the words it came from, so it goes whenever the words do.
     this.vectorStamp += 1;
+    this.alwaysStamp += 1;
+    this.alwaysMemo.clear();
     this.run("DELETE FROM memory_vectors WHERE item_id = ?", [itemId]);
-    if (this.fts) this.run("DELETE FROM memory_fts WHERE ref = ?", [itemId]);
+    if (!this.fts) return;
+    const ridRow = this.get("SELECT rowid AS rid FROM memory_items WHERE id = ?", [itemId]);
+    if (ridRow?.rid !== undefined) this.run("DELETE FROM memory_fts WHERE rowid = ?", [Number(ridRow.rid)]);
+    else this.run("DELETE FROM memory_fts WHERE ref = ?", [itemId]);
   }
 
   // ------------------------------------------------------------------------------------------------ meaning vectors
 
   /** Moves whenever a vector is made or removed, so that what was read from the file before is read again. */
   private vectorStamp = 0;
+  private alwaysStamp = 0;
+  private readonly alwaysMemo = new Map<string, MemoryItem[]>();
   /** The vectors of the notes that are believed, decoded once and kept until a note or a vector changes: a turn should cost a few dot products, not a read of the file. */
   private vectorMemo: { key: string; rows: { item: MemoryItem; vec: Float32Array }[] } | null = null;
   /** How many times the vectors were read from the file. The tests use it to show that it is not once per turn. */
@@ -469,7 +529,18 @@ export class MemoryStore {
     // A model that was replaced behind the same name and address makes vectors of another size: those of the old one say
     // nothing about this one's space, so they go, and their notes are read again.
     this.run("DELETE FROM memory_vectors WHERE model = ? AND dim != ?", [model, vec.length]);
-    this.run("INSERT INTO memory_vectors (item_id, model, dim, vec) VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vec = excluded.vec", [itemId, model, vec.length, toBlob(vec)]);
+    if (schemaVersion(this.db) >= 8) {
+      const q = quantizeInt8(vec);
+      this.run(
+        "INSERT INTO memory_vectors (item_id, model, dim, vec, vec_i8, scale) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vec = excluded.vec, vec_i8 = excluded.vec_i8, scale = excluded.scale",
+        [itemId, model, vec.length, toBlob(vec), q.i8, q.scale],
+      );
+    } else {
+      this.run(
+        "INSERT INTO memory_vectors (item_id, model, dim, vec) VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vec = excluded.vec",
+        [itemId, model, vec.length, toBlob(vec)],
+      );
+    }
     return true;
   }
 
@@ -504,8 +575,23 @@ export class MemoryStore {
     // Any write to the notes moves the epoch and any change to a vector moves the stamp: either one means reading again.
     const key = `${model}|${this.epoch()}|${this.vectorStamp}`;
     if (!this.vectorMemo || this.vectorMemo.key !== key) {
-      const rows = this.all("SELECT i.*, v.vec AS vec FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')", [model, ASSISTANT_ID]);
-      this.vectorMemo = { key, rows: rows.map((r) => ({ item: toItem(r), vec: fromBlob(r.vec as Uint8Array) })) };
+      const v8 = schemaVersion(this.db) >= 8;
+      const rows = this.all(
+        v8
+          ? "SELECT i.*, v.vec AS vec, v.vec_i8 AS vec_i8, v.scale AS scale FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')"
+          : "SELECT i.*, v.vec AS vec FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')",
+        [model, ASSISTANT_ID],
+      );
+      this.vectorMemo = {
+        key,
+        rows: rows.map((r) => ({
+          item: toItem(r),
+          vec:
+            r.vec_i8 instanceof Uint8Array && typeof r.scale === "number"
+              ? dequantizeInt8(r.vec_i8, r.scale)
+              : fromBlob(r.vec as Uint8Array),
+        })),
+      };
       this.vectorLoads += 1;
     }
     const scopes = new Set(scopeKeys);
@@ -539,9 +625,9 @@ export class MemoryStore {
     if (!this.fts) return;
     this.write(() => {
       this.run("DELETE FROM memory_fts");
-      for (const row of this.all("SELECT id, text, slot FROM memory_items WHERE status != 'deleted'")) {
-        this.run("INSERT INTO memory_fts (ref, text) VALUES (?, ?)", [String(row.id), this.indexText(String(row.text), row.slot === null ? null : String(row.slot))]);
-      }
+      this.run(
+        "INSERT INTO memory_fts (rowid, ref, text) SELECT rowid, id, CASE WHEN slot IS NOT NULL THEN text || ' ' || REPLACE(REPLACE(slot, '.', ' '), '_', ' ') ELSE text END FROM memory_items WHERE status != 'deleted'",
+      );
     });
   }
 
@@ -866,7 +952,7 @@ export class MemoryStore {
       kinds,
       revisions: Number(this.get("SELECT COUNT(*) AS n FROM memory_revisions")?.n ?? 0),
       sources: Number(this.get("SELECT COUNT(*) AS n FROM memory_sources")?.n ?? 0),
-      tombstones: Number(this.get("SELECT COUNT(*) AS n FROM memory_tombstones")?.n ?? 0),
+      tombstones: Number(this.get("SELECT COUNT(*) AS n FROM memory_tombstones WHERE scope != 'source:'")?.n ?? 0),
       bytes: pages * size,
     };
   }
@@ -883,7 +969,10 @@ export class MemoryStore {
       `INSERT INTO memory_items (id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, basis, confidence, observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, identifiers, digest, created_at, updated_at) VALUES (${values.map(() => "?").join(",")})`,
       values,
     );
-    this.indexItem(item.id, item.text, item.slot);
+    this.indexItem(item.id, item.text, item.slot, true);
+    if (item.status === "active" || item.status === "contested") {
+      indexItemInGraph(this, item, item.observedAt);
+    }
   }
 
   private insertRevision(item: MemoryItem, sourceIds: string[], actor: MemoryRevision["actor"], reason: string): void {
@@ -916,6 +1005,7 @@ export class MemoryStore {
 
   private supersede(oldId: string, byId: string, at: number): void {
     this.run("UPDATE memory_items SET status = 'superseded', superseded_by = ?, valid_to = COALESCE(valid_to, ?), pinned = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND status != 'deleted'", [byId, at, this.now(), oldId]);
+    supersedeItemInGraph(this, oldId, byId, at);
     this.link(byId, oldId, "supersedes");
     this.audit("supersede", oldId, "capture", `by ${byId}`);
   }
@@ -1061,7 +1151,10 @@ export class MemoryStore {
     if (c.slot) for (const r of this.all("SELECT id FROM memory_items WHERE assistant_id = ? AND slot = ? AND status IN ('active','contested','pending')", [ASSISTANT_ID, c.slot])) ids.add(String(r.id));
     if (ids.size === 0) return [];
     const marks = [...ids].map(() => "?").join(",");
-    const rows = this.all(`SELECT * FROM memory_items WHERE assistant_id = ? AND id IN (${marks}) AND status IN ('active','contested','pending') AND (scope_kind || ':' || scope_key) IN (${keys.map(() => "?").join(",")})`, [ASSISTANT_ID, ...ids, ...keys]);
+    const rows = this.all(
+      `SELECT * FROM memory_items WHERE +assistant_id = ? AND id IN (${marks}) AND +status IN ('active','contested','pending') AND (scope_kind || ':' || scope_key) IN (${keys.map(() => "?").join(",")})`,
+      [ASSISTANT_ID, ...ids, ...keys],
+    );
     return rows.map(toItem);
   }
 
@@ -1264,6 +1357,8 @@ export class MemoryStore {
         this.evidence(itemId, sourceId, next.rev);
         this.insertRevision(next, [sourceId], "user", "edited by the user");
         this.indexItem(itemId, next.text, next.slot);
+        eraseItemsFromGraph(this, [itemId]);
+        indexItemInGraph(this, next, now);
       } else {
         this.insertRevision(next, [], "user", "settings changed by the user");
       }
@@ -1340,9 +1435,11 @@ export class MemoryStore {
       }
       this.run("UPDATE memory_items SET status = 'active', basis = 'explicit', rev = rev + 1, updated_at = ? WHERE id = ?", [now, itemId]);
       this.run("DELETE FROM memory_links WHERE from_id = ? AND kind = 'may-correct'", [itemId]);
+      const approved = toItem(this.itemRow(itemId) as Row);
+      indexItemInGraph(this, approved, now);
       this.audit("approve", itemId, "user", replaces ? `replaces ${replaces}` : "");
       this.bump();
-      return toItem(this.itemRow(itemId) as Row);
+      return approved;
     });
   }
 
@@ -1393,7 +1490,264 @@ export class MemoryStore {
     }
 
     const sourceIds = this.all(`SELECT DISTINCT source_id FROM memory_evidence WHERE item_id IN (${marks})`, list).map((r) => String(r.source_id));
+    if (opts.tombstone && sourceIds.length > 0) {
+      const srcMarks = sourceIds.map(() => "?").join(",");
+      const srcRows = this.all(`SELECT id, session_id, item_ref, turn_id FROM memory_sources WHERE id IN (${srcMarks})`, sourceIds);
+      for (const sr of srcRows) {
+        const sid = sr.session_id ? String(sr.session_id) : "";
+        const iref = sr.item_ref ? String(sr.item_ref) : "";
+        if (sid && iref) {
+          this.recordSourceTombstone(`se:${sid}:${iref}`, opts.at, opts.reason);
+          this.recordSourceTombstone(`${sid}:${iref}`, opts.at, opts.reason);
+        }
+        if (iref) {
+          this.recordSourceTombstone(`utterance:${iref}`, opts.at, opts.reason);
+        }
+      }
+    }
     const erasedTexts = [...said.values()].flat().map((e) => e.text);
+    const escapeLike = (val: string): string => val.replace(/[\\%_]/g, "\\$&");
+    const erasedNeedles = new Set<string>();
+    for (const t of erasedTexts) {
+      const clean = t.trim().toLowerCase();
+      if (clean.length >= 3) erasedNeedles.add(clean);
+      for (const idn of identifiersOf(t)) {
+        if (idn.trim().length >= 4) erasedNeedles.add(idn.trim().toLowerCase());
+      }
+      for (const nd of extractGraphNodes(t)) {
+        if (nd.kind === "entity" && nd.label.trim().length >= 3) {
+          erasedNeedles.add(nd.label.trim().toLowerCase());
+        }
+      }
+      for (const tok of tokenSet(t)) {
+        if (tok.length >= 4 && /[\d_.-]/.test(tok)) erasedNeedles.add(tok.toLowerCase());
+      }
+    }
+    const ver = schemaVersion(this.db);
+
+    if (ver >= 7) {
+      const cqDelIds = new Set<string>();
+      for (const itemId of list) {
+        for (const r of this.all("SELECT id FROM consolidation_queue WHERE payload LIKE ? ESCAPE '\\'", [`%${escapeLike(itemId)}%`])) {
+          cqDelIds.add(String(r.id));
+        }
+      }
+      for (const needle of erasedNeedles) {
+        for (const r of this.all("SELECT id FROM consolidation_queue WHERE LOWER(payload) LIKE ? ESCAPE '\\'", [`%${escapeLike(needle)}%`])) {
+          cqDelIds.add(String(r.id));
+        }
+      }
+      if (cqDelIds.size > 0) {
+        const ids = [...cqDelIds];
+        this.run(`DELETE FROM consolidation_queue WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+      }
+    }
+
+    if (ver >= 8) {
+      eraseItemsFromGraph(this, list);
+
+      // Cascade over episodic_events (+ episodic_fts) linked by source_id, lineage, identifiers, or erased text.
+      const epIds = new Set<string>();
+      if (sourceIds.length > 0) {
+        const sm = sourceIds.map(() => "?").join(",");
+        for (const r of this.all(`SELECT id FROM episodic_events WHERE source_id IN (${sm})`, sourceIds)) {
+          epIds.add(String(r.id));
+        }
+      }
+      for (const r of this.all(
+        `SELECT d.target_id FROM derived_artifacts d JOIN artifact_lineage l ON l.artifact_id = d.id WHERE d.kind = 'episodic_event' AND l.source_id IN (${marks})`,
+        list,
+      )) {
+        epIds.add(String(r.target_id));
+      }
+      for (const needle of erasedNeedles) {
+        for (const r of this.all("SELECT id FROM episodic_events WHERE LOWER(summary) LIKE ? ESCAPE '\\'", [`%${escapeLike(needle)}%`])) {
+          epIds.add(String(r.id));
+        }
+      }
+      if (epIds.size > 0) {
+        const epList = [...epIds];
+        const epMarks = epList.map(() => "?").join(",");
+        if (opts.tombstone) {
+          for (const r of this.all(`SELECT source_key FROM episodic_events WHERE id IN (${epMarks})`, epList)) {
+            this.recordSourceTombstone(String(r.source_key), opts.at, opts.reason);
+          }
+        }
+        this.run(`DELETE FROM episodic_events WHERE id IN (${epMarks})`, epList);
+        if (this.fts) {
+          this.run("DELETE FROM episodic_fts");
+          this.run("INSERT INTO episodic_fts (rowid, ref, summary) SELECT rowid, id, summary FROM episodic_events");
+        }
+      }
+      // Clean up any graph nodes left orphaned once episodic_events mentions cascaded away.
+      eraseItemsFromGraph(this, list);
+
+      // Cascade over derived_artifacts & artifact_lineage (`mem_scenes`, `working_packets`, `user_model_blocks`, `pulse_briefings`, `procedural_skills`).
+      const sourceKeysToPurge = [...list, ...epIds];
+      const affectedSceneIds = new Set<string>();
+      for (const itemId of list) {
+        for (const r of this.all("SELECT scene_id FROM scene_members WHERE member_kind = 'memory_item' AND member_id = ?", [itemId])) {
+          affectedSceneIds.add(String(r.scene_id));
+        }
+        this.run("DELETE FROM scene_members WHERE member_kind = 'memory_item' AND member_id = ?", [itemId]);
+      }
+      for (const epId of epIds) {
+        for (const r of this.all("SELECT scene_id FROM scene_members WHERE member_kind = 'episodic_event' AND member_id = ?", [epId])) {
+          affectedSceneIds.add(String(r.scene_id));
+        }
+        this.run("DELETE FROM scene_members WHERE member_kind = 'episodic_event' AND member_id = ?", [epId]);
+      }
+
+      if (sourceKeysToPurge.length > 0) {
+        const linMarks = sourceKeysToPurge.map(() => "?").join(",");
+        const arts = this.all(
+          `SELECT DISTINCT d.id, d.kind, d.target_id FROM derived_artifacts d JOIN artifact_lineage l ON l.artifact_id = d.id WHERE l.source_id IN (${linMarks})`,
+          sourceKeysToPurge,
+        );
+        this.run(`DELETE FROM artifact_lineage WHERE source_id IN (${linMarks})`, sourceKeysToPurge);
+        for (const art of arts) {
+          const kind = String(art.kind);
+          const targetId = String(art.target_id);
+          if (kind === "mem_scene") {
+            affectedSceneIds.add(targetId);
+          } else if (kind === "working_packet") {
+            this.run("DELETE FROM working_packets WHERE id = ?", [targetId]);
+            this.run("DELETE FROM derived_artifacts WHERE id = ?", [String(art.id)]);
+          } else if (kind === "episodic_event") {
+            this.run("DELETE FROM derived_artifacts WHERE id = ?", [String(art.id)]);
+          }
+        }
+      }
+
+      const needleList = [...erasedNeedles];
+      const containsErasedNeedle = (val: string): boolean => {
+        const low = val.toLowerCase();
+        return needleList.some((nd) => low.includes(nd));
+      };
+
+      for (const sceneId of affectedSceneIds) {
+        const survivingEventSummaries = this.all(
+          "SELECT e.summary FROM scene_members sm JOIN episodic_events e ON e.id = sm.member_id WHERE sm.scene_id = ? AND sm.member_kind = 'episodic_event' ORDER BY e.occurred_at ASC",
+          [sceneId],
+        )
+          .map((r) => String(r.summary))
+          .filter((s) => s.trim().length > 0 && !containsErasedNeedle(s));
+        const survivingItemTexts = this.all(
+          "SELECT i.text FROM scene_members sm JOIN memory_items i ON i.id = sm.member_id WHERE sm.scene_id = ? AND sm.member_kind = 'memory_item' AND i.status != 'deleted' ORDER BY i.observed_at ASC",
+          [sceneId],
+        )
+          .map((r) => String(r.text))
+          .filter((s) => s.trim().length > 0 && !containsErasedNeedle(s));
+        const combined = [...survivingEventSummaries, ...survivingItemTexts];
+        if (combined.length > 0) {
+          const nextTitle = (combined[0] ?? "Session episode").slice(0, 80);
+          const nextSummary = combined.slice(0, 5).map((s) => s.slice(0, 120)).join(" | ").slice(0, 800);
+          this.run("UPDATE mem_scenes SET title = ?, summary = ?, updated_at = ? WHERE id = ?", [nextTitle, nextSummary, this.now(), sceneId]);
+        } else {
+          this.run("DELETE FROM mem_scenes WHERE id = ?", [sceneId]);
+          this.run("DELETE FROM derived_artifacts WHERE kind = 'mem_scene' AND target_id = ?", [sceneId]);
+        }
+      }
+
+      const wpIds = new Set<string>();
+      const sceneDelIds = new Set<string>();
+      for (const needle of needleList) {
+        const pat = `%${escapeLike(needle)}%`;
+        for (const r of this.all("SELECT id FROM working_packets WHERE LOWER(packet_json) LIKE ? ESCAPE '\\'", [pat])) {
+          wpIds.add(String(r.id));
+        }
+        for (const r of this.all("SELECT id FROM mem_scenes WHERE LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\'", [pat, pat])) {
+          sceneDelIds.add(String(r.id));
+        }
+      }
+      for (const itemId of list) {
+        for (const r of this.all("SELECT id FROM working_packets WHERE source_item_ids LIKE ? ESCAPE '\\'", [`%${escapeLike(`"${itemId}"`)}%`])) {
+          wpIds.add(String(r.id));
+        }
+      }
+      if (wpIds.size > 0) {
+        const ids = [...wpIds];
+        this.run(`DELETE FROM working_packets WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+      }
+      if (sceneDelIds.size > 0) {
+        const ids = [...sceneDelIds];
+        const sm = ids.map(() => "?").join(",");
+        this.run(`DELETE FROM mem_scenes WHERE id IN (${sm})`, ids);
+        this.run(`DELETE FROM derived_artifacts WHERE kind = 'mem_scene' AND target_id IN (${sm})`, ids);
+      }
+
+      const obsDelIds = new Set<string>();
+      const affectedBlocks = new Set<string>();
+      for (const r of this.all(`SELECT id, block_key FROM user_model_observations WHERE source_item_id IN (${marks})`, list)) {
+        obsDelIds.add(String(r.id));
+        affectedBlocks.add(String(r.block_key));
+      }
+      for (const needle of needleList) {
+        const pat = `%${escapeLike(needle)}%`;
+        for (const r of this.all("SELECT id, block_key FROM user_model_observations WHERE LOWER(claim_text) LIKE ? ESCAPE '\\'", [pat])) {
+          obsDelIds.add(String(r.id));
+          affectedBlocks.add(String(r.block_key));
+        }
+        for (const r of this.all("SELECT block_key FROM user_model_blocks WHERE LOWER(content) LIKE ? ESCAPE '\\'", [pat])) {
+          affectedBlocks.add(String(r.block_key));
+        }
+      }
+      if (obsDelIds.size > 0) {
+        const ids = [...obsDelIds];
+        this.run(`DELETE FROM user_model_observations WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+      }
+      for (const bk of affectedBlocks) {
+        const res = recomputeUserModelBlock(this, bk, this.now(), { forceErase: true });
+        if (res.observationCount === 0 || !res.promoted) {
+          this.run("DELETE FROM user_model_blocks WHERE block_key = ? AND observation_count = 0", [bk]);
+          if (res.observationCount === 0) {
+            this.run("DELETE FROM derived_artifacts WHERE kind = 'user_model_block' AND target_id = ?", [bk]);
+          }
+        }
+      }
+
+      if (ver >= 9) {
+        const proDelIds = new Set<string>(
+          this.all(`SELECT id FROM pro_events WHERE source_item_id IN (${marks})`, list).map((r) => String(r.id)),
+        );
+        const briefDelIds = new Set<string>();
+        const skillDelIds = new Set<string>();
+        for (const itemId of list) {
+          const itemPat = `%${escapeLike(`"${itemId}"`)}%`;
+          for (const r of this.all("SELECT id FROM pulse_briefings WHERE source_item_ids LIKE ? ESCAPE '\\'", [itemPat])) {
+            briefDelIds.add(String(r.id));
+          }
+          for (const r of this.all("SELECT id FROM procedural_skills WHERE source_item_ids LIKE ? ESCAPE '\\'", [itemPat])) {
+            skillDelIds.add(String(r.id));
+          }
+        }
+        for (const needle of needleList) {
+          const pat = `%${escapeLike(needle)}%`;
+          for (const r of this.all("SELECT id FROM pro_events WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(detail) LIKE ? ESCAPE '\\'", [pat, pat])) {
+            proDelIds.add(String(r.id));
+          }
+          for (const r of this.all("SELECT id FROM pulse_briefings WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(body) LIKE ? ESCAPE '\\'", [pat, pat])) {
+            briefDelIds.add(String(r.id));
+          }
+          for (const r of this.all("SELECT id FROM procedural_skills WHERE LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(steps_json) LIKE ? ESCAPE '\\' OR LOWER(trigger_pattern) LIKE ? ESCAPE '\\'", [pat, pat, pat])) {
+            skillDelIds.add(String(r.id));
+          }
+        }
+        if (proDelIds.size > 0) {
+          const ids = [...proDelIds];
+          this.run(`DELETE FROM pro_events WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+        }
+        if (briefDelIds.size > 0) {
+          const ids = [...briefDelIds];
+          this.run(`DELETE FROM pulse_briefings WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+        }
+        if (skillDelIds.size > 0) {
+          const ids = [...skillDelIds];
+          this.run(`DELETE FROM procedural_skills WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
+        }
+      }
+    }
+
     this.run(`DELETE FROM memory_evidence WHERE item_id IN (${marks})`, list);
     this.run(`DELETE FROM memory_revisions WHERE item_id IN (${marks})`, list);
     this.run(`DELETE FROM memory_links WHERE from_id IN (${marks}) OR to_id IN (${marks})`, [...list, ...list]);
@@ -1432,21 +1786,82 @@ export class MemoryStore {
       if (open === 0) this.run("UPDATE memory_items SET status = 'active', rev = rev + 1 WHERE id = ? AND status = 'contested'", [other]);
     }
     // Pending corrections that pointed at an erased memory lose that option; one left with none is just a statement.
-    if (this.fts) this.run("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
+    if (this.fts) {
+      this.run("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
+      if (ver >= 8) this.run("INSERT INTO episodic_fts (episodic_fts) VALUES ('optimize')");
+    }
     return list;
   }
 
+  /**
+   * Exact 23-table leaf-to-root `WIPE_TABLES` order under `PRAGMA foreign_keys = ON`.
+   * Retains `ingest_cursors` and advances cursors to head so historical turns are never re-ingested after a wipe.
+   */
+  static readonly WIPE_TABLES = [
+    "consolidation_queue",
+    "pulse_briefings",
+    "pro_events",
+    "artifact_lineage",
+    "derived_artifacts",
+    "working_packets",
+    "user_model_observations",
+    "user_model_blocks",
+    "procedural_skills",
+    "scene_members",
+    "mem_scenes",
+    "memory_mentions",
+    "memory_edges",
+    "memory_vectors",
+    "memory_evidence",
+    "memory_revisions",
+    "memory_links",
+    "memory_nodes",
+    "episodic_events",
+    "memory_summaries",
+    "memory_sources",
+    "memory_tombstones",
+    "memory_items",
+  ] as const;
+
   /** Forgets everything the assistant remembers, and refuses anything said before now when it is read again. The profile and goals stay. */
-  wipe(): number {
+  wipe(opts?: { includeConversations?: boolean }): number {
     const count = this.write(() => {
       const n = Number(this.get("SELECT COUNT(*) AS n FROM memory_items WHERE status != 'deleted'")?.n ?? 0);
-      for (const table of ["memory_vectors", "memory_evidence", "memory_revisions", "memory_links", "memory_sources", "memory_summaries", "memory_tombstones", "memory_items"]) this.run(`DELETE FROM ${table}`);
+      const existingTables = new Set(
+        this.all("SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => String(r.name)),
+      );
+      for (const table of MemoryStore.WIPE_TABLES) {
+        if (existingTables.has(table)) {
+          this.run(`DELETE FROM ${table}`);
+        }
+      }
+      if (opts?.includeConversations) {
+        if (existingTables.has("utterances")) this.run("DELETE FROM utterances");
+        if (existingTables.has("conversations")) this.run("DELETE FROM conversations");
+      }
       this.run("DELETE FROM assistant_meta WHERE key LIKE 'recent:%' OR key LIKE 'last:%'");
       if (this.fts) {
         this.run("DELETE FROM memory_fts");
         this.run("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
+        if (existingTables.has("episodic_fts")) {
+          this.run("DELETE FROM episodic_fts");
+          this.run("INSERT INTO episodic_fts (episodic_fts) VALUES ('optimize')");
+        }
       }
-      this.setMeta("wipe_before", String(this.now()));
+      const now = this.now();
+      this.setMeta("wipe_before", String(now));
+      if (existingTables.has("ingest_cursors")) {
+        const maxUtt = Number(this.get("SELECT COALESCE(MAX(id), 0) AS m FROM utterances")?.m ?? 0);
+        const maxTask = Number(this.get("SELECT COALESCE(MAX(rowid), 0) AS m FROM tasks")?.m ?? 0);
+        this.run(
+          "INSERT INTO ingest_cursors (stream, last_rowid, last_ts, updated_at) VALUES ('assistant:utterances', ?, ?, ?) ON CONFLICT(stream) DO UPDATE SET last_rowid = excluded.last_rowid, last_ts = excluded.last_ts, updated_at = excluded.updated_at",
+          [maxUtt, now, now],
+        );
+        this.run(
+          "INSERT INTO ingest_cursors (stream, last_rowid, last_ts, updated_at) VALUES ('assistant:tasks', ?, ?, ?) ON CONFLICT(stream) DO UPDATE SET last_rowid = excluded.last_rowid, last_ts = excluded.last_ts, updated_at = excluded.updated_at",
+          [maxTask, now, now],
+        );
+      }
       this.audit("wipe", null, "user", `${n} memories`);
       this.bump();
       return n;
@@ -1467,50 +1882,104 @@ export class MemoryStore {
 
   // ------------------------------------------------------------------------------------------------ retrieval
 
-  private textSearch(words: readonly string[], keys: readonly string[] | null, history: boolean, limit: number): { id: string; rank: number }[] {
+  private ftsMatchClauses(words: readonly string[]): { andMatch: string | null; orMatch: string | null } {
+    const groups: string[] = [];
+    const allClauses: string[] = [];
+    const seenAll = new Set<string>();
+    const addAll = (c: string): void => {
+      if (!seenAll.has(c)) {
+        seenAll.add(c);
+        allClauses.push(c);
+      }
+    };
+    for (const w of words) {
+      const clean = w.replace(/"/g, "");
+      if (!clean) continue;
+      const wordAlts: string[] = [`"${clean}"`];
+      addAll(`"${clean}"`);
+      if (/^[a-z0-9]+$/.test(clean)) {
+        const s = stem(clean);
+        if (s !== clean && s.length >= 3) {
+          wordAlts.push(`${s}*`);
+          addAll(`${s}*`);
+        }
+        if (clean.length >= 4) {
+          wordAlts.push(`${clean}*`);
+          addAll(`${clean}*`);
+        }
+        if (s.endsWith("ment") && s.length >= 8) {
+          const alt = `${s.slice(0, -4)}*`;
+          wordAlts.push(alt);
+          addAll(alt);
+        }
+        if ((s.endsWith("cao") || s.endsWith("cion")) && s.length >= 7) {
+          const alt = `${s.slice(0, s.endsWith("cion") ? -4 : -3)}*`;
+          wordAlts.push(alt);
+          addAll(alt);
+        }
+      }
+      groups.push(wordAlts.length === 1 ? wordAlts[0]! : `(${wordAlts.join(" OR ")})`);
+    }
+    return {
+      andMatch: groups.length >= 2 ? groups.join(" AND ") : null,
+      orMatch: allClauses.length > 0 ? allClauses.join(" OR ") : null,
+    };
+  }
+
+  private textSearch(words: readonly string[], keys: readonly string[] | null, history: boolean, limit: number): { id: string; rank: number; item?: MemoryItem }[] {
     if (words.length === 0) return [];
     const scopeSql = keys ? ` AND (i.scope_kind || ':' || i.scope_key) IN (${keys.map(() => "?").join(",")})` : "";
     const scopeParams = keys ?? [];
     const statusSql = history ? "i.status != 'deleted'" : "i.status NOT IN ('deleted','superseded')";
     if (this.fts) {
-      const clauses: string[] = [];
-      const seenClauses = new Set<string>();
-      const pushClause = (c: string): void => {
-        if (!seenClauses.has(c)) {
-          seenClauses.add(c);
-          clauses.push(c);
-        }
-      };
-      for (const w of words) {
-        const clean = w.replace(/"/g, "");
-        if (!clean) continue;
-        pushClause(`"${clean}"`);
-        if (/^[a-z0-9]+$/.test(clean)) {
-          const s = stem(clean);
-          if (s !== clean && s.length >= 3) pushClause(`${s}*`);
-          if (clean.length >= 4) pushClause(`${clean}*`);
-          if (s.endsWith("ment") && s.length >= 8) pushClause(`${s.slice(0, -4)}*`);
-          if ((s.endsWith("cao") || s.endsWith("cion")) && s.length >= 7) {
-            pushClause(`${s.slice(0, s.endsWith("cion") ? -4 : -3)}*`);
-          }
+      const { andMatch, orMatch } = this.ftsMatchClauses(words);
+      if (!orMatch) return [];
+      const sql = `SELECT i.*, bm25(memory_fts) AS fts_rank FROM memory_fts JOIN memory_items i ON i.rowid = memory_fts.rowid WHERE memory_fts MATCH ? AND +i.assistant_id = ? AND ${statusSql}${scopeSql} ORDER BY fts_rank LIMIT ${limit}`;
+      const seen = new Map<string, { id: string; rank: number; item: MemoryItem }>();
+      if (andMatch) {
+        for (const r of this.all(sql, [andMatch, ASSISTANT_ID, ...scopeParams])) {
+          const item = toItem(r);
+          seen.set(item.id, { id: item.id, rank: Number(r.fts_rank), item });
         }
       }
-      if (clauses.length === 0) return [];
-      const match = clauses.join(" OR ");
-      const rows = this.all(`SELECT i.id AS id, bm25(memory_fts) AS rank FROM memory_fts JOIN memory_items i ON i.id = memory_fts.ref WHERE memory_fts MATCH ? AND i.assistant_id = ? AND ${statusSql}${scopeSql} ORDER BY rank LIMIT ${limit}`, [match, ASSISTANT_ID, ...scopeParams]);
-      return rows.map((r) => ({ id: String(r.id), rank: Number(r.rank) }));
+      if (seen.size < Math.min(limit, 16)) {
+        for (const r of this.all(sql, [orMatch, ASSISTANT_ID, ...scopeParams])) {
+          const item = toItem(r);
+          if (!seen.has(item.id)) seen.set(item.id, { id: item.id, rank: Number(r.fts_rank), item });
+          if (seen.size >= limit) break;
+        }
+      }
+      return [...seen.values()];
     }
     // No full text index: every visible note is scored by the words it shares with the question.
-    const rows = this.all(`SELECT i.id AS id, i.text AS text FROM memory_items i WHERE i.assistant_id = ? AND ${statusSql}${scopeSql} LIMIT 5000`, [ASSISTANT_ID, ...scopeParams]);
+    const rows = this.all(`SELECT i.* FROM memory_items i WHERE i.assistant_id = ? AND ${statusSql}${scopeSql} LIMIT 5000`, [ASSISTANT_ID, ...scopeParams]);
     const q = new Set(words);
-    const scored: { id: string; rank: number }[] = [];
+    const scored: { id: string; rank: number; item: MemoryItem }[] = [];
     for (const r of rows) {
-      const t = tokenSet(String(r.text));
+      const item = toItem(r);
+      const t = itemTokenSet(item);
       let both = 0;
       for (const w of q) if (t.has(w) || [...t].some((x) => x.startsWith(w) || w.startsWith(x))) both += 1;
-      if (both > 0) scored.push({ id: String(r.id), rank: -both });
+      if (both > 0) scored.push({ id: item.id, rank: -both, item });
     }
     return scored.sort((a, b) => a.rank - b.rank).slice(0, limit);
+  }
+
+  private alwaysItemsFor(keys: readonly string[], includeSuperseded: boolean): MemoryItem[] {
+    if (keys.length === 0) return [];
+    const cacheKey = `${this.epoch()}|${this.alwaysStamp}|${includeSuperseded ? 1 : 0}|${keys.join("\u0000")}`;
+    const hit = this.alwaysMemo.get(cacheKey);
+    if (hit) return hit;
+    const keySql = keys.map(() => "?").join(",");
+    const statuses = includeSuperseded ? "'active','contested','superseded'" : "'active','contested'";
+    const rows = this.all(
+      `SELECT * FROM memory_items WHERE assistant_id = ? AND status IN (${statuses}) AND (scope_kind || ':' || scope_key) IN (${keySql}) AND (pinned = 1 OR kind = 'constraint' OR kind = 'working' OR (kind = 'commitment' AND commitment = 'open')) ORDER BY pinned DESC, updated_at DESC LIMIT 128`,
+      [ASSISTANT_ID, ...keys],
+    );
+    const items = rows.map(toItem);
+    if (this.alwaysMemo.size >= 32) this.alwaysMemo.delete(this.alwaysMemo.keys().next().value as string);
+    this.alwaysMemo.set(cacheKey, items);
+    return items;
   }
 
   private hitsFor(query: RetrievalQuery): Hit[] {
@@ -1526,11 +1995,13 @@ export class MemoryStore {
     const found = this.textSearch(queryWords(query.text), keys, query.history === true || query.asOf !== undefined, 60);
     const maxAbs = found.reduce((m, f) => Math.max(m, Math.abs(f.rank)), 0);
     for (const f of found) {
-      const item = this.getItem(f.id);
+      const item = f.item ?? this.getItem(f.id);
       if (!item) continue;
-      const cover = containment(q, tokenSet(item.text));
-      const shared = [...q].filter((w) => tokenSet(item.text).has(w)).length;
-      const namesIt = item.identifiers.some((idn) => lowerQuery.includes(idn.toLowerCase()));
+      const itoks = itemTokenSet(item);
+      const cover = containment(q, itoks);
+      let shared = 0;
+      for (const w of q) if (itoks.has(w)) shared += 1;
+      const namesIt = item.identifiers.length > 0 && item.identifiers.some((idn) => lowerQuery.includes(idn.toLowerCase()));
       // A single common word is not a match: a note needs a third of the question's words, two words, or an identifier.
       if (!(cover >= 0.34 || shared >= 2 || namesIt)) continue;
       const rel = maxAbs > 0 ? Math.abs(f.rank) / maxAbs : 1;
@@ -1538,15 +2009,8 @@ export class MemoryStore {
     }
 
     // Always on: what the user pinned, their standing rules, what they owe, and the working notes of this thread.
-    const keySql = keys.map(() => "?").join(",");
-    // A question about a past moment also sees the rules that were replaced since: it is what held then.
-    const statuses = query.asOf !== undefined ? "'active','contested','superseded'" : "'active','contested'";
-    const always = this.all(
-      `SELECT * FROM memory_items WHERE assistant_id = ? AND status IN (${statuses}) AND (scope_kind || ':' || scope_key) IN (${keySql}) AND (pinned = 1 OR kind = 'constraint' OR kind = 'working' OR (kind = 'commitment' AND commitment = 'open')) LIMIT 400`,
-      [ASSISTANT_ID, ...keys],
-    );
-    for (const row of always) add(toItem(row), 0);
-    return [...byId.values()];
+    for (const item of this.alwaysItemsFor(keys, query.asOf !== undefined)) add(item, 0);
+    return graphExpandHits(this, [...byId.values()], query, toItem);
   }
 
   /** What the assistant knows that bears on this question, as the block that is added to the turn. */
@@ -1562,6 +2026,7 @@ export class MemoryStore {
   retrieveWith(input: RetrieveInput, tweak?: (hits: Hit[], query: RetrievalQuery) => Hit[]): AssembledContext & { epoch: number } {
     const profile = this.getProfile();
     const now = input.now ?? this.now();
+    const limit = input.limit ?? 40;
     const query: RetrievalQuery = {
       text: input.text,
       scopes: visibleScopes({ ...(input.account ? { account: input.account } : {}), ...(input.project ? { project: input.project } : {}), ...(input.thread ? { thread: input.thread } : {}) }),
@@ -1569,13 +2034,24 @@ export class MemoryStore {
       budgetTokens: input.budgetTokens ?? profile.contextBudgetTokens,
       ...(input.history ? { history: true } : {}),
       ...(input.asOf !== undefined ? { asOf: input.asOf } : {}),
-      ...(input.limit ? { limit: input.limit } : {}),
+      limit,
     };
     const base = this.hitsFor(query);
-    const ranked = rankMemories(query, tweak ? tweak(base, query) : base).slice(0, input.limit ?? 40);
+    const ranked = rankMemories(query, tweak ? tweak(base, query) : base).slice(0, limit);
     const evidence = WHY.test(input.text) ? this.evidenceFor(ranked.slice(0, 6).map((r) => r.item.id)) : undefined;
     const summaries = query.history || query.asOf !== undefined ? this.summariesFor(query) : [];
-    const out = assembleContext({ profile, goals: this.activeGoals(), ranked, query, asksMemory: asksAboutMemory(input.text) || asksForEverything(input.text), broad: asksForEverything(input.text), ...(evidence ? { evidence } : {}), ...(summaries.length > 0 ? { summaries } : {}) });
+    const userModelLines = projectUserModelSlice(this, query.budgetTokens);
+    const out = assembleContext({
+      profile,
+      goals: this.activeGoals(),
+      ranked,
+      query,
+      asksMemory: asksAboutMemory(input.text) || asksForEverything(input.text),
+      broad: asksForEverything(input.text),
+      ...(evidence ? { evidence } : {}),
+      ...(summaries.length > 0 ? { summaries } : {}),
+      ...(userModelLines.length > 0 ? { userModelLines } : {}),
+    });
     return { ...out, epoch: this.epoch() };
   }
 
@@ -1674,15 +2150,36 @@ export class MemoryStore {
       const d = this.detail(String(r.id));
       return { ...d.item, revisions: d.revisions, sources: d.sources, lineage: d.lineage };
     });
+    const ver = schemaVersion(this.db);
+    const userModelBlocks = ver >= 8 ? listUserModelBlocks(this) : [];
+    const episodicEvents = ver >= 8 ? this.all("SELECT * FROM episodic_events ORDER BY occurred_at, id") : [];
+    const memScenes = ver >= 8 ? this.all("SELECT * FROM mem_scenes ORDER BY started_at, id") : [];
+    const memoryNodes = ver >= 8 ? this.all("SELECT * FROM memory_nodes WHERE assistant_id = ? ORDER BY first_seen_at, id", [ASSISTANT_ID]) : [];
+    const memoryEdges = ver >= 8 ? this.all("SELECT * FROM memory_edges WHERE assistant_id = ? ORDER BY created_at, id", [ASSISTANT_ID]) : [];
+    const proceduralSkills = ver >= 9 ? this.all("SELECT * FROM procedural_skills WHERE status != 'deleted' ORDER BY created_at, id") : [];
+    const hasConversations = Boolean(this.get("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'conversations'"));
+    const conversations = hasConversations
+      ? this.all("SELECT * FROM conversations ORDER BY updated_at DESC, id").map((c) => ({
+          ...c,
+          utterances: this.all("SELECT * FROM utterances WHERE conversation_id = ? ORDER BY turn ASC, id ASC", [String(c.id)]),
+        }))
+      : [];
     return {
       format: "ancilla.assistant.export",
       version: 1,
       exportedAt: new Date(this.now()).toISOString(),
-      schemaVersion: schemaVersion(this.db),
+      schemaVersion: ver,
       profile: this.getProfile(),
       goals: this.listGoals(),
       avatars: this.allAvatars(),
       items,
+      conversations,
+      userModelBlocks,
+      episodicEvents,
+      memScenes,
+      memoryNodes,
+      memoryEdges,
+      proceduralSkills,
       notes: ["Memories that were forgotten are not included, and the fingerprints kept to stop them coming back are not exported."],
     };
   }

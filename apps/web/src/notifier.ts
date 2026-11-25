@@ -71,8 +71,39 @@ function createDesktopNotificationProvider(): Notifier {
       }
     },
     // Post desktop notification
-    async show({ title, body }: { title: string; body?: string }) {
-      deliverTauriNotification({ title, body });
+    async show({ title, body, tag, onClick }) {
+      deliverTauriNotification({ title, body, ...(tag ? { group: tag } : {}) });
+      if (onClick && typeof window !== "undefined") {
+        const winAny = window as unknown as {
+          __ancillaPendingNotifFocus?: (() => void) | null;
+          __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> };
+        };
+        if (winAny.__ancillaPendingNotifFocus) {
+          window.removeEventListener("focus", winAny.__ancillaPendingNotifFocus);
+          winAny.__ancillaPendingNotifFocus = null;
+        }
+        const wasBackground = typeof document !== "undefined" ? document.visibilityState !== "visible" || !document.hasFocus() : true;
+        if (wasBackground) {
+          const handleFocus = () => {
+            window.removeEventListener("focus", handleFocus);
+            if (winAny.__ancillaPendingNotifFocus === handleFocus) {
+              winAny.__ancillaPendingNotifFocus = null;
+            }
+            if (winAny.__TAURI_INTERNALS__?.invoke) {
+              void winAny.__TAURI_INTERNALS__.invoke("open_main_workspace").catch(() => undefined);
+            }
+            onClick();
+          };
+          winAny.__ancillaPendingNotifFocus = handleFocus;
+          window.addEventListener("focus", handleFocus, { once: true });
+          window.setTimeout(() => {
+            window.removeEventListener("focus", handleFocus);
+            if (winAny.__ancillaPendingNotifFocus === handleFocus) {
+              winAny.__ancillaPendingNotifFocus = null;
+            }
+          }, 15_000);
+        }
+      }
     },
   };
   // Return adapter instance

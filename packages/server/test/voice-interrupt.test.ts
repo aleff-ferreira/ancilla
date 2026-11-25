@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEFAULT_INTERRUPT_CONFIG, EchoModel, InterruptJudge, PlayoutLevels, isPolarityAnswer, isPureStop, type InterruptCommand, type InterruptDeps } from "../src/voice/interrupt.js";
+import {
+  DEFAULT_INTERRUPT_CONFIG,
+  EchoModel,
+  InterruptJudge,
+  PlayoutLevels,
+  isPolarityAnswer,
+  isPureStop,
+  matchTrilingualStop,
+  type InterruptCommand,
+  type InterruptDeps,
+} from "../src/voice/interrupt.js";
 import { DEFAULT_TURN_CONFIG, TurnTaker, type TurnEvent } from "../src/voice/turn.js";
 
 const FRAME = DEFAULT_INTERRUPT_CONFIG.frameMs;
@@ -348,16 +358,54 @@ describe("sound over the assistant's voice", () => {
 });
 
 describe("a stop that asks for nothing to answer", () => {
-  it("is a stop word and no more, in English and Portuguese", () => {
-    for (const said of ["Stop.", "Stop it.", "Wait.", "Hold on a second.", "Okay, stop.", "That's enough.", "Pare.", "Já chega.", "Pare de falar", "Espera aí", "Chega"]) {
+  it("is a stop word and no more, in English, Portuguese, and Spanish", () => {
+    for (const said of [
+      "Stop.",
+      "Stop it.",
+      "Wait.",
+      "Hold on a second.",
+      "Hang on.",
+      "Cancel that.",
+      "Okay, stop.",
+      "That's enough.",
+      "Pare.",
+      "Já chega.",
+      "Pare de falar",
+      "Espera aí",
+      "Chega",
+      "Só um segundo.",
+      "Deixa pra lá.",
+      "Alto.",
+      "Detente.",
+      "Olvídalo.",
+      "Un momento.",
+    ]) {
       assert.equal(isPureStop(said), true, said);
     }
   });
 
-  it("is not a correction, a question or an order that happens to begin with one", () => {
-    for (const said of ["Actually, call Marta.", "Wait, not Monday, Friday.", "Stop the music in the kitchen", "No, I meant Tuesday", "Espera, não a Ana, o Bruno", "Na verdade, quarta", "Hold on, what time is it", "Pare o servidor", "No", "Yeah"]) {
+  it("is not a correction, a loudness request, a question or an order that happens to share a word", () => {
+    for (const said of [
+      "Actually, call Marta.",
+      "Wait, not Monday, Friday.",
+      "Stop the music in the kitchen",
+      "No, I meant Tuesday",
+      "Espera, não a Ana, o Bruno",
+      "Na verdade, quarta",
+      "Hold on, what time is it",
+      "Pare o servidor",
+      "Fala mais alto",
+      "Habla más alto",
+      "Mais alto",
+      "No",
+      "Yeah",
+    ]) {
       assert.equal(isPureStop(said), false, said);
     }
+    for (const louder of ["Fala mais alto", "Habla más alto", "um pouco mais alto", "voz muito alta"]) {
+      assert.equal(matchTrilingualStop(louder).matched, false, louder);
+    }
+    assert.equal(matchTrilingualStop("Alto!").matched, true);
   });
 });
 

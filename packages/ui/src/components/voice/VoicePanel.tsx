@@ -3,9 +3,10 @@ import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { ProviderId, VoiceBrainSetting, VoiceConversationView, VoiceSettingsView, VoiceStatusView } from "../../types.js";
 import { Chip, Notice } from "../assistant/parts.js";
-import { ModelPick, Pick, Row, Section, buildProviderAccountOptions } from "../settings/SettingsPage.js";
+import { ModelPick, Pick, Row, Section, buildProviderAccountOptions } from "../settings/layout.js";
 import { Button, Toggle } from "../ui/primitives.js";
 import { ago } from "../assistant/api.js";
+import { startCall } from "./call.js";
 import { forgetVoiceStatus } from "./talk.js";
 
 /**
@@ -770,12 +771,27 @@ function Sound(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+interface UtteranceView {
+  id: number;
+  turn: number;
+  role: string;
+  source: string;
+  text: string;
+  heard?: string | null;
+  interrupted: boolean;
+  at: number;
+}
+
 function Conversations(props: { settings: VoiceSettingsView; save: (patch: Record<string, unknown>) => Promise<void>; changed: () => void }) {
   const controller = useController();
   const projects = useApp((s) => s.projects);
   const [list, setList] = useState<VoiceConversationView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rev, setRev] = useState(0);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [utterances, setUtterances] = useState<UtteranceView[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState("");
   useEffect(() => {
     if (typeof controller.voice !== "function") return;
     let cancelled = false;
@@ -787,9 +803,36 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
       cancelled = true;
     };
   }, [controller, rev]);
+  const toggleTranscript = async (id: string) => {
+    if (expandedId === id) {
+      setExpandedId(null);
+      setUtterances([]);
+      return;
+    }
+    try {
+      const out = await controller.voice<{ utterances: UtteranceView[] }>("GET", `/conversations/${encodeURIComponent(id)}`);
+      setExpandedId(id);
+      setUtterances(out.utterances ?? []);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  const saveRename = async (id: string) => {
+    try {
+      await controller.voice("PATCH", `/conversations/${encodeURIComponent(id)}`, { title: titleDraft.trim() });
+      setEditingId(null);
+      setRev((n) => n + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
   const remove = async (id: string) => {
     try {
       await controller.voice("DELETE", `/conversations/${encodeURIComponent(id)}`);
+      if (expandedId === id) {
+        setExpandedId(null);
+        setUtterances([]);
+      }
       setRev((n) => n + 1);
     } catch (e) {
       setError(errorMessage(e));
@@ -798,6 +841,8 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
   const removeAll = async () => {
     try {
       await controller.voice("DELETE", "/conversations?all=1");
+      setExpandedId(null);
+      setUtterances([]);
       setRev((n) => n + 1);
     } catch (e) {
       setError(errorMessage(e));
@@ -837,12 +882,64 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
       </Row>
       {error ? <Row label="Something went wrong" description={error} /> : null}
       {list && list.length === 0 ? <Row label="Nothing yet" description="Conversations appear here after your first call." /> : null}
-      {(list ?? []).slice(0, 8).map((c) => (
-        <Row key={c.id} label={c.title || "Untitled"} description={`${c.turns} ${c.turns === 1 ? "turn" : "turns"} · ${ago(c.updatedAt, now)}`}>
-          <Button size="sm" variant="ghost" onClick={() => void remove(c.id)}>
-            Delete
-          </Button>
-        </Row>
+      {(list ?? []).slice(0, 12).map((c) => (
+        <div key={c.id}>
+          <Row label={c.title || "Untitled"} description={`${c.turns} ${c.turns === 1 ? "turn" : "turns"} · ${ago(c.updatedAt, now)}`}>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {editingId === c.id ? (
+                <>
+                  <input
+                    type="text"
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void saveRename(c.id);
+                      if (e.key === "Escape") setEditingId(null);
+                    }}
+                    className="h-7 w-40 rounded bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                    aria-label="Conversation title"
+                  />
+                  <Button size="sm" variant="ghost" onClick={() => void saveRename(c.id)}>
+                    Save
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setEditingId(c.id);
+                    setTitleDraft(c.title || "");
+                  }}
+                >
+                  Rename
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" onClick={() => void toggleTranscript(c.id)}>
+                {expandedId === c.id ? "Hide" : "Transcript"}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => startCall(controller, { resume: c.id, project: c.project ?? undefined })}>
+                Resume
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => void remove(c.id)}>
+                Delete
+              </Button>
+            </div>
+          </Row>
+          {expandedId === c.id ? (
+            <div className="mx-3 mb-2 max-h-56 overflow-y-auto rounded-lg bg-sunken px-3 py-2 text-xs text-muted space-y-1.5">
+              {utterances.length === 0 ? (
+                <div>No turns recorded in this conversation.</div>
+              ) : (
+                utterances.map((u) => (
+                  <div key={u.id}>
+                    <span className="font-medium text-fg">{u.role === "user" ? "You" : "Assistant"}:</span> {u.text}
+                  </div>
+                ))
+              )}
+            </div>
+          ) : null}
+        </div>
       ))}
       {list && list.length > 0 ? (
         <Row label="Delete every conversation" description="This cannot be undone.">

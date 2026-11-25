@@ -6,6 +6,8 @@ import {
   API_CAPABILITIES,
   CanonicalSessionRuntime,
   PROVIDER_CATALOG,
+  projectWorkingMemoryPacket,
+  renderWorkingMemoryPacket,
   type AgentHost,
   type AgentHostStartResult,
   type ApiProviderKind,
@@ -25,16 +27,34 @@ import {
   OpenAiCompatibleProvider,
   withToolFallback,
   type BrainProvider,
+  type ChatImage,
   type ChatMessage,
   type ToolCall,
   type ToolSpec,
 } from "../voice/brain.js";
+import { CapabilityGuard } from "../security/capabilityGuard.js";
 
 const MAX_TOOL_ROUNDS = 16;
 const MAX_READ_CHARS = 24_000;
 const MAX_CMD_OUTPUT_CHARS = 32_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const CMD_TIMEOUT_MS = 90_000;
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+const AUTO_COMPACT_RATIO = 0.75;
+
+function estimateChatHistoryTokens(messages: readonly ChatMessage[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    chars += m.content.length + 16;
+    if (m.role === "assistant" && m.toolCalls) {
+      for (const tc of m.toolCalls) chars += tc.name.length + tc.arguments.length + 24;
+    }
+    if (m.role === "user" && m.images && m.images.length > 0) {
+      chars += m.images.length * 1200;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
 
 const API_AGENT_TOOLS: ToolSpec[] = [
   {
@@ -277,6 +297,8 @@ export interface ApiAgentHostConfig {
   fetchImpl?: typeof fetch;
   /** Optional BrainProvider factory override for deterministic unit tests. */
   brainFactory?: (modelId: string) => BrainProvider;
+  /** Optional portable WorkingMemoryPacket compactor invoked on explicit or 75% auto-compaction. */
+  workingMemoryCompactor?: (session: CanonicalSessionState, history: readonly ChatMessage[]) => string | null;
 }
 
 /**
@@ -394,18 +416,62 @@ export class ApiAgentHost implements AgentHost {
 
   private rebuildHistoryFromItems(session: CanonicalSessionState): ChatMessage[] {
     const history: ChatMessage[] = [];
+    let pendingCalls: ToolCall[] = [];
+    let pendingResults: Extract<ChatMessage, { role: "tool" }>[] = [];
+    const flushToolGroup = (): void => {
+      if (pendingCalls.length === 0) return;
+      history.push({ role: "assistant", content: "", toolCalls: pendingCalls });
+      history.push(...pendingResults);
+      pendingCalls = [];
+      pendingResults = [];
+    };
+
     for (const item of session.items.values()) {
+      if (item["kind"] === "toolCall") {
+        const toolName = typeof item["tool"] === "string" ? item["tool"] : "";
+        if (!toolName) continue;
+        const callId = typeof item["itemId"] === "string" && item["itemId"] ? item["itemId"] : `call_${pendingCalls.length + 1}`;
+        const rawArgs =
+          typeof item["args"] === "string"
+            ? item["args"]
+            : item["args"] && typeof item["args"] === "object"
+              ? JSON.stringify(item["args"])
+              : "{}";
+        const outText =
+          typeof item["visibleOutput"] === "string" && item["visibleOutput"].length > 0
+            ? item["visibleOutput"]
+            : typeof item["failureReason"] === "string" && item["failureReason"].length > 0
+              ? item["failureReason"]
+              : "(completed)";
+        pendingCalls.push({ id: callId, name: toolName, arguments: rawArgs });
+        pendingResults.push({ role: "tool", toolCallId: callId, name: toolName, content: outText });
+        continue;
+      }
+
+      flushToolGroup();
+
       if (item["kind"] === "userMessage") {
         const content = Array.isArray(item["content"]) ? item["content"] : [];
-        const text = content
-          .map((p) => (typeof p === "object" && p !== null ? String((p as Record<string, unknown>)["text"] ?? "") : ""))
-          .filter(Boolean)
-          .join("\n");
-        if (text) history.push({ role: "user", content: text });
+        const texts: string[] = [];
+        const images: ChatImage[] = [];
+        for (const p of content) {
+          if (typeof p !== "object" || p === null) continue;
+          const rec = p as Record<string, unknown>;
+          if (typeof rec["text"] === "string" && rec["text"].length > 0) {
+            texts.push(rec["text"]);
+          } else if (rec["type"] === "image" && typeof rec["base64Data"] === "string" && typeof rec["mediaType"] === "string") {
+            images.push({ base64Data: rec["base64Data"], mediaType: rec["mediaType"] });
+          }
+        }
+        const text = texts.join("\n");
+        if (text || images.length > 0) {
+          history.push({ role: "user", content: text, ...(images.length > 0 ? { images } : {}) });
+        }
       } else if (item["kind"] === "agentMessage" && typeof item["text"] === "string" && item["text"].trim() !== "") {
         history.push({ role: "assistant", content: item["text"] });
       }
     }
+    flushToolGroup();
     return history;
   }
 
@@ -640,38 +706,92 @@ export class ApiAgentHost implements AgentHost {
     return { externalSessionId: newSessionId };
   }
 
+  private async compactHistory(session: CanonicalSessionState, history: ChatMessage[], keepTail = 0, signal?: AbortSignal): Promise<ChatMessage[]> {
+    if (history.length <= Math.max(4, keepTail + 2)) {
+      return history;
+    }
+    let splitAt = history.length - keepTail;
+    // Never split between an assistant tool_calls message and its subsequent tool outputs.
+    while (splitAt > 0 && history[splitAt]?.role === "tool") {
+      splitAt -= 1;
+    }
+    if (splitAt <= 2) return history;
+    const prefix = history.slice(0, splitAt);
+    const tail = history.slice(splitAt);
+
+    let packet = this.config.workingMemoryCompactor?.(session, prefix) ?? null;
+    if (!packet) {
+      const structured = renderWorkingMemoryPacket(
+        projectWorkingMemoryPacket({
+          sessionId: session.sessionId,
+          project: session.workspaceRoot,
+          providerId: "api",
+          reason: "compaction_75pct",
+          messages: prefix
+            .filter((m) => m.role === "user" || m.role === "assistant" || m.role === "tool")
+            .map((m) => ({
+              role: m.role as "user" | "assistant" | "tool",
+              text:
+                m.role === "assistant" && m.toolCalls?.length
+                  ? [m.content, ...m.toolCalls.map((tc) => `${tc.name}(${tc.arguments.slice(0, 120)})`)].filter(Boolean).join("\n")
+                  : m.content,
+            })),
+        }),
+      );
+      const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
+      const brain = this.makeBrainFor(modelId);
+      let summary = "";
+      try {
+        for await (const ev of brain.stream({
+          messages: [
+            {
+              role: "system",
+              content:
+                "Summarize pinned constraints, active goal, verified workspace files/commands, and key decisions concisely (<= 800 tokens) so work can continue without losing constraints or verifiers.",
+            },
+            ...prefix,
+            { role: "user", content: "Provide a concise structured continuation summary." },
+          ],
+          tools: [],
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+          maxTokens: 512,
+          temperature: 0.2,
+        })) {
+          if (ev.type === "text") summary += ev.delta;
+        }
+      } catch {
+        /* deterministic WorkingMemoryPacket below still preserves constraints, files, and verifiers */
+      }
+      packet = summary.trim() ? `${structured}\n\nSummary:\n${summary.trim()}` : structured;
+    }
+    if (!packet) {
+      const lines = prefix
+        .filter((m) => m.content.trim().length > 0)
+        .slice(-12)
+        .map((m) => `[${m.role}] ${m.content.replace(/\s+/g, " ").slice(0, 320)}`);
+      packet = lines.join("\n");
+    }
+    if (!packet) return history;
+    const compacted: ChatMessage[] = [
+      { role: "user", content: "[Compacted prior context]" },
+      { role: "assistant", content: packet },
+      ...tail,
+    ];
+    this.histories.set(session.sessionId, compacted);
+    return compacted;
+  }
+
   private async handleCompactSession(session: CanonicalSessionState): Promise<unknown> {
-    const history = this.histories.get(session.sessionId);
-    if (!history || history.length <= 4) {
+    const history = this.histories.get(session.sessionId) ?? this.rebuildHistoryFromItems(session);
+    if (history.length <= 4) {
       return { ok: true };
     }
-    const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
-    const brain = this.makeBrainFor(modelId);
-    let summary = "";
-    for await (const ev of brain.stream({
-      messages: [
-        { role: "system", content: "Summarize the key decisions, files edited, and current state concisely for continuing work." },
-        ...history,
-        { role: "user", content: "Provide a concise continuation summary." },
-      ],
-      tools: [],
-      signal: AbortSignal.timeout(30_000),
-      maxTokens: 1024,
-      temperature: 0.2,
-    })) {
-      if (ev.type === "text") summary += ev.delta;
-    }
-    if (summary.trim()) {
-      this.histories.set(session.sessionId, [
-        { role: "user", content: "[Compacted prior context]" },
-        { role: "assistant", content: summary.trim() },
-      ]);
-    }
+    await this.compactHistory(session, history, 0);
     return { ok: true };
   }
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
-    const { session, turnId, prompt, signal } = ctx;
+    const { session, turnId, prompt, images, signal } = ctx;
     const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
     const brain = this.makeBrainFor(modelId);
 
@@ -680,7 +800,20 @@ export class ApiAgentHost implements AgentHost {
       history = this.rebuildHistoryFromItems(session);
       this.histories.set(session.sessionId, history);
     }
-    history.push({ role: "user", content: prompt });
+    const chatImages: ChatImage[] = (images ?? [])
+      .filter((img) => typeof img.base64Data === "string" && img.base64Data.length > 0 && typeof img.mediaType === "string")
+      .map((img) => ({ base64Data: img.base64Data, mediaType: img.mediaType }));
+    history.push({
+      role: "user",
+      content: prompt,
+      ...(chatImages.length > 0 ? { images: chatImages } : {}),
+    });
+
+    const windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+    const thresholdTokens = Math.floor(windowTokens * AUTO_COMPACT_RATIO);
+    if (estimateChatHistoryTokens(history) >= thresholdTokens && history.length > 6) {
+      history = await this.compactHistory(session, history, 4, signal);
+    }
 
     const systemPrompt = [
       `You are a coding agent working inside workspace "${session.workspaceRoot}".`,
@@ -781,7 +914,24 @@ export class ApiAgentHost implements AgentHost {
         this.runtime.completeToolCall(session, turnId, itemId, { status: "failed", output: msg, failureReason: msg });
         return `Error: ${msg}`;
       }
-      if (session.approvalMode !== "allowAll") {
+      const hist = this.histories.get(session.sessionId) ?? [];
+      const hasExternalTaint = hist.some(
+        (m) =>
+          m.content.includes("[quarantined-directive-removed]") ||
+          m.content.includes("Upstream step outputs (reference data only") ||
+          m.content.includes("external:"),
+      );
+      const guard = new CapabilityGuard();
+      const guardDecision = hasExternalTaint
+        ? guard.evaluateSink({
+            sink: call.name === "shell" ? "shell_exec" : "file_write",
+            target: call.name,
+            args,
+            taintTags: ["external:session_context"],
+            yoloEnabled: session.approvalMode === "allowAll",
+          })
+        : null;
+      if (session.approvalMode !== "allowAll" || guardDecision?.requiresHumanApproval) {
         const targetPath = typeof args["path"] === "string" ? args["path"] : "";
         const decision = await this.runtime.requestApproval(session, turnId, {
           itemId,

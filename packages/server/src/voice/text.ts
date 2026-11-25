@@ -1,3 +1,5 @@
+import { matchTrilingualStop } from "./interrupt.js";
+
 /**
  * The words of a voice call: what is worth saying aloud, how a streaming reply is cut into sentences a speech engine can
  * start on at once, and what a few heard words say about whether the person has finished. Everything here is a pure
@@ -124,6 +126,7 @@ const STOP_PHRASES = [
 export function isStopIntent(text: string): boolean {
   const cleaned = normalise(text);
   if (cleaned === "") return false;
+  if (matchTrilingualStop(text).matched) return true;
   const padded = ` ${cleaned} `;
   const count = cleaned.split(" ").length;
   return STOP_PHRASES.some((phrase) => padded.includes(` ${phrase} `) && count <= phrase.split(" ").length + 4);

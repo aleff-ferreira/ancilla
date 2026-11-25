@@ -313,6 +313,102 @@ describe("a pause that cannot outlive what caused it", () => {
     await rig.client.quiet(lease + 200);
     assert.ok(rig.client.pauseLog.length >= at);
   });
+
+  it("ignores stale worker flush acknowledgements across rapid overlap bursts when VAP and async flush run together", async () => {
+    const sched = new ManualScheduler(1_000_000);
+    const host = new FakeHost();
+    const baseAsr = new FakeAsr({ ...SENTENCES, 12: "Uh" }, sched, 0);
+    const pendingAcks: Array<{ seq: number | undefined; fire: () => void }> = [];
+    const delayedAsr = {
+      id: "delayed-worker-asr",
+      open(lang: string | null, opts?: { vocabulary?: readonly string[] }) {
+        const inner = baseAsr.open(lang, opts);
+        let latestText = "";
+        let latestVap = 0.85;
+        const wrapped = {
+          ackFlush: true as const,
+          onPartial: undefined as ((res: { text: string }) => void) | undefined,
+          onFlushed: undefined as ((seq?: number) => void) | undefined,
+          vapProbability: () => latestVap,
+          accept: (samples: Float32Array) => inner.accept(samples),
+          partial: () => ({ text: latestText }),
+          flush(flushOpts?: { ack?: boolean; seq?: number }) {
+            void inner.flush?.();
+            latestVap = 0.9;
+            const currentReading = inner.partial();
+            if (flushOpts?.ack) {
+              const capturedSeq = flushOpts.seq;
+              pendingAcks.push({
+                seq: capturedSeq,
+                fire: () => {
+                  void Promise.resolve(currentReading).then((r) => {
+                    latestText = r.text;
+                    wrapped.onPartial?.(r);
+                    wrapped.onFlushed?.(capturedSeq);
+                  });
+                },
+              });
+            } else {
+              void Promise.resolve(currentReading).then((r) => {
+                latestText = r.text;
+                wrapped.onPartial?.(r);
+              });
+            }
+          },
+          finish: () => inner.finish(),
+          dispose: () => inner.dispose(),
+        };
+        return wrapped;
+      },
+    };
+
+    const brain = new StubbornBrain(sched, 10_000);
+    let session!: VoiceSession;
+    const client = new SimClient(sched, () => session);
+    session = new VoiceSession({
+      engines: { vad: new FakeVad(), asr: delayedAsr, tts: new FakeTts(sched, { msPerChar: 60 }) },
+      brain,
+      host,
+      scheduler: sched,
+      send: client.receive,
+      sendAudio: client.receiveAudio,
+      log: () => undefined,
+      config: { interruptPilot: true },
+      id: "rapid-burst-seq",
+    });
+    await session.start({ type: "hello", v: 1, mode: "hands-free", lang: null, echoCancelled: true, resume: null, thread: null, pause: true });
+    await sched.advance(0);
+
+    // 1. Start assistant speaking a long reply
+    await client.speak(1, 900);
+    await client.quiet(100);
+    assert.ok(await client.until(() => client.playbackActive, 8000));
+    await client.quiet(1500);
+    pendingAcks.length = 0;
+
+    // 2. Burst 1 ("Uh") -> 220ms quiet triggers settle(seq = 1), worker flush #1 stays in flight!
+    await client.speak(12, 220);
+    await client.quiet(220);
+    assert.equal(pendingAcks.length, 1, "first settle flush queued");
+    assert.equal(pendingAcks[0]?.seq, 1);
+
+    // 3. Before flush #1 finishes on worker, person continues with "Stop" -> 220ms quiet triggers settle(seq = 2)!
+    await client.speak(6, 420);
+    await client.quiet(220);
+    assert.equal(pendingAcks.length, 2, "second settle flush queued");
+    assert.equal(pendingAcks[1]?.seq, 2);
+
+    // 4. Stale flush #1 (carrying only "Uh", seq = 1) completes FIRST -> must NOT resume assistant or drop "Stop"!
+    pendingAcks[0]?.fire();
+    await client.quiet(64);
+    assert.equal(client.of("resume").length, 0, "stale seq=1 ack must not prematurely resume over seq=2");
+    assert.equal(client.paused, true, "voice remains paused awaiting seq=2");
+
+    // 5. Flush #2 (carrying "Uh Stop", seq = 2) completes -> cuts off reply as stop-word!
+    pendingAcks[1]?.fire();
+    assert.ok(await client.until(() => client.of("interrupted").length > 0, 5000), "seq=2 stop word interrupted reply");
+    await session.close("done");
+  });
 });
 
 /** A call with the pilot on and a model that wants a task started `lateMs` after it was asked (see `StubbornBrain`). */

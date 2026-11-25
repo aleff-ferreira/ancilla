@@ -303,6 +303,8 @@ export interface ResearchRunState {
   loopExit?: { salvage: boolean; reason: string | null };
   /** Set when the report was written with no citable source at all; absent otherwise, and on runs from before it existed. */
   noCitableSources?: true;
+  /** Number of times this run has been resumed from a checkpoint. */
+  resumes?: number;
 }
 
 export interface ResearchOutcome {

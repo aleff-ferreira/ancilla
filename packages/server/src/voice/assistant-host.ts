@@ -163,14 +163,14 @@ export class AssistantVoiceHost implements VoiceHost {
     };
   }
 
-  async context(text: string, _source: "voice" | "text"): Promise<string | null> {
+  async context(text: string, source: "voice" | "text"): Promise<string | null> {
     const guess = guessLanguage(text);
     if (guess !== "unknown") this.userLang = guess;
     try {
       // Meaning search is given a short wait: a call is about the next half second, and the words decide when it is late.
       const prefix = (
         await this.deps.assistant.prepareTurnAsync(
-          { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null },
+          { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null, source },
           { timeoutMs: VOICE_MEANING_TIMEOUT_MS },
         )
       ).prefix;
@@ -181,10 +181,10 @@ export class AssistantVoiceHost implements VoiceHost {
     }
   }
 
-  async previewContext(text: string, _source: "voice" | "text"): Promise<{ text: string | null; cacheHit?: boolean }> {
+  async previewContext(text: string, source: "voice" | "text"): Promise<{ text: string | null; cacheHit?: boolean }> {
     try {
       const res = await this.deps.assistant.previewAsync(
-        { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null },
+        { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null, source },
         { timeoutMs: VOICE_MEANING_TIMEOUT_MS },
       );
       return { text: this.withRightNow(res.prefix), cacheHit: res.cacheHit };

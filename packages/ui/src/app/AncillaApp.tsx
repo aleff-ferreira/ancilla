@@ -3,7 +3,7 @@
  * and high-level shell layout.
  */
 
-import React, { useEffect, useState, type ReactElement } from "react";
+import React, { Suspense, lazy, useEffect, useState, type ReactElement } from "react";
 import type { AncillaClient } from "../client.js";
 import { AddProjectDialog } from "../components/sidebar/AddProjectDialog.js";
 import { WhatsNew } from "../components/app/WhatsNew.js";
@@ -11,14 +11,16 @@ import { BootError, BootScreen, NewThread, Onboarding, Welcome } from "../compon
 import { CommandPalette } from "../components/palette/CommandPalette.js";
 import { isTyping } from "../components/requests/Requests.js";
 import { ActivityDrawerHost } from "../components/crew/ActivityDrawer.js";
-import { AssistantPage } from "../components/assistant/AssistantPage.js";
-import { SettingsPage } from "../components/settings/SettingsPage.js";
 import { DeviceLoginModal } from "../components/settings/MuseSignIn.js";
 import { ProviderLoginModal } from "../components/settings/ProvidersSettings.js";
 import { Sidebar } from "../components/sidebar/Sidebar.js";
 import { ThreadView } from "../components/thread/ThreadView.js";
-import { UsagePage } from "../components/usage/UsagePage.js";
 import { TooltipProvider } from "../components/ui/overlays.js";
+
+const AssistantPage = lazy(() => import("../components/assistant/AssistantPage.js").then((m) => ({ default: m.AssistantPage })));
+const CompanionHud = lazy(() => import("../components/assistant/CompanionHud.js").then((m) => ({ default: m.CompanionHud })));
+const SettingsPage = lazy(() => import("../components/settings/SettingsPage.js").then((m) => ({ default: m.SettingsPage })));
+const UsagePage = lazy(() => import("../components/usage/UsagePage.js").then((m) => ({ default: m.UsagePage })));
 import { cn, isMac } from "../components/ui/primitives.js";
 import { Toasts } from "../components/ui/Toasts.js";
 import { CallDock } from "../components/voice/CallDock.js";
@@ -45,6 +47,7 @@ export interface AncillaAppProps {
   titlebarOverlay?: boolean;
   updater?: AppUpdater;
   notifier?: Notifier;
+  hudMode?: boolean;
 }
 
 const SYNC_HEADLESS_RESULT: null = null;
@@ -62,8 +65,26 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
   });
 
   useEffect(function initControllerLifecycle() {
-    ctrl.start();
+    return ctrl.start();
   }, [ctrl]);
+
+  if (props.hudMode) {
+    return (
+      <ControllerProvider controller={ctrl} key="ancilla-hud-provider">
+        <FrameProvider frame={props.frame} overlay={false}>
+          <TooltipProvider>
+            <ThemeSync />
+            <ZoomSync />
+            <Suspense fallback={null}>
+              <CompanionHud />
+            </Suspense>
+            <CallDock />
+            <Toasts />
+          </TooltipProvider>
+        </FrameProvider>
+      </ControllerProvider>
+    );
+  }
 
   return (
     <ControllerProvider controller={ctrl} key="ancilla-root-provider">
@@ -199,6 +220,14 @@ function GlobalShortcuts(): null {
           } else if (primaryMod && evt.shiftKey && !evt.altKey && lowerKey === "r") {
             evt.preventDefault();
             ctrl.toggleResearchMode();
+          } else if ((evt.altKey && !primaryMod && evt.code === "Space") || (primaryMod && evt.shiftKey && evt.code === "Space")) {
+            evt.preventDefault();
+            const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (c: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
+            if (internals && typeof internals.invoke === "function") {
+              void internals.invoke("toggle_companion_hud").catch(() => undefined);
+            } else {
+              ctrl.navigate({ kind: "assistant" });
+            }
           } else if (evt.altKey && !primaryMod && (evt.key === "ArrowUp" || evt.key === "ArrowDown") && !isTyping(evt.target)) {
             const snapshot = ctrl.store.get();
             const sessionEntries = Object.values(snapshot.sessions).sort((a, b) => (a.activityAt < b.activityAt ? 1 : -1));
@@ -353,11 +382,23 @@ function Main(): ReactElement | null {
 
   switch (route.kind) {
     case "usage":
-      return <UsagePage key="page-usage" />;
+      return (
+        <Suspense fallback={null}>
+          <UsagePage key="page-usage" />
+        </Suspense>
+      );
     case "settings":
-      return <SettingsPage key="page-settings" />;
+      return (
+        <Suspense fallback={null}>
+          <SettingsPage key="page-settings" />
+        </Suspense>
+      );
     case "assistant":
-      return <AssistantPage key="page-assistant" />;
+      return (
+        <Suspense fallback={null}>
+          <AssistantPage key="page-assistant" />
+        </Suspense>
+      );
     case "thread":
       return <ThreadView key={route.sessionId} sessionId={route.sessionId} />;
     case "new":

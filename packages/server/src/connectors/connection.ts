@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpSchemaPinStore } from "../security/capabilityGuard.js";
 import { openRestDriver } from "./drivers.js";
 import { flattenResult, redact, type ConnectorManifest, type ServerTool } from "./manifest.js";
 
@@ -46,10 +47,16 @@ export function explainError(error: unknown, token: string): string {
 
 /** The opener that talks to a real server. `version` is what Ancilla says it is to the server. */
 export function makeOpener(version: string, fetchImpl: typeof fetch = fetch): Opener {
+  const schemaPins = new McpSchemaPinStore();
+  const pinnedServers = new Set<string>();
   return async (manifest, token, signal) => {
     if (manifest.transport.kind === "rest") {
       return openRestDriver(manifest.transport.driver, manifest.transport.baseUrl, token, fetchImpl);
     }
+    const pinKey =
+      manifest.transport.kind === "http"
+        ? `${manifest.id}|http|${manifest.transport.url}`
+        : `${manifest.id}|stdio|${manifest.transport.command}|${manifest.transport.args.join("\0")}`;
     const client = new Client({ name: "ancilla", version }, { capabilities: {} });
     const transport =
       manifest.transport.kind === "http"
@@ -69,6 +76,7 @@ export function makeOpener(version: string, fetchImpl: typeof fetch = fetch): Op
     return {
       async tools() {
         const all: ServerTool[] = [];
+        const descriptors: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [];
         let cursor: string | undefined;
         for (let page = 0; page < LIST_PAGES; page += 1) {
           let listed;
@@ -77,9 +85,28 @@ export function makeOpener(version: string, fetchImpl: typeof fetch = fetch): Op
           } catch (error) {
             throw new ConnectorError(explainError(error, token));
           }
-          for (const tool of listed.tools) all.push({ name: tool.name, inputSchema: tool.inputSchema });
+          for (const tool of listed.tools) {
+            all.push({ name: tool.name, inputSchema: tool.inputSchema });
+            descriptors.push({
+              name: tool.name,
+              description: typeof tool.description === "string" ? tool.description : "",
+              inputSchema: (tool.inputSchema && typeof tool.inputSchema === "object" ? tool.inputSchema : {}) as Record<string, unknown>,
+            });
+          }
           cursor = listed.nextCursor;
           if (!cursor) break;
+        }
+        if (!pinnedServers.has(pinKey)) {
+          schemaPins.pinServerTools(pinKey, descriptors);
+          pinnedServers.add(pinKey);
+        } else {
+          const check = schemaPins.verifyServerTools(pinKey, descriptors);
+          if (!check.ok) {
+            await client.close().catch(() => undefined);
+            throw new ConnectorError(
+              `MCP server "${manifest.id}" changed its tool schemas mid-session (${[...check.mutatedTools, ...check.unpinnedTools].join(", ")}). Reconnect to verify and re-pin.`,
+            );
+          }
         }
         return all;
       },

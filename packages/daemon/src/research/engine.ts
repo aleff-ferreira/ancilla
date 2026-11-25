@@ -134,6 +134,7 @@ export function researchRunStateDamage(saved: unknown): string | null {
 function restoreState(saved: ResearchRunState): ResearchRunState {
   const state: ResearchRunState = JSON.parse(JSON.stringify(saved));
   state.eventSeq = typeof state.eventSeq === "number" ? state.eventSeq : 0;
+  state.resumes = (typeof state.resumes === "number" && Number.isFinite(state.resumes) ? state.resumes : 0) + 1;
   state.usage = state.usage ?? { ...ZERO_USAGE };
   state.notes = state.notes ?? [];
   state.registry = state.registry ?? [];

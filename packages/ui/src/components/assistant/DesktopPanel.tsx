@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import { errorMessage } from "../../client.js";
 import { desktopRequests, digestLine, isEdited, keepRunningControls, networkChoices, standaloneLine, startingPick, switchesReads, type DesktopRequest } from "../../model/desktop.js";
 import type { DesktopDigestView, DesktopFindingView, DesktopOrderView, DesktopProfilesView, DesktopSettingsReply, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "../../types.js";
-import { Row, Section } from "../settings/SettingsPage.js";
+import { Row, Section } from "../settings/layout.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Spinner, Toggle } from "../ui/primitives.js";
 import { ago, useAssistantCall, useAssistantData } from "./api.js";

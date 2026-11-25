@@ -21,6 +21,9 @@ import { performance } from "node:perf_hooks";
 
 /** The most unsent bytes a client may hold behind the frame being added. */
 export const SSE_MAX_BACKLOG_BYTES = 4 * 1024 * 1024;
+/** Bounded replay buffer for `Last-Event-ID` fast reconnects. */
+const REPLAY_MAX_FRAMES = 256;
+const REPLAY_MAX_BYTES = 512 * 1024;
 /** How long a client may go without completing a write once one was refused. Long enough for a throttled webview. */
 export const SSE_STALL_MS = 90_000;
 /** A quiet stream says so this often, so a client can tell it from a dead one. The UI gives up after two missed. */
@@ -95,6 +98,8 @@ export class SseBroadcaster {
   private stallDisconnects = 0;
   private serializationFailures = 0;
   private researchFramesSkipped = 0;
+  private readonly replay: { id: number; frame: string; bytes: number }[] = [];
+  private replayBytes = 0;
 
   constructor(options: SseOptions = {}) {
     this.maxBacklogBytes = positive(options.maxBacklogBytes) ?? SSE_MAX_BACKLOG_BYTES;
@@ -112,8 +117,8 @@ export class SseBroadcaster {
     return this.clients.size;
   }
 
-  /** Registers a response and sends it its first frame. */
-  add(res: SseResponse, hello: string): void {
+  /** Registers a response, sends its first frame, and replays any buffered events newer than `lastEventId`. */
+  add(res: SseResponse, hello: string, lastEventId?: number): void {
     const client: Client = { res, stalledSince: null, lastPingAt: this.now(), handed: 0, flushed: 0 };
     this.clients.add(client);
     if (this.clients.size === 1) {
@@ -129,14 +134,30 @@ export class SseBroadcaster {
     // and the last client to leave stops the timer. Started afterwards, the timer would outlive a client that never was.
     this.start();
     this.write(client, hello, Buffer.byteLength(hello));
+    if (lastEventId !== undefined && Number.isFinite(lastEventId) && lastEventId >= 0) {
+      for (const entry of this.replay) {
+        if (!this.clients.has(client)) break;
+        if (entry.id > lastEventId) {
+          this.write(client, entry.frame, entry.bytes);
+        }
+      }
+    }
   }
 
-  /** One frame, already serialised, to every client. */
-  publish(frame: string): void {
+  /** One frame, already serialised, to every client; when `eventId` is given, kept briefly for `Last-Event-ID` replay. */
+  publish(frame: string, eventId?: number): void {
+    const bytes = Buffer.byteLength(frame);
+    if (eventId !== undefined && Number.isFinite(eventId) && bytes <= REPLAY_MAX_BYTES) {
+      this.replay.push({ id: eventId, frame, bytes });
+      this.replayBytes += bytes;
+      while (this.replay.length > REPLAY_MAX_FRAMES || (this.replay.length > 1 && this.replayBytes > REPLAY_MAX_BYTES)) {
+        const old = this.replay.shift()!;
+        this.replayBytes -= old.bytes;
+      }
+    }
     if (this.clients.size === 0) {
       return;
     }
-    const bytes = Buffer.byteLength(frame);
     for (const client of this.clients) {
       this.write(client, frame, bytes);
     }

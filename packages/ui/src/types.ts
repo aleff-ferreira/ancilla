@@ -1026,7 +1026,7 @@ export interface AssistantStatusView {
   bond: AssistantBondView;
   epoch: number;
   executive?: boolean;
-  tasks?: { open: number; needsYou: number; running: number; waiting?: AssistantWaitingView[] };
+  tasks?: { open: number; needsYou: number; running: number; runningTitle?: string; waiting?: AssistantWaitingView[] };
 }
 
 /** A task that has stopped for the person, and why (an older server does not say). */
@@ -1203,7 +1203,11 @@ export interface VoiceConversationView {
 
 export type AssistantTaskStatus = "queued" | "running" | "waiting" | "paused" | "blocked" | "completed" | "unverified" | "failed" | "cancelled";
 export type AssistantStepStatus = "pending" | "running" | "done" | "failed" | "skipped" | "cancelled" | "unknown";
-export type AssistantVerifier = { type: "file_exists"; path: string } | { type: "file_contains"; path: string; text: string } | { type: "manual" };
+export type AssistantVerifier =
+  | { type: "file_exists"; path: string }
+  | { type: "file_contains"; path: string; text: string }
+  | { type: "command"; command: string; args?: string[]; expectExit?: number }
+  | { type: "manual" };
 
 export interface AssistantStepView {
   id: string;

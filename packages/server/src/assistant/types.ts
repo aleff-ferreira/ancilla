@@ -40,7 +40,7 @@ export function scopeId(scope: Scope): string {
 
 /** A place a statement was read: the exact words, kept so that a memory can always be traced and, if need be, erased. */
 export interface SourceInput {
-  kind: "user_message" | "assistant_message" | "tool_output" | "file" | "web" | "ui" | "import" | "task";
+  kind: "user_message" | "voice_utterance" | "assistant_message" | "tool_output" | "file" | "web" | "ui" | "import" | "task";
   sessionId?: string;
   /** The MSP item the words came from. */
   itemId?: string;

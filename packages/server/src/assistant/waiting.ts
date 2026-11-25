@@ -36,7 +36,7 @@ export const MAX_WAITING = 10;
 
 /** `question` is what a web task is asking now (the runner knows), or null when it is not known. */
 export function waitingCause(
-  task: Pick<Task, "origin" | "status" | "startedAt" | "sessionId">,
+  task: Pick<Task, "origin" | "status" | "startedAt" | "sessionId"> & { reason?: string },
   question: QuestionView | null,
   needsUser: ((sessionId: string) => boolean) | null = null,
 ): WaitingCause | null {

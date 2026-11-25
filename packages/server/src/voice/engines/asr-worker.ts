@@ -1,4 +1,5 @@
 import { parentPort } from "node:worker_threads";
+import { VapTurnProjector } from "../interrupt.js";
 import type { AsrInit, FinalResult, FromWorker, ToWorker } from "./asr-protocol.js";
 import {
   joinSamples,
@@ -40,6 +41,7 @@ const MAX_SEGMENT_SAMPLES = 40 * SAMPLE_RATE;
 
 let streaming: OnlineRecognizerLike | null = null;
 let offline: OfflineRecognizerLike | null = null;
+const vapProjector = new VapTurnProjector(null);
 
 interface DecodedReading {
   text: string;
@@ -364,10 +366,14 @@ async function handle(message: ToWorker): Promise<void> {
     case "flush": {
       const item = live.get(message.id);
       if (!item || !streaming) {
-        if (message.ack) post({ op: "flushed", id: message.id });
+        if (message.ack) post({ op: "flushed", id: message.id, ...(message.seq !== undefined ? { seq: message.seq } : {}) });
         return;
       }
       try {
+        if (item.total > 0) {
+          const vapOut = await vapProjector.scoreEndOfTurn(joinSamples(item.pieces, item.total), SAMPLE_RATE);
+          post({ op: "vap", id: message.id, eotProbability: vapOut.eotProbability });
+        }
         if (offline && item.total >= MIN_SEGMENT_SAMPLES && item.total <= MAX_SEGMENT_SAMPLES) {
           const reading =
             item.snapshot && item.snapshot.total === item.total
@@ -392,7 +398,7 @@ async function handle(message: ToWorker): Promise<void> {
       } catch (error) {
         post({ op: "log", line: `the last words could not be read: ${error instanceof Error ? error.message : String(error)}` });
       } finally {
-        if (message.ack) post({ op: "flushed", id: message.id });
+        if (message.ack) post({ op: "flushed", id: message.id, ...(message.seq !== undefined ? { seq: message.seq } : {}) });
       }
       return;
     }

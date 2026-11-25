@@ -22,6 +22,7 @@ import { serialize } from "./protocol.js";
 import { systemScheduler, type Scheduler } from "./scheduler.js";
 import { VoiceSession } from "./session.js";
 import { primeBrain, talkerPrefix } from "./talker.js";
+import { S2sVoiceTransport, type S2sTransportOptions } from "./s2s-transport.js";
 import { VoiceSettingsStore, type BrainSetting, type VoiceSettings, type VoiceSettingsView } from "./settings.js";
 
 function cliScopeOf(brain: BrainSetting): { providerId: string; accountId: string | null; model: string | null } | null {
@@ -68,6 +69,8 @@ export class VoiceUnavailableError extends Error {
 }
 
 export interface VoiceServiceDeps {
+  /** Optional OS keychain master key for encrypting `voice-secrets.json` at rest (`aes-256-gcm`). */
+  masterKey?: Buffer | Uint8Array | null;
   /** The data folder, or ":memory:". */
   dataDir: string;
   assistant: (create: boolean) => AssistantService | null;
@@ -148,11 +151,12 @@ export class VoiceService {
   private active: ActiveCall | null = null;
   private closed = false;
   private readonly recent: TurnMetrics[] = [];
+  private readonly callConversations = new Map<string, string>();
   private readonly scheduler: Scheduler;
   readonly installer: PackInstaller;
 
   constructor(private readonly deps: VoiceServiceDeps) {
-    this.settings = new VoiceSettingsStore(deps.dataDir === ":memory:" ? null : deps.dataDir, (line) => deps.log(line));
+    this.settings = new VoiceSettingsStore(deps.dataDir === ":memory:" ? null : deps.dataDir, (line) => deps.log(line), deps.masterKey);
     this.scheduler = deps.scheduler ?? systemScheduler;
     this.installer = new PackInstaller({ dir: this.voiceDir(), log: (line) => deps.log(line), ...(deps.installer ?? {}) });
   }
@@ -543,8 +547,20 @@ export class VoiceService {
       this.deps.workspace?.projects()[0]?.cwd ??
       this.fallbackProject(true);
     const latest = store.latest();
+    const resolvedResume =
+      hello.resume && store.exists(hello.resume)
+        ? hello.resume
+        : hello.resume && this.callConversations.has(hello.resume)
+          ? (this.callConversations.get(hello.resume) ?? null)
+          : null;
     const conversation =
-      hello.thread && store.exists(hello.thread) ? hello.thread : latest && Date.now() - latest.updatedAt < RESUME_WITHIN_MS ? latest.id : store.create(project);
+      hello.thread && store.exists(hello.thread)
+        ? hello.thread
+        : resolvedResume && store.exists(resolvedResume)
+          ? resolvedResume
+          : latest && Date.now() - latest.updatedAt < RESUME_WITHIN_MS
+            ? latest.id
+            : store.create(project);
     let activeSettings = this.effectiveSettings(project);
     let activeSig = JSON.stringify(activeSettings.brain);
     let recentSwitchLabel: string | null = null;
@@ -591,6 +607,14 @@ export class VoiceService {
         onEarlySettle: (savedMs) => {
           lastEarlySettleSavedMs = savedMs;
         },
+        workingMemoryCompactor: (sid, earlier) =>
+          assistant.workingMemory.compactChatHistory({
+            sessionId: sid,
+            project: project ?? "",
+            providerId: activeSettings.brain.kind,
+            reason: "muse_48k_rotation",
+            droppedMessages: earlier,
+          }),
       },
       this.brainDeps(),
     );
@@ -684,7 +708,17 @@ export class VoiceService {
         if (pendingHttpSwitchLabel !== null && isNewTurn) {
           const switchedTo = pendingHttpSwitchLabel;
           pendingHttpSwitchLabel = null;
-          const note = `(System note: The user just switched your active model for this conversation to ${switchedTo}. Answer from your current model identity and do not repeat any previous model name mentioned in earlier turns.)`;
+          const handoffPacket =
+            request.messages.length > 2
+              ? `\n\n${assistant.workingMemory.compactChatHistory({
+                  sessionId: conversation,
+                  project: project ?? "",
+                  providerId: activeSettings.brain.kind,
+                  reason: "provider_switch",
+                  droppedMessages: request.messages,
+                })}`
+              : "";
+          const note = `(System note: The user just switched your active model for this conversation to ${switchedTo}. Answer from your current model identity and do not repeat any previous model name mentioned in earlier turns.)${handoffPacket}`;
           effectiveRequest = {
             ...request,
             messages: request.messages.map((m, idx) =>
@@ -696,6 +730,11 @@ export class VoiceService {
       },
     };
     const id = `call-${randomUUID().slice(0, 8)}`;
+    this.callConversations.set(id, conversation);
+    if (this.callConversations.size > 128) {
+      const oldestKey = this.callConversations.keys().next().value;
+      if (oldestKey) this.callConversations.delete(oldestKey);
+    }
     // The person can hang up from the screen ("end"), which closes the session from inside: the socket and the service follow.
     let opened: ActiveCall | null = null;
     const flightLog = this.flightLog();
@@ -776,6 +815,11 @@ export class VoiceService {
 
   recentMetrics(): TurnMetrics[] {
     return [...this.recent];
+  }
+
+  /** Creates a WriteGate/CapabilityGuard-enforced Speech-to-Speech transport wrapper for realtime audio providers. */
+  createS2sTransport(opts: S2sTransportOptions): S2sVoiceTransport {
+    return new S2sVoiceTransport(opts);
   }
 
   /** Ends the open call and lets go of the models. */

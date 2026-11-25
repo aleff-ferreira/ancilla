@@ -106,13 +106,14 @@ class FakeAsrStream implements AsrStream {
   flushes = 0;
 
   readonly ackFlush = true;
-  onFlushed?: () => void;
+  onFlushed?: (seq?: number) => void;
 
-  flush(options?: { ack?: boolean }): void {
+  flush(options?: { ack?: boolean; seq?: number }): void {
     this.flushes++;
     this.closeRun();
     // The words are there at once; a flush that asked to be told is told after them.
-    if (options?.ack) queueMicrotask(() => this.onFlushed?.());
+    const seq = options?.seq;
+    if (options?.ack) queueMicrotask(() => this.onFlushed?.(seq));
   }
 
   partial(): AsrResult {

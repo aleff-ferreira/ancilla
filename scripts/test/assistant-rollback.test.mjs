@@ -40,13 +40,38 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     const dir = await makeData();
     const out = run(dir, "--status");
     assert.equal(out.status, 0, out.stderr);
-    assert.match(out.stdout, /schema version 6/);
+    assert.match(out.stdout, /schema version 9/);
     assert.match(out.stdout, /1: memory and profile/);
     assert.match(out.stdout, /2: tasks and schedules/);
     assert.match(out.stdout, /3: conversations/);
     assert.match(out.stdout, /4: the Muse thread of a conversation/);
     assert.match(out.stdout, /5: notes by meaning/);
     assert.match(out.stdout, /6: saved avatars/);
+    assert.match(out.stdout, /7: resident sleep and cursors/);
+    assert.match(out.stdout, /8: cls bi-temporal graph and user model/);
+    assert.match(out.stdout, /9: camel dag executive stigmergy and skills/);
+  });
+
+  test("steps back cleanly across v9 -> v8 -> v7 -> v6 under foreign_keys = ON while preserving notes and exports", async () => {
+    const dir = await makeData();
+    const nine = tables(dir);
+    assert.equal(nine.version, 9);
+    assert.ok(nine.names.includes("procedural_skills") && nine.names.includes("pro_events") && nine.names.includes("pulse_briefings"));
+    assert.equal(run(dir, "8").status, 0);
+    const eight = tables(dir);
+    assert.equal(eight.version, 8);
+    assert.ok(!eight.names.includes("procedural_skills") && !eight.names.includes("pro_events") && !eight.names.includes("pulse_briefings"));
+    assert.ok(eight.names.includes("episodic_events") && eight.names.includes("memory_nodes") && eight.names.includes("user_model_blocks"));
+    assert.equal(run(dir, "7").status, 0);
+    const seven = tables(dir);
+    assert.equal(seven.version, 7);
+    assert.ok(!seven.names.includes("episodic_events") && !seven.names.includes("episodic_fts") && !seven.names.includes("user_model_blocks"));
+    assert.ok(seven.names.includes("ingest_cursors") && seven.names.includes("consolidation_queue"));
+    assert.equal(run(dir, "6").status, 0);
+    const six = tables(dir);
+    assert.equal(six.version, 6);
+    assert.ok(!six.names.includes("ingest_cursors") && !six.names.includes("consolidation_queue"));
+    assert.ok(six.names.includes("avatar_packs") && six.names.includes("memory_items"));
   });
 
   test("steps back over the saved avatars and keeps everything else", async () => {
@@ -115,18 +140,18 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     assert.equal(run(dir, "0").status, 0);
     const now = tables(dir);
     assert.equal(now.version, 0);
-    assert.deepEqual(now.names.filter((n) => /^(memory_|assistant_|tasks|task_|schedules|capture_log)/.test(n)), []);
+    assert.deepEqual(now.names.filter((n) => /^(memory_|assistant_|tasks|task_|schedules|capture_log|ingest_|consolidation_|episodic_|mem_scenes|scene_|derived_|artifact_|user_model_|working_|procedural_|pro_events|pulse_)/.test(n)), []);
   });
 
   test("refuses a version it is not at or above, a missing file and a missing argument", async () => {
     const dir = await makeData();
-    assert.equal(run(dir, "6").status, 2);
-    assert.equal(run(dir, "7").status, 2);
+    assert.equal(run(dir, "9").status, 2);
+    assert.equal(run(dir, "10").status, 2);
     assert.equal(run(dir, "x").status, 2);
     assert.equal(run(dir).status, 2);
     const empty = mkdtempSync(join(tmpdir(), "ancilla-rollback-empty-"));
     dirs.push(empty);
     assert.equal(run(empty, "0").status, 1);
-    assert.equal(tables(dir).version, 6, "nothing was changed by the refusals");
+    assert.equal(tables(dir).version, 9, "nothing was changed by the refusals");
   });
 });

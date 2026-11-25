@@ -1,9 +1,15 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { FileSecretStore } from "../connectors/secrets.js";
 import { DEFAULT_EMBEDDING_SETTINGS, embedderFor, EmbeddingRejected, keyIsSet, readEmbeddingSettings, writeEmbeddingSettings, type Embedder, type EmbeddingSettings } from "./embed.js";
 import { Executive, type BrowseRunnerPort, type ConnectorRunnerPort, type ExecutiveHost, type FallbackReadRunner, type FallbackWriteRunner, type RecoverySummary } from "./executive.js";
+import { computeCostOfInterruption, routeProactiveFinding, type DesktopFocusSignal } from "./coi.js";
 import { withMeaningVectors, type MeaningOptions } from "./meaning.js";
+import { createProEvent, distillProceduralSkill, listUpcomingProEvents, reconcileProEventsFromText } from "./innerThoughts.js";
+import { EventIngestor } from "./ingest.js";
 import { looksSecret } from "./secrets.js";
+import { SleepWorker, type SleepComputePolicy } from "./sleepWorker.js";
+import { WorkingMemoryAdapter } from "./workingMemoryAdapter.js";
 import { digest, isPastQuestion, parseAsOf, tokens } from "./text.js";
 import { MemoryStore, type Change, type CaptureResult } from "./store.js";
 import { DEFAULT_PROFILE } from "./profile.js";
@@ -50,6 +56,8 @@ export interface TurnInput {
   text: string;
   project: string | null;
   account: string | null;
+  /** Channel provenance (`voice` tags captures as `voice_utterance`). */
+  source?: "voice" | "text";
 }
 
 export interface PreparedTurn {
@@ -95,6 +103,10 @@ export interface AssistantDeps {
   tickMs?: number;
   /** The data folder, where the meaning-search settings are kept; without it they last only as long as the process. */
   dataDir?: string;
+  /** Optional OS keychain master key for encrypting `embedding-secrets.json` at rest (`aes-256-gcm`). */
+  masterKey?: Buffer | Uint8Array | null;
+  /** Optional policy overrides for preemptible background `SleepWorker`. */
+  sleepPolicy?: Partial<SleepComputePolicy>;
   /** Meaning search, already set up: what a server started with it or a test passes. Off when absent. */
   embedding?: { settings: EmbeddingSettings; embedder: Embedder } | null;
 }
@@ -144,9 +156,11 @@ function words(text: string): number {
   return tokens(text).length;
 }
 
-/** Whether any note is here because of the question (its words, an identifier, its meaning), and not only because it is always there (a rule, a pinned note, a due task). */
+/** Whether any note is here because of the question (its words, an identifier, its meaning, or a graph walk), and not only because it is always there (a rule, a pinned note, a due task). */
 function foundByQuery(out: AssembledContext): boolean {
-  return out.memories.some((m) => m.why.some((w) => w === "text match" || w === "words in common" || w === "close in meaning" || w.startsWith("identifier ")));
+  return out.memories.some((m) =>
+    m.why.some((w) => w === "text match" || w === "words in common" || w === "close in meaning" || w.startsWith("identifier ") || w.startsWith("linked via ")),
+  );
 }
 
 /** Every word, small ones too: "when does my salary arrive?" is five, though little of it is a word to look anything up by. */
@@ -176,6 +190,10 @@ export class AssistantService {
   private readonly lastQuery = new Map<string, string>();
 
   readonly tasks: TaskStore;
+  readonly sleepWorker: SleepWorker;
+  readonly eventIngestor: EventIngestor;
+  readonly workingMemory: WorkingMemoryAdapter;
+  private readonly embeddingSecrets: FileSecretStore;
   /** Null when the server gave no host to run tasks on: the memory still works. */
   readonly executive: Executive | null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -194,13 +212,130 @@ export class AssistantService {
   /** Notes the server refused to read, by id and wording: not asked about again while they say the same. */
   private readonly unembeddable = new Set<string>();
   private readonly queryVectors = new Map<string, Float32Array>();
+  private currentFocus: DesktopFocusSignal = {
+    idleSeconds: 60,
+    isFullscreen: false,
+    inCallOrDnd: false,
+    appCategory: "general",
+  };
   private isClosed = false;
 
   constructor(
     readonly store: MemoryStore,
     private readonly deps: AssistantDeps,
   ) {
+    this.embeddingSecrets = new FileSecretStore(
+      deps.dataDir && deps.dataDir !== ":memory:" ? join(deps.dataDir, "embedding-secrets.json") : null,
+      () => this.now(),
+      (line) => deps.log(line),
+      deps.masterKey,
+    );
     this.embedding = deps.embedding ?? null;
+    this.workingMemory = new WorkingMemoryAdapter(store);
+    this.eventIngestor = new EventIngestor(store, {
+      ancillaDbPath: deps.dataDir && deps.dataDir !== ":memory:" ? join(deps.dataDir, "ancilla.db") : null,
+      offsetMinutes: deps.offsetMinutes,
+      log: (line) => deps.log(line),
+    });
+    this.sleepWorker = new SleepWorker(store, {
+      now: () => this.now(),
+      log: (line) => deps.log(line),
+      onMemoryChanged: () => this.announce({ reason: "memory" }),
+      ...(deps.sleepPolicy ? { policy: deps.sleepPolicy } : {}),
+    });
+    this.sleepWorker.registerStage({
+      name: "event_ingest",
+      run: (ctx) => {
+        const res = this.eventIngestor.ingestPending(50, ctx.signal);
+        return {
+          changedMemory: res.capturedMemories > 0 || res.scenesCreated > 0,
+          processed: res.ingestedEvents,
+        };
+      },
+    });
+    this.sleepWorker.registerStage({
+      name: "skill_distillation",
+      run: (ctx) => {
+        if (this.store.schema().version < 9) return { changedMemory: false, processed: 0 };
+        const lastSkillRid = Number(this.store.getMeta("skills_cursor_rowid") ?? 0);
+        const doneTasks = this.store.all(
+          "SELECT rowid AS rid, id, title, goal, project FROM tasks WHERE rowid > ? AND status = 'completed' ORDER BY rowid ASC LIMIT 10",
+          [lastSkillRid],
+        );
+        let maxRid = lastSkillRid;
+        let distilled = 0;
+        for (const t of doneTasks) {
+          if (ctx.signal.aborted) break;
+          const rid = Number(t.rid ?? 0);
+          maxRid = Math.max(maxRid, rid);
+          const taskId = String(t.id);
+          const steps = this.tasks.steps(taskId);
+          if (steps.length >= 2 && steps.some((s) => s.verified || s.stepKind === "verify_command")) {
+            const proj = String(t.project ?? "");
+            const skill = distillProceduralSkill(
+              this.store,
+              {
+                scope: proj ? { kind: "project", key: proj } : { kind: "global", key: "" },
+                name: String(t.title).slice(0, 120),
+                triggerPattern: String(t.goal).slice(0, 160),
+                steps: steps.map((s) => ({
+                  title: s.title,
+                  stepKind: s.stepKind,
+                  prompt: s.prompt,
+                  verifier: s.verifier,
+                })),
+                sourceTaskId: taskId,
+              },
+              ctx.now,
+            );
+            if (skill) distilled += 1;
+          }
+        }
+        if (maxRid > lastSkillRid) {
+          this.store.write(() =>
+            this.store.run(
+              "INSERT INTO assistant_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+              ["skills_cursor_rowid", String(maxRid)],
+            ),
+          );
+        }
+        return { changedMemory: distilled > 0, processed: distilled };
+      },
+    });
+    this.sleepWorker.registerStage({
+      name: "proactive_pulse",
+      run: (ctx) => {
+        if (this.store.schema().version < 9) return { changedMemory: false, processed: 0 };
+        const horizon = ctx.now + 86_400_000;
+        const due = listUpcomingProEvents(this.store).filter((ev) => {
+          const row = this.store.get("SELECT surfaced_at FROM pro_events WHERE id = ?", [ev.id]);
+          if (row?.surfaced_at !== null && row?.surfaced_at !== undefined) return false;
+          return ev.dueAt === null || ev.dueAt <= horizon;
+        });
+        let routed = 0;
+        for (const ev of due.slice(0, 6)) {
+          if (ctx.signal.aborted) break;
+          routeProactiveFinding(
+            this.store,
+            {
+              title: ev.title,
+              body: ev.detail || ev.title,
+              utility: ev.utility,
+              scope: ev.scope,
+              proEventId: ev.id,
+              sourceItemIds: ev.sourceItemId ? [ev.sourceItemId] : [],
+            },
+            this.currentFocus,
+            ctx.now,
+          );
+          this.store.write(() => {
+            this.store.run("UPDATE pro_events SET surfaced_at = ?, updated_at = ? WHERE id = ?", [ctx.now, ctx.now, ev.id]);
+          });
+          routed += 1;
+        }
+        return { changedMemory: routed > 0, processed: routed };
+      },
+    });
     this.tasks = new TaskStore(store, () => this.now());
     this.executive = deps.host
       ? new Executive(this.tasks, deps.host, {
@@ -234,7 +369,7 @@ export class AssistantService {
     }
     if (!this.timer) {
       this.timer = setInterval(() => {
-        this.maybeConsolidate();
+        void this.sleepWorker.tick();
         void executive.tick().catch((error) => this.deps.log(`assistant: a tick failed: ${error instanceof Error ? error.message : String(error)}`));
       }, this.deps.tickMs ?? 15_000);
       this.timer.unref?.();
@@ -242,16 +377,29 @@ export class AssistantService {
     return summary;
   }
 
-  /** Once a day while Ancilla is open: merge copies, drop expired working notes, roll up old history. */
-  private maybeConsolidate(): void {
-    try {
-      const last = Number(this.store.getMeta("consolidated_at") ?? 0);
-      if (this.now() - last < 24 * 3_600_000 || !this.store.getProfile().enabled) return;
-      const done = this.store.consolidate(this.now());
-      if (done.merged + done.expired + done.rolledUp > 0) this.announce({ reason: "memory" });
-    } catch (error) {
-      this.deps.log(`assistant: tidying the memory failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  /** Preempts any background sleep consolidation immediately (`< 50 ms`) when a user turn or voice call begins. */
+  preemptSleep(reason = "user_turn"): void {
+    this.sleepWorker.preempt(reason);
+  }
+
+  /** Updates the Tier-0 desktop focus telemetry used to compute Horvitz Cost of Interruption (`COI`). */
+  updateFocus(signal: Partial<DesktopFocusSignal>): { focus: DesktopFocusSignal; coi: number } {
+    const validCategories = new Set(["ide", "terminal", "browser", "meeting", "blocked", "general"]);
+    this.currentFocus = {
+      idleSeconds: typeof signal.idleSeconds === "number" && Number.isFinite(signal.idleSeconds) ? Math.max(0, Math.floor(signal.idleSeconds)) : this.currentFocus.idleSeconds,
+      isFullscreen: typeof signal.isFullscreen === "boolean" ? signal.isFullscreen : this.currentFocus.isFullscreen,
+      inCallOrDnd: typeof signal.inCallOrDnd === "boolean" ? signal.inCallOrDnd : this.currentFocus.inCallOrDnd,
+      appCategory:
+        typeof signal.appCategory === "string" && validCategories.has(signal.appCategory)
+          ? (signal.appCategory as DesktopFocusSignal["appCategory"])
+          : this.currentFocus.appCategory,
+      ...(typeof signal.recentDismissals === "number" ? { recentDismissals: Math.max(0, Math.floor(signal.recentDismissals)) } : {}),
+    };
+    return { focus: { ...this.currentFocus }, coi: computeCostOfInterruption(this.currentFocus) };
+  }
+
+  getFocus(): { focus: DesktopFocusSignal; coi: number } {
+    return { focus: { ...this.currentFocus }, coi: computeCostOfInterruption(this.currentFocus) };
   }
 
   /** The key a folder is known by in memory scopes and on tasks. */
@@ -268,13 +416,15 @@ export class AssistantService {
    * What the page shows at a glance about the work: how much is open and how much waits on the user, and which tasks have
    * stopped for the person (`waiting`, at most a few: what a notification names, told apart from a task they paused themselves).
    */
-  taskSummary(): { open: number; needsYou: number; running: number; waiting: WaitingTask[] } {
+  taskSummary(): { open: number; needsYou: number; running: number; runningTitle?: string; waiting: WaitingTask[] } {
     const runningTasks = this.tasks.byStatus(["running"]);
     const runningNeedsYou = runningTasks.filter((t) => this.sessionNeedsUser(t.sessionId)).length;
+    const runningTitle = runningTasks[0]?.title?.trim();
     return {
       open: this.tasks.count(["queued", "running", "waiting", "paused", "blocked"]),
       needsYou: this.tasks.count(["blocked", "unverified", "paused"]) + runningNeedsYou,
       running: runningTasks.length,
+      ...(runningTitle ? { runningTitle } : {}),
       waiting: waitingTasks(
         [...runningTasks, ...this.tasks.byStatus(["paused", "blocked"])],
         (id) => this.executive?.browseQuestion(id) ?? null,
@@ -283,13 +433,23 @@ export class AssistantService {
     };
   }
 
-  /** The notes for a task step: the same retrieval as a message, and never read for memories. */
-  private taskContext(input: { text: string; sessionId: string | null; project: string; account: string | null }): string | null {
+  /** The notes for a task step: the same retrieval as a message (including meaning search when configured), and never read for memories. */
+  async taskContext(input: { text: string; sessionId: string | null; project: string; account: string | null }): Promise<string | null> {
     const profile = this.store.getProfile();
     if (!profile.enabled) return null;
     try {
-      const out = this.store.retrieve({ text: input.text, ...(input.sessionId ? { thread: input.sessionId } : {}), project: input.project, ...(input.account ? { account: input.account } : {}), budgetTokens: profile.contextBudgetTokens, now: this.now() });
-      return out.memories.length > 0 || hasIdentity(profile, this.store.activeGoals()) ? out.text : null;
+      const meaning = await this.meaningFor(input.text, MEANING_TIMEOUT_MS);
+      const query = {
+        text: input.text,
+        ...(input.sessionId ? { thread: input.sessionId } : {}),
+        project: input.project,
+        ...(input.account ? { account: input.account } : {}),
+        budgetTokens: profile.contextBudgetTokens,
+        now: this.now(),
+      };
+      const out = meaning ? this.store.retrieveWith(query, withMeaningVectors(this.store, meaning)) : this.store.retrieve(query);
+      const hasUserModel = out.text.includes("Evolving user model (multi-session verified):");
+      return out.memories.length > 0 || hasUserModel || hasIdentity(profile, this.store.activeGoals()) ? out.text : null;
     } catch (error) {
       this.deps.log(`assistant: choosing notes for a task failed: ${error instanceof Error ? error.message : String(error)}`);
       return null;
@@ -322,7 +482,10 @@ export class AssistantService {
     const store = MemoryStore.open(path, deps.now ? { now: deps.now } : {});
     // Meaning search is on when the user saved a model for it; a server given one directly (a test) keeps that one.
     const saved = deps.embedding === undefined ? readEmbeddingSettings(dataDir, (message) => deps.log(`assistant: ${message}`)) : null;
-    const embedding = deps.embedding !== undefined ? deps.embedding : saved ? { settings: saved, embedder: embedderFor(saved) } : null;
+    const savedKeyStore =
+      dataDir !== ":memory:" ? new FileSecretStore(join(dataDir, "embedding-secrets.json"), deps.now ?? Date.now, (l) => deps.log(l), deps.masterKey) : null;
+    const storedKey = saved && savedKeyStore ? savedKeyStore.get(`${saved.baseUrl.replace(/\/+$/, "")}|${saved.model}`) : null;
+    const embedding = deps.embedding !== undefined ? deps.embedding : saved ? { settings: saved, embedder: embedderFor(saved, process.env, undefined, storedKey) } : null;
     return new AssistantService(store, { ...deps, dataDir, embedding });
   }
 
@@ -342,6 +505,7 @@ export class AssistantService {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.sleepWorker.close();
     this.executive?.close();
     try {
       this.store.close();
@@ -384,12 +548,47 @@ export class AssistantService {
 
   /** Reads what the user said, with the same rules as a message, without building a block: for a steer sent into a running turn. */
   noteMessage(input: TurnInput): Change[] {
+    this.sleepWorker.preempt("user_message");
     const profile = this.store.getProfile();
     if (!profile.enabled || /^\s*\//.test(input.text)) return [];
     try {
+      const now = this.now();
+      const offsetMinutes = this.deps.offsetMinutes ? this.deps.offsetMinutes() : 0;
       const result = this.store.capture({
         message: input.text,
-        ctx: { role: "user", sessionId: input.sessionId, thread: input.sessionId, observedAt: this.now(), offsetMinutes: this.deps.offsetMinutes ? this.deps.offsetMinutes() : 0, ...(input.project ? { project: input.project } : {}), ...(input.account ? { account: input.account } : {}) },
+        ctx: {
+          role: "user",
+          ...(input.source === "voice" ? { sourceKind: "voice_utterance" as const } : {}),
+          sessionId: input.sessionId,
+          thread: input.sessionId,
+          observedAt: now,
+          offsetMinutes,
+          ...(input.project ? { project: input.project } : {}),
+          ...(input.account ? { account: input.account } : {}),
+        },
+      });
+      for (const ch of result.changes) {
+        if (ch.type === "created" && ch.kind === "commitment" && ch.status === "active") {
+          const item = this.store.getItem(ch.id);
+          if (item) {
+            createProEvent(
+              this.store,
+              {
+                scope: item.scope,
+                kind: "commitment",
+                title: item.text,
+                dueAt: item.dueAt,
+                sourceItemId: item.id,
+              },
+              now,
+            );
+          }
+        }
+      }
+      reconcileProEventsFromText(this.store, input.text, {
+        ...(input.project ? { scope: { kind: "project" as const, key: input.project } } : {}),
+        now,
+        offsetMinutes,
       });
       this.announceCapture(result);
       return result.changes;
@@ -423,6 +622,7 @@ export class AssistantService {
 
   /** The first half of a turn: read what the user said, and work out what the notes are to be looked up by. */
   private beginTurn(input: TurnInput): Begun {
+    this.sleepWorker.preempt("user_turn");
     const nothing: PreparedTurn = { prefix: null, captured: [], used: [], tokens: 0 };
     let profile: AssistantProfile;
     try {
@@ -699,19 +899,24 @@ export class AssistantService {
     return this.embedding ? { ...this.embedding.settings } : null;
   }
 
+  private embeddingKeySlot(settings: Pick<EmbeddingSettings, "baseUrl" | "model">): string {
+    return `${settings.baseUrl.replace(/\/+$/, "")}|${settings.model}`;
+  }
+
   /** How meaning search stands, for the page: what is set, how many notes can be found by meaning, whether the server is answering. */
   embeddingStatus(): EmbeddingStatus {
     const emb = this.embedding;
     if (!emb) return { ...NO_EMBEDDING };
     const s = emb.settings;
     const stats = this.store.vectorStats(emb.embedder.id);
+    const storedKey = this.embeddingSecrets.get(this.embeddingKeySlot(s));
     return {
       configured: true,
       baseUrl: s.baseUrl,
       model: s.model,
       queryPrefix: s.queryPrefix,
       apiKeyEnv: s.apiKeyEnv,
-      keyPresent: keyIsSet(s),
+      keyPresent: keyIsSet(s, process.env, storedKey),
       minCosine: s.minCosine,
       standoutCosine: s.standoutCosine,
       standoutLead: s.standoutLead,
@@ -729,8 +934,14 @@ export class AssistantService {
    * them when it is switched off: a vector can be turned back into much of the words it came from. The settings are kept
    * in the data folder so that they outlast a restart.
    */
-  configureEmbeddings(settings: EmbeddingSettings | null, embedder?: Embedder): void {
-    const next = settings ? { settings, embedder: embedder ?? embedderFor(settings) } : null;
+  configureEmbeddings(settings: EmbeddingSettings | null, embedder?: Embedder, apiKey?: string | null): void {
+    if (settings && apiKey !== undefined) {
+      const slot = this.embeddingKeySlot(settings);
+      if (apiKey === null || apiKey === "") this.embeddingSecrets.delete(slot);
+      else this.embeddingSecrets.set(slot, apiKey.slice(0, 500));
+    }
+    const storedKey = settings ? this.embeddingSecrets.get(this.embeddingKeySlot(settings)) : null;
+    const next = settings ? { settings, embedder: embedder ?? embedderFor(settings, process.env, undefined, storedKey) } : null;
     this.embedding = next;
     if (next) this.store.dropVectors(next.embedder.id);
     else this.store.dropVectors();

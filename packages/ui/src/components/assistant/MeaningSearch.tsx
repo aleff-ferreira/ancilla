@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "../../client.js";
 import type { AssistantEmbeddingTestView, AssistantEmbeddingsView } from "../../types.js";
-import { Row, Section, Pick } from "../settings/SettingsPage.js";
+import { Row, Section, Pick } from "../settings/layout.js";
 import { Button } from "../ui/primitives.js";
 import { useAssistantCall, useAssistantData } from "./api.js";
 import { Notice } from "./parts.js";

@@ -2,6 +2,9 @@ import { homedir } from "node:os";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import { MAX_AVATAR_BYTES, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES } from "./avatars.js";
 import { parseEmbeddingSettings, testEmbedding } from "./embed.js";
+import { deleteUserModelBlock, listUserModelBlocks, setUserModelBlockPin } from "./graph.js";
+import { evaluateVoiInquiry } from "./innerThoughts.js";
+import { buildPrivilegedPlan } from "./planner.js";
 import { DEFAULT_PROFILE } from "./profile.js";
 import { NO_EMBEDDING, type AssistantService } from "./service.js";
 import { ConflictError, EMPTY_BOND, NotFoundError, ValidationError, type ListFilter } from "./store.js";
@@ -122,6 +125,10 @@ function untouched(req: AssistantRequest, sub: string): AssistantReply {
   if (req.method === "GET" && sub === "/embeddings") return { status: 200, body: { ...NO_EMBEDDING } };
   if (req.method === "GET" && sub === "/activity") return { status: 200, body: { activity: [] } };
   if (req.method === "GET" && sub === "/avatars") return { status: 200, body: { avatars: [], limits: avatarLimits({ used: 0, total: 0 }) } };
+  if (req.method === "GET" && sub === "/user-model") return { status: 200, body: { blocks: [] } };
+  if (req.method === "GET" && sub === "/briefings") return { status: 200, body: { briefings: [] } };
+  if (req.method === "GET" && sub === "/skills") return { status: 200, body: { skills: [] } };
+  if (req.method === "GET" && sub === "/focus") return { status: 200, body: { focus: { idleSeconds: 60, isFullscreen: false, inCallOrDnd: false, appCategory: "general" }, coi: 0.35 } };
   if (req.method === "GET" && sub === "/export") return { status: 200, body: { format: "ancilla.assistant.export", version: 1, items: [], goals: [], avatars: [], profile: DEFAULT_PROFILE, notes: ["The assistant has not been used yet."] }, download: "ancilla-assistant-empty.json" };
   if (req.method === "POST" && sub === "/preview") return { status: 200, body: { text: "", tokens: 0, wouldAdd: false, noEvidence: false, omitted: [], memories: [] } };
   if (req.method === "GET" && /^\/threads\/[^/]+\/context$/.test(sub)) return { status: 200, body: { context: null } };
@@ -147,8 +154,44 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
     return { status: 200, body: { tasks: tasks.list(filter, integer(req.query.get("limit"), 100, 1, 500)), summary: service.taskSummary() } };
   }
   if (req.method === "POST" && sub === "/tasks") {
-    const task = exec.create(parseTaskSpec(await req.body(), profile, projectKey));
-    return { status: 201, body: { task } };
+    const rawBody = await req.body();
+    const shouldPlan =
+      rawBody["steps"] === undefined &&
+      (Array.isArray(rawBody["connectors"]) ||
+        Array.isArray(rawBody["urls"]) ||
+        (rawBody["verifyCommand"] && typeof rawBody["verifyCommand"] === "object") ||
+        rawBody["useSkills"] === true);
+    const bodyWithPlan = shouldPlan
+      ? {
+          ...rawBody,
+          steps: buildPrivilegedPlan({
+            goal: typeof rawBody["goal"] === "string" ? rawBody["goal"] : "",
+            cwd: typeof rawBody["cwd"] === "string" ? rawBody["cwd"] : "",
+            allowWrites: rawBody["allowWrites"] === true,
+            connectors: Array.isArray(rawBody["connectors"]) ? (rawBody["connectors"].filter((c): c is string => typeof c === "string")) : undefined,
+            urls: Array.isArray(rawBody["urls"]) ? (rawBody["urls"].filter((u): u is string => typeof u === "string")) : undefined,
+            verifyCommand:
+              rawBody["verifyCommand"] && typeof rawBody["verifyCommand"] === "object"
+                ? (rawBody["verifyCommand"] as { program: string; args?: string[] })
+                : null,
+            store,
+          }),
+        }
+      : rawBody;
+    const spec = parseTaskSpec(bodyWithPlan, profile, projectKey);
+    const pronounOnly = /^(?:do\s+it|send\s+it|deploy\s+it|delete\s+(?:them|it|that)|clean\s+it\s+up|push\s+that|update\s+them)\b/i.test(spec.goal);
+    const voi =
+      rawBody["confirmedTarget"] === true
+        ? null
+        : rawBody["checkVoi"] === true || pronounOnly
+          ? evaluateVoiInquiry({ goal: spec.goal, allowWrites: spec.allowWrites })
+          : null;
+    const finalSpec =
+      voi?.askBeforeActing && voi.question
+        ? { ...spec, hold: `Approval required: ${voi.question}` }
+        : spec;
+    const task = exec.create(finalSpec);
+    return { status: 201, body: { task, ...(voi?.askBeforeActing && voi.question ? { voiQuestion: voi.question } : {}) } };
   }
   // A web task started from a screen (the Browser panel's box), as the voice's `browse` starts one.
   if (req.method === "POST" && sub === "/browse") {
@@ -395,9 +438,81 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
     if (req.method === "POST" && sub === "/wipe") {
       const body = await req.body();
       if (body["confirm"] !== "wipe everything") bad('send {"confirm":"wipe everything"} to erase all memories', "confirm");
-      const erased = store.wipe();
+      const erased = store.wipe({ includeConversations: body["includeConversations"] === true });
+      service.eventIngestor.fastForwardToHead();
       service.announce({ reason: "memory", forgotten: erased });
       return { status: 200, body: { erased, epoch: store.epoch() } };
+    }
+
+    // ---- evolving user model (`user_model_blocks`) and stigmergic `pulse_briefings`
+    if (req.method === "GET" && sub === "/user-model") {
+      return { status: 200, body: { blocks: listUserModelBlocks(store) } };
+    }
+    const umPinMatch = sub.match(/^\/user-model\/([A-Za-z0-9_-]{1,64})\/(pin|unpin)$/);
+    if (umPinMatch && req.method === "POST") {
+      const block = setUserModelBlockPin(store, umPinMatch[1] as string, umPinMatch[2] === "pin");
+      if (!block) throw new NotFoundError("The user model block");
+      service.announce({ reason: "memory" });
+      return { status: 200, body: { block } };
+    }
+    const umDelMatch = sub.match(/^\/user-model\/([A-Za-z0-9_-]{1,64})$/);
+    if (umDelMatch && req.method === "DELETE") {
+      if (!deleteUserModelBlock(store, umDelMatch[1] as string)) throw new NotFoundError("The user model block");
+      service.announce({ reason: "memory" });
+      return { status: 200, body: { ok: true } };
+    }
+    if (req.method === "GET" && sub === "/briefings") {
+      const briefings =
+        store.schema().version >= 9
+          ? store
+              .all("SELECT id, title, body, status, created_at FROM pulse_briefings WHERE status = 'unread' ORDER BY created_at DESC LIMIT 20")
+              .map((r) => ({ id: String(r.id), title: String(r.title), body: String(r.body), status: String(r.status), createdAt: Number(r.created_at) }))
+          : [];
+      return { status: 200, body: { briefings } };
+    }
+    const briefReadMatch = sub.match(/^\/briefings\/([A-Za-z0-9_-]{1,64})\/read$/);
+    if (briefReadMatch && req.method === "POST") {
+      if (store.schema().version >= 9) {
+        store.write(() => {
+          store.run("UPDATE pulse_briefings SET status = 'read', read_at = ? WHERE id = ?", [store.now(), briefReadMatch[1] as string]);
+        });
+      }
+      return { status: 200, body: { ok: true } };
+    }
+    if (req.method === "GET" && sub === "/skills") {
+      const skills =
+        store.schema().version >= 9
+          ? store
+              .all("SELECT id, scope_kind, scope_key, name, trigger_pattern, steps_json, verifier, verified_runs, failed_runs, updated_at FROM procedural_skills WHERE status = 'active' ORDER BY verified_runs DESC, updated_at DESC LIMIT 50")
+              .map((r) => ({
+                id: String(r.id),
+                scope: { kind: String(r.scope_kind), key: String(r.scope_key) },
+                name: String(r.name),
+                triggerPattern: String(r.trigger_pattern),
+                stepsJson: String(r.steps_json),
+                verifier: r.verifier ? String(r.verifier) : null,
+                verifiedRuns: Number(r.verified_runs ?? 0),
+                failedRuns: Number(r.failed_runs ?? 0),
+                updatedAt: Number(r.updated_at ?? 0),
+              }))
+          : [];
+      return { status: 200, body: { skills } };
+    }
+    if (req.method === "GET" && sub === "/focus") {
+      return { status: 200, body: service.getFocus() };
+    }
+    if (req.method === "POST" && sub === "/focus") {
+      const body = await req.body();
+      return {
+        status: 200,
+        body: service.updateFocus({
+          idleSeconds: typeof body["idleSeconds"] === "number" ? body["idleSeconds"] : undefined,
+          isFullscreen: typeof body["isFullscreen"] === "boolean" ? body["isFullscreen"] : undefined,
+          inCallOrDnd: typeof body["inCallOrDnd"] === "boolean" ? body["inCallOrDnd"] : undefined,
+          appCategory: typeof body["appCategory"] === "string" ? (body["appCategory"] as "general") : undefined,
+          recentDismissals: typeof body["recentDismissals"] === "number" ? body["recentDismissals"] : undefined,
+        }),
+      };
     }
     const memoryMatch = sub.match(new RegExp(`^/memories/${ID}$`));
     if (memoryMatch && req.method === "GET") return { status: 200, body: { ...store.detail(memoryMatch[1] as string), epoch: store.epoch() } };
@@ -449,8 +564,11 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
     // PUT sets all of it; PATCH changes what it names and keeps the rest (the page sends PATCH, as it does everywhere).
     if ((req.method === "PUT" || req.method === "PATCH") && sub === "/embeddings") {
       const body = await req.body();
+      const rawKey = body["apiKey"];
+      if (rawKey !== undefined && rawKey !== null && typeof rawKey !== "string") bad("apiKey must be text", "apiKey");
       const current = req.method === "PATCH" ? service.embeddingSettings() : null;
-      service.configureEmbeddings(parseEmbeddingSettings(current ? { ...current, ...body } : body));
+      const merged = current ? { ...current, ...body } : body;
+      service.configureEmbeddings(parseEmbeddingSettings(merged), undefined, typeof rawKey === "string" || rawKey === null ? rawKey : undefined);
       return { status: 200, body: service.embeddingStatus() };
     }
     if (req.method === "DELETE" && sub === "/embeddings") {

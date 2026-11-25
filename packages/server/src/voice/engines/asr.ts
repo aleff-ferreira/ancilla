@@ -35,8 +35,9 @@ interface Pending {
 
 class WorkerStream implements AsrStream {
   latest = "";
+  latestVap: number | null = null;
   onPartial?: (result: AsrResult) => void;
-  onFlushed?: () => void;
+  onFlushed?: (seq?: number) => void;
   readonly ackFlush = true;
   private done = false;
 
@@ -44,6 +45,10 @@ class WorkerStream implements AsrStream {
     private readonly owner: SherpaAsr,
     readonly id: number,
   ) {}
+
+  vapProbability(): number | null {
+    return this.latestVap;
+  }
 
   accept(samples: Float32Array): void {
     if (this.done) return;
@@ -54,8 +59,15 @@ class WorkerStream implements AsrStream {
     return { text: this.latest };
   }
 
-  flush(options?: { ack?: boolean }): void {
-    if (!this.done) this.owner.send({ op: "flush", id: this.id, ...(options?.ack ? { ack: true } : {}) });
+  flush(options?: { ack?: boolean; seq?: number }): void {
+    if (!this.done) {
+      this.owner.send({
+        op: "flush",
+        id: this.id,
+        ...(options?.ack ? { ack: true } : {}),
+        ...(options?.seq !== undefined ? { seq: options.seq } : {}),
+      });
+    }
   }
 
   async finish(): Promise<AsrResult> {
@@ -240,8 +252,15 @@ export class SherpaAsr implements AsrEngine {
         return;
       }
       case "flushed":
-        this.streams.get(message.id)?.onFlushed?.();
+        this.streams.get(message.id)?.onFlushed?.(message.seq);
         return;
+      case "vap": {
+        const stream = this.streams.get(message.id);
+        if (stream) {
+          stream.latestVap = message.eotProbability;
+        }
+        return;
+      }
       case "log":
         this.options.log?.(message.line);
         return;

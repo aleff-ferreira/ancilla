@@ -16,7 +16,17 @@ import type { VoiceStatusView } from "../../types.js";
 let active: CallSession | null = null;
 const watchers = new Set<() => void>();
 
+function syncTauriVoiceCallActive(isLive: boolean): void {
+  if (typeof window === "undefined") return;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (cmd: string, args: Record<string, unknown>) => Promise<unknown> } })
+    .__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === "function") {
+    void internals.invoke("set_voice_call_active", { active: isLive }).catch(() => undefined);
+  }
+}
+
 function notify(): void {
+  syncTauriVoiceCallActive(callIsLive(active));
   for (const watcher of [...watchers]) watcher();
 }
 
@@ -49,6 +59,7 @@ export function callIsLive(session: CallSession | null): boolean {
 export interface TalkOptions {
   mode?: CallMode;
   project?: string | null;
+  resume?: string | null;
 }
 
 /** Resolves the workspace project active on screen (open thread, new-thread draft, or last used project). */
@@ -69,8 +80,9 @@ export function startCall(controller: AncillaController, options: TalkOptions = 
   if (active && callIsLive(active)) return active;
   const io = browserCallIO(() => controller.voiceSocketUrl());
   const project = options.project !== undefined ? options.project : activeVoiceProject(controller.store?.get());
-  const session = new CallSession(io, { mode: options.mode ?? "hands-free", lang: null, project });
+  const session = new CallSession(io, { mode: options.mode ?? "hands-free", lang: null, project, ...(options.resume ? { resume: options.resume } : {}) });
   active = session;
+  session.subscribe(() => syncTauriVoiceCallActive(callIsLive(active)));
   notify();
   void session.start();
   return session;

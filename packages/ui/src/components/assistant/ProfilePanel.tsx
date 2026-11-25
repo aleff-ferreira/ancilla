@@ -4,7 +4,7 @@ import { errorMessage } from "../../client.js";
 import { providerBadgeName, type ModelsScope } from "../../model/models.js";
 import type { AssistantAutonomy, AssistantGoalView, AssistantProfileView, ProviderId } from "../../types.js";
 import { Button, Toggle } from "../ui/primitives.js";
-import { ModelPick, Num, Pick, Row, Section, buildProviderAccountOptions } from "../settings/SettingsPage.js";
+import { ModelPick, Num, Pick, Row, Section, buildProviderAccountOptions } from "../settings/layout.js";
 import { forgetVoiceStatus } from "../voice/talk.js";
 import { useAssistantCall, useAssistantData } from "./api.js";
 import { Chip, Notice } from "./parts.js";
@@ -177,7 +177,7 @@ export function ProfilePanel(props: { profile: AssistantProfileView; changed: ()
         <Row label="Tasks a day">
           <Num value={p.policy.maxTasksPerDay} min={1} max={100} label="Tasks a day" onChange={(maxTasksPerDay) => void save({ policy: { maxTasksPerDay } })} />
         </Row>
-        <Row label="Turns for one task" description="Each step of a task is a turn on your Muse plan.">
+        <Row label="Turns for one task" description="Each step of a task runs inside your chosen provider or plan budget.">
           <Num value={p.policy.maxTurnsPerTask} min={1} max={50} label="Turns for one task" onChange={(maxTurnsPerTask) => void save({ policy: { maxTurnsPerTask } })} />
         </Row>
         <Row label="Time for one task" description="Time spent waiting for your approval is not counted.">

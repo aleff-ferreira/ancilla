@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { errorMessage } from "../../client.js";
 import type { AssistantAutonomy, AssistantCharacterView, AssistantProfileView } from "../../types.js";
-import { Pick } from "../settings/SettingsPage.js";
+import { Pick } from "../settings/layout.js";
 import { Button } from "../ui/primitives.js";
 import { useAssistantCall } from "./api.js";
 import { Avatar } from "./companion/Avatar.js";
@@ -108,13 +108,13 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
               <div>
                 <h3 className="text-base font-semibold text-fg">Before it wakes</h3>
                 <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-muted">
-                  <li>It reads what you type in threads for things worth keeping, and puts the notes that apply in front of your messages. It makes no model call of its own.</li>
+                  <li>It reads what you type in threads for things worth keeping, and puts the notes that apply in front of your messages, without adding extra model calls on your turn path.</li>
                   <li>Notes live in assistant.db in Ancilla&apos;s data folder, with the exact words each came from. Passwords, keys and ID numbers are never kept.</li>
                   <li>You can read, correct, pin, export and erase any note, pause remembering, or switch it all off.</li>
                   <li>It is an AI assistant. The character changes how it sounds, never what it may do or what is true.</li>
                 </ul>
                 <p className="mt-4 text-sm font-medium text-fg">How much may it do on its own?</p>
-                <p className="mt-0.5 text-xs text-muted">Memory never grants permission: this setting does, and Muse&apos;s approvals still apply.</p>
+                <p className="mt-0.5 text-xs text-muted">Memory never grants permission: this setting does, and your provider and WriteGate approvals still apply.</p>
                 <div className="mt-2">
                   <Pick<AssistantAutonomy> value={autonomy} options={AUTONOMY} onChange={setAutonomy} />
                 </div>

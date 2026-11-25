@@ -1,6 +1,6 @@
 // Ancilla Web Application - Production Bootstrap & Root Router
 
-import { StrictMode, useSyncExternalStore } from "react";
+import { StrictMode, useMemo, useSyncExternalStore } from "react";
 import { createRoot as createDomRoot } from "react-dom/client";
 import { AncillaApp as AncillaMainApp } from "@ancilla/ui";
 import { Connect as ConnectModal } from "./Connect.js";
@@ -31,11 +31,21 @@ function listenHashRoute(listener: () => void): () => void {
 function checkIsConnectRoute(): boolean {
   return window.location.hash === "#/connect";
 }
+function checkIsHudRoute(): boolean {
+  return window.location.hash === "#/hud";
+}
 
 // Root Application Router Component
 // Swaps between daemon connection setup modal and main Ancilla workspace.
 function AncillaRoot(): JSX.Element {
   const isConnectActive = useSyncExternalStore(listenHashRoute, checkIsConnectRoute, () => false);
+  const isHudActive = useSyncExternalStore(listenHashRoute, checkIsHudRoute, () => false);
+  const clientInstance = useMemo(() => new WebAncillaClient(), []);
+  const platformConfig = useMemo(() => getAppPlatform(), []);
+  const frameLayout = useMemo(() => getDesktopFrame(), []);
+  const titleOverlay = useMemo(() => getTitlebarOverlay(), []);
+  const updaterService = useMemo(() => getDesktopUpdater(), []);
+  const notifierService = useMemo(() => getAppNotifier(), []);
 
   if (isConnectActive) {
     return (
@@ -48,13 +58,6 @@ function AncillaRoot(): JSX.Element {
     );
   }
 
-  const clientInstance = new WebAncillaClient();
-  const platformConfig = getAppPlatform();
-  const frameLayout = getDesktopFrame();
-  const titleOverlay = getTitlebarOverlay();
-  const updaterService = getDesktopUpdater();
-  const notifierService = getAppNotifier();
-
   return (
     <AncillaMainApp
       client={clientInstance}
@@ -63,6 +66,7 @@ function AncillaRoot(): JSX.Element {
       titlebarOverlay={titleOverlay}
       updater={updaterService}
       notifier={notifierService}
+      hudMode={isHudActive}
     />
   );
 }

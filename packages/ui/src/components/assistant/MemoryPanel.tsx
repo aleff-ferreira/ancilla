@@ -5,8 +5,7 @@ import type { AssistantActivityView, AssistantPreviewView, AssistantProfileView,
 import { PushPinIcon, PushPinSlashIcon } from "../ui/icons.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Toggle, cn } from "../ui/primitives.js";
-import { Row, Section } from "../settings/SettingsPage.js";
-import { Pick } from "../settings/SettingsPage.js";
+import { Pick, Row, Section } from "../settings/layout.js";
 import { KINDS, KIND_LABEL, ago, day, scopeLabel, useAssistantCall, useAssistantData } from "./api.js";
 import { MeaningSearch } from "./MeaningSearch.js";
 import { Chip, Notice } from "./parts.js";
@@ -32,6 +31,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
   const [open, setOpen] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [wiping, setWiping] = useState(false);
+  const [wipeConversations, setWipeConversations] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -158,10 +158,20 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
       </Section>
 
       <MeaningSearch bump={props.bump} changed={props.changed} />
+      <UserModelSection bump={props.bump} changed={props.changed} />
       <Preview />
       <Activity bump={props.bump} now={now} />
 
       <Modal open={wiping} onOpenChange={setWiping} title="Erase everything the assistant remembers?" description="Every note, every earlier version and every source is erased from the file, and anything read again from before now is refused. Your settings and goals stay. This cannot be undone; export first if you want a copy.">
+        <label className="mt-3 flex items-center gap-2 text-xs text-muted">
+          <input
+            type="checkbox"
+            checked={wipeConversations}
+            onChange={(e) => setWipeConversations(e.currentTarget.checked)}
+            className="rounded border-line"
+          />
+          Also delete saved voice and assistant conversation transcripts
+        </label>
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="ghost" onClick={() => setWiping(false)}>
             Cancel
@@ -169,8 +179,10 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
           <Button
             variant="danger"
             onClick={() => {
+              const includeConversations = wipeConversations;
               setWiping(false);
-              void run(() => call("POST", "/wipe", { confirm: "wipe everything" }));
+              setWipeConversations(false);
+              void run(() => call("POST", "/wipe", { confirm: "wipe everything", includeConversations }));
             }}
           >
             Erase everything
@@ -178,6 +190,54 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
         </div>
       </Modal>
     </div>
+  );
+}
+
+interface UserModelBlockItem {
+  blockKey: string;
+  title: string;
+  content: string;
+  pinned: boolean;
+  sessionCount: number;
+}
+
+function UserModelSection(props: { bump: number; changed: () => void }) {
+  const call = useAssistantCall();
+  const data = useAssistantData<{ blocks: UserModelBlockItem[] }>("/user-model", props.bump);
+  const blocks = (data.data?.blocks ?? []).filter((b) => b.content.trim().length > 0);
+  if (blocks.length === 0) return null;
+  return (
+    <Section title="Learned Working Habits">
+      {blocks.map((b) => (
+        <div key={b.blockKey} className="flex flex-wrap items-start justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+          <div className="min-w-0 flex-1">
+            <p className="flex items-center gap-2 text-xs font-medium text-fg">
+              <span>{b.title}</span>
+              <Chip>{b.sessionCount} sessions</Chip>
+              {b.pinned ? <Chip tone="accent">Pinned</Chip> : null}
+            </p>
+            <p className="mt-1 text-xs text-muted [overflow-wrap:anywhere]">{b.content}</p>
+          </div>
+          <div className="flex gap-1.5">
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => void call("POST", `/user-model/${encodeURIComponent(b.blockKey)}/${b.pinned ? "unpin" : "pin"}`, {}).then(props.changed, () => undefined)}
+            >
+              {b.pinned ? <PushPinSlashIcon size={12} /> : <PushPinIcon size={12} />}
+              {b.pinned ? "Unpin" : "Pin"}
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              onClick={() => void call("DELETE", `/user-model/${encodeURIComponent(b.blockKey)}`).then(props.changed, () => undefined)}
+            >
+              Remove
+            </Button>
+          </div>
+        </div>
+      ))}
+    </Section>
   );
 }
 

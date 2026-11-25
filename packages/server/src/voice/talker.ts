@@ -3,7 +3,7 @@ import type { ToolResult, VoiceHost } from "./host.js";
 import { routeUtterance } from "./pre-router.js";
 import { buildSystemPrompt, sayable, taskPhrase } from "./prompt.js";
 import type { Lang } from "./text.js";
-import { talkerTools } from "./tool-router.js";
+import { prefixStableTalkerTools, talkerTools } from "./tool-router.js";
 
 /**
  * The call with a small model on this computer as its talker (see ancilla-voice-w2 in the notes): a few tools, always the same
@@ -26,8 +26,12 @@ export interface PromptPrefix {
   tools: ToolSpec[];
 }
 
-export function talkerPrefix(host: Pick<VoiceHost, "persona" | "tools">): PromptPrefix {
-  return { system: buildSystemPrompt(host.persona(), new Date(0), "en").system, tools: talkerTools(host.tools()) };
+export function talkerPrefix(host: Pick<VoiceHost, "persona" | "tools">, opts?: { pinConnector?: boolean }): PromptPrefix {
+  const rawTools = host.tools();
+  return {
+    system: buildSystemPrompt(host.persona(), new Date(0), "en").system,
+    tools: opts?.pinConnector ? prefixStableTalkerTools(rawTools) : talkerTools(rawTools),
+  };
 }
 
 /**

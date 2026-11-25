@@ -3,7 +3,7 @@ import * as fileOps from "node:fs";
 import * as systemOs from "node:os";
 import * as pathUtils from "node:path";
 import { parseRuntimePreference } from "@ancilla/daemon";
-import { parseAllowHosts } from "./admission.js";
+import { isLoopbackBind, parseAllowHosts } from "./admission.js";
 import { EXIT_DATA_DIR_OWNED } from "./exitCodes.js";
 import { DataDirOwnedError } from "./ownerLock.js";
 import { STDIN_EOF_CAUSE, STDIN_EOF_FLAG } from "./shutdown.js";
@@ -25,11 +25,18 @@ function formatCliUsage(): string {
     `  --distro <name>   WSL distro for muse on Windows (default: WSL's default distro, else Ubuntu)`,
     `  --runtime <mode>  Windows only: native, wsl, or auto (default; native Muse once installed)`,
     `  --muse <path>     explicit muse binary path`,
+    `  --token-file <f>  read bearer token from file <f> (and advertise in ancilla.owner for resident attach)`,
+    `  --master-key-fd <n>  read 32-byte AES-256-GCM master key from inherited file descriptor <n>`,
+    `  --master-key-file <f>  read one-time 32-byte master key from <f>, zero-wipe and unlink immediately`,
+    `  --resident        mark ancilla.owner as a persistent resident daemon`,
+    ``,
+    `Subcommands:`,
+    `  service install|status|uninstall   manage opt-in user-session background daemon`,
   ];
   return usageLines.join("\n");
 }
 const RECOGNIZED_PARAM_FLAGS = [
-  "--port", "--host", "--data-dir", "--static", "--token",
+  "--port", "--host", "--data-dir", "--static", "--token", "--token-file", "--master-key-fd", "--master-key-file",
   "--allow-origin", "--allow-host", "--distro", "--runtime", "--muse",
 ];
 /** Prohibits equals-style flags (--flag=value) to guard against accidental token exposure or silent misconfiguration. */
@@ -78,12 +85,72 @@ async function executeCliMain(): Promise<void> {
   process.stdout.on("error", () => undefined);
   process.stderr.on("error", () => undefined);
   const processArguments = process.argv.slice(2);
+  if (processArguments[0] === "service") {
+    const sub = processArguments[1];
+    if (sub !== "install" && sub !== "status" && sub !== "uninstall") {
+      throw new Error(`ancilla-server service expects "install", "status", or "uninstall".`);
+    }
+    enforceSeparatedArgFormat(processArguments.slice(2));
+    const serviceDataDir = retrieveSingleFlag(processArguments, "--data-dir") ?? join(homedir(), ".ancilla");
+    const servicePortRaw = retrieveSingleFlag(processArguments, "--port");
+    const serviceHost = retrieveSingleFlag(processArguments, "--host") ?? "127.0.0.1";
+    const { runDaemonServiceCommand } = await import("./daemonService.js");
+    const res = await runDaemonServiceCommand(sub, {
+      dataDir: serviceDataDir,
+      ...(servicePortRaw ? { port: Number.parseInt(servicePortRaw, 10) } : {}),
+      host: serviceHost,
+      serverEntryPath: process.argv[1] ?? join(process.cwd(), "server.cjs"),
+    });
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+    return;
+  }
   if (processArguments.includes("--help") || processArguments.includes("-h")) {
     process.stdout.write(formatCliUsage() + "\n");
     return;
   }
   enforceSeparatedArgFormat(processArguments);
-  const assignedToken = retrieveMandatoryFlags(processArguments, "--token")[0] ?? null;
+  const tokenFromEnv = process.env["ANCILLA_SERVER_TOKEN"]?.trim() || null;
+  delete process.env["ANCILLA_SERVER_TOKEN"];
+  const tokenFilePath = retrieveMandatoryFlags(processArguments, "--token-file")[0] ?? null;
+  const tokenFromFile = tokenFilePath ? fileOps.readFileSync(tokenFilePath, "utf8").trim() : null;
+  const explicitToken = retrieveMandatoryFlags(processArguments, "--token")[0] ?? (tokenFromFile && tokenFromFile.length > 0 ? tokenFromFile : null);
+  const assignedToken = explicitToken ?? tokenFromEnv;
+  const masterKeyFdRaw = retrieveMandatoryFlags(processArguments, "--master-key-fd")[0] ?? null;
+  const masterKeyFilePath = retrieveMandatoryFlags(processArguments, "--master-key-file")[0] ?? null;
+  let masterKey: Buffer | null = null;
+  if (masterKeyFdRaw !== null) {
+    const fdNum = Number.parseInt(masterKeyFdRaw, 10);
+    if (!Number.isInteger(fdNum) || fdNum < 3) {
+      throw new Error(`--master-key-fd must be an inherited file descriptor integer >= 3.`);
+    }
+    const { readMasterKeyFromFd } = await import("./connectors/secrets.js");
+    masterKey = readMasterKeyFromFd(fdNum);
+    if (!masterKey) {
+      throw new Error(`--master-key-fd ${fdNum} did not yield a valid 32-byte master key.`);
+    }
+  } else if (masterKeyFilePath !== null) {
+    const { normalizeMasterKey } = await import("./connectors/secrets.js");
+    let rawBytes: Buffer | null = null;
+    try {
+      rawBytes = fileOps.readFileSync(masterKeyFilePath);
+      fileOps.writeFileSync(masterKeyFilePath, Buffer.alloc(Math.max(64, rawBytes.length), 0));
+      fileOps.unlinkSync(masterKeyFilePath);
+    } catch {
+      try {
+        fileOps.unlinkSync(masterKeyFilePath);
+      } catch {
+        // Best-effort cleanup of one-time handoff file.
+      }
+    }
+    if (rawBytes) {
+      const asText = rawBytes.toString("utf8").trim();
+      masterKey = rawBytes.length === 32 ? normalizeMasterKey(rawBytes) : normalizeMasterKey(asText);
+      rawBytes.fill(0);
+    }
+    if (!masterKey) {
+      throw new Error(`--master-key-file did not yield a valid 32-byte master key.`);
+    }
+  }
   const { hosts: canonicalHosts, invalid: rejectedHosts } = parseAllowHosts(retrieveMandatoryFlags(processArguments, "--allow-host"));
   if (rejectedHosts.length > 0) {
     const offendingHost = rejectedHosts[0] as string;
@@ -121,14 +188,31 @@ async function executeCliMain(): Promise<void> {
     file: localConfig.hostStartTimeoutMs,
     warn: writeDiagnostic,
   });
+  const selectedHost = retrieveSingleFlag(processArguments, "--host") ?? "127.0.0.1";
+  const isResident = processArguments.includes("--resident");
+  const explicitStaticDir = retrieveSingleFlag(processArguments, "--static");
+  let resolvedStaticDir = explicitStaticDir;
+  if (!resolvedStaticDir && isResident && process.argv[1]) {
+    const bundledFrontend = join(pathUtils.dirname(pathUtils.resolve(process.argv[1])), "frontend");
+    if (fileOps.existsSync(join(bundledFrontend, "index.html"))) {
+      resolvedStaticDir = bundledFrontend;
+    }
+  }
+  const desktopPublicHealth =
+    Boolean(assignedToken) && isLoopbackBind(selectedHost) && (explicitToken === null || processArguments.includes(STDIN_EOF_FLAG) || isResident);
   const server = new AncillaServer({
     hostWaits: CLI_HOST_WAITS,
     hostStartTimeoutMs: resolvedTimeoutMs,
     port: rawPortNumber ? Number.parseInt(rawPortNumber, 10) : 3127,
-    host: retrieveSingleFlag(processArguments, "--host") ?? "127.0.0.1",
+    host: selectedHost,
     dataDir: configuredDataDir,
-    staticDir: retrieveSingleFlag(processArguments, "--static"),
+    staticDir: resolvedStaticDir,
     token: assignedToken,
+    ...(assignedToken ? { hmacSessionCookies: true } : {}),
+    ...(desktopPublicHealth ? { publicHealth: true } : {}),
+    ...(masterKey ? { masterKey } : {}),
+    ...(tokenFilePath ? { tokenFile: tokenFilePath } : {}),
+    ...(isResident ? { residentMode: true } : {}),
     allowOrigins: retrieveMultipleFlags(processArguments, "--allow-origin"),
     allowHosts: [...canonicalHosts, ...(localConfig.allowHosts ?? [])],
     distro: retrieveSingleFlag(processArguments, "--distro") ?? localConfig.distro,

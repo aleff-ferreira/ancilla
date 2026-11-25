@@ -113,16 +113,30 @@ export function isDueSoon(item: MemoryItem, now: number): boolean {
 const SCOPE_BOOST: Record<Scope["kind"], number> = { thread: 0.15, project: 0.1, account: 0.05, global: 0 };
 const KIND_BOOST: Record<MemoryKind, number> = { constraint: 0.2, preference: 0.1, commitment: 0.05, procedure: 0.05, decision: 0.04, fact: 0.02, event: 0, working: 0.08 };
 
+const ITEM_TOKENS = new WeakMap<MemoryItem, Set<string>>();
+
+export function itemTokenSet(item: MemoryItem): Set<string> {
+  let cached = ITEM_TOKENS.get(item);
+  if (!cached) {
+    cached = tokenSet(item.text);
+    ITEM_TOKENS.set(item, cached);
+  }
+  return cached;
+}
+
 export interface Hit {
   item: MemoryItem;
   /** 0 to 1, normalised over this query's text hits; 0 for an item that is here for another reason. */
   lexical: number;
-  /** Set when what found it was not words but nearness in meaning: the audit trail says so rather than "text match". */
-  by?: "meaning";
+  /** Set when what found it was not words but nearness in meaning or an associative graph walk. */
+  by?: "meaning" | "graph";
+  /** Entity or scene label when reached via `by === "graph"`. */
+  via?: string;
 }
 
 export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): RetrievedMemory[] {
   const q = tokenSet(query.text);
+  const lower = query.text.toLowerCase();
   const out: RetrievedMemory[] = [];
   for (const hit of hits) {
     const { item } = hit;
@@ -131,15 +145,16 @@ export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): Retri
     let score = 0;
     if (hit.lexical > 0) {
       score += 0.55 * hit.lexical;
-      why.push(hit.by === "meaning" ? "close in meaning" : "text match");
+      if (hit.by === "meaning") why.push("close in meaning");
+      else if (hit.by === "graph") why.push(`linked via ${hit.via ?? "graph"}`);
+      else why.push("text match");
     }
-    const overlap = containment(q, tokenSet(item.text));
+    const overlap = containment(q, itemTokenSet(item));
     if (overlap > 0) {
       score += 0.2 * overlap;
       if (hit.lexical === 0) why.push("words in common");
     }
-    const lower = query.text.toLowerCase();
-    const exactIds = item.identifiers.filter((id) => lower.includes(id.toLowerCase()));
+    const exactIds = item.identifiers.length > 0 ? item.identifiers.filter((id) => lower.includes(id.toLowerCase())) : [];
     if (exactIds.length > 0) {
       score += 0.35;
       why.push(`identifier ${exactIds[0]}`);
@@ -173,15 +188,17 @@ export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): Retri
     if (score > 0) out.push({ item, score, why, stale });
   }
   out.sort((a, b) => b.score - a.score || b.item.observedAt - a.item.observedAt);
-  return diversify(out);
+  return diversify(out, query.limit);
 }
 
 /** Drops a memory that says what a better one already says, so a block is not spent twice on one thing. */
-function diversify(sorted: RetrievedMemory[]): RetrievedMemory[] {
+function diversify(sorted: RetrievedMemory[], limit?: number): RetrievedMemory[] {
+  const maxKeep = limit !== undefined && limit > 0 ? limit : Infinity;
   const kept: RetrievedMemory[] = [];
   const sets: Set<string>[] = [];
   for (const m of sorted) {
-    const t = tokenSet(m.item.text);
+    if (kept.length >= maxKeep) break;
+    const t = itemTokenSet(m.item);
     let repeats = false;
     for (let i = 0; i < kept.length; i += 1) {
       const k = kept[i] as RetrievedMemory;

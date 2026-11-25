@@ -91,7 +91,7 @@ ancilla/
 
 ## 4. Security, Credentials & Privacy Invariants
 
-- **Zero Credential Custody**: Ancilla never stores API keys, OAuth tokens, or passwords in application databases or logs. Agent processes authenticate via local CLI credentials (`muse login`, environment variables, or platform keychains).
+- **Protected Credential Custody**: Ancilla never stores API keys, OAuth tokens, or passwords in application databases or logs. Local secret files are encrypted at rest via OS keychain master keys (`AES-256-GCM`), while subscription CLI sessions authenticate via isolated provider profiles or platform keychains.
 - **Network Boundaries**: Remote daemon connections fail closed if credentials appear in URLs. Connections require explicit loopback or authenticated endpoints.
 - **Local-First Telemetry**: All diagnostics, performance metrics, and logs reside exclusively on the user's local filesystem.
 

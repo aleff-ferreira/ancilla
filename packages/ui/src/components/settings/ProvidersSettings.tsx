@@ -6,7 +6,7 @@ import { ArrowSquareOutIcon, ArrowsClockwiseIcon, CheckCircleIcon, PencilSimpleI
 import { CopyButton } from "../ui/Markdown.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Spinner, cn } from "../ui/primitives.js";
-import { Pick, Row, Section } from "./SettingsPage.js";
+import { Pick, Row, Section } from "./layout.js";
 
 const INPUT_CLASS =
   "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus";

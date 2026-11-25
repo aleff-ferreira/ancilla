@@ -1,6 +1,6 @@
 [package]
 name = "ancilla"
-version = "0.31.0"
+version = "0.32.0"
 description = "Ancilla: desktop ADE for the Muse Code CLI"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -10,7 +10,7 @@ repository = "https://github.com/aleff-ferreira/ancilla"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["webview-data-url"] }
+tauri = { version = "2", features = ["webview-data-url", "tray-icon"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # A webview does not reliably have the browser's Notification API, so the OS notifier comes from here.

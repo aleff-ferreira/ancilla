@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useApp, useController } from "../../app/context.js";
-import { errorMessage } from "../../client.js";
+import { AncillaError, errorMessage } from "../../client.js";
 import {
   ASSISTANT_AVATAR_MAX,
   ASSISTANT_AVATAR_MIN,
@@ -9,7 +9,7 @@ import {
   type AssistantWindowMode,
 } from "../../model/voice/floatingWindow.js";
 import type { AssistantCharacterView, AssistantProfileView, CharacterPresence } from "../../types.js";
-import { Section, Pick, Row } from "../settings/SettingsPage.js";
+import { Section, Pick, Row } from "../settings/layout.js";
 import { Toggle } from "../ui/primitives.js";
 import { useAssistantCall } from "./api.js";
 import { mergeChange, mergeCharacter, tidyQuirks, type CharacterChange } from "./companion/draft.js";
@@ -60,23 +60,41 @@ function useSettings(profile: AssistantProfileView, changed: () => void) {
       if (out?.profile) stamp.current = out.profile.updatedAt;
     } catch (e) {
       setError(errorMessage(e));
-      stamp.current = -1;
+      // On 409 conflict, keep the user's unsaved draft and advance stamp to the newer server revision so the next edit can save cleanly.
+      if (e instanceof AncillaError && e.status === 409) {
+        stamp.current = profile.updatedAt;
+      } else {
+        stamp.current = -1;
+      }
     } finally {
       setSaving(false);
       changed();
     }
   };
 
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+
   // The server's own answer wins once nothing of ours is waiting: after a save, a refusal, or a change made elsewhere.
   useEffect(() => {
     if (timer.current !== null || saving || Object.keys(queued.current).length > 0) return;
     if (profile.updatedAt === stamp.current && !error) return;
+    if (error && stamp.current !== -1) {
+      stamp.current = profile.updatedAt;
+      return;
+    }
     stamp.current = profile.updatedAt;
     setDraft({ name: profile.name, persona: profile.persona, character: profile.character, communication: profile.communication });
   }, [profile, saving, error]);
 
   useEffect(() => () => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    if (Object.keys(queued.current).length > 0) {
+      void flushRef.current();
+    }
   }, []);
 
   const update = (patch: Patch) => {
@@ -159,7 +177,7 @@ export function PersonaPanel(props: { profile: AssistantProfileView; changed: ()
       </Section>
 
       <Section title="Where it shows up">
-        <Row label="In what Muse is told" description="Off keeps the voice to this page and Ancilla's own words. A line of tone adds one line to each prompt. The whole character adds the voice, the dials, what it calls you and the habits.">
+        <Row label="In thread prompts" description="Off keeps the voice to this page and Ancilla's own words. A line of tone adds one line to each prompt. The whole character adds the voice, the dials, what it calls you and the habits.">
           <Pick<CharacterPresence>
             value={c.presence}
             options={[{ value: "off", label: "Off", hint: "Only in Ancilla's words" }, { value: "tone", label: "A line of tone", hint: "One line in each prompt" }, { value: "full", label: "The whole character", hint: "Voice, dials, name, habits" }]}

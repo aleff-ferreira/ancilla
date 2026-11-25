@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { dirname, join } from "node:path";
 import { isProviderId } from "@ancilla/daemon";
 import { ValidationError } from "../assistant/profile.js";
+import { decryptSecretPayload, encryptSecretPayload, normalizeMasterKey } from "../connectors/secrets.js";
 
 /**
  * How the voice is set up: which model answers, which voice speaks, how the call listens. Kept in one small file in the
@@ -235,11 +236,14 @@ export class VoiceSettingsStore {
   private secrets: Record<string, string> = {};
   private loadedFromDiskAt: number | null = null;
   private updatedAtRuntime = false;
+  private readonly masterKey: Buffer | null;
 
   constructor(
     private readonly dir: string | null,
     private readonly log: (line: string) => void = () => undefined,
+    masterKey?: Buffer | Uint8Array | null,
   ) {
+    this.masterKey = normalizeMasterKey(masterKey);
     this.load();
   }
 
@@ -263,8 +267,10 @@ export class VoiceSettingsStore {
     const secretsPath = this.pathOf(VOICE_SECRETS_FILE);
     if (secretsPath && existsSync(secretsPath)) {
       try {
-        const raw = JSON.parse(readText(secretsPath)) as unknown;
+        const { plaintext, migrated } = decryptSecretPayload(readText(secretsPath), this.masterKey);
+        const raw = JSON.parse(plaintext) as unknown;
         if (isObject(raw)) for (const [key, value] of Object.entries(raw)) if (typeof value === "string") this.secrets[key] = value;
+        if (migrated) this.writeSecrets();
       } catch {
         this.log("voice: the keys file could not be read, so no key is set");
       }
@@ -368,7 +374,10 @@ export class VoiceSettingsStore {
 
   private writeSecrets(): void {
     const path = this.pathOf(VOICE_SECRETS_FILE);
-    if (path) this.atomicWrite(path, JSON.stringify(this.secrets, null, 2), 0o600);
+    if (!path) return;
+    const serialized = JSON.stringify(this.secrets, null, 2);
+    const body = this.masterKey ? encryptSecretPayload(serialized, this.masterKey) : serialized;
+    this.atomicWrite(path, body, 0o600);
   }
 
   private atomicWrite(path: string, body: string, mode: number): void {

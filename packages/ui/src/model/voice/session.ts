@@ -53,12 +53,13 @@ export interface CallOptions {
   mode: CallMode;
   lang: string | null;
   project: string | null;
+  resume?: string | null;
 }
 
 const OPEN = 1;
 const MAX_BUFFERED = 1_000_000;
 const REPORT_EVERY_MS = 100;
-const MAX_RECONNECTS = 2;
+const MAX_RECONNECTS = 5;
 const PRE_ROLL_FRAMES = 10;
 const MAX_PRE_READY_VOICE_FRAMES = 150;
 /**
@@ -115,6 +116,7 @@ export class CallSession {
   private reportTimer: ReturnType<typeof setInterval> | null = null;
   private closing = false;
   private reconnects = 0;
+  private sessionId: string | null = null;
   private micLevel = 0;
   private echoCancelled = false;
   private micSettled = false;
@@ -136,6 +138,7 @@ export class CallSession {
     private readonly options: CallOptions,
     private readonly clock: () => number = Date.now,
   ) {
+    this.sessionId = options.resume ?? null;
     this.state = initialCall(options.mode);
   }
 
@@ -255,7 +258,7 @@ export class CallSession {
       mode: this.state.mode,
       lang: this.options.lang,
       echoCancelled: this.echoCancelled,
-      resume: null,
+      resume: this.sessionId,
       thread: null,
       project: this.options.project,
       // This page can silence the voice and keep its place; whether anything asks it to is a setting on the server.
@@ -312,6 +315,7 @@ export class CallSession {
   private onMessage(message: Parameters<typeof reduceServer>[1]): void {
     switch (message.type) {
       case "ready":
+        if (message.session) this.sessionId = message.session;
         this.player?.close();
         this.player = this.io.createPlayer(message.sampleRate, (utterance, played) => {
           if (utterance > 0) this.sendMessage({ type: "playback", utterance, samples: played });
@@ -411,15 +415,16 @@ export class CallSession {
       this.releaseMachine();
       return;
     }
-    // A dropped connection (not one the call ended) is tried again a couple of times: the conversation is kept on the server.
-    if (this.state.status === "ready" && code !== 1000 && this.reconnects < MAX_RECONNECTS) {
+    // A dropped connection (not one the call ended) is retried with exponential backoff, resuming the active conversation on the server.
+    if ((this.state.status === "ready" || (this.state.status === "connecting" && this.reconnects > 0)) && code !== 1000 && this.reconnects < MAX_RECONNECTS) {
       this.reconnects += 1;
       this.set({ ...this.state, status: "connecting", notice: { level: "warn", text: "Connection lost. Reconnecting…" } });
       const url = this.io.socketUrl();
       if (url) {
+        const backoffMs = Math.min(8_000, 600 * 2 ** (this.reconnects - 1));
         setTimeout(() => {
           if (!this.closing) this.open(url);
-        }, 600 * this.reconnects);
+        }, backoffMs);
         return;
       }
     }

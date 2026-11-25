@@ -1,3 +1,5 @@
+import { redactSecrets } from "../assistant/secrets.js";
+
 /**
  * The page as compact text for a model: role, name and state of the interactive and semantic nodes, each interactive
  * one with a ref (`e12`) the click/type tools take back. Pure functions over the accessibility tree and a DOM snapshot,
@@ -245,7 +247,7 @@ export function buildSnapshot(nodes: AxNode[], options: SnapshotOptions): Snapsh
   };
 
   if (root) walk(root, 0);
-  let text = head + lines.join("\n");
+  let text = redactSecrets(head + lines.join("\n")).text;
   if (truncated) text += `\n[snapshot cut at ${maxChars} characters: scroll or open a narrower page to see the rest]`;
   return { text, refs, info, truncated };
 }

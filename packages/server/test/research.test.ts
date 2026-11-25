@@ -195,7 +195,7 @@ describe("research routes", () => {
     assert.equal((await send(base, "/api/research", { commandId: "cmd-d", sessionId: "s1" })).status, 400, "question is required");
     assert.equal((await fetch(`${base}/api/research/nope`)).status, 404);
     assert.equal((await fetch(`${base}/api/research/nope/stop`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 404);
-    assert.equal((await send(base, `/api/research/${first.json.run.runId}/resume`, {})).status, 501);
+    assert.equal((await send(base, `/api/research/${first.json.run.runId}/resume`, {})).status, 409);
 
     const stopped = await send(base, `/api/research/${first.json.run.runId}/stop`, { writeReport: false });
     assert.equal(stopped.status, 200);

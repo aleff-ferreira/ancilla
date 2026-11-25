@@ -11,6 +11,8 @@ import { fold, identifiersOf, parseWhen, squash } from "./text.js";
 
 export interface ExtractContext {
   role: "user" | "assistant" | "tool";
+  /** Explicit provenance kind when known (for example `voice_utterance` on spoken turns). */
+  sourceKind?: SourceInput["kind"];
   sessionId?: string;
   itemId?: string;
   turnId?: string;
@@ -135,7 +137,7 @@ function volatileTtl(text: string): number | undefined {
 
 function source(ctx: ExtractContext, excerpt: string, trust: Trust): SourceInput {
   return {
-    kind: ctx.role === "user" ? "user_message" : ctx.role === "assistant" ? "assistant_message" : "tool_output",
+    kind: ctx.sourceKind ?? (ctx.role === "user" ? "user_message" : ctx.role === "assistant" ? "assistant_message" : "tool_output"),
     ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
     ...(ctx.itemId ? { itemId: ctx.itemId } : {}),
     ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
@@ -411,6 +413,134 @@ export function extractCandidates(message: string, ctx: ExtractContext): Candida
       identifiers: identifiersOf(draft.text),
       ...(parsed.about ? { about: parsed.about } : {}),
       rule: draft.rule,
+    });
+  }
+  return out;
+}
+
+const IMPLICIT_CHATTER_REJECT =
+  /^(?:ok(?:ay)?\s+thanks|thanks|thank you|looks good(?: to me)?|ship it|run\b|can you\b|could you\b|would you\b|please\s+(?:summarise|summarize|refactor|fix|check|run|open|read|review|explain)\b|that did not work|try another way|what\b|where\b|when\b|who\b|why\b|how\b|which\b)/i;
+
+const IMPLICIT_RULES: Rule[] = [
+  {
+    name: "implicit.fyi",
+    test: (s) => {
+      const m = /^(?:fyi|for your information|just so you know|heads up)\b[,:\s-]*(.+)$/i.exec(s);
+      if (!m) return null;
+      const body = squash(m[1] ?? "").replace(/[.!]+$/, "");
+      if (body.length < MIN_STATEMENT) return null;
+      return { ...classify(body), text: body, confidence: 0.78, rule: "implicit.fyi", basis: "inferred" };
+    },
+  },
+  {
+    name: "implicit.allergy_health",
+    test: (s) =>
+      /\bi(?:'m| am)\s+(?:allergic|intolerant)\s+to\s+\S/i.test(s) ||
+      /\b(?:tenho alergia a|sou al[ée]rgic[oa] a|soy al[ée]rgic[oa] a)\s+\S/iu.test(s)
+        ? { kind: "constraint", text: s, confidence: 0.85, rule: "implicit.allergy_health", basis: "inferred" }
+        : null,
+  },
+  {
+    name: "implicit.style_when",
+    test: (s) =>
+      /^(?:please\s+)?keep\s+(?:your\s+)?(?:answers|replies|responses|explanations)\s+\S/i.test(s)
+        ? { kind: "preference", text: s, confidence: 0.8, rule: "implicit.style_when", basis: "inferred" }
+        : null,
+  },
+  {
+    name: "implicit.our_property",
+    test: (s) => {
+      const m = /^our\s+([\w][\w\s'-]{1,36}?)\s+(?:is|are|=|lives in|runs on|goes in)\s+\S/i.exec(s);
+      if (!m) return null;
+      return {
+        kind: "fact",
+        slot: `project.${fold(m[1] as string).replace(/\s+/g, " ").trim()}`,
+        text: s,
+        confidence: 0.78,
+        rule: "implicit.our_property",
+        basis: "inferred",
+      };
+    },
+  },
+  {
+    name: "implicit.infra_fact",
+    test: (s) => {
+      if (
+        /^the\s+(?:[\w-]+\s+){0,3}?(?:server|cluster|database|db|branch|license|licence|bucket|registry|endpoint|url|port|host|region|ttl|limit|quota|roadmap|vpn|password|token|key|cert(?:ificate)?)\s+(?:is|are|lives|runs|goes|rotates|expires|drops|starts|ends)\b\s+\S/i.test(
+          s,
+        )
+      ) {
+        return { kind: "fact", text: s, confidence: 0.75, rule: "implicit.infra_fact", basis: "inferred" };
+      }
+      return null;
+    },
+  },
+  {
+    name: "implicit.scheduled_event",
+    test: (s) =>
+      /^(?:tomorrow(?:'s)?|today(?:'s)?|monday(?:'s)?|tuesday(?:'s)?|wednesday(?:'s)?|thursday(?:'s)?|friday(?:'s)?|next\s+week(?:'s)?)\s+[\w\s'-]{2,32}?\s+(?:is|starts|begins|happens)\s+(?:at|on|in)\s+\S/i.test(
+        s,
+      )
+        ? { kind: "event", text: s, confidence: 0.78, rule: "implicit.scheduled_event", basis: "inferred" }
+        : null,
+  },
+];
+
+/**
+ * Tier-1 sleep-consolidation extractor for natural conversational statements that carry no explicit `"Remember that ..."`
+ * prefix. Emits candidates with `basis: "inferred"` and `source.trust: "verified"` (`standing === 0`), so they never
+ * overwrite explicit (`standing === 3`) user notes and never accept untrusted/tool/assistant text.
+ */
+export function extractImplicitCandidates(message: string, ctx: ExtractContext): Candidate[] {
+  if (ctx.role !== "user") return [];
+  const explicit = extractCandidates(message, ctx);
+  const explicitTexts = new Set(explicit.map((c) => fold(c.text)));
+  const out: Candidate[] = [...explicit];
+
+  for (const raw of statements(ownWords(message))) {
+    const rawTrimmed = squash(raw);
+    if (rawTrimmed.length < MIN_STATEMENT || rawTrimmed.length > MAX_STATEMENT) continue;
+    if (/^[?¿]/.test(rawTrimmed) || /\?$/.test(rawTrimmed)) continue;
+    if (IMPLICIT_CHATTER_REJECT.test(rawTrimmed)) continue;
+
+    // Preserve leading "FYI" / "Please keep" before filler-stripping removes "please".
+    const repaired = stripSelfRepair(rawTrimmed);
+    const stripped = stripSelfRepair(strip(rawTrimmed));
+
+    let matched: Draft | null = null;
+    for (const rule of IMPLICIT_RULES) {
+      matched = rule.test(repaired) ?? rule.test(stripped);
+      if (matched) break;
+    }
+    if (!matched) {
+      for (const rule of RULES) {
+        matched = rule.test(stripped);
+        if (matched) {
+          matched = { ...matched, basis: "inferred", confidence: Math.min(0.8, matched.confidence) };
+          break;
+        }
+      }
+    }
+    if (!matched) continue;
+    const cleanText = squash(matched.text).replace(/[.!]+$/, "");
+    if (explicitTexts.has(fold(cleanText))) continue;
+    explicitTexts.add(fold(cleanText));
+
+    const when = matched.kind === "commitment" || matched.kind === "event" ? parseWhen(cleanText, ctx.observedAt, ctx.offsetMinutes) : null;
+    const revalidate = matched.kind === "working" ? undefined : volatileTtl(cleanText);
+    out.push({
+      intent: "remember",
+      kind: matched.kind,
+      text: cleanText,
+      ...(matched.slot ? { slot: matched.slot } : {}),
+      basis: "inferred",
+      confidence: matched.confidence,
+      source: source(ctx, rawTrimmed, "verified"),
+      scope: scopeFor(matched.kind, `${rawTrimmed} ${cleanText}`, ctx),
+      ...(when ? { dueAt: when.at } : {}),
+      ...(revalidate ? { revalidateAfterMs: revalidate } : {}),
+      identifiers: identifiersOf(cleanText),
+      rule: matched.rule,
     });
   }
   return out;

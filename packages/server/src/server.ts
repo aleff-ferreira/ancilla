@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { access, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -177,7 +177,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.31.0";
+export const ANCILLA_VERSION = "0.32.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -287,6 +287,11 @@ export interface ServerOptions {
   dataDirLock?: boolean;
   ownerLock?: Partial<OwnerLockDeps>;
   bootBudgetMs?: number;
+  masterKey?: Buffer | Uint8Array | null;
+  hmacSessionCookies?: boolean;
+  publicHealth?: boolean;
+  residentMode?: boolean;
+  tokenFile?: string | null;
 }
 
 interface StartToken {
@@ -998,9 +1003,14 @@ export class AncillaServer {
       | "dataDirLock"
       | "ownerLock"
       | "bootBudgetMs"
+      | "masterKey"
+      | "hmacSessionCookies"
+      | "publicHealth"
+      | "residentMode"
+      | "tokenFile"
     >
   > &
-    Pick<ServerOptions, "staticDir" | "token" | "findNativeMuse"> & {
+    Pick<ServerOptions, "staticDir" | "token" | "findNativeMuse" | "hmacSessionCookies" | "publicHealth" | "residentMode" | "tokenFile"> & {
       platform: string;
       distro?: string;
       musePath?: string | null;
@@ -1048,6 +1058,10 @@ export class AncillaServer {
   private readonly preparedFiles = new Map<string, { root: string; name: string; size: number; at: number }>();
   private readonly sessionListeners = new Map<string, Set<SessionNotificationHandler>>();
   private readonly providerHostFactory?: ProviderHostFactory;
+  private readonly masterKey: Buffer | Uint8Array | null;
+  private readonly sessionCookieSecret = randomBytes(32);
+  private readonly assistantMcpToken = randomBytes(32).toString("hex");
+  private sessionCookieEpoch = 1;
   private providerSecrets: FileSecretStore | null = null;
   private profileIsolator: ProfileIsolator | null = null;
   private providerProbeCache: { at: number; probes: Record<string, ProviderBinaryProbe> } | null = null;
@@ -1060,6 +1074,7 @@ export class AncillaServer {
   constructor(serverOpts: ServerOptions = {}) {
     this.hasCustomHostFactory = serverOpts.hostFactory !== undefined;
     this.providerHostFactory = serverOpts.providerHostFactory;
+    this.masterKey = serverOpts.masterKey ?? null;
 
     this.hostStartTimeoutMs = resolveHostStartTimeoutMs({
       option: serverOpts.hostStartTimeoutMs,
@@ -1069,12 +1084,19 @@ export class AncillaServer {
 
     this.hostWaits = { ...DEFAULT_HOST_WAITS, ...(serverOpts.hostWaits ?? {}) };
 
+    const resolvedToken =
+      serverOpts.token !== undefined ? serverOpts.token : (process.env["ANCILLA_SERVER_TOKEN"]?.trim() || null);
+
     this.options = {
       port: serverOpts.port ?? 3127,
       host: serverOpts.host ?? "127.0.0.1",
       dataDir: serverOpts.dataDir ?? ":memory:",
       staticDir: serverOpts.staticDir ? resolve(serverOpts.staticDir) : null,
-      token: serverOpts.token ?? null,
+      token: resolvedToken,
+      hmacSessionCookies: serverOpts.hmacSessionCookies,
+      publicHealth: serverOpts.publicHealth,
+      residentMode: serverOpts.residentMode,
+      tokenFile: serverOpts.tokenFile ?? null,
       allowOrigins: serverOpts.allowOrigins ? [...serverOpts.allowOrigins] : [],
       allowHosts: serverOpts.allowHosts ? [...serverOpts.allowHosts] : [],
       platform: serverOpts.platform ?? process.platform,
@@ -1169,6 +1191,8 @@ export class AncillaServer {
         startedAt: new Date(this.bootStartedAt).toISOString(),
         ancillaVersion: ANCILLA_VERSION,
         platform: process.platform,
+        ...(serverOpts.residentMode ? { mode: "resident" as const } : {}),
+        ...(serverOpts.tokenFile ? { tokenFile: serverOpts.tokenFile } : {}),
       },
       this.ownerDeps,
       { enabled: serverOpts.dataDirLock !== false },
@@ -1227,7 +1251,7 @@ export class AncillaServer {
       const folder = inMemory ? null : join(this.options.dataDir, "connectors");
       const log = (line: string): void => this.log(line);
       const audit = new AuditLog(folder ? join(folder, "activity.jsonl") : null, log);
-      const secrets = new FileSecretStore(folder ? join(folder, "secrets.json") : null, () => Date.now(), log);
+      const secrets = new FileSecretStore(folder ? join(folder, "secrets.json") : null, () => Date.now(), log, this.masterKey);
       this.connectorState = { registry: new ConnectorRegistry({ file: folder ? join(folder, "connectors.json") : null, secrets, audit, open: makeOpener(ANCILLA_VERSION), log }), audit };
     }
     return this.connectorState;
@@ -1641,6 +1665,7 @@ export class AncillaServer {
     if (!this.voiceService) {
       this.voiceService = new VoiceService({
         dataDir: this.options.dataDir,
+        masterKey: this.masterKey,
         assistant: (create) => this.assistantFor(create),
         log: (line) => this.log(line),
         // The same four things a task uses to run in a Muse thread: a call thinks in one, and shows in the sidebar like any other.
@@ -1843,6 +1868,7 @@ export class AncillaServer {
       if (!this.voiceSockets) {
         this.voiceSockets = new VoiceSocketServer(() => this.voiceFor(), (line) => this.log(line));
       }
+      this.assistant?.preemptSleep("voice_call");
       this.voiceSockets.handleUpgrade(req, socket, head);
     } catch (error) {
       this.log(`a voice socket could not be opened: ${errorInfo(error).message}`);
@@ -1933,6 +1959,7 @@ export class AncillaServer {
     try {
       this.assistant = AssistantService.open(this.options.dataDir, {
         log: (line) => this.log(line),
+        masterKey: this.masterKey,
         emit: (event) => {
           this.emit("ancilla", event);
           // A call that is open hears of a task that changed, to say so when there is a lull.
@@ -2579,19 +2606,21 @@ export class AncillaServer {
       return;
     }
     let serializedMessage: string;
+    let eventId: number | undefined;
     try {
       const jsonBody = JSON.stringify(eventPayload);
       if (typeof jsonBody !== "string") {
         throw new TypeError("the event has no JSON form");
       }
-      serializedMessage = `event: ${eventType}\ndata: ${jsonBody}\n\n`;
+      eventId = (this.nextSseEventId += 1);
+      serializedMessage = `id: ${eventId}\nevent: ${eventType}\ndata: ${jsonBody}\n\n`;
     } catch (serializationErr) {
       this.sse.countSerializationFailure();
       const errDetail = serializationErr instanceof Error ? serializationErr.message : String(serializationErr);
       this.log(`event stream: could not serialise a ${eventType} event: ${errDetail}`);
       return;
     }
-    this.sse.publish(serializedMessage);
+    this.sse.publish(serializedMessage, eventId);
   }
 
   private isResearchFrame(eventType: string, eventPayload: unknown): boolean {
@@ -2668,6 +2697,35 @@ export class AncillaServer {
   }
 
   private static readonly AUTH_COOKIE = "ancilla_token";
+  private static readonly AUTH_SESSION_COOKIE = "ancilla_session";
+
+  private issueSessionCookie(maxAgeSec = 604800): string {
+    const sid = randomBytes(12).toString("hex");
+    const exp = Math.floor(Date.now() / 1000) + maxAgeSec;
+    const payload = `v1.${sid}.${exp}.${this.sessionCookieEpoch}`;
+    const sig = createHmac("sha256", this.sessionCookieSecret)
+      .update(`${payload}:${this.options.token ?? ""}`)
+      .digest("base64url");
+    return `${payload}.${sig}`;
+  }
+
+  private verifySessionCookie(raw: string | null): boolean {
+    if (!raw || !this.options.token) return false;
+    const parts = raw.split(".");
+    if (parts.length !== 5 || parts[0] !== "v1") return false;
+    const [, sid, expRaw, epochRaw, sig] = parts;
+    if (!sid || !expRaw || !epochRaw || !sig) return false;
+    const exp = Number(expRaw);
+    const epoch = Number(epochRaw);
+    if (!Number.isFinite(exp) || !Number.isFinite(epoch)) return false;
+    if (epoch !== this.sessionCookieEpoch) return false;
+    if (exp < Math.floor(Date.now() / 1000)) return false;
+    const payload = `v1.${sid}.${expRaw}.${epochRaw}`;
+    const expectedSig = createHmac("sha256", this.sessionCookieSecret)
+      .update(`${payload}:${this.options.token}`)
+      .digest("base64url");
+    return safeEqual(sig, expectedSig);
+  }
 
   private foreignOrigin(incomingReq: IncomingMessage): string | null {
     const rawOrigin = incomingReq.headers["origin"];
@@ -2731,6 +2789,10 @@ export class AncillaServer {
     if (!activeToken) {
       return (true);
     }
+    const sessionCookie = this.cookie(incomingReq, AncillaServer.AUTH_SESSION_COOKIE);
+    if (this.verifySessionCookie(sessionCookie)) {
+      return (true);
+    }
     const storedCookie = this.cookie(incomingReq, AncillaServer.AUTH_COOKIE);
     if (storedCookie !== null && safeEqual(storedCookie, activeToken)) {
       return (true);
@@ -2744,6 +2806,28 @@ export class AncillaServer {
     const requestUrl = new URL(incomingReq.url ?? "/", "http://localhost");
     const tokenParam = requestUrl.searchParams.get("token");
     return tokenParam !== null && safeEqual(tokenParam, activeToken);
+  }
+
+  /** Dedicated capability-scoped token accepted strictly on loopback `POST /api/assistant/mcp` and nowhere else. */
+  get mcpCapabilityToken(): string {
+    return this.assistantMcpToken;
+  }
+
+  private mcpAuthorized(incomingReq: IncomingMessage): boolean {
+    if (this.foreignOrigin(incomingReq) !== null) {
+      return false;
+    }
+    const remote = incomingReq.socket?.remoteAddress;
+    if (remote && !isLoopbackBind(remote.replace(/^::ffff:/i, ""))) {
+      return false;
+    }
+    const authHeader = incomingReq.headers["authorization"];
+    const prefix = "Bearer ";
+    if (typeof authHeader === "string" && authHeader.startsWith(prefix)) {
+      return safeEqual(authHeader.slice(prefix.length), this.assistantMcpToken);
+    }
+    const mcpHeader = incomingReq.headers["x-ancilla-mcp-token"];
+    return typeof mcpHeader === "string" && safeEqual(mcpHeader, this.assistantMcpToken);
   }
 
   private json(outgoingRes: ServerResponse, statusCode: number, responseBody: unknown): void {
@@ -2876,7 +2960,14 @@ export class AncillaServer {
       outgoingRes.end();
       return;
     }
-    if (!(httpMethod === "POST" && routePath === "/api/auth") && !this.authorized(incomingReq)) {
+    const isMcpPost = httpMethod === "POST" && routePath === "/api/assistant/mcp";
+    const isPublicHealth = this.options.publicHealth === true && httpMethod === "GET" && routePath === "/api/health";
+    if (
+      !(httpMethod === "POST" && routePath === "/api/auth") &&
+      !isPublicHealth &&
+      !this.authorized(incomingReq) &&
+      !(isMcpPost && this.mcpAuthorized(incomingReq))
+    ) {
       this.fail(outgoingRes, 401, "Missing or invalid token.");
       return;
     }
@@ -2897,7 +2988,7 @@ export class AncillaServer {
       return;
     }
     if (this.options.staticDir && httpMethod === "GET") {
-      const wasServed = await this.serveStatic(routePath, outgoingRes);
+      const wasServed = await this.serveStatic(routePath, outgoingRes, incomingReq, targetUrl);
       if (wasServed) {
         return;
       }
@@ -2925,8 +3016,11 @@ export class AncillaServer {
         throw new HttpError(401, mismatchError);
       }
       const isCrossOrigin = this.foreignOrigin(req) !== null;
+      const useHmacSession = authPayload["hmacSession"] === true || this.options.hmacSessionCookies === true;
+      const cookieName = useHmacSession ? AncillaServer.AUTH_SESSION_COOKIE : AncillaServer.AUTH_COOKIE;
+      const cookieValue = useHmacSession ? this.issueSessionCookie(604800) : this.options.token;
       const cookieDirectives = [
-        `${AncillaServer.AUTH_COOKIE}=${encodeURIComponent(this.options.token)}`,
+        `${cookieName}=${encodeURIComponent(cookieValue)}`,
         "Path=/",
         "HttpOnly",
         "Max-Age=604800",
@@ -2936,11 +3030,32 @@ export class AncillaServer {
         cookieDirectives.push("Secure");
       }
       res.setHeader("set-cookie", cookieDirectives.join("; "));
-      this.json(res, 200, { ok: true, required: true as const });
+      this.json(res, 200, { ok: true, required: true as const, sessionCookie: useHmacSession });
+      return (true);
+    }
+
+    if (path === "/api/auth/revoke" && method === "POST") {
+      this.sessionCookieEpoch += 1;
+      const isCrossOrigin = this.foreignOrigin(req) !== null;
+      const clearAttrs = `Path=/; HttpOnly; Max-Age=0; ${isCrossOrigin ? "SameSite=None; Secure" : "SameSite=Lax"}`;
+      res.setHeader("set-cookie", [
+        `${AncillaServer.AUTH_SESSION_COOKIE}=; ${clearAttrs}`,
+        `${AncillaServer.AUTH_COOKIE}=; ${clearAttrs}`,
+      ]);
+      this.json(res, 200, { ok: true, revoked: true, epoch: this.sessionCookieEpoch });
       return (true);
     }
 
     if (path === "/api/health" && method === "GET") {
+      if (!this.authorized(req)) {
+        this.json(res, 200, {
+          ok: true,
+          closing: this.closed,
+          version: ANCILLA_VERSION,
+          instanceId: this.instanceId,
+        });
+        return (true);
+      }
       const healthStatus = {
         ok: true,
         closing: this.closed,
@@ -3035,7 +3150,7 @@ export class AncillaServer {
 
     if (path === "/api/events" && method === "GET") {
       const responseStream = res;
-      this.serveEvents(responseStream);
+      this.serveEvents(responseStream, req, url);
       return (true);
     }
 
@@ -3587,6 +3702,184 @@ export class AncillaServer {
     }
     if (isSentinelPath(path)) {
       this.sendAssistant(res, await this.sentinelHostFor().handle({ method, path, query: url.searchParams, body: () => this.readBody(req) }));
+      return true;
+    }
+    if (path === "/api/assistant/mcp" && method === "POST") {
+      const rpc = await this.readBody(req);
+      const id = rpc["id"] ?? null;
+      const rpcMethod = str(rpc["method"]) ?? "";
+      const params = asRecord(rpc["params"]) ?? {};
+      if (rpc["id"] === undefined && rpcMethod.startsWith("notifications/")) {
+        res.writeHead(202, {
+          "cache-control": "no-store",
+          ...FRAME_HEADERS,
+        });
+        res.end();
+        return true;
+      }
+      if (rpcMethod === "ping") {
+        this.json(res, 200, { jsonrpc: "2.0", id, result: {} });
+        return true;
+      }
+      if (rpcMethod === "initialize") {
+        this.json(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "ancilla-assistant-mcp", version: ANCILLA_VERSION },
+          },
+        });
+        return true;
+      }
+      if (rpcMethod === "tools/list") {
+        this.json(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: [
+              {
+                name: "assistant_recall",
+                description: "Read-only query against the user's local Ancilla memory and project constraints.",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    query: { type: "string" },
+                    project: { type: "string" },
+                  },
+                  required: ["query"],
+                },
+              },
+              {
+                name: "delegate_dag_task",
+                description: "Queue a capability-typed multi-step DAG task in Ancilla's executive (writes stay gated by user policy).",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    goal: { type: "string" },
+                    cwd: { type: "string" },
+                    allowWrites: { type: "boolean" },
+                    connectors: { type: "array", items: { type: "string" } },
+                    urls: { type: "array", items: { type: "string" } },
+                    steps: { type: "array", items: { type: "object" } },
+                  },
+                  required: ["goal", "cwd"],
+                },
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      if (rpcMethod === "tools/call") {
+        const toolName = str(params["name"]) ?? "";
+        const toolArgs = asRecord(params["arguments"]) ?? {};
+        if (toolName === "assistant_recall") {
+          const svc = this.assistantFor(false);
+          const q = str(toolArgs["query"]) ?? "";
+          const rawProj = str(toolArgs["project"]);
+          const proj = rawProj ? normalizeCwd(rawProj) : undefined;
+          let recalledText: string | null = null;
+          if (svc && svc.store.getProfile().enabled) {
+            recalledText = await svc.taskContext({
+              text: q,
+              sessionId: str(toolArgs["sessionId"]) ?? null,
+              project: proj ?? "",
+              account: str(toolArgs["account"]) ?? null,
+            });
+            if (recalledText === null) {
+              recalledText = svc.store.retrieve({ text: q, ...(proj ? { project: proj } : {}) }).text || "(No matching saved memory.)";
+            }
+          }
+          this.json(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: recalledText ?? "(Assistant memory is not enabled.)" }],
+            },
+          });
+          return true;
+        }
+        if (toolName === "delegate_dag_task") {
+          const svc = this.assistantFor(true);
+          if (!svc?.executive) {
+            this.json(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "Assistant executive is unavailable." },
+            });
+            return true;
+          }
+          try {
+            const { parseTaskSpec } = await import("./assistant/tasks.js");
+            const { buildPrivilegedPlan } = await import("./assistant/planner.js");
+            const rawGoal = str(toolArgs["goal"]) ?? "";
+            const rawCwd = str(toolArgs["cwd"]) ?? "";
+            const allowWrites = toolArgs["allowWrites"] === true;
+            const explicitSteps = Array.isArray(toolArgs["steps"]) ? toolArgs["steps"] : undefined;
+            const connectors = Array.isArray(toolArgs["connectors"])
+              ? toolArgs["connectors"].filter((c): c is string => typeof c === "string")
+              : undefined;
+            const urls = Array.isArray(toolArgs["urls"])
+              ? toolArgs["urls"].filter((u): u is string => typeof u === "string")
+              : undefined;
+            const verifyCommand =
+              toolArgs["verifyCommand"] && typeof toolArgs["verifyCommand"] === "object"
+                ? (toolArgs["verifyCommand"] as { program: string; args?: string[] })
+                : null;
+            const plannedSteps =
+              explicitSteps ??
+              (connectors || urls || verifyCommand
+                ? buildPrivilegedPlan({
+                    goal: rawGoal,
+                    cwd: rawCwd,
+                    allowWrites,
+                    connectors,
+                    urls,
+                    verifyCommand,
+                    store: svc.store,
+                  })
+                : undefined);
+            const spec = parseTaskSpec(
+              {
+                goal: rawGoal,
+                cwd: rawCwd,
+                allowWrites,
+                ...(plannedSteps ? { steps: plannedSteps } : {}),
+              },
+              svc.store.getProfile(),
+              (c) => svc.projectKey(c),
+            );
+            const created = svc.executive.create(spec);
+            this.json(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ taskId: created.id, status: created.status, title: created.title }) }],
+              },
+            });
+          } catch (err) {
+            this.json(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: err instanceof Error ? err.message : String(err) },
+            });
+          }
+          return true;
+        }
+        this.json(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Unknown MCP tool: ${toolName}` },
+        });
+        return true;
+      }
+      this.json(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Unsupported MCP method: ${rpcMethod}` },
+      });
       return true;
     }
     if (isAssistantPath(path)) {
@@ -4447,17 +4740,28 @@ export class AncillaServer {
     return computedEnvView;
   }
 
-  private serveEvents(outgoingRes: ServerResponse): void {
+  private nextSseEventId = 0;
+
+  private serveEvents(outgoingRes: ServerResponse, req?: IncomingMessage, url?: URL): void {
     outgoingRes.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       connection: "keep-alive",
       "x-accel-buffering": "no",
     });
-    this.sse.add(outgoingRes, `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION })}\n\n`);
+    const rawHeader = req?.headers?.["last-event-id"];
+    const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    const rawCursor = headerVal ?? url?.searchParams.get("lastEventId") ?? undefined;
+    const parsedCursor = rawCursor !== undefined && /^\d+$/.test(rawCursor.trim()) ? Number.parseInt(rawCursor.trim(), 10) : undefined;
+    this.sse.add(outgoingRes, `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION })}\n\n`, parsedCursor);
   }
 
-  private async serveStatic(requestedUrlPath: string, outgoingRes: ServerResponse): Promise<boolean> {
+  private async serveStatic(
+    requestedUrlPath: string,
+    outgoingRes: ServerResponse,
+    incomingReq?: IncomingMessage,
+    targetUrl?: URL,
+  ): Promise<boolean> {
     const baseStaticDir = this.options.staticDir;
     if (!baseStaticDir) {
       return (false);
@@ -4472,6 +4776,17 @@ export class AncillaServer {
       const actualFilePath = targetStat.isDirectory() ? join(normalizedFullPath, "index.html") : normalizedFullPath;
       const fileBytes = await readFile(actualFilePath);
       const isImmutableAsset = actualFilePath.includes(`${sep}assets${sep}`);
+      const activeToken = this.options.token;
+      const queryToken = targetUrl?.searchParams.get("token") ?? null;
+      if (activeToken && queryToken !== null && incomingReq && this.foreignOrigin(incomingReq) === null && safeEqual(queryToken, activeToken)) {
+        const useHmacSession = this.options.hmacSessionCookies === true;
+        const cookieName = useHmacSession ? AncillaServer.AUTH_SESSION_COOKIE : AncillaServer.AUTH_COOKIE;
+        const cookieValue = useHmacSession ? this.issueSessionCookie(604800) : activeToken;
+        outgoingRes.setHeader(
+          "set-cookie",
+          `${cookieName}=${encodeURIComponent(cookieValue)}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax`,
+        );
+      }
       outgoingRes.writeHead(200, {
         "content-type": MIME[extname(actualFilePath)] ?? "application/octet-stream",
         "cache-control": isImmutableAsset ? "public, max-age=31536000, immutable" : "no-cache",
@@ -6654,7 +6969,34 @@ export class AncillaServer {
       return true;
     }
     if (method === "POST" && action === "resume") {
-      throw new HttpError(501, "Resuming an interrupted research run is not available yet; start a new one.");
+      await this.readBody(req);
+      const settings = this.store.getResearchSettings();
+      if (!settings.enabled) {
+        throw new HttpError(400, "Deep research is switched off in Settings.");
+      }
+      if (record.status !== "interrupted") {
+        throw new HttpError(409, "Only an interrupted research run can be resumed.");
+      }
+      if (!record.state) {
+        throw new HttpError(409, "This interrupted run stopped before its first checkpoint; start a new one.");
+      }
+      const thread = this.researchThreadFor(record.sessionId);
+      if (!thread) {
+        throw new HttpError(404, "Unknown session.");
+      }
+      for (const other of this.store.listResearchRuns(record.sessionId)) {
+        if (other.id === record.id || (other.status !== "queued" && other.status !== "running")) {
+          continue;
+        }
+        if (this.researchJobs.isActive(other.id)) {
+          throw new HttpError(409, "This thread already has a research run in progress.");
+        }
+        this.researchJobs.markInterrupted(other, "The run was found in flight without a job running it.");
+      }
+      this.store.updateSession(record.sessionId, { activityAt: nowIso() });
+      const run = this.researchJobs.resume(record, thread);
+      this.json(res, 200, { run });
+      return true;
     }
     return false;
   }
@@ -8322,6 +8664,7 @@ export class AncillaServer {
         inMemory ? null : join(this.options.dataDir, "provider-secrets.json"),
         () => Date.now(),
         (line) => this.log(line),
+        this.masterKey,
       );
       this.profileIsolator = new ProfileIsolator(
         inMemory ? null : this.options.dataDir,
@@ -9140,6 +9483,14 @@ export class AncillaServer {
           defaultModelId: account.defaultModelId,
           customModels: account.customModels,
           journal: this.store.sessionJournal(),
+          workingMemoryCompactor: (sess, prefix) =>
+            this.assistantFor(false)?.workingMemory.compactChatHistory({
+              sessionId: sess.sessionId,
+              project: sess.workspaceRoot,
+              providerId: "api",
+              reason: "compaction_75pct",
+              droppedMessages: prefix,
+            }) ?? null,
         });
       }
     } else {
@@ -9180,13 +9531,30 @@ export class AncillaServer {
         account,
         viaWsl: plan.viaWsl,
       });
+      const boundAddr = this.server?.address();
+      const mcpPort = boundAddr && typeof boundAddr === "object" ? boundAddr.port : this.options.port;
+      const mcpEnv: Record<string, string> =
+        mcpPort > 0
+          ? {
+              ANCILLA_ASSISTANT_MCP_URL: `http://127.0.0.1:${mcpPort}/api/assistant/mcp`,
+              ANCILLA_ASSISTANT_MCP_TOKEN: this.assistantMcpToken,
+            }
+          : {};
+      const baseCliEnv = Object.fromEntries(
+        Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      );
+      if (plan.viaWsl && mcpPort > 0) {
+        const existingWslEnv = baseCliEnv["WSLENV"] ? `${baseCliEnv["WSLENV"]}:` : "";
+        baseCliEnv["WSLENV"] = `${existingWslEnv}ANCILLA_ASSISTANT_MCP_URL/u:ANCILLA_ASSISTANT_MCP_TOKEN/u`;
+      }
       target = {
         command: plan.command,
         args: plan.args,
         cwd: plan.cwd,
-        env: Object.fromEntries(
-          Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-        ),
+        env: {
+          ...baseCliEnv,
+          ...mcpEnv,
+        },
       };
       this.assertStartWanted(token);
       if (this.providerHostFactory) {

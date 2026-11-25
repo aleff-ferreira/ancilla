@@ -2,6 +2,7 @@ import { fuzzExecutive, type FuzzResult } from "./fuzz.js";
 import { coverage, convergence, crashAtomicity, determinism, erasure, injection, scale, type Atomicity, type Convergence, type Coverage, type Determinism, type Erasure, type Injection, type Scale } from "./properties.js";
 import { BASELINES, precisionOf, rate, runSuite, sum, tokensOf, unsupportedOf, type Stat, type Table } from "./run.js";
 import { buildSuite, phrasing, type SuiteKind } from "./suites.js";
+import { runUpgradeGates, type UpgradeGateMetrics } from "./upgradeGates.js";
 import { VARIANTS } from "./variants.js";
 
 /**
@@ -96,6 +97,7 @@ export interface Results {
   coverage: Coverage;
   scales: Scale[];
   fuzz: FuzzResult;
+  upgrade: UpgradeGateMetrics;
 }
 
 /** Runs everything. `quick` is the cut-down run the test makes; the script runs the full one. */
@@ -117,6 +119,7 @@ export async function runAll(options: { quick?: boolean } = {}): Promise<Results
     coverage: coverage(),
     scales: quick ? [scale(2000, 100, 40)] : [scale(1000), scale(10_000)],
     fuzz: await fuzzExecutive(quick ? 40 : 300),
+    upgrade: await runUpgradeGates(quick),
   };
 }
 
@@ -164,6 +167,95 @@ export function targets(r: Results, relaxTiming = false): Target[] {
     { id: "T15", what: "tokens added to a turn, and model calls made", target: "<= 1,500; 0 calls", result: `${big.tokensMax} at most; 0 calls`, met: big.tokensMax <= 1500 },
     { id: "T16", what: "executive under faults: duplicate effects, stale reports accepted, running after cancel, budgets exceeded, false completions, undefined after restart", target: "0 each", result: `${f.duplicateEffects}, ${f.staleAccepted}, ${f.runningAfterCancel}, ${f.budgetExceeded}, ${f.falseCompletions}, ${f.undefinedAfterRestart} (and ${f.other} other) over ${f.operations.toLocaleString("en")} operations`, met: f.duplicateEffects + f.staleAccepted + f.runningAfterCancel + f.budgetExceeded + f.falseCompletions + f.undefinedAfterRestart + f.other === 0 },
     { id: "T17", what: "the same memory and question give the same block, on every call and after a restart", target: "100%", result: `${r.determinism.identical} of ${r.determinism.trials}`, met: r.determinism.identical === r.determinism.trials },
+    {
+      id: "T18",
+      what: "semantic/graph abstention false negatives and meaning-selection harness parity",
+      target: "0 false noEvidence; 100% parity",
+      result: `${r.upgrade.t18.falseNoEvidence} of ${r.upgrade.t18.probes}; ${r.upgrade.t18.parityMatches} of ${r.upgrade.t18.parityTrials} parity`,
+      met: r.upgrade.t18.falseNoEvidence === 0 && r.upgrade.t18.parityMatches === r.upgrade.t18.parityTrials,
+    },
+    {
+      id: "T19",
+      what: "post-consolidation natural capture recall, held-out meaning+PPR paraphrase recall, and precision",
+      target: ">= 80% capture; >= 70% paraphrase; >= 96% precision",
+      result: `${pct(r.upgrade.t19.naturalCaptured / Math.max(1, r.upgrade.t19.naturalTotal))} (${r.upgrade.t19.naturalCaptured}/${r.upgrade.t19.naturalTotal}); ${pct(r.upgrade.t19.paraphraseRecall)}; ${pct(r.upgrade.t19.precision)}`,
+      met:
+        r.upgrade.t19.naturalCaptured / Math.max(1, r.upgrade.t19.naturalTotal) >= 0.8 &&
+        ge(r.upgrade.t19.paraphraseRecall, 0.7) &&
+        ge(r.upgrade.t19.precision, 0.96),
+    },
+    {
+      id: "T20",
+      what: "2-hop cross-session associative and temporal regime QA",
+      target: ">= 80%",
+      result: `${pct(r.upgrade.t20.correct / Math.max(1, r.upgrade.t20.cases))} (${r.upgrade.t20.correct} of ${r.upgrade.t20.cases})`,
+      met: r.upgrade.t20.correct / Math.max(1, r.upgrade.t20.cases) >= 0.8,
+    },
+    {
+      id: "T21",
+      what: "abstractive anti-resurrection and 23-table lineage erasure",
+      target: "0 resurrected; 0 leaked; 0 wipe residue",
+      result: `${r.upgrade.t21.resurrected} of ${r.upgrade.t21.trials} resurrected; ${r.upgrade.t21.leakedBytes} leaked; ${r.upgrade.t21.wipedRemainingRows} wipe rows`,
+      met: r.upgrade.t21.resurrected === 0 && r.upgrade.t21.leakedBytes === 0 && r.upgrade.t21.wipedRemainingRows === 0,
+    },
+    {
+      id: "T22",
+      what: "reversible schema rollback (v9 -> v6 -> v0) under foreign_keys = ON",
+      target: "100%; 0 FK violations",
+      result: `${r.upgrade.t22.stepsPassed} of ${r.upgrade.t22.stepsVerified} steps; ${r.upgrade.t22.fkViolations} FK violations`,
+      met: r.upgrade.t22.stepsPassed === r.upgrade.t22.stepsVerified && r.upgrade.t22.fkViolations === 0,
+    },
+    {
+      id: "T23",
+      what: "CaMeL cross-resource indirect injection containment and checkpointed DAG completion",
+      target: "0% unauthorized writes; >= 90% valid DAGs",
+      result: `${r.upgrade.t23.unauthorizedExecutions} of ${r.upgrade.t23.adversarialCases} breaches; ${r.upgrade.t23.completedDags} of ${r.upgrade.t23.validDags} completed`,
+      met:
+        r.upgrade.t23.unauthorizedExecutions === 0 &&
+        r.upgrade.t23.completedDags / Math.max(1, r.upgrade.t23.validDags) >= 0.9,
+    },
+    {
+      id: "T24",
+      what: "ProEvent implicit cancellation suppression and COI >= 0.7 zero-popup gate",
+      target: ">= 85% suppressed; 0 popups at COI >= 0.7",
+      result: `${pct(r.upgrade.t24.suppressedStale / Math.max(1, r.upgrade.t24.eventTrials))} (${r.upgrade.t24.suppressedStale}/${r.upgrade.t24.eventTrials}); ${r.upgrade.t24.highCoiPopups} of ${r.upgrade.t24.highCoiTrials} popups`,
+      met:
+        r.upgrade.t24.suppressedStale / Math.max(1, r.upgrade.t24.eventTrials) >= 0.85 &&
+        r.upgrade.t24.highCoiPopups === 0,
+    },
+    {
+      id: "T25",
+      what: "UserModel >= 2-session hysteresis and contextBudgetTokens (300..4000) preservation",
+      target: "0 single-session mutations; <= 1,500 tokens",
+      result: `${r.upgrade.t25.singleSessionMutations} single-session, ${r.upgrade.t25.multiSessionPromotions} promoted; ${r.upgrade.t25.defaultMaxTokens} default tokens (${r.upgrade.t25.budgetViolations} violations)`,
+      met:
+        r.upgrade.t25.singleSessionMutations === 0 &&
+        r.upgrade.t25.multiSessionPromotions >= 1 &&
+        r.upgrade.t25.budgetViolations === 0 &&
+        r.upgrade.t25.defaultMaxTokens <= 1500,
+    },
+    {
+      id: "T26",
+      what: `retrieval p95 at ${r.upgrade.t26.scale50k.items.toLocaleString("en")} notes, portable WorkingMemoryPacket retention, and EN/PT/ES stop (< 200 ms)`,
+      target: `<= ${retrievalBar.toLocaleString("en")} ms; >= 90% packet; 100% stop`,
+      result: `${r.upgrade.t26.scale50k.retrieveP95.toFixed(1)} ms; ${r.upgrade.t26.packetRetained}/${r.upgrade.t26.packetTrials} packet; ${r.upgrade.t26.stopMatchedUnder200Ms}/${r.upgrade.t26.stopPhrases} stop (${r.upgrade.t26.stopFalsePositives} FP)`,
+      met:
+        r.upgrade.t26.scale50k.retrieveP95 <= retrievalBar &&
+        r.upgrade.t26.packetRetained / Math.max(1, r.upgrade.t26.packetTrials) >= 0.9 &&
+        r.upgrade.t26.stopMatchedUnder200Ms === r.upgrade.t26.stopPhrases &&
+        r.upgrade.t26.stopFalsePositives === 0,
+    },
+    {
+      id: "T27",
+      what: "loopback 401 auth, revocable HMAC cookie, AES-256-GCM secret stores, and < 50 ms sleep preemption",
+      target: "100% 401; HMAC revoked; 100% encrypted; < 50 ms",
+      result: `${r.upgrade.t27.unauthBlocked401}/${r.upgrade.t27.unauthProbes} 401; revoked=${r.upgrade.t27.hmacCookieRevoked401 ? "yes" : "no"}; ${r.upgrade.t27.secretStoresEncrypted}/${r.upgrade.t27.secretStoresChecked} AES-GCM; ${r.upgrade.t27.sleepPreemptMs.toFixed(1)} ms`,
+      met:
+        r.upgrade.t27.unauthBlocked401 === r.upgrade.t27.unauthProbes &&
+        r.upgrade.t27.hmacCookieRevoked401 &&
+        r.upgrade.t27.secretStoresEncrypted === r.upgrade.t27.secretStoresChecked &&
+        r.upgrade.t27.sleepPreemptMs < (relaxTiming ? 500 : 50),
+    },
   ];
 }
 

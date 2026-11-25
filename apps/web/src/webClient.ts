@@ -62,6 +62,18 @@ export interface Daemon {
 
 const STORAGE_DAEMON_KEY = "ancilla:daemon";
 
+function isTauriWebview(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function clearPersistedDaemon(): void {
+  try {
+    window.localStorage.removeItem(STORAGE_DAEMON_KEY);
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
 /** Reads the active daemon endpoint specification from local storage. */
 function readPersistedDaemon(): Daemon | null {
   try {
@@ -71,6 +83,10 @@ function readPersistedDaemon(): Daemon | null {
     if (parsedObj && typeof parsedObj === "object") {
       const endpointBase = typeof parsedObj.base === "string" ? parsedObj.base : "";
       const secretToken = typeof parsedObj.token === "string" ? parsedObj.token : null;
+      if (isTauriWebview() && endpointBase === "") {
+        clearPersistedDaemon();
+        return { base: "", token: null };
+      }
       return { base: endpointBase, token: secretToken };
     }
     return null;
@@ -81,6 +97,10 @@ function readPersistedDaemon(): Daemon | null {
 
 /** Saves the active daemon endpoint specification to local storage. */
 function writePersistedDaemon(settings: Daemon): void {
+  if (isTauriWebview() && settings.base === "") {
+    clearPersistedDaemon();
+    return;
+  }
   try {
     window.localStorage.setItem(STORAGE_DAEMON_KEY, JSON.stringify(settings));
   } catch {
@@ -94,7 +114,12 @@ function resolveInitialDaemon(): Daemon {
   const tokenFromUrl = query.get("token");
   if (tokenFromUrl) {
     const freshSettings: Daemon = { base: "", token: tokenFromUrl };
-    writePersistedDaemon(freshSettings);
+    // Tauri desktop WebViews exchange the boot token for an HttpOnly HMAC session cookie in memory and purge any legacy localStorage token.
+    if (isTauriWebview()) {
+      clearPersistedDaemon();
+    } else {
+      writePersistedDaemon(freshSettings);
+    }
     query.delete("token");
     const serializedQuery = query.toString();
     const sanitizedUrl = `${window.location.pathname}${serializedQuery ? `?${serializedQuery}` : ""}${window.location.hash}`;
@@ -202,6 +227,9 @@ export class WebAncillaClient implements AncillaClient {
   private readonly subscribers = new Set<EventHandler>();
   private activeStream: EventSource | null = null;
   private watchdogHandle: ReturnType<typeof setTimeout> | null = null;
+  private reconnectHandle: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private lastEventId: string | null = null;
   private isConnecting = false;
   private pendingAuth: Promise<void> | null = null;
   private hasReportedLost = false;
@@ -797,6 +825,7 @@ export class WebAncillaClient implements AncillaClient {
       this.subscribers.delete(handlerCallback);
       if (this.subscribers.size === 0) {
         this.clearWatchdogTimer();
+        this.clearReconnectTimer();
         this.activeStream?.close();
         this.activeStream = null;
         this.hasReportedLost = false;
@@ -810,7 +839,7 @@ export class WebAncillaClient implements AncillaClient {
       return;
     }
     if (!this.pendingAuth) {
-      this.pendingAuth = callDaemon("POST", "/api/auth", { token: activeDaemon.token })
+      this.pendingAuth = callDaemon("POST", "/api/auth", { token: activeDaemon.token, hmacSession: true })
         .then(() => undefined)
         .finally(() => {
           this.pendingAuth = null;
@@ -836,16 +865,22 @@ export class WebAncillaClient implements AncillaClient {
       return;
     }
 
-    const sseSource = new EventSource(resolveTargetUrl("/api/events"), {
+    const eventsPath = this.lastEventId ? `/api/events?lastEventId=${uriEncode(this.lastEventId)}` : "/api/events";
+    const sseSource = new EventSource(resolveTargetUrl(eventsPath), {
       withCredentials: Boolean(activeDaemon.base),
     });
 
     sseSource.addEventListener("ancilla", (eventMessage) => {
       this.pingWatchdog();
+      this.reconnectAttempts = 0;
       this.hasReportedLost = false;
+      const msg = eventMessage as MessageEvent<string>;
+      if (typeof msg.lastEventId === "string" && msg.lastEventId.length > 0) {
+        this.lastEventId = msg.lastEventId;
+      }
       let eventPayload: AncillaEvent;
       try {
-        eventPayload = JSON.parse((eventMessage as MessageEvent<string>).data) as AncillaEvent;
+        eventPayload = JSON.parse(msg.data) as AncillaEvent;
       } catch {
         return;
       }
@@ -858,11 +893,16 @@ export class WebAncillaClient implements AncillaClient {
 
     sseSource.addEventListener("open", () => {
       this.pingWatchdog();
+      this.reconnectAttempts = 0;
       this.hasReportedLost = false;
     });
 
     sseSource.addEventListener("error", () => {
       this.broadcastDisconnection();
+      const closedState = typeof EventSource !== "undefined" && typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
+      if ((sseSource as { readyState?: number }).readyState === closedState) {
+        this.scheduleFastReconnect();
+      }
     });
 
     this.activeStream = sseSource;
@@ -881,8 +921,32 @@ export class WebAncillaClient implements AncillaClient {
     }
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectHandle !== null) {
+      clearTimeout(this.reconnectHandle);
+      this.reconnectHandle = null;
+    }
+  }
+
+  private scheduleFastReconnect(): void {
+    this.clearWatchdogTimer();
+    this.clearReconnectTimer();
+    this.activeStream?.close();
+    this.activeStream = null;
+    if (this.subscribers.size === 0) return;
+    const delayMs = Math.min(15_000, 500 * 2 ** Math.min(this.reconnectAttempts, 5));
+    this.reconnectAttempts += 1;
+    this.reconnectHandle = setTimeout(() => {
+      this.reconnectHandle = null;
+      if (this.subscribers.size > 0) {
+        void this.establishEventStream();
+      }
+    }, delayMs);
+  }
+
   private reconnectStream(): void {
     this.clearWatchdogTimer();
+    this.clearReconnectTimer();
     this.activeStream?.close();
     this.activeStream = null;
     this.broadcastDisconnection();

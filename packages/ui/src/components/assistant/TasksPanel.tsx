@@ -3,10 +3,10 @@ import { useApp, useController, useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { AssistantProfileView, AssistantScheduleView, AssistantStepView, AssistantSuggestionView, AssistantTaskDetailView, AssistantTaskStatus, AssistantTaskView, AssistantVerifier, AssistantWriteCard } from "../../types.js";
 import { Button, cn } from "../ui/primitives.js";
-import { Row, Section } from "../settings/SettingsPage.js";
+import { Row, Section } from "../settings/layout.js";
 import { Toggle } from "../ui/primitives.js";
 import { ago, useAssistantCall, useAssistantData } from "./api.js";
-import { Chip, Notice } from "./parts.js";
+import { Chip, Notice, taskAwaitsApproval } from "./parts.js";
 import { WriteCardView } from "./WriteCard.js";
 import { ACTION_REASON, ActionQuestionCard } from "../browser/ActionQuestion.js";
 import { isLocalBrowserHost } from "../browser/DownloadForm.js";
@@ -118,7 +118,7 @@ export function Suggestion(props: { suggestion: AssistantSuggestionView; autonom
   );
 }
 
-type StepDraft = { title: string; check: "none" | "exists" | "contains" | "manual"; path: string; text: string };
+type StepDraft = { title: string; check: "none" | "exists" | "contains" | "command" | "manual"; path: string; text: string };
 
 function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
   const call = useAssistantCall();
@@ -133,8 +133,17 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const policy = props.profile.policy;
 
-  const verifier = (s: StepDraft): AssistantVerifier | undefined =>
-    s.check === "exists" ? { type: "file_exists", path: s.path.trim() } : s.check === "contains" ? { type: "file_contains", path: s.path.trim(), text: s.text } : s.check === "manual" ? { type: "manual" } : undefined;
+  const verifier = (s: StepDraft): AssistantVerifier | undefined => {
+    if (s.check === "exists") return { type: "file_exists", path: s.path.trim() };
+    if (s.check === "contains") return { type: "file_contains", path: s.path.trim(), text: s.text };
+    if (s.check === "command") {
+      const parts = s.path.trim().split(/\s+/).filter(Boolean);
+      const command = parts[0] ?? "npm";
+      return { type: "command", command, ...(parts.length > 1 ? { args: parts.slice(1) } : {}) };
+    }
+    if (s.check === "manual") return { type: "manual" };
+    return undefined;
+  };
 
   const submit = async () => {
     setError(null);
@@ -195,9 +204,11 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
             <option value="none">No check</option>
             <option value="exists">A file exists</option>
             <option value="contains">A file contains</option>
+            <option value="command">A command exits 0</option>
             <option value="manual">I will confirm</option>
           </select>
           {s.check === "exists" || s.check === "contains" ? <input aria-label="File in the project" value={s.path} placeholder="docs/TRIAGE.md" onChange={(e) => setSteps(steps.map((x, j) => (j === i ? { ...x, path: e.currentTarget.value } : x)))} className="h-7 w-40 rounded-md bg-raised px-2 font-mono text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" /> : null}
+          {s.check === "command" ? <input aria-label="Verification command" value={s.path} placeholder="npm test" onChange={(e) => setSteps(steps.map((x, j) => (j === i ? { ...x, path: e.currentTarget.value } : x)))} className="h-7 w-44 rounded-md bg-raised px-2 font-mono text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" /> : null}
           {s.check === "contains" ? <input aria-label="Text it must contain" value={s.text} placeholder="## Urgent" onChange={(e) => setSteps(steps.map((x, j) => (j === i ? { ...x, text: e.currentTarget.value } : x)))} className="h-7 w-36 rounded-md bg-raised px-2 font-mono text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" /> : null}
           <Button size="xs" variant="ghost" onClick={() => setSteps(steps.filter((_, j) => j !== i))}>
             Remove
@@ -205,7 +216,7 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
         </div>
       ))}
       <div className="flex flex-wrap items-center gap-2">
-        {steps.length < 8 ? (
+        {steps.length < 16 ? (
           <Button size="sm" variant="ghost" onClick={() => setSteps([...steps, { title: "", check: "none", path: "", text: "" }])}>
             Add a step with a check
           </Button>
@@ -268,8 +279,8 @@ export function TaskRow(props: { task: AssistantTaskView; now: number; open: boo
   const controller = useController();
   const [error, setError] = useState<string | null>(null);
   const [shareSignIn, setShareSignIn] = useState(false);
-  // A change the voice proposed that nobody approved yet: paused and never started, it runs only when it is approved here.
-  const proposal = task.origin === "voice" && task.status === "paused" && task.startedAt === null;
+  // A proposal or CapabilityGuard / VoI / coalesced-schedule hold: paused and runs only when approved here.
+  const proposal = taskAwaitsApproval(task);
   // A web task is worked on by the assistant's own browser; while it waits it is the person's answer about a site it wants to open.
   const web = task.origin === "browse";
   // A connector task is worked on in this process too, by an agent on a connected account: it is running or over, or paused while a change waits for the person.
@@ -418,7 +429,18 @@ function TaskDetail(props: { id: string; now: number; changed: () => void; bump:
               <Chip tone={s.status === "done" ? (s.verified ? "ok" : "plain") : s.status === "failed" || s.status === "unknown" ? "danger" : s.status === "running" ? "accent" : "plain"}>{s.status === "done" && s.verified ? "done, checked" : STEP_MARK[s.status]}</Chip>
               {s.effect === "write" ? <Chip title="Can change files, so it is never run twice on a guess">may change files</Chip> : null}
             </div>
-            {s.verifier ? <p className="mt-1 text-muted">Check: {s.verifier.type === "file_exists" ? `${s.verifier.path} exists` : s.verifier.type === "file_contains" ? `${s.verifier.path} contains "${s.verifier.text}"` : "you confirm it"}</p> : null}
+            {s.verifier ? (
+              <p className="mt-1 text-muted">
+                Check:{" "}
+                {s.verifier.type === "file_exists"
+                  ? `${s.verifier.path} exists`
+                  : s.verifier.type === "file_contains"
+                    ? `${s.verifier.path} contains "${s.verifier.text}"`
+                    : s.verifier.type === "command"
+                      ? `${[s.verifier.command, ...(s.verifier.args ?? [])].join(" ")} exits ${s.verifier.expectExit ?? 0}`
+                      : "you confirm it"}
+              </p>
+            ) : null}
             {s.evidence ? <p className="mt-1 text-muted [overflow-wrap:anywhere]">{s.evidence}</p> : null}
             {s.status === "unknown" || s.status === "failed" ? (
               <div className="mt-2 flex flex-wrap gap-2">
@@ -457,13 +479,14 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
   const [time, setTime] = useState("09:00");
   const [every, setEvery] = useState(60);
   const [runs, setRuns] = useState(30);
+  const [catchUp, setCatchUp] = useState<"skip" | "once" | "coalesce">("coalesce");
   const [tz, setTz] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const [error, setError] = useState<string | null>(null);
   const create = async () => {
     setError(null);
     const [h, m] = time.split(":").map(Number);
     try {
-      await call("POST", "/schedules", { goal: goal.trim(), cwd, kind, tz, maxRuns: runs, ...(kind === "daily" ? { atMinute: (h ?? 0) * 60 + (m ?? 0) } : { everyMinutes: every }) });
+      await call("POST", "/schedules", { goal: goal.trim(), cwd, kind, tz, catchUp, maxRuns: runs, ...(kind === "daily" ? { atMinute: (h ?? 0) * 60 + (m ?? 0) } : { everyMinutes: every }) });
       setOpen(false);
       setGoal("");
       props.changed();
@@ -491,7 +514,7 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
           </div>
         </div>
       ))}
-      <Row label="Run something on a schedule" description="It needs its time zone and a number of runs, so repeating work always ends. A run that was missed while Ancilla was closed is skipped, and a run is skipped while the last one is still going.">
+      <Row label="Run something on a schedule" description="It needs its time zone and a number of runs, so repeating work always ends. Missed runs can either be skipped or coalesced into one catch-up run on wake.">
         <Button size="sm" variant="secondary" onClick={() => setOpen((o) => !o)}>
           {open ? "Close" : "New schedule"}
         </Button>
@@ -513,7 +536,24 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
             </select>
             {kind === "daily" ? <input aria-label="Time of day" type="time" value={time} onChange={(e) => setTime(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" /> : <label className="flex items-center gap-1.5">every <input type="number" min={15} value={every} onChange={(e) => setEvery(Number(e.currentTarget.value))} className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" /> minutes</label>}
             <label className="flex items-center gap-1.5">
-              time zone <input aria-label="Time zone" value={tz} onChange={(e) => setTz(e.currentTarget.value)} className="h-7 w-40 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              time zone <input aria-label="Time zone" list="ancilla-tz-presets" value={tz} onChange={(e) => setTz(e.currentTarget.value)} className="h-7 w-40 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              <datalist id="ancilla-tz-presets">
+                <option value="UTC" />
+                <option value="America/Sao_Paulo" />
+                <option value="America/New_York" />
+                <option value="America/Los_Angeles" />
+                <option value="Europe/London" />
+                <option value="Europe/Berlin" />
+                <option value="Asia/Tokyo" />
+              </datalist>
+            </label>
+            <label className="flex items-center gap-1.5">
+              if missed
+              <select aria-label="Catch up policy" value={catchUp} onChange={(e) => setCatchUp(e.currentTarget.value as "skip" | "once" | "coalesce")} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
+                <option value="coalesce">Run once on wake (24h)</option>
+                <option value="skip">Skip missed runs</option>
+                <option value="once">Always run once</option>
+              </select>
             </label>
             <label className="flex items-center gap-1.5">
               ends after <input type="number" min={1} max={365} value={runs} onChange={(e) => setRuns(Number(e.currentTarget.value))} className="h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" /> runs

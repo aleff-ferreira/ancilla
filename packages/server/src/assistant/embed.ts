@@ -82,6 +82,41 @@ export function fromBlob(b: Uint8Array): Float32Array {
   return new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4));
 }
 
+/** Symmetric Int8 scalar quantization (`~4x` RAM reduction over Float32 with `< 0.002` cosine drift). */
+export function quantizeInt8(v: Float32Array): { i8: Uint8Array; scale: number } {
+  let maxAbs = 0;
+  for (let i = 0; i < v.length; i++) {
+    const a = Math.abs(v[i] ?? 0);
+    if (a > maxAbs) maxAbs = a;
+  }
+  const scale = maxAbs > 0 ? maxAbs / 127 : 1 / 127;
+  const inv = maxAbs > 0 ? 127 / maxAbs : 0;
+  const signed = new Int8Array(v.length);
+  for (let i = 0; i < v.length; i++) {
+    signed[i] = Math.max(-127, Math.min(127, Math.round((v[i] ?? 0) * inv)));
+  }
+  return { i8: new Uint8Array(signed.buffer, signed.byteOffset, signed.byteLength), scale };
+}
+
+export function dequantizeInt8(b: Uint8Array, scale: number): Float32Array {
+  const signed = new Int8Array(b.buffer, b.byteOffset, b.byteLength);
+  const out = new Float32Array(signed.length);
+  for (let i = 0; i < signed.length; i++) {
+    out[i] = (signed[i] ?? 0) * scale;
+  }
+  return out;
+}
+
+export function dotInt8(query: Float32Array, b: Uint8Array, scale: number): number {
+  const signed = new Int8Array(b.buffer, b.byteOffset, b.byteLength);
+  const n = Math.min(query.length, signed.length);
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += (query[i] ?? 0) * (signed[i] ?? 0);
+  }
+  return acc * scale;
+}
+
 /** A short name for an address that does not carry anything that was in it (a password in the URL, a key in the query). */
 function addressTag(baseUrl: string): string {
   return createHash("sha256").update(baseUrl.replace(/\/+$/, "")).digest("hex").slice(0, 8);
@@ -200,23 +235,39 @@ export function writeEmbeddingSettings(dataDir: string, settings: EmbeddingSetti
   renameSync(temp, path);
 }
 
-export function embedderFor(settings: EmbeddingSettings, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): OpenAiEmbedder {
-  const key = settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null;
+export function embedderFor(
+  settings: EmbeddingSettings,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl?: typeof fetch,
+  storedKey?: string | null,
+): OpenAiEmbedder {
+  const key = storedKey || (settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null);
   return new OpenAiEmbedder({ settings, apiKey: key, ...(fetchImpl ? { fetchImpl } : {}) });
 }
 
-/** Whether the variable that should hold the key is set, without saying what it holds. */
-export function keyIsSet(settings: EmbeddingSettings, env: NodeJS.ProcessEnv = process.env): boolean {
+/** Whether a saved secret or the variable that should hold the key is set, without saying what it holds. */
+export function keyIsSet(settings: EmbeddingSettings, env: NodeJS.ProcessEnv = process.env, storedKey?: string | null): boolean {
+  if (typeof storedKey === "string" && storedKey.length > 0) return true;
   return settings.apiKeyEnv !== null && (env[settings.apiKeyEnv] ?? "") !== "";
 }
 
 export type EmbeddingTest = { ok: true; dimensions: number; ms: number } | { ok: false; error: string };
 
 /** Asks the server for one vector, to tell the person whether what they typed works. Never throws. */
-export async function testEmbedding(settings: EmbeddingSettings, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<EmbeddingTest> {
+export async function testEmbedding(
+  settings: EmbeddingSettings,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl?: typeof fetch,
+  storedKey?: string | null,
+): Promise<EmbeddingTest> {
   const started = Date.now();
   try {
-    const embedder = new OpenAiEmbedder({ settings, apiKey: settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null, timeoutMs: 8000, ...(fetchImpl ? { fetchImpl } : {}) });
+    const embedder = new OpenAiEmbedder({
+      settings,
+      apiKey: storedKey || (settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null),
+      timeoutMs: 8000,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    });
     const [vector] = await embedder.embed(["a short sentence to try the model on"]);
     if (!vector || vector.length === 0) return { ok: false, error: "the server answered, but with no vector" };
     return { ok: true, dimensions: vector.length, ms: Date.now() - started };

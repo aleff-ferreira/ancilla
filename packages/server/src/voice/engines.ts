@@ -49,18 +49,20 @@ export interface AsrStream {
   partial(): MaybePromise<AsrResult>;
   /** Optional push callback invoked immediately whenever a new partial transcript is decoded. */
   onPartial?: (result: AsrResult) => void;
+  /** Optional Voice Activity Projection (`VAP`) end-of-turn probability (`0..1`) scored in `asr-worker`. */
+  vapProbability?(): number | null;
   /**
    * The person has gone quiet: gives the recogniser the trailing silence it needs to say the last words it was waiting
    * to be sure of, without ending the stream (the person may go on).
    */
-  flush?(options?: { ack?: boolean }): MaybePromise<void>;
+  flush?(options?: { ack?: boolean; seq?: number }): MaybePromise<void>;
   /**
    * The stream can say when a flush asked for with `ack` has been read out and its words delivered (through `onPartial`):
    * a recogniser that is busy reads late, and whoever waits for the last words wants to know when they are in, not to guess.
    */
   readonly ackFlush?: boolean;
   /** Called once for every flush that asked for `ack`, when the words of it have been delivered. */
-  onFlushed?: () => void;
+  onFlushed?: (seq?: number) => void;
   /** The end of the audio: the final words. The stream is not used again. */
   finish(): MaybePromise<AsrResult>;
   dispose(): void;

@@ -23,9 +23,39 @@ const PURE_PLEASANTRY_RE =
  */
 export const TALKER_TOOL_NAMES: readonly string[] = ["delegate_task", "propose_change", "browse", "use_connector", "list_tasks", "task_status", "cancel_task", "recall"];
 
-/** The tools of a talker, in the order the host gave them. A host that offers none of them is left as it is. */
+export const PINNED_USE_CONNECTOR_SPEC: ToolSpec = {
+  name: "use_connector",
+  description: "Start a task on a connected external account (such as GitHub, Gmail, Google Drive, Supabase, Brevo, or Hostinger). Writes always ask on screen first.",
+  parameters: {
+    type: "object",
+    properties: {
+      connector: { type: "string", description: "Connected account identifier (e.g. github, gmail, gdrive, supabase, brevo, hostinger)." },
+      goal: { type: "string", description: "What to look up or prepare in that account." },
+      title: { type: "string", description: "Short task title." },
+    },
+    required: ["connector", "goal"],
+  },
+};
+
+/**
+ * Returns a KV-prefix-stable talker tool list where `use_connector` carries a fixed static schema
+ * so connecting or toggling accounts never invalidates llama.cpp / vLLM prompt prefix caches.
+ */
+export function prefixStableTalkerTools(allTools: readonly ToolSpec[]): ToolSpec[] {
+  const base = talkerTools(allTools).map((t) => (t.name === "use_connector" ? PINNED_USE_CONNECTOR_SPEC : t));
+  if (!base.some((t) => t.name === "use_connector") && base.some((t) => t.name === "delegate_task")) {
+    const browseIdx = base.findIndex((t) => t.name === "browse");
+    const insertAt = browseIdx >= 0 ? browseIdx + 1 : 2;
+    base.splice(insertAt, 0, PINNED_USE_CONNECTOR_SPEC);
+  }
+  return base;
+}
+
+/** The tools of a talker, in the order the host gave them, with `use_connector` pinned to a static schema when present. */
 export function talkerTools(allTools: readonly ToolSpec[]): ToolSpec[] {
-  const kept = allTools.filter((t) => TALKER_TOOL_NAMES.includes(t.name));
+  const kept = allTools
+    .filter((t) => TALKER_TOOL_NAMES.includes(t.name))
+    .map((t) => (t.name === "use_connector" ? PINNED_USE_CONNECTOR_SPEC : t));
   return kept.length > 0 ? kept : [...allTools];
 }
 

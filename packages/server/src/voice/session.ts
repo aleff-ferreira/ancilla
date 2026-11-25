@@ -696,7 +696,9 @@ export class VoiceSession {
         this.prosody.observeVoicedFrame(frame);
         this.turnFrameRms.push(rms);
       } else {
-        this.taker.semanticEnd(this.prosody.estimateEndProbability());
+        const workerVap = this.stream?.vapProbability?.() ?? null;
+        const prosodyProb = this.prosody.estimateEndProbability();
+        this.taker.semanticEnd(workerVap !== null ? (prosodyProb !== null ? 0.5 * workerVap + 0.5 * prosodyProb : workerVap) : prosodyProb);
       }
       this.continuousTurnMs += this.cfg.turn.frameMs;
       if (this.continuousTurnMs >= 40_000 && wordsOf(this.userText).length >= 35) {
@@ -837,14 +839,15 @@ export class VoiceSession {
           if (!stream) break;
           if (stream.ackFlush && stream.flush) {
             this.taker.expectAck(true);
-            stream.onFlushed = () => {
+            stream.onFlushed = (flushedSeq) => {
+              const resolvedSeq = flushedSeq ?? ev.seq;
               this.enqueue(async () => {
                 if (this.stream !== stream) return;
                 const at = this.nowMs();
-                await this.handleEvents(this.taker.settled(at, ev.seq), at);
+                await this.handleEvents(this.taker.settled(at, resolvedSeq), at);
               });
             };
-            void stream.flush({ ack: true });
+            void stream.flush({ ack: true, seq: ev.seq });
           } else {
             void stream.flush?.();
           }

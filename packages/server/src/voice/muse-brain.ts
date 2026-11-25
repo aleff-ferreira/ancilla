@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ReasoningEffort } from "@ancilla/daemon";
+import { projectWorkingMemoryPacket, renderWorkingMemoryPacket, type ReasoningEffort } from "@ancilla/daemon";
 import type { BrainCapabilities, BrainEvent, BrainProvider, BrainRequest, ChatMessage } from "./brain.js";
 
 /**
@@ -80,6 +80,8 @@ export interface MuseBrainOptions {
   model?: string | null;
   /** Reasoning effort per voice turn; defaults to "minimal" on short conversational turns and "low" otherwise. */
   reasoningEffort?: ReasoningEffort;
+  /** Optional WorkingMemoryAdapter persistence hook invoked when rotating past the 48k context threshold. */
+  workingMemoryCompactor?: (sessionId: string, earlier: readonly ChatMessage[]) => string | null;
 }
 
 function unpackOpened(res: boolean | { ok: boolean; modelId?: string | null }): { ok: boolean; modelId: string | null } {
@@ -459,10 +461,28 @@ export class MuseThreadBrain implements BrainProvider {
       const earlier = this.fresh
         ? messages.slice(0, messages.length - fresh.length).filter((m) => m.role === "user" || m.role === "assistant")
         : [];
+      const packetText =
+        earlier.length > 0
+          ? `${
+              this.options.workingMemoryCompactor?.(this.sessionId ?? "voice-rotated", earlier) ??
+              renderWorkingMemoryPacket(
+                projectWorkingMemoryPacket({
+                  sessionId: this.sessionId ?? "voice-rotated",
+                  project: this.options.cwd,
+                  providerId: this.options.providerId ?? "muse",
+                  reason: "muse_48k_rotation",
+                  messages: earlier.map((m) => ({
+                    role: m.role as "user" | "assistant",
+                    text: (m as { content: string }).content,
+                  })),
+                }),
+              )
+            }\n\n`
+          : "";
       const recap =
         earlier.length === 0
           ? ""
-          : `Earlier in this conversation:\n${earlier
+          : `${packetText}Earlier in this conversation:\n${earlier
               .slice(-12)
               .map((m) => `${m.role === "user" ? "User" : "You"}: ${clip((m as { content: string }).content, 300)}`)
               .join("\n")}\n\n`;

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { AssistantConnectorActivity, AssistantConnectorView, AssistantConnectorsView, AssistantWriteCard, AssistantWriteClass } from "../../types.js";
-import { Row, Section } from "../settings/SettingsPage.js";
+import { Row, Section } from "../settings/layout.js";
 import { Button, Toggle, cn } from "../ui/primitives.js";
 import { ago, useAssistantCall, useAssistantData } from "./api.js";
 import { activityLine, mayChange, reachNote, statusOf, tokenLooksUsable, WRITE_CLASSES } from "./connectors.js";

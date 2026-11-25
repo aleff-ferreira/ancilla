@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
 import { errorMessage } from "../../client.js";
-import type { AssistantStatusView, AssistantSuggestionView } from "../../types.js";
+import type { AssistantStatusView, AssistantSuggestionView, AssistantWriteCard } from "../../types.js";
 import { TopBar } from "../chrome.js";
-import { Pick, Section } from "../settings/SettingsPage.js";
+import { Pick, Section } from "../settings/layout.js";
 import { ArrowLeftIcon, MicrophoneIcon, PhoneDisconnectIcon } from "../ui/icons.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Toggle } from "../ui/primitives.js";
@@ -143,7 +143,7 @@ export function AssistantPage() {
               {tab === "tasks" ? (
                 <>
                   <IdentityBar status={data} />
-                  {!profile.enabled ? <Asleep onWake={() => setConfirmOn(true)} /> : data.executive === false ? <div className="mt-6"><Notice>Tasks need a Muse host, and this server was not given one.</Notice></div> : <TasksPanel profile={profile} changed={changed} bump={bump} />}
+                  {!profile.enabled ? <Asleep onWake={() => setConfirmOn(true)} /> : data.executive === false ? <div className="mt-6"><Notice>Tasks need an active provider host, and this server was not given one.</Notice></div> : <TasksPanel profile={profile} changed={changed} bump={bump} />}
                 </>
               ) : null}
               {tab === "connectors" ? <><IdentityBar status={data} />{!profile.enabled ? <Asleep onWake={() => setConfirmOn(true)} /> : <ConnectorsPanel changed={changed} bump={bump} />}</> : null}
@@ -160,13 +160,13 @@ export function AssistantPage() {
         open={confirmOn}
         onOpenChange={setConfirmOn}
         title={`Switch ${profile?.name ?? "the assistant"} on?`}
-        description="From now on it reads what you type in threads for things worth keeping, and puts the notes that apply in front of your messages. It makes no model call of its own, and nothing leaves this device through it."
+        description="From now on it reads what you type in threads for things worth keeping, and puts the notes that apply in front of your messages. Synchronous turn capture makes zero extra model calls, and nothing leaves this device unless you configure a remote provider."
       >
         <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-muted">
           <li>Notes are kept in assistant.db in Ancilla&apos;s data folder, with the exact words each came from.</li>
           <li>Passwords, keys and ID numbers are never kept.</li>
           <li>You can read, correct, pin, export and erase any note, pause remembering, or switch it all off.</li>
-          <li>Tasks run through Muse on your plan, in threads you can open, under limits you set.</li>
+          <li>Tasks run through your configured provider or plan, in threads you can open, under limits you set.</li>
         </ul>
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="ghost" onClick={() => setConfirmOn(false)}>
@@ -203,11 +203,114 @@ function Asleep(props: { onWake: () => void }) {
 /** Home: the assistant, what waits on you, the rules it follows and what the two of you have done. */
 function Home(props: { status: AssistantStatusView; bump: number; changed: () => void; onMake: () => void; onWake: () => void; onTab: (tab: Tab) => void }) {
   const { status } = props;
+  const controller = useController();
+  const sessions = useApp((s) => s.sessions);
+  const call = useAssistantCall();
   const suggestions = useAssistantData<{ suggestions: AssistantSuggestionView[] }>(status.profile.enabled ? "/suggestions" : null, props.bump);
+  const briefingsData = useAssistantData<{ briefings: { id: string; title: string; body: string; createdAt: number }[] }>(status.profile.enabled ? "/briefings" : null, props.bump);
+  const proposalsData = useAssistantData<{ proposals: AssistantWriteCard[] }>(status.profile.enabled ? "/connectors/proposals" : null, props.bump);
   const waiting = suggestions.data?.suggestions.slice(0, 4) ?? [];
+  const briefings = briefingsData.data?.briefings.slice(0, 4) ?? [];
+  const connectorProposals = proposalsData.data?.proposals ?? [];
+  const pendingThreadApprovals = Object.values(sessions).filter(
+    (s) => !s.archived && ((s.live?.pendingApprovals ?? 0) > 0 || (s.live?.pendingInputs ?? 0) > 0),
+  );
+  const disputedCount = status.stats.items.contested + status.stats.items.pending;
+  const taskNeedsYou = status.tasks?.needsYou ?? 0;
+
+  useEffect(() => {
+    if (!status.profile.enabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (e.key === "1" && pendingThreadApprovals[0]) {
+        e.preventDefault();
+        controller.navigate({ kind: "thread", sessionId: pendingThreadApprovals[0].sessionId });
+      } else if (e.key === "2" && disputedCount > 0) {
+        e.preventDefault();
+        props.onTab("memory");
+      } else if (e.key === "3" && taskNeedsYou > 0) {
+        e.preventDefault();
+        props.onTab("tasks");
+      } else if (e.key === "4" && connectorProposals.length > 0) {
+        e.preventDefault();
+        props.onTab("connectors");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [status.profile.enabled, pendingThreadApprovals, disputedCount, taskNeedsYou, connectorProposals.length, controller, props]);
+
+  const hasAttention =
+    pendingThreadApprovals.length > 0 ||
+    disputedCount > 0 ||
+    taskNeedsYou > 0 ||
+    connectorProposals.length > 0 ||
+    briefings.length > 0;
+
   return (
     <div className="mt-6">
       <CompanionHero status={status} onMake={props.onMake} onWake={props.onWake} onPersona={() => props.onTab("persona")} />
+      {status.profile.enabled && hasAttention ? (
+        <Section title="Attention Inbox">
+          {pendingThreadApprovals.length > 0 ? (
+            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+              <p className="text-xs text-fg">
+                {pendingThreadApprovals.length} coding thread{pendingThreadApprovals.length === 1 ? "" : "s"} waiting for tool approval or input ({pendingThreadApprovals[0]?.title || "Open thread"}).
+              </p>
+              <Button
+                size="xs"
+                variant="accent"
+                onClick={() => controller.navigate({ kind: "thread", sessionId: pendingThreadApprovals[0]!.sessionId })}
+              >
+                Open thread [1]
+              </Button>
+            </div>
+          ) : null}
+          {disputedCount > 0 ? (
+            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+              <p className="text-xs text-fg">{disputedCount} memory item{disputedCount === 1 ? "" : "s"} waiting for your review or dispute resolution.</p>
+              <Button size="xs" variant="secondary" onClick={() => props.onTab("memory")}>
+                Review memory [2]
+              </Button>
+            </div>
+          ) : null}
+          {taskNeedsYou > 0 ? (
+            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+              <p className="text-xs text-fg">{taskNeedsYou} task{taskNeedsYou === 1 ? "" : "s"} or browser/connector gate{taskNeedsYou === 1 ? "" : "s"} waiting on your decision.</p>
+              <Button size="xs" variant="accent" onClick={() => props.onTab("tasks")}>
+                Review tasks [3]
+              </Button>
+            </div>
+          ) : null}
+          {connectorProposals.length > 0 ? (
+            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+              <p className="text-xs text-fg">{connectorProposals.length} connector write proposal{connectorProposals.length === 1 ? "" : "s"} queued for signature-bound approval.</p>
+              <Button size="xs" variant="secondary" onClick={() => props.onTab("connectors")}>
+                Review connectors [4]
+              </Button>
+            </div>
+          ) : null}
+          {briefings.map((b) => (
+            <div key={b.id} className="flex items-start justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium text-fg">{b.title}</p>
+                <p className="mt-0.5 whitespace-pre-wrap text-xs text-muted">{b.body}</p>
+              </div>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void call("POST", `/briefings/${encodeURIComponent(b.id)}/read`, {}).then(props.changed, () => undefined)}
+              >
+                Dismiss
+              </Button>
+            </div>
+          ))}
+        </Section>
+      ) : null}
       {status.profile.enabled && waiting.length > 0 ? (
         <Section title={status.profile.autonomy === "ask" ? "Waiting on you" : "What it would do next"}>
           {waiting.map((s) => (

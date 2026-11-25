@@ -6,6 +6,7 @@ export * from "./acpDriver.js";
 export * from "./codexDriver.js";
 export * from "./claudeDriver.js";
 export * from "./runtime.js";
+export * from "./workingMemory.js";
 
 import type { AncillaMspHostOptions } from "../mspHost.js";
 import { AcpAgentHost } from "./acpDriver.js";

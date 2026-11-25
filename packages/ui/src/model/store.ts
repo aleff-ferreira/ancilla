@@ -69,6 +69,7 @@ export interface AssistantGlance {
   readonly open: number;
   readonly needsYou: number;
   readonly running: number;
+  readonly runningTitle?: string;
 }
 
 export interface Prefs {
