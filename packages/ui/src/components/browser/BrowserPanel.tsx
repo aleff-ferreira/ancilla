@@ -3,7 +3,7 @@ import { useApp, useController } from "../../app/context.js";
 import { ArrowClockwiseIcon, ArrowLeftIcon, ArrowRightIcon, ArrowSquareOutIcon, GlobeIcon, PlusIcon, XIcon } from "../ui/icons.js";
 import { Tip } from "../ui/overlays.js";
 import { IconButton, MOD, cn } from "../ui/primitives.js";
-import { DOCK_MIN_THREAD, useWindowWidth } from "../crew/CrewPanel.js";
+import { useWindowWidth } from "../crew/CrewPanel.js";
 import { PanelResize } from "../crew/PanelResize.js";
 import { AssistantBar } from "./AssistantBar.js";
 import { DownloadBox, UploadBox, isLocalBrowserHost } from "./DownloadForm.js";
@@ -45,14 +45,19 @@ export function openInMyBrowser(url: string): void {
   if (/^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer");
 }
 
+const BROWSER_MIN_THREAD = 400;
+const BROWSER_MIN_DOCK_WIDTH = 340;
+
 export function BrowserPanel() {
   const controller = useController();
   const prefWidth = useApp((s) => s.prefs.crewWidth);
   const sidebar = useApp((s) => (s.prefs.sidebarCollapsed ? 0 : s.prefs.sidebarWidth));
   const windowWidth = useWindowWidth();
   const room = Math.max(0, windowWidth - sidebar);
-  const overlay = room - prefWidth < DOCK_MIN_THREAD;
-  const width = overlay ? Math.max(320, Math.min(prefWidth, room)) : prefWidth;
+  const overlay = room < BROWSER_MIN_THREAD + BROWSER_MIN_DOCK_WIDTH;
+  const width = overlay
+    ? Math.max(300, Math.min(prefWidth, room))
+    : Math.max(BROWSER_MIN_DOCK_WIDTH, Math.min(prefWidth, room - BROWSER_MIN_THREAD));
 
   const [view, setView] = useState<SessionView>(EMPTY_VIEW);
   const stage = useRef<HTMLDivElement>(null);
@@ -364,7 +369,20 @@ export function BrowserPanel() {
       ) : null}
     </aside>
   );
-  return aside;
+  if (!overlay) {
+    return aside;
+  }
+  return (
+    <div className="relative w-0 shrink-0 self-stretch" data-overlay="">
+      <div
+        aria-hidden="true"
+        onClick={close}
+        className="absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-[oklch(0.1_0.01_255/0.32)]"
+        style={{ width: room }}
+      />
+      {aside}
+    </div>
+  );
 }
 
 export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(): void; onSwitch(id: string): void; onClose(id: string): void; onHide(): void }) {

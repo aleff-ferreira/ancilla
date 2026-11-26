@@ -579,7 +579,16 @@ export class WebAncillaClient implements AncillaClient {
 
   public async updateSession(
     sessionKey: string,
-    updatePatch: { title?: string; archived?: boolean; settled?: boolean; cwd?: string; create?: boolean },
+    updatePatch: {
+      title?: string;
+      archived?: boolean;
+      settled?: boolean;
+      cwd?: string;
+      create?: boolean;
+      providerId?: ProviderId;
+      accountId?: string | null;
+      modelId?: string | null;
+    },
   ): Promise<SessionSummary | null> {
     const outcome = await callDaemon<{ session: SessionSummary | null }>("PATCH", `/api/sessions/${uriEncode(sessionKey)}`, updatePatch);
     return outcome.session;

@@ -311,29 +311,40 @@ export function createProfilesManager(options: ProfileManagerOptions = {}): Prof
         return { hasLogin: false, email: null };
       }
       const parsed = JSON.parse(raw);
-      let meta: Record<string, unknown> | null = null;
+      let candidates: Array<[string, Record<string, unknown>]> = [];
       if (parsed && typeof parsed === "object") {
-        if (parsed.providers && typeof parsed.providers === "object") {
-          meta =
-            parsed.providers.meta && typeof parsed.providers.meta === "object"
-              ? (parsed.providers.meta as Record<string, unknown>)
-              : null;
-        } else if (parsed.meta && typeof parsed.meta === "object") {
-          meta = parsed.meta as Record<string, unknown>;
-        } else {
-          meta = parsed as Record<string, unknown>;
+        if (parsed.providers && typeof parsed.providers === "object" && !Array.isArray(parsed.providers)) {
+          const provs = parsed.providers as Record<string, unknown>;
+          if (provs["meta"] && typeof provs["meta"] === "object" && !Array.isArray(provs["meta"])) {
+            candidates.push(["meta", provs["meta"] as Record<string, unknown>]);
+          }
+          for (const [provKey, val] of Object.entries(provs)) {
+            if (provKey !== "meta" && val && typeof val === "object" && !Array.isArray(val)) {
+              candidates.push([provKey, val as Record<string, unknown>]);
+            }
+          }
+        } else if (parsed.meta && typeof parsed.meta === "object" && !Array.isArray(parsed.meta)) {
+          candidates.push(["meta", parsed.meta as Record<string, unknown>]);
+        } else if (!Array.isArray(parsed)) {
+          candidates.push(["meta", parsed as Record<string, unknown>]);
         }
       }
 
-      if (meta && typeof meta === "object") {
-        const mechanism = typeof meta["mechanism"] === "string" ? meta["mechanism"].trim() : "";
-        if (mechanism !== "") {
-          const email = cleanString(meta["user_email"], 320);
+      for (const [provKey, entry] of candidates) {
+        const mechanism = typeof entry["mechanism"] === "string" ? entry["mechanism"].trim() : "";
+        const apiKeyField =
+          typeof entry["api_key"] === "string"
+            ? entry["api_key"].trim()
+            : typeof entry["apiKey"] === "string"
+              ? entry["apiKey"].trim()
+              : "";
+        if (mechanism !== "" || apiKeyField !== "") {
+          const email = cleanString(entry["user_email"], 320);
           const name =
-            cleanString(meta["user_full_name"], 320) ??
-            cleanString(meta["user_name"], 320) ??
+            cleanString(entry["user_full_name"], 320) ??
+            cleanString(entry["user_name"], 320) ??
             email ??
-            null;
+            (provKey !== "meta" ? `${provKey} (${mechanism || "api_key"})` : null);
 
           return {
             hasLogin: true,

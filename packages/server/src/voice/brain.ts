@@ -102,9 +102,45 @@ export interface OpenAiOptions {
 const TOOLS_NOT_TAKEN = /does not support tools?|support tool|tools? (param|parameter)|unsupported[^.]{0,30}tools?|--jinja|tool[_ -]?choice|tool[_ -]?use|tool[_ -]?call|function[_ -]?call/i;
 const STREAM_OPTIONS_REFUSED = /stream[_ -]?options|include[_ -]?usage/i;
 const TEMPLATE_KWARGS_REFUSED = /chat[_ -]?template[_ -]?kwargs/i;
+const MAX_TOKENS_REFUSED = /max_completion_tokens|['"`]?max_tokens['"`]?\s+is\s+not\s+supported/i;
+const TEMPERATURE_REFUSED = /['"`]?temperature['"`]?\s+does\s+not\s+support|unsupported\s+value:\s*['"`]?temperature['"`]?|temperature[^.\n]{0,40}only[^.\n]{0,20}default/i;
+const RESPONSES_ONLY_REFUSED = /v1\/responses|only\s+supported\s+in\s+[^\n]*responses|not\s+supported\s+in\s+[^\n]*chat\/completions/i;
 const TOOL_REFUSAL_STATUS = new Set([400, 404, 422, 500, 501]);
 const streamOptionsUnsupported = new Set<string>();
 const templateKwargsUnsupported = new Set<string>();
+const maxTokensUnsupported = new Set<string>();
+const temperatureUnsupported = new Set<string>();
+const responsesOnlyModels = new Set<string>();
+
+function normalizeOpenAiBaseUrl(rawBase: string): string {
+  const cleaned = rawBase
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/(?:chat\/completions|responses)$/i, "");
+  if (/^https?:\/\/api\.openai\.com$/i.test(cleaned)) {
+    return `${cleaned}/v1`;
+  }
+  if (/^https?:\/\/openrouter\.ai(?:\/api)?$/i.test(cleaned)) {
+    return "https://openrouter.ai/api/v1";
+  }
+  return cleaned;
+}
+
+function normalizeAnthropicBaseUrl(rawBase: string): string {
+  const cleaned = rawBase.trim().replace(/\/+$/, "").replace(/\/messages$/i, "");
+  if (!/\/v\d+[a-z0-9-]*$/i.test(cleaned)) {
+    return `${cleaned}/v1`;
+  }
+  return cleaned;
+}
+
+function normalizeGoogleBaseUrl(rawBase: string): string {
+  const cleaned = rawBase.trim().replace(/\/+$/, "").replace(/\/models$/i, "");
+  if (!/\/v\d+[a-z0-9-]*$/i.test(cleaned)) {
+    return `${cleaned}/v1beta`;
+  }
+  return cleaned;
+}
 
 /**
  * Reasoning models (Qwen3, DeepSeek-R1, QwQ, Nemotron) often wrap internal thoughts in `<think>...</think>` inside the
@@ -226,76 +262,136 @@ export class OpenAiCompatibleProvider implements BrainProvider {
   async *stream(request: BrainRequest): AsyncGenerator<BrainEvent> {
     const o = this.options;
     const doFetch = o.fetchImpl ?? fetch;
-    const base = o.baseUrl.replace(/\/+$/, "");
+    let base = normalizeOpenAiBaseUrl(o.baseUrl);
+    const bareModel = o.model.replace(/^[^/]+\//, "");
+    const isOpenAiHost = /api\.openai\.com/i.test(base);
+    const isOpenAiReasoningOrGpt5 = isOpenAiHost && /^(gpt-5|o1|o3|o4|codex)/i.test(bareModel);
+    const initialModelKey = `${base}|${o.model}`;
+
+    if (responsesOnlyModels.has(initialModelKey) || (isOpenAiHost && /^(gpt-5\.3-codex|codex-mini)/i.test(bareModel))) {
+      yield* this.streamResponses(base, request);
+      return;
+    }
+
     // A model of this computer that thinks first (Qwen3.5 does) is told not to: a voice that thinks for seconds is no voice. A server that does not know the field ignores it, and one that refuses it is not sent it again.
     let useKwargs = o.local === true && !templateKwargsUnsupported.has(base);
-    const send = async (withStreamOptions: boolean): Promise<Response> => {
+    let usedStreamOptions = !streamOptionsUnsupported.has(base);
+    let useMaxCompletionTokens = isOpenAiReasoningOrGpt5 || maxTokensUnsupported.has(initialModelKey);
+    let omitTemperature =
+      (isOpenAiReasoningOrGpt5 && request.temperature === undefined && o.temperature === undefined) ||
+      temperatureUnsupported.has(initialModelKey);
+
+    const send = async (): Promise<Response> => {
       const body: Record<string, unknown> = {
         model: o.model,
         messages: wireMessages(request.messages),
         stream: true,
-        ...(withStreamOptions ? { stream_options: { include_usage: true } } : {}),
+        ...(usedStreamOptions ? { stream_options: { include_usage: true } } : {}),
         ...(useKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-        temperature: request.temperature ?? o.temperature ?? 0.7,
+        ...(!omitTemperature ? { temperature: request.temperature ?? o.temperature ?? 0.7 } : {}),
       };
-      if (request.maxTokens) body["max_tokens"] = request.maxTokens;
-      if (request.tools.length > 0) body["tools"] = request.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+      if (request.maxTokens) {
+        body[useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = request.maxTokens;
+      }
+      if (request.tools.length > 0) {
+        body["tools"] = request.tools.map((t) => ({
+          type: "function",
+          function: { name: t.name, description: t.description, parameters: t.parameters },
+        }));
+      }
       return doFetch(`${base}/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "text/event-stream", ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}), ...(o.headers ?? {}) },
+        headers: {
+          "content-type": "application/json",
+          accept: "text/event-stream",
+          ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}),
+          ...(o.headers ?? {}),
+        },
         body: JSON.stringify(body),
         signal: request.signal,
       });
     };
-    let usedStreamOptions = !streamOptionsUnsupported.has(base);
+
     let response: Response;
-    try {
-      response = await send(usedStreamOptions);
-    } catch (error) {
-      if (request.signal.aborted) return;
-      yield { type: "error", message: `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
-      return;
-    }
-    if ((!response.ok || !response.body) && (usedStreamOptions || useKwargs) && (response.status === 400 || response.status === 422)) {
-      let detail = "";
+    let errorDetail: string | null = null;
+    for (let attempt = 0; ; attempt += 1) {
       try {
-        detail = (await response.text()).slice(0, 300);
-      } catch {
-        /* the body is only for the message */
-      }
-      const kwargsRefused = useKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
-      const optionsRefused = usedStreamOptions && STREAM_OPTIONS_REFUSED.test(detail);
-      if (kwargsRefused || optionsRefused) {
-        if (kwargsRefused) {
-          templateKwargsUnsupported.add(base);
-          useKwargs = false;
-        }
-        if (optionsRefused) {
-          streamOptionsUnsupported.add(base);
-          usedStreamOptions = false;
-        }
-        try {
-          response = await send(usedStreamOptions);
-        } catch (error) {
-          if (request.signal.aborted) return;
-          yield { type: "error", message: `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
-          return;
-        }
-      } else {
-        const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
-        yield { type: "error", message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`, retryable: false, ...(toolsRefused ? { code: "tools-unsupported" as const } : {}) };
+        response = await send();
+      } catch (error) {
+        if (request.signal.aborted) return;
+        yield {
+          type: "error",
+          message: `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`,
+          retryable: true,
+        };
         return;
       }
-    }
-    if (!response.ok || !response.body) {
+
+      if (response.ok && response.body) {
+        errorDetail = null;
+        break;
+      }
+
       let detail = "";
       try {
-        detail = (await response.text()).slice(0, 300);
+        detail = (await response.text()).slice(0, 500);
       } catch {
         /* the body is only for the message */
       }
+      errorDetail = detail;
+
+      const modelKey = `${base}|${o.model}`;
+      if (
+        (response.status === 400 || response.status === 404 || response.status === 422) &&
+        RESPONSES_ONLY_REFUSED.test(detail)
+      ) {
+        responsesOnlyModels.add(modelKey);
+        yield* this.streamResponses(base, request);
+        return;
+      }
+
+      if (attempt < 3 && response.status === 404 && !o.local && !/\/v\d+[a-z0-9-]*$/i.test(base)) {
+        base = `${base}/v1`;
+        continue;
+      }
+
+      if (attempt < 3 && (response.status === 400 || response.status === 422)) {
+        const kwargsRefused = useKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
+        const optionsRefused = usedStreamOptions && STREAM_OPTIONS_REFUSED.test(detail);
+        const maxTokensRefused = !useMaxCompletionTokens && Boolean(request.maxTokens) && MAX_TOKENS_REFUSED.test(detail);
+        const tempRefused = !omitTemperature && TEMPERATURE_REFUSED.test(detail);
+        if (kwargsRefused || optionsRefused || maxTokensRefused || tempRefused) {
+          if (kwargsRefused) {
+            templateKwargsUnsupported.add(base);
+            useKwargs = false;
+          }
+          if (optionsRefused) {
+            streamOptionsUnsupported.add(base);
+            usedStreamOptions = false;
+          }
+          if (maxTokensRefused) {
+            maxTokensUnsupported.add(modelKey);
+            useMaxCompletionTokens = true;
+          }
+          if (tempRefused) {
+            temperatureUnsupported.add(modelKey);
+            omitTemperature = true;
+          }
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (!response.ok || !response.body) {
+      const detail = (errorDetail ?? "").slice(0, 300);
       const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
-      yield { type: "error", message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`, retryable: response.status === 408 || response.status === 429 || response.status >= 500, ...(toolsRefused ? { code: "tools-unsupported" as const } : {}) };
+      yield {
+        type: "error",
+        message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
+        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
+        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+      };
       return;
     }
     const calls = new Map<number, { id: string; name: string; args: string }>();
@@ -352,6 +448,207 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     }
     if (usage) yield { type: "usage", ...usage };
     yield { type: "done", reason: calls.size > 0 ? "tool" : finish === "length" ? "length" : "stop" };
+  }
+
+  private async *streamResponses(base: string, request: BrainRequest): AsyncGenerator<BrainEvent> {
+    const o = this.options;
+    const doFetch = o.fetchImpl ?? fetch;
+    const instructions: string[] = [];
+    const input: Record<string, unknown>[] = [];
+
+    for (const m of request.messages) {
+      if (m.role === "system") {
+        if (m.content.trim() !== "") instructions.push(m.content);
+      } else if (m.role === "user") {
+        if (m.images && m.images.length > 0) {
+          const content: Record<string, unknown>[] = [];
+          if (m.content !== "") content.push({ type: "input_text", text: m.content });
+          for (const img of m.images) {
+            content.push({ type: "input_image", image_url: `data:${img.mediaType};base64,${img.base64Data}` });
+          }
+          input.push({ role: "user", content });
+        } else {
+          input.push({ role: "user", content: m.content });
+        }
+      } else if (m.role === "assistant") {
+        if (m.content !== "") {
+          input.push({ role: "assistant", content: [{ type: "output_text", text: m.content }] });
+        }
+        for (const tc of m.toolCalls ?? []) {
+          input.push({
+            type: "function_call",
+            call_id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments || "{}",
+          });
+        }
+      } else if (m.role === "tool") {
+        input.push({
+          type: "function_call_output",
+          call_id: m.toolCallId,
+          output: formatToolContent(m),
+        });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model: o.model,
+      input: input.length > 0 ? input : [{ role: "user", content: "Continue." }],
+      stream: true,
+      ...(instructions.length > 0 ? { instructions: instructions.join("\n\n") } : {}),
+      ...(request.maxTokens ? { max_output_tokens: request.maxTokens } : {}),
+    };
+    if (request.tools.length > 0) {
+      body["tools"] = request.tools.map((t) => ({
+        type: "function",
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      }));
+    }
+
+    let response: Response;
+    try {
+      response = await doFetch(`${base}/responses`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "text/event-stream",
+          ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}),
+          ...(o.headers ?? {}),
+        },
+        body: JSON.stringify(body),
+        signal: request.signal,
+      });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      yield {
+        type: "error",
+        message: `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      };
+      return;
+    }
+
+    if (!response.ok || !response.body) {
+      let detail = "";
+      try {
+        detail = (await response.text()).slice(0, 300);
+      } catch {
+        /* the body is only for the message */
+      }
+      const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
+      yield {
+        type: "error",
+        message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
+        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
+        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+      };
+      return;
+    }
+
+    const calls = new Map<number, { id: string; name: string; args: string }>();
+    let incomplete = false;
+    let usage: { inputTokens: number; outputTokens: number } | null = null;
+    const think = new ThinkTagFilter();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    try {
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "" || data === "[DONE]") continue;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(data) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const type = evt["type"];
+          if (type === "response.output_text.delta" && typeof evt["delta"] === "string") {
+            const visible = think.push(evt["delta"]);
+            if (visible !== "") yield { type: "text", delta: visible };
+          } else if (type === "response.output_item.added") {
+            const idx = typeof evt["output_index"] === "number" ? evt["output_index"] : calls.size;
+            const item = evt["item"] as { type?: string; call_id?: string; id?: string; name?: string; arguments?: string } | undefined;
+            if (item?.type === "function_call") {
+              calls.set(idx, {
+                id: item.call_id ?? item.id ?? "",
+                name: item.name ?? "",
+                args: typeof item.arguments === "string" ? item.arguments : "",
+              });
+            }
+          } else if (type === "response.function_call_arguments.delta" && typeof evt["delta"] === "string") {
+            const idx = typeof evt["output_index"] === "number" ? evt["output_index"] : 0;
+            const have = calls.get(idx);
+            if (have) have.args += evt["delta"];
+          } else if (type === "response.output_item.done") {
+            const idx = typeof evt["output_index"] === "number" ? evt["output_index"] : calls.size;
+            const item = evt["item"] as { type?: string; call_id?: string; id?: string; name?: string; arguments?: string } | undefined;
+            if (item?.type === "function_call") {
+              const have = calls.get(idx);
+              calls.set(idx, {
+                id: item.call_id ?? item.id ?? have?.id ?? "",
+                name: item.name ?? have?.name ?? "",
+                args: typeof item.arguments === "string" && item.arguments !== "" ? item.arguments : (have?.args ?? ""),
+              });
+            }
+          } else if (type === "response.completed" || type === "response.incomplete") {
+            const resp = evt["response"] as {
+              status?: string;
+              usage?: { input_tokens?: number; output_tokens?: number };
+            } | undefined;
+            if (resp?.status === "incomplete" || type === "response.incomplete") {
+              incomplete = true;
+            }
+            if (resp?.usage) {
+              usage = {
+                inputTokens: resp.usage.input_tokens ?? 0,
+                outputTokens: resp.usage.output_tokens ?? 0,
+              };
+            }
+          } else if (type === "response.failed" || type === "error") {
+            const respErr = (evt["response"] as { error?: { message?: string } } | undefined)?.error;
+            const directErr = evt["error"] as { message?: string } | undefined;
+            const msg = respErr?.message ?? directErr?.message ?? (typeof evt["message"] === "string" ? evt["message"] : "stream error");
+            yield { type: "error", message: `The model stopped answering: ${msg}`, retryable: false };
+            return;
+          }
+        }
+      }
+    } catch (error) {
+      if (request.signal.aborted) return;
+      yield {
+        type: "error",
+        message: `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      };
+      return;
+    }
+
+    if (request.signal.aborted) return;
+    const tail = think.finish();
+    if (tail !== "") yield { type: "text", delta: tail };
+    for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
+      if (c.name !== "") {
+        yield {
+          type: "tool",
+          call: {
+            id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`,
+            name: c.name,
+            arguments: c.args === "" ? "{}" : c.args,
+          },
+        };
+      }
+    }
+    if (usage) yield { type: "usage", ...usage };
+    yield { type: "done", reason: calls.size > 0 ? "tool" : incomplete ? "length" : "stop" };
   }
 }
 
@@ -434,7 +731,7 @@ export class AnthropicProvider implements BrainProvider {
   async *stream(request: BrainRequest): AsyncGenerator<BrainEvent> {
     const o = this.options;
     const doFetch = o.fetchImpl ?? fetch;
-    const base = (o.baseUrl ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    const base = normalizeAnthropicBaseUrl(o.baseUrl ?? "https://api.anthropic.com/v1");
     const shaped = anthropicMessages(request.messages);
     const body: Record<string, unknown> = {
       model: o.model,
@@ -662,7 +959,7 @@ export class GoogleGenAiProvider implements BrainProvider {
   async *stream(request: BrainRequest): AsyncGenerator<BrainEvent> {
     const o = this.options;
     const doFetch = o.fetchImpl ?? fetch;
-    const base = (o.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+    const base = normalizeGoogleBaseUrl(o.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta");
     const bareModel = o.model.replace(/^models\//, "");
     const modelPath = o.model.startsWith("models/") ? o.model : `models/${o.model}`;
     const shaped = geminiMessages(request.messages);
