@@ -120,9 +120,80 @@ export function hostingerVpsTarget(args: Record<string, unknown>): Target | null
   };
 }
 
+export function colabNotebookTarget(args: Record<string, unknown>): Target | null {
+  const id = word(args["notebook_id"] ?? args["file_id"]);
+  const name = word(args["name"]);
+  const runtime = word(args["runtime_url"]);
+  if (id === "" && name === "" && runtime === "") return null;
+  const shown = name || id || runtime;
+  const accepts = [name, id, runtime].filter((v) => v !== "");
+  return {
+    label: name && id ? `${name} (${id})` : shown,
+    item: id ? `colab:${id}` : runtime ? `colab-runtime:${runtime.toLowerCase()}` : `colab-name:${name.toLowerCase()}`,
+    parts: [{ shown, accepts }],
+  };
+}
+
+export function youtubeTarget(args: Record<string, unknown>): Target | null {
+  const videoId = word(args["video_id"]);
+  const playlistId = word(args["playlist_id"]);
+  const title = word(args["title"]);
+  if (videoId === "" && playlistId === "" && title === "") return null;
+  if (playlistId && videoId) {
+    return {
+      label: `playlist ${playlistId} <- video ${videoId}`,
+      item: `youtube:playlist:${playlistId}`,
+      parts: [
+        { shown: playlistId, accepts: [playlistId] },
+        { shown: videoId, accepts: [videoId] },
+      ],
+    };
+  }
+  const primary = videoId || playlistId || title;
+  return {
+    label: videoId ? `video ${videoId}` : playlistId ? `playlist ${playlistId}` : title,
+    item: videoId ? `youtube:video:${videoId}` : playlistId ? `youtube:playlist:${playlistId}` : `youtube:title:${title.toLowerCase()}`,
+    parts: [{ shown: primary, accepts: [primary] }],
+  };
+}
+
+export function cloudflareZoneTarget(args: Record<string, unknown>): Target | null {
+  const zoneId = word(args["zone_id"]);
+  const name = word(args["name"]);
+  const recordId = word(args["record_id"]);
+  if (zoneId === "" && name === "" && recordId === "") return null;
+  const label = name && zoneId ? `${name} (zone ${zoneId})` : recordId && zoneId ? `zone ${zoneId} / ${recordId}` : name || zoneId || recordId;
+  const parts: Array<{ shown: string; accepts: string[] }> = [];
+  if (zoneId) parts.push({ shown: zoneId, accepts: [zoneId] });
+  if (name) parts.push({ shown: name, accepts: [name] });
+  if (recordId) parts.push({ shown: recordId, accepts: [recordId] });
+  return {
+    label,
+    item: zoneId ? `cloudflare:zone:${zoneId}` : null,
+    parts,
+  };
+}
+
+export function sshHostTarget(args: Record<string, unknown>): Target | null {
+  const host = word(args["host"]);
+  const path = word(args["path"]);
+  const command = word(args["command"]);
+  if (host === "" && path === "" && command === "") return null;
+  const detail = path || command;
+  return {
+    label: host && detail ? `${host}: ${detail}` : host || detail,
+    item: host ? `ssh:${host.toLowerCase()}` : null,
+    parts: [
+      ...(host ? [{ shown: host, accepts: [host] }] : []),
+      ...(path ? [{ shown: path, accepts: [path] }] : []),
+    ],
+  };
+}
+
 export const GITHUB: ConnectorManifest = {
   id: "github",
   name: "GitHub",
+  category: "code_cloud",
   summary: "Your repositories, issues and pull requests.",
   transport: { kind: "http", url: "https://api.githubcopilot.com/mcp/" },
   token: {
@@ -133,11 +204,12 @@ export const GITHUB: ConnectorManifest = {
   oauth: {
     authUrl: "https://github.com/login/oauth/authorize",
     tokenUrl: "https://github.com/login/oauth/access_token",
+    deviceAuthUrl: "https://github.com/login/device/code",
     scopes: ["read:user", "repo"],
     clientIdEnv: "GITHUB_CLIENT_ID",
     clientSecretEnv: "GITHUB_CLIENT_SECRET",
     helpUrl: "https://github.com/settings/developers",
-    recipe: "Create a GitHub OAuth App with http://127.0.0.1/oauth/callback as the Authorization callback URL, then enter its Client ID and Client Secret (or set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET).",
+    recipe: "Sign in with one click if GitHub CLI (gh) is installed, or create a GitHub OAuth App (with Device Flow or http://127.0.0.1/oauth/callback) to authorize in your browser.",
   },
   revoke: { url: "https://github.com/settings/personal-access-tokens", text: "Open Settings, Developer settings, Personal access tokens, and delete the token (or revoke Authorized OAuth Apps)." },
   tools: {
@@ -169,6 +241,7 @@ export const GITHUB: ConnectorManifest = {
 export const SUPABASE: ConnectorManifest = {
   id: "supabase",
   name: "Supabase",
+  category: "code_cloud",
   summary: "Your projects, their tables, logs and functions.",
   transport: { kind: "http", url: "https://mcp.supabase.com/mcp" },
   token: {
@@ -198,6 +271,7 @@ export const SUPABASE: ConnectorManifest = {
 export const BREVO: ConnectorManifest = {
   id: "brevo",
   name: "Brevo",
+  category: "code_cloud",
   summary: "Your email campaigns, contacts and lists.",
   transport: { kind: "http", url: "https://mcp.brevo.com/v1/brevo/mcp" },
   token: {
@@ -229,6 +303,8 @@ export const BREVO: ConnectorManifest = {
 export const GMAIL: ConnectorManifest = {
   id: "gmail",
   name: "Gmail",
+  category: "google",
+  oauthGroup: "google",
   summary: "Your emails, threads, labels and drafts.",
   transport: { kind: "rest", driver: "gmail", baseUrl: "https://gmail.googleapis.com/gmail/v1" },
   token: {
@@ -271,6 +347,8 @@ export const GMAIL: ConnectorManifest = {
 export const GOOGLE_DRIVE: ConnectorManifest = {
   id: "google_drive",
   name: "Google Drive",
+  category: "google",
+  oauthGroup: "google",
   summary: "Your Drive folders, documents, spreadsheets and text files.",
   transport: { kind: "rest", driver: "google_drive", baseUrl: "https://www.googleapis.com/drive/v3" },
   token: {
@@ -311,6 +389,7 @@ export const GOOGLE_DRIVE: ConnectorManifest = {
 export const HOSTINGER: ConnectorManifest = {
   id: "hostinger",
   name: "Hostinger",
+  category: "code_cloud",
   summary: "Your domains, DNS zones, virtual machines and subscriptions.",
   transport: { kind: "rest", driver: "hostinger", baseUrl: "https://developers.hostinger.com" },
   token: {
@@ -339,4 +418,166 @@ export const HOSTINGER: ConnectorManifest = {
   probe: { tool: "list_domains", args: {} },
 };
 
-export const CATALOG: readonly ConnectorManifest[] = [GITHUB, GMAIL, GOOGLE_DRIVE, SUPABASE, BREVO, HOSTINGER];
+export const GOOGLE_COLAB: ConnectorManifest = {
+  id: "google_colab",
+  name: "Google Colab",
+  category: "google",
+  oauthGroup: "google",
+  summary: "Your Colab notebooks, cells, outputs, launch links and attached runtimes.",
+  transport: { kind: "rest", driver: "google_colab", baseUrl: "https://www.googleapis.com/drive/v3" },
+  token: {
+    label: "Google OAuth access token",
+    helpUrl: "https://console.cloud.google.com/apis/credentials",
+    recipe: "Sign in with Google above (shares your Google Desktop OAuth client with Gmail, Drive and YouTube), or paste a Google OAuth token with drive.readonly scope (plus drive.file to create or edit .ipynb notebooks).",
+  },
+  oauth: {
+    authUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+    tokenUrl: "https://oauth2.googleapis.com/token",
+    revokeUrl: "https://oauth2.googleapis.com/revoke",
+    scopes: [
+      "https://www.googleapis.com/auth/drive.readonly",
+      "https://www.googleapis.com/auth/drive.file",
+    ],
+    authParams: { access_type: "offline", prompt: "consent" },
+    clientIdEnv: "GOOGLE_CLIENT_ID",
+    clientSecretEnv: "GOOGLE_CLIENT_SECRET",
+    helpUrl: "https://console.cloud.google.com/apis/credentials",
+    recipe: "Uses your shared Google Desktop OAuth client (with Google Drive API enabled) so you can inspect, create and launch Colab notebooks in one click.",
+  },
+  revoke: {
+    url: "https://myaccount.google.com/permissions",
+    text: "Open your Google Account third-party access page to review or remove access if it was not already revoked.",
+  },
+  tools: {
+    about_colab: read("Verify the connected Google account for Colab notebooks.", { own: true }),
+    list_notebooks: read("Find and list Google Colab (.ipynb) notebooks in Google Drive with direct Colab launch links.", { own: true }),
+    get_notebook: read("Read a Colab notebook's kernel, GPU/TPU runtime metadata and cell outline.", { target: colabNotebookTarget }),
+    read_notebook_cells: read("Read code, markdown and saved cell outputs from a Colab (.ipynb) notebook.", { target: colabNotebookTarget }),
+    colab_links: read("Build direct colab.research.google.com launch links for a Drive file ID or GitHub notebook.", { own: true }),
+    runtime_status: read("Check active kernels and sessions on an attached local or forwarded Colab/Jupyter runtime.", { own: true }),
+    create_notebook: write("reversible", "Create a new Google Colab (.ipynb) notebook in Google Drive.", { target: colabNotebookTarget }),
+    update_notebook: write("communicates", "Append or update cells in an existing Google Colab (.ipynb) notebook.", { target: colabNotebookTarget }),
+    run_notebook_cell: write("destructive", "Execute a Python cell on an attached local or forwarded Colab/Jupyter runtime.", { target: colabNotebookTarget }),
+  },
+  probe: { tool: "about_colab", args: {} },
+};
+
+export const YOUTUBE: ConnectorManifest = {
+  id: "youtube",
+  name: "YouTube",
+  category: "google",
+  oauthGroup: "google",
+  summary: "Your YouTube channel, playlists, subscriptions, video metadata and captions.",
+  transport: { kind: "rest", driver: "youtube", baseUrl: "https://www.googleapis.com/youtube/v3" },
+  token: {
+    label: "Google OAuth access token",
+    helpUrl: "https://console.cloud.google.com/apis/library/youtube.googleapis.com",
+    recipe: "Sign in with Google above (shares your Google Desktop OAuth client), or paste a Google OAuth token with youtube.readonly scope (plus youtube.force-ssl to manage playlists, videos or comments).",
+  },
+  oauth: {
+    authUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+    tokenUrl: "https://oauth2.googleapis.com/token",
+    revokeUrl: "https://oauth2.googleapis.com/revoke",
+    scopes: [
+      "https://www.googleapis.com/auth/youtube.readonly",
+      "https://www.googleapis.com/auth/youtube.force-ssl",
+    ],
+    authParams: { access_type: "offline", prompt: "consent" },
+    clientIdEnv: "GOOGLE_CLIENT_ID",
+    clientSecretEnv: "GOOGLE_CLIENT_SECRET",
+    helpUrl: "https://console.cloud.google.com/apis/library/youtube.googleapis.com",
+    recipe: "Enable YouTube Data API v3 in Google Cloud Console on your shared Google Desktop OAuth project, then sign in once in your browser.",
+  },
+  revoke: {
+    url: "https://myaccount.google.com/permissions",
+    text: "Open your Google Account third-party access page to review or remove access if it was not already revoked.",
+  },
+  tools: {
+    get_my_channel: read("Read the user's YouTube channel profile, statistics and uploads playlist.", { own: true }),
+    search_videos: read("Search YouTube videos, channels or playlists by query."),
+    get_video: read("Read full metadata, duration, tags and statistics of a YouTube video.", { target: youtubeTarget }),
+    list_playlists: read("List the user's own YouTube playlists or a channel's public playlists.", { own: true }),
+    list_playlist_items: read("List the videos inside a YouTube playlist.", { target: youtubeTarget }),
+    list_subscriptions: read("List the YouTube channels the user subscribes to.", { own: true }),
+    list_captions: read("List caption tracks of a YouTube video, or read an accessible caption track.", { target: youtubeTarget }),
+    list_comment_threads: read("Read top-level comments on a YouTube video.", { target: youtubeTarget }),
+    create_playlist: write("reversible", "Create a new YouTube playlist.", { target: youtubeTarget }),
+    add_playlist_item: write("reversible", "Add a video to a YouTube playlist.", { target: youtubeTarget }),
+    update_video: write("communicates", "Update the title, description or privacy status of one of your YouTube videos.", { target: youtubeTarget }),
+    post_comment: write("communicates", "Post a top-level comment on a YouTube video.", { target: youtubeTarget }),
+  },
+  probe: { tool: "get_my_channel", args: {} },
+};
+
+export const CLOUDFLARE: ConnectorManifest = {
+  id: "cloudflare",
+  name: "Cloudflare",
+  category: "code_cloud",
+  summary: "Your DNS zones, Workers, Pages projects, KV, D1 databases and Tunnels.",
+  transport: { kind: "rest", driver: "cloudflare", baseUrl: "https://api.cloudflare.com/client/v4" },
+  token: {
+    label: "Cloudflare API token",
+    helpUrl: "https://dash.cloudflare.com/profile/api-tokens",
+    recipe: "Connect in one click if Wrangler is logged in, or open Cloudflare API Tokens and create a Custom Token with Read permissions for Zone, DNS, Workers Scripts, Cloudflare Pages, D1 and Cloudflare Tunnel (add DNS Edit only if you want DNS write proposals).",
+  },
+  revoke: {
+    url: "https://dash.cloudflare.com/profile/api-tokens",
+    text: "Open Cloudflare Dashboard > My Profile > API Tokens and roll or delete the token.",
+  },
+  tools: {
+    verify_account: read("Verify the Cloudflare token and list accessible Cloudflare accounts.", { own: true }),
+    list_zones: read("List DNS zones (domains) in Cloudflare with status and nameservers.", { own: true }),
+    list_dns_records: read("List DNS records in a Cloudflare zone.", { own: true, target: cloudflareZoneTarget }),
+    list_workers: read("List Cloudflare Workers scripts in an account.", { own: true }),
+    list_pages_projects: read("List Cloudflare Pages projects and latest deployment status.", { own: true }),
+    list_kv_namespaces: read("List Workers KV namespaces in an account.", { own: true }),
+    list_d1_databases: read("List Cloudflare D1 SQLite databases in an account.", { own: true }),
+    list_tunnels: read("List Cloudflare Tunnels and their connection health.", { own: true }),
+    reset_zone_cache: write("reversible", "Purge cached edge files for a Cloudflare zone.", { target: cloudflareZoneTarget }),
+    create_dns_record: write("communicates", "Create a DNS record in a Cloudflare zone.", { target: cloudflareZoneTarget }),
+    update_dns_record: write("communicates", "Update an existing DNS record in a Cloudflare zone.", { target: cloudflareZoneTarget }),
+    delete_dns_record: write("destructive", "Delete a DNS record from a Cloudflare zone.", { target: cloudflareZoneTarget }),
+  },
+  probe: { tool: "verify_account", args: {} },
+};
+
+export const SSH: ConnectorManifest = {
+  id: "ssh",
+  name: "Remote Machines (SSH)",
+  category: "infrastructure",
+  summary: "Your Linux, macOS, WSL and cloud servers over OpenSSH key authentication.",
+  transport: { kind: "rest", driver: "ssh", baseUrl: "ssh://configured-hosts" },
+  token: {
+    label: "SSH host (user@hostname or alias)",
+    helpUrl: "https://man.openbsd.org/ssh_config",
+    recipe: "Pick a machine discovered from ~/.ssh/config in one click, add user@hostname below, or ask the Companion to generate an Ed25519 SSH key and pair your server automatically.",
+  },
+  revoke: {
+    url: "https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT",
+    text: "Remove Ancilla's public key from ~/.ssh/authorized_keys on the remote machine if you generated a dedicated key.",
+  },
+  tools: {
+    list_hosts: read("List the SSH remote machines configured in Ancilla.", { own: true }),
+    host_status: read("Check OS, uptime, memory and disk usage on a configured SSH host.", { own: true, target: sshHostTarget }),
+    list_remote_dir: read("List files and folders in a directory on a configured SSH host.", { target: sshHostTarget }),
+    read_remote_file: read("Read a text file on a configured SSH host.", { target: sshHostTarget }),
+    tail_remote_logs: read("Read recent lines of a log file or systemd service unit on a configured SSH host.", { target: sshHostTarget }),
+    list_remote_processes: read("List top running processes on a configured SSH host.", { own: true, target: sshHostTarget }),
+    write_remote_file: write("communicates", "Write or overwrite a text file on a configured SSH host.", { target: sshHostTarget }),
+    run_remote_command: write("destructive", "Run a shell command on a configured SSH host.", { target: sshHostTarget }),
+  },
+  probe: { tool: "list_hosts", args: {} },
+};
+
+export const CATALOG: readonly ConnectorManifest[] = [
+  GITHUB,
+  GMAIL,
+  GOOGLE_DRIVE,
+  GOOGLE_COLAB,
+  YOUTUBE,
+  CLOUDFLARE,
+  SUPABASE,
+  BREVO,
+  HOSTINGER,
+  SSH,
+];

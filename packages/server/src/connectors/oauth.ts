@@ -264,6 +264,111 @@ export interface StartedOAuthFlow {
   expiresAt: number;
 }
 
+export interface StartedDeviceFlow {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete?: string;
+  intervalSeconds: number;
+  expiresAt: number;
+}
+
+export async function requestDeviceCode(
+  spec: OAuthSpec,
+  client: OAuthClientConfig,
+  deps: OAuthDeps = {},
+): Promise<StartedDeviceFlow> {
+  if (!spec.deviceAuthUrl) {
+    throw new ConnectorError("This provider does not offer OAuth Device Flow.");
+  }
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = (deps.now ?? Date.now)();
+  const body = new URLSearchParams({
+    client_id: client.clientId,
+    ...(spec.scopes.length > 0 ? { scope: spec.scopes.join(" ") } : {}),
+  });
+  let res: Response;
+  try {
+    res = await fetchImpl(spec.deviceAuthUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(OAUTH_HTTP_MS),
+    });
+  } catch (error) {
+    throw new ConnectorError(explainError(error, client.clientSecret ?? "device-oauth"));
+  }
+  const payload = parseTokenPayload(await res.text(), res.headers.get("content-type") ?? "");
+  if (!res.ok || typeof payload["device_code"] !== "string" || typeof payload["user_code"] !== "string") {
+    const desc = typeof payload["error_description"] === "string" ? payload["error_description"] : payload["error"] ?? `HTTP ${res.status}`;
+    throw new ConnectorError(`Could not start device authorization: ${String(desc).slice(0, 180)}`);
+  }
+  const expiresIn = Number(payload["expires_in"]) || 900;
+  const interval = Math.max(2, Number(payload["interval"]) || 5);
+  const verificationUri = String(payload["verification_uri"] ?? payload["verification_url"] ?? "");
+  const verificationUriComplete =
+    typeof payload["verification_uri_complete"] === "string" ? payload["verification_uri_complete"] : undefined;
+  if (!verificationUri.startsWith("https://")) {
+    throw new ConnectorError("Provider returned an invalid device verification URL.");
+  }
+  return {
+    deviceCode: payload["device_code"],
+    userCode: payload["user_code"],
+    verificationUri,
+    ...(verificationUriComplete ? { verificationUriComplete } : {}),
+    intervalSeconds: interval,
+    expiresAt: now + expiresIn * 1000,
+  };
+}
+
+export async function pollDeviceToken(
+  spec: OAuthSpec,
+  client: OAuthClientConfig,
+  deviceCode: string,
+  deps: OAuthDeps = {},
+): Promise<{ status: "pending"; intervalSeconds?: number } | { status: "complete"; creds: OAuthCredentials }> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = (deps.now ?? Date.now)();
+  const known = [deviceCode, ...(client.clientSecret ? [client.clientSecret] : [])];
+  const body = new URLSearchParams({
+    client_id: client.clientId,
+    device_code: deviceCode,
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    ...(client.clientSecret ? { client_secret: client.clientSecret } : {}),
+  });
+  let res: Response;
+  try {
+    res = await fetchImpl(spec.tokenUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(OAUTH_HTTP_MS),
+    });
+  } catch (error) {
+    throw new ConnectorError(explainError(error, deviceCode));
+  }
+  const payload = parseTokenPayload(await res.text(), res.headers.get("content-type") ?? "");
+  const errCode = typeof payload["error"] === "string" ? payload["error"] : "";
+  if (errCode === "authorization_pending") {
+    return { status: "pending" };
+  }
+  if (errCode === "slow_down") {
+    const nextInterval = Number(payload["interval"]) || 10;
+    return { status: "pending", intervalSeconds: nextInterval };
+  }
+  if (!res.ok || errCode) {
+    toCredentials(payload, now, known);
+    throw new ConnectorError(`Device sign-in failed (HTTP ${res.status}).`);
+  }
+  return { status: "complete", creds: toCredentials(payload, now, known) };
+}
+
 export class OAuthFlowManager {
   private readonly pending = new Map<string, PendingFlow>();
 
