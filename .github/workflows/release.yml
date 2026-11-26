@@ -62,7 +62,7 @@ jobs:
   desktop-windows:
     permissions:
       contents: write
-    # The image windows-latest resolved to when 0.20.3 was released (run 36533903301, 2026-09-29), pinned so that a runne
+    # The image windows-latest resolved to when 0.20.3 was released (run 36533903301, 2026-09-29), pinned so that a runner
     # migration cannot change the toolchain under the signing step. Moving to a newer image is a change made on purpose,
     # in a rehearsal (dry_run) first.
     runs-on: windows-2025-vs2026
@@ -151,7 +151,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/check-signing-key.mjs
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/serve
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
       # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -213,7 +213,7 @@ jobs:
           # universal-apple-darwin needs both halves installed; aarch64 is already the runner default.
           targets: x86_64-apple-darwin
       - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/serve
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
       # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -287,7 +287,7 @@ jobs:
       - name: Install Tauri Linux dependencies
         run: bash scripts/apt-install-ubuntu.sh libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools rpm libarchive-tools desktop-file-utils xvfb xdotool python3-xlib dbus
       - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/serve
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
       # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -335,7 +335,7 @@ jobs:
       - name: Launch the installed package twice under a session bus
         run: xvfb-run -a dbus-run-session -- bash apps/desktop/scripts/smoke-linux.sh --bus --server packages/server/dist/src/cli.js /usr/bin/ancilla
       # linuxdeploy bundles Ubuntu 22.04's libwayland-*. Newer host Mesa fails EGL init against the stale copy, so
-      # WebKitGTK aborts with EGL_BAD_ALLOC before the window opens (tauri-apps/tauri#15665). The AppImage the bundle
+      # WebKitGTK aborts with EGL_BAD_ALLOC before the window opens (tauri-apps/tauri#15665). The AppImage the bundler
       # just built is repacked without those libraries, here on the runner and not after a download of what is
       # already public, and it is signed again below.
       - name: Strip the bundled Wayland libraries from the AppImage
