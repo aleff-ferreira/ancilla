@@ -2,12 +2,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
 import { AuditLog, maskArgs } from "./audit.js";
+import { buildCompanionAssistPlan, LocalAuthDetector, type CliExec, type CompanionAssistPlan, type QuickAuthHint } from "./autoConnect.js";
 import { CATALOG } from "./catalog.js";
 import { ConnectorError, type LiveConnection, type Opener } from "./connection.js";
 import { argsProblem, computeFlags, detach, Permit, ReadLog, reasonOf, WriteGate, type Approval, type HoldInput, type Trigger, type Verdict, type WriteCard } from "./gate.js";
-import { classOf, cleanPolicy, cut, DEFAULT_POLICY, offerTools, redact, RESULT_MAX, WRITE_CLASSES, type ConnectorManifest, type OfferedTool, type ToolClass, type ToolEntry, type WriteClass, type WritePolicy, type WriteSetting } from "./manifest.js";
-import { OAuthFlowManager, refreshOAuthToken, revokeOAuthToken, type StartedOAuthFlow } from "./oauth.js";
+import { classOf, cleanPolicy, cut, DEFAULT_POLICY, offerTools, redact, RESULT_MAX, WRITE_CLASSES, type ConnectorCategory, type ConnectorManifest, type OAuthSpec, type OfferedTool, type ToolClass, type ToolEntry, type WriteClass, type WritePolicy, type WriteSetting } from "./manifest.js";
+import { OAuthFlowManager, pollDeviceToken, refreshOAuthToken, requestDeviceCode, revokeOAuthToken, type StartedDeviceFlow, type StartedOAuthFlow } from "./oauth.js";
 import type { OAuthClientConfig, OAuthCredentials, SecretStore } from "./secrets.js";
+import { openSshDriver, SSH_SENTINEL_TOKEN, sshHostsFileFor, SshHostStore, type SshHostEntry, type SshRunner, type SshSetupView } from "./ssh.js";
 
 /**
  * Which accounts are connected, how each may be used, and the only door to a connection: `open`. A connector is connected when
@@ -52,18 +54,23 @@ export interface ConnectorOAuthView {
   clientFromEnv: boolean;
   pending: boolean;
   canRevoke: boolean;
+  supportsDeviceFlow?: boolean;
+  sharedGroup?: "google" | null;
 }
 
 /** What a screen is told about a connector. Never the token, nor anything made from it. */
 export interface ConnectorView {
   id: string;
   name: string;
+  category?: ConnectorCategory;
+  oauthGroup?: "google" | null;
   summary: string;
   connected: boolean;
   mode: ConnectorMode;
   connectedAt: number | null;
   authMethod?: "token" | "oauth" | null;
   oauth?: ConnectorOAuthView | null;
+  quickAuth?: QuickAuthHint | null;
   token: { label: string; helpUrl: string; recipe: string };
   revoke: { url: string; text: string };
   caution: string | null;
@@ -84,6 +91,10 @@ export interface RegistryDeps {
   gate?: WriteGate;
   manifests?: readonly ConnectorManifest[];
   fetchImpl?: typeof fetch;
+  sshRunner?: SshRunner;
+  sshHome?: string;
+  cliExec?: CliExec;
+  env?: NodeJS.ProcessEnv;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -131,21 +142,48 @@ const PROPOSED = "Not done: this task was not started by the person, so it may n
 const CLIENT_ID_SHAPE = /^[!-~]{4,400}$/;
 const REFRESH_MARGIN_MS = 60_000;
 
+const NOOP_CLI_EXEC: CliExec = async () => ({ exitCode: 1, stdout: "", stderr: "" });
+
 export class ConnectorRegistry {
   private saved: Record<string, Saved> | null = null;
   private readonly oauthFlows: OAuthFlowManager;
+  private readonly deviceFlows = new Map<string, StartedDeviceFlow>();
   private readonly refreshing = new Map<string, Promise<string>>();
+  /** Managed OpenSSH host configurations and keypair helper for the `ssh` connector. */
+  readonly ssh: SshHostStore;
+  /** Non-invasive local CLI and environment detector for one-click sign-in hints. */
+  readonly localAuth: LocalAuthDetector;
   /** Where changes wait for the person. */
   readonly gate: WriteGate;
 
   constructor(private readonly deps: RegistryDeps) {
     this.gate = deps.gate ?? new WriteGate({ audit: deps.audit, ...(deps.now ? { now: deps.now } : {}) });
     this.oauthFlows = new OAuthFlowManager({
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
       ...(deps.now ? { now: deps.now } : {}),
     });
+    this.ssh = new SshHostStore(
+      sshHostsFileFor(deps.file),
+      () => this.now(),
+      deps.sshRunner,
+      deps.sshHome,
+    );
+    const cli = deps.cliExec ?? (deps.file === null ? NOOP_CLI_EXEC : undefined);
+    this.localAuth = new LocalAuthDetector(
+      this.ssh,
+      cli,
+      deps.sshHome,
+      deps.env ?? (deps.file === null && !deps.cliExec ? {} : process.env),
+      () => this.now(),
+    );
   }
 
+  private openManifestConnection(manifest: ConnectorManifest, token: string, signal?: AbortSignal): Promise<LiveConnection> {
+    if (manifest.transport.kind === "rest" && manifest.transport.driver === "ssh") {
+      return Promise.resolve(openSshDriver(this.ssh));
+    }
+    return this.deps.open(manifest, token, signal);
+  }
   private now(): number {
     return (this.deps.now ?? Date.now)();
   }
@@ -173,11 +211,26 @@ export class ConnectorRegistry {
   private oauthClientFor(id: string, manifest: ConnectorManifest): { config: OAuthClientConfig | null; fromEnv: boolean } {
     const stored = this.deps.secrets.getOAuthClient?.(id) ?? null;
     if (stored) return { config: stored, fromEnv: false };
+    if (manifest.oauthGroup) {
+      const groupStored = this.deps.secrets.getOAuthClient?.(`group:${manifest.oauthGroup}`) ?? null;
+      if (groupStored) return { config: groupStored, fromEnv: false };
+      for (const sibling of this.manifests()) {
+        if (sibling.id !== id && sibling.oauthGroup === manifest.oauthGroup) {
+          const sibStored = this.deps.secrets.getOAuthClient?.(sibling.id) ?? null;
+          if (sibStored) return { config: sibStored, fromEnv: false };
+        }
+      }
+    }
+    const envSource = this.deps.env ?? process.env;
     const idEnv = manifest.oauth?.clientIdEnv;
-    const envClientId = idEnv ? process.env[idEnv]?.trim() : "";
+    const envClientId =
+      (idEnv ? envSource[idEnv]?.trim() : "") ||
+      (manifest.oauthGroup === "google" ? envSource["GOOGLE_OAUTH_CLIENT_ID"]?.trim() ?? "" : "");
     if (envClientId) {
       const secretEnv = manifest.oauth?.clientSecretEnv;
-      const envSecret = secretEnv ? process.env[secretEnv]?.trim() : "";
+      const envSecret =
+        (secretEnv ? envSource[secretEnv]?.trim() : "") ||
+        (manifest.oauthGroup === "google" ? envSource["GOOGLE_OAUTH_CLIENT_SECRET"]?.trim() ?? "" : "");
       return {
         config: { clientId: envClientId, ...(envSecret ? { clientSecret: envSecret } : {}) },
         fromEnv: true,
@@ -224,16 +277,19 @@ export class ConnectorRegistry {
     return cleanPolicy(this.connectedEntry(id)?.policy);
   }
 
-  view(id: string): ConnectorView {
+  view(id: string, quickAuth?: QuickAuthHint | null): ConnectorView {
     const manifest = this.manifest(id);
     const entry = this.connectedEntry(id);
     const test = entry?.test ?? null;
     const classOfName = (name: string): ToolClass => manifest.tools[name]?.class ?? "read";
     const oauthClient = manifest.oauth ? this.oauthClientFor(id, manifest) : { config: null, fromEnv: false };
     const isOAuth = entry ? (entry.authMethod === "oauth" || Boolean(this.deps.secrets.getOAuth?.(id))) : false;
+    const pendingFlow = this.oauthFlows.hasPending(id) || (manifest.oauthGroup === "google" && this.oauthFlows.hasPending("google_suite"));
     return {
       id: manifest.id,
       name: manifest.name,
+      ...(manifest.category ? { category: manifest.category } : {}),
+      oauthGroup: manifest.oauthGroup ?? null,
       summary: manifest.summary,
       connected: entry !== null,
       mode: entry?.mode ?? "off",
@@ -246,10 +302,13 @@ export class ConnectorRegistry {
             recipe: manifest.oauth.recipe,
             clientConfigured: oauthClient.config !== null,
             clientFromEnv: oauthClient.fromEnv,
-            pending: this.oauthFlows.hasPending(id),
+            pending: pendingFlow,
             canRevoke: Boolean(manifest.oauth.revokeUrl),
+            supportsDeviceFlow: Boolean(manifest.oauth.deviceAuthUrl),
+            sharedGroup: manifest.oauthGroup ?? null,
           }
         : null,
+      ...(quickAuth !== undefined ? { quickAuth } : {}),
       token: manifest.token,
       revoke: manifest.revoke,
       caution: manifest.caution ?? null,
@@ -265,13 +324,20 @@ export class ConnectorRegistry {
     return this.manifests().map((m) => this.view(m.id));
   }
 
+  async viewsWithQuickAuth(): Promise<ConnectorView[]> {
+    const googleManifest = this.manifests().find((m) => m.oauthGroup === "google");
+    const googleSharedReady = googleManifest ? this.oauthClientFor(googleManifest.id, googleManifest).config !== null : false;
+    const hints = await this.localAuth.detectAll(googleSharedReady);
+    return this.manifests().map((m) => this.view(m.id, hints[m.id] ?? null));
+  }
+
   // ------------------------------------------------------------------------------------------------------------------ the checks
 
   /** Opens a connection, lists the tools, and runs the one harmless read: whether this token works, and what it would be given. */
   private async check(manifest: ConnectorManifest, token: string, policy: WritePolicy): Promise<TestReport> {
     const at = this.now();
     const signal = AbortSignal.timeout(TEST_MS);
-    const connection = await this.deps.open(manifest, token, signal);
+    const connection = await this.openManifestConnection(manifest, token, signal);
     try {
       const offering = offerTools(manifest, await connection.tools(), policy);
       const base = { at, offered: offering.offered.map((t) => t.name), hidden: offering.hidden.length, missing: offering.missing };
@@ -336,6 +402,13 @@ export class ConnectorRegistry {
     if (!this.deps.secrets.setOAuthClient) throw new ConflictError("This secret store does not support OAuth client credentials.");
     if (input === null || (typeof input.clientId === "string" && input.clientId.trim() === "")) {
       this.deps.secrets.setOAuthClient(id, null);
+      if (manifest.oauthGroup) {
+        this.deps.secrets.setOAuthClient(`group:${manifest.oauthGroup}`, null);
+        for (const sibling of this.manifests()) {
+          if (sibling.oauthGroup === manifest.oauthGroup) this.deps.secrets.setOAuthClient(sibling.id, null);
+        }
+      }
+      this.localAuth.invalidate();
       return this.view(id);
     }
     const clientId = typeof input.clientId === "string" ? input.clientId.trim() : "";
@@ -346,8 +419,173 @@ export class ConnectorRegistry {
     if (clientSecret !== "" && !CLIENT_ID_SHAPE.test(clientSecret)) {
       throw new ValidationError("clientSecret", "Client Secret must be 4 to 400 printable characters without spaces.");
     }
-    this.deps.secrets.setOAuthClient(id, { clientId, ...(clientSecret !== "" ? { clientSecret } : {}) });
+    const cfg: OAuthClientConfig = { clientId, ...(clientSecret !== "" ? { clientSecret } : {}) };
+    this.deps.secrets.setOAuthClient(id, cfg);
+    if (manifest.oauthGroup) {
+      this.deps.secrets.setOAuthClient(`group:${manifest.oauthGroup}`, cfg);
+    }
+    this.localAuth.invalidate();
     return this.view(id);
+  }
+
+  /** Starts a single combined Google OAuth PKCE browser sign-in that connects multiple Google connectors at once. */
+  async startGoogleSuiteOAuth(options: { connectors?: unknown; redirectUri?: unknown } = {}): Promise<StartedOAuthFlow & { connectors: string[] }> {
+    const googleManifests = this.manifests().filter((m) => m.oauthGroup === "google" && m.oauth);
+    if (googleManifests.length === 0) throw new NotFoundError("Google connectors");
+    const requestedIds = Array.isArray(options.connectors)
+      ? options.connectors.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean)
+      : googleManifests.map((m) => m.id);
+    const selected = googleManifests.filter((m) => requestedIds.includes(m.id));
+    if (selected.length === 0) throw new ValidationError("connectors", "Choose at least one Google service to authorize.");
+
+    const primary = selected[0]!;
+    const { config: client } = this.oauthClientFor(primary.id, primary);
+    if (!client) {
+      throw new ValidationError("clientId", "Save a Google Desktop OAuth Client ID once first (or ask the Companion to set it up).");
+    }
+
+    const mergedScopes = [...new Set(selected.flatMap((m) => m.oauth?.scopes ?? []))];
+    const suiteSpec: OAuthSpec = {
+      ...primary.oauth!,
+      scopes: mergedScopes,
+    };
+    const redirectUri = typeof options.redirectUri === "string" && options.redirectUri.trim() !== "" ? options.redirectUri.trim() : undefined;
+    const label = selected.map((m) => m.name).join(", ");
+    const started = await this.oauthFlows.start("google_suite", label, suiteSpec, client, {
+      ...(redirectUri ? { redirectUri } : {}),
+      onComplete: async (creds) => {
+        const errors: string[] = [];
+        let connectedCount = 0;
+        for (const manifest of selected) {
+          try {
+            await this.finishOAuthConnect(manifest.id, manifest, creds, false);
+            connectedCount += 1;
+          } catch (err) {
+            errors.push(`${manifest.name}: ${err instanceof Error ? err.message : "check failed"}`);
+          }
+        }
+        if (connectedCount === 0) {
+          if (suiteSpec.revokeUrl) {
+            void revokeOAuthToken(suiteSpec, client, creds, {
+              ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+            });
+          }
+          throw new ConnectorError(errors.join(" | ") || "Could not verify Google account access.");
+        }
+      },
+    });
+    return { ...started, connectors: selected.map((m) => m.id) };
+  }
+
+  /** Starts an RFC 8628 OAuth Device Flow (for example GitHub Device Code sign-in with zero redirect URL setup). */
+  async startDeviceOAuth(id: string): Promise<StartedDeviceFlow> {
+    const manifest = this.manifest(id);
+    if (!manifest.oauth?.deviceAuthUrl) {
+      throw new ValidationError("oauth", `${manifest.name} does not support OAuth Device Flow.`);
+    }
+    const { config: client } = this.oauthClientFor(id, manifest);
+    if (!client) {
+      throw new ValidationError("clientId", `Save an OAuth Client ID for ${manifest.name} first.`);
+    }
+    const started = await requestDeviceCode(manifest.oauth, client, {
+      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+      now: () => this.now(),
+    });
+    this.deviceFlows.set(id, started);
+    return started;
+  }
+
+  /** Polls an active RFC 8628 OAuth Device Flow and connects the account as soon as the user approves in the browser. */
+  async pollDeviceOAuth(id: string): Promise<{ status: "pending"; intervalSeconds?: number } | { status: "complete"; connector: ConnectorView }> {
+    const manifest = this.manifest(id);
+    if (!manifest.oauth?.deviceAuthUrl) {
+      throw new ValidationError("oauth", `${manifest.name} does not support OAuth Device Flow.`);
+    }
+    const flow = this.deviceFlows.get(id);
+    if (!flow || flow.expiresAt <= this.now()) {
+      this.deviceFlows.delete(id);
+      throw new ConnectorError("Device sign-in code expired or was not started. Start sign-in again.");
+    }
+    const { config: client } = this.oauthClientFor(id, manifest);
+    if (!client) throw new ValidationError("clientId", `Save an OAuth Client ID for ${manifest.name} first.`);
+    const res = await pollDeviceToken(manifest.oauth, client, flow.deviceCode, {
+      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+      now: () => this.now(),
+    });
+    if (res.status === "pending") return res;
+    this.deviceFlows.delete(id);
+    const connector = await this.finishOAuthConnect(id, manifest, res.creds);
+    return { status: "complete", connector };
+  }
+
+  /** Connects in one click using an already-authenticated local CLI (`gh`, `wrangler`, `gcloud`, or configured SSH hosts). */
+  async autoConnect(id: string): Promise<ConnectorView> {
+    const manifest = this.manifest(id);
+    if (id === "ssh") {
+      if (this.ssh.enabledHosts().length === 0) {
+        const discovered = (await this.ssh.setupView()).discovered;
+        if (discovered[0]) {
+          this.ssh.upsert({
+            alias: discovered[0].alias,
+            host: discovered[0].host,
+            port: discovered[0].port,
+            user: discovered[0].user,
+            identityFile: discovered[0].identityFile,
+            jumpHost: discovered[0].jumpHost,
+            source: "ssh_config",
+          });
+        } else {
+          throw new ValidationError("host", "Add an SSH machine (user@hostname) or configure ~/.ssh/config first.");
+        }
+      }
+      return this.connect("ssh", SSH_SENTINEL_TOKEN);
+    }
+    const token = await this.localAuth.resolveToken(id);
+    if (!token) {
+      throw new ConflictError(`No signed-in local CLI session was found for ${manifest.name}. Authorize via browser link or ask the Companion to set it up.`);
+    }
+    return this.connect(id, token);
+  }
+
+  /** Builds a tailored setup plan for the AI Companion to intermediate connector configuration for the user. */
+  companionAssistPlan(id: string): CompanionAssistPlan {
+    return buildCompanionAssistPlan(this.manifest(id));
+  }
+
+  // ------------------------------------------------------------------------------------------------------------- SSH multi-host helpers
+
+  async sshSetup(): Promise<SshSetupView> {
+    return this.ssh.setupView();
+  }
+
+  async sshGenerateKey(): Promise<{ keyPath: string; publicKey: string; copyHint: string }> {
+    return this.ssh.ensureKeypair();
+  }
+
+  async sshSaveHost(raw: Record<string, unknown>): Promise<{ host: SshHostEntry; connector: ConnectorView; setup: SshSetupView }> {
+    const saved = this.ssh.upsert(raw);
+    const tested = await this.ssh.testHost(saved.id);
+    this.localAuth.invalidate();
+    let connector: ConnectorView;
+    if (this.ssh.enabledHosts().length > 0) {
+      connector = await this.connect("ssh", SSH_SENTINEL_TOKEN);
+    } else {
+      connector = this.view("ssh");
+    }
+    return { host: tested, connector, setup: await this.ssh.setupView() };
+  }
+
+  async sshTestHost(hostId: string): Promise<{ host: SshHostEntry; connector: ConnectorView }> {
+    const host = await this.ssh.testHost(hostId);
+    const connector = this.connectedEntry("ssh") ? await this.test("ssh") : this.view("ssh");
+    return { host, connector };
+  }
+
+  async sshRemoveHost(hostId: string): Promise<{ connector: ConnectorView; setup: SshSetupView }> {
+    this.ssh.remove(hostId);
+    this.localAuth.invalidate();
+    const connector = this.ssh.enabledHosts().length === 0 ? this.disconnect("ssh") : await this.test("ssh");
+    return { connector, setup: await this.ssh.setupView() };
   }
 
   /** Starts an OAuth 2.0 + PKCE sign-in flow, binding a temporary 127.0.0.1 callback listener unless `redirectUri` is provided. */
@@ -377,14 +615,14 @@ export class ConnectorRegistry {
     return this.finishOAuthConnect(id, manifest, creds);
   }
 
-  private async finishOAuthConnect(id: string, manifest: ConnectorManifest, creds: OAuthCredentials): Promise<ConnectorView> {
+  private async finishOAuthConnect(id: string, manifest: ConnectorManifest, creds: OAuthCredentials, revokeOnFailure = true): Promise<ConnectorView> {
     let report: TestReport;
     try {
       report = await this.check(manifest, creds.accessToken, DEFAULT_POLICY);
     } catch (error) {
       const message = error instanceof ConnectorError ? error.message : "The server could not be used.";
       this.deps.audit.add({ at: this.now(), kind: "connect", connector: id, ok: false, note: message });
-      if (manifest.oauth?.revokeUrl) {
+      if (revokeOnFailure && manifest.oauth?.revokeUrl) {
         void revokeOAuthToken(manifest.oauth, this.oauthClientFor(id, manifest).config, creds, {
           ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         });
@@ -393,7 +631,7 @@ export class ConnectorRegistry {
     }
     if (!report.ok) {
       this.deps.audit.add({ at: this.now(), kind: "connect", connector: id, ok: false, note: report.message });
-      if (manifest.oauth?.revokeUrl) {
+      if (revokeOnFailure && manifest.oauth?.revokeUrl) {
         void revokeOAuthToken(manifest.oauth, this.oauthClientFor(id, manifest).config, creds, {
           ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         });
@@ -411,7 +649,11 @@ export class ConnectorRegistry {
   /** Connects with a token: it is kept only when the server accepts it and the check passes. Every kind of change starts off. */
   async connect(id: string, rawToken: unknown): Promise<ConnectorView> {
     const manifest = this.manifest(id);
-    const token = typeof rawToken === "string" ? rawToken.trim() : "";
+    let token = typeof rawToken === "string" ? rawToken.trim() : "";
+    if (id === "ssh" && token !== "" && token !== SSH_SENTINEL_TOKEN) {
+      this.ssh.upsert({ host: token, source: "manual" });
+      token = SSH_SENTINEL_TOKEN;
+    }
     if (!TOKEN_SHAPE.test(token)) throw new ValidationError("token", "That does not look like a token: it is too short or too long, or has spaces or characters a token does not have.");
     let report: TestReport;
     try {
@@ -597,7 +839,7 @@ export class ConnectorRegistry {
     const token = await this.ensureFreshToken(id, manifest);
     if (token === null) throw new ConflictError(`${manifest.name} is not connected.`);
     const knownSecrets = this.knownSecretsFor(id, token);
-    const connection = await this.deps.open(manifest, token);
+    const connection = await this.openManifestConnection(manifest, token);
     let offering;
     try {
       offering = offerTools(manifest, await connection.tools(), this.policy(id));

@@ -66,7 +66,10 @@ describe("the tool list that is ours", () => {
       Object.entries(BREVO.tools).filter(([, e]) => e.class !== "read").map(([n, e]) => [n, e.class]),
       [["contacts_create_contact", "reversible"], ["transactional_emails_send_transac_email", "communicates"]],
     );
-    assert.deepEqual(CATALOG.map((m) => m.id), ["github", "gmail", "google_drive", "supabase", "brevo", "hostinger"]);
+    assert.deepEqual(
+      CATALOG.map((m) => m.id),
+      ["github", "gmail", "google_drive", "google_colab", "youtube", "cloudflare", "supabase", "brevo", "hostinger", "ssh"],
+    );
     assert.ok(!Object.hasOwn(SUPABASE.tools, "execute_sql"), "arbitrary SQL waits for the gate that reads the statement");
     assert.ok(BREVO.caution && SUPABASE.caution, "a provider that cannot limit the token says so before the token is given");
   });

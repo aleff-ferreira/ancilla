@@ -1124,6 +1124,67 @@ export interface AssistantConnectorTest {
   missing: string[];
 }
 
+export type AssistantConnectorCategory = "google" | "code_cloud" | "infrastructure";
+
+export interface AssistantQuickAuthHint {
+  available: boolean;
+  source: "gh_cli" | "wrangler_cli" | "gcloud_cli" | "ssh_config" | "google_shared";
+  label: string;
+  detail: string;
+}
+
+export interface AssistantSshHostEntry {
+  id: string;
+  alias: string;
+  host: string;
+  port: number;
+  user?: string;
+  identityFile?: string;
+  jumpHost?: string;
+  defaultPath?: string;
+  source: "manual" | "ssh_config";
+  enabled: boolean;
+  addedAt: number;
+  lastCheckedAt?: number;
+  lastOk?: boolean;
+  lastMessage?: string;
+}
+
+export interface AssistantDiscoveredSshHost {
+  alias: string;
+  host: string;
+  port: number;
+  user?: string;
+  identityFile?: string;
+  jumpHost?: string;
+  configPath: string;
+}
+
+export interface AssistantSshSetupView {
+  sshAvailable: boolean;
+  publicKey: string | null;
+  keyPath: string;
+  hosts: AssistantSshHostEntry[];
+  discovered: AssistantDiscoveredSshHost[];
+}
+
+export interface AssistantDeviceOAuthStart {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete?: string;
+  intervalSeconds: number;
+  expiresAt: number;
+}
+
+export interface AssistantCompanionAssistPlan {
+  connectorId: string;
+  connectorName: string;
+  targetUrl: string;
+  title: string;
+  prompt: string;
+}
+
 export interface AssistantConnectorOAuthView {
   scopes: readonly string[];
   helpUrl: string;
@@ -1132,12 +1193,16 @@ export interface AssistantConnectorOAuthView {
   clientFromEnv: boolean;
   pending: boolean;
   canRevoke: boolean;
+  supportsDeviceFlow?: boolean;
+  sharedGroup?: "google" | null;
 }
 
 /** A connected account (or one that can be): never the token, nor anything made from it. */
 export interface AssistantConnectorView {
   id: string;
   name: string;
+  category?: AssistantConnectorCategory;
+  oauthGroup?: "google" | null;
   summary: string;
   connected: boolean;
   /** `read`: the assistant may look things up in it. `off`: it may not, and stays connected. */
@@ -1145,6 +1210,7 @@ export interface AssistantConnectorView {
   connectedAt: number | null;
   authMethod?: "token" | "oauth" | null;
   oauth?: AssistantConnectorOAuthView | null;
+  quickAuth?: AssistantQuickAuthHint | null;
   token: { label: string; helpUrl: string; recipe: string };
   /** Removing a connection does not revoke the token at the provider: this says where that is done. */
   revoke: { url: string; text: string };

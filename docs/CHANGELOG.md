@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.34.0
+
+### New
+
+- **Google Colab, YouTube, Cloudflare, and multi-host OpenSSH connectors.** `CATALOG` (`packages/server/src/connectors/catalog.ts`, `drivers.ts`, `ssh.ts`) adds four curated connectors under Ancilla's schema sanitizer, secret redactor, `ReadLog` taint tracker, SHA-256 argument-bound `WriteGate` approval cards, and `activity.jsonl` audit log:
+  - **Google Colab (`google_colab`):** lists and searches `.ipynb` Colaboratory notebooks in Google Drive with direct `colab.research.google.com` launch links, reads notebook metadata (kernel, GPU/TPU accelerator settings, cell outlines) and cell code/outputs, builds Drive and GitHub Colab URLs, inspects attached loopback or Colab runtimes with strict SSRF host validation, and gates `create_notebook` (`reversible`), `update_notebook` (`communicates`), and `run_notebook_cell` (`destructive`).
+  - **YouTube (`youtube`):** inspects channels (including viewer-only Google accounts without a public creator channel), searches videos/channels/playlists, reads video metadata, playlists, subscriptions, caption tracks (including SRT text), and comment threads, and gates `create_playlist`, `add_playlist_item`, `update_video`, and `post_comment`.
+  - **Cloudflare (`cloudflare`):** verifies User-scoped, Account-scoped, and Wrangler OAuth tokens against Cloudflare API v4, lists DNS zones and records, Workers scripts, Pages projects, Workers KV namespaces, D1 databases, and Cloudflare Tunnels, and gates `reset_zone_cache` (`reversible`), `create_dns_record` / `update_dns_record` (`communicates`), and `delete_dns_record` (`destructive`).
+  - **Remote Machines via OpenSSH (`ssh`):** manages multiple remote servers over the system `ssh` and `ssh-keygen` binaries (zero native Node addons) with `BatchMode=yes`, `--` destination separation, leading-`-` option-injection blocking, POSIX single-quoted remote paths, `~/.ssh/config` host auto-discovery, one-click `~/.ssh/ancilla_ed25519` keypair generation, and gated `write_remote_file` (`communicates`) and `run_remote_command` (`destructive`).
+- **Unified Google Suite sign-in, local CLI auto-connect, OAuth Device Flow, and Companion setup intermediation.** Gmail, Google Drive, Google Colab, and YouTube now share a single `oauthGroup: "google"` client configuration (`POST /api/assistant/connectors/oauth/google-client`) and can be authorized together in one browser consent redirect (`POST /api/assistant/connectors/oauth/google-suite`). `LocalAuthDetector` (`autoConnect.ts`) detects active local sessions in `gh`, `wrangler`, `gcloud`, and `~/.ssh/config` for one-click connection (`POST /api/assistant/connectors/:id/auto-connect`) without manual token handling, `oauth.ts` adds RFC 8628 OAuth Device Flow (`POST /:id/oauth/device/start` and `poll`), and `POST /api/assistant/connectors/:id/assist` launches a guided Companion setup session alongside the provider's official setup page while respecting login, 2FA, and CAPTCHA boundaries.
+
+### Changed
+
+- **Link-first Connectors UI with category filters and progressive disclosure.** `ConnectorsPanel.tsx` and `connectors.ts` replace side-by-side raw OAuth Client ID and manual token forms with category filter pills (**All**, **Connected**, **Google Suite**, **Cloud & Code**, **Remote SSH**), instant search, a top **Google Suite — One-Click Sign-In** banner, an inline **Remote Machines (SSH)** host and key manager, prominent one-click browser/CLI authorization and **Let Companion set up** actions, and collapsible advanced disclosures for manual tokens and custom OAuth Client IDs.
+
 ## 0.33.1
 
 ### Fixed

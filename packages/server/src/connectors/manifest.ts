@@ -61,12 +61,15 @@ export function cleanPolicy(raw: unknown): WritePolicy {
   return out;
 }
 
-export type RestDriverId = "gmail" | "google_drive" | "hostinger";
+export type RestDriverId = "gmail" | "google_drive" | "google_colab" | "youtube" | "cloudflare" | "hostinger" | "ssh";
+export type ConnectorCategory = "google" | "code_cloud" | "infrastructure";
 
 export interface OAuthSpec {
   authUrl: string;
   tokenUrl: string;
   revokeUrl?: string;
+  /** Optional RFC 8628 Device Authorization endpoint (for example GitHub Device Flow). */
+  deviceAuthUrl?: string;
   scopes: readonly string[];
   /** Extra authorization parameters (such as requesting offline refresh tokens). */
   authParams?: Readonly<Record<string, string>>;
@@ -80,6 +83,10 @@ export interface OAuthSpec {
 export interface ConnectorManifest {
   id: string;
   name: string;
+  /** Visual grouping on the Connectors screen. */
+  category?: ConnectorCategory;
+  /** Providers sharing one OAuth client & single-click suite sign-in (such as `"google"`). */
+  oauthGroup?: "google";
   summary: string;
   transport:
     | { kind: "http"; url: string }
@@ -89,6 +96,8 @@ export interface ConnectorManifest {
   token: { label: string; helpUrl: string; recipe: string };
   /** Optional OAuth 2.0 + PKCE sign-in flow with refresh token persistence and revocation. */
   oauth?: OAuthSpec;
+  /** Step-by-step playbook for the AI Companion when intermediating setup on the user's behalf. */
+  setupGuide?: string;
   /** Removing a connection here does not revoke a manual token at the provider: this says where it is done. */
   revoke: { url: string; text: string };
   /** Said before connecting when the provider cannot limit the token, so that the list below is the only wall. */
@@ -207,6 +216,7 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /\bya29\.[0-9A-Za-z._-]{20,}\b/g,
   /\b1\/\/[0-9A-Za-z._-]{20,}\b/g,
   /\bGOCSPX-[0-9A-Za-z_-]{16,}\b/g,
+  /\bcf[ua]t_[A-Za-z0-9_-]{20,}\b/g,
   /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g,

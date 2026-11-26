@@ -3,6 +3,34 @@ import type { AssistantConnectorActivity, AssistantConnectorView, AssistantWrite
 /** What the Connectors page says, apart from how it looks: so that it can be held to what is true without drawing it. */
 
 export type ConnectorTone = "plain" | "ok" | "warn" | "danger" | "accent";
+export type ConnectorFilterTab = "all" | "connected" | "google" | "code_cloud" | "infrastructure";
+
+export const CONNECTOR_FILTER_TABS: ReadonlyArray<{ id: ConnectorFilterTab; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "connected", label: "Connected" },
+  { id: "google", label: "Google Suite" },
+  { id: "code_cloud", label: "Cloud & Code" },
+  { id: "infrastructure", label: "Remote SSH" },
+];
+
+export function inferredCategory(view: AssistantConnectorView): "google" | "code_cloud" | "infrastructure" {
+  if (view.category) return view.category;
+  if (view.oauthGroup === "google" || ["gmail", "google_drive", "google_colab", "youtube"].includes(view.id)) return "google";
+  if (view.id === "ssh") return "infrastructure";
+  return "code_cloud";
+}
+
+export function connectorMatchesFilter(view: AssistantConnectorView, tab: ConnectorFilterTab, query: string): boolean {
+  if (tab === "connected" && !view.connected) return false;
+  if ((tab === "google" || tab === "code_cloud" || tab === "infrastructure") && inferredCategory(view) !== tab) return false;
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return true;
+  return (
+    view.name.toLowerCase().includes(trimmed) ||
+    view.id.toLowerCase().includes(trimmed) ||
+    view.summary.toLowerCase().includes(trimmed)
+  );
+}
 
 /** The kinds of change, in the order the page lists them, with what each means in words for the person. */
 export const WRITE_CLASSES: ReadonlyArray<{ id: AssistantWriteClass; label: string; hint: string }> = [

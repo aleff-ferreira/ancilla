@@ -18,10 +18,10 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.33.1:** fixes Windows File Explorer launching (`explorer.exe` foreground visibility, file `/select`, and highlighted subfolder reveal), Direct API key streaming (`max_completion_tokens`, `/v1/responses`, base URL normalization, and switching idle open threads onto Direct API endpoints from the Composer), Browser pane window-caption collision and docked/overlay framing, and duplicate WSL/Windows sidebar project entries.
-> [Read the release notes](docs/CHANGELOG.md#0331).
+> **New in 0.34.0:** adds curated connectors for **Google Colab** (`.ipynb` Drive notebooks, cell inspection, Colab launch links, and SSRF-guarded attached runtimes), **YouTube** (channels, video search, playlists, captions, and comments), **Cloudflare** (DNS zones, Workers, Pages, KV, D1, and Tunnels), and **Remote Machines via OpenSSH** (`~/.ssh/config` auto-discovery, one-click Ed25519 key generation, and multi-host remote status/files/commands), alongside a redesigned **Assistant → Connectors** view with unified one-click Google Suite browser sign-in, local CLI auto-connect (`gh`, `wrangler`, `gcloud`), OAuth Device Flow, and guided setup assistance.
+> [Read the release notes](docs/CHANGELOG.md#0340).
 
-> **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
+> **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, o
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
 > not affiliated with any of them. Product and company names ("Muse", "Muse Code", "ChatGPT", "Codex", "Claude",
 > "Gemini", "GitHub Copilot", "Kimi", "Qwen", "OpenRouter", "Venice") are trademarks of their respective owners, used
@@ -69,7 +69,7 @@ confirm one. When no source could be cited at all, the run ends as a partial rep
 Reports and source registries are saved under `.ancilla/research/<runId>/` in the project. Run history and phase
 checkpoints persist across restarts, so an interrupted research run can be resumed from its last completed checkpoint
 (`POST /api/research/:id/resume`) or started fresh from its question.
-Downloading a document saves an additional copy to your chosen location. Browsers without a save picker use their
+Downloading a document saves an additional copy to your chosen location. Browsers without a save picker use thei
 download settings; enable **Ask where to save** in that browser to choose a destination for each download.
 The [research implementation notes](docs/deep-research-plan.md#12-implementation-notes-what-the-build-changed)
 describe the engine, budgets and current limits.
@@ -161,7 +161,7 @@ Configure subscriptions, isolated multi-account profiles, API keys, and local mo
 ## Subscription usage, alongside local activity
 
 The Usage page shows your **5-hour window and weekly limits**, including used and remaining percentages, reset
-times and any reported plan name. With a supported Muse login, **Refresh** runs `muse usage --json` to read your
+times and any reported plan name. With a supported Muse login, **Refresh** runs `muse usage --json` to read you
 subscription allowance without starting a persistent `muse serve` host or spending model tokens. Choose the account explicitly; another account's activity
 does not switch the meter. The last report is always kept, however old: once it is no longer current it is shown as the
 **last report**, with its age, whether its window has ended and how to get a current one, instead of a misleading bar.
@@ -203,16 +203,16 @@ with the `muse` CLI, other local coding CLIs (`codex`, `claude`, `gemini`, `copi
 local HTTP model endpoints configured in **Settings → Providers**. Ancilla reuses logins you already have; there is no
 separate Ancilla account to create. To connect a Muse login directly from the app:
 
-1. **Install Muse if needed.** On Linux, choose **Install Muse Code** in Ancilla; the app downloads Meta's installer
+1. **Install Muse if needed.** On Linux, choose **Install Muse Code** in Ancilla; the app downloads Meta's installe
    and shows any browser approval it needs. On Windows and macOS, setup shows the command for your selected runtime;
    finish installation, then choose **Check installation**.
 2. **Choose Sign in with Meta** on Home or in **Settings → Accounts**. Use the Meta account that owns your Muse Code plan.
-3. **Open Meta sign-in**, check or enter the displayed code, and approve access in the browser. Return to Ancilla for
+3. **Open Meta sign-in**, check or enter the displayed code, and approve access in the browser. Return to Ancilla fo
    confirmation; **Check sign-in** checks immediately if needed.
 4. **Add a project and start a thread.** Named accounts are optional. Add one in Settings when you want a separate login
    for work, personal projects or a client.
 
-No API key is needed for this subscription flow. If `META_API_KEY` is set, Ancilla explains that it overrides browser
+No API key is needed for this subscription flow. If `META_API_KEY` is set, Ancilla explains that it overrides browse
 sign-in; remove that variable from Muse's launch environment and restart Ancilla to use your plan. Separately created
 API keys use pay-as-you-go billing.
 
@@ -230,7 +230,7 @@ WSL2? Ancilla uses it when native Muse is not installed; set `ANCILLA_MUSE_RUNTI
 Apple-notarized yet, so the first launch needs a right-click on the app, then **Open** (on recent macOS, **System
 Settings > Privacy & Security > Open Anyway**).
 
-### Linux: install, sign in, choose a folder
+### Linux: install, sign in, choose a folde
 
 Choose the package for your **x86_64** computer:
 
@@ -269,7 +269,7 @@ Use **Sign in with Meta** on Home or in Settings after starting the app, or keep
 
 ```bash
 npm ci
-npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
+npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/serve
 npm run build --workspace @ancilla/web
 npm test
 
@@ -282,7 +282,7 @@ Projects, pins, thread titles and archive state persist in `~/.ancilla/ancilla.d
 move it, or `:memory:` for a throwaway run). The desktop app keeps the same files in its own app data directory. Threads
 you started from the `muse` terminal are discovered automatically and appear under their project.
 
-One server serves a data folder at a time: it writes `ancilla.owner` there, and a second server over the same folder
+One server serves a data folder at a time: it writes `ancilla.owner` there, and a second server over the same folde
 exits with code 75 and one line on stderr naming the first, instead of opening the database under it. `"dataDirLock":
 false` in `runtime.json` turns that off. See
 [One server per data folder](docs/muse-recovery.md#one-server-per-data-folder).
@@ -332,7 +332,7 @@ node packages/server/dist/src/cli.js --host 0.0.0.0 --port 3127 \
   --token "$(openssl rand -hex 24)" --allow-origin https://ancilla.example
 ```
 
-Then load the page, go to `#/connect`, and give it the address and the token. Both are kept in local storage rather
+Then load the page, go to `#/connect`, and give it the address and the token. Both are kept in local storage rathe
 than in the URL: the token is exchanged once for an `HttpOnly` cookie, which is what the event stream authenticates
 with, since `EventSource` cannot carry a header.
 
@@ -341,7 +341,7 @@ Several things fail closed deliberately:
 - The server refuses to listen on anything but a loopback address (`127.0.0.1`, `localhost`, `::1`) unless `--token` is
   given, and `--token` with no value is an error rather than "no token".
 - An origin that was never passed to `--allow-origin` gets no CORS headers and no answer at all.
-- A token in the query string counts only for requests carrying no other site's origin, so a copied link hands over
+- A token in the query string counts only for requests carrying no other site's origin, so a copied link hands ove
   nothing.
 - On a loopback bind the `Host` header must name `127.0.0.1`, `localhost` or `::1`, and `--allow-host` turns the same
   check on for a bind to another address. Anything else gets `403` with `"kind": "host"`. A request that carries the

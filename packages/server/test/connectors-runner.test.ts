@@ -218,7 +218,18 @@ describe("the HTTP surface of the connectors", () => {
     const body = list.body as { connectors: Array<{ id: string; connected: boolean }>; storage: string };
     assert.deepEqual(
       body.connectors.map((c) => [c.id, c.connected]),
-      [["github", false], ["gmail", false], ["google_drive", false], ["supabase", false], ["brevo", false], ["hostinger", false]],
+      [
+        ["github", false],
+        ["gmail", false],
+        ["google_drive", false],
+        ["google_colab", false],
+        ["youtube", false],
+        ["cloudflare", false],
+        ["supabase", false],
+        ["brevo", false],
+        ["hostinger", false],
+        ["ssh", false],
+      ],
     );
     assert.match(body.storage, /only your user account can read|memory/);
 

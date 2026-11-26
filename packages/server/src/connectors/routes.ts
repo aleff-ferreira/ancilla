@@ -42,10 +42,48 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
   const sub = req.path.slice(PREFIX.length);
   const { registry } = deps;
   try {
-    if (req.method === "GET" && sub === "") return { status: 200, body: { connectors: registry.views(), storage: registry.storage() } };
+    if (req.method === "GET" && sub === "") {
+      return { status: 200, body: { connectors: await registry.viewsWithQuickAuth(), storage: registry.storage() } };
+    }
     if (req.method === "GET" && sub === "/activity") {
       const wanted = Number(req.query.get("limit") ?? 50);
       return { status: 200, body: { entries: deps.audit.recent(Number.isFinite(wanted) ? Math.min(200, Math.max(1, Math.floor(wanted))) : 50) } };
+    }
+    if (req.method === "POST" && sub === "/oauth/google-suite") {
+      const body = await req.body();
+      return {
+        status: 200,
+        body: await registry.startGoogleSuiteOAuth({
+          connectors: body["connectors"],
+          redirectUri: body["redirectUri"],
+        }),
+      };
+    }
+    if (req.method === "POST" && sub === "/oauth/google-client") {
+      const body = await req.body();
+      const clear = body["clear"] === true;
+      registry.setOAuthClient("gmail", clear ? null : { clientId: body["clientId"], clientSecret: body["clientSecret"] });
+      return { status: 200, body: { connectors: await registry.viewsWithQuickAuth() } };
+    }
+    if (req.method === "GET" && sub === "/ssh/setup") {
+      return { status: 200, body: await registry.sshSetup() };
+    }
+    if (req.method === "POST" && sub === "/ssh/keygen") {
+      return { status: 200, body: await registry.sshGenerateKey() };
+    }
+    if (req.method === "POST" && sub === "/ssh/hosts") {
+      const body = await req.body();
+      return { status: 200, body: await registry.sshSaveHost(body) };
+    }
+    const sshHostAct = sub.match(/^\/ssh\/hosts\/([A-Za-z0-9._@-]{1,80})(?:\/(test))?$/);
+    if (sshHostAct) {
+      const hostId = decodeURIComponent(sshHostAct[1] as string);
+      if (req.method === "POST" && sshHostAct[2] === "test") {
+        return { status: 200, body: await registry.sshTestHost(hostId) };
+      }
+      if (req.method === "DELETE" && !sshHostAct[2]) {
+        return { status: 200, body: await registry.sshRemoveHost(hostId) };
+      }
     }
     if (req.method === "POST" && sub === "/ask") {
       const body = await req.body();
@@ -113,10 +151,36 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
         },
       };
     }
-    const act = sub.match(/^\/([A-Za-z0-9_-]{1,40})\/(connect|test)$/);
+    const deviceAct = sub.match(/^\/([A-Za-z0-9_-]{1,40})\/oauth\/device\/(start|poll)$/);
+    if (deviceAct && req.method === "POST") {
+      const id = deviceAct[1] as string;
+      if (deviceAct[2] === "start") {
+        return { status: 200, body: await registry.startDeviceOAuth(id) };
+      }
+      return { status: 200, body: await registry.pollDeviceOAuth(id) };
+    }
+    const act = sub.match(/^\/([A-Za-z0-9_-]{1,40})\/(connect|test|auto-connect|assist)$/);
     if (act && req.method === "POST") {
       const id = act[1] as string;
       if (act[2] === "connect") return { status: 200, body: { connector: await registry.connect(id, (await req.body())["token"]) } };
+      if (act[2] === "auto-connect") return { status: 200, body: { connector: await registry.autoConnect(id) } };
+      if (act[2] === "assist") {
+        const body = await req.body();
+        const plan = registry.companionAssistPlan(id);
+        if (body["startTask"] === true) {
+          const assistant = deps.assistant();
+          const exec = assistant?.executive;
+          if (assistant && exec) {
+            const spec = parseTaskSpec(
+              { title: plan.title, goal: plan.prompt, cwd: deps.project() ?? homedir() },
+              assistant.store.getProfile(),
+              (c) => assistant.projectKey(c),
+            );
+            return { status: 201, body: { plan, task: exec.create(spec) } };
+          }
+        }
+        return { status: 200, body: { plan } };
+      }
       return { status: 200, body: { connector: await registry.test(id) } };
     }
     return { status: 404, body: { error: "Nothing is here.", kind: "not_found" } };
