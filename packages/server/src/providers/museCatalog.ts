@@ -47,6 +47,7 @@ export interface EnrichedMuseCatalog {
   providerId: string;
   profileId: string | null;
   models: Record<string, unknown>[];
+  fallbackCatalog?: boolean;
 }
 
 function mapEffortVariants(raw: unknown): Array<{ tier: string; description: string | null }> | undefined {
@@ -131,7 +132,7 @@ function finalizeActiveFlags(models: Record<string, unknown>[], activeModelId: s
 }
 
 export async function readCachedMuseCatalog(options: MuseCatalogLookupOptions): Promise<EnrichedMuseCatalog | null> {
-  const targetProvider = options.providerId ?? "meta";
+  const explicitProvider = options.providerId ?? null;
   const targetProfile = options.profileId ?? null;
   const activeModelId = options.activeModelId ?? null;
 
@@ -156,6 +157,7 @@ export async function readCachedMuseCatalog(options: MuseCatalogLookupOptions): 
   jsonFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   let fallbackMatch: EnrichedMuseCatalog | null = null;
+  let activeModelAnyProviderMatch: EnrichedMuseCatalog | null = null;
   for (const file of jsonFiles) {
     let parsed: Record<string, unknown> | null = null;
     try {
@@ -165,7 +167,6 @@ export async function readCachedMuseCatalog(options: MuseCatalogLookupOptions): 
     }
     if (!parsed) continue;
     const fileProvider = str(parsed["provider_id"]) ?? str(parsed["providerId"]) ?? "meta";
-    if (fileProvider !== targetProvider) continue;
     const fileProfile = str(parsed["profile_id"]) ?? str(parsed["profileId"]);
     const rawRows = Array.isArray(parsed["rows"])
       ? parsed["rows"]
@@ -186,13 +187,24 @@ export async function readCachedMuseCatalog(options: MuseCatalogLookupOptions): 
       profileId: targetProfile ?? fileProfile,
       models,
     };
+
+    if (activeModelId && models.some((m) => m["modelId"] === activeModelId)) {
+      if (explicitProvider === null || fileProvider === explicitProvider) {
+        return candidate;
+      }
+      activeModelAnyProviderMatch ??= candidate;
+    }
+
+    if (explicitProvider !== null && fileProvider !== explicitProvider) {
+      continue;
+    }
     if (targetProfile !== null && fileProfile === targetProfile) {
       return candidate;
     }
     fallbackMatch ??= candidate;
   }
 
-  return fallbackMatch;
+  return fallbackMatch ?? activeModelAnyProviderMatch;
 }
 
 const syncCatalogCache = new Map<string, { at: number; models: string[] | null }>();
@@ -327,5 +339,6 @@ export function buildAuthenticatedMuseFallbackCatalog(options: {
     providerId,
     profileId,
     models,
+    fallbackCatalog: true,
   };
 }

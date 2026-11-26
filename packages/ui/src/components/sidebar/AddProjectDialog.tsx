@@ -1557,7 +1557,16 @@ function DirectoryBrowserView({
           activeListing?.exists && (
             <button
               type="button"
-              onClick={() => void ctrl.revealPath(activeListing.directory)}
+              onClick={() => {
+                const selectedRow = selectedRowIdx >= 0 ? folderRowItems[selectedRowIdx] : undefined;
+                const targetToReveal =
+                  selectedRow?.kind === "folder"
+                    ? `${withTrailingSeparator(activeListing.directory, activeListing.separator)}${selectedRow.name}`
+                    : resolvedTarget?.exists
+                      ? resolvedTarget.path
+                      : activeListing.directory;
+                void ctrl.revealPath(targetToReveal);
+              }}
               className="shrink-0 rounded-md px-1.5 py-0.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
             >
               {revealLabelFormatted}

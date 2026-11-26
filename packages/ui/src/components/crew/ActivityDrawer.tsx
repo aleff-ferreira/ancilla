@@ -6,6 +6,7 @@ import type { AncillaController } from "../../model/controller.js";
 import type { AppState } from "../../model/store.js";
 import { activityView, runLive, summaryLine, crewView, type ActivityItemVM, type ActivityVM } from "../../model/crew.js";
 import { IconButton, MOD, Shortcut, cn } from "../ui/primitives.js";
+import { CaptionSpacer } from "../../app/frame.js";
 import { ActivityItem, XS_GHOST, XS_SECONDARY, activityKey, stoppable, type ActivityRunExtra } from "./ActivityItem.js";
 
 export type ActivityFilter = "all" | "needs" | "running" | "finished";
@@ -137,6 +138,7 @@ function DrawerHeader({ onClose }: { onClose: () => void }) {
       <RDialog.Close asChild>
         <IconButton label="Close" onClick={onClose}><XCircleIcon size={15} /></IconButton>
       </RDialog.Close>
+      <CaptionSpacer />
     </header>
   );
 }

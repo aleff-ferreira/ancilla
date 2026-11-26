@@ -140,7 +140,7 @@ export function ThreadView(props: { sessionId: string }) {
 
   return ( <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
       <ThreadHeader session={session} thread={thread} running={running} busy={busy} crew={crew} crewStale={crewStale} />
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="@container flex min-w-0 flex-1 flex-col">
           {thread ? <Transcript sessionId={props.sessionId} thread={thread} /> : <div className="min-h-0 flex-1" />}
           <Dock session={session} thread={thread} running={running} crew={crew} crewStale={crewStale} />

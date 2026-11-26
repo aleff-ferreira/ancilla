@@ -3950,6 +3950,71 @@ if (rev === this.projectDefaultRev) {
     }
   }
 
+  async setSessionAccount(sessionId: string, accountId: string | null, providerId: ProviderId): Promise<void> {
+    const currentSess = this.state.sessions[sessionId];
+    const currentThread = this.state.threads[sessionId];
+    if (!currentSess) {
+      return;
+    }
+    if (this.mayBeBusy(sessionId, currentThread) || currentThread?.researchRuns.some(researchLive)) {
+      this.toast("error", "Could not switch provider", "Stop the running turn before switching providers or accounts.");
+      return;
+    }
+
+    const priorSession = currentSess;
+    const targetAcct =
+      providerId !== "muse" && accountId
+        ? (this.state.providerAccounts.find((a) => a.id === accountId) ?? null)
+        : null;
+    const optimisticModelId =
+      providerId !== currentSess.providerId || providerId === "api"
+        ? (providerId === "api" ? (targetAcct?.defaultModelId ?? null) : null)
+        : currentSess.modelId;
+
+    this.update((st) => {
+      const existing = st.sessions[sessionId];
+      if (!existing) return st;
+      return {
+        ...st,
+        sessions: {
+          ...st.sessions,
+          [sessionId]: {
+            ...existing,
+            providerId,
+            accountId,
+            modelId: optimisticModelId,
+          },
+        },
+      };
+    });
+
+    try {
+      const updated = await this.client.updateSession(sessionId, { providerId, accountId });
+      if (updated) {
+        this.update((st) => ({
+          ...st,
+          sessions: { ...st.sessions, [sessionId]: updated },
+        }));
+      }
+      const proj = projectForCwd(this.state.projects, currentSess.cwd);
+      if (proj) {
+        void this.setProjectDefaultAccount(proj.cwd, accountId, providerId);
+      }
+      void this.refreshModels({
+        sessionId,
+        accountId,
+        ...(providerId !== "muse" ? { providerId } : {}),
+        force: true,
+      });
+    } catch (err) {
+      this.update((st) => ({
+        ...st,
+        sessions: st.sessions[sessionId] ? { ...st.sessions, [sessionId]: priorSession } : st.sessions,
+      }));
+      this.toast("error", "Could not switch provider", errorMessage(err));
+    }
+  }
+
   async beginLogin(id: string | null): Promise<void> {
     this.cancelLogin();
     const rev = ++this.loginRev;

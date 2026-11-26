@@ -186,7 +186,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.33.0";
+export const ANCILLA_VERSION = "0.33.1";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -713,39 +713,88 @@ export function toWireEvent(
 }
 
 const CMD_UNSAFE: RegExp = /[&|<>^%!"\r\n]/;
+const WIN_OPEN_FORBIDDEN: RegExp = /[\0\r\n"<>|]/;
+
+function normalizeWindowsOpenPath(rawPath: string): string {
+  let normalized = rawPath.trim();
+  if (/^\\\\\?\\UNC\\/i.test(normalized)) {
+    normalized = `\\\\${normalized.slice(8)}`;
+  } else if (normalized.startsWith("\\\\?\\")) {
+    normalized = normalized.slice(4);
+  }
+  normalized = win32.normalize(normalized);
+  if (!/^[A-Za-z]:\\$/.test(normalized)) {
+    normalized = normalized.replace(/\\+$/, "");
+  }
+  return normalized;
+}
 
 export function defaultOpener(currentPlatform: string): Opener {
-  return (filePath, targetKind) =>
-    new Promise<void>((resolveOpen, rejectOpen) => {
-      let shellCmd: string;
-      let shellArgs: string[];
+  return async (filePath, targetKind) => {
+    let shellCmd: string;
+    let shellArgs: string[];
+    let detached = true;
+    let windowsHide = true;
+    let spawnEnv: NodeJS.ProcessEnv | undefined;
 
-      if (currentPlatform === "win32") {
-        if (CMD_UNSAFE.test(filePath)) {
-          rejectOpen(
-            new HttpError(400, "That folder path contains characters Ancilla will not pass to the shell."),
-          );
-          return;
-        }
-        if (targetKind === "editor") {
+    if (currentPlatform === "win32") {
+      if (WIN_OPEN_FORBIDDEN.test(filePath)) {
+        throw new HttpError(400, "That folder path contains characters Ancilla will not pass to the shell.");
+      }
+      const winPath = normalizeWindowsOpenPath(filePath);
+      if (targetKind === "editor") {
+        if (CMD_UNSAFE.test(winPath)) {
+          shellCmd = "powershell.exe";
+          shellArgs = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "& code $env:ANCILLA_OPEN_PATH",
+          ];
+          spawnEnv = { ...process.env, ANCILLA_OPEN_PATH: winPath };
+        } else {
           shellCmd = "cmd.exe";
-          shellArgs = ["/d", "/c", "code", filePath];
+          shellArgs = ["/d", "/c", "code", winPath];
+        }
+      } else {
+        const targetStat = await stat(winPath).catch(() => null);
+        const isFile = Boolean(targetStat?.isFile());
+        if (winPath.includes(",")) {
+          shellCmd = "powershell.exe";
+          shellArgs = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            isFile
+              ? "Start-Process explorer.exe -ArgumentList ('/select,\"' + $env:ANCILLA_OPEN_PATH + '\"')"
+              : "Invoke-Item -LiteralPath $env:ANCILLA_OPEN_PATH",
+          ];
+          spawnEnv = { ...process.env, ANCILLA_OPEN_PATH: winPath };
         } else {
           shellCmd = "explorer.exe";
-          shellArgs = [filePath];
+          shellArgs = isFile ? [`/select,${winPath}`] : [winPath];
+          detached = false;
+          windowsHide = false;
         }
-      } else if (currentPlatform === "darwin") {
-        shellCmd = targetKind === "editor" ? "code" : "open";
-        shellArgs = [filePath];
-      } else {
-        shellCmd = targetKind === "editor" ? "code" : "xdg-open";
-        shellArgs = [filePath];
       }
+    } else if (currentPlatform === "darwin") {
+      shellCmd = targetKind === "editor" ? "code" : "open";
+      shellArgs = [filePath];
+    } else {
+      shellCmd = targetKind === "editor" ? "code" : "xdg-open";
+      shellArgs = [filePath];
+    }
 
+    await new Promise<void>((resolveOpen, rejectOpen) => {
       const childProc = spawn(shellCmd, shellArgs, {
-        detached: true,
+        detached,
         stdio: "ignore",
-        windowsHide: true,
+        windowsHide,
+        ...(spawnEnv ? { env: spawnEnv } : {}),
       });
 
       childProc.once("error", (spawnError) => {
@@ -764,6 +813,7 @@ export function defaultOpener(currentPlatform: string): Opener {
         resolveOpen();
       });
     });
+  };
 }
 
 const MIME: Record<string, string> = {
@@ -3181,6 +3231,7 @@ export class AncillaServer {
     }
 
     if (path === "/api/projects" && method === "GET") {
+      await this.reconcileDuplicateProjects();
       const activeProjects = this.store.listProjects().map((p) => this.projectView(p));
       this.json(res, 200, { projects: activeProjects });
       return (true);
@@ -3806,6 +3857,115 @@ export class AncillaServer {
         const newSettled =
           typeof patchPayload["settled"] === "boolean" ? patchPayload["settled"] : undefined;
 
+        const hasProviderPatch =
+          typeof patchPayload["providerId"] === "string" && patchPayload["providerId"].trim().length > 0;
+        const hasAccountPatch = "accountId" in patchPayload;
+        let nextProviderId: ProviderId | undefined;
+        let nextAccountId: string | null | undefined;
+        let modelResetPatch: { modelId: string | null; chosenModelId: string | null } | undefined;
+
+        if (hasProviderPatch || hasAccountPatch) {
+          const targetProv = this.normalizeProviderId(
+            hasProviderPatch ? (patchPayload["providerId"] as string).trim() : sessionRecord.session.providerId,
+          );
+          const rawAcct = hasAccountPatch ? patchPayload["accountId"] : sessionRecord.session.accountId;
+          if (rawAcct !== null && rawAcct !== undefined && typeof rawAcct !== "string") {
+            throw new HttpError(400, "accountId must be a string or null.");
+          }
+          const targetAcct = typeof rawAcct === "string" && rawAcct.trim().length > 0 ? rawAcct.trim() : null;
+          if (targetProv === "api") {
+            if (!targetAcct || !this.store.getProviderAccount(targetAcct)) {
+              throw new HttpError(404, "Choose a configured Direct API endpoint first.");
+            }
+          } else if (targetProv !== "muse" && targetAcct && !this.store.getProviderAccount(targetAcct)) {
+            throw new HttpError(404, `Unknown provider account "${targetAcct}".`);
+          }
+
+          const currentProv = this.normalizeProviderId(sessionRecord.session.providerId);
+          const providerChanged = targetProv !== currentProv;
+          const accountChanged = targetAcct !== sessionRecord.session.accountId;
+          if (providerChanged || accountChanged) {
+            if (this.isBusy(targetSessionId) || this.hasLiveResearch(targetSessionId)) {
+              throw new HttpError(409, "Stop the running turn before switching providers or accounts.");
+            }
+            const explicitModel =
+              typeof patchPayload["modelId"] === "string" && patchPayload["modelId"].trim().length > 0
+                ? (patchPayload["modelId"] as string).trim()
+                : null;
+            const acctRecord = targetAcct ? this.store.getProviderAccount(targetAcct) : null;
+            const resolvedNextModel =
+              explicitModel ??
+              (providerChanged || targetProv === "api"
+                ? (targetProv === "api" ? (acctRecord?.defaultModelId ?? null) : null)
+                : sessionRecord.session.modelId);
+
+            if (targetProv !== "muse") {
+              const existingEvents = this.store.listSessionEvents(targetSessionId);
+              const localWorkspace = await this.localRootFor(effectiveCwd);
+              if (!existingEvents.some((ev) => ev.method === "session/started")) {
+                let priorTranscriptItems: Record<string, unknown>[] = [];
+                if (currentProv === "muse" && sessionRecord.session.turnCount > 0) {
+                  const loaded = await this.loadTranscript(targetSessionId, false).catch(() => null);
+                  const rawItems = asRecord(loaded)?.["items"];
+                  if (Array.isArray(rawItems)) {
+                    priorTranscriptItems = rawItems
+                      .map((it) => asRecord(it))
+                      .filter(
+                        (it): it is Record<string, unknown> =>
+                          it !== null && (it["kind"] === "userMessage" || it["kind"] === "agentMessage"),
+                      );
+                  }
+                }
+                const approvalMode = this.store.getYoloSettings().enabled ? "never" : "onRequest";
+                this.store.appendSessionEvent(targetSessionId, "session/started", {
+                  sessionId: targetSessionId,
+                  session: {
+                    sessionId: targetSessionId,
+                    providerId: targetProv,
+                    status: "idle",
+                    activeTurnId: null,
+                    modelId: resolvedNextModel,
+                    approvalMode: { mode: approvalMode },
+                    workspaceRoot: localWorkspace,
+                    turnCount: sessionRecord.session.turnCount,
+                    createdAt: sessionRecord.session.createdAt,
+                    updatedAt: nowIso(),
+                  },
+                });
+                for (let idx = 0; idx < priorTranscriptItems.length; idx += 1) {
+                  const item = priorTranscriptItems[idx]!;
+                  const itemId = str(item["itemId"]) ?? `migrated_${idx + 1}`;
+                  this.store.appendSessionEvent(targetSessionId, "item/completed", {
+                    sessionId: targetSessionId,
+                    turnId: str(item["turnId"]) ?? "migrated_turn",
+                    item: { ...item, itemId },
+                  });
+                }
+              } else {
+                this.store.appendSessionEvent(targetSessionId, "session/workspaceChanged", {
+                  sessionId: targetSessionId,
+                  workspaceRoot: localWorkspace,
+                });
+                if (resolvedNextModel) {
+                  this.store.appendSessionEvent(targetSessionId, "session/modelChanged", {
+                    sessionId: targetSessionId,
+                    modelId: resolvedNextModel,
+                    source: "user",
+                  });
+                }
+              }
+            }
+
+            await this.detachSessionsFromOldHosts([sessionRecord.session], effectiveCwd);
+            nextProviderId = targetProv;
+            nextAccountId = targetAcct;
+            if (providerChanged || targetProv === "api" || explicitModel !== null) {
+              modelResetPatch = { modelId: resolvedNextModel, chosenModelId: explicitModel };
+              this.modelTrials.delete(targetSessionId);
+            }
+          }
+        }
+
         if (newSettled === true && this.isBusy(targetSessionId)) {
           const busyErr = "Stop the running turn and answer its requests before settling this thread.";
           throw new HttpError(409, busyErr);
@@ -3828,6 +3988,9 @@ export class AncillaServer {
         const updatedRecord = this.store.updateSession(targetSessionId, {
           ...(newTitle ? { title: newTitle, titleSource: "user" as const } : {}),
           ...(typeof patchPayload["archived"] === "boolean" ? { archived: patchPayload["archived"] } : {}),
+          ...(nextProviderId !== undefined ? { providerId: nextProviderId } : {}),
+          ...(nextAccountId !== undefined ? { accountId: nextAccountId } : {}),
+          ...(modelResetPatch ? modelResetPatch : {}),
           ...(newSettled === true
             ? { settledOverride: "settled" as const, settledAt: nowIso(), unsettledAt: null }
             : {}),
@@ -5417,21 +5580,48 @@ export class AncillaServer {
 
 
   private storePathFor(remoteRootPath: string): string {
-    if (this.options.platform === "win32" && isWslAbs(remoteRootPath)) {
-      const matchedFolder = this.store.listFolders().find((proj) => {
-        try {
-          return this.hostPathFor(proj.cwd) === remoteRootPath;
-        } catch {
-          return false;
-        }
-      });
-      if (matchedFolder) {
-        return matchedFolder.cwd;
-      }
+    if (!remoteRootPath) {
+      return remoteRootPath;
     }
-    if (this.options.platform === "win32" && isWindowsAbs(remoteRootPath)) {
-      const winNormalized = win32.normalize(remoteRootPath);
-      return winNormalized.charAt(0).toUpperCase() + winNormalized.slice(1);
+    if (this.options.platform === "win32") {
+      const allKnownFolders = this.store.listFolders({ includeHidden: true });
+      if (isWslAbs(remoteRootPath)) {
+        const matchedFolder = allKnownFolders.find((proj) => {
+          try {
+            return this.hostPathFor(proj.cwd) === remoteRootPath;
+          } catch {
+            return false;
+          }
+        });
+        if (matchedFolder) {
+          return matchedFolder.cwd;
+        }
+      }
+      if (isWindowsAbs(remoteRootPath)) {
+        const winNormalized = win32.normalize(remoteRootPath);
+        const canonicalWin = winNormalized.charAt(0).toUpperCase() + winNormalized.slice(1);
+        const lowerTarget = canonicalWin.replace(/^\\\\wsl\$\\/i, "\\\\wsl.localhost\\").replace(/\\+$/, "").toLowerCase();
+        const matchedWinFolder = allKnownFolders.find((proj) => {
+          if (isWindowsAbs(proj.cwd)) {
+            const cand = win32
+              .normalize(proj.cwd)
+              .replace(/^\\\\wsl\$\\/i, "\\\\wsl.localhost\\")
+              .replace(/\\+$/, "")
+              .toLowerCase();
+            return cand === lowerTarget;
+          }
+          if (isWslAbs(proj.cwd)) {
+            try {
+              const converted = toWindowsPath(proj.cwd).replace(/\\+$/, "").toLowerCase();
+              return converted === lowerTarget;
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        });
+        return matchedWinFolder ? matchedWinFolder.cwd : canonicalWin;
+      }
     }
     if (this.options.platform !== "win32" || !isWslAbs(remoteRootPath)) {
       return remoteRootPath;
@@ -5509,11 +5699,70 @@ export class AncillaServer {
     return { platform: currentPlatform, home: this.options.home ?? homedir(), distro: targetDistro };
   }
 
+  private physicalPathKey(rawPath: string, context: PathContext): string | null {
+    try {
+      const local = resolveUserPath(rawPath, context).local;
+      if (context.platform === "win32") {
+        let norm = win32.normalize(local.replace(/^\\\\wsl\$\\/i, "\\\\wsl.localhost\\"));
+        if (!/^[A-Za-z]:\\$/.test(norm)) {
+          norm = norm.replace(/\\+$/, "");
+        }
+        return norm.toLowerCase();
+      }
+      return local === "/" ? "/" : local.replace(/\/+$/, "");
+    } catch {
+      return null;
+    }
+  }
+
+  private async reconcileDuplicateProjects(): Promise<void> {
+    if (this.options.platform !== "win32") {
+      return;
+    }
+    const roots = this.store.listProjects({ includeHidden: true });
+    if (roots.length < 2) {
+      return;
+    }
+    const samplePosix = roots.find((p) => p.cwd.startsWith("/") && !/^\/mnt\/[A-Za-z](\/|$)/.test(p.cwd));
+    const context = await this.pathContext(samplePosix?.cwd ?? roots[0]!.cwd);
+    const byKey = new Map<string, Project>();
+    for (const proj of roots) {
+      const key = this.physicalPathKey(proj.cwd, context);
+      if (!key) continue;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, proj);
+        continue;
+      }
+      const existingSessions = this.store.listSessionsByProject(existing.id, { includeArchived: true }).length;
+      const candidateSessions = this.store.listSessionsByProject(proj.id, { includeArchived: true }).length;
+      const preferCandidate =
+        candidateSessions > existingSessions ||
+        (candidateSessions === existingSessions && Boolean(proj.customName) && !existing.customName);
+      const keep = preferCandidate ? proj : existing;
+      const dup = preferCandidate ? existing : proj;
+      if (this.store.mergeDuplicateProject(keep.cwd, dup.cwd)) {
+        byKey.set(key, this.store.getProject(keep.cwd) ?? keep);
+      }
+    }
+  }
+
   private async canonicalCwd(rawInputPath: string, shouldCreate: boolean): Promise<string> {
     const context = await this.pathContext(rawInputPath);
     try {
       const resolved = shouldCreate ? await createDirectory(rawInputPath, context) : resolveUserPath(rawInputPath, context);
       const normalizedDisplay = normalizeCwd(resolved.display);
+      if (context.platform === "win32") {
+        const targetKey = this.physicalPathKey(normalizedDisplay, context);
+        if (targetKey) {
+          const existingFolder = this.store
+            .listFolders({ includeHidden: true })
+            .find((f) => this.physicalPathKey(f.cwd, context) === targetKey);
+          if (existingFolder) {
+            return existingFolder.cwd;
+          }
+        }
+      }
       return (normalizedDisplay);
     } catch (dirErr) {
       if (shouldCreate || !(dirErr instanceof PathError)) {
@@ -5948,7 +6197,7 @@ export class AncillaServer {
       };
       if (entry) {
         copy(entry, ["providerId", "profileId", "displayLabel"]);
-      } else {
+      } else if (result?.["fallbackCatalog"] !== true) {
         copy(result, ["providerId", "profileId"]);
         copy(rows.find((m) => m?.["isActive"] === true) ?? null, ["providerId", "profileId"]);
       }
@@ -9311,9 +9560,9 @@ export class AncillaServer {
       existing?.apiBaseUrl ??
       (providerId === "api"
         ? apiKind === "anthropic"
-          ? "https://api.anthropic.com"
+          ? "https://api.anthropic.com/v1"
           : apiKind === "google"
-            ? "https://generativelanguage.googleapis.com"
+            ? "https://generativelanguage.googleapis.com/v1beta"
             : "https://api.openai.com/v1"
         : null);
     const baseInput = "apiBaseUrl" in body ? body["apiBaseUrl"] : ("baseUrl" in body ? body["baseUrl"] : undefined);
@@ -9695,7 +9944,8 @@ export class AncillaServer {
       return raw;
     }
     const activeModelId = sessionId ? (this.store.findSession(sessionId)?.session.modelId ?? null) : null;
-    const providerId = str(rec["providerId"]) ?? "meta";
+    const explicitProviderId = str(rec["providerId"]);
+    const providerId = explicitProviderId ?? "meta";
     const profileId = str(rec["profileId"]);
 
     if (managed.museHome) {
@@ -9708,7 +9958,7 @@ export class AncillaServer {
       }
       const enriched = await readCachedMuseCatalog({
         modelCatalogDir,
-        providerId,
+        providerId: explicitProviderId,
         profileId,
         activeModelId,
       });

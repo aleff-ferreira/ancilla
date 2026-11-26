@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { providerBadgeName } from "../../model/models.js";
+import { projectForCwd } from "../../model/status.js";
 import type { AccountView, ApiProviderKind, ProviderAccountView, ProviderAuthStatus, ProviderId, ProviderView } from "../../types.js";
 import { ArrowSquareOutIcon, ArrowsClockwiseIcon, CheckCircleIcon, PencilSimpleIcon, PlusIcon, SignInIcon, TrashIcon, WarningIcon } from "../ui/icons.js";
 import { CopyButton } from "../ui/Markdown.js";
@@ -115,6 +116,10 @@ function isProviderAccount(a: ProviderAccountView | AccountView): a is ProviderA
   return "providerId" in a;
 }
 
+function isLocalEndpointUrl(url: string | null | undefined): boolean {
+  return Boolean(url && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url));
+}
+
 function authBadge(auth: ProviderAuthStatus | null | undefined, binaryAvailable: boolean): { tone: "ok" | "warn" | "neutral"; label: string } {
   if (!binaryAvailable) {
     return { tone: "neutral", label: "Not installed" };
@@ -141,11 +146,13 @@ function AddCliProfileModal(props: {
 }) {
   const controller = useController();
   const [name, setName] = useState("");
+  const [allowAmbientKeys, setAllowAmbientKeys] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (props.provider) {
       setName("");
+      setAllowAmbientKeys(false);
     }
   }, [props.provider]);
 
@@ -162,11 +169,14 @@ function AddCliProfileModal(props: {
       id: profileId,
       providerId: provider.id,
       name: name.trim(),
+      stripAmbientKeys: !allowAmbientKeys,
     });
     setSaving(false);
     if (created) {
       props.onOpenChange(false);
-      void controller.beginProviderLogin(provider.id, created.id);
+      if (!allowAmbientKeys) {
+        void controller.beginProviderLogin(provider.id, created.id);
+      }
     }
   }
 
@@ -191,10 +201,22 @@ function AddCliProfileModal(props: {
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Work, Personal, or Team"
+            placeholder="Work, Personal, or API Key"
             className={INPUT_CLASS}
           />
         </div>
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted">
+          <input
+            type="checkbox"
+            checked={allowAmbientKeys}
+            onChange={(e) => setAllowAmbientKeys(e.target.checked)}
+            className="mt-0.5 accent-[var(--accent)]"
+          />
+          <span>
+            Allow ambient API key environment variables (such as <code className="font-mono">OPENAI_API_KEY</code>,{" "}
+            <code className="font-mono">ANTHROPIC_API_KEY</code>, or <code className="font-mono">GEMINI_API_KEY</code>) for this profile.
+          </span>
+        </label>
         {profileId ? <p className="font-mono text-xs text-subtle">Profile id: {profileId}</p> : null}
       </div>
       <div className="mt-6 flex justify-end gap-2">
@@ -202,7 +224,7 @@ function AddCliProfileModal(props: {
           Cancel
         </Button>
         <Button variant="primary" disabled={!name.trim() || !profileId || saving} loading={saving} onClick={() => void submit()}>
-          Create &amp; sign in
+          {allowAmbientKeys ? "Create profile" : "Create & sign in"}
         </Button>
       </div>
     </Modal>
@@ -215,12 +237,14 @@ function ApiEndpointModal(props: {
   onOpenChange: (open: boolean) => void;
 }) {
   const controller = useController();
+  const activeProject = useApp((s) => projectForCwd(s.projects, s.prefs.lastProject) ?? s.projects[0] ?? null);
   const [name, setName] = useState("");
   const [apiKind, setApiKind] = useState<ApiProviderKind>("openai");
   const [baseUrl, setBaseUrl] = useState("https://openrouter.ai/api/v1");
   const [apiKey, setApiKey] = useState("");
   const [defaultModelId, setDefaultModelId] = useState("");
   const [customModels, setCustomModels] = useState("");
+  const [useForProject, setUseForProject] = useState(true);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -234,6 +258,7 @@ function ApiEndpointModal(props: {
       setApiKey("");
       setDefaultModelId(props.editing.defaultModelId ?? "");
       setCustomModels((props.editing.customModels ?? []).join(", "));
+      setUseForProject(false);
     } else {
       const preset = API_PRESETS[0]!;
       setName(preset.label);
@@ -242,6 +267,7 @@ function ApiEndpointModal(props: {
       setApiKey("");
       setDefaultModelId(preset.defaultModelId);
       setCustomModels(preset.customModels);
+      setUseForProject(true);
     }
   }, [props.open, props.editing]);
 
@@ -275,6 +301,9 @@ function ApiEndpointModal(props: {
     });
     setSaving(false);
     if (saved) {
+      if (useForProject && activeProject) {
+        void controller.setProjectDefaultAccount(activeProject.cwd, saved.id, "api");
+      }
       props.onOpenChange(false);
     }
   }
@@ -382,6 +411,17 @@ function ApiEndpointModal(props: {
             className={`${INPUT_CLASS} font-mono text-xs`}
           />
         </div>
+        {activeProject ? (
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted">
+            <input
+              type="checkbox"
+              checked={useForProject}
+              onChange={(e) => setUseForProject(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            <span>Use this endpoint for {activeProject.displayName}</span>
+          </label>
+        ) : null}
       </div>
       <div className="mt-6 flex justify-end gap-2">
         <Button variant="ghost" disabled={saving} onClick={() => props.onOpenChange(false)}>
@@ -704,6 +744,7 @@ export function ProvidersSettings() {
   const controller = useController();
   const providers = useApp((s) => s.providers);
   const ambientKeyOverrides = useApp((s) => s.ambientKeyOverrides);
+  const activeProject = useApp((s) => projectForCwd(s.projects, s.prefs.lastProject) ?? s.projects[0] ?? null);
   const [addingCliFor, setAddingCliFor] = useState<ProviderView | null>(null);
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [editingApi, setEditingApi] = useState<ProviderAccountView | null>(null);
@@ -742,7 +783,7 @@ export function ProvidersSettings() {
                 <WarningIcon size={14} /> Ambient API keys detected ({ambientVars.join(", ")})
               </p>
               <p className="mt-1">
-                Ancilla automatically strips pay-as-you-go API environment variables when spawning subscription CLIs so your turns bill to your flat-rate subscription instead of per-token API keys.
+                Ancilla automatically strips pay-as-you-go API environment variables when spawning subscription CLIs so your turns bill to your flat-rate subscription instead of per-token API keys. To use an API key directly, add it under Direct API &amp; local models below or enable env keys on a CLI profile.
               </p>
             </div>
           </div>
@@ -799,10 +840,23 @@ export function ProvidersSettings() {
                       <p className="flex items-center gap-2 text-xs font-medium text-fg">
                         <span>{acct.name}</span>
                         <StatusPill tone={acctBadge.tone}>{acctBadge.label}</StatusPill>
+                        {acct.stripAmbientKeys === false ? <StatusPill tone="neutral">Env keys allowed</StatusPill> : null}
                       </p>
                       {acct.auth?.summary ? <p className="mt-0.5 text-2xs text-muted">{acct.auth.summary}</p> : null}
                     </div>
                     <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void controller.saveProviderAccount(acct.id, {
+                            name: acct.name,
+                            stripAmbientKeys: acct.stripAmbientKeys === false,
+                          })
+                        }
+                      >
+                        {acct.stripAmbientKeys === false ? "Block env keys" : "Allow env keys"}
+                      </Button>
                       {provider.binary.available ? (
                         <Button size="sm" variant="secondary" onClick={() => void controller.beginProviderLogin(provider.id, acct.id)}>
                           <SignInIcon size={12} /> Sign in
@@ -836,35 +890,60 @@ export function ProvidersSettings() {
             <PlusIcon size={13} /> Add endpoint
           </Button>
         </Row>
-        {(apiProvider?.accounts ?? []).filter(isProviderAccount).map((acct) => (
-          <Row
-            key={acct.id}
-            label={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                <span>{acct.name}</span>
-                <StatusPill tone="ok">{acct.apiKind ?? "openai"}</StatusPill>
-                {acct.hasApiKey ? <StatusPill tone="neutral">Key saved</StatusPill> : null}
-              </span>
-            }
-            description={[acct.apiBaseUrl, acct.defaultModelId ? `Default: ${acct.defaultModelId}` : null].filter(Boolean).join(" · ")}
-          >
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setEditingApi(acct);
-                  setApiModalOpen(true);
-                }}
-              >
-                <PencilSimpleIcon size={13} /> Edit
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => void controller.removeProviderAccount(acct.id)}>
-                <TrashIcon size={13} /> Remove
-              </Button>
-            </div>
-          </Row>
-        ))}
+        {(apiProvider?.accounts ?? []).filter(isProviderAccount).map((acct) => {
+          const isLocal = isLocalEndpointUrl(acct.apiBaseUrl);
+          const isActiveForProject =
+            Boolean(activeProject) &&
+            activeProject?.defaultProviderId === "api" &&
+            activeProject?.defaultAccountId === acct.id;
+          return (
+            <Row
+              key={acct.id}
+              label={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  <span>{acct.name}</span>
+                  <StatusPill tone="ok">{acct.apiKind ?? "openai"}</StatusPill>
+                  {acct.hasApiKey ? (
+                    <StatusPill tone="neutral">Key saved</StatusPill>
+                  ) : isLocal ? (
+                    <StatusPill tone="neutral">Local</StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">Missing API key</StatusPill>
+                  )}
+                  {isActiveForProject && activeProject ? (
+                    <StatusPill tone="ok">{`Active · ${activeProject.displayName}`}</StatusPill>
+                  ) : null}
+                </span>
+              }
+              description={[acct.apiBaseUrl, acct.defaultModelId ? `Default: ${acct.defaultModelId}` : null].filter(Boolean).join(" · ")}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {activeProject && !isActiveForProject ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void controller.setProjectDefaultAccount(activeProject.cwd, acct.id, "api")}
+                  >
+                    <CheckCircleIcon size={13} /> Use for {activeProject.displayName}
+                  </Button>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setEditingApi(acct);
+                    setApiModalOpen(true);
+                  }}
+                >
+                  <PencilSimpleIcon size={13} /> Edit
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void controller.removeProviderAccount(acct.id)}>
+                  <TrashIcon size={13} /> Remove
+                </Button>
+              </div>
+            </Row>
+          );
+        })}
       </Section>
 
       <Section title="Custom ACP agents">

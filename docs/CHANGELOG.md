@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.33.1
+
+### Fixed
+
+- **Windows `"Open in File Explorer"` visibility, file `/select`, and highlighted folder reveal.** `defaultOpener("win32")` (`packages/server/src/server.ts`) previously spawned `explorer.exe` with `windowsHide: true` and `detached: true`, passing `STARTUPINFO.wShowWindow = SW_HIDE` (`0`) to the Windows GUI shell so the opened Explorer window stayed hidden. It now launches `explorer.exe` with `windowsHide: false` and `detached: false`, normalizes UNC/WSL share paths (`\\wsl.localhost\...`), highlights individual files with `/select,<path>`, routes comma-containing paths through `Invoke-Item -LiteralPath` without shell interpolation, permits `&`, `!`, `%`, and `^` in cloud folder names, and reveals the highlighted subfolder directly from `AddProjectDialog.tsx`.
+- **Direct API key base URLs, `gpt-5*` / reasoning parameters, `/v1/responses` streaming, and Muse catalog routing.** `OpenAiCompatibleProvider`, `AnthropicProvider`, and `GoogleGenAiProvider` (`packages/server/src/voice/brain.ts`, `apiAgentHost.ts`, `server.ts`) now normalize missing `/v1` and `/v1beta` suffixes on OpenAI, Anthropic, Google Gemini, and OpenRouter endpoints, send `max_completion_tokens` without unsupported `temperature: 0.7` on OpenAI reasoning and `gpt-5*` models, automatically retry on parameter-refusal `400`/`422` responses, stream Responses-only models over `/v1/responses` with function calls, read cached non-Meta Muse catalogs (`museCatalog.ts`, `profiles/manager.ts`), and avoid stamping `providerId: "meta"` from the fallback catalog onto custom or API-key models.
+- **Browser pane window-caption collision, docked/overlay framing, and duplicate WSL sidebar projects.** `ThreadView.tsx` now bounds side panels inside a `relative overflow-hidden` body container below the 48 px `ThreadHeader` so `BrowserPanel`'s `TabStrip` controls never overlap Tauri's fixed `WindowControls` (`—`, `□`, `×`), `BrowserPanel.tsx` docks side-by-side on medium desktop windows (`>= 740 px` content room) and wraps narrow overlay mode in a dismissible backdrop scrim, `ActivityDrawer.tsx` adds `CaptionSpacer` to its header, and `server.ts` + `store.ts` canonicalize and automatically merge duplicate WSL POSIX (`/home/...`, `/mnt/c/...`) and Windows (`\\wsl.localhost\<distro>\...`, `C:\...`) project entries.
+
+### New
+
+- **Switch idle open threads onto Direct API endpoints and toggle CLI ambient API keys.** The Composer toolbar (`Composer.tsx`, `controller.ts`, `PATCH /api/sessions/:id`) now exposes the **Provider & Account** picker on idle open threads so you can move an existing thread onto a configured Direct API endpoint without losing its prior transcript, while **Settings → Providers** (`ProvidersSettings.tsx`) adds one-click project activation, missing-key status badges, and per-profile ambient API key environment variable controls.
+
 ## 0.33.0
 
 ### New

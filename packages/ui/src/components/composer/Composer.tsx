@@ -637,7 +637,7 @@ export function Composer(props: ComposerProps) {
         <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
         <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
         <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-        <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} />
+        <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
         <ComposerToolbarMeters
           sessionId={props.sessionId}
           isRunning={props.running}
@@ -959,17 +959,25 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
   );
 }
 
-/** Account and provider selection popover for home/new thread scopes. */
-function AccountPicker(props: { sessionId: string | null; cwd: string | null; variant: "thread" | "home" }) {
+/** Account and provider selection popover for home/new thread and idle thread scopes. */
+function AccountPicker(props: { sessionId: string | null; cwd: string | null; variant: "thread" | "home"; disabled?: boolean }) {
   const controller = useController();
   const isPickerOpen = useApp((st) => st.picker === "account");
-  const projectInfo = useApp((st) => projectForCwd(st.projects, props.cwd));
+  const session = useApp((st) => (props.sessionId ? (st.sessions[props.sessionId] ?? null) : null));
+  const projectInfo = useApp((st) => projectForCwd(st.projects, session?.cwd ?? props.cwd));
   const activeAccounts = useApp((st) => st.accounts);
   const activeProviders = useApp((st) => st.providers);
   const museInstalled = useApp((st) => st.env?.museFound !== false);
 
-  const selectedProviderId = (projectInfo?.defaultProviderId ?? "muse") as ProviderId;
-  const selectedAccountId = projectInfo?.defaultAccountId ?? null;
+  const selectedProviderId = (
+    props.sessionId !== null && session
+      ? (session.providerId ?? projectInfo?.defaultProviderId ?? "muse")
+      : (projectInfo?.defaultProviderId ?? "muse")
+  ) as ProviderId;
+  const selectedAccountId =
+    props.sessionId !== null && session
+      ? (session.providerId ? (session.accountId ?? null) : (projectInfo?.defaultAccountId ?? null))
+      : (projectInfo?.defaultAccountId ?? null);
 
   const validAltProviders = useMemo(
     () =>
@@ -982,7 +990,13 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   );
 
   const hasMuseAccounts = Boolean(activeAccounts && activeAccounts.length > 0);
-  if (props.sessionId !== null || !projectInfo || (!hasMuseAccounts && activeProviders === null && selectedProviderId === "muse")) {
+  const hasThreadChoices = hasMuseAccounts || validAltProviders.length > 0 || selectedProviderId !== "muse";
+  if (
+    (!projectInfo && !session) ||
+    (props.sessionId !== null
+      ? !hasThreadChoices
+      : !projectInfo || (!hasMuseAccounts && activeProviders === null && selectedProviderId === "muse"))
+  ) {
     return null;
   }
 
@@ -1005,6 +1019,13 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
     const nextProv = (separatorIdx >= 0 ? chosenComposite.slice(0, separatorIdx) : "muse") as ProviderId;
     const nextAcct = separatorIdx >= 0 ? chosenComposite.slice(separatorIdx + 2) || null : null;
 
+    if (props.sessionId !== null) {
+      void controller.setSessionAccount(props.sessionId, nextAcct, nextProv);
+      return;
+    }
+    if (!projectInfo) {
+      return;
+    }
     if (nextProv === "muse") {
       void controller.setProjectDefaultAccount(projectInfo.cwd, nextAcct, selectedProviderId !== "muse" ? "muse" : undefined);
     } else {
@@ -1014,7 +1035,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
 
   return ( <Menu open={isPickerOpen} onOpenChange={(nxt) => (nxt ? controller.setPicker("account") : controller.closePicker("account"))}>
       <MenuTrigger asChild>
-        <ToolbarTrigger aria-label={`Account: ${displayLabel}`} icon={<UserIcon size={13} />} label={<span className="truncate">{displayLabel}</span>} />
+        <ToolbarTrigger disabled={props.disabled} aria-label={`Account: ${displayLabel}`} icon={<UserIcon size={13} />} label={<span className="truncate">{displayLabel}</span>} />
       </MenuTrigger>
       <MenuContent side={props.variant === "home" ? "bottom" : "top"} className="w-[320px]">
         <MenuLabel>{validAltProviders.length > 0 || activeProviders !== null ? "Provider & Account" : "Account"}</MenuLabel>
@@ -1052,7 +1073,9 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
                     label={prov.id === "api" ? `API · ${acct.name}` : `${providerBadgeName(prov.id)} · ${acct.name}`}
                     description={
                       prov.id === "api"
-                        ? (acct.apiBaseUrl ?? acct.apiKind ?? "Direct API")
+                        ? (!acct.hasApiKey && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(acct.apiBaseUrl ?? "")
+                            ? "Missing API key — edit in Settings"
+                            : (acct.apiBaseUrl ?? acct.apiKind ?? "Direct API"))
                         : (acct.auth?.summary ?? (acct.auth?.state === "authenticated" ? "Signed in" : "Sign in in Settings"))
                     } />
                 ))}

@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.33.0:** inline project and subfolder renaming, changing or promoting project folder paths, synced cloud drive and WSL root discovery (OneDrive, Google Drive Desktop, Dropbox, iCloud), connected Google Drive folder sync and GitHub repository browsing, moving and forking threads across folders, bulk-archiving settled threads, and an Archived Threads manager.
-> [Read the release notes](docs/CHANGELOG.md#0330).
+> **New in 0.33.1:** fixes Windows File Explorer launching (`explorer.exe` foreground visibility, file `/select`, and highlighted subfolder reveal), Direct API key streaming (`max_completion_tokens`, `/v1/responses`, base URL normalization, and switching idle open threads onto Direct API endpoints from the Composer), Browser pane window-caption collision and docked/overlay framing, and duplicate WSL/Windows sidebar project entries.
+> [Read the release notes](docs/CHANGELOG.md#0331).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

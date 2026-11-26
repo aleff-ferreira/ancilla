@@ -156,6 +156,8 @@ export interface SessionPatch {
   settledAt?: string | null;
   unsettledAt?: string | null;
   hostPosture?: HostPosture | null;
+  providerId?: string;
+  accountId?: string | null;
 }
 
 export const PLACEHOLDER_TITLE = "New thread" as const;
@@ -1168,6 +1170,46 @@ export class AncillaStore {
     });
   }
 
+  mergeDuplicateProject(keepCwd: string, duplicateCwd: string): boolean {
+    if (keepCwd === duplicateCwd) {
+      return false;
+    }
+    return this.transaction(() => {
+      const keepRow = this.db
+        .prepare(`SELECT id, pinned, hidden, custom_name FROM projects WHERE cwd = ? AND parent_id IS NULL`)
+        .get(keepCwd) as Row | undefined;
+      const dupRow = this.db
+        .prepare(`SELECT id, pinned, hidden, display_name, custom_name FROM projects WHERE cwd = ? AND parent_id IS NULL`)
+        .get(duplicateCwd) as Row | undefined;
+      if (!keepRow || !dupRow) {
+        return false;
+      }
+      const keepId = Number(keepRow["id"]);
+      const dupId = Number(dupRow["id"]);
+      if (keepId === dupId) {
+        return false;
+      }
+
+      const mergedPinned = Number(keepRow["pinned"] ?? 0) === 1 || Number(dupRow["pinned"] ?? 0) === 1 ? 1 : 0;
+      const mergedHidden = Number(keepRow["hidden"] ?? 0) === 0 || Number(dupRow["hidden"] ?? 0) === 0 ? 0 : 1;
+      const adoptCustomName = Number(keepRow["custom_name"] ?? 0) === 0 && Number(dupRow["custom_name"] ?? 0) === 1;
+
+      this.db.prepare(`UPDATE sessions SET project_id = ? WHERE project_id = ?`).run(keepId, dupId);
+      this.db.prepare(`UPDATE projects SET parent_id = ? WHERE parent_id = ?`).run(keepId, dupId);
+      if (adoptCustomName) {
+        this.db
+          .prepare(`UPDATE projects SET pinned = ?, hidden = ?, display_name = ?, custom_name = 1, updated_at = ? WHERE id = ?`)
+          .run(mergedPinned, mergedHidden, String(dupRow["display_name"]), nowIso(), keepId);
+      } else {
+        this.db
+          .prepare(`UPDATE projects SET pinned = ?, hidden = ?, updated_at = ? WHERE id = ?`)
+          .run(mergedPinned, mergedHidden, nowIso(), keepId);
+      }
+      this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(dupId);
+      return true;
+    });
+  }
+
   promoteProjectFolder(projectCwd: string, folderCwd: string): Project {
     return this.transaction(() => {
       const rootRow = this.db
@@ -1795,6 +1837,14 @@ export class AncillaStore {
     if (typeof patch.hostPosture !== "undefined") {
       columns.push("host_posture = ?");
       parameters.push(patch.hostPosture);
+    }
+    if (typeof patch.providerId !== "undefined") {
+      columns.push("provider_id = ?");
+      parameters.push(normalizeProviderId(patch.providerId));
+    }
+    if (typeof patch.accountId !== "undefined") {
+      columns.push("account_id = ?");
+      parameters.push(patch.accountId);
     }
 
     if (columns.length > 0) {

@@ -282,7 +282,7 @@ function defaultModelForKind(kind: ApiProviderKind, baseUrl: string): string {
   if (/localhost:11434|127\.0\.0\.1:11434/i.test(baseUrl)) return "qwen2.5-coder:7b";
   if (kind === "anthropic") return "claude-sonnet-4-6";
   if (kind === "google") return "gemini-2.5-pro";
-  return "gpt-5.3-codex";
+  return "gpt-5.4";
 }
 
 export interface ApiAgentHostConfig {
@@ -649,8 +649,11 @@ export class ApiAgentHost implements AgentHost {
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       };
       const candidateUrls = [`${baseUrl}/models`];
-      if (!/\/v1$/i.test(baseUrl) && local) {
-        candidateUrls.push(`${baseUrl}/v1/models`, `${baseUrl}/api/tags`);
+      if (!/\/v\d+[a-z0-9-]*$/i.test(baseUrl)) {
+        candidateUrls.push(`${baseUrl}/v1/models`);
+      }
+      if (local && !/\/v1$/i.test(baseUrl)) {
+        candidateUrls.push(`${baseUrl}/api/tags`);
       }
       const nonChatPattern =
         /^(whisper|tts-|dall-e|gpt-image|text-embedding|embedding-|omni-moderation|text-moderation|babbage-|davinci-|canary-)/i;
@@ -792,6 +795,16 @@ export class ApiAgentHost implements AgentHost {
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
     const { session, turnId, prompt, images, signal } = ctx;
+    if (!this.config.brainFactory) {
+      const configuredKey = this.config.resolveApiKey();
+      const isLocalEndpoint =
+        this.config.local ?? /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(this.config.baseUrl);
+      if (!configuredKey && !isLocalEndpoint) {
+        throw new Error(
+          `No API key is saved for "${this.config.accountName ?? "Direct API"}". Open Settings -> Providers -> Edit to save your API key.`,
+        );
+      }
+    }
     const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
     const brain = this.makeBrainFor(modelId);
 
