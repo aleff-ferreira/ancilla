@@ -61,3 +61,11 @@ projects/
 
 # Worktree & Temporary Branch Checkouts
 .claude/worktrees/
+
+# Android & Gradle Local Artifacts
+apps/android/.gradle/
+apps/android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks

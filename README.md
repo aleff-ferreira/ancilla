@@ -406,9 +406,10 @@ flowchart LR
 | [`packages/server/src/assistant`](packages/server/src/assistant) | The assistant's memory, task executive, schedules and the measurements in `eval/`. |
 | [`apps/web`](apps/web) | Browser entry point, API client, theme tokens and demo fixtures. |
 | [`apps/desktop`](apps/desktop) | Tauri shell, bundled server and desktop updater. |
+| [`apps/android`](apps/android) | Kotlin + Jetpack Compose Android companion app ([setup and pairing guide](docs/android-companion.md)). |
 
 Start with [Product](docs/PRODUCT.md), [Design](docs/DESIGN.md), [agent monitoring](docs/agent-activity.md),
-[the assistant](docs/assistant.md) or [Muse recovery](docs/muse-recovery.md). Release maintenance is documented in [Releasing](docs/RELEASING.md).
+[the assistant](docs/assistant.md), [the Android companion](docs/android-companion.md) or [Muse recovery](docs/muse-recovery.md). Release maintenance is documented in [Releasing](docs/RELEASING.md).
 
 ## Data and connections
 
