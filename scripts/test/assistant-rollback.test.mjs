@@ -40,7 +40,7 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     const dir = await makeData();
     const out = run(dir, "--status");
     assert.equal(out.status, 0, out.stderr);
-    assert.match(out.stdout, /schema version 9/);
+    assert.match(out.stdout, /schema version 10/);
     assert.match(out.stdout, /1: memory and profile/);
     assert.match(out.stdout, /2: tasks and schedules/);
     assert.match(out.stdout, /3: conversations/);
@@ -50,12 +50,18 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     assert.match(out.stdout, /7: resident sleep and cursors/);
     assert.match(out.stdout, /8: cls bi-temporal graph and user model/);
     assert.match(out.stdout, /9: camel dag executive stigmergy and skills/);
+    assert.match(out.stdout, /10: companion devices and bidirectional sync/);
   });
 
-  test("steps back cleanly across v9 -> v8 -> v7 -> v6 under foreign_keys = ON while preserving notes and exports", async () => {
+  test("steps back cleanly across v10 -> v9 -> v8 -> v7 -> v6 under foreign_keys = ON while preserving notes and exports", async () => {
     const dir = await makeData();
+    const ten = tables(dir);
+    assert.equal(ten.version, 10);
+    assert.ok(ten.names.includes("paired_devices") && ten.names.includes("utterance_sync") && ten.names.includes("companion_sync_log"));
+    assert.equal(run(dir, "9").status, 0);
     const nine = tables(dir);
     assert.equal(nine.version, 9);
+    assert.ok(!nine.names.includes("paired_devices") && !nine.names.includes("utterance_sync") && !nine.names.includes("companion_sync_log"));
     assert.ok(nine.names.includes("procedural_skills") && nine.names.includes("pro_events") && nine.names.includes("pulse_briefings"));
     assert.equal(run(dir, "8").status, 0);
     const eight = tables(dir);
@@ -140,18 +146,18 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     assert.equal(run(dir, "0").status, 0);
     const now = tables(dir);
     assert.equal(now.version, 0);
-    assert.deepEqual(now.names.filter((n) => /^(memory_|assistant_|tasks|task_|schedules|capture_log|ingest_|consolidation_|episodic_|mem_scenes|scene_|derived_|artifact_|user_model_|working_|procedural_|pro_events|pulse_)/.test(n)), []);
+    assert.deepEqual(now.names.filter((n) => /^(memory_|assistant_|tasks|task_|schedules|capture_log|ingest_|consolidation_|episodic_|mem_scenes|scene_|derived_|artifact_|user_model_|working_|procedural_|pro_events|pulse_|paired_devices|utterance_sync|companion_)/.test(n)), []);
   });
 
   test("refuses a version it is not at or above, a missing file and a missing argument", async () => {
     const dir = await makeData();
-    assert.equal(run(dir, "9").status, 2);
     assert.equal(run(dir, "10").status, 2);
+    assert.equal(run(dir, "11").status, 2);
     assert.equal(run(dir, "x").status, 2);
     assert.equal(run(dir).status, 2);
     const empty = mkdtempSync(join(tmpdir(), "ancilla-rollback-empty-"));
     dirs.push(empty);
     assert.equal(run(empty, "0").status, 1);
-    assert.equal(tables(dir).version, 9, "nothing was changed by the refusals");
+    assert.equal(tables(dir).version, 10, "nothing was changed by the refusals");
   });
 });

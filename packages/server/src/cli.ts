@@ -29,6 +29,11 @@ function formatCliUsage(): string {
     `  --master-key-fd <n>  read 32-byte AES-256-GCM master key from inherited file descriptor <n>`,
     `  --master-key-file <f>  read one-time 32-byte master key from <f>, zero-wipe and unlink immediately`,
     `  --resident        mark ancilla.owner as a persistent resident daemon`,
+    `  --companion-tls   enable secondary HTTPS/WSS listener for LAN companion devices`,
+    `  --companion-tls-port <n>  LAN TLS port (default 0 for ephemeral when enabled)`,
+    `  --tunnel <mode>   remote internet tunnel mode: off, cloudflared, tailscale, external`,
+    `  --remote-url <u>  explicit https:// URL for external tunnel mode`,
+    `  --no-mdns         disable best-effort _ancilla._tcp mDNS advertisement`,
     ``,
     `Subcommands:`,
     `  service install|status|uninstall   manage opt-in user-session background daemon`,
@@ -38,6 +43,7 @@ function formatCliUsage(): string {
 const RECOGNIZED_PARAM_FLAGS = [
   "--port", "--host", "--data-dir", "--static", "--token", "--token-file", "--master-key-fd", "--master-key-file",
   "--allow-origin", "--allow-host", "--distro", "--runtime", "--muse",
+  "--companion-tls-port", "--remote-url", "--tunnel",
 ];
 /** Prohibits equals-style flags (--flag=value) to guard against accidental token exposure or silent misconfiguration. */
 function enforceSeparatedArgFormat(cliArgs: string[]): void {
@@ -200,6 +206,24 @@ async function executeCliMain(): Promise<void> {
   }
   const desktopPublicHealth =
     Boolean(assignedToken) && isLoopbackBind(selectedHost) && (explicitToken === null || processArguments.includes(STDIN_EOF_FLAG) || isResident);
+  const companionTlsPortRaw = retrieveSingleFlag(processArguments, "--companion-tls-port");
+  const companionTlsPort =
+    companionTlsPortRaw !== null ? Number.parseInt(companionTlsPortRaw, 10) : localConfig.companionTlsPort;
+  const companionTls =
+    processArguments.includes("--companion-tls") || companionTlsPortRaw !== null
+      ? true
+      : localConfig.companionTls;
+  const remoteUrl =
+    retrieveSingleFlag(processArguments, "--remote-url") ??
+    localConfig.remoteUrl;
+  const tunnelRaw = retrieveSingleFlag(processArguments, "--tunnel") ?? localConfig.tunnel;
+  const tunnel =
+    tunnelRaw === "off" || tunnelRaw === "cloudflared" || tunnelRaw === "tailscale" || tunnelRaw === "external"
+      ? tunnelRaw
+      : remoteUrl
+        ? "external"
+        : undefined;
+  const mdns = processArguments.includes("--no-mdns") ? false : localConfig.mdns;
   const server = new AncillaServer({
     hostWaits: CLI_HOST_WAITS,
     hostStartTimeoutMs: resolvedTimeoutMs,
@@ -213,6 +237,11 @@ async function executeCliMain(): Promise<void> {
     ...(masterKey ? { masterKey } : {}),
     ...(tokenFilePath ? { tokenFile: tokenFilePath } : {}),
     ...(isResident ? { residentMode: true } : {}),
+    ...(companionTls !== undefined ? { companionTls } : {}),
+    ...(companionTlsPort !== undefined && Number.isInteger(companionTlsPort) ? { companionTlsPort } : {}),
+    ...(remoteUrl ? { remoteUrl } : {}),
+    ...(tunnel ? { tunnel } : {}),
+    ...(mdns !== undefined ? { mdns } : {}),
     allowOrigins: retrieveMultipleFlags(processArguments, "--allow-origin"),
     allowHosts: [...canonicalHosts, ...(localConfig.allowHosts ?? [])],
     distro: retrieveSingleFlag(processArguments, "--distro") ?? localConfig.distro,

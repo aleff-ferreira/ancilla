@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { safeEqual } from "../admission.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import { MAX_AVATAR_BYTES, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES } from "./avatars.js";
 import { parseEmbeddingSettings, testEmbedding } from "./embed.js";
@@ -24,6 +25,7 @@ export interface AssistantRequest {
   path: string;
   query: URLSearchParams;
   body: () => Promise<Record<string, unknown>>;
+  requireCapabilityApprovalHash?: boolean;
 }
 
 export interface AssistantReply {
@@ -245,7 +247,20 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
     else if (action === "resume") task = exec.resume(id);
     else if (action === "retry") task = exec.retry(id);
     else if (action === "confirm") task = exec.confirm(id);
-    else if (action === "approve") task = exec.approve(id);
+    else if (action === "approve") {
+      const pendingCap = tasks.pendingCapabilityApproval(id);
+      const suppliedHash = typeof body["approvalHash"] === "string" ? body["approvalHash"].trim() : "";
+      if (pendingCap) {
+        if (suppliedHash !== "") {
+          if (!safeEqual(suppliedHash, pendingCap.hash)) {
+            throw new ConflictError("Approval hash does not match the pending capability request.");
+          }
+        } else if (req.requireCapabilityApprovalHash) {
+          throw new ConflictError("approvalHash is required to approve a pending capability request from a companion or remote session.");
+        }
+      }
+      task = exec.approve(id);
+    }
     else if (action === "site") {
       // The person's answer to the site a web task is waiting on: allow it for the task, always, not now, or block it.
       if (typeof body["answer"] !== "string") bad("answer is required", "answer");

@@ -57,13 +57,30 @@ export class ConversationStore {
   /** Starts a conversation, and returns its id. */
   create(project: string | null): string {
     const id = `cv_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const at = this.now();
-    this.store.run("INSERT INTO conversations (id, title, project, started_at, updated_at, turns) VALUES (?, '', ?, ?, ?, 0)", [id, project, at, at]);
+    this.createWithId(id, project);
     return id;
+  }
+
+  /** Creates a conversation with a caller-supplied id (for companion thread continuity). */
+  createWithId(id: string, project: string | null, title = ""): void {
+    const at = this.now();
+    this.store.write(() => {
+      this.store.run(
+        "INSERT INTO conversations (id, title, project, started_at, updated_at, turns) VALUES (?, ?, ?, ?, ?, 0)",
+        [id, titleOf(title), project, at, at],
+      );
+      this.store.recordSyncLog("conversation", id, "upsert", at);
+    });
   }
 
   exists(id: string): boolean {
     return this.store.get("SELECT 1 AS x FROM conversations WHERE id = ?", [id]) !== undefined;
+  }
+
+  /** The highest turn number recorded in `utterances` for `conversationId`, or `0` when none exist. */
+  maxTurn(conversationId: string): number {
+    const row = this.store.get("SELECT COALESCE(MAX(turn), 0) AS m FROM utterances WHERE conversation_id = ?", [conversationId]);
+    return Number(row?.m ?? 0);
   }
 
   /** The Muse thread this conversation goes on in, when Muse has been its model. */
@@ -73,7 +90,10 @@ export class ConversationStore {
   }
 
   setMuseSession(id: string, sessionId: string): void {
-    this.store.run("UPDATE conversations SET muse_session = ? WHERE id = ?", [sessionId, id]);
+    this.store.write(() => {
+      this.store.run("UPDATE conversations SET muse_session = ? WHERE id = ?", [sessionId, id]);
+      this.store.recordSyncLog("conversation", id, "upsert", this.now());
+    });
   }
 
   /** The conversation touched last, the one a call picks up when it is not told which. */
@@ -98,13 +118,31 @@ export class ConversationStore {
 
   rename(id: string, title: string): boolean {
     if (!this.exists(id)) return false;
-    this.store.run("UPDATE conversations SET title = ? WHERE id = ?", [titleOf(title) || "Conversation", id]);
+    this.store.write(() => {
+      this.store.run("UPDATE conversations SET title = ? WHERE id = ?", [titleOf(title) || "Conversation", id]);
+      this.store.recordSyncLog("conversation", id, "upsert", this.now());
+    });
     return true;
+  }
+
+  private markConversationDeleted(convId: string, now: number): void {
+    if (this.store.schema().version < 10) return;
+    const syncRows = this.store.all(
+      "SELECT id FROM utterance_sync WHERE conversation_id = ? AND deleted_at IS NULL ORDER BY server_seq ASC",
+      [convId],
+    );
+    for (const sr of syncRows) {
+      const seq = this.store.nextCompanionSeq();
+      this.store.run("UPDATE utterance_sync SET deleted_at = ?, server_seq = ? WHERE id = ?", [now, seq, Number(sr.id)]);
+    }
+    this.store.recordSyncLog("conversation", convId, "delete", now);
   }
 
   remove(id: string): boolean {
     if (!this.exists(id)) return false;
     this.store.write(() => {
+      const now = this.now();
+      this.markConversationDeleted(id, now);
       this.store.run("DELETE FROM utterances WHERE conversation_id = ?", [id]);
       this.store.run("DELETE FROM conversations WHERE id = ?", [id]);
     });
@@ -115,17 +153,25 @@ export class ConversationStore {
   purge(before: number | null): number {
     const rows = before === null ? this.store.all("SELECT id FROM conversations") : this.store.all("SELECT id FROM conversations WHERE updated_at < ?", [before]);
     this.store.write(() => {
+      const now = this.now();
       for (const row of rows) {
-        this.store.run("DELETE FROM utterances WHERE conversation_id = ?", [String(row.id)]);
-        this.store.run("DELETE FROM conversations WHERE id = ?", [String(row.id)]);
+        const convId = String(row.id);
+        this.markConversationDeleted(convId, now);
+        this.store.run("DELETE FROM utterances WHERE conversation_id = ?", [convId]);
+        this.store.run("DELETE FROM conversations WHERE id = ?", [convId]);
       }
     });
     return rows.length;
   }
 
-  append(conversationId: string, entry: TranscriptEntry): void {
-    if (entry.text.trim() === "" && !entry.interrupted) return;
-    this.store.write(() => {
+  append(
+    conversationId: string,
+    entry: TranscriptEntry,
+    meta?: { clientTurnId?: string | null; deviceId?: string | null; originAt?: number | null },
+  ): { id: number; serverSeq: number } | null {
+    if (entry.text.trim() === "" && !entry.interrupted) return null;
+    return this.store.write(() => {
+      const now = this.now();
       this.store.run("INSERT INTO utterances (conversation_id, turn, role, source, text, heard, interrupted, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
         conversationId,
         entry.turn,
@@ -136,10 +182,31 @@ export class ConversationStore {
         entry.interrupted ? 1 : 0,
         entry.at,
       ]);
+      const insertedRow = this.store.get("SELECT last_insert_rowid() AS id");
+      const utteranceId = Number(insertedRow?.id ?? 0);
+      let serverSeq = 0;
+      if (this.store.schema().version >= 10 && utteranceId > 0) {
+        serverSeq = this.store.nextCompanionSeq();
+        this.store.run(
+          "INSERT INTO utterance_sync (utterance_id, original_utterance_id, conversation_id, role, client_turn_id, device_id, server_seq, origin_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+          [
+            utteranceId,
+            utteranceId,
+            conversationId,
+            entry.role,
+            meta?.clientTurnId ?? null,
+            meta?.deviceId ?? null,
+            serverSeq,
+            meta?.originAt ?? entry.at,
+          ],
+        );
+        this.store.recordSyncLog("conversation", conversationId, "upsert", now);
+      }
       const turns = entry.role === "user" ? 1 : 0;
-      this.store.run("UPDATE conversations SET updated_at = ?, turns = turns + ? WHERE id = ?", [this.now(), turns, conversationId]);
+      this.store.run("UPDATE conversations SET updated_at = ?, turns = turns + ? WHERE id = ?", [now, turns, conversationId]);
       const row = this.store.get("SELECT title FROM conversations WHERE id = ?", [conversationId]);
       if (row && String(row.title) === "" && entry.role === "user") this.store.run("UPDATE conversations SET title = ? WHERE id = ?", [titleOf(entry.text), conversationId]);
+      return { id: utteranceId, serverSeq };
     });
   }
 

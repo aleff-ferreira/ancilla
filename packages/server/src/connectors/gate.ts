@@ -354,6 +354,12 @@ export class WriteGate {
     return null;
   }
 
+  /** All active write cards currently waiting on user approval (for multi-device continuity sync). */
+  heldCards(): WriteCard[] {
+    this.sweep();
+    return [...this.held.values()].map((h) => h.card);
+  }
+
   /** The person's answer to a card. Throws when it is not waiting (answered, expired, or its task ended). */
   answer(cardId: string, answer: unknown): void {
     const entry = this.held.get(cardId);

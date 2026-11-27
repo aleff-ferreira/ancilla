@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { access, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname as osHostname, tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
 import type { Duplex, Readable, Writable } from "node:stream";
@@ -138,7 +139,14 @@ import {
 } from "./research/index.js";
 import { exportFileName, exportFormatOfName, isExportFormat, questionSlug, renderReport, serveExportFile } from "./research/export/index.js";
 import { handleAssistant, isAssistantPath, type AssistantReply } from "./assistant/routes.js";
+import type { SessionApprovalView } from "./assistant/companionSync.js";
 import { AuthorizationHub, LaunchManager, type PlannedSpawn } from "./assistant/launcher.js";
+import { awaitsApproval } from "./assistant/tasks.js";
+import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
+import { handleCompanion, isCompanionPath, type CompanionAuthContext, type CompanionConnectivityView } from "./companion/routes.js";
+import { CompanionDeviceStore } from "./companion/store.js";
+import { CompanionTlsStore } from "./companion/tls.js";
+import { CompanionTunnelAdapter, type TunnelMode } from "./companion/tunnel.js";
 import { handleVoice, isVoicePath } from "./voice/routes.js";
 import type { HarnessMessage, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
 import type { MuseBrainHost } from "./voice/muse-brain.js";
@@ -303,6 +311,12 @@ export interface ServerOptions {
   tokenFile?: string | null;
   connectorFetch?: typeof fetch;
   connectorOpener?: import("./connectors/connection.js").Opener;
+  companionTls?: boolean;
+  companionTlsHost?: string;
+  companionTlsPort?: number;
+  remoteUrl?: string | null;
+  tunnel?: TunnelMode;
+  mdns?: boolean;
 }
 
 interface StartToken {
@@ -338,6 +352,7 @@ interface LiveState {
   turnStartedAt: string | null;
   turnHost: string | null;
   pendingApprovals: Set<string>;
+  pendingApprovalDetails: Map<string, Record<string, unknown>>;
   pendingInputs: Set<string>;
   lastTerminal: string | null;
   lastError: string | null;
@@ -962,6 +977,14 @@ interface PreparedAttachment {
 
 export class AncillaServer {
   private readonly server: Server;
+  private tlsServer: HttpsServer | null = null;
+  private tlsBoundPort: number | null = null;
+  private tlsCertPinSha256: string | null = null;
+  private readonly dynamicTrustedHosts = new Set<string>();
+  private readonly companionDevices = new CompanionDeviceStore();
+  private readonly companionTlsStore: CompanionTlsStore;
+  private mdnsAdvertiser: MdnsAdvertiser | null = null;
+  private readonly companionTunnel: CompanionTunnelAdapter;
   private readonly trustedHosts: ReadonlySet<string>;
   private readonly enforceHost: boolean;
   private readonly refusedHostsLogged = new Set<string>();
@@ -1071,9 +1094,32 @@ export class AncillaServer {
       | "tokenFile"
       | "connectorFetch"
       | "connectorOpener"
+      | "companionTls"
+      | "companionTlsHost"
+      | "companionTlsPort"
+      | "remoteUrl"
+      | "tunnel"
+      | "mdns"
     >
   > &
-    Pick<ServerOptions, "staticDir" | "token" | "findNativeMuse" | "hmacSessionCookies" | "publicHealth" | "residentMode" | "tokenFile" | "connectorFetch" | "connectorOpener"> & {
+    Pick<
+      ServerOptions,
+      | "staticDir"
+      | "token"
+      | "findNativeMuse"
+      | "hmacSessionCookies"
+      | "publicHealth"
+      | "residentMode"
+      | "tokenFile"
+      | "connectorFetch"
+      | "connectorOpener"
+      | "companionTls"
+      | "companionTlsHost"
+      | "companionTlsPort"
+      | "remoteUrl"
+      | "tunnel"
+      | "mdns"
+    > & {
       platform: string;
       distro?: string;
       musePath?: string | null;
@@ -1162,6 +1208,12 @@ export class AncillaServer {
       tokenFile: serverOpts.tokenFile ?? null,
       connectorFetch: serverOpts.connectorFetch,
       connectorOpener: serverOpts.connectorOpener,
+      companionTls: serverOpts.companionTls,
+      companionTlsHost: serverOpts.companionTlsHost ?? "0.0.0.0",
+      companionTlsPort: serverOpts.companionTlsPort,
+      remoteUrl: serverOpts.remoteUrl ?? null,
+      tunnel: serverOpts.tunnel,
+      mdns: serverOpts.mdns,
       allowOrigins: serverOpts.allowOrigins ? [...serverOpts.allowOrigins] : [],
       allowHosts: serverOpts.allowHosts ? [...serverOpts.allowHosts] : [],
       platform: serverOpts.platform ?? process.platform,
@@ -1266,6 +1318,15 @@ export class AncillaServer {
     if (this.ownerLock.state !== "contended") {
       this.openStore();
     }
+
+    this.companionTlsStore = new CompanionTlsStore(this.options.dataDir);
+    this.companionTunnel = new CompanionTunnelAdapter({
+      log: (line) => this.log(line),
+      onRemoteHostChanged: (prevHost, nextHost) => {
+        if (prevHost) this.dynamicTrustedHosts.delete(prevHost);
+        if (nextHost) this.dynamicTrustedHosts.add(nextHost);
+      },
+    });
 
     this.server = createServer((req, res) => {
       void this.route(req, res).catch((err) => this.fail(res, 500, String(err)));
@@ -1421,7 +1482,16 @@ export class AncillaServer {
 
   /** Shared pending-authorization queue for live calls and interactive approvals. */
   private authorizationsFor(): AuthorizationHub {
-    this.authorizationHub ??= new AuthorizationHub();
+    if (!this.authorizationHub) {
+      this.authorizationHub = new AuthorizationHub();
+      this.authorizationHub.subscribe((current) => {
+        this.emit("ancilla", {
+          type: "companion-approval",
+          current,
+          pending: this.authorizationHub?.list() ?? [],
+        });
+      });
+    }
     return this.authorizationHub;
   }
 
@@ -1806,6 +1876,16 @@ export class AncillaServer {
         },
         workspace: this.workspaceVoiceDeps(),
         authorizations: this.authorizationsFor(),
+        onUtteranceRecorded: (ev) => {
+          this.emit("ancilla", {
+            type: "companion-turn",
+            conversationId: ev.conversationId,
+            turn: ev.turn,
+            role: ev.role,
+            serverSeq: ev.serverSeq,
+            source: "voice",
+          });
+        },
         lastProject: () => {
           try {
             return (this.store.listProjects()[0] ?? this.store.listFolders()[0])?.cwd ?? null;
@@ -1894,7 +1974,7 @@ export class AncillaServer {
    * a request (the host it names, the origin it comes from, the credential it carries) is done here by hand, before the
    * handshake is completed. A page of another site that has the user's cookie still cannot open a call.
    */
-  private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, opts: { isCompanionTls?: boolean } = {}): void {
     const refuse = (status: number, text: string): void => {
       const body = `${text}\n`;
       socket.write(`HTTP/1.1 ${status} ${text.split(".")[0]}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
@@ -1916,7 +1996,7 @@ export class AncillaServer {
         refuse(503, "Ancilla is shutting down.");
         return;
       }
-      if (this.enforceHost && !trustedHost(req.headers["host"], this.trustedHosts) && !this.bearerValid(req)) {
+      if (this.enforceHost && !this.isRequestHostTrusted(req, opts.isCompanionTls === true) && !this.bearerValid(req)) {
         this.hostRefusals += 1;
         refuse(403, "This daemon does not answer requests for that host.");
         return;
@@ -1926,7 +2006,7 @@ export class AncillaServer {
         refuse(403, "This daemon does not answer that origin.");
         return;
       }
-      if (!this.authorized(req)) {
+      if (!this.authorized(req, opts)) {
         refuse(401, "Missing or invalid token.");
         return;
       }
@@ -1944,8 +2024,11 @@ export class AncillaServer {
       if (!this.voiceSockets) {
         this.voiceSockets = new VoiceSocketServer(() => this.voiceFor(), (line) => this.log(line));
       }
+      const auth = this.authenticateBearer(req);
       this.assistant?.preemptSleep("voice_call");
-      this.voiceSockets.handleUpgrade(req, socket, head);
+      this.voiceSockets.handleUpgrade(req, socket, head, {
+        authenticatedDeviceId: auth?.kind === "device" ? auth.deviceId : null,
+      });
     } catch (error) {
       this.log(`a voice socket could not be opened: ${errorInfo(error).message}`);
       refuse(500, "The call could not be opened.");
@@ -2039,7 +2122,15 @@ export class AncillaServer {
         emit: (event) => {
           this.emit("ancilla", event);
           // A call that is open hears of a task that changed, to say so when there is a lull.
-          if (event.reason === "task" && event.taskId) this.voiceService?.hub.emit({ taskId: event.taskId });
+          if (event.reason === "task" && event.taskId) {
+            this.voiceService?.hub.emit({ taskId: event.taskId });
+            if (this.authorizationHub?.get(`task_${event.taskId}`)) {
+              const task = this.assistant?.tasks.get(event.taskId);
+              if (!task || !awaitsApproval(task)) {
+                this.authorizationHub.cancel(`task_${event.taskId}`);
+              }
+            }
+          }
         },
         offsetMinutes: () => -new Date().getTimezoneOffset(),
         host: this.assistantHost(),
@@ -2467,7 +2558,147 @@ export class AncillaServer {
       this.settleTimer = setInterval(() => this.autoSettle(), AUTO_SETTLE_SWEEP_MS);
       this.settleTimer.unref?.();
     }
+    if (!this.closed && (this.options.companionTls === true || this.options.companionTlsPort !== undefined)) {
+      try {
+        await this.ensureCompanionTls();
+      } catch (error) {
+        this.log(`companion tls failed to start: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const initTunnelMode: TunnelMode | undefined =
+      this.options.tunnel ?? (this.options.remoteUrl ? "external" : undefined);
+    if (!this.closed && initTunnelMode && initTunnelMode !== "off") {
+      try {
+        await this.companionTunnel.start({
+          mode: initTunnelMode,
+          localPort: boundPort,
+          ...(this.options.remoteUrl ? { remoteUrl: this.options.remoteUrl } : {}),
+        });
+      } catch (error) {
+        this.log(`companion tunnel failed to start: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     return { port: boundPort, host: this.options.host };
+  }
+
+  private async ensureCompanionTls(): Promise<{ tlsPort?: number; certPinSha256?: string }> {
+    if (this.closed || this.options.companionTls === false) {
+      return {
+        ...(this.tlsBoundPort !== null ? { tlsPort: this.tlsBoundPort } : {}),
+        ...(this.tlsCertPinSha256 ? { certPinSha256: this.tlsCertPinSha256 } : {}),
+      };
+    }
+    const lanIps = discoverLanIpv4();
+    const { identity, rotatedCert } = this.companionTlsStore.ensureIdentity(lanIps);
+    this.tlsCertPinSha256 = identity.certPinSha256;
+
+    if (this.tlsServer) {
+      if (rotatedCert) {
+        this.tlsServer.setSecureContext({ key: identity.keyPem, cert: identity.certPem });
+      }
+      return {
+        ...(this.tlsBoundPort !== null ? { tlsPort: this.tlsBoundPort } : {}),
+        certPinSha256: identity.certPinSha256,
+      };
+    }
+
+    const tlsServer = createHttpsServer(
+      { key: identity.keyPem, cert: identity.certPem },
+      (req, res) => {
+        void this.route(req, res, { isCompanionTls: true }).catch((err) => this.fail(res, 500, String(err)));
+      },
+    );
+    tlsServer.on("upgrade", (req, socket, head) => this.upgrade(req, socket, head, { isCompanionTls: true }));
+
+    const requestedPort = this.options.companionTlsPort ?? 0;
+    const tlsHost = this.options.companionTlsHost ?? "0.0.0.0";
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onErr = (err: Error) => reject(err);
+        tlsServer.once("error", onErr);
+        tlsServer.listen(requestedPort, tlsHost, () => {
+          tlsServer.off("error", onErr);
+          resolve();
+        });
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE" && requestedPort !== 0) {
+        await new Promise<void>((resolve, reject) => {
+          const onErr = (err: Error) => reject(err);
+          tlsServer.once("error", onErr);
+          tlsServer.listen(0, tlsHost, () => {
+            tlsServer.off("error", onErr);
+            resolve();
+          });
+        });
+      } else {
+        throw error;
+      }
+    }
+
+    const addr = tlsServer.address();
+    const boundTlsPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+    this.tlsServer = tlsServer;
+    this.tlsBoundPort = boundTlsPort;
+    this.log(`companion LAN TLS listening on https://${tlsHost}:${boundTlsPort}`);
+
+    const mdnsAllowed = this.options.mdns !== false && this.options.dataDir !== ":memory:";
+    if (mdnsAllowed && !this.mdnsAdvertiser) {
+      const serverId = this.companionDevices.readServerId(this.assistantFor(false)?.store ?? null) ?? this.instanceId;
+      const hostLabel = `ancilla-${serverId.slice(-8).replace(/[^a-z0-9-]/gi, "") || "host"}`;
+      this.mdnsAdvertiser = new MdnsAdvertiser({
+        instanceName: `Ancilla-${serverId.slice(-6)}`,
+        hostLabel,
+        port: boundTlsPort,
+        txt: [`v=1`, `serverId=${serverId}`, `pin=${identity.certPinSha256}`],
+        ips: () => discoverLanIpv4(),
+        log: (line) => this.log(line),
+      });
+      this.mdnsAdvertiser.start();
+    }
+
+    return { tlsPort: boundTlsPort, certPinSha256: identity.certPinSha256 };
+  }
+
+  private async companionConnectivity(): Promise<CompanionConnectivityView> {
+    const lanIps = discoverLanIpv4();
+    if (this.tlsServer || this.options.companionTls === true) {
+      await this.ensureCompanionTls().catch(() => undefined);
+    } else if (!this.tlsCertPinSha256 && this.options.companionTls !== false) {
+      const { identity } = this.companionTlsStore.ensureIdentity(lanIps);
+      this.tlsCertPinSha256 = identity.certPinSha256;
+    }
+    const tlsPort = this.tlsBoundPort ?? undefined;
+    const lanUrls = tlsPort ? lanIps.map((ip) => `https://${ip}:${tlsPort}`) : [];
+    const tunnel = this.companionTunnel.snapshot();
+    return {
+      lanUrls,
+      ...(tlsPort !== undefined ? { tlsPort } : {}),
+      ...(this.tlsCertPinSha256 ? { certPinSha256: this.tlsCertPinSha256 } : {}),
+      ...(tunnel.remoteUrl ? { remoteUrl: tunnel.remoteUrl } : {}),
+      tunnelStatus: tunnel.tunnelStatus,
+      tunnelMode: tunnel.mode,
+    };
+  }
+
+  private async controlCompanionTunnel(opts: {
+    action: "start" | "stop";
+    mode?: TunnelMode;
+    remoteUrl?: string;
+  }): Promise<CompanionConnectivityView> {
+    if (opts.action === "stop") {
+      await this.companionTunnel.stop();
+      return this.companionConnectivity();
+    }
+    const listenAddr = this.server.address();
+    const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+    const mode = opts.mode ?? (opts.remoteUrl ? "external" : "cloudflared");
+    await this.companionTunnel.start({
+      mode,
+      localPort,
+      ...(opts.remoteUrl ? { remoteUrl: opts.remoteUrl } : {}),
+    });
+    return this.companionConnectivity();
   }
 
   /** What is left of the boot budget, on the lock's clock. */
@@ -2555,6 +2786,15 @@ export class AncillaServer {
     await new Promise<void>((resolve, reject) =>
       this.server.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve())),
     );
+    if (this.tlsServer) {
+      const tls = this.tlsServer;
+      this.tlsServer = null;
+      this.tlsBoundPort = null;
+      tls.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) =>
+        tls.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve())),
+      );
+    }
   }
 
   /**
@@ -2590,6 +2830,10 @@ export class AncillaServer {
     // folder's lock never opened them, nor the store.
     await this.researchJobs?.close();
     this.sse.close();
+    this.mdnsAdvertiser?.close();
+    this.mdnsAdvertiser = null;
+    this.companionDevices.clearEphemeral();
+    await this.companionTunnel.stop().catch(() => undefined);
     // What is left waits on something that may never answer, so all of it waits at once and the longest wait bounds the
     // close (`worstCaseCloseMs` adds it up): the starts still open, each registered host, the title worker, and the `!`
     // commands still running. The listener stays up meanwhile, so a request is answered 503 instead of being refused.
@@ -2848,20 +3092,85 @@ export class AncillaServer {
     return (true);
   }
 
-  private bearerValid(incomingReq: IncomingMessage): boolean {
-    const expectedToken = this.options.token;
-    const authHeader = incomingReq.headers["authorization"];
-    const prefix = "Bearer ";
-    return (
-      typeof expectedToken === "string" &&
-      typeof authHeader === "string" &&
-      authHeader.startsWith(prefix) &&
-      safeEqual(authHeader.slice(prefix.length), expectedToken)
-    );
+  private isRequestHostTrusted(incomingReq: IncomingMessage, isCompanionTls: boolean): boolean {
+    const header = incomingReq.headers["host"];
+    if (trustedHost(header, this.trustedHosts) || trustedHost(header, this.dynamicTrustedHosts)) {
+      return true;
+    }
+    if (!isCompanionTls) return false;
+    const host = normalizeHost(header);
+    if (!host) return false;
+    const localNames = new Set<string>([
+      "localhost",
+      "127.0.0.1",
+      "::1",
+      "ancilla.local",
+      osHostname().trim().toLowerCase(),
+      ...discoverLanIpv4(),
+    ]);
+    return localNames.has(host);
   }
 
-  private authorized(incomingReq: IncomingMessage): boolean {
+  private authenticateBearer(incomingReq: IncomingMessage): CompanionAuthContext {
+    const authHeader = incomingReq.headers["authorization"];
+    const prefix = "Bearer ";
+    if (typeof authHeader !== "string" || !authHeader.startsWith(prefix)) {
+      return null;
+    }
+    const supplied = authHeader.slice(prefix.length);
+    const expectedToken = this.options.token;
+    if (typeof expectedToken === "string" && safeEqual(supplied, expectedToken)) {
+      return { kind: "server" };
+    }
+    if (supplied.startsWith("anc_dev_")) {
+      const assistant = this.assistantFor(false);
+      const dev = this.companionDevices.authenticateToken(assistant?.store ?? null, supplied);
+      if (dev) return { kind: "device", deviceId: dev.deviceId };
+    }
+    return null;
+  }
+
+  private bearerValid(incomingReq: IncomingMessage): boolean {
+    return this.authenticateBearer(incomingReq) !== null;
+  }
+
+  private static readonly PROXY_TUNNEL_HEADERS = [
+    "cf-connecting-ip",
+    "x-forwarded-host",
+    "x-forwarded-for",
+    "forwarded",
+    "via",
+  ] as const;
+
+  private isRemoteOrTunneledRequest(incomingReq: IncomingMessage, opts: { isCompanionTls?: boolean } = {}): boolean {
+    if (opts.isCompanionTls === true) {
+      return true;
+    }
+    if (trustedHost(incomingReq.headers["host"], this.dynamicTrustedHosts)) {
+      return true;
+    }
+    for (const headerName of AncillaServer.PROXY_TUNNEL_HEADERS) {
+      if (incomingReq.headers[headerName] !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private authorized(incomingReq: IncomingMessage, opts: { isCompanionTls?: boolean } = {}): boolean {
     const activeToken = this.options.token;
+    if (this.isRemoteOrTunneledRequest(incomingReq, opts)) {
+      if (this.bearerValid(incomingReq)) {
+        return true;
+      }
+      if (activeToken) {
+        const sessionCookie = this.cookie(incomingReq, AncillaServer.AUTH_SESSION_COOKIE);
+        if (this.verifySessionCookie(sessionCookie)) return true;
+        const storedCookie = this.cookie(incomingReq, AncillaServer.AUTH_COOKIE);
+        if (storedCookie !== null && safeEqual(storedCookie, activeToken)) return true;
+      }
+      return false;
+    }
     if (!activeToken) {
       return (true);
     }
@@ -2882,6 +3191,20 @@ export class AncillaServer {
     const requestUrl = new URL(incomingReq.url ?? "/", "http://localhost");
     const tokenParam = requestUrl.searchParams.get("token");
     return tokenParam !== null && safeEqual(tokenParam, activeToken);
+  }
+
+  private isServerAuthorized(incomingReq: IncomingMessage, opts: { isCompanionTls?: boolean } = {}): boolean {
+    const bearer = this.authenticateBearer(incomingReq);
+    if (bearer?.kind === "device") return false;
+    if (bearer?.kind === "server") return true;
+    if (this.isRemoteOrTunneledRequest(incomingReq, opts)) {
+      if (!this.options.token) return false;
+      const sessionCookie = this.cookie(incomingReq, AncillaServer.AUTH_SESSION_COOKIE);
+      if (this.verifySessionCookie(sessionCookie)) return true;
+      const storedCookie = this.cookie(incomingReq, AncillaServer.AUTH_COOKIE);
+      return storedCookie !== null && safeEqual(storedCookie, this.options.token);
+    }
+    return this.authorized(incomingReq, opts);
   }
 
   /** Dedicated capability-scoped token accepted strictly on loopback `POST /api/assistant/mcp` and nowhere else. */
@@ -3005,8 +3328,12 @@ export class AncillaServer {
     }
     return asRecord(JSON.parse(parsedText) as unknown) ?? {};
   }
-  private async route(incomingReq: IncomingMessage, outgoingRes: ServerResponse): Promise<void> {
-    if (this.enforceHost && !trustedHost(incomingReq.headers["host"], this.trustedHosts) && !this.bearerValid(incomingReq)) {
+  private async route(
+    incomingReq: IncomingMessage,
+    outgoingRes: ServerResponse,
+    opts: { isCompanionTls?: boolean } = {},
+  ): Promise<void> {
+    if (this.enforceHost && !this.isRequestHostTrusted(incomingReq, opts.isCompanionTls === true) && !this.bearerValid(incomingReq)) {
       this.refuseHost(incomingReq, outgoingRes);
       return;
     }
@@ -3020,11 +3347,22 @@ export class AncillaServer {
     const routePath = targetUrl.pathname;
     const httpMethod = (incomingReq.method ?? "GET").toUpperCase();
 
+    const isRemote = this.isRemoteOrTunneledRequest(incomingReq, opts);
+    const isPairComplete = httpMethod === "POST" && routePath === "/api/companion/pair/complete";
+
     if (
-      this.options.allowOrigins.length === 0 &&
-      crossSiteApiRequest(headerText(incomingReq, "sec-fetch-site"), headerText(incomingReq, "sec-fetch-mode"), routePath)
+      (this.options.allowOrigins.length === 0 || isPairComplete) &&
+      crossSiteApiRequest(
+        headerText(incomingReq, "sec-fetch-site"),
+        isPairComplete ? undefined : headerText(incomingReq, "sec-fetch-mode"),
+        routePath,
+      )
     ) {
       this.fail(outgoingRes, 403, "This daemon does not answer requests started by another site.", "fetchMetadata");
+      return;
+    }
+    if (isPairComplete && this.foreignOrigin(incomingReq) !== null) {
+      this.fail(outgoingRes, 403, "This daemon does not answer that origin.");
       return;
     }
     if (!this.cors(incomingReq, outgoingRes)) {
@@ -3037,11 +3375,22 @@ export class AncillaServer {
       return;
     }
     const isMcpPost = httpMethod === "POST" && routePath === "/api/assistant/mcp";
-    const isPublicHealth = this.options.publicHealth === true && httpMethod === "GET" && routePath === "/api/health";
+    if (isMcpPost && (isRemote || this.authenticateBearer(incomingReq)?.kind === "device")) {
+      if (isRemote || !this.mcpAuthorized(incomingReq)) {
+        this.fail(outgoingRes, 401, "Missing or invalid token.");
+        return;
+      }
+    }
+    const isPublicHealth =
+      (this.options.publicHealth === true || isRemote) &&
+      httpMethod === "GET" &&
+      routePath === "/api/health";
+    const isLoginPost = httpMethod === "POST" && routePath === "/api/auth" && (!isRemote || this.options.token !== null);
     if (
-      !(httpMethod === "POST" && routePath === "/api/auth") &&
+      !isLoginPost &&
+      !isPairComplete &&
       !isPublicHealth &&
-      !this.authorized(incomingReq) &&
+      !this.authorized(incomingReq, opts) &&
       !(isMcpPost && this.mcpAuthorized(incomingReq))
     ) {
       this.fail(outgoingRes, 401, "Missing or invalid token.");
@@ -3053,7 +3402,7 @@ export class AncillaServer {
     }
     if (routePath.startsWith("/api/")) {
       try {
-        const isHandled = await this.api(httpMethod, routePath, targetUrl, incomingReq, outgoingRes);
+        const isHandled = await this.api(httpMethod, routePath, targetUrl, incomingReq, outgoingRes, opts);
         if (!isHandled) {
           this.fail(outgoingRes, 404, "Not found.");
         }
@@ -3078,6 +3427,7 @@ export class AncillaServer {
     url: URL,
     req: IncomingMessage,
     res: ServerResponse,
+    opts: { isCompanionTls?: boolean } = {},
   ): Promise<boolean> {
     if (path === "/api/auth" && method === "POST") {
       const maxPayloadBytes = Math.max(MIN_AUTH_BODY_BYTES, (this.options.token ?? "").length * 6 + 256);
@@ -3092,6 +3442,9 @@ export class AncillaServer {
         throw new HttpError(401, mismatchError);
       }
       const isCrossOrigin = this.foreignOrigin(req) !== null;
+      const isHttpsTransport =
+        opts.isCompanionTls === true ||
+        headerText(req, "x-forwarded-proto")?.toLowerCase().split(",")[0]?.trim() === "https";
       const useHmacSession = authPayload["hmacSession"] === true || this.options.hmacSessionCookies === true;
       const cookieName = useHmacSession ? AncillaServer.AUTH_SESSION_COOKIE : AncillaServer.AUTH_COOKIE;
       const cookieValue = useHmacSession ? this.issueSessionCookie(604800) : this.options.token;
@@ -3102,7 +3455,7 @@ export class AncillaServer {
         "Max-Age=604800",
         isCrossOrigin ? "SameSite=None" : "SameSite=Lax",
       ];
-      if (isCrossOrigin) {
+      if (isCrossOrigin || isHttpsTransport) {
         cookieDirectives.push("Secure");
       }
       res.setHeader("set-cookie", cookieDirectives.join("; "));
@@ -3113,7 +3466,12 @@ export class AncillaServer {
     if (path === "/api/auth/revoke" && method === "POST") {
       this.sessionCookieEpoch += 1;
       const isCrossOrigin = this.foreignOrigin(req) !== null;
-      const clearAttrs = `Path=/; HttpOnly; Max-Age=0; ${isCrossOrigin ? "SameSite=None; Secure" : "SameSite=Lax"}`;
+      const isHttpsTransport =
+        opts.isCompanionTls === true ||
+        headerText(req, "x-forwarded-proto")?.toLowerCase().split(",")[0]?.trim() === "https";
+      const clearAttrs = `Path=/; HttpOnly; Max-Age=0; ${
+        isCrossOrigin ? "SameSite=None; Secure" : isHttpsTransport ? "SameSite=Lax; Secure" : "SameSite=Lax"
+      }`;
       res.setHeader("set-cookie", [
         `${AncillaServer.AUTH_SESSION_COOKIE}=; ${clearAttrs}`,
         `${AncillaServer.AUTH_COOKIE}=; ${clearAttrs}`,
@@ -3123,7 +3481,7 @@ export class AncillaServer {
     }
 
     if (path === "/api/health" && method === "GET") {
-      if (!this.authorized(req)) {
+      if (!this.authorized(req, opts)) {
         this.json(res, 200, {
           ok: true,
           closing: this.closed,
@@ -4369,6 +4727,9 @@ export class AncillaServer {
     }
     if (isAssistantPath(path)) {
       let parsedBody: Record<string, unknown> | null = null;
+      const auth = this.authenticateBearer(req);
+      const requireCapabilityApprovalHash =
+        auth?.kind === "device" || this.isRemoteOrTunneledRequest(req, opts);
       const reply = await handleAssistant(this.assistantAccess, {
         method,
         path,
@@ -4377,6 +4738,7 @@ export class AncillaServer {
           parsedBody = await this.readBody(req);
           return parsedBody;
         },
+        requireCapabilityApprovalHash,
       });
       if (reply) {
         if (
@@ -4400,6 +4762,35 @@ export class AncillaServer {
     if (isVoicePath(path)) {
       this.sendAssistant(res, await handleVoice(this.voiceFor(), { method, path, query: url.searchParams, body: () => this.readBody(req) }));
       return true;
+    }
+    if (isCompanionPath(path)) {
+      const reply = await handleCompanion(
+        {
+          auth: this.authenticateBearer(req),
+          isServerAuthorized: this.isServerAuthorized(req, opts),
+          assistant: (create) => this.assistantFor(create),
+          daemonStore: this.store,
+          companionStore: this.companionDevices,
+          voiceService: () => this.voiceFor(),
+          authorizations: () => this.authorizationsFor(),
+          ensureTls: () => this.ensureCompanionTls(),
+          connectivity: () => this.companionConnectivity(),
+          controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
+          sessionSummary: (session, cwd) => this.summary(session, cwd),
+          sessionApprovals: () => this.listSessionApprovalDetails(),
+          connectorApprovals: () => this.connectorState?.registry.gate.heldCards() ?? [],
+          connectorProposals: () => this.connectorState?.registry.proposals() ?? [],
+          offsetMinutes: () => -new Date().getTimezoneOffset(),
+          emit: (event) => this.emit("ancilla", event),
+          notifySessionsChange: () => this.notifySessionsChange(),
+          closeDeviceStreams: (deviceId) => this.sse.closeDevice(deviceId),
+        },
+        { method, path, query: url.searchParams, body: () => this.readBody(req) },
+      );
+      if (reply) {
+        this.json(res, reply.status, reply.body);
+        return true;
+      }
     }
     if (path === "/api/research" || path.startsWith("/api/research/") || path === "/api/research-settings") {
       if (await this.routeResearch(method, path, url, req, res)) {
@@ -5255,7 +5646,14 @@ export class AncillaServer {
     const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     const rawCursor = headerVal ?? url?.searchParams.get("lastEventId") ?? undefined;
     const parsedCursor = rawCursor !== undefined && /^\d+$/.test(rawCursor.trim()) ? Number.parseInt(rawCursor.trim(), 10) : undefined;
-    this.sse.add(outgoingRes, `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION })}\n\n`, parsedCursor);
+    const auth = req ? this.authenticateBearer(req) : null;
+    const deviceId = auth?.kind === "device" ? auth.deviceId : null;
+    this.sse.add(
+      outgoingRes,
+      `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION })}\n\n`,
+      parsedCursor,
+      deviceId,
+    );
   }
 
   private async serveStatic(
@@ -5309,6 +5707,7 @@ export class AncillaServer {
         turnStartedAt: null,
         turnHost: null,
         pendingApprovals: new Set(),
+        pendingApprovalDetails: new Map(),
         pendingInputs: new Set(),
         lastTerminal: null,
         lastError: null,
@@ -5323,6 +5722,22 @@ export class AncillaServer {
       this.live.set(sessionIdentifier, liveSessionState);
     }
     return liveSessionState;
+  }
+
+  private listSessionApprovalDetails(): SessionApprovalView[] {
+    const out: SessionApprovalView[] = [];
+    for (const [sessionId, liveState] of this.live) {
+      for (const [approvalId, params] of liveState.pendingApprovalDetails) {
+        const requirementId = params["currentRequirementId"] ?? params["requirementId"] ?? null;
+        out.push({
+          sessionId,
+          approvalId,
+          requirementId,
+          params,
+        });
+      }
+    }
+    return out;
   }
 
   private liveView(sessionIdentifier: string): LiveView | null {
@@ -8124,6 +8539,7 @@ export class AncillaServer {
         activeLive.turnStartedAt = null;
         activeLive.turnHost = null;
         activeLive.pendingApprovals.clear();
+        activeLive.pendingApprovalDetails.clear();
         activeLive.pendingInputs.clear();
         activeLive.lastTerminal = "failed";
         activeLive.lastError = terminationReason;
@@ -8760,6 +9176,7 @@ export class AncillaServer {
           !this.isResearchSession(sessionIdentifier)
         ) {
           liveSession.pendingApprovals.add(pendingApprovalId);
+          liveSession.pendingApprovalDetails.set(pendingApprovalId, { ...payload });
           hasStateChanged = true;
           this.wake(sessionIdentifier);
         }
@@ -8770,6 +9187,7 @@ export class AncillaServer {
         const resolvedApprovalId = str(payload["approvalId"]);
         if (resolvedApprovalId) {
           this.authorizationHub?.cancel(`muse_${resolvedApprovalId}`);
+          liveSession.pendingApprovalDetails.delete(resolvedApprovalId);
         }
         hasStateChanged = resolvedApprovalId ? liveSession.pendingApprovals.delete(resolvedApprovalId) : false;
         break;
@@ -8809,6 +9227,7 @@ export class AncillaServer {
         liveSession.turnStartedAt = null;
         liveSession.turnHost = null;
         liveSession.pendingApprovals.clear();
+        liveSession.pendingApprovalDetails.clear();
         liveSession.pendingInputs.clear();
         this.sessionHosts.delete(sessionIdentifier);
         this.effortApplied.delete(sessionIdentifier);

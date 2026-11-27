@@ -31,16 +31,21 @@ export interface FakeMuse {
   env: Record<string, string>;
 }
 
-export async function writeFakeMuse(dir: string, options: { exitOnEof?: boolean } = {}): Promise<FakeMuse> {
+export async function writeFakeMuse(
+  dir: string,
+  options: { exitOnEof?: boolean; maxLifetimeMs?: number } = {},
+): Promise<FakeMuse> {
   await mkdir(dir, { recursive: true });
   const path = join(dir, "muse");
   const pidFile = join(dir, "muse.pid");
+  const maxMs = Math.max(1000, Math.floor(options.maxLifetimeMs ?? 120_000));
   const script = [
     `#!${process.execPath}`,
     `require("node:fs").writeFileSync(process.env.ANCILLA_FAKE_MUSE_PID, String(process.pid));`,
     `process.on("SIGTERM", () => {});`,
     options.exitOnEof ? `process.stdin.on("end", () => process.exit(0));` : ``,
     `process.stdin.resume();`,
+    `setTimeout(() => process.exit(0), ${maxMs});`,
     `setInterval(() => {}, 1000);`,
     ``,
   ].join("\n");

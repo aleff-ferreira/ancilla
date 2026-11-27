@@ -53,6 +53,14 @@ function parseIsoMs(raw: unknown, fallback: number): number {
   return fallback;
 }
 
+function clampPendingTimestamp(rawAt: number, now: number, wipeBefore: number): number {
+  let at = Math.min(rawAt, now);
+  if (wipeBefore > 0 && rawAt > now && now - (rawAt - now) <= wipeBefore) {
+    at = Math.min(at, wipeBefore);
+  }
+  return at;
+}
+
 function inferUserModelBlock(text: string): { blockKey: string; claimKey: string } | null {
   const lower = text.toLowerCase();
   if (/\b(?:short|concise|brief|terse|detailed|verbose|tone|language|portuguese|english|spanish|emoji)\b/.test(lower)) {
@@ -336,6 +344,7 @@ export class EventIngestor {
     let ingestedEvents = 0;
     let capturedMemories = 0;
     let scenesCreated = 0;
+    const wipeBefore = Number(this.store.getMeta("wipe_before") ?? 0);
     const recentByScope = new Map<string, { scope: Scope; eventIds: string[]; itemIds: string[]; texts: string[]; minAt: number; maxAt: number }>();
 
     const noteSceneMember = (scope: Scope, evId: string, itemIds: string[], text: string, at: number): void => {
@@ -360,7 +369,9 @@ export class EventIngestor {
     for (const u of utterances) {
       if (signal?.aborted) break;
       const uid = Number(u.id);
-      const at = Number(u.at ?? this.store.now());
+      const now = this.store.now();
+      const rawAt = Number(u.at ?? now);
+      const at = clampPendingTimestamp(Number.isFinite(rawAt) ? rawAt : now, now, wipeBefore);
       maxUttId = Math.max(maxUttId, uid);
       maxUttTs = Math.max(maxUttTs, at);
       const role = String(u.role) === "user" ? "user" : "assistant";
@@ -396,7 +407,9 @@ export class EventIngestor {
     for (const t of completedTasks) {
       if (signal?.aborted) break;
       const rid = Number(t.rid);
-      const at = Number(t.finished_at ?? t.updated_at ?? this.store.now());
+      const now = this.store.now();
+      const rawAt = Number(t.finished_at ?? t.updated_at ?? now);
+      const at = clampPendingTimestamp(Number.isFinite(rawAt) ? rawAt : now, now, wipeBefore);
       maxTaskRid = Math.max(maxTaskRid, rid);
       maxTaskTs = Math.max(maxTaskTs, at);
       const proj = String(t.project ?? "");
@@ -439,7 +452,8 @@ export class EventIngestor {
         for (const r of seRows) {
           if (signal?.aborted) break;
           const rid = Number(r.rid);
-          const at = parseIsoMs(r.at, this.store.now());
+          const now = this.store.now();
+          const at = clampPendingTimestamp(parseIsoMs(r.at, now), now, wipeBefore);
           maxSeRid = Math.max(maxSeRid, rid);
           maxSeTs = Math.max(maxSeTs, at);
           let parsed: Record<string, unknown> | null = null;
@@ -449,6 +463,7 @@ export class EventIngestor {
             parsed = null;
           }
           const item = (parsed?.["item"] as Record<string, unknown> | undefined) ?? null;
+          if (item?.["source"] === "companion-offline") continue;
           const kind = typeof item?.["kind"] === "string" ? item["kind"] : "";
           // Noise filter: ingest only settled user prompts and final assistant answers; exclude raw toolCall stdout!
           if (kind !== "userMessage" && kind !== "agentMessage") continue;
@@ -499,7 +514,8 @@ export class EventIngestor {
         for (const r of rrRows) {
           if (signal?.aborted) break;
           const rid = Number(r.rid);
-          const at = parseIsoMs(r.ended_at, this.store.now());
+          const now = this.store.now();
+          const at = clampPendingTimestamp(parseIsoMs(r.ended_at, now), now, wipeBefore);
           maxRrRid = Math.max(maxRrRid, rid);
           maxRrTs = Math.max(maxRrTs, at);
           const summary = `Research completed ("${String(r.question ?? "").slice(0, 120)}"): ${String(r.report ?? "").slice(0, 320)}`;

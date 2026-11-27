@@ -650,6 +650,74 @@ ALTER TABLE task_steps DROP COLUMN depends_on;
 ALTER TABLE task_steps DROP COLUMN step_kind;
 `,
   },
+  {
+    version: 10,
+    name: "companion devices and bidirectional sync",
+    up: `
+CREATE TABLE paired_devices (
+  device_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  public_key TEXT,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  sync_cursor INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX paired_devices_active ON paired_devices (revoked_at, last_seen_at DESC);
+
+CREATE TABLE utterance_sync (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  utterance_id INTEGER UNIQUE REFERENCES utterances (id) ON DELETE SET NULL,
+  original_utterance_id INTEGER NOT NULL,
+  conversation_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  client_turn_id TEXT,
+  device_id TEXT REFERENCES paired_devices (device_id) ON DELETE SET NULL,
+  server_seq INTEGER NOT NULL UNIQUE,
+  origin_at INTEGER,
+  deleted_at INTEGER
+);
+CREATE UNIQUE INDEX utterance_sync_client_dedup
+  ON utterance_sync (device_id, client_turn_id, role)
+  WHERE client_turn_id IS NOT NULL AND device_id IS NOT NULL;
+CREATE INDEX utterance_sync_seq ON utterance_sync (server_seq ASC);
+CREATE INDEX utterance_sync_conv ON utterance_sync (conversation_id, server_seq ASC);
+
+CREATE TABLE companion_sync_log (
+  server_seq INTEGER PRIMARY KEY,
+  entity_kind TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE INDEX companion_sync_log_entity ON companion_sync_log (entity_kind, entity_id, server_seq DESC);
+
+INSERT INTO utterance_sync (
+  utterance_id, original_utterance_id, conversation_id, role, client_turn_id, device_id, server_seq, origin_at, deleted_at
+)
+SELECT id, id, conversation_id, role, NULL, NULL, id, at, NULL
+FROM utterances
+ORDER BY id ASC;
+
+INSERT INTO assistant_meta (key, value)
+VALUES ('companion_seq', CAST(COALESCE((SELECT MAX(server_seq) FROM utterance_sync), 0) AS TEXT))
+ON CONFLICT(key) DO UPDATE SET
+  value = CAST(MAX(CAST(assistant_meta.value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT);
+`,
+    down: `
+DROP INDEX IF EXISTS companion_sync_log_entity;
+DROP TABLE IF EXISTS companion_sync_log;
+DROP INDEX IF EXISTS utterance_sync_conv;
+DROP INDEX IF EXISTS utterance_sync_seq;
+DROP INDEX IF EXISTS utterance_sync_client_dedup;
+DROP TABLE IF EXISTS utterance_sync;
+DROP INDEX IF EXISTS paired_devices_active;
+DROP TABLE IF EXISTS paired_devices;
+DELETE FROM assistant_meta WHERE key IN ('companion_seq', 'companion_tombstone_key');
+`,
+  },
 ];
 
 /** The full text index. Kept apart from the migrations because it is built by hand, and rebuilt when it cannot be trusted. */

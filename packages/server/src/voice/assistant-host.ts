@@ -90,6 +90,8 @@ export interface AssistantVoiceHostDeps {
   liveState?: () => { activeModel?: string | null; recentSwitch?: string | null };
   /** Known model identifiers available to the user for phonetic grounding. */
   knownModels?: () => readonly string[];
+  /** Optional notification emitted after an utterance is committed to `utterances` + `utterance_sync`. */
+  onUtteranceRecorded?: (ev: { conversationId: string; turn: number; role: "user" | "assistant"; serverSeq: number }) => void;
   log: (line: string) => void;
 }
 
@@ -366,7 +368,15 @@ export class AssistantVoiceHost implements VoiceHost {
 
   record(entry: TranscriptEntry): void {
     try {
-      this.deps.conversations.append(this.deps.conversationId, entry);
+      const appended = this.deps.conversations.append(this.deps.conversationId, entry);
+      if (appended) {
+        this.deps.onUtteranceRecorded?.({
+          conversationId: this.deps.conversationId,
+          turn: entry.turn,
+          role: entry.role,
+          serverSeq: appended.serverSeq,
+        });
+      }
     } catch (error) {
       this.deps.log(`voice: a line of the conversation could not be kept: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -503,6 +513,10 @@ export class AssistantVoiceHost implements VoiceHost {
       if (guess !== "unknown") this.userLang = guess;
     }
     return messages;
+  }
+
+  maxTurn(thread: string | null): number {
+    return this.deps.conversations.maxTurn(thread ?? this.deps.conversationId);
   }
 
   /**

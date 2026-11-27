@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { AuthorizationHub } from "../assistant/launcher.js";
+import { parseUserAuthorizationIntent, type AuthorizationHub, type PendingAuthorizationView } from "../assistant/launcher.js";
 import type { AssistantService } from "../assistant/service.js";
+import { NotFoundError, ValidationError } from "../assistant/store.js";
 import { makeBrain, makeBrowseBrain, type BrainContext, type BrainFactoryDeps, type ChosenBrain, type MuseExecRunner, type ResolvedApiAccount } from "./brains.js";
-import type { BrainProvider, BrainRequest } from "./brain.js";
+import type { BrainProvider, BrainRequest, ChatMessage, ToolCall } from "./brain.js";
 import type { MuseBrainHost, MuseThreadBrain } from "./muse-brain.js";
 import { AssistantVoiceHost, TaskHub } from "./assistant-host.js";
 import type { VoiceConnectors } from "./tools.js";
@@ -17,11 +18,14 @@ import { createRemoteEngines, createSherpaEngines, httpSpeechVoices, inspectPack
 import { InstallError, PackInstaller, type InstallerDeps, type PackJob } from "./installer.js";
 import { supertonicVoices } from "./engines/tts.js";
 import { summarize, type Summary } from "./metrics.js";
+import { buildSystemPrompt } from "./prompt.js";
 import type { ClientMessage, ServerMessage, TurnMetrics } from "./protocol.js";
 import { serialize } from "./protocol.js";
 import { systemScheduler, type Scheduler } from "./scheduler.js";
 import { VoiceSession } from "./session.js";
-import { primeBrain, talkerPrefix } from "./talker.js";
+import { isTalkerBrain, primeBrain, talkerPrefix } from "./talker.js";
+import { guessLanguage, hasCodeSwitch } from "./text.js";
+import { selectToolsForTurn } from "./tool-router.js";
 import { S2sVoiceTransport, type S2sTransportOptions } from "./s2s-transport.js";
 import { VoiceSettingsStore, type BrainSetting, type VoiceSettings, type VoiceSettingsView } from "./settings.js";
 
@@ -110,6 +114,24 @@ export interface VoiceServiceDeps {
   idleUnloadMs?: number;
   /** For tests: what the installer is given instead of its defaults. */
   installer?: Partial<InstallerDeps>;
+  /** Emits an event whenever an utterance is recorded into `utterances` + `utterance_sync`. */
+  onUtteranceRecorded?: (ev: { conversationId: string; turn: number; role: "user" | "assistant"; serverSeq: number }) => void;
+}
+
+export interface VoiceAttachAuthContext {
+  authenticatedDeviceId?: string | null;
+}
+
+export interface ConnectedTurnResult {
+  ok: true;
+  conversationId: string;
+  turn: number;
+  userUtterance: { id: number; turn: number; text: string; serverSeq: number } | null;
+  assistantUtterance: { id: number; turn: number; text: string; serverSeq: number } | null;
+  serverSeq: number;
+  toolsRan: string[];
+  pendingApprovals: PendingAuthorizationView[];
+  deduplicated: boolean;
 }
 
 export interface VoiceStatus {
@@ -128,6 +150,7 @@ export interface VoiceStatus {
 interface ActiveCall {
   id: string;
   conversation: string;
+  deviceId: string | null;
   since: number;
   session: VoiceSession;
   socket: CallSocket;
@@ -148,12 +171,22 @@ export class VoiceService {
   private loading: Promise<VoiceEngineSet> | null = null;
   private stale = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private active: ActiveCall | null = null;
+  private readonly calls = new Map<string, ActiveCall>();
+  private attachLock: Promise<void> = Promise.resolve();
+  private readonly inFlightConnectedTurns = new Map<string, Promise<ConnectedTurnResult>>();
   private closed = false;
   private readonly recent: TurnMetrics[] = [];
   private readonly callConversations = new Map<string, string>();
   private readonly scheduler: Scheduler;
   readonly installer: PackInstaller;
+
+  private get active(): ActiveCall | null {
+    let latest: ActiveCall | null = null;
+    for (const c of this.calls.values()) {
+      if (!c.ended) latest = c;
+    }
+    return latest;
+  }
 
   constructor(private readonly deps: VoiceServiceDeps) {
     this.settings = new VoiceSettingsStore(deps.dataDir === ":memory:" ? null : deps.dataDir, (line) => deps.log(line), deps.masterKey);
@@ -436,16 +469,17 @@ export class VoiceService {
 
   /** Syncs an external model switch on the underlying Muse session into any open voice call bound to that session. */
   onMuseSessionModelChanged(sessionId: string, modelId: string | null): void {
-    const active = this.active;
-    if (!active || active.ended) return;
-    const thread = active.getThread();
-    if (!thread || thread.currentSessionId !== sessionId) return;
-    if (modelId !== null) thread.syncExternalModel(sessionId, modelId);
-    else thread.switchModel(null);
-    try {
-      active.socket.sendText(serialize({ type: "model", label: active.getBrainLabel() }));
-    } catch {
-      /* socket may have closed */
+    for (const active of this.calls.values()) {
+      if (active.ended) continue;
+      const thread = active.getThread();
+      if (!thread || thread.currentSessionId !== sessionId) continue;
+      if (modelId !== null) thread.syncExternalModel(sessionId, modelId);
+      else thread.switchModel(null);
+      try {
+        active.socket.sendText(serialize({ type: "model", label: active.getBrainLabel() }));
+      } catch {
+        /* socket may have closed */
+      }
     }
   }
 
@@ -530,13 +564,52 @@ export class VoiceService {
   // -------------------------------------------------------------------------------------------------------------------
   // A call
 
-  /** Opens a call on `socket`. Another call that is open is ended: a person has one voice, and a reloaded page is the same person. */
-  async attach(socket: CallSocket, hello: HelloMessage): Promise<CallHandle> {
-    if (this.closed) throw new VoiceUnavailableError("Ancilla is shutting down.", 503);
-    const assistant = this.deps.assistant(true);
-    if (!assistant) throw new VoiceUnavailableError("The assistant's memory could not be opened, so the voice cannot start.", 503);
-    if (this.active) await this.endCall(this.active, "another window took the call over");
-    const set = await this.ensureEngines();
+  private async withAttachLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.attachLock;
+    let release!: () => void;
+    this.attachLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** Opens a call on `socket`. `handoff: "transfer"` (default) ends existing calls; `"coexist"` keeps other devices' calls open. */
+  async attach(socket: CallSocket, hello: HelloMessage, authContext?: VoiceAttachAuthContext): Promise<CallHandle> {
+    return await this.withAttachLock(async () => {
+      if (this.closed) throw new VoiceUnavailableError("Ancilla is shutting down.", 503);
+      const assistant = this.deps.assistant(true);
+      if (!assistant) throw new VoiceUnavailableError("The assistant's memory could not be opened, so the voice cannot start.", 503);
+      const authedDeviceId = authContext?.authenticatedDeviceId?.trim() || null;
+      const assertDeviceActive = (): void => {
+        if (authedDeviceId && assistant.store.schema().version >= 10) {
+          const devRow = assistant.store.get("SELECT revoked_at FROM paired_devices WHERE device_id = ?", [authedDeviceId]);
+          if (!devRow || (devRow.revoked_at !== null && devRow.revoked_at !== undefined)) {
+            throw new VoiceUnavailableError("This paired device has been revoked.", 401);
+          }
+        }
+      };
+      assertDeviceActive();
+      const handoff = hello.handoff ?? "transfer";
+      const deviceId = authedDeviceId ?? (hello.deviceId?.trim() || null);
+      const closeConflictingCalls = async (): Promise<void> => {
+        if (handoff === "transfer") {
+          await Promise.all([...this.calls.values()].map((c) => this.endCall(c, "another window took the call over")));
+        } else if (deviceId) {
+          await Promise.all(
+            [...this.calls.values()].filter((c) => c.deviceId === deviceId).map((c) => this.endCall(c, "device reconnected")),
+          );
+        }
+      };
+      await closeConflictingCalls();
+      const set = await this.ensureEngines();
+      if (this.closed) throw new VoiceUnavailableError("Ancilla is shutting down.", 503);
+      assertDeviceActive();
+      await closeConflictingCalls();
     const store = new ConversationStore(assistant.store);
     this.expire(store);
     const settings = this.settings.get();
@@ -633,6 +706,7 @@ export class VoiceService {
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: activeChosen.brain.label, recentSwitch: recentSwitchLabel }),
       knownModels: () => this.deps.museCatalogModels?.() ?? [],
+      ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
       log: (line) => this.deps.log(line),
     });
     // A model that keeps what it has read of a prompt reads the start of this call's prompt (the system text and the tools) now, while the person settles in.
@@ -765,6 +839,7 @@ export class VoiceService {
     const call: ActiveCall = {
       id,
       conversation,
+      deviceId,
       since: Date.now(),
       session,
       socket,
@@ -773,12 +848,16 @@ export class VoiceService {
       getBrainLabel: () => activeChosen.brain.label,
     };
     opened = call;
-    this.active = call;
+    this.calls.set(id, call);
     try {
       await session.start({ ...hello, mode: hello.mode, thread: conversation });
     } catch (error) {
       await this.endCall(call, "the call could not start");
       throw error;
+    }
+    if (call.ended) {
+      assertDeviceActive();
+      throw new VoiceUnavailableError("This call was ended before starting.", 401);
     }
     if (activeChosen.problem) socket.sendText(serialize({ type: "notice", level: "warn", text: activeChosen.problem }));
     return {
@@ -787,11 +866,338 @@ export class VoiceService {
       onMessage: (message) => session.onMessage(message),
       close: (reason) => this.endCall(call, reason),
     };
+    });
+  }
+
+  async closeDeviceCalls(deviceId: string, reason = "device revoked"): Promise<void> {
+    const matching = [...this.calls.values()].filter((c) => c.deviceId === deviceId);
+    await Promise.all(matching.map((c) => this.endCall(c, reason)));
+  }
+
+  /**
+   * Executes a single connected turn in `conversationId` using the desktop's configured brain + tools
+   * (`propose_change`, `delegate_task`, `browse`, `use_connector`, `launch`, `inspect_project`, `recall`)
+   * without requiring local Sherpa ONNX speech engines.
+   */
+  async runConnectedTurn(input: {
+    conversationId: string;
+    text: string;
+    source?: "voice" | "text";
+    project?: string | null;
+    createIfMissing?: boolean;
+    clientTurnId?: string | null;
+    deviceId?: string | null;
+    title?: string | null;
+  }): Promise<ConnectedTurnResult> {
+    if (this.closed) throw new VoiceUnavailableError("Ancilla is shutting down.", 503);
+    const assistant = this.deps.assistant(true);
+    if (!assistant) throw new VoiceUnavailableError("The assistant's memory could not be opened.", 503);
+    const cleanText = input.text.trim();
+    if (!cleanText) throw new ValidationError("text", "text is required");
+
+    const clientTurnId = input.clientTurnId?.trim() || null;
+    const deviceId = input.deviceId?.trim() || null;
+
+    if (clientTurnId && deviceId) {
+      const flightKey = `${deviceId}\0${clientTurnId}`;
+      const existingFlight = this.inFlightConnectedTurns.get(flightKey);
+      if (existingFlight) {
+        const result = await existingFlight;
+        return { ...result, deduplicated: true };
+      }
+      const runPromise = this.executeConnectedTurn(assistant, input, cleanText, clientTurnId, deviceId);
+      this.inFlightConnectedTurns.set(flightKey, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        if (this.inFlightConnectedTurns.get(flightKey) === runPromise) {
+          this.inFlightConnectedTurns.delete(flightKey);
+        }
+      }
+    }
+
+    return await this.executeConnectedTurn(assistant, input, cleanText, clientTurnId, deviceId);
+  }
+
+  private async executeConnectedTurn(
+    assistant: AssistantService,
+    input: {
+      conversationId: string;
+      text: string;
+      source?: "voice" | "text";
+      project?: string | null;
+      createIfMissing?: boolean;
+      clientTurnId?: string | null;
+      deviceId?: string | null;
+      title?: string | null;
+    },
+    cleanText: string,
+    clientTurnId: string | null,
+    deviceId: string | null,
+  ): Promise<ConnectedTurnResult> {
+    const store = new ConversationStore(assistant.store);
+
+    let existingUserRow: Record<string, unknown> | undefined;
+    if (clientTurnId && deviceId && assistant.store.schema().version >= 10) {
+      const existingRows = assistant.store.all(
+        `SELECT us.utterance_id, us.server_seq, us.role, u.turn, u.text
+         FROM utterance_sync us
+         LEFT JOIN utterances u ON u.id = us.utterance_id
+         WHERE us.device_id = ? AND us.client_turn_id = ?
+         ORDER BY us.server_seq ASC`,
+        [deviceId, clientTurnId],
+      );
+      if (existingRows.length > 0) {
+        const userRow = existingRows.find((r) => String(r.role) === "user" && r.utterance_id);
+        const asstRow = existingRows.find((r) => String(r.role) === "assistant" && r.utterance_id);
+        if (asstRow) {
+          const maxSeq = Math.max(...existingRows.map((r) => Number(r.server_seq)));
+          const turnNum = Number(userRow?.turn ?? asstRow.turn ?? 0);
+          return {
+            ok: true,
+            conversationId: input.conversationId,
+            turn: turnNum,
+            userUtterance: userRow?.utterance_id
+              ? {
+                  id: Number(userRow.utterance_id),
+                  turn: Number(userRow.turn ?? turnNum),
+                  text: String(userRow.text ?? ""),
+                  serverSeq: Number(userRow.server_seq),
+                }
+              : null,
+            assistantUtterance: {
+              id: Number(asstRow.utterance_id),
+              turn: Number(asstRow.turn ?? turnNum),
+              text: String(asstRow.text ?? ""),
+              serverSeq: Number(asstRow.server_seq),
+            },
+            serverSeq: maxSeq,
+            toolsRan: [],
+            pendingApprovals: this.deps.authorizations?.list() ?? [],
+            deduplicated: true,
+          };
+        }
+        existingUserRow = userRow;
+      }
+    }
+
+    if (!store.exists(input.conversationId)) {
+      if (input.createIfMissing) {
+        store.createWithId(input.conversationId, input.project ?? null, input.title ?? "");
+      } else {
+        throw new NotFoundError("Conversation");
+      }
+    }
+
+    const conv = store.get(input.conversationId);
+    const settings = this.settings.get();
+    const effectiveProject =
+      input.project ??
+      conv?.project ??
+      settings.defaultProject ??
+      this.deps.lastProject?.() ??
+      this.deps.workspace?.projects()[0]?.cwd ??
+      this.fallbackProject(true);
+
+    const activeSettings = this.effectiveSettings(effectiveProject);
+    const chosen = makeBrain(
+      activeSettings,
+      {
+        project: effectiveProject,
+        name: assistant.store.getProfile().name,
+        museSession: store.museSession(input.conversationId),
+        rememberMuseSession: (sessionId) => store.setMuseSession(input.conversationId, sessionId),
+        workingMemoryCompactor: (sid, earlier) =>
+          assistant.workingMemory.compactChatHistory({
+            sessionId: sid,
+            project: effectiveProject ?? "",
+            providerId: activeSettings.brain.kind,
+            reason: "muse_48k_rotation",
+            droppedMessages: earlier,
+          }),
+      },
+      this.brainDeps(),
+    );
+
+    const host = new AssistantVoiceHost({
+      assistant,
+      conversations: store,
+      conversationId: input.conversationId,
+      settings: () => this.effectiveSettings(effectiveProject),
+      hub: this.hub,
+      project: () => effectiveProject,
+      harness: this.deps.harness ?? null,
+      ...(this.deps.browse ? { browse: this.deps.browse } : {}),
+      ...(this.deps.connectors ? { connectors: this.deps.connectors } : {}),
+      ...(this.deps.workspace ? { workspace: this.deps.workspace } : {}),
+      ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
+      liveState: () => ({ activeModel: chosen.brain.label, recentSwitch: null }),
+      knownModels: () => this.deps.museCatalogModels?.() ?? [],
+      ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
+      log: (line) => this.deps.log(line),
+    });
+
+    const source = input.source ?? "text";
+    let priorHistory = store.history(input.conversationId, 40);
+    if (existingUserRow && priorHistory.length > 0 && priorHistory[priorHistory.length - 1]?.role === "user") {
+      priorHistory = priorHistory.slice(0, -1);
+    }
+    const turn = existingUserRow ? Number(existingUserRow.turn) : store.maxTurn(input.conversationId) + 1;
+
+    let approvalOutcomeNote: string | null = null;
+    const pending = host.pendingApproval?.() ?? null;
+    if (pending && !pending.inFlightMuse && turn > pending.createdTurn && host.decideApproval) {
+      const intent = parseUserAuthorizationIntent(cleanText);
+      if (intent !== null) {
+        const res = await host.decideApproval(pending.id, intent === "allow");
+        approvalOutcomeNote = `[The user ${intent === "allow" ? "authorized" : "declined"} the pending request "${pending.title}". Outcome: ${res.message}]`;
+      }
+    }
+
+    const context = await host.context(cleanText, source);
+    const detected = guessLanguage(cleanText);
+    const replyLang = detected === "unknown" ? "en" : detected;
+    const prompt = buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
+      codeSwitched: hasCodeSwitch(cleanText),
+      liveState: host.liveState(),
+    });
+    const fullContext = [approvalOutcomeNote, context, prompt.context]
+      .filter((part): part is string => Boolean(part && part.trim() !== ""))
+      .join("\n\n");
+
+    const base: ChatMessage[] = [
+      { role: "system", content: prompt.system },
+      ...priorHistory,
+      { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${cleanText}` : cleanText, rawUserText: cleanText },
+    ];
+    const tools = selectToolsForTurn(cleanText, host.tools(), [], { talker: isTalkerBrain(chosen.brain.capabilities) });
+    const rounds: ChatMessage[] = [];
+    const toolsRan: string[] = [];
+    const abort = new AbortController();
+    let fullReply = "";
+    let failed = false;
+
+    for (let round = 1; round <= 6; round += 1) {
+      const calls: ToolCall[] = [];
+      let roundText = "";
+      for await (const event of chosen.brain.stream({
+        messages: [...base, ...rounds],
+        tools: round > 5 ? [] : tools,
+        signal: abort.signal,
+      })) {
+        if (event.type === "text") {
+          roundText += event.delta;
+        } else if (event.type === "tool") {
+          calls.push(event.call);
+        } else if (event.type === "error") {
+          failed = true;
+          if (!roundText && !fullReply) roundText = event.message;
+        }
+      }
+      fullReply += roundText;
+      if (failed || calls.length === 0) break;
+      rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
+      for (const call of calls) {
+        const result = await host.runTool(call, { turn, signal: abort.signal });
+        toolsRan.push(call.name);
+        if (result.narration && !fullReply.trim()) {
+          fullReply += `${result.narration} `;
+        }
+        rounds.push({
+          role: "tool",
+          toolCallId: call.id,
+          name: call.name,
+          content: result.text,
+          ...(result.narration ? { spokenNarration: result.narration } : {}),
+        });
+      }
+    }
+
+    const assistantText = fullReply.trim() || (chosen.problem ? chosen.problem : "");
+    if (failed && !assistantText) {
+      throw new VoiceUnavailableError("The assistant could not complete this turn.", 502);
+    }
+
+    const committed = assistant.store.write(() => {
+      const commitTurn = existingUserRow ? Number(existingUserRow.turn) : store.maxTurn(input.conversationId) + 1;
+      const committedUser = existingUserRow
+        ? {
+            id: Number(existingUserRow.utterance_id),
+            serverSeq: Number(existingUserRow.server_seq),
+            text: String(existingUserRow.text ?? cleanText),
+            newlyInserted: false,
+          }
+        : (() => {
+            const saved = store.append(
+              input.conversationId,
+              { turn: commitTurn, role: "user", source, text: cleanText, at: assistant.store.now() },
+              { clientTurnId, deviceId },
+            );
+            return saved
+              ? { id: saved.id, serverSeq: saved.serverSeq, text: cleanText, newlyInserted: true }
+              : null;
+          })();
+      const assistantSaved = assistantText
+        ? store.append(
+            input.conversationId,
+            { turn: commitTurn, role: "assistant", source, text: assistantText, at: assistant.store.now() },
+            { clientTurnId, deviceId },
+          )
+        : null;
+      return { commitTurn, committedUser, assistantSaved };
+    });
+
+    if (committed.committedUser?.newlyInserted) {
+      this.deps.onUtteranceRecorded?.({
+        conversationId: input.conversationId,
+        turn: committed.commitTurn,
+        role: "user",
+        serverSeq: committed.committedUser.serverSeq,
+      });
+    }
+    if (committed.assistantSaved) {
+      this.deps.onUtteranceRecorded?.({
+        conversationId: input.conversationId,
+        turn: committed.commitTurn,
+        role: "assistant",
+        serverSeq: committed.assistantSaved.serverSeq,
+      });
+    }
+
+    const headSeq = Number(assistant.store.getMeta("companion_seq") ?? 0);
+    const serverSeq = Math.max(headSeq, committed.assistantSaved?.serverSeq ?? 0, committed.committedUser?.serverSeq ?? 0);
+
+    return {
+      ok: true,
+      conversationId: input.conversationId,
+      turn: committed.commitTurn,
+      userUtterance: committed.committedUser
+        ? {
+            id: committed.committedUser.id,
+            turn: committed.commitTurn,
+            text: committed.committedUser.text,
+            serverSeq: committed.committedUser.serverSeq,
+          }
+        : null,
+      assistantUtterance: committed.assistantSaved
+        ? {
+            id: committed.assistantSaved.id,
+            turn: committed.commitTurn,
+            text: assistantText,
+            serverSeq: committed.assistantSaved.serverSeq,
+          }
+        : null,
+      serverSeq,
+      toolsRan,
+      pendingApprovals: this.deps.authorizations?.list() ?? [],
+      deduplicated: false,
+    };
   }
 
   private async endCall(call: ActiveCall, reason: string): Promise<void> {
     if (call.ended) return;
     call.ended = true;
+    this.calls.delete(call.id);
     try {
       await call.session.close(reason);
     } catch (error) {
@@ -802,9 +1208,8 @@ export class VoiceService {
     } catch {
       /* the socket may be gone already */
     }
-    if (this.active === call) {
-      this.active = null;
-      if (!this.closed) this.scheduleUnload();
+    if (this.calls.size === 0 && !this.closed) {
+      this.scheduleUnload();
     }
   }
 
@@ -822,11 +1227,11 @@ export class VoiceService {
     return new S2sVoiceTransport(opts);
   }
 
-  /** Ends the open call and lets go of the models. */
+  /** Ends all open calls and lets go of the models. */
   async close(): Promise<void> {
     this.closed = true;
     this.cancelIdle();
-    if (this.active) await this.endCall(this.active, "Ancilla is shutting down");
+    await Promise.all([...this.calls.values()].map((c) => this.endCall(c, "Ancilla is shutting down")));
     const set = this.engines;
     this.engines = null;
     if (set) await set.dispose().catch(() => undefined);

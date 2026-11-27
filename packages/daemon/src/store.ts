@@ -1639,6 +1639,50 @@ export class AncillaStore {
     });
   }
 
+  listSessionEventsAfter(
+    afterRowid: number,
+    limit = 500,
+  ): Array<StoredJournalEvent & { sessionId: string; rowid: number }> {
+    const clampedAfter = Math.max(0, Math.floor(afterRowid));
+    const clampedLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT e.rowid AS rowid, e.session_id, e.seq, e.method, e.params, e.at
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE e.rowid > ? AND s.origin != 'research-worker'
+         ORDER BY e.rowid ASC
+         LIMIT ?`,
+      )
+      .all(clampedAfter, clampedLimit) as Row[];
+    return rows.map((row) => {
+      let params: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(String(row["params"]));
+        if (typeof parsed === "object" && parsed !== null) {
+          params = parsed as Record<string, unknown>;
+        }
+      } catch {
+        /* malformed event payload falls back to empty object */
+      }
+      return {
+        rowid: Number(row["rowid"]),
+        sessionId: String(row["session_id"]),
+        seq: Number(row["seq"]),
+        method: String(row["method"]),
+        params,
+        at: String(row["at"]),
+      };
+    });
+  }
+
+  listDeletedSessionIds(): string[] {
+    const rows = this.db
+      .prepare(`SELECT session_id FROM deleted_sessions ORDER BY deleted_at ASC`)
+      .all() as Row[];
+    return rows.map((row) => String(row["session_id"]));
+  }
+
   sessionJournal(): SessionJournal {
     return {
       append: (sessionId, method, params, at) => this.appendSessionEvent(sessionId, method, params, at),

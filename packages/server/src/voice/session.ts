@@ -301,6 +301,7 @@ export class VoiceSession {
   private replyCounter = 0;
   private utteranceCounter = 0;
   private turnCounter = 0;
+  private thread: string | null = null;
   private history: ChatMessage[] = [];
   private readonly recentToolNames = new Set<string>();
   private readonly talkerTurn = new TalkerTurn();
@@ -381,6 +382,11 @@ export class VoiceSession {
     return isPureStop(text) && this.deps.scheduler.now() - this.stopInterruptAt < 8000;
   }
 
+  private syncTurnCounterFloor(): void {
+    const existing = this.deps.host.maxTurn?.(this.thread) ?? 0;
+    if (existing > this.turnCounter) this.turnCounter = existing;
+  }
+
   private syncExpectAnswer(): void {
     this.taker.setExpectAnswer(this.assistantAskedQuestion || Boolean(this.deps.host.pendingApproval?.()));
   }
@@ -437,7 +443,10 @@ export class VoiceSession {
     } catch (error) {
       this.deps.log(`the voice engines could not be warmed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    if (this.closed) return;
+    this.thread = hello.thread;
     this.history = host.history(hello.thread);
+    this.syncTurnCounterFloor();
     const lastHist = this.history[this.history.length - 1];
     this.updateQuestionState(lastHist && lastHist.role === "assistant" ? lastHist.content : "");
     this.unsubscribe = host.subscribe((event) => this.onHostEvent(event));
@@ -910,6 +919,8 @@ export class VoiceSession {
       held.cancel?.();
       held.cancel = null;
       held.paused = true;
+    } else if (!this.pendingMerge) {
+      this.syncTurnCounterFloor();
     }
     const r = this.reply;
     const awaitingInFlightMuse = this.deps.host.pendingApproval?.()?.inFlightMuse === true;
@@ -1237,6 +1248,7 @@ export class VoiceSession {
       this.interruptReply("push to talk");
       this.cancelPendingReply();
       this.disposeStream();
+      if (!this.pendingMerge && !this.held) this.syncTurnCounterFloor();
       await this.openStream(this.ring.total);
       this.send({ type: "state", state: "listening" });
       return;
@@ -1338,6 +1350,7 @@ export class VoiceSession {
       const last = this.history[this.history.length - 1];
       if (last && last.role === "user") this.history.pop();
     } else {
+      this.syncTurnCounterFloor();
       turn = ++this.turnCounter;
       this.lastMergedTurn = { turn: 0, count: 0 };
     }
@@ -1968,6 +1981,7 @@ export class VoiceSession {
 
   /** Says something that no model was asked for: a task's news, or that a turn could not be made out. */
   private sayDirect(text: string, remember: boolean): void {
+    this.syncTurnCounterFloor();
     const reply = this.newReply(this.turnCounter, null, "event", null);
     this.reply = reply;
     reply.full = text;

@@ -95,25 +95,52 @@ export async function serverWithStuckHost() {
   const dir = await mkdtemp(join(tmpdir(), "ancilla-cli-shutdown-"));
   const muse = await writeFakeMuse(join(dir, "bin"));
   const run = startCli(["--port", "0", "--data-dir", join(dir, "data"), "--muse", muse.path], muse.env);
-  const base = await run.ready;
-  const request = fetch(`${base}/api/sessions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd: dir }) }).then(
-    (response) => response.status,
-    () => -1,
-  );
-  await until(async () => {
-    try {
-      return (await readFile(muse.pidFile, "utf8")).trim() !== "";
-    } catch {
-      return false;
+  let pid: number | undefined;
+  const onProcessExit = () => {
+    if (pid !== undefined) killQuietly(pid);
+    if (run.child.exitCode === null && run.child.signalCode === null) {
+      try { run.child.kill("SIGKILL"); } catch { /* ignore */ }
     }
-  }, "the stuck host to start");
-  const pid = Number((await readFile(muse.pidFile, "utf8")).trim());
+  };
+  process.once("exit", onProcessExit);
   const cleanup = async () => {
-    killQuietly(pid);
-    if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
+    process.off("exit", onProcessExit);
+    if (pid !== undefined) {
+      killQuietly(pid);
+    } else {
+      try {
+        const rawPid = Number((await readFile(muse.pidFile, "utf8")).trim());
+        if (Number.isFinite(rawPid) && rawPid > 0) killQuietly(rawPid);
+      } catch {
+        /* muse did not write pid file */
+      }
+    }
+    if (run.child.exitCode === null && run.child.signalCode === null) {
+      run.child.kill("SIGKILL");
+      await exitedWithin(run, 2_000);
+    }
     await rm(dir, { recursive: true, force: true });
   };
-  return { run, pid, request, cleanup };
+
+  try {
+    const base = await run.ready;
+    const request = fetch(`${base}/api/sessions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd: dir }) }).then(
+      (response) => response.status,
+      () => -1,
+    );
+    await until(async () => {
+      try {
+        return (await readFile(muse.pidFile, "utf8")).trim() !== "";
+      } catch {
+        return false;
+      }
+    }, "the stuck host to start");
+    pid = Number((await readFile(muse.pidFile, "utf8")).trim());
+    return { run, pid, request, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 /** How a research run stands in the store once the server is gone: its row's status and the type of its last event. */
@@ -143,47 +170,75 @@ export async function serverWithPendingCommand(options: { args?: string[] } & St
   store.close();
   const muse = await writeFakeMuse(join(dir, "bin"));
   const run = startCli(["--port", "0", "--data-dir", dataDir, "--muse", muse.path, ...(options.args ?? [])], { ...muse.env, SHELL: "/bin/sh" }, options);
-  const base = await run.ready;
-  const started = await fetch(`${base}/api/research`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ commandId: "cmd-signal", sessionId: "s1", question: "What does a hangup do?" }),
-  });
-  const startedBody = await started.text();
-  assert.equal(started.status, 200, `the research run did not start: ${startedBody}`);
-  const runId = (JSON.parse(startedBody) as { run: { runId: string } }).run.runId;
-  await until(async () => {
-    const shown = (await (await fetch(`${base}/api/research/${runId}`)).json()) as { run: { status: string } };
-    return shown.run.status === "running";
-  }, "the research run to be running");
   const pidFile = join(dir, "command.pid");
-  // The answer comes after the stop, as a result or as a refused connection; either way nothing here waits for it.
-  void fetch(`${base}/api/sessions/s1/shell-proxy`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ command: `echo $$ > "${pidFile}"; exec sleep 60` }),
-  }).then(
-    (response) => response.status,
-    () => -1,
-  );
-  await until(async () => {
-    try {
-      return (await readFile(pidFile, "utf8")).trim() !== "";
-    } catch {
-      return false;
+  let pid: number | undefined;
+  const onProcessExit = () => {
+    if (pid !== undefined) killQuietly(pid);
+    if (run.child.exitCode === null && run.child.signalCode === null) {
+      try { run.child.kill("SIGKILL"); } catch { /* ignore */ }
     }
-  }, "the command to start");
-  const pid = Number((await readFile(pidFile, "utf8")).trim());
+  };
+  process.once("exit", onProcessExit);
   const cleanup = async () => {
-    killQuietly(pid);
+    process.off("exit", onProcessExit);
+    if (pid !== undefined) {
+      killQuietly(pid);
+    } else {
+      try {
+        const rawCmdPid = Number((await readFile(pidFile, "utf8")).trim());
+        if (Number.isFinite(rawCmdPid) && rawCmdPid > 0) killQuietly(rawCmdPid);
+      } catch {
+        /* command did not write pid file */
+      }
+    }
     // The `muse exec` the run started, should the close have left it; the pid file holds the last muse started.
     try {
-      killQuietly(Number((await readFile(muse.pidFile, "utf8")).trim()));
+      const rawMusePid = Number((await readFile(muse.pidFile, "utf8")).trim());
+      if (Number.isFinite(rawMusePid) && rawMusePid > 0) killQuietly(rawMusePid);
     } catch {
       /* no muse was started */
     }
-    if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
+    if (run.child.exitCode === null && run.child.signalCode === null) {
+      run.child.kill("SIGKILL");
+      await exitedWithin(run, 2_000);
+    }
     await rm(dir, { recursive: true, force: true });
   };
-  return { run, pid, dataDir, cleanup, researchRow: () => researchRowAfterExit(dataDir, runId) };
+
+  try {
+    const base = await run.ready;
+    const started = await fetch(`${base}/api/research`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ commandId: "cmd-signal", sessionId: "s1", question: "What does a hangup do?" }),
+    });
+    const startedBody = await started.text();
+    assert.equal(started.status, 200, `the research run did not start: ${startedBody}`);
+    const runId = (JSON.parse(startedBody) as { run: { runId: string } }).run.runId;
+    await until(async () => {
+      const shown = (await (await fetch(`${base}/api/research/${runId}`)).json()) as { run: { status: string } };
+      return shown.run.status === "running";
+    }, "the research run to be running");
+    // The answer comes after the stop, as a result or as a refused connection; either way nothing here waits for it.
+    void fetch(`${base}/api/sessions/s1/shell-proxy`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command: `echo $$ > "${pidFile}"; exec sleep 60` }),
+    }).then(
+      (response) => response.status,
+      () => -1,
+    );
+    await until(async () => {
+      try {
+        return (await readFile(pidFile, "utf8")).trim() !== "";
+      } catch {
+        return false;
+      }
+    }, "the command to start");
+    pid = Number((await readFile(pidFile, "utf8")).trim());
+    return { run, pid, dataDir, cleanup, researchRow: () => researchRowAfterExit(dataDir, runId) };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }

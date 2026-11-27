@@ -72,6 +72,7 @@ export interface SseStats {
 
 interface Client {
   res: SseResponse;
+  deviceId: string | null;
   /** When a write was refused and nothing has drained since, or the last time its queue was seen to shrink; null while it keeps up. */
   stalledSince: number | null;
   lastPingAt: number;
@@ -118,8 +119,9 @@ export class SseBroadcaster {
   }
 
   /** Registers a response, sends its first frame, and replays any buffered events newer than `lastEventId`. */
-  add(res: SseResponse, hello: string, lastEventId?: number): void {
-    const client: Client = { res, stalledSince: null, lastPingAt: this.now(), handed: 0, flushed: 0 };
+  add(res: SseResponse, hello: string, lastEventId?: number, deviceId?: string | null): void {
+    const cleanDeviceId = typeof deviceId === "string" && deviceId.trim() ? deviceId.trim() : null;
+    const client: Client = { res, deviceId: cleanDeviceId, stalledSince: null, lastPingAt: this.now(), handed: 0, flushed: 0 };
     this.clients.add(client);
     if (this.clients.size === 1) {
       this.lastSweepAt = this.now();
@@ -224,6 +226,17 @@ export class SseBroadcaster {
         this.write(client, ping, Buffer.byteLength(ping));
       }
     }
+  }
+
+  /** Immediately drops and destroys every SSE stream belonging to a revoked companion device. */
+  closeDevice(deviceId: string): number {
+    const target = deviceId.trim();
+    if (!target) return 0;
+    const matching = [...this.clients].filter((c) => c.deviceId === target);
+    for (const client of matching) {
+      this.drop(client);
+    }
+    return matching.length;
   }
 
   /** Stops sweeping and forgets every client; the connections themselves are closed by the server. */

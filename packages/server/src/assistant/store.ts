@@ -74,7 +74,7 @@ export type Change =
 
 export interface CaptureInput {
   message: string;
-  ctx: Omit<ExtractContext, "now" | "lastCapturedText"> & { now?: number };
+  ctx: Omit<ExtractContext, "now" | "lastCapturedText"> & { now?: number; disallowTombstoneOverride?: boolean };
   /** One message, one key: a message read twice changes nothing the second time. */
   sourceKey?: string;
 }
@@ -276,6 +276,7 @@ export class MemoryStore {
   private depth = 0;
   private readonly statements = new Map<string, StatementSync>();
   private salt = "";
+  private companionKey = "";
 
   private constructor(path: string, db: DatabaseSync, options: StoreOptions) {
     this.path = path;
@@ -353,6 +354,7 @@ export class MemoryStore {
   private setUpMeta(): void {
     this.write(() => {
       this.run("INSERT OR IGNORE INTO assistant_meta (key, value) VALUES ('salt', ?)", [randomBytes(16).toString("hex")]);
+      this.run("INSERT OR IGNORE INTO assistant_meta (key, value) VALUES ('companion_tombstone_key', ?)", [randomBytes(16).toString("hex")]);
       this.run("INSERT OR IGNORE INTO assistant_meta (key, value) VALUES ('epoch', '0')");
       this.run("INSERT OR IGNORE INTO assistant_profile (id, json, updated_at) VALUES (?, ?, 0)", [ASSISTANT_ID, JSON.stringify(DEFAULT_PROFILE)]);
       if (!this.get("SELECT value FROM assistant_meta WHERE key = 'concurrent_default_v2'")) {
@@ -372,6 +374,7 @@ export class MemoryStore {
       }
     });
     this.salt = String(this.getMeta("salt"));
+    this.companionKey = String(this.getMeta("companion_tombstone_key") ?? "");
   }
 
   // ------------------------------------------------------------------------------------------------ plumbing
@@ -431,6 +434,29 @@ export class MemoryStore {
     this.run("INSERT INTO assistant_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value]);
   }
 
+  /** Allocates the next monotonic companion sync sequence number inside the active write transaction. */
+  nextCompanionSeq(): number {
+    return this.write(() => {
+      const current = Number(this.getMeta("companion_seq") ?? 0);
+      const next = (Number.isFinite(current) ? current : 0) + 1;
+      this.setMeta("companion_seq", String(next));
+      return next;
+    });
+  }
+
+  /** Records an opaque delta entry in `companion_sync_log` when schema >= 10 (stores zero memory words). */
+  recordSyncLog(entityKind: string, entityId: string, action: "upsert" | "delete", at = this.now()): number {
+    if (schemaVersion(this.db) < 10) return 0;
+    return this.write(() => {
+      const seq = this.nextCompanionSeq();
+      this.run(
+        "INSERT INTO companion_sync_log (server_seq, entity_kind, entity_id, action, at) VALUES (?, ?, ?, ?, ?)",
+        [seq, entityKind, entityId, action, at],
+      );
+      return seq;
+    });
+  }
+
   /** Moves every time something a cache could hold has changed. */
   private bump(): void {
     this.alwaysStamp += 1;
@@ -451,6 +477,11 @@ export class MemoryStore {
     return createHmac("sha256", this.salt).update(`${scopeKey(scope)}\u0000${digest(text)}`).digest("hex").slice(0, 32);
   }
 
+  /** Companion-sync tombstone digest keyed separately from `this.salt` so server salt never leaves the host. */
+  private companionFp(text: string, scope: Scope): string {
+    return createHmac("sha256", this.companionKey).update(`${scopeKey(scope)}\u0000${digest(text)}`).digest("hex").slice(0, 32);
+  }
+
   /** Salted source-turn fingerprint (`HMAC-SHA256(salt, "src\0" + sourceKey)`), preventing abstractive resurrection of deleted turns. */
   sourceFp(sourceKey: string): string {
     return createHmac("sha256", this.salt).update(`src\u0000${sourceKey}`).digest("hex").slice(0, 32);
@@ -462,6 +493,7 @@ export class MemoryStore {
       "INSERT INTO memory_tombstones (fingerprint, scope, created_at, reason) VALUES (?, 'source:', ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET created_at = excluded.created_at, reason = excluded.reason",
       [fingerprint, at, reason.slice(0, 80)],
     );
+    this.recordSyncLog("memory_tombstone", fingerprint, "upsert", at);
   }
 
   isSourceTombstoned(sourceKey: string): boolean {
@@ -665,6 +697,7 @@ export class MemoryStore {
       if ((current.capturePaused && !next.capturePaused) || (!current.enabled && next.enabled)) this.setMeta("capture_floor", String(now));
       // The day it was first switched on is where the shared history starts, and it stays when it is switched off and on.
       if (!current.enabled && next.enabled && this.getMeta("enabled_first_at") === null) this.setMeta("enabled_first_at", String(now));
+      this.recordSyncLog("profile", ASSISTANT_ID, "upsert", next.updatedAt);
       this.audit("profile", null, "user", Object.keys(patch).join(","));
       this.bump();
       return next;
@@ -685,6 +718,7 @@ export class MemoryStore {
       const now = this.now();
       const goal: Goal = { id: id("g"), text: input.text as string, priority: input.priority ?? 50, status: input.status ?? "active", createdAt: now, updatedAt: now };
       this.run("INSERT INTO assistant_goals (id, text, priority, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", [goal.id, goal.text, goal.priority, goal.status, now, now]);
+      this.recordSyncLog("goal", goal.id, "upsert", now);
       this.audit("goal.add", goal.id, "user");
       this.bump();
       return goal;
@@ -699,6 +733,7 @@ export class MemoryStore {
       const cur = toGoal(row);
       const next: Goal = { ...cur, ...(patch.text !== undefined ? { text: patch.text } : {}), ...(patch.priority !== undefined ? { priority: patch.priority } : {}), ...(patch.status !== undefined ? { status: patch.status } : {}), updatedAt: this.now() };
       this.run("UPDATE assistant_goals SET text = ?, priority = ?, status = ?, updated_at = ? WHERE id = ?", [next.text, next.priority, next.status, next.updatedAt, goalId]);
+      this.recordSyncLog("goal", goalId, "upsert", next.updatedAt);
       this.audit("goal.update", goalId, "user");
       this.bump();
       return next;
@@ -710,6 +745,7 @@ export class MemoryStore {
       const row = this.get("SELECT id FROM assistant_goals WHERE id = ?", [goalId]);
       if (!row) throw new NotFoundError("The goal");
       this.run("DELETE FROM assistant_goals WHERE id = ?", [goalId]);
+      this.recordSyncLog("goal", goalId, "delete", this.now());
       this.audit("goal.remove", goalId, "user");
       this.bump();
     });
@@ -763,6 +799,7 @@ export class MemoryStore {
     const current = this.getProfile();
     const next = normalizeProfile({ ...current, character: { ...current.character, avatar: { ...current.character.avatar, look } }, updatedAt: Math.max(now, current.updatedAt + 1) });
     this.run("UPDATE assistant_profile SET json = ?, updated_at = ? WHERE id = ?", [JSON.stringify(next), next.updatedAt, ASSISTANT_ID]);
+    this.recordSyncLog("profile", ASSISTANT_ID, "upsert", next.updatedAt);
   }
 
   createAvatar(raw: unknown, now = this.now()): AvatarPack {
@@ -973,6 +1010,7 @@ export class MemoryStore {
     if (item.status === "active" || item.status === "contested") {
       indexItemInGraph(this, item, item.observedAt);
     }
+    this.recordSyncLog("memory_item", item.id, "upsert", item.updatedAt);
   }
 
   private insertRevision(item: MemoryItem, sourceIds: string[], actor: MemoryRevision["actor"], reason: string): void {
@@ -1004,9 +1042,11 @@ export class MemoryStore {
   }
 
   private supersede(oldId: string, byId: string, at: number): void {
-    this.run("UPDATE memory_items SET status = 'superseded', superseded_by = ?, valid_to = COALESCE(valid_to, ?), pinned = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND status != 'deleted'", [byId, at, this.now(), oldId]);
+    const now = this.now();
+    this.run("UPDATE memory_items SET status = 'superseded', superseded_by = ?, valid_to = COALESCE(valid_to, ?), pinned = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND status != 'deleted'", [byId, at, now, oldId]);
     supersedeItemInGraph(this, oldId, byId, at);
     this.link(byId, oldId, "supersedes");
+    this.recordSyncLog("memory_item", oldId, "upsert", now);
     this.audit("supersede", oldId, "capture", `by ${byId}`);
   }
 
@@ -1071,13 +1111,16 @@ export class MemoryStore {
     return row && (row.status === "active" || row.status === "contested") ? String(row.text) : undefined;
   }
 
-  private tombstoneFor(c: Candidate, erasedHere: ReadonlySet<string>): boolean {
+  private tombstoneFor(c: Candidate, erasedHere: ReadonlySet<string>, disallowOverride = false): boolean {
     const fingerprint = this.fp(c.text, c.scope);
     const row = this.get("SELECT created_at FROM memory_tombstones WHERE fingerprint = ?", [fingerprint]);
-    if (!row) return false;
-    // The user saying it again after erasing it is the user's choice; the same words read again from before the erasure are not.
-    if (c.basis === "explicit" && c.source.trust === "user" && (erasedHere.has(fingerprint) || c.source.observedAt > Number(row.created_at))) return false;
-    return true;
+    if (row) {
+      if (disallowOverride && !erasedHere.has(fingerprint)) return true;
+      // The user saying it again after erasing it is the user's choice; the same words read again from before the erasure are not.
+      if (c.basis === "explicit" && c.source.trust === "user" && (erasedHere.has(fingerprint) || c.source.observedAt > Number(row.created_at))) return false;
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -1170,7 +1213,7 @@ export class MemoryStore {
         this.audit("suppress", null, "capture", `${c.rule}: secret (${secret})`);
         return { changes: [{ type: "suppressed", reason: `secret: ${secret}`, text: "" }], wrote: false };
       }
-      if (this.tombstoneFor(c, erasedHere)) return { changes: [{ type: "suppressed", reason: "tombstone", text: c.text }], wrote: false };
+      if (this.tombstoneFor(c, erasedHere, ctx.disallowTombstoneOverride === true)) return { changes: [{ type: "suppressed", reason: "tombstone", text: c.text }], wrote: false };
     }
     if (c.source.trust === "untrusted" || c.source.trust === "unverified") {
       // Words from a page, a tool or a file are data. At most they wait, unconfirmed, for the user; they never change what is believed.
@@ -1220,8 +1263,10 @@ export class MemoryStore {
         this.evidence(item.id, sourceId, 1);
         for (const old of resolution.supersedes) this.supersede(old, item.id, c.source.observedAt);
         for (const rival of resolution.contests) {
-          this.run("UPDATE memory_items SET status = 'contested', rev = rev + 1, updated_at = ? WHERE id = ? AND status = 'active'", [this.now(), rival]);
+          const rivalAt = this.now();
+          this.run("UPDATE memory_items SET status = 'contested', rev = rev + 1, updated_at = ? WHERE id = ? AND status = 'active'", [rivalAt, rival]);
           this.link(item.id, rival, "contests");
+          this.recordSyncLog("memory_item", rival, "upsert", rivalAt);
           this.audit("contest", rival, "capture", `with ${item.id}`);
         }
         this.audit("create", item.id, "capture", `${c.rule}: ${resolution.reason}`);
@@ -1262,10 +1307,13 @@ export class MemoryStore {
       const next: MemoryItem = { ...item, basis: "explicit", status: item.status === "pending" ? "active" : item.status, confidence: Math.max(item.confidence, c.confidence), rev: item.rev + 1, lastConfirmedAt: Math.max(item.lastConfirmedAt, c.source.observedAt), updatedAt: this.now() };
       this.run("UPDATE memory_items SET basis = ?, status = ?, confidence = ?, rev = ?, last_confirmed_at = ?, updated_at = ? WHERE id = ?", [next.basis, next.status, next.confidence, next.rev, next.lastConfirmedAt, next.updatedAt, targetId]);
       this.insertRevision(next, [sourceId], "capture", "stated by the user");
+      this.recordSyncLog("memory_item", targetId, "upsert", next.updatedAt);
       this.audit("promote", targetId, "capture", "inferred to explicit");
       return;
     }
-    this.run("UPDATE memory_items SET last_confirmed_at = MAX(last_confirmed_at, ?), updated_at = ? WHERE id = ?", [c.source.observedAt, this.now(), targetId]);
+    const corrAt = this.now();
+    this.run("UPDATE memory_items SET last_confirmed_at = MAX(last_confirmed_at, ?), updated_at = ? WHERE id = ?", [c.source.observedAt, corrAt, targetId]);
+    this.recordSyncLog("memory_item", targetId, "upsert", corrAt);
     this.audit("corroborate", targetId, "capture", c.rule);
   }
 
@@ -1304,7 +1352,10 @@ export class MemoryStore {
       const change = done.changes[0] as Change;
       if (change.type === "suppressed") throw new ConflictError(`Not saved: ${change.reason}`);
       const created = change.type === "created" ? change.id : change.type === "corroborated" ? change.id : change.type === "history" ? change.id : "";
-      if (input.pinned && created) this.run("UPDATE memory_items SET pinned = 1, rev = rev + 1 WHERE id = ? AND status = 'active'", [created]);
+      if (input.pinned && created) {
+        this.run("UPDATE memory_items SET pinned = 1, rev = rev + 1 WHERE id = ? AND status = 'active'", [created]);
+        this.recordSyncLog("memory_item", created, "upsert", this.now());
+      }
       this.bump();
       return { id: created, change };
     });
@@ -1362,6 +1413,7 @@ export class MemoryStore {
       } else {
         this.insertRevision(next, [], "user", "settings changed by the user");
       }
+      this.recordSyncLog("memory_item", itemId, "upsert", now);
       this.audit("edit", itemId, "user", Object.keys(patch).join(","));
       this.bump();
       return next;
@@ -1392,7 +1444,9 @@ export class MemoryStore {
       const row = this.itemRow(itemId);
       if (!row || row.status === "deleted") throw new NotFoundError("The memory");
       change(toItem(row));
-      this.run("UPDATE memory_items SET rev = rev + 1, updated_at = ? WHERE id = ?", [this.now(), itemId]);
+      const now = this.now();
+      this.run("UPDATE memory_items SET rev = rev + 1, updated_at = ? WHERE id = ?", [now, itemId]);
+      this.recordSyncLog("memory_item", itemId, "upsert", now);
       this.audit(action, itemId, "user");
       this.bump();
       return toItem(this.itemRow(itemId) as Row);
@@ -1412,6 +1466,7 @@ export class MemoryStore {
         if (other && other.status === "contested") this.supersede(rival, itemId, now);
       }
       this.run("DELETE FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [itemId, itemId]);
+      this.recordSyncLog("memory_item", itemId, "upsert", now);
       this.audit("settle", itemId, "user");
       this.bump();
       return toItem(this.itemRow(itemId) as Row);
@@ -1437,6 +1492,7 @@ export class MemoryStore {
       this.run("DELETE FROM memory_links WHERE from_id = ? AND kind = 'may-correct'", [itemId]);
       const approved = toItem(this.itemRow(itemId) as Row);
       indexItemInGraph(this, approved, now);
+      this.recordSyncLog("memory_item", itemId, "upsert", now);
       this.audit("approve", itemId, "user", replaces ? `replaces ${replaces}` : "");
       this.bump();
       return approved;
@@ -1480,10 +1536,15 @@ export class MemoryStore {
     const partners = this.all(`SELECT DISTINCT CASE WHEN from_id IN (${marks}) THEN to_id ELSE from_id END AS other FROM memory_links WHERE kind = 'contests' AND (from_id IN (${marks}) OR to_id IN (${marks}))`, [...list, ...list, ...list]).map((r) => String(r.other));
 
     if (opts.tombstone) {
+      const canSyncLog = schemaVersion(this.db) >= 10;
       for (const entries of said.values()) {
         for (const { text, scope } of entries) {
           const fingerprint = this.fp(text, scope);
           this.run("INSERT INTO memory_tombstones (fingerprint, scope, created_at, reason) VALUES (?, ?, ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET created_at = excluded.created_at, reason = excluded.reason", [fingerprint, scopeKey(scope), opts.at, opts.reason.slice(0, 80)]);
+          this.recordSyncLog("memory_tombstone", fingerprint, "upsert", opts.at);
+          if (canSyncLog && this.companionKey) {
+            this.recordSyncLog("companion_tombstone", this.companionFp(text, scope), "upsert", opts.at);
+          }
           erasedHere.add(fingerprint);
         }
       }
@@ -1502,6 +1563,9 @@ export class MemoryStore {
         }
         if (iref) {
           this.recordSourceTombstone(`utterance:${iref}`, opts.at, opts.reason);
+        }
+        if (sr.turn_id) {
+          this.recordSourceTombstone(`companion:${String(sr.turn_id)}`, opts.at, opts.reason);
         }
       }
     }
@@ -1704,6 +1768,8 @@ export class MemoryStore {
             this.run("DELETE FROM derived_artifacts WHERE kind = 'user_model_block' AND target_id = ?", [bk]);
           }
         }
+        const stillExists = this.get("SELECT 1 AS x FROM user_model_blocks WHERE block_key = ?", [bk]);
+        this.recordSyncLog("user_model_block", bk, stillExists ? "upsert" : "delete", this.now());
       }
 
       if (ver >= 9) {
@@ -1774,16 +1840,21 @@ export class MemoryStore {
       this.run("UPDATE memory_sources SET excerpt = ?, digest = ? WHERE id = ?", [redacted ? excerpt : `${ERASED} (shared with another memory)`, digest(redacted ? excerpt : ERASED), sourceId]);
     }
     for (const itemId of list) {
+      const delAt = this.now();
       this.run("DELETE FROM memory_summaries WHERE derived_from LIKE ?", [`%"${itemId}"%`]);
       this.run("DELETE FROM assistant_meta WHERE (key LIKE 'recent:%' OR key LIKE 'last:%') AND value LIKE ?", [`%${itemId}%`]);
-      this.run("UPDATE memory_items SET status = 'deleted', text = '', identifiers = '[]', digest = '', slot = NULL, pinned = 0, valid_from = NULL, valid_to = NULL, due_at = NULL, commitment = NULL, superseded_by = NULL, revalidate_after_ms = NULL, rev = rev + 1, updated_at = ? WHERE id = ?", [this.now(), itemId]);
+      this.run("UPDATE memory_items SET status = 'deleted', text = '', identifiers = '[]', digest = '', slot = NULL, pinned = 0, valid_from = NULL, valid_to = NULL, due_at = NULL, commitment = NULL, superseded_by = NULL, revalidate_after_ms = NULL, rev = rev + 1, updated_at = ? WHERE id = ?", [delAt, itemId]);
+      this.recordSyncLog("memory_item", itemId, "delete", delAt);
       this.audit("forget", itemId, opts.actor, opts.reason);
     }
     // A memory left disputing a rival that is gone is no longer in dispute.
     for (const other of partners) {
       if (all.has(other)) continue;
       const open = Number(this.get("SELECT COUNT(*) AS n FROM memory_links l JOIN memory_items i ON i.id = CASE WHEN l.from_id = ? THEN l.to_id ELSE l.from_id END WHERE l.kind = 'contests' AND (l.from_id = ? OR l.to_id = ?) AND i.status = 'contested'", [other, other, other])?.n ?? 0);
-      if (open === 0) this.run("UPDATE memory_items SET status = 'active', rev = rev + 1 WHERE id = ? AND status = 'contested'", [other]);
+      if (open === 0) {
+        this.run("UPDATE memory_items SET status = 'active', rev = rev + 1 WHERE id = ? AND status = 'contested'", [other]);
+        this.recordSyncLog("memory_item", other, "upsert", this.now());
+      }
     }
     // Pending corrections that pointed at an erased memory lose that option; one left with none is just a statement.
     if (this.fts) {
@@ -1835,7 +1906,16 @@ export class MemoryStore {
           this.run(`DELETE FROM ${table}`);
         }
       }
+      if (existingTables.has("companion_sync_log")) {
+        this.run("DELETE FROM companion_sync_log WHERE entity_kind IN ('memory_item', 'memory_tombstone', 'companion_tombstone', 'user_model_block')");
+      }
+      const nextCompanionKey = randomBytes(16).toString("hex");
+      this.setMeta("companion_tombstone_key", nextCompanionKey);
+      this.companionKey = nextCompanionKey;
       if (opts?.includeConversations) {
+        if (existingTables.has("utterance_sync")) this.run("DELETE FROM utterance_sync");
+        if (existingTables.has("companion_sync_log")) this.run("DELETE FROM companion_sync_log");
+        if (existingTables.has("paired_devices")) this.run("UPDATE paired_devices SET sync_cursor = 0");
         if (existingTables.has("utterances")) this.run("DELETE FROM utterances");
         if (existingTables.has("conversations")) this.run("DELETE FROM conversations");
       }
@@ -1850,6 +1930,9 @@ export class MemoryStore {
       }
       const now = this.now();
       this.setMeta("wipe_before", String(now));
+      if (opts?.includeConversations) {
+        this.setMeta("wipe_conversations_before", String(now));
+      }
       if (existingTables.has("ingest_cursors")) {
         const maxUtt = Number(this.get("SELECT COALESCE(MAX(id), 0) AS m FROM utterances")?.m ?? 0);
         const maxTask = Number(this.get("SELECT COALESCE(MAX(rowid), 0) AS m FROM tasks")?.m ?? 0);
@@ -2090,9 +2173,11 @@ export class MemoryStore {
         const others = items.slice(1);
         for (const other of others) this.run("INSERT OR IGNORE INTO memory_evidence (item_id, source_id, rev) SELECT ?, source_id, ? FROM memory_evidence WHERE item_id = ?", [keeper.id, keeper.rev, other.id]);
         const explicit = items.some((i) => i.basis === "explicit");
+        const keepAt = this.now();
         this.run("UPDATE memory_items SET last_confirmed_at = ?, basis = ?, pinned = ?, status = CASE WHEN status = 'pending' AND ? = 1 THEN 'active' ELSE status END, rev = rev + 1, updated_at = ? WHERE id = ?", [
-          Math.max(...items.map((i) => i.lastConfirmedAt)), explicit ? "explicit" : keeper.basis, items.some((i) => i.pinned) ? 1 : 0, explicit ? 1 : 0, this.now(), keeper.id,
+          Math.max(...items.map((i) => i.lastConfirmedAt)), explicit ? "explicit" : keeper.basis, items.some((i) => i.pinned) ? 1 : 0, explicit ? 1 : 0, keepAt, keeper.id,
         ]);
+        this.recordSyncLog("memory_item", keeper.id, "upsert", keepAt);
         this.erase(others.map((o) => o.id), { actor: "consolidation", reason: "the same memory twice", at: now, lineage: false, tombstone: false, keepSharedSources: true }, new Set());
         merged += others.length;
         this.audit("merge", keeper.id, "consolidation", `${others.length} copy(ies)`);

@@ -81,6 +81,8 @@ export interface VoiceHost {
   activeTasks?(): HostEvent[];
   /** The earlier turns of a thread, to go on from; empty when there are none. */
   history(thread: string | null): ChatMessage[];
+  /** The highest turn number already recorded on `thread`, or `0` when none exist. */
+  maxTurn?(thread: string | null): number;
   /**
    * What is worth saying as a call opens: work that finished, failed or waits on the person since they last talked. Null
    * when there is none, or when the person asked for nothing unprompted. It is said once, after a moment's quiet, and not at

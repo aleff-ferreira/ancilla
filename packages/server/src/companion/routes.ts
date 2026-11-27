@@ -1,0 +1,387 @@
+import type { AncillaStore, SessionRecord } from "@ancilla/daemon";
+import { commitCompanionTurns, pullCompanionSync, type SessionApprovalView } from "../assistant/companionSync.js";
+import type { AuthorizationHub } from "../assistant/launcher.js";
+import type { AssistantService } from "../assistant/service.js";
+import { NotFoundError, ValidationError } from "../assistant/store.js";
+import type { WriteCard } from "../connectors/gate.js";
+import { VoiceUnavailableError, type VoiceService } from "../voice/service.js";
+import type { CompanionDeviceStore } from "./store.js";
+import type { TunnelMode, TunnelSnapshot } from "./tunnel.js";
+
+export const COMPANION_PREFIX = "/api/companion";
+
+export function isCompanionPath(path: string): boolean {
+  return path === COMPANION_PREFIX || path.startsWith(`${COMPANION_PREFIX}/`);
+}
+
+export type CompanionAuthContext =
+  | { kind: "server" }
+  | { kind: "device"; deviceId: string }
+  | null;
+
+export interface CompanionConnectivityView {
+  lanUrls: string[];
+  tlsPort?: number;
+  certPinSha256?: string;
+  remoteUrl?: string;
+  tunnelStatus: TunnelSnapshot["tunnelStatus"];
+  tunnelMode?: TunnelMode;
+}
+
+export interface CompanionRouteHost {
+  auth: CompanionAuthContext;
+  isServerAuthorized: boolean;
+  assistant: (create: boolean) => AssistantService | null;
+  daemonStore: AncillaStore;
+  companionStore: CompanionDeviceStore;
+  voiceService: () => VoiceService;
+  authorizations: () => AuthorizationHub;
+  ensureTls: () => Promise<{ tlsPort?: number; certPinSha256?: string }>;
+  connectivity: () => Promise<CompanionConnectivityView>;
+  controlTunnel: (opts: {
+    action: "start" | "stop";
+    mode?: TunnelMode;
+    remoteUrl?: string;
+  }) => Promise<CompanionConnectivityView>;
+  sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
+  sessionApprovals: () => SessionApprovalView[];
+  connectorApprovals?: () => WriteCard[];
+  connectorProposals?: () => WriteCard[];
+  offsetMinutes: () => number;
+  emit: (event: Record<string, unknown>) => void;
+  notifySessionsChange: () => void;
+  closeDeviceStreams?: (deviceId: string) => void;
+}
+
+export interface CompanionRequest {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  body: () => Promise<Record<string, unknown>>;
+}
+
+export interface CompanionReply {
+  status: number;
+  body: unknown;
+}
+
+function badRequest(message: string, field?: string): CompanionReply {
+  return { status: 400, body: { error: message, kind: "invalid", ...(field ? { field } : {}) } };
+}
+
+function forbidden(message: string): CompanionReply {
+  return { status: 403, body: { error: message, kind: "forbidden" } };
+}
+
+function strOpt(val: unknown): string | null {
+  return typeof val === "string" && val.trim() ? val.trim() : null;
+}
+
+function parseNonNegInt(raw: string | null, fallback: number, max = Number.MAX_SAFE_INTEGER): number | null {
+  if (raw === null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > max) return null;
+  return n;
+}
+
+export async function handleCompanion(host: CompanionRouteHost, req: CompanionRequest): Promise<CompanionReply | null> {
+  if (!isCompanionPath(req.path)) return null;
+  const sub = req.path.slice(COMPANION_PREFIX.length);
+  const method = req.method.toUpperCase();
+
+  // 1. POST /api/companion/pair/complete (unauthenticated except valid one-time pairCode)
+  if (method === "POST" && sub === "/pair/complete") {
+    const body = await req.body();
+    const pairCode = typeof body["pairCode"] === "string" ? body["pairCode"] : "";
+    if (!pairCode.trim()) {
+      return badRequest("pairCode is required.", "pairCode");
+    }
+    if (!host.companionStore.consumePairingChallenge(pairCode)) {
+      return {
+        status: 401,
+        body: { error: "Invalid or expired pairing code.", kind: "invalid_pair_code" },
+      };
+    }
+    const assistant = host.assistant(true);
+    if (!assistant) {
+      return { status: 503, body: { error: "The assistant database could not be opened.", kind: "assistant_unavailable" } };
+    }
+    const serverId = host.companionStore.ensureServerId(assistant.store);
+    const { certPinSha256 } = await host.ensureTls();
+    const { device, deviceToken } = host.companionStore.registerDevice(assistant.store, {
+      name: strOpt(body["name"]) ?? "Android Companion",
+      platform: strOpt(body["platform"]) ?? "android",
+      publicKey: strOpt(body["publicKey"]),
+    });
+    host.emit({
+      type: "companion-device-paired",
+      deviceId: device.deviceId,
+      name: device.name,
+      platform: device.platform,
+    });
+    return {
+      status: 200,
+      body: {
+        deviceId: device.deviceId,
+        deviceToken,
+        serverId,
+        ...(certPinSha256 ? { certPinSha256 } : {}),
+      },
+    };
+  }
+
+  // 2. POST /api/companion/pair/start (desktop/server admin only)
+  if (method === "POST" && sub === "/pair/start") {
+    if (!host.isServerAuthorized) {
+      return forbidden("Only a desktop/admin session may start device pairing.");
+    }
+    const assistant = host.assistant(true);
+    if (!assistant) {
+      return { status: 503, body: { error: "The assistant database could not be opened.", kind: "assistant_unavailable" } };
+    }
+    const serverId = host.companionStore.ensureServerId(assistant.store);
+    await host.ensureTls();
+    const conn = await host.connectivity();
+    const { pairCode, expiresAt } = host.companionStore.createPairingChallenge();
+    const qrPayload = JSON.stringify({
+      v: 1,
+      serverId,
+      pairCode,
+      lanUrls: conn.lanUrls,
+      ...(conn.remoteUrl ? { remoteUrl: conn.remoteUrl } : {}),
+      ...(conn.certPinSha256 ? { certPinSha256: conn.certPinSha256 } : {}),
+      expiresAt,
+    });
+    return {
+      status: 200,
+      body: { pairCode, expiresAt, qrPayload },
+    };
+  }
+
+  // 3. GET /api/companion/devices (desktop/server admin only)
+  if (method === "GET" && sub === "/devices") {
+    if (!host.isServerAuthorized) {
+      return forbidden("Only a desktop/admin session may list paired devices.");
+    }
+    const assistant = host.assistant(false);
+    return {
+      status: 200,
+      body: { devices: host.companionStore.listDevices(assistant?.store ?? null) },
+    };
+  }
+
+  // 4. POST /api/companion/devices/:id/revoke (admin OR self-revoking device)
+  const revokeMatch = sub.match(/^\/devices\/([A-Za-z0-9_-]{1,80})\/revoke$/);
+  if (method === "POST" && revokeMatch) {
+    const targetId = revokeMatch[1] as string;
+    const isSelfDevice = host.auth?.kind === "device" && host.auth.deviceId === targetId;
+    if (!host.isServerAuthorized && !isSelfDevice) {
+      return forbidden("You do not have permission to revoke that device.");
+    }
+    const assistant = host.assistant(false);
+    const revoked = host.companionStore.revokeDevice(assistant?.store ?? null, targetId);
+    if (!revoked) {
+      return { status: 404, body: { error: "Paired device not found.", kind: "not_found" } };
+    }
+    host.closeDeviceStreams?.(targetId);
+    await host.voiceService().closeDeviceCalls(targetId, "device revoked");
+    host.emit({ type: "companion-device-revoked", deviceId: targetId });
+    return { status: 200, body: { ok: true } };
+  }
+
+  // 5. GET /api/companion/connectivity (authorized desktop or device)
+  if (method === "GET" && sub === "/connectivity") {
+    const conn = await host.connectivity();
+    return { status: 200, body: conn };
+  }
+
+  // 6. POST /api/companion/connectivity/tunnel (admin only)
+  if (method === "POST" && sub === "/connectivity/tunnel") {
+    if (!host.isServerAuthorized) {
+      return forbidden("Only a desktop/admin session may control the remote tunnel.");
+    }
+    const body = await req.body();
+    const action = body["action"];
+    if (action !== "start" && action !== "stop") {
+      return badRequest('action must be "start" or "stop".', "action");
+    }
+    const rawMode = body["mode"];
+    if (
+      rawMode !== undefined &&
+      rawMode !== "off" &&
+      rawMode !== "cloudflared" &&
+      rawMode !== "tailscale" &&
+      rawMode !== "external"
+    ) {
+      return badRequest('mode must be "off", "cloudflared", "tailscale", or "external".', "mode");
+    }
+    const remoteUrl = strOpt(body["remoteUrl"]) ?? undefined;
+    const conn = await host.controlTunnel({
+      action,
+      ...(rawMode ? { mode: rawMode } : {}),
+      ...(remoteUrl ? { remoteUrl } : {}),
+    });
+    return { status: 200, body: conn };
+  }
+
+  // 7. GET /api/companion/sync
+  if (method === "GET" && sub === "/sync") {
+    const sinceSeq = parseNonNegInt(req.query.get("sinceSeq"), 0);
+    const sessionCursor = parseNonNegInt(req.query.get("sessionCursor"), 0);
+    const limit = parseNonNegInt(req.query.get("limit"), 500, 2000);
+    if (sinceSeq === null || sessionCursor === null || limit === null || limit < 1) {
+      return badRequest("sinceSeq, sessionCursor, and limit must be valid integers.");
+    }
+    const queryDeviceId = req.query.get("deviceId");
+    let effectiveDeviceId: string | null = queryDeviceId && queryDeviceId.trim() ? queryDeviceId.trim() : null;
+    if (host.auth?.kind === "device") {
+      if (effectiveDeviceId && effectiveDeviceId !== host.auth.deviceId) {
+        return forbidden("deviceId does not match authenticated device token.");
+      }
+      effectiveDeviceId = host.auth.deviceId;
+    }
+    const assistant = host.assistant(true);
+    if (!assistant) {
+      return { status: 503, body: { error: "The assistant database could not be opened.", kind: "assistant_unavailable" } };
+    }
+    const data = pullCompanionSync(
+      {
+        assistant,
+        daemonStore: host.daemonStore,
+        companionStore: host.companionStore,
+        authorizations: host.authorizations(),
+        sessionSummary: host.sessionSummary,
+        sessionApprovals: host.sessionApprovals,
+        ...(host.connectorApprovals ? { connectorApprovals: host.connectorApprovals } : {}),
+        ...(host.connectorProposals ? { connectorProposals: host.connectorProposals } : {}),
+        offsetMinutes: host.offsetMinutes,
+        emit: host.emit,
+        notifySessionsChange: host.notifySessionsChange,
+      },
+      { sinceSeq, sessionCursor, limit, deviceId: effectiveDeviceId },
+    );
+    return { status: 200, body: data };
+  }
+
+  // 8. POST /api/companion/sync/turns
+  if (method === "POST" && sub === "/sync/turns") {
+    const body = await req.body();
+    const bodyDeviceId = strOpt(body["deviceId"]);
+    let effectiveDeviceId: string | null = bodyDeviceId;
+    if (host.auth?.kind === "device") {
+      if (bodyDeviceId && bodyDeviceId !== host.auth.deviceId) {
+        return forbidden("deviceId does not match authenticated device token.");
+      }
+      effectiveDeviceId = host.auth.deviceId;
+    }
+    if (!effectiveDeviceId) {
+      return badRequest("deviceId is required.", "deviceId");
+    }
+    const assistant = host.assistant(true);
+    if (!assistant) {
+      return { status: 503, body: { error: "The assistant database could not be opened.", kind: "assistant_unavailable" } };
+    }
+    try {
+      const result = commitCompanionTurns(
+        {
+          assistant,
+          daemonStore: host.daemonStore,
+          companionStore: host.companionStore,
+          authorizations: host.authorizations(),
+          sessionSummary: host.sessionSummary,
+          sessionApprovals: host.sessionApprovals,
+          offsetMinutes: host.offsetMinutes,
+          emit: host.emit,
+          notifySessionsChange: host.notifySessionsChange,
+        },
+        effectiveDeviceId,
+        body["turns"],
+      );
+      return { status: 200, body: result };
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        return badRequest(error.message, error.field);
+      }
+      throw error;
+    }
+  }
+
+  // 9. POST /api/companion/conversations/:id/turns
+  const turnMatch = sub.match(/^\/conversations\/([A-Za-z0-9_-]{1,80})\/turns$/);
+  if (method === "POST" && turnMatch) {
+    const conversationId = turnMatch[1] as string;
+    const body = await req.body();
+    const text = typeof body["text"] === "string" ? body["text"] : "";
+    if (!text.trim()) {
+      return badRequest("text is required.", "text");
+    }
+    if (text.length > 32_000) {
+      return badRequest("text is too long.", "text");
+    }
+    const bodyDeviceId = strOpt(body["deviceId"]);
+    if (host.auth?.kind === "device" && bodyDeviceId && bodyDeviceId !== host.auth.deviceId) {
+      return forbidden("deviceId does not match authenticated device token.");
+    }
+    const effectiveDeviceId = host.auth?.kind === "device" ? host.auth.deviceId : bodyDeviceId;
+    if (effectiveDeviceId) {
+      const assistant = host.assistant(true);
+      if (!assistant) {
+        return { status: 503, body: { error: "The assistant database could not be opened.", kind: "assistant_unavailable" } };
+      }
+      if (!host.companionStore.hasDevice(assistant.store, effectiveDeviceId)) {
+        return badRequest("Unknown paired deviceId.", "deviceId");
+      }
+    }
+    const source = body["source"] === "voice" ? "voice" : "text";
+    const project = body["project"] === null ? null : strOpt(body["project"]) ?? undefined;
+    const createIfMissing = body["createIfMissing"] === true;
+    const clientTurnId = strOpt(body["clientTurnId"]);
+    const title = strOpt(body["title"]);
+    try {
+      const result = await host.voiceService().runConnectedTurn({
+        conversationId,
+        text,
+        source,
+        ...(project !== undefined ? { project } : {}),
+        createIfMissing,
+        clientTurnId,
+        deviceId: effectiveDeviceId,
+        title,
+      });
+      return { status: 200, body: result };
+    } catch (error) {
+      if (error instanceof NotFoundError) {
+        return { status: 404, body: { error: error.message, kind: "not_found" } };
+      }
+      if (error instanceof ValidationError) {
+        return badRequest(error.message, error.field);
+      }
+      if (error instanceof VoiceUnavailableError) {
+        return { status: error.status, body: { error: error.message, kind: "voice_unavailable" } };
+      }
+      throw error;
+    }
+  }
+
+  // 10. POST /api/companion/approvals/:id/decide
+  const approvalMatch = sub.match(/^\/approvals\/([A-Za-z0-9_-]{1,120})\/decide$/);
+  if (method === "POST" && approvalMatch) {
+    const approvalId = approvalMatch[1] as string;
+    const body = await req.body();
+    if (typeof body["allow"] !== "boolean") {
+      return badRequest("allow must be a boolean.", "allow");
+    }
+    const hub = host.authorizations();
+    const res = await hub.decide(approvalId, body["allow"]);
+    return {
+      status: 200,
+      body: {
+        ok: res.ok,
+        message: res.message,
+        pending: hub.list(),
+      },
+    };
+  }
+
+  return { status: 404, body: { error: "No such companion route.", kind: "not_found" } };
+}

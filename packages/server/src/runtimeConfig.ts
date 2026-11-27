@@ -11,9 +11,15 @@ export interface RuntimeConfig {
   allowHosts?: string[];
   hostStartTimeoutMs?: number;
   dataDirLock?: boolean;
+  companionTls?: boolean;
+  companionTlsPort?: number;
+  remoteUrl?: string;
+  tunnel?: "off" | "cloudflared" | "tailscale" | "external";
+  mdns?: boolean;
   wslEnv: Record<string, string>;
 }
 const VALID_RUNTIME_MODES = new Set(["native", "windows", "wsl", "auto"]);
+const VALID_TUNNEL_MODES = new Set(["off", "cloudflared", "tailscale", "external"]);
 const VALID_ENV_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SYSTEM_RESERVED_ENV_KEYS = new Set(["WSLENV", "PATH"]);
 /** Decodes file buffer supporting UTF-8 BOM, UTF-16LE, and UTF-16BE encodings. */
@@ -71,7 +77,12 @@ export function parseRuntimeConfig(configBytes: Buffer): { config: RuntimeConfig
   if (requestedMusePath !== undefined) {
     assembledConfig.musePath = requestedMusePath;
   }
-  for (const flagKey of ["syncSessionNames", "dataDirLock"] as const) {
+  for (const flagKey of [
+    "syncSessionNames",
+    "dataDirLock",
+    "companionTls",
+    "mdns",
+  ] as const) {
     const rawFlagVal = rawRecord[flagKey];
     if (rawFlagVal !== undefined) {
       if (typeof rawFlagVal === "boolean") {
@@ -79,6 +90,30 @@ export function parseRuntimeConfig(configBytes: Buffer): { config: RuntimeConfig
       } else {
         recordedWarnings.push(`"${flagKey}" was ignored: it must be true or false, not ${describeType(rawFlagVal)}`);
       }
+    }
+  }
+  if (rawRecord["companionTlsPort"] !== undefined) {
+    const portVal = rawRecord["companionTlsPort"];
+    if (typeof portVal === "number" && Number.isInteger(portVal) && portVal >= 0 && portVal <= 65535) {
+      assembledConfig.companionTlsPort = portVal;
+    } else {
+      recordedWarnings.push(`"companionTlsPort" was ignored: it must be an integer 0..65535`);
+    }
+  }
+  if (rawRecord["remoteUrl"] !== undefined) {
+    const remoteVal = rawRecord["remoteUrl"];
+    if (typeof remoteVal === "string" && remoteVal.trim().startsWith("https://")) {
+      assembledConfig.remoteUrl = remoteVal.trim();
+    } else {
+      recordedWarnings.push(`"remoteUrl" was ignored: it must be an https:// URL`);
+    }
+  }
+  if (rawRecord["tunnel"] !== undefined) {
+    const tunnelVal = rawRecord["tunnel"];
+    if (typeof tunnelVal === "string" && VALID_TUNNEL_MODES.has(tunnelVal)) {
+      assembledConfig.tunnel = tunnelVal as RuntimeConfig["tunnel"];
+    } else {
+      recordedWarnings.push(`"tunnel" was ignored: it must be off, cloudflared, tailscale, or external`);
     }
   }
   const hostCatalog = rawRecord["allowHosts"];

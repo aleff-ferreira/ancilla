@@ -52,4 +52,35 @@ describe("release tooling holds no invisible characters", () => {
     const found = files.filter((file) => INVISIBLE.test(readFileSync(join(root, file), "utf8")));
     assert.deepEqual(found.map((file) => relative(root, join(root, file))), []);
   });
+
+  test("repo root contains no Windows-reserved filenames such as NUL", () => {
+    const reserved = /^(nul|con|prn|aux|com[1-9]|lpt[1-9])(\..*)?$/i;
+    const offending = readdirSync(root).filter((name) => reserved.test(name));
+    assert.deepEqual(offending, []);
+  });
+
+  test("scripts and package configs contain no Windows NUL-device shell redirections", () => {
+    const nulRedir = new RegExp("(?:^|[\\s&|;])(?:1|2|&)?>>?\\s*n" + "ul\\b", "i");
+    const files = [
+      "package.json",
+      ...filesUnder("scripts", (name) => /\.(mjs|js|sh|ps1|json)$/.test(name)),
+      ...filesUnder(".github/workflows", (name) => name.endsWith(".yml")),
+      ...filesUnder(".githooks", () => true),
+      ...filesUnder("apps/desktop/scripts", (name) => /\.(mjs|js|sh|ps1)$/.test(name)),
+    ];
+    for (const dir of ["packages", "apps"]) {
+      for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const pkgPath = join(dir, entry.name, "package.json");
+        try {
+          readFileSync(join(root, pkgPath), "utf8");
+          files.push(pkgPath);
+        } catch {
+          // subproject without package.json (e.g. apps/android)
+        }
+      }
+    }
+    const offending = files.filter((file) => nulRedir.test(readFileSync(join(root, file), "utf8")));
+    assert.deepEqual(offending.map((file) => relative(root, join(root, file))), []);
+  });
 });

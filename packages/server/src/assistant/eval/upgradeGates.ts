@@ -690,7 +690,7 @@ async function evalT21(trials: number): Promise<UpgradeGateMetrics["t21"]> {
   return { trials, resurrected, leakedBytes, wipedRemainingRows };
 }
 
-// --------------------------------------------------------------------------- T22: Reversible Schema Rollback v9 -> v6 -> v0
+// --------------------------------------------------------------------------- T22: Reversible Schema Rollback v10 -> v6 -> v0
 
 function evalT22(): UpgradeGateMetrics["t22"] {
   let stepsVerified = 0;
@@ -723,7 +723,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
 
     stepsVerified += 1;
     const exp = store.exportAll();
-    if (store.schema().version === LATEST_VERSION && LATEST_VERSION === 9 && Array.isArray(exp["items"]) && (exp["items"] as unknown[]).length >= 1) {
+    if (store.schema().version === LATEST_VERSION && LATEST_VERSION === 10 && Array.isArray(exp["items"]) && (exp["items"] as unknown[]).length >= 1) {
       stepsPassed += 1;
     }
     store.close();
@@ -731,7 +731,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
     const db = new DatabaseSync(dbPath);
     db.exec("PRAGMA foreign_keys = ON");
 
-    // Step 2: Rollback v9 -> v6 preserving v1-v6 `memory_items`!
+    // Step 2: Rollback v10 -> v6 preserving v1-v6 `memory_items`!
     stepsVerified += 1;
     rollbackTo(db, 6);
     const verAfter6 = schemaVersion(db);
@@ -742,7 +742,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
       stepsPassed += 1;
     }
 
-    // Step 3: Re-migrate v6 -> v9 cleanly, then full rollback v9 -> v0!
+    // Step 3: Re-migrate v6 -> v10 cleanly, then full rollback v10 -> v0!
     stepsVerified += 1;
     migrate(db);
     const verReup = schemaVersion(db);
@@ -753,7 +753,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
       .all();
     const fk0 = db.prepare("PRAGMA foreign_key_check").all();
     fkViolations += fk0.length;
-    if (verReup === 9 && verZero === 0 && remainingUserTables.length === 0 && fk0.length === 0) {
+    if (verReup === LATEST_VERSION && verZero === 0 && remainingUserTables.length === 0 && fk0.length === 0) {
       stepsPassed += 1;
     }
 

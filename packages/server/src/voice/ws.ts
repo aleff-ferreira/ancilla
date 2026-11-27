@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { PROTOCOL_VERSION, parseAudioFrame, parseClientMessage, serialize } from "./protocol.js";
-import { VoiceUnavailableError, type CallHandle, type CallSocket, type VoiceService } from "./service.js";
+import { VoiceUnavailableError, type CallHandle, type CallSocket, type VoiceAttachAuthContext, type VoiceService } from "./service.js";
 
 /**
  * The call's WebSocket: one connection is one call. This is only plumbing between the socket and the service: it checks
@@ -38,10 +38,10 @@ export class VoiceSocketServer {
   ) {}
 
   /** Completes the handshake on a request the server has already let through. */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, authContext?: VoiceAttachAuthContext): void {
     const tcp = socket as Duplex & { setNoDelay?: (noDelay?: boolean) => void };
     tcp.setNoDelay?.(true);
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws));
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, authContext));
   }
 
   get connections(): number {
@@ -59,7 +59,7 @@ export class VoiceSocketServer {
     this.wss.close();
   }
 
-  private onConnection(ws: WebSocket): void {
+  private onConnection(ws: WebSocket, authContext?: VoiceAttachAuthContext): void {
     this.open.add(ws);
     const service = this.service();
     void service?.warm();
@@ -149,7 +149,7 @@ export class VoiceSocketServer {
         return;
       }
       starting = true;
-      service.attach(callSocket, message).then(
+      service.attach(callSocket, message, authContext).then(
         (opened) => {
           if (gone) {
             void opened.close("the connection closed while the call was starting");

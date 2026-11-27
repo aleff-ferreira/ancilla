@@ -322,7 +322,7 @@ describe("the avatar library", () => {
   });
 
   it("is schema step 6, which rolls back on its own and leaves the rest intact", () => {
-    assert.equal(LATEST_VERSION, 9);
+    assert.equal(LATEST_VERSION, 10);
     const db = new DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON");
     assert.equal(migrate(db, 6), 6);
@@ -338,7 +338,7 @@ describe("the avatar library", () => {
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM assistant_profile").get() as { n: number }).n, 1, "and so is the profile");
     assert.equal(migrate(db, 6), 6);
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM avatar_packs").get() as { n: number }).n, 0);
-    assert.equal(migrate(db), 9);
+    assert.equal(migrate(db), 10);
     assert.equal(rollbackTo(db, 0), 0);
     db.close();
   });

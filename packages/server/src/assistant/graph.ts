@@ -548,6 +548,7 @@ export function recomputeUserModelBlock(
     "UPDATE user_model_blocks SET content = ?, pinned = ?, confidence = ?, observation_count = ?, session_count = ?, updated_at = ? WHERE block_key = ?",
     [content, nextPinned, confidence, obsRows.length, allSessions.size, now, blockKey],
   );
+  store.recordSyncLog("user_model_block", blockKey, "upsert", now);
   return {
     promoted: promotedClaims.length > 0,
     sessionCount: allSessions.size,
@@ -572,7 +573,9 @@ export function listUserModelBlocks(store: MemoryStore): UserModelBlockView[] {
 export function setUserModelBlockPin(store: MemoryStore, blockKey: string, pinned: boolean): UserModelBlockView | null {
   if (!hasGraphSchema(store)) return null;
   store.write(() => {
-    store.run("UPDATE user_model_blocks SET pinned = ?, updated_at = ? WHERE block_key = ?", [pinned ? 1 : 0, store.now(), blockKey]);
+    const now = store.now();
+    store.run("UPDATE user_model_blocks SET pinned = ?, updated_at = ? WHERE block_key = ?", [pinned ? 1 : 0, now, blockKey]);
+    store.recordSyncLog("user_model_block", blockKey, "upsert", now);
   });
   return listUserModelBlocks(store).find((b) => b.blockKey === blockKey) ?? null;
 }
@@ -585,6 +588,7 @@ export function deleteUserModelBlock(store: MemoryStore, blockKey: string): bool
     store.run("DELETE FROM user_model_observations WHERE block_key = ?", [blockKey]);
     store.run("DELETE FROM user_model_blocks WHERE block_key = ?", [blockKey]);
     store.run("DELETE FROM derived_artifacts WHERE kind = 'user_model_block' AND target_id = ?", [blockKey]);
+    store.recordSyncLog("user_model_block", blockKey, "delete", store.now());
     return true;
   });
 }
