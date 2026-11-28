@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.34.0:** adds curated connectors for **Google Colab** (`.ipynb` Drive notebooks, cell inspection, Colab launch links, and SSRF-guarded attached runtimes), **YouTube** (channels, video search, playlists, captions, and comments), **Cloudflare** (DNS zones, Workers, Pages, KV, D1, and Tunnels), and **Remote Machines via OpenSSH** (`~/.ssh/config` auto-discovery, one-click Ed25519 key generation, and multi-host remote status/files/commands), alongside a redesigned **Assistant → Connectors** view with unified one-click Google Suite browser sign-in, local CLI auto-connect (`gh`, `wrangler`, `gcloud`), OAuth Device Flow, and guided setup assistance.
-> [Read the release notes](docs/CHANGELOG.md#0340).
+> **New in 0.35.0:** adds the **Ancilla Android companion**, a voice-first app that listens, thinks and speaks entirely on the phone, even in airplane mode, and that pairs securely with your desktop over your local network or a remote tunnel so one conversation thread, its memory and its tool approvals carry across both, and **Ancilla Cloud**, an optional private always-on host on Google Cloud with encrypted backup and sync, a Google Compute Engine connector for inspecting machines and running short-lived worker VMs, and a Terraform stack to deploy it.
+> [Read the release notes](docs/CHANGELOG.md#0350).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
