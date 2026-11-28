@@ -244,7 +244,7 @@ function ApiEndpointModal(props: {
   const [apiKey, setApiKey] = useState("");
   const [defaultModelId, setDefaultModelId] = useState("");
   const [customModels, setCustomModels] = useState("");
-  const [useForProject, setUseForProject] = useState(true);
+  const [useForProject, setUseForProject] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -267,7 +267,7 @@ function ApiEndpointModal(props: {
       setApiKey("");
       setDefaultModelId(preset.defaultModelId);
       setCustomModels(preset.customModels);
-      setUseForProject(true);
+      setUseForProject(false);
     }
   }, [props.open, props.editing]);
 

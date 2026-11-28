@@ -316,7 +316,7 @@ function SessionMetaDetails({
 
   return (
     <span className="flex min-w-0 items-center gap-2 text-xs text-subtle">
-      {displayProject ? <span className="truncate">{folderDisplayName ?? basename(session.cwd)}</span> : null}
+      {displayProject ? <span className="truncate">{session.scope === "general" ? "General" : folderDisplayName ?? basename(session.cwd)}</span> : null}
       {isGoalActive && activeObjective ? (
         <span
           className={cn(
@@ -1407,6 +1407,8 @@ function ThreadNavigationTree() {
   const refreshTimestamp = useNow(30_000);
   const { entries, activeId } = useSidebarEntries();
 
+  const generalEntries = useMemo(() => entries.filter(e => e.session.scope === "general")
+    .sort((a, b) => b.session.activityAt.localeCompare(a.session.activityAt)), [entries]);
   const projectHierarchy = useMemo(() => groupByProject(projectList, entries), [projectList, entries]);
   const [draggedProjectCwd, setDraggedProjectCwd] = useState<string | null>(null);
   const [dragOverTargetCwd, setDragOverTargetCwd] = useState<string | null>(null);
@@ -1438,9 +1440,12 @@ function ThreadNavigationTree() {
         </div>
       </div>
       <nav aria-label="Threads" className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-6">
+        {areSessionsReady && layoutGroupMode === "project" && generalEntries.length > 0 && (
+          <StatusGroupSection headerTitle="General" entries={generalEntries} activeId={activeId} now={refreshTimestamp} hasCap />
+        )}
         {!areSessionsReady ? (
           <SidebarPlaceholderSkeleton />
-        ) : projectList.length === 0 ? (
+        ) : projectList.length === 0 && generalEntries.length === 0 ? (
           <SidebarEmptyWorkspacePrompt />
         ) : layoutGroupMode === "project" ? (
           <ProjectNavigationSection

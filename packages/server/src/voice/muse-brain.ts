@@ -28,7 +28,7 @@ export interface MuseBrainHost {
    */
   openSession?(
     sessionId: string,
-    expected?: { providerId?: string | null; account?: string | null },
+    expected?: { providerId?: string | null; account?: string | null; project?: string | null },
   ): Promise<boolean | { ok: boolean; modelId?: string | null }>;
   /** Pre-spawns the voice host for `cwd` ahead of the first turn without creating an orphan thread. */
   warmHost?(cwd: string, account: string | null, providerId?: string | null): Promise<void>;
@@ -331,6 +331,10 @@ export class MuseThreadBrain implements BrainProvider {
     return run;
   }
 
+  private binding() {
+    return { providerId: this.options.providerId ?? "muse", account: this.options.account ?? null, project: this.options.cwd || null };
+  }
+
   private async resolveSession(): Promise<string> {
     const { host } = this.options;
     const who = this.options.providerLabel ?? "Muse";
@@ -348,10 +352,7 @@ export class MuseThreadBrain implements BrainProvider {
     if (this.sessionId !== null && !this.opened) {
       const openedRes = host.openSession
         ? unpackOpened(
-            await host.openSession(this.sessionId, {
-              providerId: this.options.providerId ?? "muse",
-              account: this.options.account ?? null,
-            }),
+            await host.openSession(this.sessionId, this.binding()),
           )
         : { ok: true, modelId: null };
       if (openedRes.ok) {
@@ -655,7 +656,7 @@ export class MuseThreadBrain implements BrainProvider {
         try {
           ack = await send();
         } catch (error) {
-          if (!(isNotLoaded(error) && host.openSession && unpackOpened(await host.openSession(sessionId)).ok)) {
+          if (!(isNotLoaded(error) && host.openSession && unpackOpened(await host.openSession(sessionId, this.binding())).ok)) {
             throw error;
           }
           ack = await send();

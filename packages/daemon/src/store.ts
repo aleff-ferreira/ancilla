@@ -60,6 +60,7 @@ export interface Project {
   defaultProviderId: ProviderId;
   /** The profile new threads in this project default to; null for the default login. */
   defaultAccountId: string | null;
+  inheritsThreadProvider: boolean;
   /** Every folder the project groups: its own cwd first, then the folders added to it. */
   folders: ProjectFolder[];
 }
@@ -81,6 +82,8 @@ const TITLE_RANK: Record<TitleSource, number> = { placeholder: 0, auto: 1, user:
 export interface SessionRecord {
   id: string;
   projectId: number;
+  /** Private execution directory for a conversation without a project. */
+  generalWorkspace?: string;
   title: string;
   titleSource: TitleSource;
   status: string;
@@ -129,6 +132,7 @@ export interface TurnRecord {
 export interface RecordSessionInput {
   id: string;
   projectId: number;
+  generalWorkspace?: string;
   title?: string;
   titleSource?: TitleSource;
   modelId?: string | null;
@@ -344,6 +348,8 @@ const MIGRATIONS: { table: string; column: string; ddl: string }[] = [
   { table: "usage", column: "at_source", ddl: "ALTER TABLE usage ADD COLUMN at_source TEXT" },
   { table: "sessions", column: "provider_id", ddl: "ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'muse'" },
   { table: "projects", column: "default_provider_id", ddl: "ALTER TABLE projects ADD COLUMN default_provider_id TEXT NOT NULL DEFAULT 'muse'" },
+  { table: "projects", column: "provider_override", ddl: "ALTER TABLE projects ADD COLUMN provider_override INTEGER NOT NULL DEFAULT 0; UPDATE projects SET provider_override = 1 WHERE default_provider_id != 'muse' OR default_account_id IS NOT NULL" },
+  { table: "sessions", column: "general_workspace", ddl: "ALTER TABLE sessions ADD COLUMN general_workspace TEXT" },
   { table: "usage", column: "provider_id", ddl: "ALTER TABLE usage ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'muse'" },
   { table: "sessions", column: "host_posture", ddl: "ALTER TABLE sessions ADD COLUMN host_posture TEXT" },
   { table: "projects", column: "custom_name", ddl: "ALTER TABLE projects ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0" },
@@ -953,15 +959,15 @@ export class AncillaStore {
   listProjects(options: { includeHidden?: boolean } = {}): Project[] {
     const filterClause = options.includeHidden ? "" : "AND p.hidden = 0";
     const sql = `SELECT p.*, ${this.projectActivitySql()} AS activity_at
-         FROM projects p WHERE p.parent_id IS NULL ${filterClause}
+         FROM projects p WHERE p.parent_id IS NULL AND p.cwd != '' ${filterClause}
          ORDER BY p.pinned DESC, p.position IS NULL, p.position, activity_at DESC, p.id DESC`;
     const rows = this.db.prepare(sql).all() as Row[];
     return rows.map((r) => this.toProject(r));
   }
 
-  listFolders(options: { includeHidden?: boolean } = {}): Project[] {
-    const filterClause = options.includeHidden ? "" : "WHERE p.hidden = 0";
-    const sql = `SELECT p.*, ${this.projectActivitySql()} AS activity_at FROM projects p ${filterClause} ORDER BY p.id`;
+  listFolders(options: { includeHidden?: boolean; includeGeneral?: boolean } = {}): Project[] {
+    const filterClause = [options.includeGeneral ? "1" : "p.cwd != ''", options.includeHidden ? "1" : "p.hidden = 0"].join(" AND ");
+    const sql = `SELECT p.*, ${this.projectActivitySql()} AS activity_at FROM projects p WHERE ${filterClause} ORDER BY p.id`;
     const rows = this.db.prepare(sql).all() as Row[];
     return rows.map((r) => this.toProject(r));
   }
@@ -1214,7 +1220,7 @@ export class AncillaStore {
     return this.transaction(() => {
       const rootRow = this.db
         .prepare(
-          `SELECT id, cwd, display_name, custom_name, pinned, position, hidden, default_provider_id, default_account_id, parent_id
+          `SELECT id, cwd, display_name, custom_name, pinned, position, hidden, default_provider_id, default_account_id, provider_override, parent_id
            FROM projects WHERE cwd = ?`,
         )
         .get(projectCwd) as Row | undefined;
@@ -1253,6 +1259,7 @@ export class AncillaStore {
                hidden = ?,
                default_provider_id = ?,
                default_account_id = ?,
+               provider_override = ?,
                display_name = CASE WHEN ? = 1 AND custom_name = 0 THEN ? ELSE display_name END,
                custom_name = CASE WHEN ? = 1 AND custom_name = 0 THEN 1 ELSE custom_name END,
                updated_at = ?
@@ -1264,6 +1271,7 @@ export class AncillaStore {
           Number(rootRow["hidden"] ?? 0),
           String(rootRow["default_provider_id"] ?? "muse"),
           rootRow["default_account_id"] ?? null,
+          Number(rootRow["provider_override"]),
           transferCustomName,
           String(rootRow["display_name"]),
           transferCustomName,
@@ -1485,9 +1493,19 @@ export class AncillaStore {
       .run(hidden ? 1 : 0, nowIso(), cwd, cwd);
   }
 
+  /** The empty cwd owns project-free history and the default for new threads. It is never a filesystem path. */
+  threadProvider(): { providerId: ProviderId; accountId: string | null } {
+    const row = this.db.prepare("SELECT default_provider_id, default_account_id FROM projects WHERE cwd = ''").get();
+    return { providerId: normalizeProviderId(row?.default_provider_id), accountId: typeof row?.default_account_id === "string" ? row.default_account_id : null };
+  }
+
+  inheritThreadProvider(cwd: string): void {
+    this.db.prepare("UPDATE projects SET provider_override = 0, default_provider_id = 'muse', default_account_id = NULL WHERE cwd = ? AND cwd != ''").run(cwd);
+  }
+
   setDefaultAccount(cwd: string, accountId: string | null): void {
     this.db
-      .prepare(`UPDATE projects SET default_account_id = ?, updated_at = ? WHERE cwd = ?`)
+      .prepare(`UPDATE projects SET provider_override = 1, default_account_id = ?, updated_at = ? WHERE cwd = ?`)
       .run(accountId, nowIso(), cwd);
   }
 
@@ -1495,12 +1513,12 @@ export class AncillaStore {
     const normalized = normalizeProviderId(providerId);
     if (accountId !== undefined) {
       this.db
-        .prepare(`UPDATE projects SET default_provider_id = ?, default_account_id = ?, updated_at = ? WHERE cwd = ?`)
+        .prepare(`UPDATE projects SET provider_override = 1, default_provider_id = ?, default_account_id = ?, updated_at = ? WHERE cwd = ?`)
         .run(normalized, accountId, nowIso(), cwd);
       return;
     }
     this.db
-      .prepare(`UPDATE projects SET default_provider_id = ?, updated_at = ? WHERE cwd = ?`)
+      .prepare(`UPDATE projects SET provider_override = 1, default_provider_id = ?, updated_at = ? WHERE cwd = ?`)
       .run(normalized, nowIso(), cwd);
   }
 
@@ -1754,8 +1772,8 @@ export class AncillaStore {
       this.db
         .prepare(
           `INSERT INTO sessions (id, project_id, title, title_source, status, turn_count, model_id, chosen_model_id, origin,
-             archived, sandbox_disabled, provider_id, account_id, host_posture, created_at, updated_at, activity_at)
-           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+             archived, sandbox_disabled, provider_id, account_id, host_posture, general_workspace, created_at, updated_at, activity_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
@@ -1770,6 +1788,7 @@ export class AncillaStore {
           normalizeProviderId(input.providerId),
           input.accountId ?? null,
           input.hostPosture === "coding" || input.hostPosture === "voice" ? input.hostPosture : null,
+          input.generalWorkspace ?? null,
           input.createdAt ?? timestamp,
           timestamp,
           input.activityAt ?? input.createdAt ?? timestamp,
@@ -1819,7 +1838,7 @@ export class AncillaStore {
   findSession(id: string): { session: SessionRecord; cwd: string } | null {
     const sql = `SELECT s.*, p.cwd AS project_cwd FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?`;
     const record = this.db.prepare(sql).get(id) as Row | undefined;
-    return record ? { session: this.toSession(record), cwd: String(record["project_cwd"]) } : null;
+    return record ? { session: this.toSession(record), cwd: String(record["general_workspace"] ?? record["project_cwd"]) } : null;
   }
 
   listSessionsByProject(projectId: number, options: { includeArchived?: boolean } = {}): SessionRecord[] {
@@ -1909,7 +1928,7 @@ export class AncillaStore {
       const destProj = this.upsertProject(targetCwd);
       this.revealProject(targetCwd);
       this.db
-        .prepare(`UPDATE sessions SET project_id = ?, updated_at = ? WHERE id = ?`)
+        .prepare(`UPDATE sessions SET project_id = ?, general_workspace = NULL, updated_at = ? WHERE id = ?`)
         .run(destProj.id, nowIso(), sessionId);
       return this.findSession(sessionId);
     });
@@ -2108,7 +2127,11 @@ export class AncillaStore {
 
   private toProject(rawRow: Row): Project {
     const rawAccount = rawRow["default_account_id"];
-    const resolvedAccount = rawAccount !== null && rawAccount !== undefined ? String(rawAccount) : null;
+    const inheritsThreadProvider = rawRow["cwd"] !== "" && !Number(rawRow["provider_override"]);
+    const provider = inheritsThreadProvider ? this.threadProvider() : {
+      providerId: normalizeProviderId(rawRow["default_provider_id"]),
+      accountId: rawAccount !== null && rawAccount !== undefined ? String(rawAccount) : null,
+    };
     const createdTimestamp = String(rawRow["created_at"]);
     const activeTimestamp = String(rawRow["activity_at"] ?? createdTimestamp);
 
@@ -2123,8 +2146,9 @@ export class AncillaStore {
       createdAt: createdTimestamp,
       updatedAt: String(rawRow["updated_at"]),
       activityAt: activeTimestamp,
-      defaultProviderId: normalizeProviderId(rawRow["default_provider_id"]),
-      defaultAccountId: resolvedAccount,
+      defaultProviderId: provider.providerId,
+      defaultAccountId: provider.accountId,
+      inheritsThreadProvider,
       folders: this.foldersOf(rawRow),
     };
     return projectObj;
@@ -2225,6 +2249,7 @@ export class AncillaStore {
       sandboxDisabled: row["sandbox_disabled"] === null || row["sandbox_disabled"] === undefined ? null : Number(row["sandbox_disabled"]) === 1,
       providerId: normalizeProviderId(row["provider_id"]),
       accountId: row["account_id"] === null || row["account_id"] === undefined ? null : String(row["account_id"]),
+      ...(typeof row["general_workspace"] === "string" ? { generalWorkspace: row["general_workspace"] } : {}),
       hostPosture: row["host_posture"] === "coding" || row["host_posture"] === "voice" ? row["host_posture"] : null,
     };
     return sessionObj;

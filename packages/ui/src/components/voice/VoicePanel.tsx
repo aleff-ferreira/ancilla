@@ -3,7 +3,7 @@ import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { ProviderId, VoiceBrainSetting, VoiceConversationView, VoiceSettingsView, VoiceStatusView } from "../../types.js";
 import { Chip, Notice } from "../assistant/parts.js";
-import { ModelPick, Pick, Row, Section, buildProviderAccountOptions } from "../settings/layout.js";
+import { ModelPick, Pick, Row, Section, buildProviderAccountOptions, voiceProviderKey } from "../settings/layout.js";
 import { Button, Toggle } from "../ui/primitives.js";
 import { ago } from "../assistant/api.js";
 import { startCall } from "./call.js";
@@ -447,14 +447,9 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
     [accounts, providers],
   );
 
-  const voiceKey = useMemo(() => {
-    if (brain.kind === "assistant") return "assistant";
-    if (brain.kind === "none") return "none";
-    if (brain.kind === "openai" || brain.kind === "anthropic" || brain.kind === "google") return "custom";
-    if (brain.kind === "muse") return `muse::${brain.accountId ?? ""}`;
-    if (brain.kind === "provider") return `${brain.providerId}::${brain.accountId ?? ""}`;
-    return "muse::";
-  }, [brain]);
+  const voiceKey = voiceProviderKey(brain);
+  const explicitBrain = brain.kind === "provider" ? brain : brain.kind === "muse"
+    ? { kind: "provider" as const, providerId: "muse" as const, accountId: brain.accountId ?? null, model: brain.model } : null;
 
   const [draft, setDraft] = useState<{ kind: "openai" | "anthropic" | "google"; baseUrl: string; model: string; apiKey: string; local: boolean; apiKeyEnv: string }>({
     kind: brain.kind === "anthropic" || brain.kind === "google" ? brain.kind : "openai",
@@ -493,7 +488,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
   useEffect(() => {
     if (typeof controller.refreshModels !== "function") return;
     if (brain.kind === "muse") {
-      void controller.refreshModels({ navigation: true });
+      void controller.refreshModels({ navigation: true, accountId: brain.accountId ?? null });
     } else if (brain.kind === "provider") {
       void controller.refreshModels({
         navigation: true,
@@ -534,11 +529,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
       const sep = key.indexOf("::");
       const providerId = (sep >= 0 ? key.slice(0, sep) : "muse") as ProviderId;
       const accountId = sep >= 0 ? key.slice(sep + 2) || null : null;
-      if (providerId === "muse") {
-        void props.save({ brain: { kind: "muse", model: null, accountId } });
-      } else {
-        void props.save({ brain: { kind: "provider", providerId, accountId, model: null } });
-      }
+      void props.save({ brain: { kind: "provider", providerId, accountId, model: null } });
     }
   };
 
@@ -577,18 +568,18 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
           wrap
         />
       </Row>
-      {brain.kind === "assistant" ? (
+      {voiceKey === "assistant" ? (
         <Row
           label="Following assistant"
           description={`Answering with ${props.status.brain.label}. Changing the model on the Assistant tab applies on the next turn, even during an open call.`}
         />
       ) : null}
-      {brain.kind === "muse" || brain.kind === "provider" ? (
+      {voiceKey !== "assistant" && explicitBrain ? (
         <>
           <Row
-            label={brain.kind === "muse" ? "Through Muse" : "Through CLI or API"}
+            label={explicitBrain.providerId === "muse" ? "Through Muse" : "Through CLI or API"}
             description={
-              brain.kind === "muse"
+              explicitBrain.providerId === "muse"
                 ? "Uses your Muse plan, one thread per conversation, so each answer takes as long as a Muse turn. A smaller model answers sooner, and another provider's model sooner still."
                 : "Uses your configured provider or saved API endpoint. Applies on the next turn, even during an open call."
             }
@@ -596,7 +587,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
           <Row
             label="Model"
             description={
-              brain.kind === "muse"
+              explicitBrain.providerId === "muse"
                 ? "Which of the models your Muse plan offers answers the call. Applies on the next turn, even during an open call. “Muse default” uses Muse's default model."
                 : "Which model answers the call. Applies on the next turn, even during an open call."
             }
@@ -604,14 +595,14 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
             <ModelPick
               full
               scope={{
-                providerId: brain.kind === "provider" ? brain.providerId : "muse",
-                accountId: brain.accountId ?? null,
+                providerId: explicitBrain.providerId,
+                accountId: explicitBrain.accountId,
               }}
-              value={brain.model}
+              value={explicitBrain.model}
               museDefault={false}
-              onChange={(model) => void props.save({ brain: { ...brain, model } })}
+              onChange={(model) => void props.save({ brain: { ...explicitBrain, model } })}
               onTyped={async (model) => {
-                await props.save({ brain: { ...brain, model } });
+                await props.save({ brain: { ...explicitBrain, model } });
                 return true;
               }}
             />
@@ -852,14 +843,14 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
   return (
     <Section title="Conversations it keeps">
       {projects.length > 0 ? (
-        <Row label="Default project" description="Used when you start a call from outside a project thread.">
+        <Row label="Default project" description="Used for new calls from Talk. Resuming a conversation keeps its original project.">
           <select
             aria-label="Default project"
             value={props.settings.defaultProject ?? ""}
             onChange={(e) => void props.save({ defaultProject: e.target.value === "" ? null : e.target.value })}
             className="h-8 max-w-full rounded-lg bg-sunken px-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
           >
-            <option value="">Active or last project</option>
+            <option value="">General</option>
             {projects.map((p) => (
               <option key={p.cwd} value={p.cwd}>
                 {p.displayName} ({p.cwd})

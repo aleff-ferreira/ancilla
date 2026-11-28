@@ -121,7 +121,12 @@ export class AssistantVoiceHost implements VoiceHost {
 
   constructor(private readonly deps: AssistantVoiceHostDeps) {
     this.authHub = deps.authorizations ?? deps.workspace?.authorizations ?? null;
-    this.workspaceTools = deps.workspace ? new WorkspaceVoiceTools(deps.workspace) : null;
+    const workspace = deps.workspace;
+    const currentProject = () => {
+      const cwd = deps.project();
+      return cwd ? workspace?.projects().find(p => p.cwd === cwd || p.displayCwd === cwd) ?? null : null;
+    };
+    this.workspaceTools = workspace ? new WorkspaceVoiceTools({ ...workspace, currentProject }) : null;
     this.voiceTools = new VoiceTools({
       assistant: deps.assistant,
       project: deps.project,
@@ -137,7 +142,7 @@ export class AssistantVoiceHost implements VoiceHost {
       ...(deps.browse ? { browse: deps.browse } : {}),
       ...(deps.connectors ? { connectors: deps.connectors } : {}),
     });
-    this.harnessTools = deps.harness ? new HarnessTools({ reader: deps.harness, taskCounts: () => this.taskCounts() }) : null;
+    this.harnessTools = deps.harness ? new HarnessTools({ reader: { ...deps.harness, currentProject: () => currentProject()?.name ?? deps.project()?.split(/[\\/]/).pop() ?? null }, taskCounts: () => this.taskCounts() }) : null;
   }
 
   private lang(): Lang {

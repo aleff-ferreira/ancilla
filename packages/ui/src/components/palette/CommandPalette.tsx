@@ -103,7 +103,7 @@ function ThreadPaletteRow({
     active: false,
   });
   const folder = project?.folders.find((f) => f.cwd === session.cwd) ?? null;
-  const directoryName = folder?.displayName ?? project?.displayName ?? basename(session.cwd);
+  const directoryName = session.scope === "general" ? "General" : folder?.displayName ?? project?.displayName ?? basename(session.cwd);
   const isSecuritySandboxOff = Boolean(session.sandboxDisabled);
   const searchKeywords = [
     directoryName,

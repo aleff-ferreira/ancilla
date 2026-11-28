@@ -48,7 +48,7 @@ describe("what the person heard", () => {
 describe("the wire", () => {
   it("parses the messages a client may send and nothing else", () => {
     assert.deepEqual(parseClientMessage(JSON.stringify({ type: "hello", v: 1, mode: "hands-free", lang: "pt-BR", echoCancelled: true })), {
-      type: "hello", v: 1, mode: "hands-free", lang: "pt-BR", echoCancelled: true, resume: null, thread: null, project: null,
+      type: "hello", v: 1, mode: "hands-free", lang: "pt-BR", echoCancelled: true, resume: null, thread: null,
     });
     assert.deepEqual(parseClientMessage('{"type":"playback","utterance":3,"samples":4800}'), { type: "playback", utterance: 3, samples: 4800 });
     assert.deepEqual(parseClientMessage('{"type":"interrupt","utterance":3,"samples":1}'), { type: "interrupt", utterance: 3, samples: 1 });

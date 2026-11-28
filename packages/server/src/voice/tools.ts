@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import type { AuthorizationHub } from "../assistant/launcher.js";
 import type { AssistantService } from "../assistant/service.js";
 import type { Task } from "../assistant/tasks.js";
@@ -222,8 +221,7 @@ export class VoiceTools {
 
   private resolveCwd(namedProject: string): string | null {
     if (namedProject && this.deps.resolveProject) {
-      const found = this.deps.resolveProject(namedProject);
-      if (found) return found;
+      return this.deps.resolveProject(namedProject);
     }
     return this.deps.project();
   }
@@ -333,11 +331,10 @@ export class VoiceTools {
           }
           const ready = await browse.available();
           if (!ready.ok) return { ok: false, text: `The browser cannot be used right now: ${ready.reason ?? "it is not available"}` };
-          // A web task belongs to no project, but a task row names a folder: the project of the call, or the home folder.
-          const cwd = this.deps.project() ?? homedir();
-          const spec = parseTaskSpec({ goal: url ? `${goal}\nStart at: ${url}` : goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c));
+          const cwd = this.deps.project();
+          const spec = parseTaskSpec({ goal: url ? `${goal}\nStart at: ${url}` : goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c), { allowGeneral: true });
           const wantedGoal = normalizeGoal(spec.goal);
-          const existing = assistant.tasks.list("active", 50).find((t) => t.origin === "browse" && normalizeGoal(t.goal) === wantedGoal);
+          const existing = assistant.tasks.list("active", 50).find((t) => t.origin === "browse" && t.project === spec.project && normalizeGoal(t.goal) === wantedGoal);
           if (existing) {
             return {
               ok: true,
@@ -362,13 +359,12 @@ export class VoiceTools {
           if (!connector) return { ok: false, text: `There is no connected account called "${named.slice(0, 40)}" that can be used now. ${usable.length > 0 ? `The accounts are: ${usable.map((u) => u.name).join(", ")}.` : "None is connected: the user connects one under Assistant, Connectors."}` };
           const ready = await connectors.available(connector.id);
           if (!ready.ok) return { ok: false, text: ready.reason ?? `${connector.name} cannot be used right now.` };
-          // A task on an account belongs to no project, but a task row names a folder: the project of the call, or the home folder.
-          const cwd = this.deps.project() ?? homedir();
-          const spec = parseTaskSpec({ goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c));
+          const cwd = this.deps.project();
+          const spec = parseTaskSpec({ goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c), { allowGeneral: true });
           const wantedGoal = normalizeGoal(spec.goal);
           const existing = assistant.tasks
             .list("active", 50)
-            .find((t) => t.origin === "connector" && t.account === connector.id && normalizeGoal(t.goal) === wantedGoal);
+            .find((t) => t.origin === "connector" && t.project === spec.project && t.account === connector.id && normalizeGoal(t.goal) === wantedGoal);
           if (existing) {
             return {
               ok: true,

@@ -269,7 +269,6 @@ async function callRig(brainScript?: (messages: Parameters<ConstructorParameters
     log: () => undefined,
     museBrain,
     engineFactory: () => fakeEngineSet(),
-    lastProject: () => "/work/atlas",
     scheduler: systemScheduler,
     idleUnloadMs: 50,
   });
@@ -403,6 +402,32 @@ describe("a call over a socket", () => {
     assert.equal(rig.voice.status().call.active, false);
   });
 
+  it("keeps General, the configured voice project and an explicitly resumed call distinct", async () => {
+    const rig = await callRig();
+    rig.voice.settings.update({ defaultProject: "/work/atlas" });
+    const store = new ConversationStore(rig.store);
+    const connectWith = async (fields: Record<string, unknown>) => {
+      const client = await connect(rig.url);
+      client.ws.send(hello(fields));
+      await client.waitFor(m => m.type === "ready");
+      const id = rig.voice.status().call?.conversation;
+      assert.ok(id);
+      client.ws.send(JSON.stringify({ type: "end" }));
+      await client.closed;
+      return id;
+    };
+    const project = await connectWith({});
+    assert.equal(store.get(project)?.project, "/work/atlas");
+    const general = await connectWith({ project: null });
+    assert.notEqual(general, project);
+    assert.equal(store.get(general)?.project, null);
+    assert.equal(await connectWith({ thread: general, project: "/work/atlas" }), general);
+    await rig.voice.runConnectedTurn({ conversationId: general, project: "/work/atlas", text: "Remember that in this project the printer uses lavender paper." });
+    const memories = rig.store.all("SELECT scope_kind, scope_key FROM memory_items WHERE text LIKE '%lavender%'");
+    assert.ok(memories.length);
+    assert.ok(memories.every(row => row.scope_kind === "thread" && row.scope_key === general));
+  });
+
   it("goes on from the earlier conversation when a call opens again, and lets a second window take the call over", async () => {
     const rig = await callRig();
     const first = await connect(rig.url);
@@ -451,7 +476,7 @@ describe("a call over a socket", () => {
       return call === 1 ? { tool: { name: "delegate_task", args: { goal: "Read the changelog and list the breaking changes", title: "Breaking changes" } }, ttftMs: 20 } : { text: "ok", ttftMs: 10 };
     });
     const client = await connect(rig.url);
-    client.ws.send(hello());
+    client.ws.send(hello({ project: "/work/atlas" }));
     await client.waitFor((m) => m.type === "ready");
     await speak(client, 2, 1500);
     await quiet(client, 1800);
@@ -460,7 +485,7 @@ describe("a call over a socket", () => {
     const [task] = rig.assistant.tasks.list("all");
     assert.equal(task?.title, "Breaking changes");
     assert.equal(task?.allowWrites, false);
-    assert.equal(task?.cwd, "/work/atlas", "in the project the server last knew");
+    assert.equal(task?.cwd, "/work/atlas", "in the project explicitly selected for this call");
     client.ws.send(JSON.stringify({ type: "end" }));
     await client.closed;
   });

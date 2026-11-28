@@ -17,6 +17,11 @@ import { GLOBAL, type Scope } from "./types.js";
  * source-turn and content HMAC tombstones).
  */
 
+function eventScope(project?: string | null, thread?: string | null): Scope {
+  if (project) return { kind: "project", key: project };
+  return thread ? { kind: "thread", key: thread } : GLOBAL;
+}
+
 export interface EpisodicEventView {
   id: string;
   stream: string;
@@ -174,7 +179,8 @@ export class EventIngestor {
       return { eventId: null, capturedIds: [] };
     }
 
-    const scope: Scope = input.project ? { kind: "project", key: input.project } : GLOBAL;
+    const thread = input.sessionId ?? input.conversationId ?? undefined;
+    const scope = eventScope(input.project, thread);
     // Layer 3b: content tombstone check on the summary itself and every sentence inside it.
     if (this.store.isContentTombstoned(cleanSummary, scope) || this.store.isContentTombstoned(cleanSummary, GLOBAL)) {
       return { eventId: null, capturedIds: [] };
@@ -194,7 +200,7 @@ export class EventIngestor {
             now: this.store.now(),
             offsetMinutes: this.opts.offsetMinutes ? this.opts.offsetMinutes() : 0,
             project: input.project ?? undefined,
-            thread: input.sessionId ?? undefined,
+            thread,
           }).filter(
             (cand) =>
               !looksSecret(cand.text) &&
@@ -212,6 +218,7 @@ export class EventIngestor {
         observedAt: input.occurredAt,
         now: this.store.now(),
         offsetMinutes: 0,
+        thread,
         project: input.project ?? undefined,
       }).some((c) => this.store.isContentTombstoned(c.text, c.scope) || this.store.isContentTombstoned(c.text, GLOBAL))
     ) {
@@ -389,7 +396,7 @@ export class EventIngestor {
       if (res.eventId) {
         ingestedEvents += 1;
         capturedMemories += res.capturedIds.length;
-        noteSceneMember(proj ? { kind: "project", key: proj } : GLOBAL, res.eventId, res.capturedIds, String(u.text ?? ""), at);
+        noteSceneMember(eventScope(proj, String(u.conversation_id)), res.eventId, res.capturedIds, String(u.text ?? ""), at);
       }
     }
     if (maxUttId > uttCur.lastRowid) {
@@ -491,7 +498,7 @@ export class EventIngestor {
           if (res.eventId) {
             ingestedEvents += 1;
             capturedMemories += res.capturedIds.length;
-            noteSceneMember(cwd ? { kind: "project", key: cwd } : GLOBAL, res.eventId, res.capturedIds, text, at);
+            noteSceneMember(eventScope(cwd, sid), res.eventId, res.capturedIds, text, at);
           }
         }
         if (maxSeRid > seCur.lastRowid) {

@@ -312,10 +312,10 @@ export function taskLimits(raw: Obj, profile: AssistantProfile): ParsedLimits {
   return { maxTurns, maxMinutes, allowWrites };
 }
 
-export function parseTaskSpec(rawInput: unknown, profile: AssistantProfile, project: (cwd: string) => string): NewTask {
+export function parseTaskSpec(rawInput: unknown, profile: AssistantProfile, project: (cwd: string) => string, options: { allowGeneral?: boolean } = {}): NewTask {
   const raw = obj(rawInput, "task");
   const goal = words(raw["goal"], "goal", 2000);
-  const cwd = words(raw["cwd"], "cwd", 1000);
+  const cwd = options.allowGeneral && raw["cwd"] == null ? "" : words(raw["cwd"], "cwd", 1000);
   const limits = taskLimits(raw, profile);
   const steps = raw["steps"] === undefined ? [{ title: goal.length > 120 ? `${goal.slice(0, 117)}...` : goal, prompt: null, effect: limits.allowWrites ? "write" : "read", verifier: null } as StepSpec] : parseSteps(raw["steps"], "steps", limits.allowWrites);
   const account = raw["account"] === undefined || raw["account"] === null ? null : words(raw["account"], "account", 200);

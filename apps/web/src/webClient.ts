@@ -260,6 +260,18 @@ export class WebAncillaClient implements AncillaClient {
     return callDaemon<LinuxSetupView>("POST", "/api/setup/linux/repair", { accountId: accountIdParam });
   }
 
+  public getThreadProvider(): Promise<import("@ancilla/ui").ThreadProvider> {
+    return callDaemon("GET", "/api/settings/thread-provider");
+  }
+
+  public setThreadProvider(selection: import("@ancilla/ui").ThreadProvider): Promise<import("@ancilla/ui").ThreadProvider> {
+    return callDaemon("PATCH", "/api/settings/thread-provider", selection);
+  }
+
+  public async inheritThreadProvider(cwd: string): Promise<void> {
+    await callDaemon("PATCH", "/api/projects/default-account", { cwd, inherit: true });
+  }
+
   public async listProjects(): Promise<ProjectView[]> {
     const data = await callDaemon<{ projects: ProjectView[] }>("GET", "/api/projects");
     return data.projects;
@@ -560,14 +572,15 @@ export class WebAncillaClient implements AncillaClient {
 
   public async startSession(
     workingDirectory: string,
-    opts?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null; providerId?: ProviderId },
+    opts?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null; providerId?: ProviderId; useThreadDefault?: boolean },
   ): Promise<SessionSummary> {
     const bodyObj = {
-      cwd: workingDirectory,
+      ...(workingDirectory ? { cwd: workingDirectory } : { scope: "general" }),
       approvalMode: opts?.approvalMode,
       modelId: opts?.modelId,
-      accountId: opts?.accountId ?? undefined,
-      providerId: opts?.providerId ?? undefined,
+      accountId: opts?.accountId,
+      providerId: opts?.providerId,
+      useThreadDefault: opts?.useThreadDefault,
     };
     const outcome = await callDaemon<{ session: SessionSummary }>("POST", "/api/sessions", bodyObj);
     return outcome.session;

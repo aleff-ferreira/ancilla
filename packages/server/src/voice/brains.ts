@@ -140,13 +140,10 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
     const accountId = choice.accountId ?? null;
     const who = deps.providerName?.("muse", accountId) ?? "Muse";
     if (!deps.museHost) return { brain: new StaticBrain(`I cannot reach ${who} from here. Choose another model in the voice settings.`), problem: `${who} is not available here.` };
-    if (!context.project) {
-      return { brain: new StaticBrain(`${who} needs a project to think in, and none is open. Open a project in Ancilla, or choose another model in the voice settings.`), problem: `${who} needs a project: open one in Ancilla.` };
-    }
     // Muse has no tool calling of its own to offer a call, so its tools are asked for in its text.
     const thread = new MuseThreadBrain({
       host: deps.museHost,
-      cwd: context.project,
+      cwd: context.project ?? "",
       account: accountId,
       providerId: "muse",
       providerLabel: who,
@@ -177,15 +174,9 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
         problem: `${who} is not available here.`,
       };
     }
-    if (!context.project) {
-      return {
-        brain: new StaticBrain(`${who} needs a project to think in, and none is open. Open a project in Ancilla, or choose another model in the voice settings.`),
-        problem: `${who} needs a project: open one in Ancilla.`,
-      };
-    }
     const thread = new MuseThreadBrain({
       host: deps.museHost,
-      cwd: context.project,
+      cwd: context.project ?? "",
       account: choice.accountId,
       providerId: choice.providerId,
       providerLabel: who,

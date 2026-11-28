@@ -229,7 +229,6 @@ describe("assistant model unified sync and live mid-call switching", () => {
       museHost,
       providerName: (pid) => (pid === "muse" ? "Meta Muse" : pid === "codex" ? "Codex CLI" : pid),
       engineFactory: () => fakeEngineSet(),
-      lastProject: () => "/work/ancilla",
       scheduler: systemScheduler,
       idleUnloadMs: 50,
     });

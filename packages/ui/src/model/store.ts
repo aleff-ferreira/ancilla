@@ -272,6 +272,7 @@ export interface AppState {
   readonly linuxDesktop: import("../types.js").LinuxDesktopStatus | null;
   readonly linuxDesktopError: string | null;
   readonly connection: "connecting" | "open" | "lost";
+  readonly threadProvider: import("../types.js").ThreadProvider;
   readonly projects: ProjectView[];
   readonly sessions: Record<string, SessionSummary>;
   readonly sessionsLoaded: boolean;
@@ -380,6 +381,7 @@ export function initialState(prefs: Prefs): AppState {
     linuxDesktop: null,
     linuxDesktopError: null,
     connection: "connecting" as const,
+    threadProvider: { providerId: "muse", accountId: null },
     projects: [],
     sessions: {},
     sessionsLoaded: Boolean(false),

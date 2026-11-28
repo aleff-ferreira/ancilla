@@ -2218,7 +2218,9 @@ describe("AncillaController", () => {
     assert.strictEqual(client.startCalls.at(-1)?.cwd, "/work/docs", "the thread runs in the folder picked");
     assert.strictEqual(client.startCalls.at(-1)?.accountId, "work", "on the owning project's account");
     controller.newThread("/work/elsewhere");
-    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: "/work/app" }, "a folder no project has falls back to the first project");
+    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: "/work/elsewhere" });
+    assert.equal(await controller.send("keep this draft"), false);
+    assert.equal(client.startCalls.length, 1, "a missing project cannot redirect a prompt");
     stopController();
   });
 
@@ -2989,14 +2991,43 @@ describe("AncillaController", () => {
     stopController();
   });
 
+  it("dispatches a project draft in General with the saved account and the original attachments", async () => {
+    class RoutingClient extends MockAncillaRpcClient {
+      saved = { providerId: "muse" as ProviderId, accountId: null as string | null };
+      launches: Array<{ cwd: string; providerId?: ProviderId; accountId?: string | null }> = [];
+      async getThreadProvider() { return this.saved; }
+      async setThreadProvider(selection: typeof this.saved) { this.saved = selection; return selection; }
+      override async startSession(cwd: string, options?: Parameters<AncillaClient["startSession"]>[1]) {
+        this.launches.push({ cwd, providerId: options?.providerId, accountId: options?.accountId });
+        return { ...SESSION, sessionId: "general-new", cwd, accountId: options?.accountId ?? null, providerId: options?.providerId };
+      }
+    }
+    const client = new RoutingClient();
+    const { controller, stop } = await started(client);
+    try {
+      await controller.setThreadProvider("api", "local-endpoint");
+      controller.setPrefs({ lastProject: "/work/app" });
+      controller.navigate({ kind: "thread", sessionId: "s1" });
+      const file = { name: "note.txt", mediaType: "text/plain", base64: "YQ==" };
+      assert.equal(await controller.sendInGeneral("Read this note", { attachments: [file] }), true);
+      assert.deepEqual(client.launches, [{ cwd: "", providerId: "api", accountId: "local-endpoint" }]);
+      assert.equal(client.sent.at(-1)?.sessionId, "general-new");
+      assert.deepEqual(client.sent.at(-1)?.attachments, [file]);
+      assert.equal(client.sent.some(turn => turn.sessionId === "s1"), false);
+      assert.equal(controller.store.get().prefs.lastProject, "/work/app");
+    } finally {
+      stop();
+    }
+  });
+
   it("returns from settings to a fresh-thread route", async () => {
     const client = new MockAncillaRpcClient();
     const { controller, stop: stopController } = await started(client, "");
     controller.newThread();
-    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: "/work/app" });
+    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: null });
     controller.navigate({ kind: "settings" });
     controller.goBack();
-    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: "/work/app" });
+    assert.deepStrictEqual(controller.store.get().route, { kind: "new", cwd: null });
     stopController();
   });
 
@@ -3390,12 +3421,11 @@ describe("model lists", () => {
     tearDown();
   });
 
-  it("reads the project's account list on the home screen too, since its composer is the new-thread one", async () => {
+  it("reads an explicit project draft's account list and releases it when returning home", async () => {
     const client = new MockAncillaRpcClient();
     client.projects = [{ ...(client.projects[0] as ProjectView), defaultAccountId: "work" }];
     client.modelQueue = [[SPARK], [SPARK, WONDER]];
-    const { controller, tearDown, toasts } = await startedWith(client);
-    assert.deepStrictEqual(controller.store.get().route, { kind: "home" });
+    const { controller, tearDown, toasts } = await startedWith(client, "#/new/%2Fwork%2Fapp");
     assert.deepStrictEqual(controller.modelsScope(), { accountId: "work" });
     assert.deepStrictEqual(client.modelCalls, [
       { sessionId: undefined, accountId: undefined },
@@ -3410,8 +3440,8 @@ describe("model lists", () => {
     assert.strictEqual(await controller.send("/model wonder"), true);
     assert.strictEqual(controller.store.get().prefs.defaultModelId, "muse-wonder-1.0");
     assert.strictEqual(client.modelCalls.length, 2, "no read for a list that already had it");
-    // A last project that is no project's falls to the default login, as a thread started there would.
-    controller.setPrefs({ lastProject: "/gone" });
+    controller.navigate({ kind: "home" });
+    controller.setPrefs({ lastProject: "/work/app" });
     assert.deepStrictEqual(controller.modelsScope(), { accountId: null });
     tearDown();
   });

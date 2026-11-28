@@ -62,7 +62,7 @@ export interface TalkOptions {
   resume?: string | null;
 }
 
-/** Resolves the workspace project active on screen (open thread, new-thread draft, or last used project). */
+/** A call inherits only an explicitly opened thread or project draft. */
 export function activeVoiceProject(state: AppState | null | undefined): string | null {
   if (!state) return null;
   const route = state.route;
@@ -72,7 +72,7 @@ export function activeVoiceProject(state: AppState | null | undefined): string |
   } else if (route?.kind === "new" && route.cwd) {
     return route.cwd;
   }
-  return state.prefs?.lastProject ?? state.projects?.[0]?.cwd ?? null;
+  return null;
 }
 
 /** Starts a call. Does nothing when one is already live. Must be called from the click that asked for it: the browser ties the microphone prompt and the audio to that gesture. */

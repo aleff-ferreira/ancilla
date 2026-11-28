@@ -134,7 +134,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
         echoCancelled: value["echoCancelled"] === true,
         resume,
         thread,
-        project,
+        ...(value["project"] !== undefined ? { project } : {}),
         ...(value["pause"] === true ? { pause: true } : {}),
         ...(deviceId !== undefined && deviceId !== null ? { deviceId } : {}),
         ...(handoff !== undefined ? { handoff } : {}),

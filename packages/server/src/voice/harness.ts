@@ -44,7 +44,7 @@ export interface HarnessReader {
   usage(): Promise<HarnessUsage | null>;
   /** Project names with their thread counts. */
   projects(): { name: string; threads: number }[];
-  /** The project the user last worked in, by name. */
+  /** The project selected for this conversation, by name. */
   currentProject(): string | null;
 }
 

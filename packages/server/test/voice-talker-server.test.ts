@@ -145,7 +145,7 @@ describe("a call that opens with a model on this computer", () => {
     forgetToolModes();
     const server = await fakeModelServer();
     const r = assistantRig();
-    const service = new VoiceService({ dataDir: ":memory:", assistant: () => r.service, log: () => undefined, engineFactory: () => fakeEngineSet(), lastProject: () => "/work/atlas", scheduler: systemScheduler, idleUnloadMs: 50 });
+    const service = new VoiceService({ dataDir: ":memory:", assistant: () => r.service, log: () => undefined, engineFactory: () => fakeEngineSet(), scheduler: systemScheduler, idleUnloadMs: 50 });
     after(() => service.close());
     service.updateSettings({ brain: { kind: "openai", baseUrl: server.url, model: "qwen3.5-4b", local, apiKeyEnv: local ? null : "ANCILLA_TEST_KEY" } });
     const handle = await service.attach({ sendText: () => undefined, sendBinary: () => undefined, close: () => undefined }, HELLO);

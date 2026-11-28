@@ -373,11 +373,10 @@ function Shell(): ReactElement {
 }
 
 function Main(): ReactElement | null {
-  const { route, sessionsLoaded, projects, prefs } = useApp((s) => ({
+  const { route, sessionsLoaded, showWelcome } = useApp((s) => ({
     route: s.route,
     sessionsLoaded: s.sessionsLoaded,
-    projects: s.projects,
-    prefs: s.prefs,
+    showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId,
   }));
 
   if (!sessionsLoaded) return null;
@@ -406,10 +405,6 @@ function Main(): ReactElement | null {
     case "new":
       return <NewThread cwd={route.cwd} key="page-new-thread" />;
     default:
-      return projects.length > 0 ? (
-        <NewThread cwd={prefs.lastProject} key="page-last-thread" />
-      ) : (
-        <Welcome key="page-welcome" />
-      );
+      return showWelcome ? <Welcome key="page-welcome" /> : <NewThread cwd={null} key="page-general-thread" />;
   }
 }

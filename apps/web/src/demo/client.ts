@@ -5,7 +5,7 @@
 
 import { AncillaError, parseModelCatalog, researchLive } from "@ancilla/ui";
 import type {
-  AccountView, AncillaClient, AncillaEvent, ApprovalDecisionInput, ApprovalMode,
+  AccountView, ThreadProvider, ProviderId, AncillaClient, AncillaEvent, ApprovalDecisionInput, ApprovalMode,
   ApprovalRequest, AttachmentView, CloudRootEntry, DirectoryListing, EnvironmentStatus, EventHandler,
   FileContent, FileEntry, FileListing, GitHubRepoList, GoalAction, GoogleDriveFolderList,
   GoogleDriveSyncResult, LiveView, ModelCatalog, ModelOption,
@@ -90,6 +90,7 @@ export class DemoAncillaClient implements AncillaClient {
   private taskStreams: TaskStream[];
   private heartbeatTickCount = 0;
   private simulationOutageActive = false;
+  private threadProvider: ThreadProvider = { providerId: "muse", accountId: null };
   private registeredProjects: ProjectView[];
   private registeredAccounts: AccountView[];
   private activeTitleSettings: TitleSettings = { enabled: true, modelId: null };
@@ -485,6 +486,7 @@ export class DemoAncillaClient implements AncillaClient {
         .pop();
       return {
         ...proj,
+        inheritsThreadProvider: proj.inheritsThreadProvider ?? !proj.defaultAccountId,
         activityAt: mostRecentActivity ?? proj.activityAt,
       };
     });
@@ -840,7 +842,7 @@ export class DemoAncillaClient implements AncillaClient {
   async discover(): Promise<void> {}
   async startSession(
     cwd: string,
-    options?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null },
+    options?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null; providerId?: ProviderId },
   ): Promise<SessionSummary> {
     this.generatedEntityIndex += 1;
     const newSessionId = sampleId(`new:${this.baselineTimestamp}:${this.generatedEntityIndex}:${Date.now()}`);
@@ -852,6 +854,8 @@ export class DemoAncillaClient implements AncillaClient {
     const newSummary: SessionSummary = {
       sessionId: newSessionId,
       cwd,
+      scope: cwd ? "project" : "general",
+      providerId: options?.providerId ?? this.threadProvider.providerId,
       title: "New thread",
       titleSource: "placeholder",
       turnCount: 0,
@@ -2484,9 +2488,17 @@ export class DemoAncillaClient implements AncillaClient {
   async removeAccount(id: string): Promise<void> {
     this.registeredAccounts = this.registeredAccounts.filter((acc) => acc.id !== id);
   }
-  async setProjectDefaultAccount(cwd: string, accountId: string | null): Promise<void> {
+  async getThreadProvider(): Promise<ThreadProvider> { return { ...this.threadProvider }; }
+  async setThreadProvider(selection: ThreadProvider): Promise<ThreadProvider> {
+    this.threadProvider = { ...selection };
+    return this.getThreadProvider();
+  }
+  async inheritThreadProvider(cwd: string): Promise<void> {
+    this.registeredProjects = this.registeredProjects.map(p => p.cwd === cwd ? { ...p, inheritsThreadProvider: true } : p);
+  }
+  async setProjectDefaultAccount(cwd: string, accountId: string | null, providerId?: ProviderId): Promise<void> {
     this.registeredProjects = this.registeredProjects.map((p) =>
-      p.cwd === cwd ? { ...p, defaultAccountId: accountId } : p,
+      p.cwd === cwd ? { ...p, defaultAccountId: accountId, defaultProviderId: providerId ?? p.defaultProviderId, inheritsThreadProvider: false } : p,
     );
   }
   async accountsHealth(): Promise<{ metaApiKeyInherited: boolean }> {

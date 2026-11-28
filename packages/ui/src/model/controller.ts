@@ -15,7 +15,7 @@ import { fileKey, fileTarget, type LineRange } from "./files.js";
 import { goalPrompt } from "./goal.js";
 import { EMPTY_RESEARCH_CONFIG, mintCommandId, reconcileResearchRuns, researchLive, settleStopping, type ResearchStopAction, type ResearchTyped, researchThreadTitle } from "./research.js";
 import { unionById } from "./union.js";
-import { projectForCwd } from "./status.js";
+import { draftProvider, projectForCwd } from "./status.js";
 import { contextualPlanAccountId, legacyPlanAccounts, mergePlanAccounts, samePlanUsage } from "./plan.js";
 import {
   CONTRIBUTOR_NOTE, MODEL_COPY, anyWorkRunning, effectiveEffort, effortLabel, familyOf,
@@ -828,10 +828,12 @@ if (this.disposed || currentRev !== this.bootRev) return;
 
     let retrievedProjects: ProjectView[];
     let retrievedSessions: SessionSummary[];
+    let threadProvider: import("../types.js").ThreadProvider | undefined;
     try {
-      [retrievedProjects, retrievedSessions] = await Promise.all([
+      [retrievedProjects, retrievedSessions, threadProvider] = await Promise.all([
         this.client.listProjects(),
         this.client.listSessions(),
+        this.client.getThreadProvider?.().catch(() => undefined),
       ]);
     } catch (err) {
       this.catchUpBase ??= catchUp;
@@ -851,6 +853,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
       return {
         ...st,
         projects: retrievedProjects,
+        threadProvider: threadProvider ?? st.threadProvider,
         sessions: sessionDictionary,
         sessionsLoaded: true,
       };
@@ -909,6 +912,30 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       }
     } finally { this.update((st) => ({ ...st, discovering: false })); }
   }
+  async setThreadProvider(providerId: ProviderId, accountId: string | null): Promise<void> {
+    if (!this.client.setThreadProvider || this.state.busy["thread-provider"]) return;
+    this.setBusy("thread-provider", true);
+    try {
+      const threadProvider = await this.client.setThreadProvider({ providerId, accountId });
+      this.update(st => ({ ...st, threadProvider }));
+      await this.refresh();
+    } catch (error) {
+      this.toast("error", "Could not save the new-thread provider", errorMessage(error));
+    } finally {
+      this.setBusy("thread-provider", false);
+    }
+  }
+
+  async inheritThreadProvider(cwd: string): Promise<void> {
+    try {
+      if (!this.client.inheritThreadProvider) return;
+      await this.client.inheritThreadProvider(cwd);
+      await this.refresh();
+    } catch (error) {
+      this.toast("error", "Could not update the project provider", errorMessage(error));
+    }
+  }
+
   modelsScope(): ModelsScope {
     const route = this.state.route;
     if (route.kind === "thread") {
@@ -918,11 +945,8 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
         : { sessionId: route.sessionId };
     }
     if (route.kind === "new" || route.kind === "home") {
-      const proj = projectForCwd(this.state.projects, this.composerCwd());
-      const providerId = proj?.defaultProviderId;
-      return providerId && providerId !== "muse"
-        ? { providerId, accountId: proj?.defaultAccountId ?? null }
-        : { accountId: proj?.defaultAccountId ?? null };
+      const { providerId, accountId } = draftProvider(this.state, this.composerCwd());
+      return providerId === "muse" ? { accountId } : { providerId, accountId };
     }
     return {};
   }
@@ -1415,11 +1439,7 @@ if (rev === this.yoloSettingsRev) {
   openThread(sessionId: string): void { this.navigate({ kind: "thread", sessionId }); }
 
   newThread(cwd?: string | null): void {
-    const configuredTarget = cwd ?? this.state.prefs.lastProject ?? this.state.projects[0]?.cwd ?? null;
-    const resolvedCwd = projectForCwd(this.state.projects, configuredTarget)
-      ? configuredTarget
-      : (this.state.projects[0]?.cwd ?? null);
-    this.navigate({ kind: "new", cwd: resolvedCwd });
+    this.navigate({ kind: "new", cwd: cwd || null });
   }
 
   private applyRoute(requested: Route, push: boolean): void {
@@ -2557,18 +2577,22 @@ if (rev === this.yoloSettingsRev) {
     });
   }
 
+  sendInGeneral(text: string, files: Pick<TurnDelivery, "attachments" | "previews"> = {}): Promise<boolean> {
+    const message = text.trim();
+    if (!message && !files.attachments?.length) return Promise.resolve(false);
+    return this.startThread("", message, id => this.sendToThread(id, message, files, false), files);
+  }
+
   private newThreadTarget(): string | null {
     const currentRoute = this.state.route;
-    const designatedTarget = (currentRoute.kind === "new" ? currentRoute.cwd : null) ??
-      this.state.prefs.lastProject ??
-      this.state.projects[0]?.cwd ??
-      null;
-
-    if (!designatedTarget) {
-      this.toast("info", "Add a project first", "Pick the folder Muse should work in.");
-      this.setAddProjectOpen(true);
+    if (currentRoute.kind === "new" && currentRoute.cwd) {
+      if (this.state.sessionsLoaded && !projectForCwd(this.state.projects, currentRoute.cwd)) {
+        this.toast("error", "This project is unavailable", "Choose a project or start a general conversation.");
+        return null;
+      }
+      return currentRoute.cwd;
     }
-    return designatedTarget;
+    return "";
   }
 
   private deliver(text: string, options: TurnDelivery): Promise<boolean> {
@@ -2580,7 +2604,7 @@ if (rev === this.yoloSettingsRev) {
     }
 
     const projectRootCwd = this.newThreadTarget();
-    if (!projectRootCwd) {
+    if (projectRootCwd === null) {
       return Promise.resolve(false);
     }
 
@@ -2617,16 +2641,14 @@ if (rev === this.yoloSettingsRev) {
     first: (sessionId: string) => Promise<boolean>,
     files: { attachments?: OutgoingAttachment[]; previews?: EchoAttachment[] } = {},
   ): Promise<boolean> {
-    if (this.state.busy["start"]) return false;
+    if (this.state.busy["start"] || this.state.busy["thread-provider"]) return false;
     this.setBusy("start", true);
 
     try { const { defaultMode } = this.state.prefs;
       
 const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled === true ? "allowAll" : defaultMode;
 
-      const matchedProject = projectForCwd(this.state.projects, cwd);
-      const targetProviderId = matchedProject?.defaultProviderId ?? "muse";
-      const targetAccountId = matchedProject?.defaultAccountId ?? null;
+      const { providerId: targetProviderId, accountId: targetAccountId } = draftProvider(this.state, cwd);
       const isMuseProvider = targetProviderId === "muse";
 
       const catalogScope: ModelsScope = isMuseProvider ? { accountId: targetAccountId } : { providerId: targetProviderId, accountId: targetAccountId };
@@ -2638,11 +2660,13 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
         ? this.startModel(scopePreference.modelId, targetAccountId)
         : (scopePreference.modelId && (nonMuseCandidates.some((m) => m.modelId === scopePreference.modelId) || isNonMuseVerified) ? scopePreference.modelId : null);
 
+      await this.accountsChain;
       const sessionObj = await this.client.startSession(cwd, {
         approvalMode: effectiveApprovalMode,
         modelId: targetModelId ?? undefined,
         accountId: targetAccountId,
-        ...(isMuseProvider ? {} : { providerId: targetProviderId }),
+        providerId: targetProviderId,
+        ...(this.client.getThreadProvider ? { useThreadDefault: true } : {}),
       });
 
       if (isMuseProvider && targetModelId === null) {
@@ -2679,7 +2703,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
         },
       }));
 
-      this.setPrefs({ lastProject: cwd });
+      if (cwd) this.setPrefs({ lastProject: cwd });
       this.navigate({ kind: "thread", sessionId: sessionObj.sessionId });
 
       const deliverySucceeded = await first(sessionObj.sessionId);
@@ -2696,6 +2720,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
 
       return true;
     } catch (startErr) {
+      void this.refresh();
       const errMessage = errorMessage(startErr);
       const isLinuxStorageFault = this.state.env?.platform === "linux" && (
         errorKind(startErr) === "muse_storage_unavailable" ||
@@ -3917,7 +3942,7 @@ await this.loadAccounts();
       ...st,
       projects: st.projects.map((p) =>
         p.cwd === cwd
-          ? { ...p, defaultAccountId: accountId, ...(providerId !== undefined ? { defaultProviderId: providerId } : {}) }
+          ? { ...p, inheritsThreadProvider: false, defaultAccountId: accountId, ...(providerId !== undefined ? { defaultProviderId: providerId } : {}) }
           : p,
       ),
     }));
@@ -5209,12 +5234,9 @@ await this.refresh();
   composerCwd(): string | null {
     const curRoute = this.state.route;
     if (curRoute.kind === "thread") {
-      return this.state.sessions[curRoute.sessionId]?.cwd ?? null;
+      return this.state.sessions[curRoute.sessionId]?.cwd || null;
     }
-    return (curRoute.kind === "new" ? curRoute.cwd : null) ??
-      this.state.prefs.lastProject ??
-      this.state.projects[0]?.cwd ??
-      null;
+    return curRoute.kind === "new" ? curRoute.cwd : null;
   }
 
   private readonly skillLoads = new Map<string, Promise<void>>();
@@ -5321,7 +5343,7 @@ this.addShellRun(sessionId, shellResult);
     }
 
     const startTarget = this.newThreadTarget();
-    return startTarget ? this.startThread(startTarget, `!${command}`, executeShellInSession) : false;
+    return startTarget !== null ? this.startThread(startTarget, `!${command}`, executeShellInSession) : false;
   }
 
   private stamp(file: AttachmentView): AttachmentView {
@@ -5373,7 +5395,7 @@ this.addShellRun(sessionId, shellResult);
     if (sessionId) {
       return this.startResearch(sessionId, question, config);
     }    const target = this.newThreadTarget();
-    if (!target) {
+    if (target === null) {
       return Promise.resolve(false);
     }    // The thread has no prompt of its own, so the question names it until the user renames it.
     return this.startThread(target, `/research ${question}`, async (fresh) => {
@@ -5694,7 +5716,7 @@ ${codeFence}`;
         }
 
         const projectTarget = this.newThreadTarget();
-        if (!projectTarget) return false;
+        if (projectTarget === null) return false;
         return this.startThread(projectTarget, typed, (newSid) => this.setGoal(newSid, rawArgs, typed, options));
       }
       case "research": {

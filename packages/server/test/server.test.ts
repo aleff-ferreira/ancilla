@@ -3342,9 +3342,31 @@ describe("AncillaServer", () => {
     const { baseUrl: baseUrl } = await start(fakeTransport, { profiles: profileMgr });
     await send(baseUrl, "/api/sessions", { cwd: "/work/proj" });
 
+    const missing = await send(baseUrl, "/api/projects/default-account", { cwd: "/work/proj", accountId: "work" }, "PATCH");
+    assert.equal(missing.status, 400);
+    await profileMgr.createProfile("work");
     const patchRes = await send(baseUrl, "/api/projects/default-account", { cwd: "/work/proj", accountId: "work" }, "PATCH");
     assert.strictEqual(patchRes.status, 200);
     assert.strictEqual(patchRes.json.defaultAccountId, "work");
+  });
+
+  it("launches the named Muse login selected for General and honors a project's explicit default login", async () => {
+    const connection = new FakeConnection();
+    let count = 0;
+    connection.replies.set("session/start", () => ({ session: { sessionId: `routed-${++count}` } }));
+    const home = await mkdtemp(join(tmpdir(), "ancilla-login-routing-"));
+    const profiles = createProfileManager({ home, platform: "linux", musePath: "muse" });
+    const named = await profiles.createProfile("work");
+    const probe: FactoryProbe = { targets: [], exits: [] };
+    const { base } = await start(connection, { home, profiles, hostFactory: fakeFactory(connection, probe) });
+    assert.equal((await send(base, "/api/settings/thread-provider", { providerId: "muse", accountId: "work" }, "PATCH")).status, 200);
+    const first = await send(base, "/api/sessions", { scope: "general" });
+    assert.equal(first.json.session.accountId, "work");
+    assert.equal(probe.targets.at(-1)?.env?.XDG_CONFIG_HOME, named.roots.config);
+    assert.equal((await send(base, "/api/projects/default-account", { cwd: home, providerId: "muse", accountId: null }, "PATCH")).status, 200);
+    const project = await send(base, "/api/sessions", { cwd: home });
+    assert.equal(project.json.session.accountId, null);
+    assert.notEqual(probe.targets.at(-1)?.env?.XDG_CONFIG_HOME, named.roots.config);
   });
 
   it("reports a session's account and a project's default account over the wire", async () => {

@@ -645,7 +645,6 @@ describe("voice forensic replay regressions", () => {
         museHost,
         museCatalogModels: () => ["muse-spark-1.3", "muse-wonder-full-1.0"],
         engineFactory: () => fakeSet,
-        lastProject: () => "/work/ancilla",
         scheduler: systemScheduler,
         idleUnloadMs: 50,
       });

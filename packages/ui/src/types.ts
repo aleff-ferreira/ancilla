@@ -229,7 +229,13 @@ export interface ProjectFolder {
   cloud?: CloudFolderMeta | null;
 }
 
+export interface ThreadProvider {
+  providerId: ProviderId;
+  accountId: string | null;
+}
+
 export interface ProjectView {
+  inheritsThreadProvider?: boolean;
   cwd: string;
   displayName: string;
   customName?: boolean;
@@ -253,6 +259,7 @@ export interface LiveView {
 }
 
 export interface SessionSummary {
+  scope?: "general" | "project";
   sessionId: string;
   cwd: string;
   title: string;

@@ -7,7 +7,7 @@ import type { PlanAccountUsage, PlanUsage, PlanUsageReport, PlanWindow } from ".
 import { humanize, formatDuration } from "./format.js";
 import type { ThreadFold } from "./fold.js";
 import type { AppState } from "./store.js";
-import { projectForCwd } from "./status.js";
+import { draftProvider } from "./status.js";
 
 export type PlanTone = "ok" | "warn" | "danger";
 
@@ -318,9 +318,8 @@ export function contextualPlanAccountId(state: AppState): string | null {
   if (state.route.kind === "usage" || state.route.kind === "settings") {
     return state.planUsageSelectedAccountId;
   }
-  const activeDirectory = state.route.kind === "new" ? state.route.cwd : state.prefs.lastProject;
-  const matchedProject = projectForCwd(state.projects, activeDirectory) ?? state.projects[0];
-  return matchedProject?.defaultAccountId ?? null;
+  const selection = draftProvider(state, state.route.kind === "new" ? state.route.cwd : null);
+  return selection.providerId === "muse" ? selection.accountId : null;
 }
 
 export function legacyPlanAccounts(

@@ -71,6 +71,9 @@ export interface AncillaClient {
   installLinuxMuse?(): Promise<LinuxSetupView>;
   cancelLinuxMuseInstall?(activeAttemptId: string): Promise<LinuxSetupView>;
   repairLinuxStorage?(targetAccountId?: string | null): Promise<LinuxSetupView>;
+  getThreadProvider?(): Promise<import("./types.js").ThreadProvider>;
+  setThreadProvider?(selection: import("./types.js").ThreadProvider): Promise<import("./types.js").ThreadProvider>;
+  inheritThreadProvider?(cwd: string): Promise<void>;
   listProjects(): Promise<ProjectView[]>;
   addProject(directoryPath: string, opts?: { create?: boolean }): Promise<{ cwd: string; warning: string | null }>;
   cloneProject(
@@ -112,7 +115,7 @@ export interface AncillaClient {
   discover(searchDirectory?: string): Promise<void>;
   startSession(
     initialCwd: string,
-    sessionOpts?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null; providerId?: ProviderId },
+    sessionOpts?: { approvalMode?: ApprovalMode; modelId?: string; accountId?: string | null; providerId?: ProviderId; useThreadDefault?: boolean },
   ): Promise<SessionSummary>;
   loadTranscript(targetSessionId: string, loadOpts?: { refresh?: boolean }): Promise<TranscriptLoad>;
   assetUrl(resourcePath: string): string;

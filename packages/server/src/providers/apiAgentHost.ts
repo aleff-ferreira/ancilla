@@ -298,7 +298,8 @@ export interface ApiAgentHostConfig {
   /** Optional BrainProvider factory override for deterministic unit tests. */
   brainFactory?: (modelId: string) => BrainProvider;
   /** Optional portable WorkingMemoryPacket compactor invoked on explicit or 75% auto-compaction. */
-  workingMemoryCompactor?: (session: CanonicalSessionState, history: readonly ChatMessage[]) => string | null;
+  workingMemoryCompactor?: (session: CanonicalSessionState, history: readonly ChatMessage[], project: string) => string | null;
+  projectForSession?: (sessionId: string) => string;
 }
 
 /**
@@ -722,12 +723,13 @@ export class ApiAgentHost implements AgentHost {
     const prefix = history.slice(0, splitAt);
     const tail = history.slice(splitAt);
 
-    let packet = this.config.workingMemoryCompactor?.(session, prefix) ?? null;
+    const project = this.config.projectForSession?.(session.sessionId) ?? session.workspaceRoot;
+    let packet = this.config.workingMemoryCompactor?.(session, prefix, project) ?? null;
     if (!packet) {
       const structured = renderWorkingMemoryPacket(
         projectWorkingMemoryPacket({
           sessionId: session.sessionId,
-          project: session.workspaceRoot,
+          project,
           providerId: "api",
           reason: "compaction_75pct",
           messages: prefix

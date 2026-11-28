@@ -84,8 +84,8 @@ export function ArchivedThreadsBody({
     for (const s of sessions) {
       const proj = projectForCwd(projects, s.cwd);
       const key = proj?.cwd ?? s.cwd;
-      const label = proj?.displayName ?? basename(s.cwd);
-      if (key && !seenCwds.has(key)) {
+      const label = s.scope === "general" ? "General" : proj?.displayName ?? basename(s.cwd);
+      if ((key || s.scope === "general") && !seenCwds.has(key)) {
         seenCwds.set(key, label);
       }
     }
@@ -95,7 +95,7 @@ export function ArchivedThreadsBody({
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
     return sessions.filter((sess) => {
-      if (projectFilter) {
+      if (projectFilter !== null) {
         const filterProj = projects.find((p) => p.cwd === projectFilter);
         const matchesProject = filterProj
           ? filterProj.folders.some((f) => f.cwd === sess.cwd)
@@ -106,6 +106,7 @@ export function ArchivedThreadsBody({
       const proj = projectForCwd(projects, sess.cwd);
       const folder = proj?.folders.find((f) => f.cwd === sess.cwd);
       return (
+        (sess.scope === "general" && "general".includes(q)) ||
         sess.title.toLowerCase().includes(q) ||
         sess.cwd.toLowerCase().includes(q) ||
         sess.sessionId.toLowerCase().includes(q) ||
@@ -252,7 +253,7 @@ export function ArchivedThreadsBody({
               const folderLabel =
                 proj && folder && folder.cwd !== proj.cwd
                   ? `${proj.displayName} / ${folder.displayName}`
-                  : (proj?.displayName ?? basename(sess.cwd));
+                  : (sess.scope === "general" ? "General" : proj?.displayName ?? basename(sess.cwd));
               const isRenaming = renamingId === sess.sessionId;
               const isConfirmingDelete = confirmDeleteId === sess.sessionId;
               const isRowBusy = busyId === sess.sessionId;

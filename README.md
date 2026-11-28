@@ -177,6 +177,10 @@ establish subscription allowance. See [subscription data sources](docs/subscript
 
 ## The everyday workspace
 
+**New thread** starts in General. Choose a project in the composer to work in its files. While composing in a project, **Send in General** opens a separate conversation with the current message and attachments. Replies and forks keep the scope of their thread.
+
+Choose the provider and account for new conversations in **Settings → New threads**. Projects inherit that choice until you set a project override. Changing the default applies to future threads. An existing thread keeps its provider and account until you switch it explicitly.
+
 | Capability | In Ancilla |
 | --- | --- |
 | **Projects and threads** | Group folders into projects, pin and archive threads, and discover sessions started from the `muse` terminal. |

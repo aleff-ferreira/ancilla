@@ -3,7 +3,7 @@
  * Sorts sidebar conversation entries by urgency and project association.
  */
 
-import type { ProjectView, SessionSummary } from "../types.js";
+import type { ProjectView, SessionSummary, ThreadProvider } from "../types.js";
 import type { ThreadFold } from "./fold.js";
 
 export type ThreadStatus = "approval" | "input" | "running" | "failed" | "unread" | "idle";
@@ -125,6 +125,12 @@ export function projectForCwd(
     }
   }
   return null;
+}
+
+export function draftProvider(state: { projects: ProjectView[]; threadProvider: ThreadProvider }, cwd: string | null): ThreadProvider {
+  const project = projectForCwd(state.projects, cwd);
+  if (!project || project.inheritsThreadProvider) return state.threadProvider;
+  return { providerId: project.defaultProviderId ?? "muse", accountId: project.defaultAccountId };
 }
 
 export function groupByProject(projects: ProjectView[], entries: SidebarEntry[]): ProjectGroup[] {

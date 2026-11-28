@@ -304,7 +304,7 @@ export function pullCompanionSync(
         })();
 
   const sessions = deps.daemonStore
-    .listFolders()
+    .listFolders({ includeGeneral: true })
     .flatMap((p) =>
       deps.daemonStore
         .listSessionsByProject(p.id, { includeArchived: true })
@@ -438,6 +438,7 @@ export function commitCompanionTurns(
     turnNumber: number;
     serverSeq: number;
     convMuseSession: string | null;
+    project: string | null;
   }
 
   const sideEffects: SideEffectItem[] = [];
@@ -511,26 +512,27 @@ export function commitCompanionTurns(
 
       // 3. Ensure conversation row exists
       const now = store.now();
-      let conv = store.get("SELECT id, title, project, muse_session FROM conversations WHERE id = ?", [turn.conversationId]);
+      const conv = store.get("SELECT title, project, muse_session FROM conversations WHERE id = ?", [turn.conversationId]);
+      const project = conv ? (typeof conv.project === "string" ? conv.project : null) : turn.project ?? null;
+      const matchingThread = (id: string | null): string | null => {
+        const thread = id ? deps.daemonStore.findSession(id) : null;
+        return thread && (thread.session.generalWorkspace ? null : thread.cwd) === project ? thread.session.id : null;
+      };
+      const previous = typeof conv?.muse_session === "string" ? conv.muse_session : null;
+      const convMuseSession = matchingThread(previous) ?? matchingThread(turn.museSessionId ?? null);
       if (!conv) {
-        const initTitle = titleOf(turn.title || turn.userText);
         store.run(
           "INSERT INTO conversations (id, title, project, muse_session, started_at, updated_at, turns) VALUES (?, ?, ?, ?, ?, ?, 0)",
-          [turn.conversationId, initTitle, turn.project ?? null, turn.museSessionId ?? null, effectiveOriginAt, now],
+          [turn.conversationId, titleOf(turn.title || turn.userText), project, convMuseSession, effectiveOriginAt, now],
         );
-        conv = store.get("SELECT id, title, project, muse_session FROM conversations WHERE id = ?", [turn.conversationId]);
       } else {
-        if ((conv.muse_session === null || conv.muse_session === undefined) && turn.museSessionId) {
-          store.run("UPDATE conversations SET muse_session = ? WHERE id = ?", [turn.museSessionId, turn.conversationId]);
+        if (previous !== convMuseSession) {
+          store.run("UPDATE conversations SET muse_session = ? WHERE id = ?", [convMuseSession, turn.conversationId]);
         }
         if (String(conv.title ?? "") === "" && turn.userText.trim() !== "") {
           store.run("UPDATE conversations SET title = ? WHERE id = ?", [titleOf(turn.title || turn.userText), turn.conversationId]);
         }
       }
-
-      const convMuseSession =
-        turn.museSessionId ??
-        (conv?.muse_session !== null && conv?.muse_session !== undefined ? String(conv.muse_session) : null);
 
       const maxTurnRow = store.get("SELECT COALESCE(MAX(turn), 0) AS max_turn FROM utterances WHERE conversation_id = ?", [turn.conversationId]);
       const turnNumber = Number(maxTurnRow?.max_turn ?? 0) + 1;
@@ -589,6 +591,7 @@ export function commitCompanionTurns(
         turnNumber,
         serverSeq: latestSeq,
         convMuseSession,
+        project,
       });
     }
 
@@ -621,7 +624,7 @@ export function commitCompanionTurns(
             now: fx.captureObservedAt,
             disallowTombstoneOverride: fx.disallowTombstoneOverride,
             offsetMinutes,
-            ...(fx.turn.project ? { project: fx.turn.project } : {}),
+            ...(fx.project ? { project: fx.project } : {}),
           },
         });
         if (cap.durable) anyDurableMemory = true;
@@ -638,7 +641,7 @@ export function commitCompanionTurns(
           occurredAt: fx.captureObservedAt,
           conversationId: fx.turn.conversationId,
           utteranceId: fx.userUtteranceId,
-          project: fx.turn.project ?? null,
+          project: fx.project,
         });
         if (ing.capturedIds.length > 0) anyDurableMemory = true;
       } catch {
@@ -658,7 +661,7 @@ export function commitCompanionTurns(
             occurredAt: fx.captureObservedAt,
             conversationId: fx.turn.conversationId,
             utteranceId: fx.assistantUtteranceId,
-            project: fx.turn.project ?? null,
+            project: fx.project,
           });
         } catch {
           /* ingest must not fail committed sync */
