@@ -34,6 +34,19 @@ export function extractTryCloudflareUrl(text: string): string | null {
   return null;
 }
 
+/**
+ * Starts the tunnel binary. Node refuses to run a Windows batch file without a shell, so a `.cmd` or `.bat`
+ * shim (a package manager's wrapper around cloudflared, for one) goes through `cmd.exe`; the arguments are
+ * fixed and built from a port number, never from user text, so nothing reaches the shell that was not ours.
+ */
+function spawnTunnelBinary(bin: string, args: string[]): ChildProcess {
+  const options = { stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"], windowsHide: true };
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    return spawn(`"${bin}"`, args, { ...options, shell: true });
+  }
+  return spawn(bin, args, options);
+}
+
 function findCloudflaredBinary(): string | null {
   const candidates = [
     process.env["ANCILLA_CLOUDFLARED_PATH"],
@@ -172,10 +185,19 @@ export class CompanionTunnelAdapter {
         resolve(this.snapshot());
       };
 
-      const child = spawn(bin, ["tunnel", "--url", targetUrl, "--no-autoupdate"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
+      let child: ChildProcess;
+      try {
+        child = spawnTunnelBinary(bin, ["tunnel", "--url", targetUrl, "--no-autoupdate"]);
+      } catch (err) {
+        // A binary the OS refuses to start must surface as a tunnel error, not as a rejected start().
+        settled = true;
+        this.child = null;
+        this.status = "error";
+        this.errorMessage = err instanceof Error ? err.message : String(err);
+        this.setRemoteUrl(undefined);
+        resolve(this.snapshot());
+        return;
+      }
       this.child = child;
 
       let logBuffer = "";

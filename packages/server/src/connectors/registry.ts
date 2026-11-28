@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
+import { GceWorkerReaper, makeGceRestDeleter, type GceInstanceDeleter } from "../cloud/workerReaper.js";
 import { AuditLog, maskArgs } from "./audit.js";
 import { buildCompanionAssistPlan, LocalAuthDetector, type CliExec, type CompanionAssistPlan, type QuickAuthHint } from "./autoConnect.js";
 import { CATALOG } from "./catalog.js";
 import { ConnectorError, type LiveConnection, type Opener } from "./connection.js";
-import { argsProblem, computeFlags, detach, Permit, ReadLog, reasonOf, WriteGate, type Approval, type HoldInput, type Trigger, type Verdict, type WriteCard } from "./gate.js";
+import { argsProblem, computeFlags, detach, Permit, ReadLog, reasonOf, WriteGate, type Approval, type CardField, type HoldInput, type Trigger, type Verdict, type WriteCard } from "./gate.js";
+import { evaluateGceCall, gceLeasesFileFor, gcePolicyFileFor, GcePolicyStore, GceWorkerLeaseStore } from "./gcePolicy.js";
 import { classOf, cleanPolicy, cut, DEFAULT_POLICY, offerTools, redact, RESULT_MAX, WRITE_CLASSES, type ConnectorCategory, type ConnectorManifest, type OAuthSpec, type OfferedTool, type ToolClass, type ToolEntry, type WriteClass, type WritePolicy, type WriteSetting } from "./manifest.js";
 import { OAuthFlowManager, pollDeviceToken, refreshOAuthToken, requestDeviceCode, revokeOAuthToken, type StartedDeviceFlow, type StartedOAuthFlow } from "./oauth.js";
 import type { OAuthClientConfig, OAuthCredentials, SecretStore } from "./secrets.js";
@@ -44,6 +46,10 @@ interface Saved {
   /** How many reversible changes the person has said yes to here: "always" is offered after the first. */
   yes?: number;
   authMethod?: "token" | "oauth";
+  /** Expiration timestamp (epoch ms) for short-lived non-OAuth tokens such as impersonated GCE worker SA tokens. */
+  tokenExpiresAt?: number;
+  /** Whether expiring short-lived GCE tokens should auto-refresh via IAM impersonation or local gcloud ADC. */
+  autoRefreshGce?: boolean;
 }
 
 export interface ConnectorOAuthView {
@@ -93,6 +99,7 @@ export interface RegistryDeps {
   fetchImpl?: typeof fetch;
   sshRunner?: SshRunner;
   sshHome?: string;
+  gceDeleter?: GceInstanceDeleter;
   cliExec?: CliExec;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
@@ -141,6 +148,7 @@ const PROPOSED = "Not done: this task was not started by the person, so it may n
 
 const CLIENT_ID_SHAPE = /^[!-~]{4,400}$/;
 const REFRESH_MARGIN_MS = 60_000;
+const GCE_DEFAULT_REFRESH_AFTER_MS = 55 * 60_000;
 
 const NOOP_CLI_EXEC: CliExec = async () => ({ exitCode: 1, stdout: "", stderr: "" });
 
@@ -151,6 +159,12 @@ export class ConnectorRegistry {
   private readonly refreshing = new Map<string, Promise<string>>();
   /** Managed OpenSSH host configurations and keypair helper for the `ssh` connector. */
   readonly ssh: SshHostStore;
+  /** Enforceable resource guardrails for the `google_compute` connector. */
+  readonly gcePolicy: GcePolicyStore;
+  /** Durable expiration leases for managed ephemeral GCE worker VMs. */
+  readonly gceLeases: GceWorkerLeaseStore;
+  /** Independent reaper that cleans up expired GCE worker VMs without LLM involvement. */
+  readonly gceReaper: GceWorkerReaper;
   /** Non-invasive local CLI and environment detector for one-click sign-in hints. */
   readonly localAuth: LocalAuthDetector;
   /** Where changes wait for the person. */
@@ -168,19 +182,61 @@ export class ConnectorRegistry {
       deps.sshRunner,
       deps.sshHome,
     );
+    const effectiveEnv = deps.env ?? (deps.file === null && !deps.cliExec ? {} : process.env);
+    this.gcePolicy = new GcePolicyStore(gcePolicyFileFor(deps.file), effectiveEnv);
+    this.gceLeases = new GceWorkerLeaseStore(gceLeasesFileFor(deps.file), () => this.now());
+    const fetchImpl = deps.fetchImpl ?? fetch;
     const cli = deps.cliExec ?? (deps.file === null ? NOOP_CLI_EXEC : undefined);
     this.localAuth = new LocalAuthDetector(
       this.ssh,
       cli,
       deps.sshHome,
-      deps.env ?? (deps.file === null && !deps.cliExec ? {} : process.env),
+      effectiveEnv,
       () => this.now(),
+      fetchImpl,
+      deps.log,
     );
+    const deleter =
+      deps.gceDeleter ??
+      makeGceRestDeleter(
+        async () => {
+          const oauth = this.deps.secrets.getOAuth?.("google_compute");
+          if (oauth?.refreshToken) {
+            const tok = await this.validAccessToken("google_compute");
+            if (tok.ok) return tok.token;
+          }
+          // Prefer short-lived IAM impersonation of ancilla-worker-ops (via ANCILLA_GCE_WORKER_SA or instance metadata)
+          // so scheduled worker reaps never use ancilla-cloud-vm's zero-Compute identity or expired 1-hour tokens.
+          const quotaProject = this.gcePolicy.get().quotaProject ?? this.gcePolicy.get().allowedProjects[0] ?? null;
+          const acquired = await this.localAuth.resolveGceToken(quotaProject).catch(() => null);
+          if (acquired?.accessToken) return acquired.accessToken;
+          const tok = await this.validAccessToken("google_compute");
+          if (tok.ok) return tok.token;
+          return null;
+        },
+        {
+          quotaProject: () => this.gcePolicy.get().quotaProject ?? this.gcePolicy.get().allowedProjects[0] ?? null,
+          fetchImpl,
+        },
+      );
+    this.gceReaper = new GceWorkerReaper({
+      policyStore: this.gcePolicy,
+      leaseStore: this.gceLeases,
+      deleter,
+      audit: deps.audit,
+      now: () => this.now(),
+      ...(deps.log ? { log: deps.log } : {}),
+    });
   }
 
   private openManifestConnection(manifest: ConnectorManifest, token: string, signal?: AbortSignal): Promise<LiveConnection> {
     if (manifest.transport.kind === "rest" && manifest.transport.driver === "ssh") {
       return Promise.resolve(openSshDriver(this.ssh));
+    }
+    if (manifest.id === "google_compute") {
+      const cfg = this.gcePolicy.get();
+      const quotaProject = cfg.quotaProject ?? cfg.allowedProjects[0] ?? null;
+      return this.deps.open(manifest, token, signal, quotaProject ? { extraHeaders: { "X-Goog-User-Project": quotaProject } } : undefined);
     }
     return this.deps.open(manifest, token, signal);
   }
@@ -347,7 +403,20 @@ export class ConnectorRegistry {
       if (!offering.offered.some((t) => t.name === manifest.probe.tool)) {
         return { ...base, ok: false, message: `${manifest.name} accepted the token, but its check tool (${manifest.probe.tool}) is not offered by this server.` };
       }
-      const result = await connection.call(manifest.probe.tool, manifest.probe.args, signal);
+      let probeArgs = manifest.probe.args;
+      if (manifest.id === "google_compute" && !probeArgs["project"]) {
+        const cfg = this.gcePolicy.get();
+        const project = cfg.quotaProject ?? cfg.allowedProjects[0] ?? null;
+        if (!project) {
+          return {
+            ...base,
+            ok: false,
+            message: "Configure quotaProject or allowedProjects in GCE policy (PATCH /api/assistant/connectors/google_compute/policy) before probing Google Compute Engine.",
+          };
+        }
+        probeArgs = { ...probeArgs, project };
+      }
+      const result = await connection.call(manifest.probe.tool, probeArgs, signal);
       if (result.isError) {
         return { ...base, ok: false, message: `${manifest.name} accepted the token, but the check failed: ${cut(redact(result.text, [token]).replace(/\s+/g, " "), 160)}` };
       }
@@ -361,36 +430,85 @@ export class ConnectorRegistry {
     }
   }
 
-  /** Returns a fresh access token, refreshing an expiring OAuth credential automatically when a refresh token is stored. */
+  /** Returns a fresh access token, refreshing expiring OAuth or short-lived GCE impersonation tokens automatically. */
   private async ensureFreshToken(id: string, manifest: ConnectorManifest): Promise<string | null> {
     const oauth = this.deps.secrets.getOAuth?.(id) ?? null;
-    if (!oauth || !oauth.refreshToken || !manifest.oauth) {
-      return this.deps.secrets.get(id);
-    }
-    if (oauth.expiresAt === undefined || oauth.expiresAt - this.now() > REFRESH_MARGIN_MS) {
-      return oauth.accessToken;
-    }
-    const existing = this.refreshing.get(id);
-    if (existing) return existing;
-
-    const { config: client } = this.oauthClientFor(id, manifest);
-    if (!client) return oauth.accessToken;
-
-    const job = (async () => {
-      try {
-        const refreshed = await refreshOAuthToken(manifest.oauth!, client, oauth.refreshToken!, {
-          ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
-          now: () => this.now(),
-        });
-        if (this.deps.secrets.setOAuth) this.deps.secrets.setOAuth(id, refreshed);
-        else this.deps.secrets.set(id, refreshed.accessToken);
-        return refreshed.accessToken;
-      } finally {
-        this.refreshing.delete(id);
+    if (oauth && oauth.refreshToken && manifest.oauth) {
+      if (oauth.expiresAt === undefined || oauth.expiresAt - this.now() > REFRESH_MARGIN_MS) {
+        return oauth.accessToken;
       }
-    })();
-    this.refreshing.set(id, job);
-    return job;
+      const existing = this.refreshing.get(id);
+      if (existing) return existing;
+
+      const { config: client } = this.oauthClientFor(id, manifest);
+      if (!client) return oauth.accessToken;
+
+      const job = (async () => {
+        try {
+          const refreshed = await refreshOAuthToken(manifest.oauth!, client, oauth.refreshToken!, {
+            ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+            now: () => this.now(),
+          });
+          if (!Object.hasOwn(this.load(), id)) {
+            throw new ConflictError(`${manifest.name} is not connected.`);
+          }
+          if (this.deps.secrets.setOAuth) this.deps.secrets.setOAuth(id, refreshed);
+          else this.deps.secrets.set(id, refreshed.accessToken);
+          return refreshed.accessToken;
+        } finally {
+          this.refreshing.delete(id);
+        }
+      })();
+      this.refreshing.set(id, job);
+      return job;
+    }
+
+    if (id === "google_compute") {
+      const entry = this.connectedEntry(id);
+      const stored = this.deps.secrets.get(id);
+      if (!entry || stored === null) return stored;
+      const now = this.now();
+      const expiresAt = entry.tokenExpiresAt;
+      const needsRefresh =
+        expiresAt !== undefined
+          ? expiresAt - now <= REFRESH_MARGIN_MS
+          : now - entry.connectedAt >= GCE_DEFAULT_REFRESH_AFTER_MS;
+      if (!needsRefresh) return stored;
+
+      const existing = this.refreshing.get(id);
+      if (existing) return existing;
+
+      const job = (async () => {
+        try {
+          const quotaProject = this.gcePolicy.get().quotaProject ?? this.gcePolicy.get().allowedProjects[0] ?? null;
+          const fresh = await this.localAuth.resolveGceToken(quotaProject);
+          // Guard against concurrent disconnect() while impersonation/gcloud refresh was in flight.
+          const liveEntry = this.connectedEntry(id);
+          if (!liveEntry) {
+            throw new ConflictError(`${manifest.name} is not connected.`);
+          }
+          if (fresh?.accessToken) {
+            this.deps.secrets.set(id, fresh.accessToken);
+            liveEntry.tokenExpiresAt = fresh.expiresAt;
+            liveEntry.autoRefreshGce = true;
+            this.persist();
+            return fresh.accessToken;
+          }
+          if (entry.autoRefreshGce === true && expiresAt !== undefined && expiresAt <= this.now()) {
+            throw new ConnectorError(
+              "Short-lived Google Compute Engine token expired and could not be refreshed via IAM impersonation or gcloud.",
+            );
+          }
+          return stored;
+        } finally {
+          this.refreshing.delete(id);
+        }
+      })();
+      this.refreshing.set(id, job);
+      return job;
+    }
+
+    return this.deps.secrets.get(id);
   }
 
   // ------------------------------------------------------------------------------------------------------------- what a person does
@@ -539,6 +657,23 @@ export class ConnectorRegistry {
         }
       }
       return this.connect("ssh", SSH_SENTINEL_TOKEN);
+    }
+    if (id === "google_compute") {
+      const quotaProject = this.gcePolicy.get().quotaProject ?? this.gcePolicy.get().allowedProjects[0] ?? null;
+      const acquired = await this.localAuth.resolveGceToken(quotaProject);
+      if (!acquired) {
+        throw new ConflictError(
+          "Could not acquire a Google Compute Engine token via IAM impersonation (ANCILLA_GCE_WORKER_SA) or local gcloud ADC.",
+        );
+      }
+      const view = await this.connect("google_compute", acquired.accessToken);
+      const entry = this.connectedEntry("google_compute");
+      if (entry) {
+        entry.tokenExpiresAt = acquired.expiresAt;
+        entry.autoRefreshGce = true;
+        this.persist();
+      }
+      return view;
     }
     const token = await this.localAuth.resolveToken(id);
     if (!token) {
@@ -779,6 +914,7 @@ export class ConnectorRegistry {
   }
 
   close(): void {
+    this.gceReaper.stop();
     this.oauthFlows.closeAll();
   }
 
@@ -847,9 +983,33 @@ export class ConnectorRegistry {
       await connection.close();
       throw error;
     }
+    const offeredTools =
+      manifest.id === "google_compute"
+        ? offering.offered.map((tool) => {
+            if (tool.name !== "create_instance") return tool;
+            const cfg = this.gcePolicy.get();
+            const props =
+              typeof tool.parameters["properties"] === "object" && tool.parameters["properties"] !== null
+                ? { ...(tool.parameters["properties"] as Record<string, unknown>) }
+                : {};
+            props["ttlMinutes"] = {
+              type: "integer",
+              minimum: 5,
+              maximum: cfg.maxTtlMinutes,
+              default: cfg.defaultTtlMinutes,
+            };
+            return {
+              ...tool,
+              parameters: {
+                ...tool.parameters,
+                properties: props,
+              },
+            };
+          })
+        : offering.offered;
     return new Session({
       manifest,
-      offered: offering.offered,
+      offered: offeredTools,
       connection,
       token,
       knownSecrets,
@@ -858,6 +1018,8 @@ export class ConnectorRegistry {
       now: () => this.now(),
       run,
       policy: () => this.policy(id),
+      gcePolicy: this.gcePolicy,
+      gceLeases: this.gceLeases,
       yes: () => this.connectedEntry(id)?.yes ?? 0,
       countYes: () => {
         const entry = this.connectedEntry(id);
@@ -895,7 +1057,7 @@ export class ConnectorRegistry {
     const session = await this.open(card.connector, { task: null, trigger: "person", goal: "" });
     try {
       const text = await session.sendApproved(card.tool, args, approval, { task: null, signal });
-      return { done: true, text };
+      return { done: !text.startsWith("Not done:"), text };
     } finally {
       await session.close().catch(() => undefined);
     }
@@ -913,6 +1075,8 @@ interface SessionDeps {
   now: () => number;
   run: SessionRun;
   policy: () => WritePolicy;
+  gcePolicy: GcePolicyStore;
+  gceLeases: GceWorkerLeaseStore;
   yes: () => number;
   countYes: () => void;
   allowAlways: () => void;
@@ -956,6 +1120,13 @@ class Session implements ConnectorSession {
     const { audit, manifest, knownSecrets } = this.deps;
     const started = this.deps.now();
     const masked = maskArgs(args, knownSecrets);
+    if (manifest.id === "google_compute") {
+      const checked = evaluateGceCall(name, args, this.deps.gcePolicy.get(), this.deps.gceLeases.active());
+      if (!checked.allowed) {
+        audit.add({ at: started, kind: "call", connector: manifest.id, task: ctx.task, tool: name, args: masked, ok: false, note: `gce policy refused: ${checked.reason}` });
+        return `Not allowed by GCE policy: ${checked.reason}`;
+      }
+    }
     try {
       const result = await this.deps.connection.call(name, args, ctx.signal);
       const text = redact(result.text, knownSecrets);
@@ -993,6 +1164,15 @@ class Session implements ConnectorSession {
       refused(`switched off: ${cls}`);
       return this.switchedOff(cls);
     }
+    let extraFields: CardField[] | undefined;
+    if (manifest.id === "google_compute") {
+      const checked = evaluateGceCall(name, args, this.deps.gcePolicy.get(), this.deps.gceLeases.active());
+      if (!checked.allowed) {
+        refused(`gce policy: ${checked.reason}`);
+        return `Not done: ${checked.reason}`;
+      }
+      if (checked.cardExtraFields.length > 0) extraFields = checked.cardExtraFields;
+    }
     const target = entry.target?.(args) ?? null;
     const flags = computeFlags({ args, target, goal: run.goal, reads: this.reads, known: knownSecrets });
     const input: HoldInput = {
@@ -1003,6 +1183,7 @@ class Session implements ConnectorSession {
       cls,
       what: entry.text,
       args,
+      ...(extraFields ? { extraFields } : {}),
       target,
       flags,
       // "Always" is offered for a reversible change after a first yes, and never while the task holds text a stranger wrote.
@@ -1041,11 +1222,34 @@ class Session implements ConnectorSession {
     const call = { connector: manifest.id, tool: name, args, task: ctx.task };
     const redeemed = gate.redeem(approval, call);
     if (!redeemed.ok) return `Not done: ${redeemed.why}. Nothing was changed.`;
+    let wireArgs = args;
+    let leaseSpec: { project: string; zone: string; name: string; machineType: string; ttlMinutes: number; estimatedHourlyUsd: number; estimatedLeaseUsd: number } | undefined;
+    if (manifest.id === "google_compute") {
+      const checked = evaluateGceCall(name, args, this.deps.gcePolicy.get(), this.deps.gceLeases.active());
+      if (!checked.allowed) {
+        gate.executed(call, { ok: false, size: 0, ms: 0, note: `gce policy refused at execution: ${checked.reason}` });
+        return `Not done: ${checked.reason} Nothing was changed.`;
+      }
+      wireArgs = checked.wireArgs;
+      leaseSpec = checked.leaseSpec;
+    }
     const started = this.deps.now();
     try {
-      const result = await this.send(redeemed.permit, name, args, ctx.signal);
+      const result = await this.send(redeemed.permit, name, args, wireArgs, ctx.signal);
       const text = redact(result.text, knownSecrets);
       gate.executed(call, { ok: !result.isError, size: text.length, ms: this.deps.now() - started });
+      if (!result.isError && manifest.id === "google_compute") {
+        if (name === "create_instance" && leaseSpec) {
+          this.deps.gceLeases.recordCreated(leaseSpec);
+        } else if (name === "delete_instance") {
+          const project = typeof wireArgs["project"] === "string" ? wireArgs["project"] : "";
+          const zone = typeof wireArgs["zone"] === "string" ? wireArgs["zone"] : "";
+          const instName = typeof wireArgs["name"] === "string" ? wireArgs["name"] : "";
+          if (project && zone && instName) {
+            this.deps.gceLeases.markDeleted(project, zone, instName, "deleted");
+          }
+        }
+      }
       const shown = cut(text, RESULT_MAX);
       if (result.isError) return `The tool reported an error: ${shown === "" ? "(no details)" : shown}`;
       return shown === "" ? "Done." : shown;
@@ -1057,9 +1261,9 @@ class Session implements ConnectorSession {
   }
 
   /** The one place a change reaches the server: it takes the permit the gate made for exactly this connector, tool and arguments. */
-  private send(permit: Permit, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; isError: boolean }> {
-    if (!(permit instanceof Permit) || !permit.matches(this.deps.manifest.id, name, args)) throw new ConnectorError("A change was about to be sent without an approval that matches it, so it was not sent.");
-    return this.deps.connection.call(name, args, signal);
+  private send(permit: Permit, name: string, approvedArgs: Record<string, unknown>, wireArgs: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; isError: boolean }> {
+    if (!(permit instanceof Permit) || !permit.matches(this.deps.manifest.id, name, approvedArgs)) throw new ConnectorError("A change was about to be sent without an approval that matches it, so it was not sent.");
+    return this.deps.connection.call(name, wireArgs, signal);
   }
 
   async close(): Promise<void> {

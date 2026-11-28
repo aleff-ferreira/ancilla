@@ -229,6 +229,7 @@ describe("the HTTP surface of the connectors", () => {
         ["brevo", false],
         ["hostinger", false],
         ["ssh", false],
+        ["google_compute", false],
       ],
     );
     assert.match(body.storage, /only your user account can read|memory/);

@@ -34,6 +34,10 @@ function formatCliUsage(): string {
     `  --tunnel <mode>   remote internet tunnel mode: off, cloudflared, tailscale, external`,
     `  --remote-url <u>  explicit https:// URL for external tunnel mode`,
     `  --no-mdns         disable best-effort _ancilla._tcp mDNS advertisement`,
+    `  --cloud-mode      enable hardened Ancilla Cloud mode (requires strong token, loopback bind, no mDNS/trycloudflare)`,
+    `  --require-master-key  refuse startup unless --master-key-fd or --master-key-file supplies an AES-256-GCM master key`,
+    `  --allow-non-loopback-cloud  explicitly allow non-loopback bind in --cloud-mode (only for private interfaces)`,
+    `  --workspace-root <dir>  restrict project, session, and file APIs to this directory (repeatable)`,
     ``,
     `Subcommands:`,
     `  service install|status|uninstall   manage opt-in user-session background daemon`,
@@ -43,7 +47,7 @@ function formatCliUsage(): string {
 const RECOGNIZED_PARAM_FLAGS = [
   "--port", "--host", "--data-dir", "--static", "--token", "--token-file", "--master-key-fd", "--master-key-file",
   "--allow-origin", "--allow-host", "--distro", "--runtime", "--muse",
-  "--companion-tls-port", "--remote-url", "--tunnel",
+  "--companion-tls-port", "--remote-url", "--tunnel", "--workspace-root",
 ];
 /** Prohibits equals-style flags (--flag=value) to guard against accidental token exposure or silent misconfiguration. */
 function enforceSeparatedArgFormat(cliArgs: string[]): void {
@@ -215,6 +219,7 @@ async function executeCliMain(): Promise<void> {
       : localConfig.companionTls;
   const remoteUrl =
     retrieveSingleFlag(processArguments, "--remote-url") ??
+    (process.env["ANCILLA_REMOTE_URL"]?.trim() || undefined) ??
     localConfig.remoteUrl;
   const tunnelRaw = retrieveSingleFlag(processArguments, "--tunnel") ?? localConfig.tunnel;
   const tunnel =
@@ -224,6 +229,15 @@ async function executeCliMain(): Promise<void> {
         ? "external"
         : undefined;
   const mdns = processArguments.includes("--no-mdns") ? false : localConfig.mdns;
+  const cloudMode = processArguments.includes("--cloud-mode") ? true : (localConfig.cloudMode ?? false);
+  const requireMasterKey = processArguments.includes("--require-master-key") ? true : (localConfig.requireMasterKey ?? false);
+  const allowNonLoopbackCloud = processArguments.includes("--allow-non-loopback-cloud")
+    ? true
+    : (localConfig.allowNonLoopbackCloud ?? false);
+  const workspaceRoots = [
+    ...retrieveMandatoryFlags(processArguments, "--workspace-root"),
+    ...(localConfig.workspaceRoots ?? []),
+  ];
   const server = new AncillaServer({
     hostWaits: CLI_HOST_WAITS,
     hostStartTimeoutMs: resolvedTimeoutMs,
@@ -242,6 +256,10 @@ async function executeCliMain(): Promise<void> {
     ...(remoteUrl ? { remoteUrl } : {}),
     ...(tunnel ? { tunnel } : {}),
     ...(mdns !== undefined ? { mdns } : {}),
+    ...(cloudMode ? { cloudMode: true } : {}),
+    ...(requireMasterKey ? { requireMasterKey: true } : {}),
+    ...(allowNonLoopbackCloud ? { allowNonLoopbackCloud: true } : {}),
+    ...(workspaceRoots.length > 0 ? { workspaceRoots } : {}),
     allowOrigins: retrieveMultipleFlags(processArguments, "--allow-origin"),
     allowHosts: [...canonicalHosts, ...(localConfig.allowHosts ?? [])],
     distro: retrieveSingleFlag(processArguments, "--distro") ?? localConfig.distro,

@@ -1,0 +1,22 @@
+[Unit]
+Description=Ancilla Cloud Hot Encrypted Backup (VACUUM INTO -> AES-256-GCM -> GCS)
+After=ancilla-cloud.service network-online.target
+
+[Service]
+Type=oneshot
+User=ancilla
+Group=ancilla
+WorkingDirectory=/opt/ancilla/current
+EnvironmentFile=-/etc/ancilla/ancilla-cloud.env
+ExecStart=/usr/local/bin/node /opt/ancilla/current/scripts/cloud/backup-restore.mjs backup \
+  --data-dir /var/lib/ancilla/data \
+  --out-dir /var/lib/ancilla/backups \
+  --key-file /etc/ancilla/backup.key \
+  --include-encrypted-secrets \
+  --keep 14 \
+  --gcs-bucket "${ANCILLA_BACKUP_BUCKET}"
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ancilla/backups /var/lib/ancilla/data
+SyslogIdentifier=ancilla-backup

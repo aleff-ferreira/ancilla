@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars after explicitly authorizing API enablement and billing linkage.
+# Never commit real credentials or secrets to this file.
+
+project_id                  = "ancilla-cloud-prod"
+billing_account_id          = "XXXXXX-XXXXXX-XXXXXX"
+region                      = "us-east1"
+zone                        = "us-east1-b"
+instance_name               = "ancilla-cloud-primary"
+machine_type                = "e2-small"
+boot_disk_size_gb           = 10
+data_disk_size_gb           = 20
+data_disk_type              = "pd-standard"
+use_cloud_nat               = false
+enable_iap_ssh              = true
+monthly_budget_alert_amount = 25
+monthly_budget_currency     = "GBP"
+alert_email                 = ""
+worker_name_prefix          = "ancilla-worker-"
+enable_worker_operator_sa   = true

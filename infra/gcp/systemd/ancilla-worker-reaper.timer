@@ -1,0 +1,10 @@
+[Unit]
+Description=Sweep expired Ancilla GCE worker VMs every 5 minutes (independent of Ancilla LLM loop)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

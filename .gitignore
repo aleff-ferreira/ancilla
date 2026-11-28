@@ -62,6 +62,14 @@ projects/
 # Worktree & Temporary Branch Checkouts
 .claude/worktrees/
 
+# Terraform & Encrypted Backup Artifacts
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.ancilla-backup.enc
+
 # Android & Gradle Local Artifacts
 apps/android/.gradle/
 apps/android/local.properties

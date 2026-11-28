@@ -1,0 +1,7 @@
+[Unit]
+Description=Ancilla Cloud Local Health Watchdog
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ancilla-healthcheck.sh
+SyslogIdentifier=ancilla-healthcheck

@@ -165,6 +165,9 @@ import { ConnectorRegistry } from "./connectors/registry.js";
 import { handleConnectors, isConnectorPath } from "./connectors/routes.js";
 import { ConnectorRunner } from "./connectors/runner.js";
 import { FileSecretStore } from "./connectors/secrets.js";
+import { createEncryptedBackup, listLocalBackups } from "./cloud/backup.js";
+import { isDeviceTokenPathAllowed, isWorkspacePathAllowed, normalizeWorkspaceRoots, validateCloudStartup } from "./cloud/policy.js";
+import { CloudSyncManager } from "./cloud/syncManager.js";
 import { PowerShellCollector } from "./sentinel/collector.js";
 import { SentinelHost } from "./sentinel/host.js";
 import { standaloneSupport } from "./sentinel/registrar.js";
@@ -194,7 +197,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.34.0";
+export const ANCILLA_VERSION = "0.35.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -317,6 +320,11 @@ export interface ServerOptions {
   remoteUrl?: string | null;
   tunnel?: TunnelMode;
   mdns?: boolean;
+  cloudMode?: boolean;
+  requireMasterKey?: boolean;
+  allowNonLoopbackCloud?: boolean;
+  workspaceRoots?: string[];
+  backupDir?: string;
 }
 
 interface StartToken {
@@ -985,6 +993,7 @@ export class AncillaServer {
   private readonly companionTlsStore: CompanionTlsStore;
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
+  private cloudSyncManager: CloudSyncManager | null = null;
   private readonly trustedHosts: ReadonlySet<string>;
   private readonly enforceHost: boolean;
   private readonly refusedHostsLogged = new Set<string>();
@@ -1100,6 +1109,11 @@ export class AncillaServer {
       | "remoteUrl"
       | "tunnel"
       | "mdns"
+      | "cloudMode"
+      | "requireMasterKey"
+      | "allowNonLoopbackCloud"
+      | "workspaceRoots"
+      | "backupDir"
     >
   > &
     Pick<
@@ -1119,6 +1133,10 @@ export class AncillaServer {
       | "remoteUrl"
       | "tunnel"
       | "mdns"
+      | "cloudMode"
+      | "requireMasterKey"
+      | "allowNonLoopbackCloud"
+      | "backupDir"
     > & {
       platform: string;
       distro?: string;
@@ -1126,6 +1144,7 @@ export class AncillaServer {
       hostFactory: HostFactory;
       exec: ExecFn;
       loginSpawn: LoginSpawn;
+      workspaceRoots: string[];
     };
   private readonly loginChildren = new Map<string, LoginChild>();
   private readonly loginAttempts = new Map<
@@ -1196,24 +1215,30 @@ export class AncillaServer {
     const resolvedToken =
       serverOpts.token !== undefined ? serverOpts.token : (process.env["ANCILLA_SERVER_TOKEN"]?.trim() || null);
 
+    const cloudMode = serverOpts.cloudMode === true;
     this.options = {
       port: serverOpts.port ?? 3127,
       host: serverOpts.host ?? "127.0.0.1",
       dataDir: serverOpts.dataDir ?? ":memory:",
       staticDir: serverOpts.staticDir ? resolve(serverOpts.staticDir) : null,
       token: resolvedToken,
-      hmacSessionCookies: serverOpts.hmacSessionCookies,
+      hmacSessionCookies: cloudMode ? true : serverOpts.hmacSessionCookies,
       publicHealth: serverOpts.publicHealth,
       residentMode: serverOpts.residentMode,
       tokenFile: serverOpts.tokenFile ?? null,
       connectorFetch: serverOpts.connectorFetch,
       connectorOpener: serverOpts.connectorOpener,
-      companionTls: serverOpts.companionTls,
+      companionTls: cloudMode ? (serverOpts.companionTls === true ? true : false) : serverOpts.companionTls,
       companionTlsHost: serverOpts.companionTlsHost ?? "0.0.0.0",
       companionTlsPort: serverOpts.companionTlsPort,
       remoteUrl: serverOpts.remoteUrl ?? null,
       tunnel: serverOpts.tunnel,
-      mdns: serverOpts.mdns,
+      mdns: cloudMode ? false : serverOpts.mdns,
+      cloudMode,
+      requireMasterKey: serverOpts.requireMasterKey === true,
+      allowNonLoopbackCloud: serverOpts.allowNonLoopbackCloud === true,
+      workspaceRoots: normalizeWorkspaceRoots(serverOpts.workspaceRoots),
+      backupDir: serverOpts.backupDir,
       allowOrigins: serverOpts.allowOrigins ? [...serverOpts.allowOrigins] : [],
       allowHosts: serverOpts.allowHosts ? [...serverOpts.allowHosts] : [],
       platform: serverOpts.platform ?? process.platform,
@@ -1390,6 +1415,9 @@ export class AncillaServer {
         }),
         audit,
       };
+      if (this.options.cloudMode && folder !== null) {
+        this.connectorState.registry.gceReaper.start(60_000);
+      }
     }
     return this.connectorState;
   }
@@ -2010,6 +2038,11 @@ export class AncillaServer {
         refuse(401, "Missing or invalid token.");
         return;
       }
+      const wsAuth = this.authenticateBearer(req);
+      if (wsAuth?.kind === "device" && !isDeviceTokenPathAllowed("GET", path)) {
+        refuse(403, "Paired companion devices are not permitted to open this WebSocket.");
+        return;
+      }
       if (path === BROWSER_SOCKET_PATH) {
         this.browserSockets ??= new BrowserSocketServer(() => this.browserFor(), (line) => this.log(line));
         this.browserSockets.handleUpgrade(req, socket, head);
@@ -2497,6 +2530,18 @@ export class AncillaServer {
   }
 
   async listen(): Promise<{ port: number; host: string }> {
+    const cloudRefusal = validateCloudStartup({
+      cloudMode: this.options.cloudMode === true,
+      requireMasterKey: this.options.requireMasterKey === true,
+      allowNonLoopbackCloud: this.options.allowNonLoopbackCloud === true,
+      host: this.options.host,
+      token: this.options.token ?? null,
+      hasMasterKey: this.masterKey !== null,
+      ...(this.options.tunnel ? { tunnel: this.options.tunnel } : {}),
+    });
+    if (cloudRefusal) {
+      throw new Error(cloudRefusal);
+    }
     // This server can run commands in the user's projects. Reaching it from the network takes a credential, and
     // nothing here would notice a missing one later, so the refusal comes before anything is bound, and before any
     // wait on the folder's lock.
@@ -2540,9 +2585,22 @@ export class AncillaServer {
     if (!this.closed) {
       this.assistantFor(false);
     }
+    // In cloud mode, eagerly initialize connectors so the independent GCE worker reaper starts immediately
+    // on boot/restart and /api/cloud/status reports GCE policy and active worker leases right away.
+    if (!this.closed && this.options.cloudMode && this.options.dataDir !== ":memory:") {
+      this.connectorsFor();
+    }
+    if (
+      !this.closed &&
+      !this.options.cloudMode &&
+      this.options.dataDir !== ":memory:" &&
+      existsSync(join(this.options.dataDir, "cloud-sync.json"))
+    ) {
+      this.cloudSyncFor().startAutoSyncIfConfigured();
+    }
     // The Sentinel opens here only when Watch was left on; otherwise it opens when something asks about it. It is taken over here,
-    // or, when the standalone Sentinel already runs it, attached to.
-    if (!this.closed && this.options.dataDir !== ":memory:") {
+    // or, when the standalone Sentinel already runs it, attached to. Cloud hosts do not run the desktop Wi-Fi/power Sentinel.
+    if (!this.closed && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
       try {
         await this.sentinelHostFor().start();
       } catch (error) {
@@ -2678,6 +2736,7 @@ export class AncillaServer {
       ...(tunnel.remoteUrl ? { remoteUrl: tunnel.remoteUrl } : {}),
       tunnelStatus: tunnel.tunnelStatus,
       tunnelMode: tunnel.mode,
+      serverRole: this.options.cloudMode ? "cloud" : "desktop",
     };
   }
 
@@ -2693,6 +2752,12 @@ export class AncillaServer {
     const listenAddr = this.server.address();
     const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     const mode = opts.mode ?? (opts.remoteUrl ? "external" : "cloudflared");
+    if (this.options.cloudMode && mode === "cloudflared") {
+      throw new HttpError(
+        403,
+        "Unauthenticated trycloudflare quick tunnels are disabled in cloud mode; use Tailscale or an authenticated external HTTPS reverse proxy.",
+      );
+    }
     await this.companionTunnel.start({
       mode,
       localPort,
@@ -2865,6 +2930,8 @@ export class AncillaServer {
     this.connectorRunner = null;
     this.connectorState?.registry.close();
     this.connectorState = null;
+    this.cloudSyncManager?.close();
+    this.cloudSyncManager = null;
     this.sentinelHost?.close();
     this.sentinelHost = null;
     await this.browserService?.dispose().catch(() => undefined);
@@ -3052,9 +3119,30 @@ export class AncillaServer {
     if (typeof rawOrigin !== "string" || rawOrigin.length === 0) {
       return (null);
     }
-    const hostHeader = typeof incomingReq.headers["host"] === "string" ? incomingReq.headers["host"] : "";
-    if (hostHeader.length > 0 && (rawOrigin === `http://${hostHeader}` || rawOrigin === `https://${hostHeader}`)) {
-      return (null);
+    const hostHeader = typeof incomingReq.headers["host"] === "string" ? incomingReq.headers["host"].trim().toLowerCase() : "";
+    if (hostHeader.length > 0) {
+      const lowerOrigin = rawOrigin.trim().toLowerCase();
+      const forwardedProto = headerText(incomingReq, "x-forwarded-proto")?.toLowerCase().split(",")[0]?.trim();
+      const httpsOnlyProxy = forwardedProto === "https";
+      try {
+        const parsedOrigin = new URL(lowerOrigin);
+        const isHttps = parsedOrigin.protocol === "https:";
+        const isHttp = parsedOrigin.protocol === "http:";
+        if ((isHttps || (isHttp && !httpsOnlyProxy)) && !parsedOrigin.username && !parsedOrigin.password) {
+          const defaultPort = isHttps ? "443" : "80";
+          const isCanonicalOrigin =
+            lowerOrigin === parsedOrigin.origin ||
+            (parsedOrigin.port === "" && lowerOrigin === `${parsedOrigin.protocol}//${parsedOrigin.hostname}:${defaultPort}`);
+          const hostMatches =
+            hostHeader === parsedOrigin.host ||
+            (parsedOrigin.port === "" && hostHeader === `${parsedOrigin.hostname}:${defaultPort}`);
+          if (isCanonicalOrigin && hostMatches) {
+            return (null);
+          }
+        }
+      } catch {
+        /* malformed Origin stays treated as foreign */
+      }
     }
     return rawOrigin;
   }
@@ -3396,6 +3484,18 @@ export class AncillaServer {
       this.fail(outgoingRes, 401, "Missing or invalid token.");
       return;
     }
+    if (!isPairComplete && !isPublicHealth) {
+      const bearerAuth = this.authenticateBearer(incomingReq);
+      if (bearerAuth?.kind === "device" && !isDeviceTokenPathAllowed(httpMethod, routePath)) {
+        this.fail(
+          outgoingRes,
+          403,
+          "Paired companion devices are not permitted to access this endpoint.",
+          "device_scope_forbidden",
+        );
+        return;
+      }
+    }
     if (this.closed && !(httpMethod === "GET" && routePath === "/api/health")) {
       this.fail(outgoingRes, 503, "Ancilla is shutting down.");
       return;
@@ -3481,7 +3581,7 @@ export class AncillaServer {
     }
 
     if (path === "/api/health" && method === "GET") {
-      if (!this.authorized(req, opts)) {
+      if (!this.authorized(req, opts) || (this.options.cloudMode && !this.isServerAuthorized(req, opts))) {
         this.json(res, 200, {
           ok: true,
           closing: this.closed,
@@ -3586,6 +3686,254 @@ export class AncillaServer {
       const responseStream = res;
       this.serveEvents(responseStream, req, url);
       return (true);
+    }
+
+    if (path === "/api/cloud/status" && method === "GET") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may read cloud status.");
+      }
+      const mem = process.memoryUsage();
+      const assistant = this.assistantFor(false);
+      const pairedDevices = this.companionDevices.listDevices(assistant?.store ?? null);
+      const activePaired = pairedDevices.filter((d) => d.revokedAt === undefined).length;
+      const backupDir = this.cloudBackupDir();
+      const backups = backupDir ? listLocalBackups(backupDir) : [];
+      const latestBackup = backups[0] ?? null;
+      const gceState = this.connectorState
+        ? {
+            policy: this.connectorState.registry.gcePolicy.get(),
+            activeLeases: this.connectorState.registry.gceLeases.active(),
+          }
+        : null;
+      const dbSizes: Record<string, number> = {};
+      if (this.options.dataDir !== ":memory:") {
+        for (const name of [DB_FILE, ASSISTANT_DB_FILE]) {
+          const st = await stat(join(this.options.dataDir, name)).catch(() => null);
+          if (st) dbSizes[name] = st.size;
+        }
+      }
+      const cloudSync =
+        !this.options.cloudMode &&
+        (this.cloudSyncManager !== null ||
+          (this.options.dataDir !== ":memory:" && existsSync(join(this.options.dataDir, "cloud-sync.json"))))
+          ? this.cloudSyncFor().status()
+          : null;
+      this.json(res, 200, {
+        ok: true,
+        version: ANCILLA_VERSION,
+        serverRole: this.options.cloudMode ? "cloud" : "desktop",
+        cloudMode: this.options.cloudMode === true,
+        requireMasterKey: this.options.requireMasterKey === true,
+        encryptedSecretsActive: this.masterKey !== null,
+        workspaceRoots: this.options.workspaceRoots,
+        uptimeSeconds: Math.floor(process.uptime()),
+        memory: {
+          rssBytes: mem.rss,
+          heapUsedBytes: mem.heapUsed,
+          heapTotalBytes: mem.heapTotal,
+        },
+        databases: {
+          sizesBytes: dbSizes,
+          assistantSchemaVersion: assistant ? assistant.store.schema().version : null,
+        },
+        pairedDevices: { total: pairedDevices.length, active: activePaired },
+        backups: {
+          dir: backupDir,
+          count: backups.length,
+          latest: latestBackup ? { backupId: latestBackup.backupId, bytes: latestBackup.bytes, mtimeMs: latestBackup.mtimeMs } : null,
+        },
+        gce: gceState,
+        ...(cloudSync ? { cloudSync } : {}),
+      });
+      return true;
+    }
+
+    if (path === "/api/cloud/sync/status" && method === "GET") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may read cloud sync status.");
+      }
+      if (this.options.cloudMode) {
+        this.json(res, 200, {
+          ok: true,
+          serverRole: "cloud",
+          paired: false,
+          note: "This server is the authoritative Ancilla Cloud home.",
+        });
+        return true;
+      }
+      this.json(res, 200, { ok: true, status: this.cloudSyncFor().status() });
+      return true;
+    }
+
+    if (path === "/api/cloud/sync/pair" && method === "POST") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may pair with Ancilla Cloud.");
+      }
+      if (this.options.cloudMode) {
+        throw new HttpError(409, "An Ancilla Cloud server is the authoritative home and cannot pair as a sync client.");
+      }
+      const pairBody = await this.readBody(req);
+      const serverUrl = str(pairBody["serverUrl"]);
+      const pairCode = str(pairBody["pairCode"]);
+      if (!serverUrl || !pairCode) {
+        throw new HttpError(400, "serverUrl and pairCode are required.");
+      }
+      const name = str(pairBody["name"]) ?? undefined;
+      const autoSync = typeof pairBody["autoSync"] === "boolean" ? pairBody["autoSync"] : undefined;
+      const intervalMs = typeof pairBody["intervalMs"] === "number" ? pairBody["intervalMs"] : undefined;
+      const syncNow = typeof pairBody["syncNow"] === "boolean" ? pairBody["syncNow"] : undefined;
+      try {
+        const paired = await this.cloudSyncFor().pair({
+          serverUrl,
+          pairCode,
+          ...(name !== undefined ? { name } : {}),
+          ...(autoSync !== undefined ? { autoSync } : {}),
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+          ...(syncNow !== undefined ? { syncNow } : {}),
+        });
+        this.json(res, 200, { ok: true, ...paired });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const status = /serverUrl|pairCode|must use https/i.test(msg) ? 400 : 502;
+        throw new HttpError(status, msg);
+      }
+      return true;
+    }
+
+    if (path === "/api/cloud/sync/now" && method === "POST") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may trigger cloud sync.");
+      }
+      if (this.options.cloudMode) {
+        throw new HttpError(409, "An Ancilla Cloud server does not run desktop client sync.");
+      }
+      const syncBody = await this.readBody(req);
+      const captureLocalTurns =
+        typeof syncBody["captureLocalTurns"] === "boolean" ? syncBody["captureLocalTurns"] : undefined;
+      const maxPages = typeof syncBody["maxPages"] === "number" ? syncBody["maxPages"] : undefined;
+      try {
+        const synced = await this.cloudSyncFor().syncNow({
+          ...(captureLocalTurns !== undefined ? { captureLocalTurns } : {}),
+          ...(maxPages !== undefined ? { maxPages } : {}),
+        });
+        this.json(res, 200, { ok: true, ...synced });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const status = /not paired/i.test(msg) ? 409 : 502;
+        throw new HttpError(status, msg);
+      }
+      return true;
+    }
+
+    if (path === "/api/cloud/sync/queue" && method === "POST") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may queue offline cloud sync turns.");
+      }
+      if (this.options.cloudMode) {
+        throw new HttpError(409, "An Ancilla Cloud server does not queue desktop sync turns.");
+      }
+      const qBody = await this.readBody(req);
+      const conversationId = str(qBody["conversationId"]);
+      const userText = typeof qBody["userText"] === "string" ? qBody["userText"] : "";
+      const assistantText = typeof qBody["assistantText"] === "string" ? qBody["assistantText"] : "";
+      if (!conversationId || (userText.trim() === "" && assistantText.trim() === "")) {
+        throw new HttpError(400, "conversationId and non-empty userText or assistantText are required.");
+      }
+      const clientTurnId = str(qBody["clientTurnId"]) ?? undefined;
+      const originAt = typeof qBody["originAt"] === "number" && Number.isFinite(qBody["originAt"]) ? qBody["originAt"] : Date.now();
+      const interrupted = qBody["interrupted"] === true;
+      const project = qBody["project"] === null ? null : str(qBody["project"]) ?? undefined;
+      const title = str(qBody["title"]) ?? undefined;
+      const queued = this.cloudSyncFor().queueOfflineTurn({
+        conversationId,
+        userText,
+        assistantText,
+        originAt,
+        interrupted,
+        ...(clientTurnId ? { clientTurnId } : {}),
+        ...(project !== undefined ? { project } : {}),
+        ...(title ? { title } : {}),
+      });
+      this.json(res, 200, { ok: true, ...queued });
+      return true;
+    }
+
+    if (path === "/api/cloud/sync/config" && method === "PATCH") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may update cloud sync config.");
+      }
+      if (this.options.cloudMode) {
+        throw new HttpError(409, "An Ancilla Cloud server does not configure desktop sync.");
+      }
+      const cfgBody = await this.readBody(req);
+      const autoSync = typeof cfgBody["autoSync"] === "boolean" ? cfgBody["autoSync"] : undefined;
+      const intervalMs = typeof cfgBody["intervalMs"] === "number" ? cfgBody["intervalMs"] : undefined;
+      if (autoSync === undefined && intervalMs === undefined) {
+        throw new HttpError(400, "Provide autoSync (boolean) or intervalMs (number).");
+      }
+      try {
+        const status = this.cloudSyncFor().updateConfig({
+          ...(autoSync !== undefined ? { autoSync } : {}),
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+        });
+        this.json(res, 200, { ok: true, status });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new HttpError(/not paired/i.test(msg) ? 409 : 400, msg);
+      }
+      return true;
+    }
+
+    if (path === "/api/cloud/sync" && method === "DELETE") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may unpair from Ancilla Cloud.");
+      }
+      const revokeRemote = url.searchParams.get("revokeRemote") !== "false";
+      const result = await this.cloudSyncFor().unpair({ revokeRemote });
+      this.json(res, 200, result);
+      return true;
+    }
+
+    if (path === "/api/cloud/backups" && method === "GET") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may list backups.");
+      }
+      const backupDir = this.cloudBackupDir();
+      this.json(res, 200, {
+        dir: backupDir,
+        backups: backupDir ? listLocalBackups(backupDir) : [],
+      });
+      return true;
+    }
+
+    if (path === "/api/cloud/backup" && method === "POST") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may create backups.");
+      }
+      if (this.options.dataDir === ":memory:") {
+        throw new HttpError(409, "Cannot snapshot an in-memory dataDir.");
+      }
+      const backupBody = await this.readBody(req);
+      const rawKey = str(backupBody["backupKey"]) ?? process.env["ANCILLA_BACKUP_KEY"]?.trim() ?? null;
+      const effectiveKey: Buffer | Uint8Array | string | null = rawKey ?? this.masterKey;
+      if (!effectiveKey) {
+        throw new HttpError(400, "Backup encryption requires backupKey, ANCILLA_BACKUP_KEY, or a server master key.");
+      }
+      const backupDir = this.cloudBackupDir()!;
+      const result = createEncryptedBackup({
+        dataDir: this.options.dataDir,
+        outputDir: backupDir,
+        backupKey: effectiveKey,
+        includeEncryptedSecrets: backupBody["includeEncryptedSecrets"] === true,
+      });
+      this.json(res, 200, {
+        ok: true,
+        backupId: result.backupId,
+        archiveBytes: result.archiveBytes,
+        archiveSha256: result.archiveSha256,
+        manifest: result.manifest,
+      });
+      return true;
     }
 
     if (path === "/api/projects" && method === "GET") {
@@ -3746,18 +4094,22 @@ export class AncillaServer {
         resolveDestinationDir: async (folderMeta) => {
           if (destinationPath) {
             const resolvedDest = resolveUserPath(destinationPath, await this.pathContext(destinationPath));
+            this.assertWorkspaceAllowed(resolvedDest.local);
             syncedDisplayCwd = normalizeCwd(resolvedDest.display);
             return resolvedDest.local;
           }
           const baseRoot =
-            this.options.dataDir === ":memory:"
-              ? join(tmpdir(), `ancilla-cloud-${this.instanceId}`)
-              : resolve(this.options.dataDir);
+            this.options.workspaceRoots.length > 0
+              ? this.options.workspaceRoots[0]!
+              : this.options.dataDir === ":memory:"
+                ? join(tmpdir(), `ancilla-cloud-${this.instanceId}`)
+                : resolve(this.options.dataDir);
           const defaultDir = resolve(
             baseRoot,
             "cloud-folders",
             `${sanitizeDriveSegment(folderMeta.name, "drive-folder")}-${folderMeta.id.slice(0, 8)}`,
           );
+          this.assertWorkspaceAllowed(defaultDir);
           syncedDisplayCwd = normalizeCwd(defaultDir);
           return defaultDir;
         },
@@ -3807,6 +4159,7 @@ export class AncillaServer {
       }
       const normalizedCwd = normalizeCwd(rawCwd);
       const localDir = await this.localRootFor(normalizedCwd);
+      this.assertWorkspaceAllowed(localDir);
       const existingMeta = readCloudFolderMeta(localDir);
       if (!existingMeta) {
         throw new HttpError(400, "That folder is not linked to a Google Drive folder.");
@@ -3901,6 +4254,9 @@ export class AncillaServer {
       if (attachToCwd && !this.store.getProject(normalizeCwd(attachToCwd))) {
         throw new HttpError(404, "Unknown project folder.");
       }
+      const cloneCtx = await this.pathContext(targetDirectory);
+      const resolvedCloneTarget = resolveUserPath(targetDirectory, cloneCtx);
+      this.assertWorkspaceAllowed(resolvedCloneTarget.local);
       const clonedLocalCwd = normalizeCwd(await this.cloneRepository(remoteRepoUrl, targetDirectory));
       if (repointCwd) {
         const repointResult = await this.applyRepointProjectFolder(normalizeCwd(repointCwd), clonedLocalCwd);
@@ -3930,6 +4286,15 @@ export class AncillaServer {
 
     if (path === "/api/fs/list" && method === "GET") {
       const targetDir = url.searchParams.get("path") ?? "";
+      if (this.options.workspaceRoots.length > 0) {
+        const effectiveTarget = targetDir.trim() || this.options.workspaceRoots[0]!;
+        const pathCtx = await this.pathContext(effectiveTarget);
+        const resolvedTarget = resolveUserPath(effectiveTarget, pathCtx);
+        this.assertWorkspaceAllowed(resolvedTarget.local);
+        const dirContents = await listDirectory(resolvedTarget.local, pathCtx);
+        this.json(res, 200, dirContents);
+        return (true);
+      }
       const pathCtx = await this.pathContext(targetDir);
       const dirContents = await listDirectory(targetDir, pathCtx);
       this.json(res, 200, dirContents);
@@ -3941,6 +4306,9 @@ export class AncillaServer {
     }
 
     if (path === "/api/fs/reveal" && method === "POST") {
+      if (this.options.cloudMode) {
+        throw new HttpError(403, "Local OS folder reveal is disabled in cloud mode.");
+      }
       const revealBody = await this.readBody(req);
       const userTargetPath = str(revealBody["path"]);
       if (!userTargetPath) {
@@ -3948,6 +4316,7 @@ export class AncillaServer {
         throw new HttpError(400, requiredPath);
       }
       const resolvedPath = resolveUserPath(userTargetPath, await this.pathContext(userTargetPath));
+      this.assertWorkspaceAllowed(resolvedPath.local);
       const directoryStat = await stat(resolvedPath.local).catch(() => null);
       if (!directoryStat?.isDirectory()) {
         const folderNotFound = "That folder does not exist.";
@@ -4078,6 +4447,7 @@ export class AncillaServer {
         throw new HttpError(400, invalidProvider);
       }
       const normalizedWorkspaceCwd = normalizeCwd(rawCwd);
+      this.assertWorkspaceAllowed(normalizedWorkspaceCwd);
       const existingProjectRecord = this.store.projectForFolder(normalizedWorkspaceCwd);
       const selectedProvider =
         providerCandidate !== undefined && providerCandidate !== null
@@ -4544,6 +4914,9 @@ export class AncillaServer {
       return true;
     }
     if (isSentinelPath(path)) {
+      if (this.options.cloudMode) {
+        throw new HttpError(403, "Desktop Sentinel is disabled in cloud mode.");
+      }
       this.sendAssistant(res, await this.sentinelHostFor().handle({ method, path, query: url.searchParams, body: () => this.readBody(req) }));
       return true;
     }
@@ -5500,6 +5873,9 @@ export class AncillaServer {
     }
 
     if (path === "/api/open" && method === "POST") {
+      if (this.options.cloudMode) {
+        throw new HttpError(403, "Local OS file/editor opener is disabled in cloud mode.");
+      }
       const openRequestBody = await this.readBody(req);
       const projectCwd = str(openRequestBody["cwd"]);
       if (!projectCwd || !this.store.getProject(projectCwd)) {
@@ -6162,10 +6538,46 @@ export class AncillaServer {
     }
   }
 
+  private cloudBackupDir(): string | null {
+    if (this.options.backupDir) return resolve(this.options.backupDir);
+    if (this.options.dataDir === ":memory:") return null;
+    return join(this.options.dataDir, "backups");
+  }
+
+  private cloudSyncFor(): CloudSyncManager {
+    if (!this.cloudSyncManager) {
+      this.cloudSyncManager = new CloudSyncManager({
+        dataDir: this.options.dataDir === ":memory:" ? null : this.options.dataDir,
+        store: () => {
+          const assistant = this.assistantFor(true);
+          if (!assistant) throw new HttpError(503, "Assistant store is unavailable.");
+          return assistant.store;
+        },
+        masterKey: this.masterKey,
+        ...(this.options.connectorFetch ? { fetchImpl: this.options.connectorFetch } : {}),
+        log: (line) => this.log(line),
+      });
+    }
+    return this.cloudSyncManager;
+  }
+
+  private assertWorkspaceAllowed(candidatePath: string): void {
+    if (this.options.workspaceRoots.length === 0) return;
+    if (!isWorkspacePathAllowed(candidatePath, this.options.workspaceRoots)) {
+      throw new HttpError(
+        403,
+        `Path "${candidatePath}" is outside the configured workspace roots (${this.options.workspaceRoots.join(", ")}).`,
+      );
+    }
+  }
+
   private async canonicalCwd(rawInputPath: string, shouldCreate: boolean): Promise<string> {
     const context = await this.pathContext(rawInputPath);
     try {
-      const resolved = shouldCreate ? await createDirectory(rawInputPath, context) : resolveUserPath(rawInputPath, context);
+      const preResolved = resolveUserPath(rawInputPath, context);
+      this.assertWorkspaceAllowed(preResolved.local);
+      const resolved = shouldCreate ? await createDirectory(rawInputPath, context) : preResolved;
+      this.assertWorkspaceAllowed(resolved.local);
       const normalizedDisplay = normalizeCwd(resolved.display);
       if (context.platform === "win32") {
         const targetKey = this.physicalPathKey(normalizedDisplay, context);
@@ -6182,6 +6594,13 @@ export class AncillaServer {
     } catch (dirErr) {
       if (shouldCreate || !(dirErr instanceof PathError)) {
         throw dirErr;
+      }
+      if (this.options.workspaceRoots.length > 0) {
+        // A path that cannot be resolved cannot be checked against the roots, so with roots set it is refused.
+        throw new HttpError(
+          403,
+          `Path "${rawInputPath}" cannot be checked against the configured workspace roots (${this.options.workspaceRoots.join(", ")}).`,
+        );
       }
       const fallbackDisplay = normalizeCwd(rawInputPath);
       return (fallbackDisplay);
@@ -9425,6 +9844,7 @@ export class AncillaServer {
     }
 
     const localProjectRoot = await this.localRootFor(workspaceCwd);
+    this.assertWorkspaceAllowed(localProjectRoot);
     const targetRelativePath = str(parsedBody["path"]) ?? parsedUrl.searchParams.get("path") ?? "";
 
     if (httpMethod === "GET" && routePath === "/api/files/list") {
@@ -9475,6 +9895,9 @@ export class AncillaServer {
     }
 
     if (httpMethod === "POST" && routePath === "/api/files/open") {
+      if (this.options.cloudMode) {
+        throw new HttpError(403, "Local OS file/editor opener is disabled in cloud mode.");
+      }
       const { abs: absoluteFilePath } = await resolveInRoot(localProjectRoot, targetRelativePath, workspaceCwd);
       await this.opener(absoluteFilePath, "files");
       this.json(outgoingRes, 200, { ok: true });

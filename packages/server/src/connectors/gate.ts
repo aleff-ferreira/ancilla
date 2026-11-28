@@ -249,6 +249,8 @@ export interface HoldInput {
   what: string;
   /** The arguments, detached: exactly what will be sent. */
   args: Record<string, unknown>;
+  /** Optional code-computed advisory fields (such as verified GCE cost estimates and TTL) shown on the card without altering the argument hash. */
+  extraFields?: CardField[];
   target: Target | null;
   flags: Flag[];
   offerAlways: boolean;
@@ -301,7 +303,7 @@ export class WriteGate {
       class: input.cls,
       what: input.what,
       target: input.target?.label ?? null,
-      fields: cardFields(input.args),
+      fields: [...(input.extraFields ?? []), ...cardFields(input.args)],
       flags: input.flags,
       hash: hashOf(input.connector, input.tool, input.args),
       at,

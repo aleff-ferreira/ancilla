@@ -20,7 +20,16 @@ export interface LiveConnection {
   close(): Promise<void>;
 }
 
-export type Opener = (manifest: ConnectorManifest, token: string, signal?: AbortSignal) => Promise<LiveConnection>;
+export interface OpenOptions {
+  extraHeaders?: Record<string, string>;
+}
+
+export type Opener = (
+  manifest: ConnectorManifest,
+  token: string,
+  signal?: AbortSignal,
+  options?: OpenOptions,
+) => Promise<LiveConnection>;
 
 /** A failure said in words for the person: it never carries the token. */
 export class ConnectorError extends Error {
@@ -49,7 +58,7 @@ export function explainError(error: unknown, token: string): string {
 export function makeOpener(version: string, fetchImpl: typeof fetch = fetch): Opener {
   const schemaPins = new McpSchemaPinStore();
   const pinnedServers = new Set<string>();
-  return async (manifest, token, signal) => {
+  return async (manifest, token, signal, options) => {
     if (manifest.transport.kind === "rest") {
       return openRestDriver(manifest.transport.driver, manifest.transport.baseUrl, token, fetchImpl);
     }
@@ -60,7 +69,15 @@ export function makeOpener(version: string, fetchImpl: typeof fetch = fetch): Op
     const client = new Client({ name: "ancilla", version }, { capabilities: {} });
     const transport =
       manifest.transport.kind === "http"
-        ? new StreamableHTTPClientTransport(new URL(manifest.transport.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } })
+        ? new StreamableHTTPClientTransport(new URL(manifest.transport.url), {
+            fetch: fetchImpl,
+            requestInit: {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                ...(options?.extraHeaders ?? {}),
+              },
+            },
+          })
         : new StdioClientTransport({
             command: manifest.transport.command,
             args: manifest.transport.args,
