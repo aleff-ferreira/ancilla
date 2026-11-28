@@ -124,7 +124,10 @@ function scopeFor(kind: MemoryKind, text: string, ctx: ExtractContext): Scope {
   if (kind === "working") return ctx.thread ? { kind: "thread", key: ctx.thread } : GLOBAL;
   if (THREAD_CUE.test(text) && ctx.thread) return { kind: "thread", key: ctx.thread };
   if (GLOBAL_CUE.test(text)) return GLOBAL;
-  if (PROJECT_CUE.test(text) && ctx.project) return { kind: "project", key: ctx.project };
+  if (PROJECT_CUE.test(text)) {
+    if (ctx.project) return { kind: "project", key: ctx.project };
+    if (ctx.thread) return { kind: "thread", key: ctx.thread };
+  }
   if ((kind === "decision" || kind === "event") && ctx.project) return { kind: "project", key: ctx.project };
   return GLOBAL;
 }

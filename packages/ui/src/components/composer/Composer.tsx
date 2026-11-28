@@ -12,7 +12,7 @@ import { planAccount } from "../../model/plan.js";
 import { publishedModelIds } from "../../model/pricing.js";
 import { matchSlash, parseSlash, resolveSlash, slashCommands, type SlashCommand } from "../../model/slash.js";
 import { RESEARCH_LIMITS, WINDOW_STEP, clampResearchNumber, popoverOverrides, researchLive, type ResearchRange, type ResearchTyped } from "../../model/research.js";
-import { projectForCwd } from "../../model/status.js";
+import { draftProvider, projectForCwd } from "../../model/status.js";
 import { defaultModelForScope, type SkillsState } from "../../model/store.js";
 import { lastTurnSpeed, streamingSpeed } from "../../model/usage.js";
 import type { ApprovalMode, ModelOption, ProviderAccountView, ProviderCapabilities, ProviderId, ReasoningEffort } from "../../types.js";
@@ -133,11 +133,11 @@ function useModelsScope(sessionId: string | null, cwd: string | null): {
 } {
   const accountId = useApp((st) => {
     if (sessionId) return st.sessions[sessionId]?.accountId ?? null;
-    return projectForCwd(st.projects, cwd)?.defaultAccountId ?? null;
+    return draftProvider(st, cwd).accountId;
   });
 
   const providerId = useApp((st) => {
-    const rawId = sessionId ? st.sessions[sessionId]?.providerId : projectForCwd(st.projects, cwd)?.defaultProviderId;
+    const rawId = sessionId ? st.sessions[sessionId]?.providerId : draftProvider(st, cwd).providerId;
     return rawId ?? "muse";
   });
 
@@ -163,7 +163,7 @@ function useActiveCapabilities(sessionId: string | null, cwd: string | null): Pr
       }
       return null;
     }
-    const pid = projectForCwd(st.projects, cwd)?.defaultProviderId;
+    const pid = draftProvider(st, cwd).providerId;
     if (pid && pid !== "muse") {
       return st.providers?.find((p) => p.id === pid)?.capabilities ?? null;
     }
@@ -313,7 +313,7 @@ export function Composer(props: ComposerProps) {
   const elementId = useId();
   const dropdownMenuId = useId();
 
-  const isStarting = useApp((st) => Boolean(st.busy["start"]));
+  const isStarting = useApp((st) => Boolean(st.busy["start"] || st.busy["thread-provider"]));
   const isStoppingCurrent = useApp((st) => (props.sessionId ? Boolean(st.busy[`stop:${props.sessionId}`]) : false));
 
   const textNonEmpty = composerText.trim().length > 0;
@@ -416,7 +416,7 @@ export function Composer(props: ComposerProps) {
     }
   }, [props.autoFocus, props.readOnly, props.sessionId, props.cwd]);
 
-  const handleSendDispatch = async (isSteering: boolean) => {
+  const handleSendDispatch = async (isSteering: boolean, general = false) => {
     if ((!textNonEmpty && stagedFiles.length === 0) || props.readOnly || isStarting) return;
     const outgoingText = composerText;
     const outgoingAttachments = stagedFiles;
@@ -437,11 +437,10 @@ export function Composer(props: ComposerProps) {
 
     setComposerText("");
     setStagedFiles([]);
-    const dispatched = await controller.send(outgoingText, {
-      steer: isSteering,
-      attachments: outgoingAttachments.map(toOutgoing),
-      previews: outgoingAttachments.map(toPreview),
-    });
+    const files = { attachments: outgoingAttachments.map(toOutgoing), previews: outgoingAttachments.map(toPreview) };
+    const dispatched = general
+      ? await controller.sendInGeneral(outgoingText, files)
+      : await controller.send(outgoingText, { ...files, steer: isSteering });
 
     if (!dispatched) {
       dedupeTracker.current = null;
@@ -548,6 +547,7 @@ export function Composer(props: ComposerProps) {
     if (props.readOnly) return "Read-only while another Muse session has this thread open";
     if (isResearchEnabled) return "What should the workers find out? Enter starts the research";
     if (props.running) return `Queue a follow-up, or press ${MOD}+Enter to add it to this turn`;
+    if (!props.cwd) return props.sessionId ? "Reply in General" : "Ask a question or start a conversation";
     if (props.variant === "home") return "Describe a change, a fix, or a question about the code. Use @path to point at files.";
     return "Reply, or ask for the next change";
   })();
@@ -645,6 +645,11 @@ export function Composer(props: ComposerProps) {
           isHalting={isStoppingCurrent}
           onHalt={() => void controller.stop(props.sessionId as string)} />
 
+        {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isCommandPrefix && !composerText.startsWith("/") && (
+          <button type="button" className="shrink-0 rounded px-2 py-1 text-xs text-muted hover:bg-hover hover:text-fg"
+            disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
+            onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
+        )}
         <ComposerActionTrigger
           isExecuting={isStarting}
           isStopping={isStoppingCurrent}
@@ -969,15 +974,8 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   const activeProviders = useApp((st) => st.providers);
   const museInstalled = useApp((st) => st.env?.museFound !== false);
 
-  const selectedProviderId = (
-    props.sessionId !== null && session
-      ? (session.providerId ?? projectInfo?.defaultProviderId ?? "muse")
-      : (projectInfo?.defaultProviderId ?? "muse")
-  ) as ProviderId;
-  const selectedAccountId =
-    props.sessionId !== null && session
-      ? (session.providerId ? (session.accountId ?? null) : (projectInfo?.defaultAccountId ?? null))
-      : (projectInfo?.defaultAccountId ?? null);
+  const selectedProviderId = useApp(st => session ? session.providerId ?? "muse" : draftProvider(st, props.cwd).providerId);
+  const selectedAccountId = useApp(st => session ? session.accountId ?? null : draftProvider(st, props.cwd).accountId);
 
   const validAltProviders = useMemo(
     () =>
@@ -992,10 +990,9 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   const hasMuseAccounts = Boolean(activeAccounts && activeAccounts.length > 0);
   const hasThreadChoices = hasMuseAccounts || validAltProviders.length > 0 || selectedProviderId !== "muse";
   if (
-    (!projectInfo && !session) ||
-    (props.sessionId !== null
+    props.sessionId !== null
       ? !hasThreadChoices
-      : !projectInfo || (!hasMuseAccounts && activeProviders === null && selectedProviderId === "muse"))
+      : !hasMuseAccounts && activeProviders === null && selectedProviderId === "muse"
   ) {
     return null;
   }
@@ -1015,6 +1012,10 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   }
 
   const handleAccountChange = (chosenComposite: string) => {
+    if (chosenComposite === "inherit" && projectInfo) {
+      void controller.inheritThreadProvider(projectInfo.cwd);
+      return;
+    }
     const separatorIdx = chosenComposite.indexOf("::");
     const nextProv = (separatorIdx >= 0 ? chosenComposite.slice(0, separatorIdx) : "muse") as ProviderId;
     const nextAcct = separatorIdx >= 0 ? chosenComposite.slice(separatorIdx + 2) || null : null;
@@ -1024,6 +1025,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
       return;
     }
     if (!projectInfo) {
+      void controller.setThreadProvider(nextProv, nextAcct);
       return;
     }
     if (nextProv === "muse") {
@@ -1039,7 +1041,8 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
       </MenuTrigger>
       <MenuContent side={props.variant === "home" ? "bottom" : "top"} className="w-[320px]">
         <MenuLabel>{validAltProviders.length > 0 || activeProviders !== null ? "Provider & Account" : "Account"}</MenuLabel>
-        <MenuRadioGroup value={compositeKey} onValueChange={handleAccountChange}>
+        <MenuRadioGroup value={!session && projectInfo?.inheritsThreadProvider ? "inherit" : compositeKey} onValueChange={handleAccountChange}>
+          {!session && projectInfo ? <MenuOption value="inherit" label="Use the new-thread default" /> : null}
           {museInstalled || selectedProviderId === "muse" || hasMuseAccounts ? (<>
               <MenuOption
                 value={formatSelectionKey("muse", null)}

@@ -22,7 +22,7 @@ import { VoiceService, VoiceUnavailableError } from "../src/voice/service.js";
 import { VoiceSession } from "../src/voice/session.js";
 import { FakeAsr, FakeTts, FakeVad, ScriptedBrain } from "../src/voice/testing.js";
 import { VOICE_SOCKET_PATH, VoiceSocketServer } from "../src/voice/ws.js";
-import { FakeConnection, rawRequest, send, sseEvents, start } from "./harness.js";
+import { FakeConnection, get, rawRequest, send, sseEvents, start } from "./harness.js";
 
 const dirs: string[] = [];
 after(async () => {
@@ -44,6 +44,34 @@ async function pairDevice(base: string, name = "Pixel Test"): Promise<{ deviceId
 }
 
 describe("Companion v10 schema backfill, bidirectional sync, idempotency, and erasure anti-resurrection", () => {
+  it("binds offline memory and mirrored history to the conversation when a phone changes projects", async () => {
+    const transport = new FakeConnection();
+    transport.replies.set("session/start", { session: { sessionId: "atlas-thread" } });
+    const { server, base } = await start(transport, { dataDir: await tempDir("ancilla-offline-scope-") });
+    const atlas = await tempDir("ancilla-atlas-");
+    assert.equal((await send(base, "/api/sessions", { cwd: atlas })).status, 200);
+    assert.equal((await send(base, "/api/assistant/profile", { enabled: true }, "PATCH")).status, 200);
+    const { deviceId, deviceToken } = await pairDevice(base);
+    const sync = async (clientTurnId: string, userText: string, project: string | null, museSessionId?: string) => {
+      const r = await rawRequest(base, "/api/companion/sync/turns", { method: "POST",
+        headers: { authorization: `Bearer ${deviceToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ deviceId, turns: [{ clientTurnId, conversationId: "general-offline", project, museSessionId,
+          parentServerSeq: 0, originAt: Date.now(), userText, assistantText: "", interrupted: false }] }) });
+      assert.equal(r.status, 200, r.text);
+    };
+    await sync("first", "Tell me about paper sizes.", null);
+    await sync("second", "Remember that in this project the paper is coralstripe.", atlas, "atlas-thread");
+    const assistant = server["assistantFor"](false)!;
+    const conv = new ConversationStore(assistant.store).get("general-offline");
+    assert.equal(conv?.project, null);
+    assert.equal(new ConversationStore(assistant.store).museSession("general-offline"), null);
+    const memories = (await get(base, "/api/assistant/memories?q=coralstripe")).items;
+    assert.ok(memories.length > 0);
+    assert.ok(memories.every((m: { scope: {kind: string; key: string} }) => m.scope.kind === "thread" && m.scope.key === "general-offline"));
+    assert.equal(assistant.store.get("SELECT scope_kind FROM episodic_events WHERE summary LIKE '%coralstripe%'")?.scope_kind, "thread");
+    assert.ok(!JSON.stringify(server["store"].listSessionEvents("atlas-thread")).includes("coralstripe"));
+  });
+
   it("backfills pre-existing v9 utterances on upgrade to v10", async () => {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(":memory:");

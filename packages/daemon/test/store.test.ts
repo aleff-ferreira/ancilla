@@ -1,6 +1,6 @@
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,41 @@ import { AncillaStore, ProjectFolderError, researchStateProblem } from "../src/s
 import { DEFAULT_RESEARCH_CONFIG, type ResearchEvent, type ResearchRunState } from "../src/research/index.js";
 
 describe("AncillaStore", () => {
+  it("preserves named project providers and thread ownership when upgrading a store without General", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-upgrade-scope-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, "ancilla.db");
+    const seed = new AncillaStore(path);
+    const atlas = seed.upsertProject("/work/atlas");
+    seed.recordSession({ id: "old-thread", projectId: atlas.id, origin: "ancilla" });
+    seed.upsertProject("/work/named");
+    seed.setDefaultProvider("/work/named", "muse", "work");
+    seed.upsertProject("/work/cli");
+    seed.setDefaultProvider("/work/cli", "codex", null);
+    seed.close();
+    const old = new DatabaseSync(path);
+    old.exec("ALTER TABLE projects DROP COLUMN provider_override; ALTER TABLE sessions DROP COLUMN general_workspace");
+    old.close();
+    const migrated = new AncillaStore(path);
+    try {
+      assert.deepEqual(migrated.threadProvider(), { providerId: "muse", accountId: null });
+      migrated.upsertProject("");
+      migrated.setDefaultProvider("", "api", "chosen");
+      assert.equal(migrated.getProject("/work/atlas")?.defaultAccountId, "chosen");
+      assert.equal(migrated.getProject("/work/named")?.defaultAccountId, "work");
+      assert.equal(migrated.getProject("/work/cli")?.defaultProviderId, "codex");
+      assert.equal(migrated.findSession("old-thread")?.cwd, "/work/atlas");
+      assert.equal(migrated.findSession("old-thread")?.session.providerId, "muse");
+      assert.equal(migrated.listProjects({ includeHidden: true }).length, 3);
+      migrated.setDefaultProvider("/work/atlas", "muse", null);
+      assert.equal(migrated.getProject("/work/atlas")?.defaultAccountId, null);
+      migrated.inheritThreadProvider("/work/atlas");
+      assert.equal(migrated.getProject("/work/atlas")?.defaultAccountId, "chosen");
+    } finally {
+      migrated.close();
+    }
+  });
+
   it("keeps the newest quota observation per verified login scope", () => {
     const store = new AncillaStore();
     after(() => store.close());

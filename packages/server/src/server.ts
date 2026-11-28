@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
-import { access, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname as osHostname, tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
@@ -112,7 +112,7 @@ import { buildThreadTitlePrompt, deriveTitle, parseExecTitle, sanitizeThreadTitl
 import { replayUsageAt, turnStartTimes } from "./usageTime.js";
 import { dayBucketer, usageWindow } from "./usageWindow.js";
 import { WSL_HOME_RETRY_MS, WSL_HOME_TIMEOUT_MS, WSL_READ_TIMEOUT_MS, WslHomes, isDistroName, linuxAuthPath, localAuthPath, withinMs } from "./wslLogin.js";
-import { ATTACHMENT_DIR, RESEARCH_DIR, assertWritableFile, entryState, ownedProjectDir, writeAttachment, type AttachmentWriter } from "./workspaceWrite.js";
+import { ATTACHMENT_DIR, RESEARCH_DIR, assertWritableFile, entryState, ownedDir, ownedProjectDir, writeAttachment, type AttachmentWriter } from "./workspaceWrite.js";
 import {
   BOOT_SWEEP_RETRY_MS,
   MAX_RESEARCH_QUESTION_CHARS,
@@ -197,7 +197,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.35.0";
+export const ANCILLA_VERSION = "0.35.1";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -1003,6 +1003,7 @@ export class AncillaServer {
   private readonly profiles: ProfileManager;
   private readonly linuxInstaller: LinuxMuseInstaller;
   private readonly hosts = new Map<string, ManagedHost>();
+  private readonly temporaryGeneralWorkspaces = new Set<string>();
   private readonly starting = new Map<string, Promise<ManagedHost>>();
   private readonly startTokens = new Map<string, StartToken>();
   private readonly hostStartTimeoutMs: number;
@@ -1617,14 +1618,7 @@ export class AncillaServer {
           return [];
         }
       },
-      currentProject: () => {
-        try {
-          const first = this.store.listProjects()[0] ?? this.store.listFolders()[0];
-          return first ? toRef(first.cwd) : null;
-        } catch {
-          return null;
-        }
-      },
+      currentProject: () => null,
       launcher: this.launcherFor(),
       authorizations: this.authorizationsFor(),
       isPreAuthorized: () => {
@@ -1713,6 +1707,10 @@ export class AncillaServer {
         const found = this.store.findSession(sessionId);
         if (expected) {
           if (!found) return { ok: false, modelId: null };
+          const project = found.session.generalWorkspace ? null : normalizeCwd(found.cwd);
+          if (expected.project !== undefined && (expected.project ? normalizeCwd(expected.project) : null) !== project) {
+            return { ok: false, modelId: null };
+          }
           if (expected.providerId && this.normalizeProviderId(found.session.providerId) !== this.normalizeProviderId(expected.providerId)) {
             return { ok: false, modelId: null };
           }
@@ -1743,6 +1741,7 @@ export class AncillaServer {
         return { ok, modelId };
       },
       warmHost: async (cwd, account, providerId) => {
+        if (!cwd) return;
         const effectiveProvider = providerId ? this.normalizeProviderId(providerId) : "muse";
         const posture: HostPosture = effectiveProvider === "muse" ? "voice" : "coding";
         await this.hostFor(normalizeCwd(cwd), account, effectiveProvider, posture);
@@ -1851,7 +1850,7 @@ export class AncillaServer {
           return this.options.exec(plan.command, plan.args, { ...(plan.env ? { env: plan.env } : {}), timeoutMs: limits.timeoutMs, signal: limits.signal });
         },
         resolveApiAccount: (accountId) => {
-          const account = accountId ? this.store.getProviderAccount(accountId) : (this.store.listProviderAccounts("api")[0] ?? null);
+          const account = accountId ? this.store.getProviderAccount(accountId) : null;
           if (!account || account.providerId !== "api") return null;
           const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
           return {
@@ -1872,27 +1871,9 @@ export class AncillaServer {
             if (acct?.name) return pid === "api" ? acct.name : `${base} (${acct.name})`;
             return `${base} (${accountId})`;
           }
-          if (pid === "api") {
-            const acct = this.store.listProviderAccounts("api")[0] ?? null;
-            return acct?.name ?? base;
-          }
           return base;
         },
-        projectDefault: (cwd) => {
-          if (!cwd) return null;
-          try {
-            const proj = this.store.projectForFolder(normalizeCwd(cwd));
-            if (!proj) return null;
-            const providerId = this.normalizeProviderId(proj.defaultProviderId);
-            return {
-              providerId,
-              accountId: providerId === "muse" ? null : (proj.defaultAccountId ?? null),
-              modelId: null,
-            };
-          } catch {
-            return null;
-          }
-        },
+        projectDefault: (cwd) => ({ ...this.threadProvider(cwd), modelId: null }),
         browse: this.browseRunnerFor(),
         // The accounts the call may read: only those connected and switched on are named to it.
         connectors: {
@@ -1913,13 +1894,6 @@ export class AncillaServer {
             serverSeq: ev.serverSeq,
             source: "voice",
           });
-        },
-        lastProject: () => {
-          try {
-            return (this.store.listProjects()[0] ?? this.store.listFolders()[0])?.cwd ?? null;
-          } catch {
-            return null;
-          }
         },
         museCatalogModels: (accountId, options) => {
           const out: string[] = [];
@@ -2238,8 +2212,8 @@ export class AncillaServer {
     return {
       threads: (): HarnessThread[] =>
         this.store
-          .listFolders()
-          .flatMap((project) => this.store.listSessionsByProject(project.id).map((record) => ({ record, project: nameOf(project.cwd) })))
+          .listFolders({ includeGeneral: true })
+          .flatMap((project) => this.store.listSessionsByProject(project.id).map((record) => ({ record, project: project.cwd ? nameOf(project.cwd) : "General" })))
           .filter(({ record }) => record.origin !== "research-worker")
           .map(({ record, project }): HarnessThread => {
             const live = this.live.get(record.id);
@@ -2268,10 +2242,7 @@ export class AncillaServer {
       cachedUsage: () => usageOf(this.defaultPlanUsage),
       usage: async () => usageOf((await this.readPlanUsage()).usage),
       projects: () => this.store.listFolders().map((p) => ({ name: nameOf(p.cwd), threads: this.store.listSessionsByProject(p.id).length })),
-      currentProject: () => {
-        const cwd = this.store.listProjects()[0]?.cwd;
-        return cwd ? nameOf(cwd) : null;
-      },
+      currentProject: () => null,
     };
   }
 
@@ -2286,6 +2257,13 @@ export class AncillaServer {
       } catch {
         return false;
       }
+    };
+    const taskProvider = (cwd: string, account: string | null) => {
+      const profile = this.assistantFor(false)?.store.getProfile().model;
+      const defaults = profile?.providerId
+        ? { providerId: this.normalizeProviderId(profile.providerId), accountId: profile.accountId }
+        : this.threadProvider(cwd);
+      return { ...defaults, accountId: account ?? defaults.accountId, modelId: profile?.modelId };
     };
     const describeTaskApproval = (sessionId: string, params: Record<string, unknown>): { title: string; detail: string; allowLabel: string } => {
       const threadTitle = this.store.findSession(sessionId)?.session.title?.trim() ?? "";
@@ -2310,11 +2288,9 @@ export class AncillaServer {
       hostAvailable: async (cwd, account) => {
         try {
           const norm = normalizeCwd(cwd);
-          const proj = norm ? this.store.projectForFolder(norm) : null;
-          const pref = this.assistantFor(false)?.store.getProfile().model ?? { providerId: null, accountId: null, modelId: null };
-          const providerId = pref.providerId ? this.normalizeProviderId(pref.providerId) : this.normalizeProviderId(proj?.defaultProviderId);
-          const effectiveAccount = account ?? (pref.providerId !== null ? pref.accountId : providerId !== "muse" ? (proj?.defaultAccountId ?? null) : null);
-          await this.hostFor(norm, effectiveAccount, providerId);
+          const selection = taskProvider(norm, account);
+          if (norm) await this.hostFor(norm, selection.accountId, selection.providerId);
+          else await this.validateProviderAccount(selection.providerId, selection.accountId);
           return { ok: true };
         } catch (error) {
           return { ok: false, reason: errorInfo(error).message };
@@ -2322,12 +2298,8 @@ export class AncillaServer {
       },
       startSession: async ({ cwd, account, title, modelId }) => {
         const norm = normalizeCwd(cwd);
-        const proj = norm ? this.store.projectForFolder(norm) : null;
-        const pref = this.assistantFor(false)?.store.getProfile().model ?? { providerId: null, accountId: null, modelId: null };
-        const providerId = pref.providerId ? this.normalizeProviderId(pref.providerId) : this.normalizeProviderId(proj?.defaultProviderId);
-        const effectiveAccount = account ?? (pref.providerId !== null ? pref.accountId : providerId !== "muse" ? (proj?.defaultAccountId ?? null) : null);
-        const effectiveModel = modelId ?? pref.modelId ?? undefined;
-        const created = await this.startSession(norm, yolo() ? "allowAll" : undefined, effectiveModel, effectiveAccount, providerId);
+        const selection = taskProvider(norm, account);
+        const created = await this.startSession(norm, yolo() ? "allowAll" : undefined, modelId ?? selection.modelId ?? undefined, selection.accountId, selection.providerId);
         const sessionId = String(created["sessionId"]);
         try {
           this.store.updateSession(sessionId, { title, titleSource: "user" });
@@ -2422,6 +2394,7 @@ export class AncillaServer {
         return "unknown";
       },
       readProjectFile: async (cwd, relPath) => {
+        if (!cwd) return { exists: false, text: null, size: 0 };
         const root = await this.workspaceRootFor(normalizeCwd(cwd));
         try {
           const file = await readProjectFile(root, root, relPath);
@@ -2526,7 +2499,7 @@ export class AncillaServer {
   /** What the assistant needs to know about the thread a message belongs to: its project and the account it runs under. */
   private assistantScope(sessionId: string): { project: string | null; account: string | null } {
     const found = this.store.findSession(sessionId);
-    return { project: found?.cwd ? normalizeCwd(found.cwd) : null, account: found?.session.accountId ?? null };
+    return { project: found?.cwd && !found.session.generalWorkspace ? normalizeCwd(found.cwd) : null, account: found?.session.accountId ?? null };
   }
 
   async listen(): Promise<{ port: number; host: string }> {
@@ -2944,6 +2917,8 @@ export class AncillaServer {
     this.assistant?.close();
     this.assistant = null;
     this.store?.close();
+    await Promise.all([...this.temporaryGeneralWorkspaces].map(dir => rm(dir, { recursive: true, force: true }).catch(() => undefined)));
+    this.temporaryGeneralWorkspaces.clear();
     // After the store: the folder is another server's only once nothing here can write to it.
     this.ownerLock.release();
   }
@@ -4392,9 +4367,12 @@ export class AncillaServer {
     if (path === "/api/sessions" && method === "GET") {
       const filterCwd = url.searchParams.get("cwd");
       const shouldIncludeArchived = url.searchParams.get("archived") === "1";
-      const targetProjects = filterCwd
-        ? [this.store.getProject(filterCwd)].filter((p): p is NonNullable<typeof p> => p !== null)
-        : this.store.listFolders();
+      const scope = url.searchParams.get("scope");
+      if (scope !== null && scope !== "general" && scope !== "project") throw new HttpError(400, "Unknown conversation scope.");
+      if (scope === "general" && filterCwd) throw new HttpError(400, "A general history search cannot specify a project folder.");
+      const targetProjects = filterCwd !== null || scope === "general"
+        ? [this.store.getProject(filterCwd ?? "")].filter((p): p is NonNullable<typeof p> => p !== null)
+        : this.store.listFolders({ includeGeneral: scope !== "project" });
       const sessionSummaries = targetProjects.flatMap((proj) =>
         this.store
           .listSessionsByProject(proj.id, { includeArchived: shouldIncludeArchived })
@@ -4414,8 +4392,15 @@ export class AncillaServer {
 
     if (path === "/api/sessions" && method === "POST") {
       const createSessionPayload = await this.readBody(req);
-      const rawCwd = str(createSessionPayload["cwd"]);
-      if (!rawCwd) {
+      const scope = createSessionPayload["scope"];
+      if (scope !== undefined && scope !== "general" && scope !== "project") {
+        throw new HttpError(400, "Unknown conversation scope.");
+      }
+      const rawCwd = str(createSessionPayload["cwd"])?.trim() ?? "";
+      if (scope === "general" && createSessionPayload["cwd"] != null) {
+        throw new HttpError(400, "A general thread cannot specify a project folder.");
+      }
+      if (scope !== "general" && !rawCwd) {
         const missingCwd = "cwd is required.";
         throw new HttpError(400, missingCwd);
       }
@@ -4447,16 +4432,20 @@ export class AncillaServer {
         throw new HttpError(400, invalidProvider);
       }
       const normalizedWorkspaceCwd = normalizeCwd(rawCwd);
-      this.assertWorkspaceAllowed(normalizedWorkspaceCwd);
-      const existingProjectRecord = this.store.projectForFolder(normalizedWorkspaceCwd);
+      if (normalizedWorkspaceCwd) this.assertWorkspaceAllowed(normalizedWorkspaceCwd);
+      const defaults = this.threadProvider(normalizedWorkspaceCwd);
+      if (createSessionPayload["useThreadDefault"] === true &&
+          (providerCandidate !== defaults.providerId || accountCandidate !== defaults.accountId)) {
+        throw new HttpError(409, "The new-thread provider changed. Review the current selection and send again.");
+      }
       const selectedProvider =
         providerCandidate !== undefined && providerCandidate !== null
           ? providerCandidate
-          : this.normalizeProviderId(existingProjectRecord?.defaultProviderId);
+          : defaults.providerId;
       const selectedAccount =
         accountCandidate !== undefined
           ? (typeof accountCandidate === "string" && accountCandidate.length > 0 ? accountCandidate : null)
-          : (selectedProvider !== "muse" ? (existingProjectRecord?.defaultAccountId ?? null) : null);
+          : (selectedProvider === defaults.providerId ? defaults.accountId : null);
 
       const createdSession = await this.startSession(
         normalizedWorkspaceCwd,
@@ -4593,21 +4582,16 @@ export class AncillaServer {
         let modelResetPatch: { modelId: string | null; chosenModelId: string | null } | undefined;
 
         if (hasProviderPatch || hasAccountPatch) {
-          const targetProv = this.normalizeProviderId(
-            hasProviderPatch ? (patchPayload["providerId"] as string).trim() : sessionRecord.session.providerId,
-          );
-          const rawAcct = hasAccountPatch ? patchPayload["accountId"] : sessionRecord.session.accountId;
+          const rawProvider = hasProviderPatch ? (patchPayload["providerId"] as string).trim() : sessionRecord.session.providerId;
+          if (!isProviderId(rawProvider)) throw new HttpError(400, "Unknown providerId.");
+          const targetProv = rawProvider;
+          const rawAcct = hasAccountPatch ? patchPayload["accountId"]
+            : targetProv === sessionRecord.session.providerId ? sessionRecord.session.accountId : null;
           if (rawAcct !== null && rawAcct !== undefined && typeof rawAcct !== "string") {
             throw new HttpError(400, "accountId must be a string or null.");
           }
           const targetAcct = typeof rawAcct === "string" && rawAcct.trim().length > 0 ? rawAcct.trim() : null;
-          if (targetProv === "api") {
-            if (!targetAcct || !this.store.getProviderAccount(targetAcct)) {
-              throw new HttpError(404, "Choose a configured Direct API endpoint first.");
-            }
-          } else if (targetProv !== "muse" && targetAcct && !this.store.getProviderAccount(targetAcct)) {
-            throw new HttpError(404, `Unknown provider account "${targetAcct}".`);
-          }
+          await this.validateProviderAccount(targetProv, targetAcct, 404);
 
           const currentProv = this.normalizeProviderId(sessionRecord.session.providerId);
           const providerChanged = targetProv !== currentProv;
@@ -4910,7 +4894,7 @@ export class AncillaServer {
 
     if (isConnectorPath(path)) {
       const { registry, audit } = this.connectorsFor();
-      this.sendAssistant(res, await handleConnectors({ registry, audit, assistant: () => this.assistantFor(true), project: () => this.store.listProjects()[0]?.cwd ?? null }, { method, path, query: url.searchParams, body: () => this.readBody(req) }));
+      this.sendAssistant(res, await handleConnectors({ registry, audit, assistant: () => this.assistantFor(true), project: () => null }, { method, path, query: url.searchParams, body: () => this.readBody(req) }));
       return true;
     }
     if (isSentinelPath(path)) {
@@ -5545,6 +5529,25 @@ export class AncillaServer {
       return (true);
     }
 
+    if (path === "/api/settings/thread-provider" && (method === "GET" || method === "PATCH")) {
+      if (method === "PATCH") {
+        const body = await this.readBody(req);
+        const provider = body["providerId"];
+        const account = body["accountId"];
+        if (!isProviderId(provider) || (account !== null && typeof account !== "string")) {
+          throw new HttpError(400, "Choose a provider and account.");
+        }
+        await this.validateProviderAccount(provider, account);
+        this.store.transaction(() => {
+          this.store.upsertProject("");
+          this.store.setDefaultProvider("", provider, account);
+        });
+        this.notifySessionsChange();
+      }
+      this.json(res, 200, this.store.threadProvider());
+      return true;
+    }
+
     if (path === "/api/projects/default-account" && method === "PATCH") {
       const defaultAccountBody = await this.readBody(req);
       const projectCwd = str(defaultAccountBody["cwd"]);
@@ -5564,19 +5567,23 @@ export class AncillaServer {
       }
       const normalizedPath = normalizeCwd(projectCwd);
       const parsedAccountId = typeof rawAccount === "string" && rawAccount.length > 0 ? rawAccount : null;
-      this.store.upsertProject(normalizedPath);
-      if (rawProvider !== undefined && rawProvider !== null) {
-        if (rawProvider !== "muse" && parsedAccountId !== null && !this.store.getProviderAccount(parsedAccountId)) {
-          throw new HttpError(400, `Unknown provider account "${parsedAccountId}".`);
-        }
+      if (!normalizedPath) throw new HttpError(400, "cwd is required.");
+      this.assertWorkspaceAllowed(normalizedPath);
+      if (defaultAccountBody["inherit"] === true) {
+        this.store.inheritThreadProvider(normalizedPath);
+      } else {
+        const previous = this.threadProvider(normalizedPath);
+        const provider = rawProvider ?? previous.providerId;
+        const account = rawAccount === undefined && provider === previous.providerId ? previous.accountId : parsedAccountId;
+        await this.validateProviderAccount(provider, account);
+        this.store.upsertProject(normalizedPath);
         this.store.setDefaultProvider(
           normalizedPath,
-          rawProvider,
-          rawAccount === undefined ? undefined : parsedAccountId,
+          provider,
+          account,
         );
-      } else {
-        this.store.setDefaultAccount(normalizedPath, parsedAccountId);
       }
+      this.notifySessionsChange();
       const refreshedProject = this.store.getProject(normalizedPath);
       this.json(res, 200, {
         defaultProviderId: refreshedProject?.defaultProviderId ?? "muse",
@@ -6146,7 +6153,8 @@ export class AncillaServer {
     const normalizedProvider = this.normalizeProviderId(sessionRow.providerId);
     const summaryData: Record<string, unknown> = {
       sessionId: sessionRow.id,
-      cwd: workspaceCwd,
+      cwd: sessionRow.generalWorkspace ? "" : workspaceCwd,
+      scope: sessionRow.generalWorkspace ? "general" : "project",
       title: sessionRow.title,
       titleSource: sessionRow.titleSource,
       turnCount: sessionRow.turnCount,
@@ -6625,6 +6633,7 @@ export class AncillaServer {
       ...(primaryCloud ? { cloud: primaryCloud } : {}),
       pinned: projectRecord.pinned,
       activityAt: projectRecord.activityAt,
+      inheritsThreadProvider: projectRecord.inheritsThreadProvider,
       defaultProviderId: projectRecord.defaultProviderId,
       defaultAccountId: projectRecord.defaultAccountId,
       folders: foldersWithCloud,
@@ -6962,6 +6971,7 @@ export class AncillaServer {
     const savedRecord = this.store.recordSession({
       id: forkedResult.sessionId,
       projectId: sourceSession.session.projectId,
+      generalWorkspace: sourceSession.session.generalWorkspace,
       origin: "ancilla",
       title: `${sourceSession.session.title} (fork)`,
       titleSource: "auto",
@@ -7107,6 +7117,31 @@ export class AncillaServer {
     }
   }
 
+  private threadProvider(cwd: string | null): { providerId: ProviderId; accountId: string | null } {
+    const project = cwd ? this.store.projectForFolder(cwd) : null;
+    return project ? { providerId: project.defaultProviderId, accountId: project.defaultAccountId } : this.store.threadProvider();
+  }
+
+  private async validateProviderAccount(provider: ProviderId, account: string | null, status = 400): Promise<void> {
+    if (account === null) {
+      if (provider === "api" || provider === "acp-custom" || provider.startsWith("acp:")) throw new HttpError(status, "Select a configured endpoint or agent.");
+    } else if (provider === "muse") {
+      await this.profiles.getProfile(account).catch((error) => { throw this.accountError(error); });
+    } else if (this.store.getProviderAccount(account)?.providerId !== provider) {
+      throw new HttpError(status, "The selected account does not belong to this provider.");
+    }
+  }
+
+  private async createGeneralWorkspace(): Promise<string> {
+    const base = this.options.workspaceRoots[0] ?? (this.options.dataDir === ":memory:" ? tmpdir() : resolve(this.options.dataDir));
+    const parent = this.options.dataDir === ":memory:" && !this.options.workspaceRoots.length
+      ? base : await ownedDir(base, [".ancilla-general"]);
+    this.assertWorkspaceAllowed(parent);
+    const directory = await mkdtemp(join(parent, "ancilla-thread-"));
+    if (this.options.dataDir === ":memory:") this.temporaryGeneralWorkspaces.add(directory);
+    return directory;
+  }
+
   private async startSession(
     cwd: string,
     approvalMode?: ApprovalMode,
@@ -7115,21 +7150,25 @@ export class AncillaServer {
     providerId: ProviderId = "muse",
     posture: HostPosture = "coding",
   ): Promise<Record<string, unknown>> {
+    const general = !cwd;
+    if (!general) this.assertWorkspaceAllowed(cwd);
     const targetProject = this.store.upsertProject(cwd);
-    // The thread must be visible where it lands: the owning project when the folder is one of a project's folders.
-    this.store.revealProject(cwd);
+    if (general) {
+      cwd = await this.createGeneralWorkspace();
+    } else {
+      this.store.revealProject(cwd);
+    }
     const effectivePosture: HostPosture = providerId === "muse" ? posture : "coding";
-    const host = await this.hostFor(cwd, accountId, providerId, effectivePosture);
-    const workspaceRoot =
-      providerId === "muse"
-        ? this.hostPathFor(cwd)
-        : providerId === "api"
-          ? await this.localRootFor(cwd)
-          : this.cliHostPathFor(cwd, providerId);
-    const sessionLaunch = await host.manager.startSession({
-      workspaceRoot,
-      approvalMode,
-      modelId,
+    const launch = async () => {
+      const host = await this.hostFor(cwd, accountId, providerId, effectivePosture);
+      const workspaceRoot = providerId === "muse" ? this.hostPathFor(cwd)
+        : providerId === "api" ? await this.localRootFor(cwd) : this.cliHostPathFor(cwd, providerId);
+      const sessionLaunch = await host.manager.startSession({ workspaceRoot, approvalMode, modelId });
+      return { host, sessionLaunch };
+    };
+    const { host, sessionLaunch } = await launch().catch(async error => {
+      if (general) await rmdir(cwd).catch(() => undefined);
+      throw error;
     });
     if (approvalMode) {
       this.approvalModeApplied.set(sessionLaunch.sessionId, approvalMode);
@@ -7138,6 +7177,7 @@ export class AncillaServer {
     const savedRecord = this.store.recordSession({
       id: sessionLaunch.sessionId,
       projectId: targetProject.id,
+      generalWorkspace: general ? cwd : undefined,
       origin: "ancilla",
       modelId: rawSessionRecord ? str(rawSessionRecord["modelId"]) : null,
       chosenModelId: modelId ?? null,
@@ -8375,11 +8415,13 @@ export class AncillaServer {
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
     }
-    const project = this.store.upsertProject(thread.cwd);
+    const parent = this.store.getSession(thread.sessionId);
+    const projectId = parent?.projectId ?? this.store.upsertProject(thread.cwd).id;
     const raw = asRecord(asRecord(started.raw)?.["session"]);
     this.store.recordSession({
       id: started.sessionId,
-      projectId: project.id,
+      projectId,
+      generalWorkspace: parent?.generalWorkspace,
       title,
       titleSource: "auto",
       origin: "research-worker",
@@ -10734,8 +10776,8 @@ export class AncillaServer {
         this.options.dataDir !== ":memory:" && existsSync(join(this.options.dataDir, "voice.json"));
       if (!this.voiceService && !hasPersistedVoice) return;
       const voice = this.voiceFor();
-      const kind = voice.settings.get().brain.kind;
-      if (kind === "muse" || kind === "provider") {
+      const brain = voice.settings.get().brain;
+      if (brain.kind === "muse" && !brain.accountId) {
         voice.updateSettings({ brain: { kind: "assistant" } });
       }
     } catch {
@@ -11067,7 +11109,7 @@ export class AncillaServer {
         throw new HttpError(400, `Unknown ${label} account "${accountId}".`);
       }
     } else if (providerId === "api") {
-      account = this.store.listProviderAccounts("api")[0] ?? null;
+      throw new HttpError(400, "Choose a configured API endpoint for this thread.");
     }
 
     const quotaScope = `provider-quota:${providerId}:${account?.id ?? accountId ?? "default"}`;
@@ -11102,10 +11144,11 @@ export class AncillaServer {
           defaultModelId: account.defaultModelId,
           customModels: account.customModels,
           journal: this.store.sessionJournal(),
-          workingMemoryCompactor: (sess, prefix) =>
+          projectForSession: id => this.assistantScope(id).project ?? "",
+          workingMemoryCompactor: (sess, prefix, project) =>
             this.assistantFor(false)?.workingMemory.compactChatHistory({
               sessionId: sess.sessionId,
-              project: sess.workspaceRoot,
+              project,
               providerId: "api",
               reason: "compaction_75pct",
               droppedMessages: prefix,
@@ -11545,10 +11588,8 @@ export class AncillaServer {
     firstText: string,
     modelOverride: string | null,
   ): Promise<string | null> {
-    const account = session.accountId
-      ? this.store.getProviderAccount(session.accountId)
-      : (this.store.listProviderAccounts("api")[0] ?? null);
-    if (!account) return null;
+    const account = session.accountId ? this.store.getProviderAccount(session.accountId) : null;
+    if (account?.providerId !== "api") return null;
     const apiKey = this.profilesFor().resolveApiKey(account);
     const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
     const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl);

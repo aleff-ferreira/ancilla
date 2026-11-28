@@ -68,6 +68,7 @@ export function CompanionHud() {
   const tasksData = useAssistantData<{ tasks: AssistantTaskView[] }>("/tasks", bump);
   const [briefings, setBriefings] = useState<PulseBriefingItem[]>([]);
   const [command, setCommand] = useState("");
+  const [taskProject, setTaskProject] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeWriteCard, setActiveWriteCard] = useState<AssistantWriteCard | null>(null);
@@ -166,7 +167,8 @@ export function CompanionHud() {
 
   const submitCommand = async () => {
     const rawGoal = command.trim();
-    const cwd = projects[0]?.cwd ?? "";
+    const cwd = taskProject;
+    if (cwd && !projects.some(p => p.cwd === cwd)) { setError("Choose an available project for this task."); return; }
     if (rawGoal.length < 3) return;
     const goal = windowContext
       ? `${rawGoal}\n\n[Active window (${windowContext.category}): ${windowContext.appName} — ${windowContext.windowTitle}]`
@@ -298,19 +300,24 @@ export function CompanionHud() {
           }}
           className="space-y-2"
         >
+          <select aria-label="Quick action" value={taskProject} onChange={e => setTaskProject(e.currentTarget.value)}
+            className="rounded border border-line bg-sunken px-2 py-1 text-xs">
+            <option value="">Save a general note</option>
+            {projects.map(p => <option key={p.cwd} value={p.cwd}>Delegate a task in {p.displayName}</option>)}
+          </select>
           <div className="flex gap-1.5">
             <input
               aria-label="Quick command or note"
               value={command}
               onChange={(e) => setCommand(e.currentTarget.value)}
-              placeholder={projects[0] ? `Delegate task in ${projects[0].displayName}...` : "Save a quick note..."}
+              placeholder={taskProject ? "Describe the task..." : "Write a note to remember..."}
               className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
             />
             <Button size="xs" variant="secondary" type="button" disabled={busy} onClick={() => void lookAtWindow()} title="Explicitly capture current window title with pre-capture secret redaction">
               Look at window
             </Button>
             <Button size="xs" variant="accent" type="submit" disabled={busy || command.trim().length < 3}>
-              Run
+              {taskProject ? "Run" : "Save note"}
             </Button>
           </div>
           {shutterActive || windowContext ? (

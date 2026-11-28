@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import { safeEqual } from "../admission.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import { MAX_AVATAR_BYTES, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES } from "./avatars.js";
@@ -206,8 +205,8 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
     }
     const ready = await exec.browseAvailable();
     if (!ready.ok) return { status: 409, body: { error: ready.reason ?? "The browser cannot be used right now.", kind: "browse_unavailable" } };
-    const cwd = typeof body["cwd"] === "string" && body["cwd"] !== "" ? body["cwd"] : homedir();
-    const task = exec.createBrowse(parseTaskSpec({ goal: url ? `${goal}\nStart at: ${url}` : goal, cwd }, profile, projectKey));
+    const cwd = typeof body["cwd"] === "string" && body["cwd"] !== "" ? body["cwd"] : null;
+    const task = exec.createBrowse(parseTaskSpec({ goal: url ? `${goal}\nStart at: ${url}` : goal, cwd }, profile, projectKey, { allowGeneral: true }));
     return { status: 201, body: { task } };
   }
   // The sites the person said yes or no to for good: listed, updated for sign-in sharing, and taken back one at a time.

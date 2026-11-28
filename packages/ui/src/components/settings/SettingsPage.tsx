@@ -91,6 +91,7 @@ import {
   Row,
   Section,
   buildProviderAccountOptions,
+  voiceProviderKey,
   type ProviderAccountOption,
 } from "./layout.js";
 
@@ -101,6 +102,7 @@ export {
   Row,
   Section,
   buildProviderAccountOptions,
+  voiceProviderKey,
   type ProviderAccountOption,
 };
 
@@ -569,7 +571,7 @@ function NewThreadsSection({
       {hasMultipleChatProviders ? (
         <Row
           label="Provider & account"
-          description="Which subscription or API account new threads start with. Changing this chooses which provider's default chat model you are editing below."
+          description="New general conversations and projects that use the default start with this provider and account."
         >
           <Pick
             wrap
@@ -660,7 +662,7 @@ function AssistantSection({
     <Section title="Assistant">
       <Row
         label="Task provider & account"
-        description="Which subscription, provider, or API endpoint powers the assistant across voice calls, background tasks, and research. Follow project uses whichever model the open thread or project uses."
+        description="The provider for assistant tasks and calls set to follow the assistant. Follow project uses the task’s project or the new-thread default."
       >
         <Pick
           wrap
@@ -672,7 +674,7 @@ function AssistantSection({
       {taskKey !== "project" ? (
         <Row
           label="Task model"
-          description="Which model powers the assistant across voice calls, autonomous tasks, and research. Changes take effect on the next turn, even during an open call."
+          description="The model for assistant tasks and calls set to follow the assistant."
         >
           <ModelPick
             full
@@ -698,8 +700,8 @@ function AssistantSection({
       {hasVoice ? (
         <>
           <Row
-            label="Voice & web provider"
-            description="Follow assistant uses the same model selected above for spoken calls and web tasks, or pick a separate fast voice-only override."
+            label="Voice provider"
+            description="Use the assistant’s provider for spoken calls or choose a separate voice provider."
           >
             <Pick
               wrap
@@ -710,7 +712,7 @@ function AssistantSection({
           </Row>
           {voiceKey !== "none" && voiceKey !== "custom" && voiceKey !== "assistant" ? (
             <Row
-              label="Voice & web model"
+              label="Voice model"
               description="Which model thinks of what to say when overriding the assistant model. Applies on the next turn, even during an open call."
             >
               <ModelPick
@@ -1088,7 +1090,12 @@ export function SettingsPage() {
     [accounts, providers],
   );
 
-  const [newThreadsScope, setNewThreadsScope] = useState<string>("muse::");
+  const threadProvider = useApp(s => s.threadProvider);
+  const newThreadsScope = `${threadProvider.providerId}::${threadProvider.accountId ?? ""}`;
+  const setNewThreadsScope = (key: string) => {
+    const [id, accountId] = key.split("::");
+    void controller.setThreadProvider(id as ProviderId, accountId || null);
+  };
   const selectedChatScope = useMemo<ModelsScope>(() => {
     const sepIndex = newThreadsScope.indexOf("::");
     const provId = (sepIndex >= 0 ? newThreadsScope.slice(0, sepIndex) : "muse") as ProviderId;
@@ -1108,8 +1115,7 @@ export function SettingsPage() {
     return `${profileModel.providerId}::${profileModel.accountId ?? ""}`;
   }, [assistantProfile?.model]);
 
-  const [localTaskKey, setLocalTaskKey] = useState<string | null>(null);
-  const taskKey = localTaskKey ?? currentTaskKey;
+  const taskKey = currentTaskKey;
 
   const taskScope = useMemo<ModelsScope>(() => {
     if (taskKey === "project") return {};
@@ -1126,15 +1132,14 @@ export function SettingsPage() {
   }) => {
     if (typeof controller.assistant !== "function") return;
     try {
-      await controller.assistant("PATCH", "/profile", {
+      const result = await controller.assistant<{ profile: AssistantProfileView }>("PATCH", "/profile", {
         model,
         expectedUpdatedAt: assistantProfile?.updatedAt,
       });
-      setAssistantProfile((prev) => (prev ? { ...prev, model } : null));
-      setLocalVoiceKey(null);
+      setAssistantProfile(result.profile);
       forgetVoiceStatus();
       setVoiceSettings((prev) =>
-        prev && (prev.brain.kind === "muse" || prev.brain.kind === "provider")
+        prev && prev.brain.kind === "muse"
           ? { ...prev, brain: { kind: "assistant" } }
           : prev,
       );
@@ -1144,13 +1149,12 @@ export function SettingsPage() {
       if (typeof controller.assistantMoved === "function") {
         controller.assistantMoved();
       }
-    } catch {
-      // error handled
+    } catch (error) {
+      controller.toast("error", "Could not save the task model", error instanceof Error ? error.message : String(error));
     }
   };
 
   const handleTaskProviderChange = async (key: string) => {
-    setLocalTaskKey(key);
     if (key === "project") {
       await saveAssistantModel({ providerId: null, accountId: null, modelId: null });
     } else {
@@ -1171,24 +1175,7 @@ export function SettingsPage() {
     [accounts, providers],
   );
 
-  const currentVoiceKey = useMemo(() => {
-    const b = voiceSettings?.brain;
-    if (!b) return "assistant";
-    if (b.kind === "assistant") return "assistant";
-    if (b.kind === "none") return "none";
-    if (b.kind === "openai" || b.kind === "anthropic" || b.kind === "google") return "custom";
-    if (b.kind === "muse") {
-      if (b.model === null && !b.accountId && assistantProfile?.model?.providerId != null) {
-        return "assistant";
-      }
-      return `muse::${b.accountId ?? ""}`;
-    }
-    if (b.kind === "provider") return `${b.providerId}::${b.accountId ?? ""}`;
-    return "assistant";
-  }, [voiceSettings?.brain, assistantProfile?.model?.providerId]);
-
-  const [localVoiceKey, setLocalVoiceKey] = useState<string | null>(null);
-  const voiceKey = localVoiceKey ?? currentVoiceKey;
+  const voiceKey = voiceProviderKey(voiceSettings?.brain);
 
   const voiceScope = useMemo<ModelsScope>(() => {
     if (voiceKey === "none" || voiceKey === "custom" || voiceKey === "assistant") return {};
@@ -1210,23 +1197,17 @@ export function SettingsPage() {
     const sep = voiceKey.indexOf("::");
     const providerId = (sep >= 0 ? voiceKey.slice(0, sep) : "muse") as ProviderId;
     const accountId = sep >= 0 ? voiceKey.slice(sep + 2) || null : null;
-    let brain: VoiceBrainSetting;
-    if (providerId === "muse") {
-      brain = { kind: "muse", model: modelId, accountId };
-    } else {
-      brain = { kind: "provider", providerId, accountId, model: modelId };
-    }
+    const brain: VoiceBrainSetting = { kind: "provider", providerId, accountId, model: modelId };
     try {
       await controller.voice("PATCH", "/settings", { brain });
       forgetVoiceStatus();
       setVoiceSettings((prev) => (prev ? { ...prev, brain } : null));
-    } catch {
-      // error handled
+    } catch (error) {
+      controller.toast("error", "Could not save the voice model", error instanceof Error ? error.message : String(error));
     }
   };
 
   const handleVoiceProviderChange = async (key: string) => {
-    setLocalVoiceKey(key);
     if (!controller.hasVoice || typeof controller.voice !== "function") return;
     let nextBrain: VoiceBrainSetting;
     if (key === "assistant") {
@@ -1246,18 +1227,14 @@ export function SettingsPage() {
       const sep = key.indexOf("::");
       const providerId = (sep >= 0 ? key.slice(0, sep) : "muse") as ProviderId;
       const accountId = sep >= 0 ? key.slice(sep + 2) || null : null;
-      if (providerId === "muse") {
-        nextBrain = { kind: "muse", model: null, accountId };
-      } else {
-        nextBrain = { kind: "provider", providerId, accountId, model: null };
-      }
+      nextBrain = { kind: "provider", providerId, accountId, model: null };
     }
     try {
       await controller.voice("PATCH", "/settings", { brain: nextBrain });
       forgetVoiceStatus();
       setVoiceSettings((prev) => (prev ? { ...prev, brain: nextBrain } : null));
-    } catch {
-      // error handled
+    } catch (error) {
+      controller.toast("error", "Could not save the voice model", error instanceof Error ? error.message : String(error));
     }
   };
 

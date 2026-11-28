@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseUserAuthorizationIntent, type AuthorizationHub, type PendingAuthorizationView } from "../assistant/launcher.js";
@@ -83,8 +83,6 @@ export interface VoiceServiceDeps {
   museHost?: MuseBrainHost | null;
   /** For tests: a model that stands in for Muse. */
   museBrain?: (context: BrainContext) => BrainProvider;
-  /** The folder the person last worked in, for a task they start by voice when the call was not opened from a project. */
-  lastProject?: () => string | null;
   /** The read-only view of the harness the call may look at. */
   harness?: HarnessReader | null;
   /** One `muse exec` through the server's routing, for the model that browses when it is Muse. */
@@ -249,19 +247,6 @@ export class VoiceService {
     return { runtimeDir, modelsDir: s.modelsDir ?? join(this.voiceDir(), "models") };
   }
 
-  private fallbackProject(ensureDir = false): string | null {
-    if (this.deps.dataDir === ":memory:") return null;
-    const dir = join(this.deps.dataDir, "assistant-workspace");
-    if (ensureDir) {
-      try {
-        mkdirSync(dir, { recursive: true });
-      } catch {
-        /* best effort */
-      }
-    }
-    return dir;
-  }
-
   /**
    * Resolves the active voice settings against the Assistant profile's unified model preference whenever the voice brain is
    * set to follow the assistant (`kind === "assistant"`), left at its untouched default (`{ kind: "muse", model: null }`),
@@ -275,7 +260,7 @@ export class VoiceService {
       const age = this.settings.diskSnapshotAge();
       const invalidInCatalog = !age.updatedAtRuntime && catalog.length > 0 && !catalog.includes(raw.brain.model);
       const staleDiskFile =
-        !age.updatedAtRuntime &&
+        !raw.brain.accountId && !age.updatedAtRuntime &&
         age.loadedFromDiskAt !== null &&
         profile !== null &&
         profile.model.providerId !== null &&
@@ -300,12 +285,7 @@ export class VoiceService {
   /** The model the person chose for the Assistant (or, failing that, its project's), as a brain setting; null when none was chosen. */
   private resolveAssistantBrain(raw: VoiceSettings, profile: ReturnType<AssistantService["store"]["getProfile"]> | null, projectHint?: string | null): BrainSetting | null {
     const pref = profile?.model ?? null;
-    const targetProject =
-      projectHint ??
-      raw.defaultProject ??
-      this.deps.lastProject?.() ??
-      this.deps.workspace?.projects()[0]?.cwd ??
-      this.fallbackProject(false);
+    const targetProject = projectHint === undefined ? raw.defaultProject : projectHint;
     const resolved = pref && pref.providerId !== null ? pref : (this.deps.projectDefault?.(targetProject) ?? null);
     if (!resolved || resolved.providerId === null) return null;
     if (resolved.providerId === "muse") {
@@ -328,11 +308,7 @@ export class VoiceService {
     const layout = this.layout();
     const pack = inspectPack(layout);
     const settings = this.settings.view();
-    const project =
-      settings.defaultProject ??
-      this.deps.lastProject?.() ??
-      this.deps.workspace?.projects()[0]?.cwd ??
-      this.fallbackProject(false);
+    const project = settings.defaultProject;
     const effective = this.effectiveSettings(project);
     const chosen = makeBrain(
       effective,
@@ -613,12 +589,7 @@ export class VoiceService {
     const store = new ConversationStore(assistant.store);
     this.expire(store);
     const settings = this.settings.get();
-    const project =
-      hello.project ??
-      settings.defaultProject ??
-      this.deps.lastProject?.() ??
-      this.deps.workspace?.projects()[0]?.cwd ??
-      this.fallbackProject(true);
+    const requestedProject = hello.project === undefined ? settings.defaultProject : hello.project;
     const latest = store.latest();
     const resolvedResume =
       hello.resume && store.exists(hello.resume)
@@ -631,9 +602,10 @@ export class VoiceService {
         ? hello.thread
         : resolvedResume && store.exists(resolvedResume)
           ? resolvedResume
-          : latest && Date.now() - latest.updatedAt < RESUME_WITHIN_MS
+          : latest && latest.project === requestedProject && Date.now() - latest.updatedAt < RESUME_WITHIN_MS
             ? latest.id
-            : store.create(project);
+            : store.create(requestedProject);
+    const project = store.get(conversation)?.project ?? null;
     let activeSettings = this.effectiveSettings(project);
     let activeSig = JSON.stringify(activeSettings.brain);
     let recentSwitchLabel: string | null = null;
@@ -983,21 +955,14 @@ export class VoiceService {
 
     if (!store.exists(input.conversationId)) {
       if (input.createIfMissing) {
-        store.createWithId(input.conversationId, input.project ?? null, input.title ?? "");
+        store.createWithId(input.conversationId, input.project === undefined ? this.settings.get().defaultProject : input.project, input.title ?? "");
       } else {
         throw new NotFoundError("Conversation");
       }
     }
 
     const conv = store.get(input.conversationId);
-    const settings = this.settings.get();
-    const effectiveProject =
-      input.project ??
-      conv?.project ??
-      settings.defaultProject ??
-      this.deps.lastProject?.() ??
-      this.deps.workspace?.projects()[0]?.cwd ??
-      this.fallbackProject(true);
+    const effectiveProject = conv?.project ?? null;
 
     const activeSettings = this.effectiveSettings(effectiveProject);
     const chosen = makeBrain(

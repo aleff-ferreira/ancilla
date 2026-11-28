@@ -2,7 +2,7 @@ import { FormEvent, useMemo, useRef, useState } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { relativeTime, shortenPath } from "../../model/format.js";
 import { bindingRow, planView } from "../../model/plan.js";
-import { projectForCwd } from "../../model/status.js";
+import { draftProvider, projectForCwd } from "../../model/status.js";
 import type { AccountView, PlanAccountUsage, ProjectView, SessionSummary } from "../../types.js";
 import { TopBar } from "../chrome.js";
 import { Composer, ComposerFooter } from "../composer/Composer.js";
@@ -110,7 +110,7 @@ function ProjectSelectorMenu({
   project,
   projects,
 }: {
-  project: ProjectView;
+  project: ProjectView | null;
   projects: ProjectView[];
 }) {
   const ctrl = useController();
@@ -123,12 +123,13 @@ function ProjectSelectorMenu({
             className="inline-flex items-baseline gap-1 rounded-md text-brand-text underline decoration-dotted decoration-[1.5px] underline-offset-[7px] outline-offset-4 transition-colors hover:decoration-solid data-[state=open]:decoration-solid"
             type="button"
           >
-            <span>{project.displayName}</span>
+            <span>{project?.displayName ?? "General"}</span>
             <CaretDownIcon size={22} weight="regular" aria-hidden="true" className="translate-y-[3px] self-center" />
           </button>
         </MenuTrigger>
         <MenuContent className="w-[320px] p-1">
-          <MenuRadioGroup value={project.cwd} onValueChange={(dir) => ctrl.newThread(dir)}>
+          <MenuRadioGroup value={project?.cwd ?? ""} onValueChange={(dir) => ctrl.newThread(dir || null)}>
+            <MenuOption value="" label="General" description="A conversation outside your projects" />
             {projects.map((projNode) => {
               const locSnippet = <span className="block truncate" title={projNode.cwd}>{shortenPath(projNode.cwd, 44)}</span>;
               return <MenuOption key={projNode.cwd} value={projNode.cwd} label={projNode.displayName} description={locSnippet} />;
@@ -150,7 +151,7 @@ function RecentThreadCard({
   clockNow,
   onLaunch,
 }: {
-  project: ProjectView;
+  project: ProjectView | null;
   recentSessions: SessionSummary[];
   clockNow: number;
   onLaunch: (id: string) => void;
@@ -158,8 +159,8 @@ function RecentThreadCard({
   if (!recentSessions.length) return null;
 
   return (
-    <nav className="mt-12" aria-label={`Recent threads in ${project.displayName}`}>
-      <h2 className="px-2 text-xs font-medium text-subtle">Recent in {project.displayName}</h2>
+    <nav className="mt-12" aria-label={`Recent threads in ${project?.displayName ?? "General"}`}>
+      <h2 className="px-2 text-xs font-medium text-subtle">Recent in {project?.displayName ?? "General"}</h2>
       <ul className="mt-1.5 flex flex-col list-none p-0">
         {recentSessions.map((item) => (
           <li key={item.sessionId}>
@@ -186,7 +187,7 @@ export function NewThread(props: { cwd: string | null }) {
   const isAuthMissing = useApp((s) => s.defaultLogin?.hasLogin === false && !s.metaApiKeyInherited);
   const clockTick = useNow(60_000);
 
-  const matchedProject = projectForCwd(workspaceProjects, props.cwd) ?? workspaceProjects[0] ?? null;
+  const matchedProject = projectForCwd(workspaceProjects, props.cwd);
 
   const targetFolder =
     matchedProject && props.cwd && matchedProject.folders.some((f) => f.cwd === props.cwd)
@@ -194,9 +195,8 @@ export function NewThread(props: { cwd: string | null }) {
       : (matchedProject?.cwd ?? null);
 
   const recentList = useMemo(() => {
-    if (!matchedProject) return [];
     return Object.values(activeSessions)
-      .filter((sess) => matchedProject.folders.some((f) => f.cwd === sess.cwd))
+      .filter((sess) => matchedProject ? matchedProject.folders.some((f) => f.cwd === sess.cwd) : sess.scope === "general")
       .sort((a, b) => (a.activityAt < b.activityAt ? 1 : -1))
       .slice(0, 5);
   }, [activeSessions, matchedProject]);
@@ -205,13 +205,13 @@ export function NewThread(props: { cwd: string | null }) {
     return matchedProject ? nearCapHint(matchedProject, userAccounts, quotaAccounts, clockTick) : null;
   }, [matchedProject, userAccounts, quotaAccounts, clockTick]);
 
-  if (!matchedProject) {
-    return <Welcome />;
+  const providerId = useApp(s => draftProvider(s, props.cwd).providerId);
+  const accountId = useApp(s => draftProvider(s, props.cwd).accountId);
+  const effectiveCwd = targetFolder;
+  const shouldShowSignIn = isAuthMissing && providerId === "muse" && accountId === null;
+  if (props.cwd && !matchedProject) {
+    return <div className="m-auto"><p>This project is unavailable.</p><Button onClick={() => ctrl.newThread()}>Start a general conversation</Button></div>;
   }
-
-  const effectiveCwd = targetFolder ?? matchedProject.cwd;
-  const isMuseProvider = !matchedProject.defaultProviderId || matchedProject.defaultProviderId === "muse";
-  const shouldShowSignIn = isAuthMissing && isMuseProvider && matchedProject.defaultAccountId === null;
 
   return (
     <div className="flex-1 flex flex-col h-full min-w-0">
@@ -222,13 +222,13 @@ export function NewThread(props: { cwd: string | null }) {
             Start a thread in <ProjectSelectorMenu project={matchedProject} projects={workspaceProjects} />
           </h1>
 
-          {matchedProject.folders.length > 1 && (
+          {matchedProject && effectiveCwd && matchedProject.folders.length > 1 && (
             <FolderSelectorMenu project={matchedProject} activeFolder={effectiveCwd} />
           )}
 
-          <section className="mt-6 empty:hidden">
+          {providerId === "muse" && <section className="mt-6 empty:hidden">
             <LinuxSetupCard compact />
-          </section>
+          </section>}
 
           {shouldShowSignIn && (
             <div className="mt-6 rounded-xl border border-line bg-raised p-4">
@@ -285,8 +285,10 @@ export function Welcome() {
           <FolderArt label="Add your first project" onActivate={() => inputElemRef.current?.focus()} />
           <h1 className={cn(HERO_TITLE_STYLE, "mt-8")}>Welcome to Ancilla</h1>
           <p className="mt-3 text-md leading-relaxed text-pretty text-muted">
-            Point Muse at a project and start a thread. Threads live in the sidebar, grouped by project, and tell you when they need you.
+            Start a general conversation or choose a project folder to work with its files.
           </p>
+
+          <Button className="mt-4" onClick={() => ctrl.newThread()}>Start a general conversation</Button>
 
           {isPlatformLinux ? (
             <section className="mt-6">

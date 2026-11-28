@@ -140,7 +140,7 @@ export class WorkspaceVoiceTools {
     if (query) {
       return resolveByFuzzyName(all, (p) => p.name, query);
     }
-    return this.deps.currentProject() ?? (all.length === 1 ? all[0]! : null);
+    return this.deps.currentProject();
   }
 
   private missingProjectText(named: string): string {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, type Server as HttpServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -51,6 +51,100 @@ function startMockOpenAiServer(
     });
   });
 }
+
+describe("conversation scope and provider routing", () => {
+  it("keeps the chosen endpoint, workspace, history and retrieved memories together across a restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ancilla-thread-routing-"));
+    const atlas = join(root, "Atlas");
+    const dataDir = join(root, "data");
+    await mkdir(atlas);
+    await mkdir(dataDir);
+    await writeFile(join(atlas, "project-only.txt"), "Atlas");
+    const reply = () => [{ choices: [{ delta: { content: "Received." }, finish_reason: "stop" }] }];
+    const generalHost = await startMockOpenAiServer(reply);
+    const atlasHost = await startMockOpenAiServer(reply);
+    let runtime = await start(new FakeConnection(), { dataDir });
+    try {
+      const { base } = runtime;
+      const createAccount = async (name: string, url: string) => {
+        const r = await send(base, "/api/providers/accounts", { name, providerId: "api", apiKind: "openai", apiBaseUrl: url, defaultModelId: name });
+        assert.ok(r.status < 300, JSON.stringify(r.json));
+        return r.json.account.id as string;
+      };
+      const general = { providerId: "api", accountId: await createAccount("general-model", generalHost.url) };
+      const project = { providerId: "api", accountId: await createAccount("project-model", atlasHost.url) };
+      const setting = "/api/settings/thread-provider";
+      assert.deepEqual((await send(base, setting, general, "PATCH")).json, general);
+      assert.equal((await send(base, setting, { ...general, providerId: "claude" }, "PATCH")).status, 400);
+      assert.deepEqual(await get(base, setting), general);
+      const create = async (body: object) => {
+        const r = await send(base, "/api/sessions", body);
+        assert.equal(r.status, 200, JSON.stringify(r.json));
+        return r.json.session;
+      };
+      const draft = await create({ scope: "general" }); // works before adding any project
+      assert.deepEqual((await get(base, "/api/projects")).projects, []);
+      assert.equal((await send(base, "/api/sessions", { scope: "general", providerId: "api", accountId: null })).status, 400);
+      const second = await create({ scope: "general" });
+      assert.equal(draft.cwd, "");
+      assert.equal(draft.scope, "general");
+      assert.equal(draft.accountId, general.accountId);
+      const workdir = runtime.server["store"].findSession(draft.sessionId)!.cwd;
+      assert.notEqual(workdir, runtime.server["store"].findSession(second.sessionId)!.cwd);
+      if (process.platform !== "win32") assert.equal((await stat(workdir)).mode & 0o077, 0);
+      await assert.rejects(stat(join(workdir, "project-only.txt")), { code: "ENOENT" });
+      assert.equal((await send(base, "/api/sessions", { scope: "general", cwd: atlas })).status, 400);
+      assert.equal((await create({ cwd: atlas })).accountId, general.accountId);
+      assert.equal((await send(base, "/api/projects/default-account", { cwd: atlas, ...project }, "PATCH")).status, 200);
+      assert.equal((await send(base, "/api/sessions", { cwd: atlas, ...general, useThreadDefault: true })).status, 409);
+      const scoped = await create({ cwd: atlas, ...project, useThreadDefault: true });
+      assert.equal(scoped.scope, "project");
+      assert.equal(scoped.cwd, atlas);
+      assert.equal(scoped.accountId, project.accountId);
+      const reopened = await runtime.server["voiceMuseHost"]().openSession!(scoped.sessionId, { providerId: "api", account: project.accountId, project: null });
+      assert.deepEqual(reopened, { ok: false, modelId: null }, "a legacy voice link cannot reopen a project host in General");
+      assert.equal((await send(base, "/api/assistant/profile", { enabled: true }, "PATCH")).status, 200);
+      const turn = async (sid: string, text: string, host: typeof generalHost, model: string) => {
+        const before = host.requests.length;
+        const response = await send(runtime.base, "/api/turns", { sessionId: sid, text });
+        assert.equal(response.status, 200, JSON.stringify(response.json));
+        const matches = () => host.requests.slice(before).find(r => r.model === model && Array.isArray(r.tools) && JSON.stringify(r.messages).includes(text));
+        await waitFor(() => Boolean(matches()), "turn arriving at the selected endpoint");
+        await waitFor(async () => (await get(runtime.base, "/api/sessions")).sessions.find((s: {sessionId: string}) => s.sessionId === sid)?.live?.lastTerminal === "completed", "turn completing");
+        return JSON.stringify(matches()!.messages);
+      };
+      const projectNote = "Remember that in this project the release color is cobaltslate.";
+      await turn(scoped.sessionId, projectNote, atlasHost, "project-model");
+      const generalNote = "Remember that for this conversation the release color is amberdawn.";
+      await turn(draft.sessionId, generalNote, generalHost, "general-model");
+      const projectMemories = await get(base, "/api/assistant/memories?q=cobaltslate");
+      assert.deepEqual(projectMemories.items[0]?.scope, { kind: "project", key: atlas });
+      const generalMemories = await get(base, "/api/assistant/memories?q=amberdawn");
+      assert.deepEqual(generalMemories.items[0]?.scope, { kind: "thread", key: draft.sessionId });
+      const question = "What is the release color?";
+      const neutralPrompt = await turn(second.sessionId, question, generalHost, "general-model");
+      assert.doesNotMatch(neutralPrompt, /cobaltslate|amberdawn/);
+      const atlasPrompt = await turn(scoped.sessionId, question, atlasHost, "project-model");
+      assert.match(atlasPrompt, /cobaltslate/);
+      assert.doesNotMatch(atlasPrompt, /amberdawn/);
+      const scopeIds = async (query: string) => (await get(base, "/api/sessions?" + query)).sessions.map((s: {sessionId: string}) => s.sessionId);
+      assert.deepEqual(new Set(await scopeIds("scope=general")), new Set([draft.sessionId, second.sessionId]));
+      assert.ok(!(await scopeIds("cwd=" + encodeURIComponent(atlas))).includes(draft.sessionId));
+      assert.equal((await send(base, "/api/projects/default-account", { cwd: atlas, inherit: true }, "PATCH")).status, 200);
+      assert.equal((await create({ cwd: atlas })).accountId, general.accountId);
+      await runtime.server.close();
+      runtime = await start(new FakeConnection(), { dataDir });
+      assert.deepEqual(await get(runtime.base, setting), general);
+      assert.equal(runtime.server["store"].findSession(draft.sessionId)!.cwd, workdir);
+      assert.deepEqual((await send(runtime.base, setting, project, "PATCH")).json, project);
+      await turn(draft.sessionId, "Continue the general conversation.", generalHost, "general-model");
+    } finally {
+      await runtime.server.close();
+      await Promise.all([atlasHost.close(), generalHost.close()]);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("multi-provider catalog, account CRUD, and AGPL source offer", () => {
   it("lists all built-in providers, manages BYOK & custom ACP accounts, and persists project defaultProviderId", async () => {

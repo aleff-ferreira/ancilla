@@ -369,6 +369,14 @@ export interface ProviderAccountOption {
   hint?: string;
 }
 
+export function voiceProviderKey(brain: import("../../types.js").VoiceBrainSetting | undefined): string {
+  if (!brain || brain.kind === "assistant") return "assistant";
+  if (brain.kind === "none") return "none";
+  if (brain.kind === "muse") return !brain.accountId && brain.model === null ? "assistant" : `muse::${brain.accountId ?? ""}`;
+  if (brain.kind === "provider") return `${brain.providerId}::${brain.accountId ?? ""}`;
+  return "custom";
+}
+
 export function buildProviderAccountOptions(
   accounts: readonly AccountView[] | null,
   providers: readonly ProviderView[] | null,

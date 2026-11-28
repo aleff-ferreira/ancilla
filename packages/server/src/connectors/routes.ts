@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import type { AssistantReply, AssistantRequest } from "../assistant/routes.js";
 import type { AssistantService } from "../assistant/service.js";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
@@ -142,7 +141,7 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
       if (!assistant || !exec) return { status: 503, body: { error: "Tasks need a Muse host, and this server was not given one.", kind: "tasks_unavailable" } };
       const ready = await exec.connectorAvailable(connector);
       if (!ready.ok) return { status: 409, body: { error: ready.reason ?? "That account cannot be used right now.", kind: "connector_unavailable" } };
-      const spec = parseTaskSpec({ goal, cwd: deps.project() ?? homedir(), ...(title ? { title } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c));
+      const spec = parseTaskSpec({ goal, cwd: deps.project(), ...(title ? { title } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c), { allowGeneral: true });
       // Typed in this box by the person: they are here, so a change it asks for is put to them, as it is for a spoken one.
       return { status: 201, body: { task: exec.createConnector(spec, connector, "person") } };
     }
@@ -217,9 +216,10 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
           const exec = assistant?.executive;
           if (assistant && exec) {
             const spec = parseTaskSpec(
-              { title: plan.title, goal: plan.prompt, cwd: deps.project() ?? homedir() },
+              { title: plan.title, goal: plan.prompt, cwd: deps.project() },
               assistant.store.getProfile(),
               (c) => assistant.projectKey(c),
+              { allowGeneral: true },
             );
             return { status: 201, body: { plan, task: exec.create(spec) } };
           }

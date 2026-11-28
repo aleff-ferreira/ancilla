@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.35.0:** adds the **Ancilla Android companion**, a voice-first app that listens, thinks and speaks entirely on the phone, even in airplane mode, and that pairs securely with your desktop over your local network or a remote tunnel so one conversation thread, its memory and its tool approvals carry across both, and **Ancilla Cloud**, an optional private always-on host on Google Cloud with encrypted backup and sync, a Google Compute Engine connector for inspecting machines and running short-lived worker VMs, and a Terraform stack to deploy it.
-> [Read the release notes](docs/CHANGELOG.md#0350).
+> **New in 0.35.1:** Start a conversation in **General** or select a project to use its files. Choose the provider and account for new conversations in **Settings → New threads**.
+> [Read the release notes](docs/CHANGELOG.md#0351).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
@@ -176,6 +176,10 @@ labelled runtime observations; saved readings retain their original age. API key
 establish subscription allowance. See [subscription data sources](docs/subscription-usage.md) for the precise limits.
 
 ## The everyday workspace
+
+**New thread** starts in General. Choose a project in the composer to work in its files. While composing in a project, **Send in General** opens a separate conversation with the current message and attachments. Replies and forks keep the scope of their thread.
+
+Choose the provider and account for new conversations in **Settings → New threads**. Projects inherit that choice until you set a project override. Changing the default applies to future threads. An existing thread keeps its provider and account until you switch it explicitly.
 
 | Capability | In Ancilla |
 | --- | --- |

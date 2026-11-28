@@ -472,9 +472,9 @@ function ThreadHeader(props: {
         ) : (
           <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-0 flex-1 cursor-text truncate overflow-hidden text-sm font-semibold text-nowrap text-ellipsis text-fg">{session.title}</h1>
         )}
-        {session.cwd ? (
+        {session.cwd || session.scope === "general" ? (
           <span className="hidden min-w-0 shrink @min-[420px]:flex">
-            <ProjectFolderBadge session={session} running={props.running || props.busy} />
+            {session.scope === "general" ? <span className="text-xs text-muted">General</span> : <ProjectFolderBadge session={session} running={props.running || props.busy} />}
           </span>
         ) : null}
         {fold?.meta.branch ? <GitBranchHeaderChip branch={fold.meta.branch} /> : null}
