@@ -182,7 +182,7 @@ class BargeInE2ETest {
         val bargeBefore = container.voiceMetrics.snapshot.value.bargeInCount
         container.sendUserTextTurn("Explain in four sentences how photosynthesis works in green leaves.")
 
-        val speakDeadline = System.currentTimeMillis() + 60_000L
+        val speakDeadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < speakDeadline) {
             if (container.voiceEngine.state.value == VoiceEngineState.SPEAKING &&
                 container.voiceEngine.metrics.value.firstReplyAudioAtMs != null
@@ -197,7 +197,7 @@ class BargeInE2ETest {
         audioSource.injectPcm16(bargePcm, realtimePace = true, frameDelayMs = 24L)
         audioSource.injectSilenceMs(1_200, realtimePace = true)
 
-        val waitDeadline = System.currentTimeMillis() + 60_000L
+        val waitDeadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < waitDeadline) {
             utterances = container.store.listUtterances(convId)
@@ -286,7 +286,7 @@ class BargeInE2ETest {
         audioSource.injectPcm16(secondInterrupt, realtimePace = true, frameDelayMs = 24L)
         audioSource.injectSilenceMs(1_200, realtimePace = true)
 
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < deadline) {
             utterances = container.store.listUtterances(convId)

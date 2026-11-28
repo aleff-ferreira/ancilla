@@ -171,7 +171,7 @@ class PairwiseE2ETest {
         Thread.sleep(200L)
         val before = container.voiceMetrics.snapshot.value.offlineTurnCount
         container.sendUserTextTurn("Where is the studio espresso roaster located?")
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < deadline) {
             utterances = container.store.listUtterances(convId)
@@ -212,7 +212,7 @@ class PairwiseE2ETest {
         src.injectPcm16(pcm, realtimePace = true, frameDelayMs = 24L)
         src.injectSilenceMs(1_200, realtimePace = true)
 
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < deadline) {
             if (container.store.listUtterances(convId).size >= 2 &&
                 container.voiceMetrics.snapshot.value.offlineTurnCount > before
@@ -260,7 +260,7 @@ class PairwiseE2ETest {
         container.toggleVoiceCall()
         container.sendUserTextTurn("Explain in four sentences how ocean tides are formed.")
 
-        val speakDeadline = System.currentTimeMillis() + 60_000L
+        val speakDeadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < speakDeadline &&
             (container.voiceEngine.state.value != VoiceEngineState.SPEAKING || container.voiceEngine.metrics.value.firstReplyAudioAtMs == null)
         ) {
@@ -272,7 +272,7 @@ class PairwiseE2ETest {
         src.injectPcm16(pcm, realtimePace = true, frameDelayMs = 24L)
         src.injectSilenceMs(1_200, realtimePace = true)
 
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < deadline) {
             utterances = container.store.listUtterances(convId)

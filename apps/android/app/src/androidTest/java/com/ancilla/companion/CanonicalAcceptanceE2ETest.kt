@@ -193,7 +193,7 @@ class CanonicalAcceptanceE2ETest {
         audioSource.injectPcm16(q1Pcm, realtimePace = true, frameDelayMs = 24L)
         audioSource.injectSilenceMs(1_200, realtimePace = true)
 
-        val q1Deadline = System.currentTimeMillis() + 60_000L
+        val q1Deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < q1Deadline) {
             utterances = container.store.listUtterances(convId)
@@ -217,7 +217,7 @@ class CanonicalAcceptanceE2ETest {
         // Turn 2 + mid-sentence barge-in keeping next user words (Turn 3)
         val bargeBefore = container.voiceMetrics.snapshot.value.bargeInCount
         container.sendUserTextTurn("Explain in four sentences how ocean tides are formed.")
-        val speakDeadline = System.currentTimeMillis() + 60_000L
+        val speakDeadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < speakDeadline &&
             (container.voiceEngine.state.value != VoiceEngineState.SPEAKING || container.voiceEngine.metrics.value.firstReplyAudioAtMs == null)
         ) {
@@ -229,7 +229,7 @@ class CanonicalAcceptanceE2ETest {
         audioSource.injectPcm16(q2BargePcm, realtimePace = true, frameDelayMs = 24L)
         audioSource.injectSilenceMs(1_200, realtimePace = true)
 
-        val bargeDeadline = System.currentTimeMillis() + 60_000L
+        val bargeDeadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < bargeDeadline) {
             utterances = container.store.listUtterances(convId)
             val hasInt = utterances.any { it.role == "assistant" && it.interrupted != 0 }

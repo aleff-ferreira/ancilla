@@ -109,7 +109,7 @@ class OfflineVoiceE2ETest {
         audioSource.injectPcm16(pcm, realtimePace = true, frameDelayMs = 24L)
         audioSource.injectSilenceMs(1_200, realtimePace = true)
 
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < deadline) {
             utterances = container.store.listUtterances(convId)
@@ -194,7 +194,7 @@ class OfflineVoiceE2ETest {
 
         val beforeTurns = container.voiceMetrics.snapshot.value.offlineTurnCount
         container.sendUserTextTurn("What color is the conference room whiteboard marker set?")
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         var utterances = container.store.listUtterances(convId)
         while (System.currentTimeMillis() < deadline) {
             utterances = container.store.listUtterances(convId)

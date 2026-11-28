@@ -116,7 +116,53 @@ data class CompanionUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val contextPreview: String? = null,
+    val bargeInTick: Long = 0L,
 )
+
+object VoiceLevelSmoother {
+    fun normalizeRms(rms: Float, speaking: Boolean): Float {
+        if (!rms.isFinite()) return 0f
+        val scaled = (rms * 6.5f).coerceIn(0f, 1f)
+        return if (speaking) scaled.coerceAtLeast(0.18f) else scaled
+    }
+
+    fun smoothStep(previous: Float, target: Float): Float {
+        val clampedTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val clampedPrev = if (previous.isFinite()) previous.coerceIn(0f, 1f) else 0f
+        return if (clampedTarget >= clampedPrev) {
+            (clampedPrev * 0.42f + clampedTarget * 0.58f).coerceIn(0f, 1f)
+        } else {
+            (clampedPrev * 0.80f + clampedTarget * 0.20f).coerceIn(0f, 1f)
+        }
+    }
+
+    fun pcm16LeRms(pcm: ByteArray): Float {
+        if (pcm.size < 2) return 0f
+        var sumSq = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort().toFloat() / 32768f
+            sumSq += sample * sample
+            count += 1
+            i += 2
+        }
+        if (count == 0) return 0f
+        return kotlin.math.sqrt(sumSq / count).toFloat().coerceIn(0f, 1f)
+    }
+
+    fun shortArrayRms(pcm: ShortArray): Float {
+        if (pcm.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (sample in pcm) {
+            val f = sample.toFloat() / 32768f
+            sumSq += f * f
+        }
+        return kotlin.math.sqrt(sumSq / pcm.size).toFloat().coerceIn(0f, 1f)
+    }
+}
 
 private data class ActiveOfflineTurn(
     val deviceId: String,
@@ -161,6 +207,9 @@ class CompanionContainer(application: Application) {
 
     private val _uiState = MutableStateFlow(CompanionUiState())
     val uiState: StateFlow<CompanionUiState> = _uiState.asStateFlow()
+
+    private val _speechLevel = MutableStateFlow(0f)
+    val speechLevel: StateFlow<Float> = _speechLevel.asStateFlow()
 
     @Volatile
     private var activeSpeakingUtteranceId: Long = 0L
@@ -330,6 +379,7 @@ class CompanionContainer(application: Application) {
             }
 
             is VoiceEngineEvent.SpeakFinished -> {
+                _speechLevel.value = 0f
                 synchronized(offlineTurnLock) {
                     if (activeOfflineTurn?.clientTurnId == ev.utteranceId) {
                         activeOfflineTurn = null
@@ -348,6 +398,7 @@ class CompanionContainer(application: Application) {
             }
 
             is VoiceEngineEvent.Error -> {
+                _speechLevel.value = 0f
                 _uiState.update {
                     it.copy(
                         errorMessage = ev.message,
@@ -357,11 +408,15 @@ class CompanionContainer(application: Application) {
                 }
             }
 
-            is VoiceEngineEvent.SpeechLevel -> Unit
+            is VoiceEngineEvent.SpeechLevel -> {
+                val target = VoiceLevelSmoother.normalizeRms(ev.rms, ev.speaking)
+                _speechLevel.value = VoiceLevelSmoother.smoothStep(_speechLevel.value, target)
+            }
         }
     }
 
     private fun handleOfflineBargeIn(heardPrefix: String) {
+        _speechLevel.value = 0.25f
         val currentTurn = synchronized(offlineTurnLock) {
             activeOfflineTurn.also { activeOfflineTurn = null }
         }
@@ -389,6 +444,7 @@ class CompanionContainer(application: Application) {
                 } else {
                     "Interrupted reply"
                 },
+                bargeInTick = state.bargeInTick + 1L,
             )
         }
     }
@@ -472,6 +528,14 @@ class CompanionContainer(application: Application) {
 
     fun selectTab(tab: CompanionTab) {
         _uiState.update { it.copy(activeTab = tab, errorMessage = null) }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearStatus() {
+        _uiState.update { it.copy(statusMessage = null) }
     }
 
     fun setHandoffMode(mode: VoiceProtocol.HandoffMode) {
@@ -687,6 +751,7 @@ class CompanionContainer(application: Application) {
             voiceWsClient.disconnect()
             voiceEngine.stopConnectedAudio()
             activeSpeakingUtteranceId = 0L
+            _speechLevel.value = 0f
             _uiState.update {
                 it.copy(
                     wsCallActive = false,
@@ -701,6 +766,7 @@ class CompanionContainer(application: Application) {
             activeOfflineTurnJob = null
             inferenceEngine.cancel()
             voiceEngine.stopListening()
+            _speechLevel.value = 0f
             _uiState.update {
                 it.copy(
                     offlineCallActive = false,
@@ -795,8 +861,14 @@ class CompanionContainer(application: Application) {
             val activeId = activeSpeakingUtteranceId
             voiceWsClient.sendControl(VoiceProtocol.ClientMessage.Interrupt(utterance = activeId, samples = played))
             activeSpeakingUtteranceId = 0L
+            _speechLevel.value = 0.25f
             voiceMetrics.markBargeIn(VoiceLatencyMode.CONNECTED_WS, 0, modelId = "desktop")
-            _uiState.update { it.copy(statusMessage = "Interrupted desktop reply") }
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Interrupted desktop reply",
+                    bargeInTick = it.bargeInTick + 1L,
+                )
+            }
             return
         }
 
@@ -1262,11 +1334,22 @@ class CompanionContainer(application: Application) {
                             activeSpeakingUtteranceId = 0L
                         }
                         voiceEngine.interruptConnectedPlayback()
+                        _speechLevel.value = 0.25f
                         voiceMetrics.markBargeIn(
                             VoiceLatencyMode.CONNECTED_WS,
                             msg.heard.length,
                             modelId = "desktop",
                         )
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = if (msg.heard.isNotBlank()) {
+                                    "Interrupted after: \"${msg.heard}\""
+                                } else {
+                                    "Interrupted reply"
+                                },
+                                bargeInTick = it.bargeInTick + 1L,
+                            )
+                        }
                     }
 
                     is VoiceProtocol.ServerMessage.Approval -> {
@@ -1317,6 +1400,9 @@ class CompanionContainer(application: Application) {
             }
 
             is VoiceWsEvent.Audio -> {
+                val pcmRms = VoiceLevelSmoother.shortArrayRms(ev.frame.pcm)
+                val target = VoiceLevelSmoother.normalizeRms(pcmRms, speaking = true)
+                _speechLevel.value = VoiceLevelSmoother.smoothStep(_speechLevel.value, target)
                 voiceEngine.playConnectedAudioFrame(ev.frame.pcm) {
                     val lat = voiceMetrics.markFirstAudio(VoiceLatencyMode.CONNECTED_WS, modelId = "desktop")
                     if (lat != null) {
@@ -1327,6 +1413,7 @@ class CompanionContainer(application: Application) {
 
             is VoiceWsEvent.Closed -> {
                 activeSpeakingUtteranceId = 0L
+                _speechLevel.value = 0f
                 voiceEngine.stopConnectedAudio()
                 _uiState.update {
                     it.copy(
@@ -1338,6 +1425,7 @@ class CompanionContainer(application: Application) {
 
             is VoiceWsEvent.Failure -> {
                 activeSpeakingUtteranceId = 0L
+                _speechLevel.value = 0f
                 voiceEngine.stopConnectedAudio()
                 _uiState.update {
                     it.copy(

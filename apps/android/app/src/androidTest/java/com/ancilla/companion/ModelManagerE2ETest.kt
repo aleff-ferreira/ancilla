@@ -14,8 +14,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -148,16 +150,13 @@ class ModelManagerE2ETest {
             )
             val dl = ModelDownloader(storage, scope)
             dl.startDownload(spec)
-            var failed = false
-            repeat(50) {
-                val st = dl.states.value[spec.id]
-                if (st is ModelDownloadState.Failed) {
-                    failed = true
-                    return@repeat
-                }
-                delay(40L)
+            val finalState = withTimeoutOrNull(15_000L) {
+                dl.states
+                    .mapNotNull { it[spec.id] }
+                    .first { it is ModelDownloadState.Failed || it is ModelDownloadState.Installed }
             }
-            assertTrue("Expected corrupt SHA-256 to fail", failed)
+            val failed = finalState is ModelDownloadState.Failed
+            assertTrue("Expected corrupt SHA-256 to fail within 15s, got $finalState", failed)
             assertFalse(storage.isInstalled(spec))
             E2ETelemetryStore.update(app) {
                 it.copy(models = it.models.copy(corruptSha256Rejected = failed))
@@ -220,14 +219,13 @@ class ModelManagerE2ETest {
             val partFile = File(staging, "part.litertlm.part").apply { writeBytes(payload.copyOfRange(0, payload.size / 2)) }
             val dl = ModelDownloader(storage, scope)
             dl.startDownload(spec)
-            var installed = false
-            repeat(50) {
-                if (dl.states.value[spec.id] is ModelDownloadState.Installed) {
-                    installed = true
-                    return@repeat
-                }
-                delay(40L)
+            val finalState = withTimeoutOrNull(15_000L) {
+                dl.states
+                    .mapNotNull { it[spec.id] }
+                    .first { it is ModelDownloadState.Installed || it is ModelDownloadState.Failed }
             }
+            val installed = finalState is ModelDownloadState.Installed
+            assertTrue("Expected truncated part download to install within 15s, got $finalState", installed)
             val cleaned = installed && !partFile.exists() && storage.isInstalled(spec)
             assertTrue(cleaned)
             E2ETelemetryStore.update(app) {
