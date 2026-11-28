@@ -10,13 +10,13 @@ export const CONNECTOR_FILTER_TABS: ReadonlyArray<{ id: ConnectorFilterTab; labe
   { id: "connected", label: "Connected" },
   { id: "google", label: "Google Suite" },
   { id: "code_cloud", label: "Cloud & Code" },
-  { id: "infrastructure", label: "Remote SSH" },
+  { id: "infrastructure", label: "Infrastructure" },
 ];
 
 export function inferredCategory(view: AssistantConnectorView): "google" | "code_cloud" | "infrastructure" {
   if (view.category) return view.category;
   if (view.oauthGroup === "google" || ["gmail", "google_drive", "google_colab", "youtube"].includes(view.id)) return "google";
-  if (view.id === "ssh") return "infrastructure";
+  if (view.id === "ssh" || view.id === "google_compute") return "infrastructure";
   return "code_cloud";
 }
 

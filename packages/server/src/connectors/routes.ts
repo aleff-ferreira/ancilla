@@ -5,6 +5,7 @@ import { ConflictError, NotFoundError, ValidationError } from "../assistant/stor
 import { parseTaskSpec } from "../assistant/tasks.js";
 import type { AuditLog } from "./audit.js";
 import { ConnectorError } from "./connection.js";
+import { estimateGceInstanceCost } from "./gcePolicy.js";
 import type { ConnectorRegistry } from "./registry.js";
 
 /**
@@ -84,6 +85,50 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
       if (req.method === "DELETE" && !sshHostAct[2]) {
         return { status: 200, body: await registry.sshRemoveHost(hostId) };
       }
+    }
+    if (req.method === "GET" && sub === "/google_compute/policy") {
+      return { status: 200, body: { policy: registry.gcePolicy.get() } };
+    }
+    if (req.method === "PATCH" && sub === "/google_compute/policy") {
+      const body = await req.body();
+      const updated = registry.gcePolicy.update(body);
+      deps.audit.add({ at: Date.now(), kind: "policy", connector: "google_compute", ok: true, note: "updated GCE resource policy" });
+      return { status: 200, body: { policy: updated } };
+    }
+    if (req.method === "GET" && sub === "/google_compute/leases") {
+      const includeClosed = req.query.get("all") === "1" || req.query.get("all") === "true";
+      registry.gceLeases.reload();
+      return { status: 200, body: { leases: registry.gceLeases.list(includeClosed) } };
+    }
+    if (req.method === "POST" && sub === "/google_compute/reap") {
+      const body = await req.body();
+      const dryRun = body["dryRun"] === true;
+      const report = await registry.gceReaper.sweep({ dryRun });
+      return { status: 200, body: { report } };
+    }
+    if (req.method === "POST" && sub === "/google_compute/estimate") {
+      const body = await req.body();
+      const machineType = typeof body["machineType"] === "string" ? body["machineType"] : "e2-small";
+      const zone = typeof body["zone"] === "string" ? body["zone"] : "us-east1-b";
+      const ttlMinutes = typeof body["ttlMinutes"] === "number" ? body["ttlMinutes"] : undefined;
+      const diskGb = typeof body["diskGb"] === "number" ? body["diskGb"] : undefined;
+      const rawDiskType = body["diskType"];
+      const diskType =
+        rawDiskType === "pd-standard" || rawDiskType === "pd-balanced" || rawDiskType === "pd-ssd"
+          ? rawDiskType
+          : undefined;
+      return {
+        status: 200,
+        body: {
+          estimate: estimateGceInstanceCost({
+            machineType,
+            zone,
+            ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+            ...(diskGb !== undefined ? { diskGb } : {}),
+            ...(diskType !== undefined ? { diskType } : {}),
+          }),
+        },
+      };
     }
     if (req.method === "POST" && sub === "/ask") {
       const body = await req.body();

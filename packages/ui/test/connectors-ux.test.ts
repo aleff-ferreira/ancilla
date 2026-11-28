@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ConnectorCardView, type CardHandlers, type CardState } from "../src/components/assistant/ConnectorsPanel.js";
-import { connectorMatchesFilter, inferredCategory } from "../src/components/assistant/connectors.js";
+import { CONNECTOR_FILTER_TABS, connectorMatchesFilter, inferredCategory } from "../src/components/assistant/connectors.js";
 import type { AssistantConnectorView } from "../src/types.js";
 
 const OFF = { reversible: "off", communicates: "off", destructive: "off" } as const;
@@ -67,15 +67,26 @@ describe("Refactored Connectors UX: category filters, one-click CLI/link auth, a
       category: "infrastructure",
       summary: "Your Linux, macOS, WSL and cloud servers over OpenSSH key authentication.",
     });
+    const gce = makeView({
+      id: "google_compute",
+      name: "Google Compute Engine",
+      category: undefined,
+      summary: "Your Google Cloud VM instances, persistent disks, machine types and snapshots via Google Compute Engine MCP.",
+    });
 
     assert.equal(inferredCategory(colab), "google");
     assert.equal(inferredCategory(ssh), "infrastructure");
+    assert.equal(inferredCategory(gce), "infrastructure");
     assert.equal(connectorMatchesFilter(colab, "google", ""), true);
     assert.equal(connectorMatchesFilter(cf, "google", ""), false);
     assert.equal(connectorMatchesFilter(yt, "connected", ""), true);
     assert.equal(connectorMatchesFilter(colab, "connected", ""), false);
     assert.equal(connectorMatchesFilter(ssh, "infrastructure", "remote"), true);
+    assert.equal(connectorMatchesFilter(gce, "infrastructure", "compute"), true);
     assert.equal(connectorMatchesFilter(ssh, "all", "workers"), false);
+    const infraTab = CONNECTOR_FILTER_TABS.find((t) => t.id === "infrastructure");
+    assert.ok(infraTab);
+    assert.equal(infraTab.label, "Infrastructure");
   });
 
   it("surfaces one-click CLI auto-connect, browser link authorization, Device Flow, and Companion setup buttons", () => {
@@ -137,6 +148,7 @@ describe("Refactored Connectors UX: category filters, one-click CLI/link auth, a
       ["youtube", "YouTube"],
       ["cloudflare", "Cloudflare"],
       ["ssh", "Remote Machines (SSH)"],
+      ["google_compute", "Google Compute Engine"],
     ] as const) {
       const html = renderToStaticMarkup(
         createElement(ConnectorCardView, {

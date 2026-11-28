@@ -97,6 +97,16 @@ function ConnectorMark(props: { id: string; name: string }) {
           </svg>
         </span>
       );
+    case "google_compute":
+      return (
+        <span aria-hidden="true" className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-line bg-sunken text-[oklch(0.72_0.15_255)]">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="4" y="4" width="8" height="8" rx="1.25" />
+            <rect x="6.5" y="6.5" width="3" height="3" fill="currentColor" stroke="none" />
+            <path d="M6 1.75V4M10 1.75V4M6 12v2.25M10 12v2.25M1.75 6H4M1.75 10H4M12 6h2.25M12 10h2.25" />
+          </svg>
+        </span>
+      );
     case "supabase":
       return (
         <span aria-hidden="true" className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-line bg-sunken text-[oklch(0.75_0.17_158)]">

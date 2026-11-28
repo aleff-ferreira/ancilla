@@ -16,6 +16,10 @@ export interface RuntimeConfig {
   remoteUrl?: string;
   tunnel?: "off" | "cloudflared" | "tailscale" | "external";
   mdns?: boolean;
+  cloudMode?: boolean;
+  requireMasterKey?: boolean;
+  allowNonLoopbackCloud?: boolean;
+  workspaceRoots?: string[];
   wslEnv: Record<string, string>;
 }
 const VALID_RUNTIME_MODES = new Set(["native", "windows", "wsl", "auto"]);
@@ -82,6 +86,9 @@ export function parseRuntimeConfig(configBytes: Buffer): { config: RuntimeConfig
     "dataDirLock",
     "companionTls",
     "mdns",
+    "cloudMode",
+    "requireMasterKey",
+    "allowNonLoopbackCloud",
   ] as const) {
     const rawFlagVal = rawRecord[flagKey];
     if (rawFlagVal !== undefined) {
@@ -90,6 +97,23 @@ export function parseRuntimeConfig(configBytes: Buffer): { config: RuntimeConfig
       } else {
         recordedWarnings.push(`"${flagKey}" was ignored: it must be true or false, not ${describeType(rawFlagVal)}`);
       }
+    }
+  }
+  const rawWorkspaceRoots = rawRecord["workspaceRoots"];
+  if (rawWorkspaceRoots !== undefined) {
+    if (!Array.isArray(rawWorkspaceRoots)) {
+      recordedWarnings.push(`"workspaceRoots" was ignored: it must be a list of folder paths, not ${describeType(rawWorkspaceRoots)}`);
+    } else {
+      const cleanedRoots: string[] = [];
+      for (const item of rawWorkspaceRoots) {
+        if (typeof item === "string" && item.trim().length > 0 && !item.includes("\0")) {
+          const trimmed = item.trim();
+          if (!cleanedRoots.includes(trimmed)) cleanedRoots.push(trimmed);
+        } else {
+          recordedWarnings.push(`"workspaceRoots" entry ${JSON.stringify(item)} was ignored: it must be a non-empty path string`);
+        }
+      }
+      if (cleanedRoots.length > 0) assembledConfig.workspaceRoots = cleanedRoots;
     }
   }
   if (rawRecord["companionTlsPort"] !== undefined) {

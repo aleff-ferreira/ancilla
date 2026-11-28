@@ -500,8 +500,28 @@ export class MemoryStore {
     return this.get("SELECT 1 AS x FROM memory_tombstones WHERE fingerprint = ?", [this.sourceFp(sourceKey)]) !== undefined;
   }
 
+  private isCloudTombstoned(text: string, scope: Scope): boolean {
+    const key = this.getMeta("cloud_sync_tombstone_key");
+    const raw = this.getMeta("cloud_sync_tombstones_json");
+    if (!key || !raw) return false;
+    try {
+      const list = JSON.parse(raw) as string[];
+      if (!Array.isArray(list) || list.length === 0) return false;
+      const fp = createHmac("sha256", key)
+        .update(`${scopeKey(scope)}\u0000${digest(text)}`)
+        .digest("hex")
+        .slice(0, 32);
+      return list.includes(fp);
+    } catch {
+      return false;
+    }
+  }
+
   isContentTombstoned(text: string, scope: Scope): boolean {
-    return this.get("SELECT 1 AS x FROM memory_tombstones WHERE fingerprint = ?", [this.fp(text, scope)]) !== undefined;
+    return (
+      this.get("SELECT 1 AS x FROM memory_tombstones WHERE fingerprint = ?", [this.fp(text, scope)]) !== undefined ||
+      this.isCloudTombstoned(text, scope)
+    );
   }
 
   // ------------------------------------------------------------------------------------------------ the index
@@ -1118,6 +1138,14 @@ export class MemoryStore {
       if (disallowOverride && !erasedHere.has(fingerprint)) return true;
       // The user saying it again after erasing it is the user's choice; the same words read again from before the erasure are not.
       if (c.basis === "explicit" && c.source.trust === "user" && (erasedHere.has(fingerprint) || c.source.observedAt > Number(row.created_at))) return false;
+      return true;
+    }
+    if (this.isCloudTombstoned(c.text, c.scope)) {
+      if (disallowOverride) return true;
+      const syncedAt = Number(this.getMeta("cloud_sync_tombstones_synced_at") ?? 0);
+      if (c.basis === "explicit" && c.source.trust === "user" && syncedAt > 0 && c.source.observedAt > syncedAt) {
+        return false;
+      }
       return true;
     }
     return false;

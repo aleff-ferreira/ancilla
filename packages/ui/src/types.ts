@@ -1128,7 +1128,7 @@ export type AssistantConnectorCategory = "google" | "code_cloud" | "infrastructu
 
 export interface AssistantQuickAuthHint {
   available: boolean;
-  source: "gh_cli" | "wrangler_cli" | "gcloud_cli" | "ssh_config" | "google_shared";
+  source: "gh_cli" | "wrangler_cli" | "gcloud_cli" | "ssh_config" | "google_shared" | "gce_impersonation";
   label: string;
   detail: string;
 }

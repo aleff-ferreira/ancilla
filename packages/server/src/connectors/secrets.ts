@@ -222,6 +222,11 @@ export class FileSecretStore implements SecretStore {
     }
   }
 
+  /** Drops the in-memory cache so external process updates (e.g. CLI scripts) are read on next access. */
+  reload(): void {
+    this.data = null;
+  }
+
   get(id: string): string | null {
     return Object.hasOwn(this.load().secrets, id) ? (this.load().secrets[id]?.value ?? null) : null;
   }

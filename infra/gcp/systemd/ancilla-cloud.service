@@ -1,0 +1,52 @@
+[Unit]
+Description=Ancilla Cloud Authoritative Personal AI Server
+Documentation=https://github.com/aleff-ferreira/ancilla
+After=network-online.target tailscaled.service var-lib-ancilla.mount
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ancilla
+Group=ancilla
+WorkingDirectory=/opt/ancilla/current
+EnvironmentFile=-/etc/ancilla/ancilla-cloud.env
+# Deliver one-time master key file as root (+ prefix) into /run/ancilla/master.key (0600 ancilla) so ancilla-server zero-wipes and unlinks it on boot.
+ExecStartPre=+/usr/local/bin/ancilla-stage-master-key.sh
+ExecStart=/usr/local/bin/node /opt/ancilla/current/server.cjs \
+  --host 127.0.0.1 \
+  --port 3127 \
+  --data-dir /var/lib/ancilla/data \
+  --static /opt/ancilla/current/frontend \
+  --token-file /etc/ancilla/server.token \
+  --master-key-file /run/ancilla/master.key \
+  --cloud-mode \
+  --require-master-key \
+  --resident \
+  --no-mdns \
+  --workspace-root /var/lib/ancilla/workspaces
+
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+RuntimeDirectory=ancilla
+RuntimeDirectoryMode=0700
+
+# Process & filesystem hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/ancilla /run/ancilla
+MemoryHigh=1280M
+MemoryMax=1536M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ancilla-cloud
+
+[Install]
+WantedBy=multi-user.target

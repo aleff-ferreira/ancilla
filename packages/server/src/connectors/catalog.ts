@@ -190,6 +190,40 @@ export function sshHostTarget(args: Record<string, unknown>): Target | null {
   };
 }
 
+export function gceInstanceTarget(args: Record<string, unknown>): Target | null {
+  const project = word(args["project"]);
+  const zone = word(args["zone"]);
+  const name = word(args["name"]);
+  if (project === "" && zone === "" && name === "") return null;
+  const slug = [project, zone, name].filter(Boolean).join("/");
+  const parts: Array<{ shown: string; accepts: string[] }> = [];
+  if (project) parts.push({ shown: project, accepts: [project] });
+  if (zone) parts.push({ shown: zone, accepts: [zone] });
+  if (name) parts.push({ shown: name, accepts: [name] });
+  return {
+    label: slug,
+    item: project && zone && name ? `gce:${project.toLowerCase()}/${zone.toLowerCase()}/${name.toLowerCase()}` : null,
+    parts,
+  };
+}
+
+export function gceDiskTarget(args: Record<string, unknown>): Target | null {
+  const project = word(args["project"]);
+  const zone = word(args["zone"]);
+  const name = word(args["name"]);
+  if (project === "" && zone === "" && name === "") return null;
+  const slug = [project, zone, name].filter(Boolean).join("/");
+  return {
+    label: `disk ${slug}`,
+    item: project && zone && name ? `gce-disk:${project.toLowerCase()}/${zone.toLowerCase()}/${name.toLowerCase()}` : null,
+    parts: [
+      ...(project ? [{ shown: project, accepts: [project] }] : []),
+      ...(zone ? [{ shown: zone, accepts: [zone] }] : []),
+      ...(name ? [{ shown: name, accepts: [name] }] : []),
+    ],
+  };
+}
+
 export const GITHUB: ConnectorManifest = {
   id: "github",
   name: "GitHub",
@@ -569,6 +603,46 @@ export const SSH: ConnectorManifest = {
   probe: { tool: "list_hosts", args: {} },
 };
 
+export const GOOGLE_COMPUTE: ConnectorManifest = {
+  id: "google_compute",
+  name: "Google Compute Engine",
+  category: "infrastructure",
+  summary: "Your Google Cloud VM instances, persistent disks, machine types and snapshots via Google Compute Engine MCP.",
+  transport: { kind: "http", url: "https://compute.googleapis.com/mcp" },
+  token: {
+    label: "Google Cloud OAuth / ADC access token",
+    helpUrl: "https://console.cloud.google.com/apis/library/compute.googleapis.com",
+    recipe: "Enable Compute Engine API on your allowed GCP project, configure allowedProjects and quotaProject in GCE policy, and connect with a least-privilege service account or gcloud ADC token. Never copy personal third-party desktop OAuth refresh tokens to a cloud VM.",
+  },
+  revoke: {
+    url: "https://console.cloud.google.com/iam-admin/iam",
+    text: "Revoke the dedicated least-privilege service account or OAuth grant in Google Cloud IAM.",
+  },
+  caution: "Google Compute Engine actions can incur real cloud billing charges. Ancilla starts read-only, blocks protected primary hosts (such as ancilla-cloud-primary), enforces project/zone/machineType/cost/TTL ceilings in code, requires explicit approval for every mutation, and automatically reaps expired worker VMs.",
+  tools: {
+    list_instances: read("List Compute Engine VM instances in a project and zone.", { own: true }),
+    get_instance_basic_info: read("Read status, machine type, and metadata of one Compute Engine VM.", { own: true, target: gceInstanceTarget }),
+    list_instance_attached_disks: read("List persistent disks attached to one Compute Engine VM.", { own: true, target: gceInstanceTarget }),
+    list_disks: read("List persistent disks in a project and zone.", { own: true }),
+    get_disk_basic_info: read("Read size, type, and attachment status of one persistent disk.", { own: true, target: gceDiskTarget }),
+    list_machine_types: read("List available Compute Engine machine types in a project and zone.", { own: true }),
+    list_accelerator_types: read("List available Compute Engine GPU/accelerator types in a zone.", { own: true }),
+    list_images: read("List Compute Engine disk images in a project.", { own: true }),
+    list_snapshots: read("List persistent disk snapshots in a project.", { own: true }),
+    list_instance_templates: read("List Compute Engine instance templates in a project.", { own: true }),
+    get_instance_template_basic_info: read("Read basic properties of one instance template.", { own: true }),
+    get_zone_operation: read("Check status and errors of a Compute Engine zone operation.", { own: true }),
+    // Controlled mutations: all start off, enforce protected-host/prefix/cost/TTL policy in code, and require human approval.
+    start_instance: write("reversible", "Start a stopped Compute Engine VM instance.", { target: gceInstanceTarget }),
+    stop_instance: write("reversible", "Stop a running Compute Engine VM instance (protected hosts are blocked).", { target: gceInstanceTarget }),
+    reset_instance: write("destructive", "Hard-reset a Compute Engine VM instance (protected hosts are blocked).", { target: gceInstanceTarget }),
+    set_instance_machine_type: write("destructive", "Change the machine type of a stopped managed worker VM (cost-capped).", { target: gceInstanceTarget }),
+    create_instance: write("destructive", "Provision a temporary managed worker VM with an explicit machineType, cost estimate, and expiration TTL.", { target: gceInstanceTarget }),
+    delete_instance: write("destructive", "Permanently delete a managed Compute Engine worker VM (protected hosts are blocked).", { target: gceInstanceTarget }),
+  },
+  probe: { tool: "list_snapshots", args: {} },
+};
+
 export const CATALOG: readonly ConnectorManifest[] = [
   GITHUB,
   GMAIL,
@@ -580,4 +654,5 @@ export const CATALOG: readonly ConnectorManifest[] = [
   BREVO,
   HOSTINGER,
   SSH,
+  GOOGLE_COMPUTE,
 ];

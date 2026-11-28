@@ -41,7 +41,7 @@ describe("the tool list that is ours", () => {
   });
 
   it("classes every tool: a read never reads like a change, a change is in a class the person can switch, and the check is a read", () => {
-    const changes = /(^|_)(create|update|delete|write|merge|push|send|run|apply|deploy|remove|set|post|add|dismiss|mark|manage|assign|fork|star|unstar|submit|restore|pause|reset|rebase)(_|$)/;
+    const changes = /(^|_)(create|update|delete|write|merge|push|send|run|apply|deploy|remove|set|post|add|dismiss|mark|manage|assign|fork|star|unstar|submit|restore|pause|reset|rebase|start|stop)(_|$)/;
     for (const manifest of CATALOG) {
       for (const [name, entry] of Object.entries(manifest.tools)) {
         if (entry.class === "read") assert.ok(!changes.test(name), `${manifest.id}.${name} is classed as a read but reads like a change`);
@@ -68,7 +68,7 @@ describe("the tool list that is ours", () => {
     );
     assert.deepEqual(
       CATALOG.map((m) => m.id),
-      ["github", "gmail", "google_drive", "google_colab", "youtube", "cloudflare", "supabase", "brevo", "hostinger", "ssh"],
+      ["github", "gmail", "google_drive", "google_colab", "youtube", "cloudflare", "supabase", "brevo", "hostinger", "ssh", "google_compute"],
     );
     assert.ok(!Object.hasOwn(SUPABASE.tools, "execute_sql"), "arbitrary SQL waits for the gate that reads the statement");
     assert.ok(BREVO.caution && SUPABASE.caution, "a provider that cannot limit the token says so before the token is given");

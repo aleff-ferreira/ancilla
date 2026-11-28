@@ -2,6 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  acquireGceWorkerToken,
+  isValidServiceAccountEmail,
+  type AcquiredGceToken,
+} from "../cloud/gceAuth.js";
 import type { ConnectorManifest } from "./manifest.js";
 import type { SshHostStore } from "./ssh.js";
 
@@ -17,7 +22,7 @@ import type { SshHostStore } from "./ssh.js";
 
 export interface QuickAuthHint {
   available: boolean;
-  source: "gh_cli" | "wrangler_cli" | "gcloud_cli" | "ssh_config" | "google_shared";
+  source: "gh_cli" | "wrangler_cli" | "gcloud_cli" | "ssh_config" | "google_shared" | "gce_impersonation";
   label: string;
   detail: string;
 }
@@ -101,6 +106,8 @@ export class LocalAuthDetector {
     private readonly home: string = homedir(),
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => number = Date.now,
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly log?: (line: string) => void,
   ) {}
 
   invalidate(): void {
@@ -129,9 +136,19 @@ export class LocalAuthDetector {
     if (sshHint) hints["ssh"] = sshHint;
 
     if (gcloudCheck) {
-      for (const id of ["gmail", "google_drive", "google_colab", "youtube"]) {
+      for (const id of ["gmail", "google_drive", "google_colab", "youtube", "google_compute"]) {
         hints[id] = gcloudCheck;
       }
+    }
+
+    const gceWorkerSa = this.env["ANCILLA_GCE_WORKER_SA"]?.trim() ?? "";
+    if (gceWorkerSa && isValidServiceAccountEmail(gceWorkerSa)) {
+      hints["google_compute"] = {
+        available: true,
+        source: "gce_impersonation",
+        label: `Connect via worker service account (${gceWorkerSa})`,
+        detail: "Uses short-lived IAM impersonation (zero static JSON keys on disk) scoped to ancilla-worker-* resources.",
+      };
     }
 
     this.cache = { at: current, hints };
@@ -216,6 +233,17 @@ export class LocalAuthDetector {
     return null;
   }
 
+  async resolveGceToken(quotaProject?: string | null): Promise<AcquiredGceToken | null> {
+    return acquireGceWorkerToken({
+      env: this.env,
+      fetchImpl: this.fetchImpl,
+      cliExec: this.cli,
+      now: this.now,
+      quotaProject: quotaProject ?? null,
+      ...(this.log ? { log: this.log } : {}),
+    });
+  }
+
   async resolveToken(connectorId: string): Promise<string | null> {
     if (connectorId === "github") {
       if (typeof this.env["GITHUB_TOKEN"] === "string" && this.env["GITHUB_TOKEN"].trim().length >= 16) {
@@ -230,7 +258,17 @@ export class LocalAuthDetector {
       return readWranglerOAuthToken(this.home, this.env);
     }
 
-    if (connectorId === "gmail" || connectorId === "google_drive" || connectorId === "google_colab" || connectorId === "youtube") {
+    if (connectorId === "google_compute") {
+      const acquired = await this.resolveGceToken();
+      return acquired?.accessToken ?? null;
+    }
+
+    if (
+      connectorId === "gmail" ||
+      connectorId === "google_drive" ||
+      connectorId === "google_colab" ||
+      connectorId === "youtube"
+    ) {
       const adc = await this.cli("gcloud", ["auth", "application-default", "print-access-token"], 4_000);
       if (adc.exitCode === 0 && adc.stdout.trim().length >= 16) return adc.stdout.trim();
       const userTok = await this.cli("gcloud", ["auth", "print-access-token"], 4_000);
@@ -264,6 +302,12 @@ export function buildCompanionAssistPlan(manifest: ConnectorManifest): Companion
       "  1. Ask for the remote machine's `user@hostname` (or IP and port) or check `~/.ssh/config` for existing aliases.\n" +
       "  2. Ensure `~/.ssh/ancilla_ed25519` (or their preferred SSH key) exists (`ssh-keygen -t ed25519 -N \"\" -f ~/.ssh/ancilla_ed25519` if needed) and help install the public key via `ssh-copy-id`.\n" +
       "  3. Verify passwordless `ssh -o BatchMode=yes` connectivity, then instruct them to click Connect in Assistant -> Connectors -> Remote Machines (SSH).";
+  } else if (manifest.id === "google_compute") {
+    cliNotes =
+      "- Help the user connect Google Compute Engine safely (read-only first):\n" +
+      "  1. Verify which GCP project has `compute.googleapis.com` and `iamcredentials.googleapis.com` enabled and configure `quotaProject` and `allowedProjects` via `PATCH /api/assistant/connectors/google_compute/policy`.\n" +
+      "  2. Keep all write classes OFF until read-only discovery works, and keep `protectedInstances` covering Ancilla Cloud's primary VM.\n" +
+      "  3. On an Ancilla Cloud VM, configure `ANCILLA_GCE_WORKER_SA` (`ancilla-worker-ops@...`) for short-lived IAM Service Account Impersonation (zero static JSON keys on disk, CEL-scoped strictly to `ancilla-worker-*`) rather than attaching Compute rights to the primary VM or copying personal desktop OAuth tokens.";
   }
 
   const prompt = [

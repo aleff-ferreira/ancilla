@@ -26,6 +26,7 @@ export interface CompanionConnectivityView {
   remoteUrl?: string;
   tunnelStatus: TunnelSnapshot["tunnelStatus"];
   tunnelMode?: TunnelMode;
+  serverRole?: "cloud" | "desktop";
 }
 
 export interface CompanionRouteHost {
