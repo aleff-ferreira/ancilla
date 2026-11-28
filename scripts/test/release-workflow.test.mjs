@@ -410,7 +410,19 @@ describe("release.yml: the actions it runs", () => {
     }
   });
 
-  test("the trusted config is read by git show and fetched, as a public tag, with no stored credential", () => {
+  test("each job that reads the trusted updater key has the previous release tag after checkout", () => {
+    const readers = Object.entries(jobs).filter(([, job]) =>
+      job.steps.some((step) => step.run?.includes("check-release-draft.mjs trusted-conf")),
+    );
+    assert.deepEqual(readers.map(([name]) => name), ["desktop-windows", "desktop-linux", "publish", "dry-run"]);
+    for (const [name, job] of readers) {
+      const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+      assert.equal(checkout?.with?.["fetch-depth"], 0, name);
+      assert.equal(checkout.with["persist-credentials"], false, name);
+    }
+  });
+
+  test("a shallow public checkout can still fetch the trusted tag without storing credentials", () => {
     const source = read("scripts/lib/release-draft.mjs");
     assert.match(source, /"fetch", "--no-tags", "--depth=1", "origin"/);
     assert.doesNotMatch(source, /extraheader|x-access-token|GITHUB_TOKEN/);

@@ -103,6 +103,8 @@ Three build jobs run one after another: Windows, then macOS, then Linux. Each me
 
 **Windows**, first: checks the key, notes when the run started, checks the tag against the version in the files (a rehearsal on a branch only checks the files against each other), then **refuses a tag that already has a published release and deletes any draft an earlier attempt left for it**, since tauri-action finds a release by tag, published or not, and would write into it. It also reads the trusted updater key (below) at once, and compares `tauri.conf.json` with the previous release's (the same comparison the publish job makes, listed there), so that a repository with no published release to take it from, or a configuration that would strand installed copies, fails in seconds and not after the builds. Then it builds, signs and uploads to a new draft.
 
+Jobs that verify the updater key fetch the release tags during checkout. They can then read the previous release’s configuration from a private repository after checkout removes its credential. Downloads from a private release require GitHub access. The desktop updater requests its feed anonymously.
+
 **macOS** and **Linux** add their platforms to the same draft, and each stops if it found a different draft from the Windows job's.
 
 | Platform | To install | For the updater |
