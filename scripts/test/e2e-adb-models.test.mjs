@@ -351,4 +351,106 @@ describe("e2e-companion adb model backup and restore helpers", () => {
       /Multiple cleanup failures: restore boom; inst boom/,
     );
   });
+
+  test("restoreDeviceModels adopts restored directories under app UID when run-as is available and skips non-directories", async () => {
+    const calls = [];
+    const fakeAdb = async (args) => {
+      calls.push(args);
+      if (args[3] === "ls" && args[4] === "-A") {
+        return { stdout: "silero-vad\nstray.txt\n", stderr: "" };
+      }
+      if (args[3] === "ls") {
+        return { stdout: `${DEVICE_MODELS_DIR}/silero-vad/.complete\n`, stderr: "" };
+      }
+      if (args[3] === "sh" && String(args[5] || "").includes("_adopt_probe")) {
+        return { stdout: "ADOPT_OK\n", stderr: "" };
+      }
+      if (args[3] === "sh" && String(args[5] || "").includes("test -d")) {
+        const isStray = String(args[5]).includes("stray.txt");
+        return { stdout: isStray ? "NOT_DIR\n" : "IS_DIR\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const res = await restoreDeviceModels("RXCX500CDRY", {
+      backupInfo: { backedUp: true, entries: ["silero-vad", "stray.txt"], completeDirs: ["silero-vad"] },
+      runAdb: fakeAdb,
+    });
+    assert.equal(res.restored, true);
+    assert.deepEqual(res.verifiedCompleteDirs, ["silero-vad"]);
+    assert.equal(
+      calls.some(
+        (a) =>
+          a[3] === "run-as" &&
+          a[4] === "com.ancilla.companion" &&
+          a[5] === "cp" &&
+          a[6] === "-r" &&
+          a[7] === `${DEVICE_MODELS_DIR}_shell_bak/silero-vad/.`,
+      ),
+      true,
+    );
+    assert.equal(
+      calls.some(
+        (a) =>
+          a[3] === "run-as" &&
+          a.some((token) => String(token).includes("stray.txt")),
+      ),
+      false,
+    );
+  });
+
+  test("restoreDeviceModels rolls back shellBakDir if run-as cp fails mid-adoption", async () => {
+    const calls = [];
+    const shellBakDir = `${DEVICE_MODELS_DIR}_shell_bak`;
+    const fakeAdb = async (args) => {
+      calls.push(args);
+      if (args[3] === "ls" && args[4] === "-A") {
+        return { stdout: "silero-vad\nqwen3-0.6b-litertlm\n", stderr: "" };
+      }
+      if (args[3] === "ls") {
+        return { stdout: `${args[4]}\n`, stderr: "" };
+      }
+      if (args[3] === "sh" && String(args[5] || "").includes("_adopt_probe")) {
+        return { stdout: "ADOPT_OK\n", stderr: "" };
+      }
+      if (args[3] === "sh" && String(args[5] || "").includes("test -d")) {
+        return { stdout: "IS_DIR\n", stderr: "" };
+      }
+      if (
+        args[3] === "run-as" &&
+        args[5] === "cp" &&
+        String(args[7] || "").includes("qwen3-0.6b-litertlm")
+      ) {
+        throw new Error("device disconnected mid-copy");
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    await assert.rejects(
+      () =>
+        restoreDeviceModels("RXCX500CDRY", {
+          backupInfo: {
+            backedUp: true,
+            entries: ["silero-vad", "qwen3-0.6b-litertlm"],
+            completeDirs: ["silero-vad", "qwen3-0.6b-litertlm"],
+          },
+          runAdb: fakeAdb,
+        }),
+      /device disconnected mid-copy/,
+    );
+
+    const rmModelsIdx = calls.findIndex(
+      (a) => a[3] === "rm" && a[4] === "-rf" && a[5] === DEVICE_MODELS_DIR,
+    );
+    const rollbackMvIdx = calls.findIndex(
+      (a) => a[3] === "mv" && a[4] === shellBakDir && a[5] === DEVICE_MODELS_DIR,
+    );
+    assert.ok(rmModelsIdx >= 0, "Expected rollback rm -rf modelsDir");
+    assert.ok(rollbackMvIdx > rmModelsIdx, "Expected rollback mv shellBakDir modelsDir after rm -rf");
+    assert.equal(
+      calls.some((a) => a[3] === "rm" && a[4] === "-rf" && a[5] === DEVICE_MODELS_BACKUP_DIR),
+      false,
+      "Backup directory must be preserved on adoption rollback",
+    );
+  });
 });

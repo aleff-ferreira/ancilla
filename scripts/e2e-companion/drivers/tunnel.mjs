@@ -136,7 +136,7 @@ export async function waitForTunnelReady(urlStr, maxWaitMs = 45_000, deps = {}) 
       }
       lastErr = err;
       const code = err?.code || err?.cause?.code || "";
-      if (code && !RETRYABLE_TUNNEL_ERROR_CODES.has(code)) {
+      if (!RETRYABLE_TUNNEL_ERROR_CODES.has(code)) {
         throw err;
       }
     }
@@ -206,7 +206,9 @@ try {
 }
 `;
     const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const safeCwd = existsSync("/mnt/c/Windows") ? "/mnt/c/Windows" : undefined;
     child = spawn(psExe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+      cwd: safeCwd,
       stdio: ["ignore", "pipe", "pipe"],
     });
   }
@@ -253,7 +255,7 @@ try {
       });
     });
 
-    await waitForTunnelReady(url, 45_000);
+    await waitForTunnelReady(url, 60_000);
   } catch (err) {
     process.off("exit", exitKillHook);
     await killWindowsPidAsync(winPid);

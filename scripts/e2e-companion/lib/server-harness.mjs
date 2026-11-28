@@ -156,7 +156,7 @@ export async function startMockSpeechAndLlmServer() {
         ? "Authorization prompt queued for approval."
         : `Acknowledged: ${prompt.slice(0, 120)}`;
       if (!hasLaunchToolResult && /\b(recall|remember|where|key|mug|detail|coffee)\b/i.test(prompt)) {
-        const mugMatch = /blue [cs]eramic mug/i.test(historyText);
+        const mugMatch = /blue\s+[cs][eo]ramic\s+mug/i.test(historyText);
         const coffeeMatch = /dark roast coffee/i.test(historyText);
         if (mugMatch) {
           replyText = "From our conversation history, your spare studio key is in the blue ceramic mug.";

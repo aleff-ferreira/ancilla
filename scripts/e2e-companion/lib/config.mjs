@@ -157,10 +157,11 @@ export async function runWindowsPowerShell(script, timeoutMs = 20_000) {
       ? "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
       : "powershell.exe";
   const encoded = Buffer.from(script, "utf16le").toString("base64");
+  const safeCwd = process.platform !== "win32" && existsSync("/mnt/c/Windows") ? "/mnt/c/Windows" : undefined;
   return execFileAsync(
     psExe,
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-    { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+    { cwd: safeCwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
   );
 }
 

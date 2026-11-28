@@ -262,6 +262,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "adb mkdir failed for $RemoteModelsRoot"
 }
 
+$adoptProbeDir = "$RemoteModelsRoot/_adopt_probe"
+$probeOut = & $AdbExe @adbPrefix shell "sh -c 'run-as com.ancilla.companion mkdir -p $adoptProbeDir 2>&1 && run-as com.ancilla.companion rmdir $adoptProbeDir 2>&1 && echo ADOPT_OK'"
+$hasRunAs = ($LASTEXITCODE -eq 0 -and (($probeOut -join "`n") -match "\bADOPT_OK\b"))
+if (-not $hasRunAs) {
+    & $AdbExe @adbPrefix shell "rm -rf $adoptProbeDir" | Out-Null
+}
+
 $dirsToPush = @("silero-vad", "zipformer-en-2023-06-26", "supertonic-3-tts", "qwen3-0.6b-litertlm")
 if ($IncludeZipformer20m) {
     $dirsToPush += "zipformer-en-20m"
@@ -271,14 +278,33 @@ if ($IncludeZipformer20m) {
 if ($IncludeNemotron) { $dirsToPush += "nemotron-3.5-asr-streaming" }
 if ($IncludeGemma4) { $dirsToPush += "gemma-4-e2b-it-litertlm" }
 
+$stageRemoteRoot = "$RemoteModelsRoot/_adb_stage"
+if ($hasRunAs) {
+    & $AdbExe @adbPrefix shell "rm -rf $stageRemoteRoot && mkdir -p $stageRemoteRoot"
+    if ($LASTEXITCODE -ne 0) { throw "Failed creating $stageRemoteRoot" }
+}
+
 foreach ($dirName in $dirsToPush) {
     $localSub = Join-Path $StagedRoot $dirName
     $remoteSub = "$RemoteModelsRoot/$dirName"
     Write-Host "==> Pushing $dirName -> $remoteSub"
-    & $AdbExe @adbPrefix shell "mkdir -p $remoteSub"
-    if ($LASTEXITCODE -ne 0) { throw "Failed creating $remoteSub" }
-    & $AdbExe @adbPrefix push "$localSub/." "$remoteSub/"
-    if ($LASTEXITCODE -ne 0) { throw "adb push failed for $dirName" }
+    if ($hasRunAs) {
+        $stageSub = "$stageRemoteRoot/$dirName"
+        & $AdbExe @adbPrefix shell "mkdir -p $stageSub"
+        if ($LASTEXITCODE -ne 0) { throw "Failed creating $stageSub" }
+        & $AdbExe @adbPrefix push "$localSub/." "$stageSub/"
+        if ($LASTEXITCODE -ne 0) { throw "adb push failed for $dirName" }
+        & $AdbExe @adbPrefix shell "rm -rf $remoteSub && run-as com.ancilla.companion mkdir -p $remoteSub && run-as com.ancilla.companion cp -r $stageSub/. $remoteSub/"
+        if ($LASTEXITCODE -ne 0) { throw "Failed adopting $dirName under app UID" }
+    } else {
+        & $AdbExe @adbPrefix shell "mkdir -p $remoteSub"
+        if ($LASTEXITCODE -ne 0) { throw "Failed creating $remoteSub" }
+        & $AdbExe @adbPrefix push "$localSub/." "$remoteSub/"
+        if ($LASTEXITCODE -ne 0) { throw "adb push failed for $dirName" }
+    }
+}
+if ($hasRunAs) {
+    & $AdbExe @adbPrefix shell "rm -rf $stageRemoteRoot"
 }
 & $AdbExe @adbPrefix shell "sync"
 

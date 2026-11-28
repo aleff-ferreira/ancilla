@@ -133,6 +133,30 @@ describe("waitForTunnelReady", () => {
     assert.equal(failedCalls, 1);
   });
 
+  test("fails fast on generic Error lacking .code or .cause.code", async () => {
+    let probeCalls = 0;
+    let sleepCalls = 0;
+    await assert.rejects(
+      () =>
+        waitForTunnelReady(
+          TEST_URL,
+          5_000,
+          makeStubs({
+            probe: async () => {
+              probeCalls += 1;
+              throw new Error("generic error without code");
+            },
+            sleep: async () => {
+              sleepCalls += 1;
+            },
+          }),
+        ),
+      /generic error without code/,
+    );
+    assert.equal(probeCalls, 1);
+    assert.equal(sleepCalls, 0);
+  });
+
   test("rejects with Tunnel edge returned HTTP 530 when 530 persists past maxWaitMs", async () => {
     let probeCalls = 0;
     await assert.rejects(

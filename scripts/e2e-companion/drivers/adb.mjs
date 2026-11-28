@@ -478,6 +478,61 @@ export async function restoreDeviceModels(
   await runAdb(cpArgs, 120_000);
   await runAdb(syncArgs, 30_000);
 
+  // On Android 16 physical devices (FUSE), shell-created subdirs under Android/data are unreadable by the app UID.
+  // Probe whether run-as can create directories inside modelsDir; if so, adopt restored subdirs under app UID.
+  const adoptProbeDir = `${modelsDir}/_adopt_probe`;
+  const runAsProbe = await runAdb(
+    ["-s", serial, "shell", "sh", "-c", `run-as com.ancilla.companion mkdir -p '${adoptProbeDir}' && echo ADOPT_OK`],
+    10_000,
+  ).catch(() => null);
+  if (runAsProbe && /\bADOPT_OK\b/.test(String(runAsProbe.stdout || ""))) {
+    await runAdb(["-s", serial, "shell", "rm", "-rf", adoptProbeDir], 10_000).catch(() => undefined);
+    const shellBakDir = `${modelsDir}_shell_bak`;
+    await runAdb(["-s", serial, "shell", "rm", "-rf", shellBakDir], 30_000);
+    await runAdb(["-s", serial, "shell", "mv", modelsDir, shellBakDir], 30_000);
+    try {
+      await runAdb(["-s", serial, "shell", "mkdir", "-p", modelsDir], 15_000);
+      for (const dir of bakEntries) {
+        const dirCheck = await runAdb(
+          ["-s", serial, "shell", "sh", "-c", `if test -d '${shellBakDir}/${dir}'; then echo IS_DIR; else echo NOT_DIR; fi`],
+          10_000,
+        );
+        const dirOut = String(dirCheck?.stdout || "");
+        if (/\bNOT_DIR\b/.test(dirOut)) {
+          continue;
+        }
+        if (!/\bIS_DIR\b/.test(dirOut)) {
+          throw new Error(`Unexpected directory check output for ${shellBakDir}/${dir}: ${dirOut}`);
+        }
+        await runAdb(
+          ["-s", serial, "shell", "run-as", "com.ancilla.companion", "mkdir", "-p", `${modelsDir}/${dir}`],
+          15_000,
+        );
+        await runAdb(
+          [
+            "-s",
+            serial,
+            "shell",
+            "run-as",
+            "com.ancilla.companion",
+            "cp",
+            "-r",
+            `${shellBakDir}/${dir}/.`,
+            `${modelsDir}/${dir}/`,
+          ],
+          120_000,
+        );
+      }
+      await runAdb(["-s", serial, "shell", "rm", "-rf", shellBakDir], 30_000);
+      await runAdb(syncArgs, 30_000);
+    } catch (err) {
+      await runAdb(["-s", serial, "shell", "rm", "-rf", modelsDir], 30_000)
+        .then(() => runAdb(["-s", serial, "shell", "mv", shellBakDir, modelsDir], 30_000))
+        .catch(() => undefined);
+      throw err;
+    }
+  }
+
   const restoredRes = await runAdb(["-s", serial, "shell", "ls", "-A", modelsDir], 15_000).catch(() => ({
     stdout: "",
   }));
