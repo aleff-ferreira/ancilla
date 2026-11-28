@@ -5,8 +5,6 @@ name: Release
 # its assets, latest.json, and every signature against the installers' bytes (docs/RELEASING.md). A tag is made once:
 # one that already has a published release is never built again.
 on:
-  push:
-    tags: ["v*"]
   # Builds a tag by hand, as `gh workflow run release.yml --repo aleff-ferreira/ancilla --ref vX.Y.Z`, or rehearses the
   # whole pipeline from any branch with dry_run. It runs the workflow file as it is at that ref, so a tag made before
   # this file went draft-first still runs the old workflow.
@@ -24,13 +22,13 @@ on:
 # Every job merges its platform into the release's latest.json, so two runs for one tag would clobber each other.
 # A second run waits for the first rather than cancelling it half-published.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-refs/tags/v0.35.1
   cancel-in-progress: false
 
 env:
   # The tag the release is made under. A rehearsal never uses a real tag: dry-run-<run id> names a draft that is
   # deleted at the end and could not be mistaken for a version.
-  RELEASE_TAG: ${{ inputs.dry_run && format('dry-run-{0}', github.run_id) || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.dry_run && format('dry-run-{0}', github.run_id) || 'v0.35.1' }}
   # A rehearsal's draft is a prerelease, so that even a mistake that published it could never make it the latest release.
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
@@ -40,7 +38,7 @@ env:
     - **New threads use the provider and account you select in Settings.** Projects inherit that choice unless you set a project override. Existing threads keep their account until you switch it.
     - **History, search and memory follow the conversation.** Resuming a call or syncing from a phone keeps the original conversation scope, even when another project is open.
 
-    Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
+    Read [what changed in this release](https://github.com/${{ github.repository }}/blob/v0.35.1/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/v0.35.1/README.md).
 
     **Getting started.** Ancilla bundles Node.js. Open Settings to add a provider or sign in to an account, then choose it under New threads. You can start in General before adding a project.
 
@@ -50,7 +48,7 @@ env:
 
     **Unsigned installers.** The Windows installer is not Authenticode-signed yet, so SmartScreen may warn about an unrecognised app: choose More info, then Run anyway. The macOS app is not notarized by Apple yet, so its first launch needs a right-click on the app, then Open.
 
-    **Licenses.** Ancilla is free software under the [GNU AGPL v3](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/LICENSE). The third-party software each build bundles, Node.js among it, is listed with its licenses in [THIRD_PARTY_NOTICES.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md), which also ships inside the app.
+    **Licenses.** Ancilla is free software under the [GNU AGPL v3](https://github.com/${{ github.repository }}/blob/v0.35.1/LICENSE). The third-party software each build bundles, Node.js among it, is listed with its licenses in [THIRD_PARTY_NOTICES.md](https://github.com/${{ github.repository }}/blob/v0.35.1/THIRD_PARTY_NOTICES.md), which also ships inside the app.
 
 jobs:
   desktop-windows:
@@ -83,6 +81,7 @@ jobs:
         run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -94,17 +93,13 @@ jobs:
       # to agree with each other.
       - name: Check the tag matches the version
         shell: bash
-        env:
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            node scripts/bump-version.mjs --check "$GITHUB_REF_NAME"
-          elif [ "$DRY_RUN" = "true" ]; then
-            node scripts/bump-version.mjs --check
-          else
-            echo "::error title=Not a tag::Run this workflow on a vX.Y.Z tag (gh workflow run release.yml --ref vX.Y.Z), or with dry_run to rehearse, not on $GITHUB_REF_NAME."
-            exit 1
-          fi
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/codex/recover-v0.35.1
+          test "$(git rev-parse HEAD)" = db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
+          test "$(git rev-parse 'refs/tags/v0.35.1^{commit}')" = "$(git rev-parse HEAD)"
+          node scripts/bump-version.mjs --check v0.35.1
       # tauri-action finds a release by its tag, published or not, and writes into it. So a tag that already has a
       # published release stops here, and a draft an earlier attempt left is deleted: its assets and its latest.json
       # entries would be merged into this release.
@@ -197,6 +192,7 @@ jobs:
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -268,6 +264,7 @@ jobs:
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -395,7 +392,7 @@ jobs:
   # reads the draft, checks all of it against the installers' bytes, and only then publishes. A tag, never a rehearsal.
   # Approve it in the repository's "release" environment (docs/RELEASING.md).
   publish:
-    if: github.ref_type == 'tag' && !inputs.dry_run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/recover-v0.35.1' && !inputs.dry_run
     needs: [desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -409,6 +406,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -430,6 +428,8 @@ jobs:
           ROTATE_KEY: ${{ inputs.rotate_key }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
+          test "$(git rev-parse 'refs/tags/v0.35.1^{commit}')" = "$(git rev-parse HEAD)"
           version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
           rotate=()
           if [ "$ROTATE_KEY" = "true" ]; then
@@ -462,6 +462,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: db7686386cef4bfbbd5f2a8217f5a13cdf5b691c
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
