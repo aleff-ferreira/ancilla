@@ -6595,6 +6595,13 @@ export class AncillaServer {
       if (shouldCreate || !(dirErr instanceof PathError)) {
         throw dirErr;
       }
+      if (this.options.workspaceRoots.length > 0) {
+        // A path that cannot be resolved cannot be checked against the roots, so with roots set it is refused.
+        throw new HttpError(
+          403,
+          `Path "${rawInputPath}" cannot be checked against the configured workspace roots (${this.options.workspaceRoots.join(", ")}).`,
+        );
+      }
       const fallbackDisplay = normalizeCwd(rawInputPath);
       return (fallbackDisplay);
     }

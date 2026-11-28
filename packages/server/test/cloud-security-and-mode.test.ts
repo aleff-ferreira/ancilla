@@ -117,7 +117,40 @@ describe("Ancilla Cloud hardened startup, workspace containment, and least-privi
     assert.ok(key.length === 32);
   });
 
-  it("enforces least-privilege paired device scope, workspace symlink containment, and cloud-mode blocks", async () => {
+  it("refuses a project path it cannot resolve while workspace roots are set", async () => {
+    const root = await tempDir("ancilla-cloud-unresolved-");
+    const dataDir = join(root, "data");
+    const allowedWs = join(root, "workspaces");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(allowedWs, { recursive: true });
+    const token = `anc_cloud_${randomBytes(20).toString("hex")}`;
+    const { base } = await start(new FakeConnection(), {
+      dataDir,
+      token,
+      masterKey: randomBytes(32),
+      cloudMode: true,
+      requireMasterKey: true,
+      workspaceRoots: [allowedWs],
+      remoteUrl: "https://ancilla-cloud.tailnet.ts.net",
+      tunnel: "external",
+    });
+    const adminHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+    for (const unresolved of ["relative/folder", "../escape", "not a path"]) {
+      const res = await rawRequest(base, "/api/projects", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ cwd: unresolved }),
+      });
+      assert.equal(res.status, 403, `POST /api/projects must refuse ${unresolved}`);
+    }
+  });
+
+  // Cloud mode is a Linux deployment: this test builds real workspace folders and symlinks, which the Windows
+  // runner's POSIX-platform harness cannot resolve (and which need extra privileges on a Windows machine).
+  it(
+    "enforces least-privilege paired device scope, workspace symlink containment, and cloud-mode blocks",
+    { skip: process.platform === "win32" ? "cloud mode runs on Linux; needs POSIX workspace paths and symlinks" : false },
+    async () => {
     const root = await tempDir("ancilla-cloud-sec-");
     const dataDir = join(root, "data");
     const allowedWs = join(root, "workspaces");
