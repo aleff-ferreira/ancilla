@@ -35,20 +35,14 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    Ancilla ${{ github.ref_name }} — Deep research. Agents in view.
-
-    An open-source desktop and web workspace for Muse Code by AMAZONIA WORKS, available on Windows, macOS and Linux.
-
-    **Deep Research:** investigate questions with parallel workers, follow their searches and sources, and save cited reports as PDF, Word or HTML. **Crew:** follow ordinary prompts and tools alongside workflows, native agents and background tasks, with timelines, live status and controls for work that needs you.
-
-    **New in 0.35.0**
-    - **Ancilla Android companion.** A voice-first Android app that recognizes your speech, writes the reply and speaks it all on the phone, so you can open it in airplane mode, ask a fresh question by voice or keyboard, and interrupt a reply mid-sentence without losing your next words. Pair it with the desktop by QR code or six-digit code over your local network or a remote tunnel, and the same thread, memory and tool approvals follow you between the two. The app is built from `apps/android` and sideloaded; `docs/android-companion.md` covers building, pairing and installing the offline models.
-    - **Ancilla Cloud.** An optional private, always-on host for your Companion on Google Cloud, with a hardened cloud mode, encrypted backup and sync of your data, and a Terraform stack, service units and a deploy script to set it up. See `docs/ancilla-cloud.md`.
-    - **Google Compute Engine connector.** Inspect your machines and, behind an approval card, manage short-lived worker VMs; an expiry reaper cleans up what was left behind.
+    **New in 0.35.1**
+    - **New conversations start in General.** Choose a project to use its files, or select **Send in General** to open a fresh conversation with your current message and attachments.
+    - **New threads use the provider and account you select in Settings.** Projects inherit that choice unless you set a project override. Existing threads keep their account until you switch it.
+    - **History, search and memory follow the conversation.** Resuming a call or syncing from a phone keeps the original conversation scope, even when another project is open.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
-    **What you need.** Ancilla bundles Node.js. On Linux, choose **Install Muse Code** in the app if needed. On Windows and macOS, setup provides Meta's installation command. Then choose **Sign in with Meta** and approve access using the account that owns your Muse Code plan. An existing Muse login is reused. Windows supports native Muse or Muse inside WSL2.
+    **Getting started.** Ancilla bundles Node.js. Open Settings to add a provider or sign in to an account, then choose it under New threads. You can start in General before adding a project.
 
     **Which file.** Windows: `x64-setup.exe`. macOS, Apple Silicon and Intel: `universal.dmg`. Linux x86_64: **amd64.deb** for Ubuntu/Debian/Mint or **x86_64.rpm** for Fedora and compatible distributions; open it with your software installer, then launch Ancilla from the application menu. For a portable copy, use **amd64.AppImage**, allow executing it in your file manager, and open it; setup can install its launcher. If FUSE is unavailable, run it with `--appimage-extract-and-run`. Desktop shortcuts are available in **Settings → Linux setup**; some desktops require right-clicking the shortcut and choosing **Allow Launching**.
 

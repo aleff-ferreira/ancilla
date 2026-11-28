@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.35.1
+
+### Fixed
+
+- **New conversations start in General.** Each has its own working directory. Select a project to use its files, or choose **Send in General** to start a separate conversation with the message and attachments already in your composer.
+- **Settings now determines which provider and account receive a new thread.** The choice survives restarts. Projects inherit it until you choose an override. Existing threads keep their provider and account until you explicitly switch them. If a draft is submitted with an outdated provider selection, Ancilla asks you to review the current selection before sending.
+- **History and memory follow the recorded conversation scope.** Project and General threads can be filtered separately in the archive. Voice resume and companion sync respect the original scope when a different project is open. Existing transcripts and memories keep their recorded scope.
+
+[Routing changes](https://github.com/aleff-ferreira/ancilla/commit/d24f4cf414d80047f60caf7a964d3f9214f8f5b7)
+
 ## 0.35.0
 
 ### New

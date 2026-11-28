@@ -18,8 +18,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.35.0:** adds the **Ancilla Android companion**, a voice-first app that listens, thinks and speaks entirely on the phone, even in airplane mode, and that pairs securely with your desktop over your local network or a remote tunnel so one conversation thread, its memory and its tool approvals carry across both, and **Ancilla Cloud**, an optional private always-on host on Google Cloud with encrypted backup and sync, a Google Compute Engine connector for inspecting machines and running short-lived worker VMs, and a Terraform stack to deploy it.
-> [Read the release notes](docs/CHANGELOG.md#0350).
+> **New in 0.35.1:** Start a conversation in **General** or select a project to use its files. Choose the provider and account for new conversations in **Settings → New threads**.
+> [Read the release notes](docs/CHANGELOG.md#0351).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
