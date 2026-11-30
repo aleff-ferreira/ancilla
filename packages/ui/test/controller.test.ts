@@ -2185,6 +2185,33 @@ describe("AncillaController", () => {
     stopController();
   });
 
+  it("keeps a thread's account switch separate from the default for new project chats", async () => {
+    const client = new MockAncillaRpcClient();
+    const edited = createSessionFixture({ sessionId: "edited", providerId: "muse", accountId: "work" });
+    const sibling = createSessionFixture({ sessionId: "sibling", providerId: "muse", accountId: "work" });
+    client.listSessions = async () => [edited, sibling];
+    client.updateSession = async (id, patch) => {
+      assert.equal(id, edited.sessionId);
+      return { ...edited, ...patch };
+    };
+    const { controller, stop } = await started(client, "");
+    try {
+      await controller.setProjectDefaultAccount(edited.cwd, "work", "muse");
+      await controller.setSessionAccount(edited.sessionId, "personal", "muse");
+      assert.equal(controller.store.get().sessions[edited.sessionId]?.accountId, "personal");
+      assert.equal(controller.store.get().sessions[sibling.sessionId]?.accountId, "work");
+
+      controller.newThread(edited.cwd);
+      assert.equal(await controller.send("Start a project chat"), true);
+      assert.equal(client.startCalls.at(-1)?.accountId, "work");
+      assert.deepEqual(client.accountCalls.filter(call => call.kind === "default"), [
+        { kind: "default", cwd: edited.cwd, accountId: "work" },
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
   it("starts a new thread on the project's default account", async () => {
     const client = new MockAncillaRpcClient();
     client.projects = [{ cwd: "/work/app", displayName: "app", pinned: false, activityAt: SESSION.activityAt, defaultAccountId: "work", folders: [{ cwd: "/work/app", displayName: "app" }] }];

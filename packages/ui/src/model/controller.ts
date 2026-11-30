@@ -4021,10 +4021,6 @@ if (rev === this.projectDefaultRev) {
           sessions: { ...st.sessions, [sessionId]: updated },
         }));
       }
-      const proj = projectForCwd(this.state.projects, currentSess.cwd);
-      if (proj) {
-        void this.setProjectDefaultAccount(proj.cwd, accountId, providerId);
-      }
       void this.refreshModels({
         sessionId,
         accountId,
