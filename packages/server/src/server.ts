@@ -89,6 +89,7 @@ import {
 import { ProfileIsolator, detectAmbientKeyOverrides } from "./providers/profiles.js";
 import { OpenAiCompatibleProvider, AnthropicProvider, GoogleGenAiProvider } from "./voice/brain.js";
 import { crossSiteApiRequest, isLoopbackBind, normalizeHost, parseAllowHosts, safeDecode, safeEqual, trustedHost, trustedHostSet } from "./admission.js";
+import { HotspotStartupPreference, managePrivateWifi } from "./companion/privateWifi.js";
 import { attachmentHeaders, normalizeMediaType } from "./attachments.js";
 import { FileError, listFolder, readProjectFile, resolveInRoot, searchProjectFiles, serveProjectFile, writeProjectFile } from "./files.js";
 import { DEFAULT_HOST_WAITS, HOST_START_TIMEOUT_ENV, closeInBackground, resolveHostStartTimeoutMs, settledWithin, type HostWaits } from "./hostBounds.js";
@@ -987,10 +988,12 @@ export class AncillaServer {
   private readonly server: Server;
   private tlsServer: HttpsServer | null = null;
   private tlsBoundPort: number | null = null;
+  private tlsStarting?: Promise<{ tlsPort?: number; certPinSha256?: string }>;
   private tlsCertPinSha256: string | null = null;
   private readonly dynamicTrustedHosts = new Set<string>();
   private readonly companionDevices = new CompanionDeviceStore();
   private readonly companionTlsStore: CompanionTlsStore;
+  private readonly hotspotStartup: HotspotStartupPreference;
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
   private cloudSyncManager: CloudSyncManager | null = null;
@@ -1346,6 +1349,7 @@ export class AncillaServer {
     }
 
     this.companionTlsStore = new CompanionTlsStore(this.options.dataDir);
+    this.hotspotStartup = new HotspotStartupPreference(this.options.dataDir);
     this.companionTunnel = new CompanionTunnelAdapter({
       log: (line) => this.log(line),
       onRemoteHostChanged: (prevHost, nextHost) => {
@@ -2589,7 +2593,8 @@ export class AncillaServer {
       this.settleTimer = setInterval(() => this.autoSettle(), AUTO_SETTLE_SWEEP_MS);
       this.settleTimer.unref?.();
     }
-    if (!this.closed && (this.options.companionTls === true || this.options.companionTlsPort !== undefined)) {
+    if (!this.closed && this.options.companionTls !== false && (this.options.companionTls === true
+      || this.options.companionTlsPort !== undefined || this.companionTlsStore.rememberedPort() !== undefined)) {
       try {
         await this.ensureCompanionTls();
       } catch (error) {
@@ -2613,6 +2618,10 @@ export class AncillaServer {
   }
 
   private async ensureCompanionTls(): Promise<{ tlsPort?: number; certPinSha256?: string }> {
+    return this.tlsStarting ??= this.openCompanionTls().finally(() => { this.tlsStarting = undefined; });
+  }
+
+  private async openCompanionTls(): Promise<{ tlsPort?: number; certPinSha256?: string }> {
     if (this.closed || this.options.companionTls === false) {
       return {
         ...(this.tlsBoundPort !== null ? { tlsPort: this.tlsBoundPort } : {}),
@@ -2641,7 +2650,7 @@ export class AncillaServer {
     );
     tlsServer.on("upgrade", (req, socket, head) => this.upgrade(req, socket, head, { isCompanionTls: true }));
 
-    const requestedPort = this.options.companionTlsPort ?? 0;
+    const requestedPort = this.options.companionTlsPort ?? this.companionTlsStore.rememberedPort() ?? 0;
     const tlsHost = this.options.companionTlsHost ?? "0.0.0.0";
     try {
       await new Promise<void>((resolve, reject) => {
@@ -2671,6 +2680,13 @@ export class AncillaServer {
     const boundTlsPort = typeof addr === "object" && addr ? addr.port : requestedPort;
     this.tlsServer = tlsServer;
     this.tlsBoundPort = boundTlsPort;
+    if (this.options.companionTls === undefined && this.options.companionTlsPort === undefined) {
+      try {
+        this.companionTlsStore.rememberPort(boundTlsPort);
+      } catch {
+        this.log("Could not save the companion LAN port for the next launch.");
+      }
+    }
     this.log(`companion LAN TLS listening on https://${tlsHost}:${boundTlsPort}`);
 
     const mdnsAllowed = this.options.mdns !== false && this.options.dataDir !== ":memory:";
@@ -2710,6 +2726,7 @@ export class AncillaServer {
       tunnelStatus: tunnel.tunnelStatus,
       tunnelMode: tunnel.mode,
       serverRole: this.options.cloudMode ? "cloud" : "desktop",
+      ...(this.hotspotStartup.readyAt && this.hotspotStartup.enabled ? { hotspotReadyAt: this.hotspotStartup.readyAt } : {}),
     };
   }
 
@@ -2820,6 +2837,7 @@ export class AncillaServer {
 
   /** Stops accepting requests and ends the connections open; a server that never listened has nothing to close. */
   private async closeListener(): Promise<void> {
+    await this.tlsStarting?.catch(() => undefined);
     this.server.closeAllConnections?.();
     await new Promise<void>((resolve, reject) =>
       this.server.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve())),
@@ -5125,6 +5143,8 @@ export class AncillaServer {
         {
           auth: this.authenticateBearer(req),
           isServerAuthorized: this.isServerAuthorized(req, opts),
+          ...(!this.options.cloudMode && !this.isRemoteOrTunneledRequest(req, opts) &&
+            isLoopbackBind((req.socket.remoteAddress ?? "").replace(/^::ffff:/i, "")) ? { privateWifi: managePrivateWifi, hotspotStartup: this.hotspotStartup } : {}),
           assistant: (create) => this.assistantFor(create),
           daemonStore: this.store,
           companionStore: this.companionDevices,

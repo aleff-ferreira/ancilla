@@ -521,6 +521,10 @@ export class WebAncillaClient implements AncillaClient {
     return callDaemon<T>(verb, `/api/voice${subRoute}`, requestPayload);
   }
 
+  public async companion<T>(verb: "GET" | "POST", subRoute: string, requestPayload?: unknown): Promise<T> {
+    return callDaemon<T>(verb, "/api/companion" + subRoute, requestPayload);
+  }
+
   public async browser<T>(verb: "GET" | "POST" | "PATCH" | "DELETE", subRoute: string, requestPayload?: unknown): Promise<T> {
     return callDaemon<T>(verb, `/api/browser${subRoute}`, requestPayload);
   }

@@ -68,6 +68,7 @@ import { Button, IconButton, MOD, Toggle, cn } from "../ui/primitives.js";
 import { About } from "./About.js";
 import { MuseSubscriptionCard } from "./MuseSignIn.js";
 import { LinuxSetupCard } from "./LinuxSetup.js";
+import { AndroidCompanion } from "./AndroidCompanion.js";
 import { ProvidersSettings } from "./ProvidersSettings.js";
 
 const THEME_OPTIONS: readonly { value: ThemePref; label: string }[] = [
@@ -1278,6 +1279,8 @@ export function SettingsPage() {
           ) : null}
 
           <AppearanceSection prefs={prefs} controller={controller} />
+
+          {controller.client?.companion && !remoteDeployment ? <AndroidCompanion /> : null}
 
           <NewThreadsSection
             hasMultipleChatProviders={hasMultipleChatProviders}

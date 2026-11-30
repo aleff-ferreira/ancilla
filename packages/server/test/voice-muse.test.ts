@@ -32,7 +32,7 @@ class FakeMuse implements MuseBrainHost {
   switchTries = 0;
   /** Muse's reason for refusing a switch, or null when it takes it. */
   refuseSwitch: string | null = null;
-  turns: Array<{ sessionId: string; text: string; displayText: string }> = [];
+  turns: Array<Parameters<MuseBrainHost["startTurn"]>[0]> = [];
   interrupts: Array<{ sessionId: string; turnId: string }> = [];
   watching = 0;
   waiting = false;
@@ -73,9 +73,9 @@ class FakeMuse implements MuseBrainHost {
     if (this.refuseSwitch !== null) throw new Error(this.refuseSwitch);
     this.switches.push({ sessionId, modelId });
   }
-  async startTurn(input: { sessionId: string; text: string; displayText: string; commandId: string }): Promise<{ turnId: string }> {
+  async startTurn(input: Parameters<MuseBrainHost["startTurn"]>[0]): Promise<{ turnId: string }> {
     if (!this.loaded.has(input.sessionId)) throw notLoaded(input.sessionId);
-    this.turns.push({ sessionId: input.sessionId, text: input.text, displayText: input.displayText });
+    this.turns.push(input);
     const n = ++this.count;
     const turnId = `t${n}`;
     const emit = (method: string, params: Record<string, unknown>): void => {
@@ -148,6 +148,7 @@ describe("Muse as the call's mind", () => {
     assert.match(sent, /workspace tools/);
     assert.match(sent, /You are Vesper/);
     assert.match(sent, /What time is it\?$/);
+    assert.equal(muse.turns[0]?.reasoningEffort, "low");
     assert.equal(muse.turns[0]?.displayText, "Voice: What time is it?", "the thread shows what was said, not the rules");
     assert.equal(muse.watching, 0, "it stops listening when the turn is over");
   });

@@ -8,7 +8,7 @@ Desktop builds of Ancilla also redistribute the third-party components below, ea
 An installed copy carries this file, [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), the Node.js license and the Rust crates' license texts in its
 `resources/legal` folder.
 
-- [JavaScript packages](#javascript-packages): 99 bundled into the local server, 135 into the interface
+- [JavaScript packages](#javascript-packages): 99 bundled into the local server, 136 into the interface
 - [Node.js runtime](#nodejs-runtime): Node.js v22.23.2
 - [Rust crates](#rust-crates): 535 crates from Cargo.lock
 
@@ -158,6 +158,7 @@ module-preload polyfill) is not listed.
 | pkce-challenge | 5.0.1 | MIT | server |
 | png-js | 2.0.0 | UNKNOWN | server |
 | property-information | 7.2.0 | MIT | interface, server |
+| qrcode-generator | 2.0.4 | MIT | interface |
 | react | 18.3.1 | MIT | interface |
 | react-dom | 18.3.1 | MIT | interface |
 | react-markdown | 10.1.0 | MIT | interface |
@@ -5345,6 +5346,40 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### qrcode-generator 2.0.4
+
+- License: MIT
+- Source: <https://github.com/kazuhikoarase/qrcode-generator>
+- Shipped in: the interface (`resources/frontend`)
+
+The published package includes no license file. Its package.json declares MIT, by Kazuhiko Arase. The MIT License's standard text is added below.
+
+`MIT License (standard text)`:
+
+```text
+MIT License
+
+Copyright (c) Kazuhiko Arase
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ### react 18.3.1

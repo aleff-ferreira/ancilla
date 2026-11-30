@@ -139,6 +139,7 @@ async function buildAsrWorkerBundle() {
 }
 
 await prepareResourceDirectories();
+await fs.copyFile(path.join(repositoryRoot, "packages/server/sidecars/windows-private-wifi.ps1"), path.join(tauriResourcesDir, "windows-private-wifi.ps1"));
 await stageFrontendAssets();
 await stageLegalArtifacts();
 await buildServerBundle();

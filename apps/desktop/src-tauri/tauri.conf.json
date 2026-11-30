@@ -37,6 +37,7 @@
     ],
     "resources": [
       "resources/server.cjs",
+      "resources/windows-private-wifi.ps1",
       "resources/sentinel.cjs",
       "resources/asr-worker.cjs",
       "resources/frontend",

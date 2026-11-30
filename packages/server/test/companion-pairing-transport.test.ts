@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { WebSocket } from "ws";
 import { discoverLanIpv4 } from "../src/companion/discovery.js";
+import { HotspotStartupPreference, type PrivateWifiAction } from "../src/companion/privateWifi.js";
+import { handleCompanion, type CompanionRouteHost } from "../src/companion/routes.js";
 import { CompanionTlsStore } from "../src/companion/tls.js";
 import { CompanionTunnelAdapter, extractTryCloudflareUrl } from "../src/companion/tunnel.js";
 import { AncillaServer } from "../src/server.js";
@@ -24,6 +26,39 @@ async function tempDir(prefix: string): Promise<string> {
   dirs.push(dir);
   return dir;
 }
+
+it("starts a saved hotspot only on an opted-in desktop open and preserves the preference after stopping", async () => {
+  const dir = await tempDir("ancilla-hotspot-");
+  const pref = new HotspotStartupPreference(dir, true);
+  const actions: string[] = [];
+  const host = {
+    isServerAuthorized: true, hotspotStartup: pref,
+    emit: (event: { type: string }) => { actions.push(event.type); },
+    ensureTls: async () => { actions.push("tls"); return { tlsPort: 3443 }; },
+    privateWifi: async (action: PrivateWifiAction) => {
+      actions.push(action);
+      return { state: action === "stop" ? "off" : "on" };
+    },
+  } as CompanionRouteHost;
+  const call = (action: string, enabled?: unknown) => handleCompanion(host, {
+    method: "POST", path: "/api/companion/private-wifi", query: new URLSearchParams(), body: async () => ({ action, enabled }),
+  });
+  assert.equal((await call("open"))?.status, 200);
+  assert.equal((await call("set-startup", "true"))?.status, 400);
+  assert.deepEqual(actions, []);
+  await call("set-startup", true);
+  assert.equal(new HotspotStartupPreference(dir, true).enabled, true);
+  await call("open");
+  assert.ok(pref.readyAt);
+  await call("stop");
+  assert.deepEqual(actions, ["tls", "start", "companion-hotspot-ready", "stop"]);
+  assert.equal(pref.readyAt, undefined);
+  assert.equal(pref.enabled, true);
+  await call("set-startup", false);
+  await call("open");
+  assert.equal(new HotspotStartupPreference(dir, true).enabled, false);
+  assert.equal(actions.length, 4);
+});
 
 function tlsRequest(
   port: number,
@@ -117,6 +152,26 @@ describe("Companion TLS identity and LAN discovery", () => {
 });
 
 describe("Companion pairing, device tokens, LAN TLS isolation, and tunnel host admission", () => {
+  it("restores an automatically chosen LAN port and pairing identity across restarts", async () => {
+    const dataDir = await tempDir("ancilla-hotspot-port-");
+    const options = { dataDir, companionTlsHost: "127.0.0.1", mdns: false };
+    const first = await start(new FakeConnection(), options);
+    const idle = await send(first.base, "/api/companion/connectivity", undefined, "GET");
+    assert.equal(idle.json.tlsPort, undefined);
+    const pairs = await Promise.all([0, 1].map(() => send(first.base, "/api/companion/pair/start", {})));
+    for (const pair of pairs) assert.equal(pair.status, 200);
+    const before = await send(first.base, "/api/companion/connectivity", undefined, "GET");
+    assert.ok(before.json.tlsPort > 0);
+    await first.server.close();
+    const next = await start(new FakeConnection(), options);
+    const afterRestart = await send(next.base, "/api/companion/connectivity", undefined, "GET");
+    assert.equal(afterRestart.json.tlsPort, before.json.tlsPort);
+    assert.equal(afterRestart.json.certPinSha256, before.json.certPinSha256);
+    await next.server.close();
+    const disabled = await start(new FakeConnection(), { ...options, companionTls: false });
+    assert.equal((await send(disabled.base, "/api/companion/connectivity", undefined, "GET")).json.tlsPort, undefined);
+  });
+
   it("enforces pairing security, LAN TLS auth even without --token, revocation, and tunnel dynamicTrustedHosts", async () => {
     const dir = await tempDir("ancilla-companion-srv-");
     const conn = new FakeConnection();
@@ -177,6 +232,14 @@ describe("Companion pairing, device tokens, LAN TLS isolation, and tunnel host a
 
     const deviceId = completeRes.json.deviceId as string;
     const deviceToken = completeRes.json.deviceToken as string;
+
+    const unauthorizedWifi = await tlsRequest(tlsPort, "/api/companion/private-wifi", {
+      method: "POST", headers: { authorization: "Bearer " + deviceToken }, body: JSON.stringify({ action: "join" }),
+      expectedPinSha256: qr.certPinSha256,
+    });
+    assert.ok([401, 403].includes(unauthorizedWifi.status));
+    const invalidWifi = await send(base, "/api/companion/private-wifi", { action: "invalid" });
+    assert.equal(invalidWifi.status, 400);
 
     // Replaying the single-use pairCode fails
     const replayPair = await tlsRequest(tlsPort, "/api/companion/pair/complete", {

@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate, type KeyObject } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 
@@ -267,6 +267,25 @@ export class CompanionTlsStore {
 
   private keyDir(): string | null {
     return this.dataDir === ":memory:" ? null : join(this.dataDir, "companion");
+  }
+
+  rememberedPort(): number | undefined {
+    const dir = this.keyDir();
+    if (!dir) return undefined;
+    try {
+      const port = Number(readFileSync(join(dir, "lan-port"), "utf8").trim());
+      return Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  rememberPort(port: number): void {
+    const dir = this.keyDir();
+    if (!dir || this.rememberedPort() === port) return;
+    const path = join(dir, "lan-port");
+    writeFileSync(path + ".tmp", String(port), { mode: 0o600 });
+    renameSync(path + ".tmp", path);
   }
 
   private buildDnsNames(): string[] {

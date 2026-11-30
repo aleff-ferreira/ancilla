@@ -1,6 +1,6 @@
 // Ancilla Web Application - Production Bootstrap & Root Router
 
-import { StrictMode, useMemo, useSyncExternalStore } from "react";
+import { StrictMode, useEffect, useMemo, useSyncExternalStore } from "react";
 import { createRoot as createDomRoot } from "react-dom/client";
 import { AncillaApp as AncillaMainApp } from "@ancilla/ui";
 import { Connect as ConnectModal } from "./Connect.js";
@@ -13,6 +13,7 @@ import { bindDesktopLinks as initDesktopLinks } from "./links.js";
 import { appNotifier as getAppNotifier } from "./notifier.js";
 import { desktopUpdater as getDesktopUpdater } from "./updater.js";
 import { WebAncillaClient } from "./webClient.js";
+import { bindDesktopHotspot } from "./desktopHotspot.js";
 import { appPlatform as getAppPlatform } from "./platform.js";
 import "./theme.css";
 
@@ -46,6 +47,9 @@ function AncillaRoot(): JSX.Element {
   const titleOverlay = useMemo(() => getTitlebarOverlay(), []);
   const updaterService = useMemo(() => getDesktopUpdater(), []);
   const notifierService = useMemo(() => getAppNotifier(), []);
+  useEffect(() => {
+    if (!isConnectActive && !isHudActive) return bindDesktopHotspot(clientInstance);
+  }, [clientInstance, isConnectActive, isHudActive]);
 
   if (isConnectActive) {
     return (

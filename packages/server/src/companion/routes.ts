@@ -1,4 +1,5 @@
 import type { AncillaStore, SessionRecord } from "@ancilla/daemon";
+import type { HotspotStartupPreference, PrivateWifiAction, PrivateWifiStatus } from "./privateWifi.js";
 import { commitCompanionTurns, pullCompanionSync, type SessionApprovalView } from "../assistant/companionSync.js";
 import type { AuthorizationHub } from "../assistant/launcher.js";
 import type { AssistantService } from "../assistant/service.js";
@@ -27,11 +28,14 @@ export interface CompanionConnectivityView {
   tunnelStatus: TunnelSnapshot["tunnelStatus"];
   tunnelMode?: TunnelMode;
   serverRole?: "cloud" | "desktop";
+  hotspotReadyAt?: number;
 }
 
 export interface CompanionRouteHost {
   auth: CompanionAuthContext;
   isServerAuthorized: boolean;
+  privateWifi?: (action: PrivateWifiAction) => Promise<PrivateWifiStatus>;
+  hotspotStartup?: HotspotStartupPreference;
   assistant: (create: boolean) => AssistantService | null;
   daemonStore: AncillaStore;
   companionStore: CompanionDeviceStore;
@@ -89,6 +93,41 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
   if (!isCompanionPath(req.path)) return null;
   const sub = req.path.slice(COMPANION_PREFIX.length);
   const method = req.method.toUpperCase();
+
+  if (sub === "/private-wifi" && (method === "GET" || method === "POST")) {
+    if (!host.isServerAuthorized || !host.privateWifi) return forbidden("Manage private Wi-Fi from the local desktop.");
+    const body = method === "POST" ? await req.body() : {};
+    const action = method === "GET" ? "status" : body["action"];
+    if (action !== "status" && action !== "start" && action !== "stop" && action !== "join" && action !== "open" && action !== "set-startup") {
+      return badRequest("Choose a valid hotspot action.", "action");
+    }
+    try {
+      const startup = host.hotspotStartup;
+      if (action === "set-startup") {
+        if (!startup?.supported) return { status: 409, body: { error: "Automatic hotspot startup requires Windows." } };
+        if (typeof body["enabled"] !== "boolean") return badRequest("Choose whether to start the hotspot on open.", "enabled");
+        startup.set(body["enabled"]);
+        return { status: 200, body: { startOnOpen: startup.enabled } };
+      }
+      if (action === "open" && !startup?.enabled) return { status: 200, body: { startOnOpen: false } };
+      const operation = action === "open" ? "start" : action;
+      if (operation === "start" && !(await host.ensureTls()).tlsPort) {
+        return { status: 409, body: { error: "Enable the companion TLS listener before starting private Wi-Fi." } };
+      }
+      const state = await host.privateWifi(operation);
+      if (startup?.enabled) {
+        if (operation === "start" && state.state === "on") {
+          await startup.restoreUsbSelection();
+          startup.readyAt = Date.now();
+          host.emit({ type: "companion-hotspot-ready" });
+        }
+        if (state.state === "off") startup.readyAt = undefined;
+      }
+      return { status: 200, body: { ...state, ...(startup?.supported ? { startOnOpen: startup.enabled } : {}) } };
+    } catch (error) {
+      return { status: 503, body: { error: error instanceof Error ? error.message : "Private Wi-Fi is unavailable." } };
+    }
+  }
 
   // 1. POST /api/companion/pair/complete (unauthenticated except valid one-time pairCode)
   if (method === "POST" && sub === "/pair/complete") {

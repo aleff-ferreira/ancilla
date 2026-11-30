@@ -136,7 +136,15 @@ Equivalent `runtime.json` keys are `companionTls`, `companionTlsPort`, `mdns`, `
 
 ### 2. Generate a one-time pairing payload
 
-Because the desktop UI does not yet include a pairing modal, initiate pairing via the server HTTP API (omit the `Authorization` header only if the server runs on loopback without `--token`):
+Open **Settings → Android phone** on the notebook. If both devices can reach each other on the current network, select **Pair phone** and scan the pairing QR inside the Android app.
+
+On Windows, you can also share your existing internet connection over a private Wi-Fi network. Select **Start private Wi-Fi**, then **Show Wi-Fi QR**. Scan it with the phone’s Camera and join the network. A phone that already trusts this notebook can use **Settings → Connect to notebook hotspot** in Ancilla. A new phone should scan the separate **Pair phone** QR inside Ancilla. You can unplug USB once connected. **Stop hotspot for all devices** turns off the Windows hotspot.
+
+Enable **Start hotspot when I open Ancilla** on the notebook. Opening the Windows app or bringing it back from the tray starts its saved hotspot and shares the notebook’s internet connection. On the paired phone, enable **Automatically reconnect to notebook** in Ancilla Settings and keep auto-reconnect enabled for the saved Wi-Fi network.
+
+The Android companion keeps a background connection to the paired notebook. When the notebook announces its hotspot, Android can scan for the saved network. Allow precise location for nearby Wi-Fi scanning and keep Android Location enabled. Ancilla works over the existing local Wi-Fi whenever it can reach the paired notebook there. Android controls network selection and can defer a scan. **Technical Details** shows the active address. The phone can also join the saved hotspot through **Choose Wi-Fi network**.
+
+The desktop remembers the TLS port it picked during pairing. An explicitly configured port takes precedence. To generate a pairing payload through the local server API, use the following command.
 
 ```bash
 curl -s -X POST http://127.0.0.1:3127/api/companion/pair/start \

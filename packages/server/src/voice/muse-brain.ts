@@ -78,7 +78,7 @@ export interface MuseBrainOptions {
   maxSessionInputTokens?: number;
   /** The Muse model the thread answers with; null or absent leaves the thread on whatever Muse chose. */
   model?: string | null;
-  /** Reasoning effort per voice turn; defaults to "minimal" on short conversational turns and "low" otherwise. */
+  /** Reasoning effort per voice turn. Defaults to low for interactive replies. */
   reasoningEffort?: ReasoningEffort;
   /** Optional WorkingMemoryAdapter persistence hook invoked when rotating past the 48k context threshold. */
   workingMemoryCompactor?: (sessionId: string, earlier: readonly ChatMessage[]) => string | null;
@@ -419,7 +419,6 @@ export class MuseThreadBrain implements BrainProvider {
     text: string;
     shown: string;
     toolNames: string[];
-    hasToolResult: boolean;
   } | null {
     const fresh = freshMessages(messages);
     if (fresh.length === 0) return null;
@@ -432,13 +431,11 @@ export class MuseThreadBrain implements BrainProvider {
     }
     let shown = "";
     let startedBackgroundTask = false;
-    let hasToolResult = false;
     for (const m of fresh) {
       if (m.role === "user") {
         parts.push(m.content);
         shown = extractShownUserText(m);
       } else if (m.role === "tool") {
-        hasToolResult = true;
         const spokenSuffix = m.spokenNarration
           ? `\n[Already spoken aloud: "${m.spokenNarration}" — do not repeat this confirmation unless adding new facts.]`
           : "";
@@ -488,7 +485,7 @@ export class MuseThreadBrain implements BrainProvider {
               .map((m) => `${m.role === "user" ? "User" : "You"}: ${clip((m as { content: string }).content, 300)}`)
               .join("\n")}\n\n`;
       text = `${RULES}${activeIdentity}\n${systemContent}\n\n${recap}${text}`;
-      return { text, shown, toolNames: toolSection?.names ?? [], hasToolResult };
+      return { text, shown, toolNames: toolSection?.names ?? [] };
     }
 
     const headerLines: string[] = [REMINDER];
@@ -502,16 +499,7 @@ export class MuseThreadBrain implements BrainProvider {
       headerLines.push(toolSection.section);
     }
     text = `${headerLines.join("\n")}\n${text}`;
-    return { text, shown, toolNames: toolSection?.names ?? [], hasToolResult };
-  }
-
-  private chooseEffort(shown: string, hasToolResult: boolean): ReasoningEffort {
-    if (this.options.reasoningEffort) return this.options.reasoningEffort;
-    if (!hasToolResult) {
-      const words = shown.trim().split(/\s+/).filter(Boolean).length;
-      if (words > 0 && words <= 12) return "minimal";
-    }
-    return "low";
+    return { text, shown, toolNames: toolSection?.names ?? [] };
   }
 
   private trackLingeringCompletion(sessionId: string, turnId: string): void {
@@ -643,14 +631,13 @@ export class MuseThreadBrain implements BrainProvider {
     request.signal.addEventListener("abort", onAbort, { once: true });
     try {
       try {
-        const effort = this.chooseEffort(prompt.shown, prompt.hasToolResult);
         const send = () =>
           host.startTurn({
             sessionId,
             text: prompt.text,
             displayText: `Voice: ${clip(prompt.shown, 400)}`,
             commandId: `voice-${randomUUID()}`,
-            reasoningEffort: effort,
+            reasoningEffort: this.options.reasoningEffort ?? "low",
           });
         let ack: { turnId: string };
         try {

@@ -209,6 +209,7 @@ export interface AncillaClient {
   fileUrl(workingDirectory: string, targetFilePath: string): string;
   assistant<T>(httpVerb: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voice?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
+  companion?<T>(httpVerb: "GET" | "POST", apiRoute: string, requestPayload?: unknown): Promise<T>;
   browser?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voiceSocketUrl?(): string | null;
   browserSocketUrl?(): string | null;
