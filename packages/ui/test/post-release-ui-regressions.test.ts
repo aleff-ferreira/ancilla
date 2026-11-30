@@ -335,7 +335,7 @@ describe("post-0.33.0 UI regressions: BrowserPanel caption safety, ActivityDrawe
 
     await ctrl.setSessionAccount("s-stuck", "api-openai-main", "api");
     assert.deepEqual(patchedDelta, { providerId: "api", accountId: "api-openai-main" });
-    assert.deepEqual(projectDefaultArgs, { cwd: "/work/app", accountId: "api-openai-main", providerId: "api" });
+    assert.equal(projectDefaultArgs, null, "the thread switch keeps the project default");
     const updated = ctrl.store.get().sessions["s-stuck"];
     assert.equal(updated?.providerId, "api");
     assert.equal(updated?.accountId, "api-openai-main");

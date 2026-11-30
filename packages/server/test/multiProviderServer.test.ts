@@ -53,6 +53,55 @@ function startMockOpenAiServer(
 }
 
 describe("conversation scope and provider routing", () => {
+  it("sends prior user and assistant messages exactly once after reopening an API chat", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-api-chat-history-"));
+    const host = await startMockOpenAiServer(() => [
+      { choices: [{ delta: { content: "Previous answer." }, finish_reason: "stop" }] },
+    ]);
+    let runtime = await start(new FakeConnection(), { dataDir });
+    try {
+      const account = await send(runtime.base, "/api/providers/accounts", {
+        name: "Local", providerId: "api", apiKind: "openai", apiBaseUrl: host.url, defaultModelId: "local-test",
+      });
+      assert.equal(account.status, 200);
+      const created = await send(runtime.base, "/api/sessions", {
+        scope: "general", providerId: "api", accountId: account.json.account.id,
+      });
+      assert.equal(created.status, 200);
+      const sessionId = created.json.session.sessionId as string;
+      const submit = async (text: string) => {
+        const before = host.requests.length;
+        const response = await send(runtime.base, "/api/turns", { sessionId, text });
+        assert.equal(response.status, 200);
+        await waitFor(() => runtime.server["store"].listSessionEvents(sessionId).some(event =>
+          event.method === "turn/completed" && event.params.turnId === response.json.turnId
+        ), "turn written to the journal");
+        const request = host.requests.slice(before).find(row => Array.isArray(row.tools) && Array.isArray(row.messages));
+        assert.ok(request);
+        return (request.messages as { role: string; content: string }[]).filter(message => message.role !== "system");
+      };
+
+      const question = { role: "user", content: "Repeat this question." };
+      const answer = { role: "assistant", content: "Previous answer." };
+      assert.deepEqual(await submit(question.content), [question]);
+
+      await runtime.server.close();
+      runtime = await start(new FakeConnection(), { dataDir });
+      const reopened = await send(runtime.base, `/api/sessions/${sessionId}/resume`, {});
+      assert.equal(reopened.status, 200);
+      assert.deepEqual(await submit(question.content), [question, answer, question]);
+
+      await runtime.server.close();
+      runtime = await start(new FakeConnection(), { dataDir });
+      const next = { role: "user", content: "Continue the conversation." };
+      assert.deepEqual(await submit(next.content), [question, answer, question, answer, next]);
+    } finally {
+      await runtime.server.close();
+      await host.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the chosen endpoint, workspace, history and retrieved memories together across a restart", async () => {
     const root = await mkdtemp(join(tmpdir(), "ancilla-thread-routing-"));
     const atlas = join(root, "Atlas");

@@ -415,7 +415,7 @@ export class ApiAgentHost implements AgentHost {
     return withToolFallback(inner, { key: `openai:${baseUrl}|${modelId}` });
   }
 
-  private rebuildHistoryFromItems(session: CanonicalSessionState): ChatMessage[] {
+  private rebuildHistoryFromItems(session: CanonicalSessionState, excludeUserTurnId?: string): ChatMessage[] {
     const history: ChatMessage[] = [];
     let pendingCalls: ToolCall[] = [];
     let pendingResults: Extract<ChatMessage, { role: "tool" }>[] = [];
@@ -452,6 +452,7 @@ export class ApiAgentHost implements AgentHost {
       flushToolGroup();
 
       if (item["kind"] === "userMessage") {
+        if (excludeUserTurnId && item["turnId"] === excludeUserTurnId) continue;
         const content = Array.isArray(item["content"]) ? item["content"] : [];
         const texts: string[] = [];
         const images: ChatImage[] = [];
@@ -464,6 +465,7 @@ export class ApiAgentHost implements AgentHost {
             images.push({ base64Data: rec["base64Data"], mediaType: rec["mediaType"] });
           }
         }
+        if (texts.length === 0 && typeof item["text"] === "string") texts.push(item["text"]);
         const text = texts.join("\n");
         if (text || images.length > 0) {
           history.push({ role: "user", content: text, ...(images.length > 0 ? { images } : {}) });
@@ -812,7 +814,8 @@ export class ApiAgentHost implements AgentHost {
 
     let history = this.histories.get(session.sessionId);
     if (!history) {
-      history = this.rebuildHistoryFromItems(session);
+      // The runtime already journaled this turn. Its prompt and attachments are appended below.
+      history = this.rebuildHistoryFromItems(session, turnId);
       this.histories.set(session.sessionId, history);
     }
     const chatImages: ChatImage[] = (images ?? [])
