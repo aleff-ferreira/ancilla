@@ -203,13 +203,12 @@ export class CloudSyncClient {
       parentServerSeq: cursor.serverSeq,
       queuedAt: this.now(),
     };
-    const outbox = this.getOutbox();
-    if (!outbox.some((t) => t.clientTurnId === record.clientTurnId)) {
+    this.store.write(() => {
+      const outbox = this.getOutbox();
+      if (outbox.some((t) => t.clientTurnId === record.clientTurnId)) return;
       outbox.push(record);
-      this.store.write(() => {
-        setMetaKey(this.store, META_CLOUD_OUTBOX, JSON.stringify(outbox));
-      });
-    }
+      setMetaKey(this.store, META_CLOUD_OUTBOX, JSON.stringify(outbox));
+    });
     return record;
   }
 
@@ -378,8 +377,6 @@ export class CloudSyncClient {
     if (scannedIds.length === 0) return 0;
 
     const cursor = this.getCursor();
-    const outbox = this.getOutbox();
-    const existingIds = new Set(outbox.map((t) => t.clientTurnId));
     const capturedIds = new Set<number>();
     let capturedCount = 0;
 
@@ -398,6 +395,8 @@ export class CloudSyncClient {
     };
 
     this.store.write(() => {
+      const outbox = this.getOutbox();
+      const existingIds = new Set(outbox.map((t) => t.clientTurnId));
       for (const bucket of grouped.values()) {
         if (!bucket.user || !bucket.assistant) continue;
         const clientTurnId = `dt_local_${bucket.user.conversationId}_${bucket.user.turn}_${bucket.user.id}`;
@@ -463,33 +462,39 @@ export class CloudSyncClient {
     if (opts.captureLocalTurns === true) {
       this.captureNewLocalTurns();
     }
-    let outbox = this.getOutbox();
     let pushed = 0;
     let deduplicated = 0;
     let skipped = 0;
     const committed: CompanionCommittedTurn[] = [];
     const maxPushBatches = 50;
 
-    for (let batchNum = 0; batchNum < maxPushBatches && outbox.length > 0; batchNum += 1) {
-      const batch = outbox.slice(0, 100).map(({ queuedAt: _q, ...turn }) => turn);
+    for (let batchNum = 0; batchNum < maxPushBatches; batchNum += 1) {
+      const batch = this.getOutbox().slice(0, 100).map(({ queuedAt: _q, ...turn }) => turn);
+      if (batch.length === 0) break;
+      const submitted = new Set(batch.map((turn) => turn.clientTurnId));
       const pushRes = await this.transport.pushTurns(opts.serverUrl, opts.deviceToken, {
         deviceId: opts.deviceId,
         turns: batch,
       });
-      committed.push(...pushRes.committed);
-      const ackIds = new Set(pushRes.committed.map((c) => c.clientTurnId));
-      for (const c of pushRes.committed) {
-        if (c.skipped) skipped += 1;
-        else if (c.deduplicated) deduplicated += 1;
+      const acknowledged = new Set<string>();
+      for (const receipt of pushRes.committed) {
+        if (!submitted.delete(receipt.clientTurnId)) continue;
+        acknowledged.add(receipt.clientTurnId);
+        committed.push(receipt);
+        if (receipt.skipped) skipped += 1;
+        else if (receipt.deduplicated) deduplicated += 1;
         else pushed += 1;
       }
-      const remaining = outbox.filter((t) => !ackIds.has(t.clientTurnId));
-      const madeProgress = remaining.length < outbox.length;
-      outbox = remaining;
+      if (acknowledged.size === 0) break;
+
+      // A second client can append or acknowledge turns while this push is in flight.
       this.store.write(() => {
-        setMetaKey(this.store, META_CLOUD_OUTBOX, JSON.stringify(remaining));
+        const pending = this.getOutbox();
+        const remaining = pending.filter((turn) => !acknowledged.has(turn.clientTurnId));
+        if (remaining.length !== pending.length) {
+          setMetaKey(this.store, META_CLOUD_OUTBOX, JSON.stringify(remaining));
+        }
       });
-      if (!madeProgress) break;
     }
 
     let { serverSeq: sinceSeq, sessionCursor } = this.getCursor();
