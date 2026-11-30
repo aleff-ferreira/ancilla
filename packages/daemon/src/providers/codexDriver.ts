@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
-import type { ApprovalMode, CommandConnection, SubscriptionUsage } from "../sessions.js";
+import { REASONING_EFFORTS, type ApprovalMode, type CommandConnection, type ReasoningEffort, type SubscriptionUsage } from "../sessions.js";
 import {
   CanonicalSessionRuntime,
   type CanonicalSessionState,
@@ -42,6 +43,11 @@ function mapCodexApprovalPolicy(mode: ApprovalMode): string {
   }
 }
 
+interface CodexModelCatalog {
+  models: Record<string, unknown>[];
+  source: string;
+}
+
 interface ActiveCodexTurn {
   canonicalTurnId: string;
   externalTurnId: string | null;
@@ -62,6 +68,8 @@ export interface CodexAppServerHostOptions extends StdioJsonRpcPeerOptions {
 export class CodexAppServerHost implements AgentHost {
   readonly providerId = "codex" as const;
   readonly capabilities: ProviderCapabilities = CODEX_CAPABILITIES;
+  private catalogRequest: Promise<CodexModelCatalog | null> | null = null;
+  private effortCatalog: { catalog: CodexModelCatalog | null; expiresAt: number } | null = null;
   private readonly peer: StdioJsonRpcPeer;
   private readonly runtime: CanonicalSessionRuntime;
   private readonly activeTurns = new Map<string, ActiveCodexTurn>();
@@ -224,12 +232,47 @@ export class CodexAppServerHost implements AgentHost {
     return this.peer.request("thread/compact/start", { threadId: session.externalSessionId });
   }
 
-  private async handleListModels(): Promise<{ models: Record<string, unknown>[]; source?: string } | null> {
+  private handleListModels(): Promise<CodexModelCatalog | null> {
+    if (!this.catalogRequest) {
+      this.catalogRequest = this.readModelCatalog().then(catalog => {
+        this.effortCatalog = { catalog, expiresAt: Date.now() + (catalog ? 60_000 : 5_000) };
+        return catalog;
+      }).finally(() => { this.catalogRequest = null; });
+    }
+    return this.catalogRequest;
+  }
+
+  private async effortForTurn(modelId: string | null, requested: ReasoningEffort | null): Promise<ReasoningEffort | undefined> {
+    if (!modelId || !requested) return undefined;
+    const cached = this.effortCatalog;
+    let catalog = cached?.catalog;
+    if (!cached || cached.expiresAt <= Date.now()) {
+      // A slow catalog can finish in the background for later turns.
+      const deadline = new AbortController();
+      try {
+        catalog = await Promise.race([
+          this.handleListModels(),
+          delay(750, null, { signal: deadline.signal, ref: false }),
+        ]);
+      } finally {
+        deadline.abort();
+      }
+    }
+
+    const model = catalog?.models.find(row => row["modelId"] === modelId);
+    const efforts = model?.["supportedReasoningEfforts"];
+    if (!Array.isArray(efforts) || !efforts.length) return undefined;
+    const allowed = REASONING_EFFORTS.filter(level => efforts.includes(level));
+    const rank = REASONING_EFFORTS.indexOf(requested);
+    return allowed.findLast(level => REASONING_EFFORTS.indexOf(level) <= rank) ?? allowed[0];
+  }
+
+  private async readModelCatalog(): Promise<CodexModelCatalog | null> {
     try {
       const rawEntries: Record<string, unknown>[] = [];
       let cursor: string | null = null;
       for (let page = 0; page < 5; page += 1) {
-        const res = asRecord(await this.peer.request("model/list", cursor ? { cursor } : {}));
+        const res = asRecord(await this.peer.request("model/list", cursor ? { cursor } : {}, 5_000));
         const rows = Array.isArray(res?.["data"])
           ? res["data"]
           : Array.isArray(res?.["models"])
@@ -286,7 +329,7 @@ export class CodexAppServerHost implements AgentHost {
   }
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
-    const { session, turnId, prompt, images, reasoningEffort } = ctx;
+    const { session, turnId, prompt, images } = ctx;
     if (!session.externalSessionId) {
       const created = await this.handleStartSession({
         sessionId: session.sessionId,
@@ -311,6 +354,9 @@ export class CodexAppServerHost implements AgentHost {
         url: `data:${img.mediaType};base64,${img.base64Data}`,
       });
     }
+
+    const reasoningEffort = await this.effortForTurn(session.modelId, ctx.reasoningEffort);
+    if (ctx.signal.aborted) return;
 
     let resolveDone!: () => void;
     let rejectDone!: (err: Error) => void;

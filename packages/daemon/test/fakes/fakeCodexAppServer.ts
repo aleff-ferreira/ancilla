@@ -2,6 +2,7 @@ import type { SpawnStdioFn } from "../../src/providers/jsonRpcStdio.js";
 import { createFakeStdioHarness } from "./fakeStdioProc.js";
 
 export interface FakeCodexOptions {
+  onClientRequest?: (method: string, params: Record<string, unknown>) => void | Promise<void>;
   requireApprovalOnPrompt?: string;
   requireQuestionOnPrompt?: string;
   modelPages?: { data: Record<string, unknown>[]; nextCursor?: string | null }[];
@@ -36,8 +37,10 @@ export function createFakeCodexSpawn(options: FakeCodexOptions = {}): SpawnStdio
       if (typeof msg["method"] !== "string") return;
       const id = msg["id"];
       const params = (msg["params"] as Record<string, unknown>) ?? {};
+      const beforeReply = options.onClientRequest?.(msg["method"], params);
 
       void (async () => {
+        if (beforeReply) await beforeReply;
         switch (msg["method"]) {
           case "initialize":
             harness.sendLine({

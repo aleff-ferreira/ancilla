@@ -298,6 +298,88 @@ describe("OpenAI Codex app-server driver conformance", () => {
 
     await host.close();
   });
+
+  it("validates a saved effort for each model on the first turn and on retries", async () => {
+    const requests: { model: unknown; effort: unknown }[] = [];
+    let catalogReads = 0;
+    const host = new CodexAppServerHost({ command: "codex", args: ["app-server"], cwd: "/tmp" }, {
+      spawnFn: createFakeCodexSpawn({
+        modelPages: [{ data: [
+          { model: "restricted", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "low" }] },
+          { model: "accepts-minimal", supportedReasoningEfforts: ["minimal", "high"] },
+          { model: "without-efforts" },
+        ] }],
+        onClientRequest(method, params) {
+          if (method === "model/list") catalogReads++;
+          if (method === "turn/start") requests.push({ model: params.model, effort: params.effort });
+        },
+      }),
+    });
+    try {
+      await host.start("test");
+      const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+      const events: MspNotification[] = [];
+      manager.onNotification(event => events.push(event));
+      const send = async (sessionId: string, effort?: string) => {
+        const turn = await manager.sendTurn(sessionId, "Hello", { reasoningEffort: effort });
+        await waitForNotification(events, event => event.method === "turn/completed" && (event.params as { turnId: string }).turnId === turn.turnId);
+      };
+      const session = async (modelId: string) => (await manager.startSession({ workspaceRoot: "/tmp", modelId })).sessionId;
+      const limited = await session("restricted");
+      const accepts = await session("accepts-minimal");
+      await send(limited);
+      assert.equal(catalogReads, 0, "automatic effort leaves the provider default alone");
+      await manager.setReasoningEffort(limited, "minimal");
+      await Promise.all([send(limited), send(accepts, "minimal")]);
+      await send(limited);
+      await send(limited, "high");
+      await send(await session("without-efforts"), "minimal");
+      await send(await session("unlisted"), "high");
+      assert.deepEqual(requests.filter(row => row.model === "restricted").map(row => row.effort), [undefined, "low", "low", "high"]);
+      assert.deepEqual(requests.filter(row => row.model === "accepts-minimal").map(row => row.effort), ["minimal"]);
+      assert.equal(requests.find(row => row.model === "without-efforts")?.effort, undefined);
+      assert.equal(requests.find(row => row.model === "unlisted")?.effort, undefined);
+      assert.equal(requests.length, 7, "each user send starts one provider turn");
+      assert.equal(catalogReads, 1, "simultaneous and repeated turns reuse the same host's catalog");
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("uses the provider default while a login's catalog is unavailable", async () => {
+    let releaseCatalog!: () => void;
+    const waiting = new Promise<void>(resolve => { releaseCatalog = resolve; });
+    const efforts: unknown[] = [];
+    const host = new CodexAppServerHost({ command: "codex", args: ["app-server"], cwd: "/tmp" }, {
+      spawnFn: createFakeCodexSpawn({
+        modelPages: [{ data: [{ model: "restricted", supportedReasoningEfforts: ["minimal"] }] }],
+        onClientRequest(method, params) {
+          if (method === "model/list") return waiting;
+          if (method === "turn/start") efforts.push(params.effort);
+        },
+      }),
+    });
+    try {
+      await host.start("test");
+      const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+      const events: MspNotification[] = [];
+      manager.onNotification(event => events.push(event));
+      const { sessionId } = await manager.startSession({ workspaceRoot: "/tmp", modelId: "restricted" });
+      const send = async () => {
+        const turn = await manager.sendTurn(sessionId, "Hello", { reasoningEffort: "minimal" });
+        await waitForNotification(events, event => event.method === "turn/completed" && (event.params as { turnId: string }).turnId === turn.turnId, 8_000);
+      };
+      await send();
+      assert.deepEqual(efforts, [undefined]);
+      releaseCatalog();
+      await manager.listModels();
+      await send();
+      assert.deepEqual(efforts, [undefined, "minimal"]);
+    } finally {
+      releaseCatalog();
+      await host.close();
+    }
+  });
 });
 
 describe("Anthropic Claude stream-json driver conformance", () => {
