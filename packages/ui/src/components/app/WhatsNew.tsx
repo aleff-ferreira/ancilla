@@ -17,7 +17,7 @@ function ReleaseItem({ note, displayHeading }: { note: ChangelogEntry; displayHe
 }
 
 export function WhatsNew(): JSX.Element | null {
-  const { setPrefs, setWhatsNewOpen } = useController();
+  const controller = useController();
   const runningVersion = useApp((s) => s.updates?.currentVersion ?? null);
   const storedVersion = useApp((s) => s.prefs.lastSeenVersion);
   const manualOpen = useApp((s) => s.whatsNewOpen);
@@ -25,9 +25,9 @@ export function WhatsNew(): JSX.Element | null {
 
   useEffect(() => {
     if (runningVersion && storedVersion === null) {
-      setPrefs({ lastSeenVersion: runningVersion });
+      controller.setPrefs({ lastSeenVersion: runningVersion });
     }
-  }, [setPrefs, runningVersion, storedVersion]);
+  }, [controller, runningVersion, storedVersion]);
 
   const unreadChangelog = newEntries(storedVersion, runningVersion);
   const displayedEntries: readonly ChangelogEntry[] = manualOpen && unreadChangelog.length === 0
@@ -40,9 +40,9 @@ export function WhatsNew(): JSX.Element | null {
 
   const onDismiss = () => {
     setClosed(true);
-    setWhatsNewOpen(false);
+    controller.setWhatsNewOpen(false);
     if (runningVersion) {
-      setPrefs({ lastSeenVersion: runningVersion });
+      controller.setPrefs({ lastSeenVersion: runningVersion });
     }
   };
 
