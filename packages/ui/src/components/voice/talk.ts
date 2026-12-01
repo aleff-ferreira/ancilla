@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useController } from "../../app/context.js";
-import { callIsLive, closeCall, readVoiceStatus, startCall, useCallSession } from "./call.js";
+import { closeCall, readVoiceStatus, startCall, useCallLive } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
 import { warmVoice } from "./warm.js";
 
@@ -60,9 +60,8 @@ export function forgetVoiceStatus(): void {
 /** The click on "Talk": starts a call, or takes the person to where the voice is installed when it is not. `warm` is for the moment before it: a pointer over the button, or the focus on it. */
 export function useTalk(): { talk: () => void; warm: () => void; live: boolean; available: boolean | null } {
   const controller = useController();
-  const session = useCallSession();
+  const live = useCallLive();
   const available = useVoiceAvailable();
-  const live = callIsLive(session);
   const warm = useCallback(() => {
     if (!live) warmVoice(controller, available);
   }, [controller, live, available]);

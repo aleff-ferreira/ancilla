@@ -42,6 +42,11 @@ export function useCallSession(): CallSession | null {
   return useSyncExternalStore(watch, () => active, () => null);
 }
 
+/** Whether the active call can be ended from a launch button. */
+export function useCallLive(): boolean {
+  return useSyncExternalStore(watch, () => callIsLive(active), () => false);
+}
+
 const IDLE_VIEW: CallView | null = null;
 
 /** What the call shows now, kept current as the server speaks. */
@@ -92,7 +97,14 @@ export function startCall(controller: AncillaController, options: TalkOptions = 
     },
   });
   active = session;
-  session.subscribe(() => syncTauriVoiceCallActive(callIsLive(active)));
+  let live = callIsLive(session);
+  session.subscribe(() => {
+    const next = callIsLive(session);
+    if (session === active && next !== live) {
+      live = next;
+      notify();
+    }
+  });
   notify();
   void session.start();
   return session;
