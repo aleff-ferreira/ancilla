@@ -94,13 +94,14 @@ async function route(service: VoiceService, req: AssistantRequest): Promise<Assi
     }
     if (chosen.problem) return { status: 200, body: { ok: false, error: chosen.problem } };
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 15_000);
+    const needsReasoningBudget = chosen.brain.capabilities.local && chosen.brain.id === "openai:ancilla-inkling";
+    const timer = setTimeout(() => abort.abort(), needsReasoningBudget ? 90_000 : 15_000);
     const started = Date.now();
     let text = "";
     let firstMs: number | null = null;
     let error: string | null = null;
     try {
-      for await (const event of chosen.brain.stream({ messages: [{ role: "user", content: "Reply with the single word: ready." }], tools: [], signal: abort.signal, maxTokens: 16, temperature: 0 })) {
+      for await (const event of chosen.brain.stream({ messages: [{ role: "user", content: "Reply with the single word: ready." }], tools: [], signal: abort.signal, maxTokens: needsReasoningBudget ? 192 : 16, temperature: 0 })) {
         if (event.type === "text") {
           if (firstMs === null) firstMs = Date.now() - started;
           text += event.delta;
@@ -116,9 +117,9 @@ async function route(service: VoiceService, req: AssistantRequest): Promise<Assi
     let tools: "native" | "text" | "none" | null = null;
     if (ok && "setToolMode" in chosen.brain) {
       const probeAbort = new AbortController();
-      const probeTimer = setTimeout(() => probeAbort.abort(), 25_000);
+      const probeTimer = setTimeout(() => probeAbort.abort(), needsReasoningBudget ? 60_000 : 25_000);
       try {
-        tools = await probeToolMode(chosen.brain as ToolModeProvider, probeAbort.signal);
+        tools = await probeToolMode(chosen.brain as ToolModeProvider, probeAbort.signal, needsReasoningBudget ? 192 : 64);
       } finally {
         clearTimeout(probeTimer);
       }

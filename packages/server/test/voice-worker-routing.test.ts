@@ -31,8 +31,16 @@ it("interprets English assignments, corrections, dependencies and ambiguous name
   assert.deepEqual(routes("Assign this task to Qwen3.8-27B-NariQ-GGUF: sort the list."), [["n", "sort the list", []]]);
   const otherQwen = account("q", "Local baseline", "Qwen3.8-27B-UD-IQ4_XS", "http://localhost:8089/v1");
   assert.match(String(resolveWorker("Qwen", voiceWorkers([nari, otherQwen]))), /Which Qwen/);
+  const ambiguous = assignmentIntent("Start a background task to sort words using Qwen.", voiceWorkers([ink, nari, otherQwen]));
+  assert.ok(ambiguous && "problem" in ambiguous && /Which Qwen/.test(ambiguous.problem));
   assert.deepEqual(routes("Assign a summary of the minutes to Hosted."), [["h", "a summary of the minutes", []]]);
   assert.deepEqual(routes("Pleas NariQ to list three shapes."), [["n", "list three shapes", []]]);
+  assert.deepEqual(routes("Start a background task to calculate 18 times 4."), [["i", "calculate 18 times 4", []]]);
+  assert.deepEqual(routes("Please run a background job for NariQ to sort three words."), [["n", "sort three words", []]]);
+  assert.deepEqual(routes("Queue a background task to sort three words using NariQ."), [["n", "sort three words", []]]);
+  assert.deepEqual(assignmentIntent("Start a background task to ask Raven to sort the words.", workers), { problem: "I don't have a configured worker named Raven." });
+  assert.equal(assignmentIntent("How do I start a background task to sort words?", workers), null);
+  assert.equal(assignmentIntent("Start a background task to sort three words.", []), null);
   assert.equal(assignmentIntent("What does Nari do?", workers), null);
   assert.equal(assignmentIntent("Ask me to review the answer.", workers), null);
   assert.match(String(resolveWorker("Nari", [...workers, ...voiceWorkers([{ ...nari, id: "other" }])])), /Which/);

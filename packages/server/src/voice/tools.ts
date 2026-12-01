@@ -1,7 +1,7 @@
 import type { AuthorizationHub } from "../assistant/launcher.js";
 import type { AssistantService } from "../assistant/service.js";
 import type { NewTask, Task } from "../assistant/tasks.js";
-import { workerCategory, assignmentIntent, requestsProjectWrite, resolveWorker, assignTaskSteps, type Assignment, type VoiceWorker } from "./worker-routing.js";
+import { automaticTaskWorker, assignmentIntent, requestsProjectWrite, resolveWorker, assignTaskSteps, type Assignment, type VoiceWorker } from "./worker-routing.js";
 import { awaitsApproval, parseTaskSpec, sameWorker, TERMINAL_TASK } from "../assistant/tasks.js";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
@@ -53,14 +53,14 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
   {
     name: "delegate_task",
     description:
-      "Start a task in the background and carry on talking. Use it for work that takes more than a few seconds: reading a codebase, researching, summarising files, checking something. The task can read and research only; it cannot change files. For a change, use propose_change. For a page on the web, use browse.",
+      "Delegate lengthy read-only research or analysis. Use browse for web pages and propose_change for file edits.",
     parameters: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "What the task is to find out or produce, in a sentence or two, complete enough to be understood on its own." },
-        title: { type: "string", description: "A short name for it, a few words." },
-        project: { type: "string", description: "Project name when the user named a specific project." },
-        worker: { type: "string", description: "Configured local worker to handle this task." },
+        goal: { type: "string", description: "Self-contained task." },
+        title: { type: "string", description: "Short title." },
+        project: { type: "string", description: "User-named project." },
+        worker: { type: "string", description: "User-named worker." },
       },
       required: ["goal"],
     },
@@ -68,14 +68,14 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
   {
     name: "propose_change",
     description:
-      "Ask for work that would change files in the project: fix a bug, edit code or a document. Unless pre-authorized by YOLO mode, nothing starts until the user approves it on the screen or call card.",
+      "Propose a project file edit. Wait for user approval unless already authorized.",
     parameters: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "What is to be changed and how, in a sentence or two, complete enough to be understood on its own." },
-        title: { type: "string", description: "A short name for it, a few words." },
-        project: { type: "string", description: "Project name when the user named a specific project." },
-        worker: { type: "string", description: "Configured local worker to handle this task." },
+        goal: { type: "string", description: "Self-contained requested edit." },
+        title: { type: "string", description: "Short title." },
+        project: { type: "string", description: "User-named project." },
+        worker: { type: "string", description: "User-named worker." },
       },
       required: ["goal"],
     },
@@ -83,13 +83,13 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
   {
     name: "browse",
     description:
-      "Look something up on the web, or do a short task on a web page, in the background, in a browser of its own. It reads pages; it cannot sign in, buy, post or download on its own — every site, form, download, or file upload requires the user's approval on the screen, and the user is told when it is done.",
+      "Browse in the background. The browser cannot sign in, buy, post or download without approval. Ask on screen for sites, forms and file transfers.",
     parameters: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "What to find out or do on the web, complete enough to be understood on its own." },
-        url: { type: "string", description: "A page to start from, if the user named one." },
-        title: { type: "string", description: "A short name for it, a few words." },
+        goal: { type: "string", description: "Self-contained web task." },
+        url: { type: "string", description: "User-supplied starting page." },
+        title: { type: "string", description: "Short title." },
       },
       required: ["goal"],
     },
@@ -97,13 +97,13 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
   {
     name: "use_connector",
     description:
-      "Look something up in one of the user's connected accounts (such as GitHub, Brevo or Supabase), in the background. It can only read: it cannot change, send or post anything. The user is told when it is done.",
+      "Look up information in a connected account. Read-only.",
     parameters: {
       type: "object",
       properties: {
         connector: { type: "string", description: "Which connected account." },
-        goal: { type: "string", description: "What to find out, complete enough to be understood on its own." },
-        title: { type: "string", description: "A short name for it, a few words." },
+        goal: { type: "string", description: "Self-contained query." },
+        title: { type: "string", description: "Short title." },
       },
       required: ["connector", "goal"],
     },
@@ -253,13 +253,10 @@ export class VoiceTools {
     const workers = this.deps.workers?.() ?? [];
     if (!assigned.length && workers.length && (call.name === "delegate_task" || call.name === "propose_change")) {
       const name = str(args["worker"], 160);
-      const category = workerCategory(str(args["goal"], 2000));
-      const preferred = category ? workers.filter((w) => w.local && w.automaticFor?.includes(category)) : [];
-      const automatic = preferred.length === 1 ? preferred[0] : workers.find((w) => w.local && w.modelId === "ancilla-inkling");
       const named = name ? resolveWorker(name, workers) : null;
       if (typeof named === "string") return { ok: false, text: named };
       if (named && !named.local) return { ok: false, text: "Name the hosted worker directly in your request to assign it." };
-      const selected = automatic;
+      const selected = automaticTaskWorker(str(args["goal"], 2000), workers);
       if (this.deps.workers && !selected) return { ok: false, text: "No local task worker is available. Name a configured worker to assign the task." };
       if (selected) assigned = [{ worker: selected, goal: str(args["goal"], 2000), dependsOn: [] }];
     }

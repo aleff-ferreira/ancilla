@@ -57,6 +57,12 @@ export function workerCategory(goal: string): "code" | "documents" | "tools" | n
   return null;
 }
 
+export function automaticTaskWorker(goal: string, workers: readonly VoiceWorker[]): VoiceWorker | undefined {
+  const category = workerCategory(goal);
+  const preferred = category ? workers.filter(worker => worker.local && worker.automaticFor?.includes(category)) : [];
+  return preferred.length === 1 ? preferred[0] : workers.find(worker => worker.local && worker.modelId === "ancilla-inkling");
+}
+
 export function resolveWorker(name: string, workers: readonly VoiceWorker[]): VoiceWorker | string {
   const key = compact(name.replace(/^(?:the\s+)?(?:model\s+)/i, ""));
   const matches = workers.filter((worker) => worker.aliases.some((alias) => compact(alias) === key));
@@ -88,6 +94,19 @@ function clause(text: string, workers: readonly VoiceWorker[]): { name: string; 
 
 export function assignmentIntent(utterance: string, workers: readonly VoiceWorker[]): AssignmentIntent | null {
   let text = utterance.trim().replace(/^(?:(?:hey\s+)?ancilla[,\s]+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please?\s+)?/i, "").replace(/[.!?]+$/, "");
+  const background = /^(?:start|create|queue|run)\s+(?:a\s+)?(?:new\s+)?background\s+(?:task|job)\s+(to|for)\s+(.+)$/is.exec(text);
+  if (background) {
+    text = background[2]!.trim();
+    if (background[1]!.toLowerCase() === "for") {
+      if (!/^.{1,90}?\s+to\s+\S/is.test(text)) return null;
+      text = "ask " + text;
+    } else {
+      const suffix = /^(.+?)\s+(?:with|using)\s+(?:the\s+)?(model\s+)?([^.!?]{1,90})$/is.exec(text);
+      if (suffix && (suffix[2] || workers.some(w => w.aliases.some(alias => compact(alias) === compact(suffix[3]!))))) {
+        text = "ask " + suffix[3] + " to " + suffix[1];
+      }
+    }
+  }
   const correction = /[,;.!]?\s+(?:actually|I mean|instead)[,\s]+(?:use|ask|have)\s+(.+)$/i.exec(text);
   if (correction) {
     const previous = clause(text.slice(0, correction.index), workers);
@@ -103,7 +122,13 @@ export function assignmentIntent(utterance: string, workers: readonly VoiceWorke
   let previous: number[] = [];
   for (const part of parts) {
     const request = clause(part, workers);
-    if (!request) return parts.length > 1 && assignments.length ? { problem: "Which worker should handle the next step?" } : null;
+    if (!request) {
+      if (background && parts.length === 1) {
+        const worker = automaticTaskWorker(part, workers);
+        if (worker) return { assignments: [{ worker, goal: part.trim(), dependsOn: [] }] };
+      }
+      return parts.length > 1 && assignments.length ? { problem: "Which worker should handle the next step?" } : null;
+    }
     if (/^(?:me|you|them|him|her|someone|the user)$/i.test(request.name)) return null;
     const current: number[] = [];
     for (const name of request.name.split(/\s+and\s+/i)) {

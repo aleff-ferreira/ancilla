@@ -1391,11 +1391,11 @@ export const PING_TOOL: ToolSpec = { name: "ping", description: "Call this tool 
  * Finds out how a model takes tools: built in, through text, or not at all. It asks the way that is known first and then
  * the other, and leaves the working way in place for the calls that follow (and the known way when neither works).
  */
-export async function probeToolMode(brain: ToolModeProvider, signal: AbortSignal): Promise<ToolMode | "none"> {
+export async function probeToolMode(brain: ToolModeProvider, signal: AbortSignal, maxTokens = 64): Promise<ToolMode | "none"> {
   const called = async (): Promise<boolean> => {
     // A system message is there for the text convention to be written into.
     const messages: ChatMessage[] = [{ role: "system", content: "You are being tested." }, { role: "user", content: "Call the ping tool now." }];
-    for await (const event of brain.stream({ messages, tools: [PING_TOOL], signal, maxTokens: 64, temperature: 0 })) {
+    for await (const event of brain.stream({ messages, tools: [PING_TOOL], signal, maxTokens, temperature: 0 })) {
       if (event.type === "tool" && event.call.name === PING_TOOL.name) return true;
       if (event.type === "error") return false;
     }

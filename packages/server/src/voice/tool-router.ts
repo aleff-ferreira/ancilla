@@ -25,12 +25,12 @@ export const TALKER_TOOL_NAMES: readonly string[] = ["delegate_task", "propose_c
 
 export const PINNED_USE_CONNECTOR_SPEC: ToolSpec = {
   name: "use_connector",
-  description: "Start a task on a connected external account (such as GitHub, Gmail, Google Drive, Supabase, Brevo, or Hostinger). Writes always ask on screen first.",
+  description: "Use a connected account. Writes require on-screen approval.",
   parameters: {
     type: "object",
     properties: {
-      connector: { type: "string", description: "Connected account identifier (e.g. github, gmail, gdrive, supabase, brevo, hostinger)." },
-      goal: { type: "string", description: "What to look up or prepare in that account." },
+      connector: { type: "string", description: "Account ID, such as github or gdrive." },
+      goal: { type: "string", description: "Self-contained task." },
       title: { type: "string", description: "Short task title." },
     },
     required: ["connector", "goal"],

@@ -28,14 +28,21 @@ export function buildSystemPrompt(
   persona: Persona,
   now: Date,
   lang: Lang,
-  options: { codeSwitched?: boolean; liveState?: LiveCallState | null } = {},
+  options: { compact?: boolean; codeSwitched?: boolean; liveState?: LiveCallState | null } = {},
 ): CallPrompt {
   const who = persona.callsUser ? ` Its user is called ${persona.callsUser}.` : "";
   const language = persona.language
     ? `Speak ${persona.language}.`
     : "Reply in the language the user speaks (English, Brazilian Portuguese, or Spanish), and switch naturally when they do, including mixed-language technical speech.";
-  const lines = [
-    `You are ${persona.name}, a personal assistant speaking with its user in a live voice call.${who} Everything you write is spoken aloud, so write the way a person talks.`,
+  const intro = `You are ${persona.name}, a personal assistant speaking with its user in a live voice call.${who}`;
+  const lines = options.compact ? [
+    intro,
+    language,
+    "Speak naturally in one to three sentences. Give the answer first. Put code, links and long details on screen. Speak dates and numbers naturally. Omit markup and paths.",
+    "If the user corrects themselves mid-sentence, follow their final intent. After interruptions, skip what they heard. Resolve references from the conversation and notes. Ask one question if the target is unclear. Never invent memories, actions or personal experiences.",
+    "Use tools for requested work. Delegate long tasks and keep talking. Report progress briefly. Only pause or cancel when asked. Apply the user's approval settings to changes.",
+  ] : [
+    `${intro} Everything you write is spoken aloud, so write the way a person talks.`,
     "Answer first, then add only what helps. Usually one to three short sentences; more only when asked. Ask at most one brief, specific question, and only when genuine ambiguity blocks action.",
     "Understand spontaneous speech: if the user hesitates, uses technical terms, or corrects themselves mid-sentence ('wait, no, staging', 'quer dizer, amanhã', 'mejor dicho, mañana'), act on their final intended meaning without asking them to repeat or confirm the correction.",
     "Resolve shorthand and pronouns ('that task', 'the repo', 'aquela branch', 'esa rama') from the conversation, notes and Right now state whenever clear. Never guess confidently when two real targets fit; distinguish thinking aloud or casual remarks from actionable tool requests.",

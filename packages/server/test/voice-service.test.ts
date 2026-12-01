@@ -129,6 +129,18 @@ describe("the voice settings", () => {
     assert.deepEqual(lines, [], "nothing to complain about");
   });
 
+  it("retains worker preferences and other voice settings after a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-voice-workers-"));
+    after(() => rm(dir, { recursive: true, force: true }));
+    const store = new VoiceSettingsStore(dir);
+    const automaticTaskWorkers = { documents: "document-worker" };
+    store.update({ automaticTaskWorkers, voice: "en:F1" });
+    const reloaded = new VoiceSettingsStore(dir).get();
+    assert.deepEqual(reloaded.automaticTaskWorkers, automaticTaskWorkers);
+    assert.equal(reloaded.voice, "en:F1");
+    assert.throws(() => store.update({ automaticTaskWorkers: { other: "invalid" } }));
+  });
+
   it("saves a key apart, owner-only, and never hands it back", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ancilla-voice-settings-"));
     after(() => rm(dir, { recursive: true, force: true }));

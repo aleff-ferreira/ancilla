@@ -1006,10 +1006,6 @@ export class VoiceService {
     });
 
     const source = input.source ?? "text";
-    let priorHistory = store.history(input.conversationId, 40);
-    if (existingUserRow && priorHistory.length > 0 && priorHistory[priorHistory.length - 1]?.role === "user") {
-      priorHistory = priorHistory.slice(0, -1);
-    }
     const turn = existingUserRow ? Number(existingUserRow.turn) : store.maxTurn(input.conversationId) + 1;
 
     let approvalOutcomeNote: string | null = null;
@@ -1022,64 +1018,70 @@ export class VoiceService {
       }
     }
 
-    const context = await host.context(cleanText, source);
-    const detected = guessLanguage(cleanText);
-    const replyLang = detected === "unknown" ? "en" : detected;
-    const prompt = buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
-      codeSwitched: hasCodeSwitch(cleanText),
-      liveState: host.liveState(),
-    });
-    const fullContext = [approvalOutcomeNote, context, prompt.context]
-      .filter((part): part is string => Boolean(part && part.trim() !== ""))
-      .join("\n\n");
-
-    const base: ChatMessage[] = [
-      { role: "system", content: prompt.system },
-      ...priorHistory,
-      { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${cleanText}` : cleanText, rawUserText: cleanText },
-    ];
-    const tools = selectToolsForTurn(cleanText, host.tools(), [], { talker: isTalkerBrain(chosen.brain.capabilities) });
-    const rounds: ChatMessage[] = [];
-    const toolsRan: string[] = [];
-    const abort = new AbortController();
     const assignment = await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
-    if (assignment?.tool) toolsRan.push(assignment.tool);
+    const toolsRan: string[] = assignment?.tool ? [assignment.tool] : [];
     let fullReply = assignment?.text ?? "";
     let failed = false;
-
-    for (let round = 1; !assignment && round <= 6; round += 1) {
-      const calls: ToolCall[] = [];
-      let roundText = "";
-      for await (const event of chosen.brain.stream({
-        messages: [...base, ...rounds],
-        tools: round > 5 ? [] : tools,
-        signal: abort.signal,
-      })) {
-        if (event.type === "text") {
-          roundText += event.delta;
-        } else if (event.type === "tool") {
-          calls.push(event.call);
-        } else if (event.type === "error") {
-          failed = true;
-          if (!roundText && !fullReply) roundText = event.message;
-        }
+    if (!assignment) {
+      let priorHistory = store.history(input.conversationId, 40);
+      if (existingUserRow && priorHistory.length > 0 && priorHistory[priorHistory.length - 1]?.role === "user") {
+        priorHistory = priorHistory.slice(0, -1);
       }
-      fullReply += roundText;
-      if (failed || calls.length === 0) break;
-      rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
-      for (const call of calls) {
-        const result = await host.runTool(call, { turn, signal: abort.signal });
-        toolsRan.push(call.name);
-        if (result.narration && !fullReply.trim()) {
-          fullReply += `${result.narration} `;
+      const talker = isTalkerBrain(chosen.brain.capabilities);
+      const context = await host.context(cleanText, source);
+      const detected = guessLanguage(cleanText);
+      const replyLang = detected === "unknown" ? "en" : detected;
+      const prompt = buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
+        compact: talker,
+        codeSwitched: hasCodeSwitch(cleanText),
+        liveState: host.liveState(),
+      });
+      const fullContext = [approvalOutcomeNote, context, prompt.context]
+        .filter((part): part is string => Boolean(part && part.trim() !== ""))
+        .join("\n\n");
+
+      const base: ChatMessage[] = [
+        { role: "system", content: prompt.system },
+        ...priorHistory,
+        { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${cleanText}` : cleanText, rawUserText: cleanText },
+      ];
+      const tools = selectToolsForTurn(cleanText, host.tools(), [], { talker });
+      const rounds: ChatMessage[] = [];
+      const abort = new AbortController();
+      for (let round = 1; round <= 6; round += 1) {
+        const calls: ToolCall[] = [];
+        let roundText = "";
+        for await (const event of chosen.brain.stream({
+          messages: [...base, ...rounds],
+          tools: round > 5 ? [] : tools,
+          signal: abort.signal,
+        })) {
+          if (event.type === "text") {
+            roundText += event.delta;
+          } else if (event.type === "tool") {
+            calls.push(event.call);
+          } else if (event.type === "error") {
+            failed = true;
+            if (!roundText && !fullReply) roundText = event.message;
+          }
         }
-        rounds.push({
-          role: "tool",
-          toolCallId: call.id,
-          name: call.name,
-          content: result.text,
-          ...(result.narration ? { spokenNarration: result.narration } : {}),
-        });
+        fullReply += roundText;
+        if (failed || calls.length === 0) break;
+        rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
+        for (const call of calls) {
+          const result = await host.runTool(call, { turn, signal: abort.signal });
+          toolsRan.push(call.name);
+          if (result.narration && !fullReply.trim()) {
+            fullReply += `${result.narration} `;
+          }
+          rounds.push({
+            role: "tool",
+            toolCallId: call.id,
+            name: call.name,
+            content: result.text,
+            ...(result.narration ? { spokenNarration: result.narration } : {}),
+          });
+        }
       }
     }
 

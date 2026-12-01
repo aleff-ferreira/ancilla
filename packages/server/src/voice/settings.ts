@@ -197,7 +197,7 @@ function parseSpeech(value: unknown): SpeechSetting {
 /** Reads settings from untrusted text (a file, or a patch from the page): a field that is not valid is an error, one that is missing keeps its value. */
 export function applySettingsPatch(current: VoiceSettings, raw: unknown): VoiceSettings {
   if (!isObject(raw)) throw new ValidationError("settings", "settings must be an object");
-  const known = ["mode", "voice", "speed", "refine", "ttsSteps", "brain", "speech", "proactive", "interruptPilot", "keepDays", "runtimeDir", "modelsDir", "defaultProject", "apiKey", "speechKey"];
+  const known = ["mode", "voice", "speed", "refine", "ttsSteps", "brain", "speech", "proactive", "interruptPilot", "keepDays", "runtimeDir", "modelsDir", "defaultProject", "automaticTaskWorkers", "apiKey", "speechKey"];
   for (const key of Object.keys(raw)) if (!known.includes(key)) throw new ValidationError(key, `unknown setting ${key}`);
   const next: VoiceSettings = { ...current };
   if ("mode" in raw) {

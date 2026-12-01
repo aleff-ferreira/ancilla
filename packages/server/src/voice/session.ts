@@ -1591,15 +1591,15 @@ export class VoiceSession {
           }
         }
       }
-      if (prewarmedContext) {
-        await prewarmedContext.catch(() => null);
-        if (reply.aborted) return;
-      }
       const assignment = await host.assignNamed?.(text, reply.turn);
       if (reply.aborted) return;
       if (assignment) {
         if (assignment.tool) reply.completedTools.push(assignment.tool);
         return await this.sayWithoutModel(reply, text, assignment.text, null);
+      }
+      if (prewarmedContext) {
+        await prewarmedContext.catch(() => null);
+        if (reply.aborted) return;
       }
       const context = await host.context(text, source);
       if (reply.aborted) return;
@@ -1618,6 +1618,7 @@ export class VoiceSession {
           : null;
       // What moves (the time, the live state) goes in front of the person's words, so that the system text is the same on every turn.
       const prompt = buildSystemPrompt(host.persona(), new Date(scheduler.now()), this.replyLang(), {
+        compact: talker,
         codeSwitched: hasCodeSwitch(text),
         liveState: host.liveState?.() ?? null,
       });

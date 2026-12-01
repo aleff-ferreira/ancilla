@@ -33,6 +33,9 @@ export const LOCAL_CANDIDATES: readonly Candidate[] = [
   { id: "ollama", label: "Ollama", port: 11434, tags: true },
   { id: "lmstudio", label: "LM Studio", port: 1234 },
   { id: "llamacpp", label: "llama.cpp", port: 8080 },
+  { id: "ancilla-inkling", label: "Inkling", port: 8082 },
+  { id: "ancilla-nariq", label: "NariQ", port: 8083 },
+  { id: "ancilla-conversation", label: "Local conversation", port: 8084 },
   { id: "vllm", label: "vLLM", port: 8000 },
   { id: "jan", label: "Jan", port: 1337 },
 ];

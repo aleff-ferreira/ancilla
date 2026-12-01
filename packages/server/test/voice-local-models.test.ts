@@ -25,6 +25,16 @@ describe("finding the model servers on this computer", () => {
     ]);
   });
 
+  it("finds the conversation server and the two worker endpoints without generating text", async () => {
+    const fetchImpl = fetchFor({
+      "http://127.0.0.1:8082/v1/models": () => json({ data: [{ id: "worker-one" }] }),
+      "http://127.0.0.1:8083/v1/models": () => json({ data: [{ id: "worker-two" }] }),
+      "http://127.0.0.1:8084/v1/models": () => json({ data: [{ id: "talker" }] }),
+    });
+    const servers = await detectLocalServers({ fetchImpl });
+    assert.deepEqual(servers.map(s => s.models[0]?.id), ["worker-one", "worker-two", "talker"]);
+  });
+
   it("reads Ollama's common model list when its own is not there", async () => {
     const fetchImpl = fetchFor({ "http://127.0.0.1:11434/v1/models": () => json({ data: [{ id: "llama3.2" }] }) });
     const servers = await detectLocalServers({ fetchImpl });
