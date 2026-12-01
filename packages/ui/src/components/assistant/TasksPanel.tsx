@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { AssistantProfileView, AssistantScheduleView, AssistantStepView, AssistantSuggestionView, AssistantTaskDetailView, AssistantTaskStatus, AssistantTaskView, AssistantVerifier, AssistantWriteCard } from "../../types.js";
@@ -125,6 +125,8 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
   const projects = useApp((s) => s.projects);
   const lastProject = useApp((s) => s.prefs.lastProject);
   const [goal, setGoal] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const lastSubmit = useRef({ body: "", id: "" });
   const [cwd, setCwd] = useState(lastProject ?? projects[0]?.cwd ?? "");
   const [writes, setWrites] = useState(false);
   const [turns, setTurns] = useState(props.profile.policy.maxTurnsPerTask);
@@ -146,19 +148,27 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
   };
 
   const submit = async () => {
+    if (submitting) return;
+    setSubmitting(true);
     setError(null);
     try {
-      await call("POST", "/tasks", {
+      const body = {
         goal: goal.trim(),
-        cwd,
+        cwd: cwd || null,
+        general: !cwd,
         allowWrites: writes,
         maxTurns: turns,
         maxMinutes: minutes,
         ...(steps.length > 0 ? { steps: steps.map((s) => ({ title: s.title.trim() || goal.trim().slice(0, 100), effect: writes ? "write" : "read", ...(verifier(s) ? { verifier: verifier(s) } : {}) })) } : {}),
-      });
+      };
+      const signature = JSON.stringify(body);
+      if (lastSubmit.current.body !== signature) lastSubmit.current = { body: signature, id: crypto.randomUUID() };
+      await call("POST", "/tasks", { ...body, requestId: lastSubmit.current.id });
       props.onDone();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -170,14 +180,15 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
         value={goal}
         maxLength={2000}
         onChange={(e) => setGoal(e.currentTarget.value)}
-        placeholder="Read the open issues and write docs/TRIAGE.md with the ten most urgent, newest first"
+        placeholder="Ask Inkling to summarize the notes, or ask NariQ to review a function"
         className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
       />
       <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
         <label className="flex items-center gap-2">
           In
           <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
-            {projects.map((p) => (
+            <option value="">General</option>
+            {projects.filter((p) => p.cwd).map((p) => (
               <option key={p.cwd} value={p.cwd}>
                 {p.cwd}
               </option>
@@ -221,7 +232,7 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
             Add a step with a check
           </Button>
         ) : null}
-        <Button size="sm" variant="accent" disabled={goal.trim().length < 3 || !cwd} onClick={() => void submit()}>
+        <Button size="sm" variant="accent" disabled={submitting || goal.trim().length < 3 || (writes && !cwd)} onClick={() => void submit()}>
           Start the task
         </Button>
         <span className="text-xs text-subtle">Without steps it is one turn, finished as &quot;not checked&quot; unless you add a check.</span>
@@ -429,6 +440,7 @@ function TaskDetail(props: { id: string; now: number; changed: () => void; bump:
               <Chip tone={s.status === "done" ? (s.verified ? "ok" : "plain") : s.status === "failed" || s.status === "unknown" ? "danger" : s.status === "running" ? "accent" : "plain"}>{s.status === "done" && s.verified ? "done, checked" : STEP_MARK[s.status]}</Chip>
               {s.effect === "write" ? <Chip title="Can change files, so it is never run twice on a guess">may change files</Chip> : null}
             </div>
+            {s.worker ? <p className="mt-1 text-muted">Assigned to {s.worker.label}{s.worker.modelId && s.worker.modelId !== s.worker.label ? ` (${s.worker.modelId})` : ""}</p> : null}
             {s.verifier ? (
               <p className="mt-1 text-muted">
                 Check:{" "}

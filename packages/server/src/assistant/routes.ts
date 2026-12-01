@@ -1,3 +1,4 @@
+import { assignTaskSteps, assignmentIntent, taskTarget, type VoiceWorker } from "../voice/worker-routing.js";
 import { safeEqual } from "../admission.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import { MAX_AVATAR_BYTES, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES } from "./avatars.js";
@@ -96,6 +97,7 @@ export function isAssistantPath(path: string): boolean {
  * switches it on has no file and no code of it running; looking at the page creates nothing.
  */
 export interface AssistantAccess {
+  workers?: () => readonly VoiceWorker[];
   /** The assistant, opened (and its file created) only when `create` is set. Null when there is none yet or it could not be opened. */
   get(create: boolean): AssistantService | null;
   /** Why it could not be opened, when that is the reason `get` gave nothing. */
@@ -139,7 +141,7 @@ function untouched(req: AssistantRequest, sub: string): AssistantReply {
 const TASK_ACTIONS = /^\/tasks\/([A-Za-z0-9_-]{1,64})\/(pause|resume|cancel|retry|confirm|extend|resolve|approve|site|action)$/;
 
 /** Tasks, what to do next, and schedules: the executive's side of the surface. Null when the path is not one of theirs. */
-async function handleWork(service: AssistantService, sub: string, req: AssistantRequest): Promise<AssistantReply | null> {
+async function handleWork(service: AssistantService, sub: string, req: AssistantRequest, workers?: AssistantAccess["workers"]): Promise<AssistantReply | null> {
   const mine = ["/tasks", "/suggestions", "/schedules", "/browse"].some((p) => sub === p || sub.startsWith(`${p}/`));
   if (!mine) return null;
   const exec = service.executive;
@@ -179,7 +181,29 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
           }),
         }
       : rawBody;
-    const spec = parseTaskSpec(bodyWithPlan, profile, projectKey);
+    const intent = workers && typeof rawBody["goal"] === "string" ? assignmentIntent(rawBody["goal"], workers()) : null;
+    if (intent && "problem" in intent) bad(intent.problem, "goal");
+    const assignments = intent?.assignments ?? [];
+    const general = rawBody["general"] === true && !rawBody["cwd"];
+    if (general && rawBody["allowWrites"]) bad("Choose a project before allowing file changes.", "cwd");
+    const spec = parseTaskSpec(general ? { ...bodyWithPlan, cwd: null } : bodyWithPlan, profile, projectKey, { allowGeneral: general });
+    if (assignments.length > 0) {
+      const labels = [...new Set(assignments.map((a) => a.worker.label))].join(" and ");
+      spec.goal = [...new Set(assignments.map((a) => a.goal))].join("; ");
+      if (rawBody["title"] === undefined) spec.title = `${labels}: ${spec.goal}`.slice(0, 120);
+      if (bodyWithPlan["steps"] !== undefined) {
+        if (assignments.length !== 1) bad("Use one named worker for custom steps, or describe each assignment in the goal.", "steps");
+        const providerSteps = spec.steps.filter((step) => !step.stepKind || step.stepKind === "provider_turn");
+        if (!providerSteps.length) bad("Add a model step for the named worker.", "steps");
+        for (const step of providerSteps) step.worker = taskTarget(assignments[0]!.worker);
+      } else {
+        assignTaskSteps(spec, assignments);
+      }
+    }
+    if (typeof rawBody["requestId"] === "string") {
+      const key = text(rawBody["requestId"], "requestId", 120);
+      if (key) spec.voiceRequestKey = JSON.stringify(["desktop-task", key]);
+    }
     const pronounOnly = /^(?:do\s+it|send\s+it|deploy\s+it|delete\s+(?:them|it|that)|clean\s+it\s+up|push\s+that|update\s+them)\b/i.test(spec.goal);
     const voi =
       rawBody["confirmedTarget"] === true
@@ -613,7 +637,7 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
     if (contextMatch && req.method === "GET") return { status: 200, body: { context: service.lastContext(contextMatch[1] as string) } };
 
     // ---- tasks, what to do next, and schedules
-    const work = await handleWork(service, sub, req);
+    const work = await handleWork(service, sub, req, access.workers);
     if (work) return work;
     return { status: 404, body: { error: "No such assistant route.", kind: "not_found" } };
   } catch (error) {

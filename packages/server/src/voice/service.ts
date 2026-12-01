@@ -73,6 +73,7 @@ export class VoiceUnavailableError extends Error {
 }
 
 export interface VoiceServiceDeps {
+  workers?: () => readonly import("./worker-routing.js").VoiceWorker[];
   /** Optional OS keychain master key for encrypting `voice-secrets.json` at rest (`aes-256-gcm`). */
   masterKey?: Buffer | Uint8Array | null;
   /** The data folder, or ":memory:". */
@@ -677,7 +678,8 @@ export class VoiceService {
       ...(this.deps.workspace ? { workspace: this.deps.workspace } : {}),
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: activeChosen.brain.label, recentSwitch: recentSwitchLabel }),
-      knownModels: () => this.deps.museCatalogModels?.() ?? [],
+      ...(this.deps.workers ? { workers: this.deps.workers } : {}),
+      knownModels: () => [...(this.deps.museCatalogModels?.() ?? []), ...(this.deps.workers?.().map((w) => w.label) ?? [])],
       ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
       log: (line) => this.deps.log(line),
     });
@@ -997,7 +999,8 @@ export class VoiceService {
       ...(this.deps.workspace ? { workspace: this.deps.workspace } : {}),
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: chosen.brain.label, recentSwitch: null }),
-      knownModels: () => this.deps.museCatalogModels?.() ?? [],
+      ...(this.deps.workers ? { workers: this.deps.workers } : {}),
+      knownModels: () => [...(this.deps.museCatalogModels?.() ?? []), ...(this.deps.workers?.().map((w) => w.label) ?? [])],
       ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
       log: (line) => this.deps.log(line),
     });
@@ -1039,10 +1042,12 @@ export class VoiceService {
     const rounds: ChatMessage[] = [];
     const toolsRan: string[] = [];
     const abort = new AbortController();
-    let fullReply = "";
+    const assignment = await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
+    if (assignment?.tool) toolsRan.push(assignment.tool);
+    let fullReply = assignment?.text ?? "";
     let failed = false;
 
-    for (let round = 1; round <= 6; round += 1) {
+    for (let round = 1; !assignment && round <= 6; round += 1) {
       const calls: ToolCall[] = [];
       let roundText = "";
       for await (const event of chosen.brain.stream({

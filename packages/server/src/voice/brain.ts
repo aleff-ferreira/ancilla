@@ -83,6 +83,7 @@ export interface BrainProvider {
 // LM Studio, vLLM and the compatibility layers of the other large providers.
 
 export interface OpenAiOptions {
+  localReasoningEffort?: string | null;
   baseUrl: string;
   model: string;
   apiKey?: string | null;
@@ -287,7 +288,9 @@ export class OpenAiCompatibleProvider implements BrainProvider {
         messages: wireMessages(request.messages),
         stream: true,
         ...(usedStreamOptions ? { stream_options: { include_usage: true } } : {}),
-        ...(useKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+        ...(useKwargs ? { chat_template_kwargs: o.model === "ancilla-inkling"
+          ? { reasoning_effort: o.localReasoningEffort ?? "minimal" }
+          : { enable_thinking: o.model === "ancilla-qwen38-nariq-25" && !!o.localReasoningEffort && !["none", "minimal"].includes(o.localReasoningEffort) } } : {}),
         ...(!omitTemperature ? { temperature: request.temperature ?? o.temperature ?? 0.7 } : {}),
       };
       if (request.maxTokens) {

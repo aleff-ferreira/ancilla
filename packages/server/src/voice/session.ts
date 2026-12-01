@@ -1595,6 +1595,12 @@ export class VoiceSession {
         await prewarmedContext.catch(() => null);
         if (reply.aborted) return;
       }
+      const assignment = await host.assignNamed?.(text, reply.turn);
+      if (reply.aborted) return;
+      if (assignment) {
+        if (assignment.tool) reply.completedTools.push(assignment.tool);
+        return await this.sayWithoutModel(reply, text, assignment.text, null);
+      }
       const context = await host.context(text, source);
       if (reply.aborted) return;
       if (reply.trace && host.wasLastContextCacheHit) {

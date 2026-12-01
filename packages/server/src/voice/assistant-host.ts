@@ -67,6 +67,7 @@ export function noticeOf(task: Task, needsUser: ((sessionId: string) => boolean)
 }
 
 export interface AssistantVoiceHostDeps {
+  workers?: () => readonly import("./worker-routing.js").VoiceWorker[];
   assistant: AssistantService;
   conversations: ConversationStore;
   conversationId: string;
@@ -129,6 +130,7 @@ export class AssistantVoiceHost implements VoiceHost {
     this.workspaceTools = workspace ? new WorkspaceVoiceTools({ ...workspace, currentProject }) : null;
     this.voiceTools = new VoiceTools({
       assistant: deps.assistant,
+      ...(deps.workers ? { workers: deps.workers } : {}),
       project: deps.project,
       ...(this.workspaceTools ? { resolveProject: (name?: string | null) => this.workspaceTools?.resolveProject(name)?.cwd ?? null } : {}),
       ...(deps.isPreAuthorized
@@ -393,6 +395,10 @@ export class AssistantVoiceHost implements VoiceHost {
       ...(this.harnessTools ? this.harnessTools.specs() : []),
       ...(this.workspaceTools ? this.workspaceTools.specs() : []),
     ];
+  }
+
+  assignNamed(text: string, turn: number, requestId?: string): Promise<{ tool?: string; text: string } | null> {
+    return this.voiceTools.assignNamed(text, turn, requestId);
   }
 
   findTask(ref: string): TaskMatch {

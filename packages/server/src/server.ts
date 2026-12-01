@@ -152,6 +152,7 @@ import { handleVoice, isVoicePath } from "./voice/routes.js";
 import type { HarnessMessage, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
 import type { MuseBrainHost } from "./voice/muse-brain.js";
 import { VoiceService } from "./voice/service.js";
+import { voiceWorkers } from "./voice/worker-routing.js";
 import type { WorkspaceProjectRef, WorkspaceVoiceDeps } from "./voice/workspace-tools.js";
 import { handleBrowser, isBrowserPath } from "./browser/routes.js";
 import { BrowserError, BrowserService } from "./browser/service.js";
@@ -1841,6 +1842,7 @@ export class AncillaServer {
   private voiceFor(): VoiceService {
     if (!this.voiceService) {
       this.voiceService = new VoiceService({
+        workers: () => voiceWorkers(this.store.listProviderAccounts(), this.store.listSessionModelSelections(), this.voiceService?.settings.get().automaticTaskWorkers),
         dataDir: this.options.dataDir,
         masterKey: this.masterKey,
         assistant: (create) => this.assistantFor(create),
@@ -2262,7 +2264,8 @@ export class AncillaServer {
         return false;
       }
     };
-    const taskProvider = (cwd: string, account: string | null) => {
+    const taskProvider = (cwd: string, account: string | null, worker?: import("./assistant/tasks.js").TaskWorker | null) => {
+      if (worker) return { providerId: worker.providerId, accountId: worker.accountId, modelId: worker.modelId };
       const profile = this.assistantFor(false)?.store.getProfile().model;
       const defaults = profile?.providerId
         ? { providerId: this.normalizeProviderId(profile.providerId), accountId: profile.accountId }
@@ -2289,10 +2292,23 @@ export class AncillaServer {
     return {
       now: () => Date.now(),
       projectKey: (cwd) => normalizeCwd(cwd),
-      hostAvailable: async (cwd, account) => {
+      hostAvailable: async (cwd, account, worker) => {
         try {
           const norm = normalizeCwd(cwd);
-          const selection = taskProvider(norm, account);
+          const selection = taskProvider(norm, account, worker);
+          if (worker) {
+            await this.validateProviderAccount(worker.providerId, worker.accountId);
+            const record = worker.accountId ? this.store.getProviderAccount(worker.accountId) : null;
+            if (record && (worker.modelId === "ancilla-inkling" || worker.modelId === "ancilla-qwen38-nariq-25")) {
+              const url = new URL(record.apiBaseUrl ?? "");
+              if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return { ok: false, reason: "The local worker needs a loopback endpoint" };
+              url.pathname = url.pathname.replace(/\/+$/, "") + "/models";
+              const reply = await fetch(url, { signal: AbortSignal.timeout(2500), redirect: "error" });
+              if (!reply.ok) return { ok: false, reason: `Its model server returned HTTP ${reply.status}` };
+              const listed = await reply.json() as { data?: { id?: string }[] };
+              if (!listed.data?.some((model) => model.id === worker.modelId)) return { ok: false, reason: "Its model server does not have this model" };
+            }
+          }
           if (norm) await this.hostFor(norm, selection.accountId, selection.providerId);
           else await this.validateProviderAccount(selection.providerId, selection.accountId);
           return { ok: true };
@@ -2300,10 +2316,11 @@ export class AncillaServer {
           return { ok: false, reason: errorInfo(error).message };
         }
       },
-      startSession: async ({ cwd, account, title, modelId }) => {
+      startSession: async ({ cwd, account, title, modelId, worker, allowWrites }) => {
         const norm = normalizeCwd(cwd);
-        const selection = taskProvider(norm, account);
-        const created = await this.startSession(norm, yolo() ? "allowAll" : undefined, modelId ?? selection.modelId ?? undefined, selection.accountId, selection.providerId);
+        const selection = taskProvider(norm, account, worker);
+        const approvalMode = worker?.providerId === "api" && !allowWrites ? "denyUnmatched" : yolo() ? "allowAll" : undefined;
+        const created = await this.startSession(norm, approvalMode, modelId ?? selection.modelId ?? undefined, selection.accountId, selection.providerId);
         const sessionId = String(created["sessionId"]);
         try {
           this.store.updateSession(sessionId, { title, titleSource: "user" });
@@ -2481,6 +2498,7 @@ export class AncillaServer {
   }
 
   private readonly assistantAccess = {
+    workers: () => voiceWorkers(this.store.listProviderAccounts(), this.store.listSessionModelSelections()),
     get: (create: boolean): AssistantService | null => this.assistantFor(create),
     unavailable: (): string | null => this.assistantUnavailable,
   };

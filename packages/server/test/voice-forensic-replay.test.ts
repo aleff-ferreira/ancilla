@@ -467,7 +467,7 @@ describe("voice forensic replay regressions", () => {
     assert.equal(extractCandidates("recuerda que mi puerto es 3000, mejor dicho, 8080", ctx)[0]?.text, "mi puerto es 8080");
 
     // Legacy porter -> unicode61 automatic FTS5 rebuild at latest schema version
-    assert.equal(LATEST_VERSION, 10);
+    assert.ok(LATEST_VERSION >= 10);
     const dir = mkdtempSync(join(tmpdir(), "ancilla-fts-mig-"));
     const dbPath = join(dir, "assistant.db");
     try {

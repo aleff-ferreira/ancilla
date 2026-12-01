@@ -65,6 +65,7 @@ export interface VoiceSettings {
   modelsDir: string | null;
   /** The folder a spoken task is started in, when the call was not opened from a project. */
   defaultProject: string | null;
+  automaticTaskWorkers?: Record<string, string>;
 }
 
 export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
@@ -219,6 +220,15 @@ export function applySettingsPatch(current: VoiceSettings, raw: unknown): VoiceS
   if ("keepDays" in raw) next.keepDays = raw["keepDays"] === null ? null : Math.round(number(raw["keepDays"], "keepDays", 1, 3650, 30));
   if ("runtimeDir" in raw) next.runtimeDir = optionalText(raw["runtimeDir"], "runtimeDir", 500);
   if ("modelsDir" in raw) next.modelsDir = optionalText(raw["modelsDir"], "modelsDir", 500);
+  if ("automaticTaskWorkers" in raw) {
+    const prefs = raw["automaticTaskWorkers"];
+    if (!isObject(prefs)) throw new ValidationError("automaticTaskWorkers", "Expected a map of task categories to local model names.");
+    const entries = Object.entries(prefs);
+    if (entries.some(([key, id]) => !["code", "documents", "tools"].includes(key) || typeof id !== "string" || !id.trim() || id.length > 160)) {
+      throw new ValidationError("automaticTaskWorkers", "Each task category needs a configured local model name.");
+    }
+    next.automaticTaskWorkers = Object.fromEntries(entries) as Record<string, string>;
+  }
   if ("defaultProject" in raw) next.defaultProject = optionalText(raw["defaultProject"], "defaultProject", 500);
   return next;
 }

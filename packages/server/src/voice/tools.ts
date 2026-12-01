@@ -1,7 +1,8 @@
 import type { AuthorizationHub } from "../assistant/launcher.js";
 import type { AssistantService } from "../assistant/service.js";
-import type { Task } from "../assistant/tasks.js";
-import { awaitsApproval, parseTaskSpec, TERMINAL_TASK } from "../assistant/tasks.js";
+import type { NewTask, Task } from "../assistant/tasks.js";
+import { workerCategory, assignmentIntent, requestsProjectWrite, resolveWorker, assignTaskSteps, type Assignment, type VoiceWorker } from "./worker-routing.js";
+import { awaitsApproval, parseTaskSpec, sameWorker, TERMINAL_TASK } from "../assistant/tasks.js";
 import { ConflictError, NotFoundError, ValidationError } from "../assistant/store.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import type { ToolCall, ToolSpec } from "./brain.js";
@@ -28,6 +29,7 @@ export interface VoiceConnectors {
 }
 
 export interface VoiceToolDeps {
+  workers?: () => readonly VoiceWorker[];
   assistant: AssistantService;
   /** The folder a spoken task runs in, or null when none is known. */
   project: () => string | null;
@@ -58,6 +60,7 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
         goal: { type: "string", description: "What the task is to find out or produce, in a sentence or two, complete enough to be understood on its own." },
         title: { type: "string", description: "A short name for it, a few words." },
         project: { type: "string", description: "Project name when the user named a specific project." },
+        worker: { type: "string", description: "Configured local worker to handle this task." },
       },
       required: ["goal"],
     },
@@ -72,6 +75,7 @@ export const VOICE_TOOLS: readonly ToolSpec[] = [
         goal: { type: "string", description: "What is to be changed and how, in a sentence or two, complete enough to be understood on its own." },
         title: { type: "string", description: "A short name for it, a few words." },
         project: { type: "string", description: "Project name when the user named a specific project." },
+        worker: { type: "string", description: "Configured local worker to handle this task." },
       },
       required: ["goal"],
     },
@@ -226,11 +230,39 @@ export class VoiceTools {
     return this.deps.project();
   }
 
-  async run(call: ToolCall, turn = 0): Promise<ToolResult> {
+  async assignNamed(text: string, turn: number, requestId?: string): Promise<{ tool?: string; text: string } | null> {
+    const intent = assignmentIntent(text, this.deps.workers?.() ?? []);
+    if (!intent) return null;
+    if ("problem" in intent) return { text: intent.problem };
+    const assignments = intent.assignments;
+    const tool = assignments.some((assignment) => requestsProjectWrite(assignment.goal)) ? "propose_change" : "delegate_task";
+    const goal = assignments.map((assignment) => assignment.goal).filter((value, index, values) => values.indexOf(value) === index).join("; ");
+    const labels = [...new Set(assignments.map((assignment) => assignment.worker.label))].join(" and ");
+    const key = JSON.stringify([this.deps.conversationId, requestId ?? turn]);
+    const previous = this.deps.assistant.tasks.voiceRequest(key);
+    if (previous) return { tool, text: `The assignment for ${labels} is ${previous.status}.` };
+    const result = await this.run({ id: key, name: tool, arguments: JSON.stringify({ goal, title: `${labels}: ${goal}`.slice(0, 120) }) }, turn, assignments, key);
+    return { ...(result.ok ? { tool } : {}), text: result.ok ? (tool === "propose_change" && !this.deps.isPreAuthorized?.() ? `The change for ${labels} is waiting for your approval.` : `Assigned to ${labels}.`) : result.text };
+  }
+
+  async run(call: ToolCall, turn = 0, assigned: readonly Assignment[] = [], requestKey?: string): Promise<ToolResult> {
     const args = parseArgs(call);
     const { assistant } = this.deps;
     const executive = assistant.executive;
     const lang = this.deps.lang();
+    const workers = this.deps.workers?.() ?? [];
+    if (!assigned.length && workers.length && (call.name === "delegate_task" || call.name === "propose_change")) {
+      const name = str(args["worker"], 160);
+      const category = workerCategory(str(args["goal"], 2000));
+      const preferred = category ? workers.filter((w) => w.local && w.automaticFor?.includes(category)) : [];
+      const automatic = preferred.length === 1 ? preferred[0] : workers.find((w) => w.local && w.modelId === "ancilla-inkling");
+      const named = name ? resolveWorker(name, workers) : null;
+      if (typeof named === "string") return { ok: false, text: named };
+      if (named && !named.local) return { ok: false, text: "Name the hosted worker directly in your request to assign it." };
+      const selected = automatic;
+      if (this.deps.workers && !selected) return { ok: false, text: "No local task worker is available. Name a configured worker to assign the task." };
+      if (selected) assigned = [{ worker: selected, goal: str(args["goal"], 2000), dependsOn: [] }];
+    }
     try {
       switch (call.name) {
         case "delegate_task": {
@@ -238,12 +270,13 @@ export class VoiceTools {
           const goal = str(args["goal"], 2000);
           if (goal === "") return { ok: false, text: "A task needs a goal: say what it is to find out or produce." };
           const cwd = this.resolveCwd(str(args["project"], 120));
-          if (!cwd) return { ok: false, text: "I do not know which project to work in. Ask the user to open a project in Ancilla, or to name one." };
-          const spec = parseTaskSpec({ goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c));
+          if (!cwd && (!assigned.length || str(args["project"], 120))) return { ok: false, text: "Open or name a project for that task." };
+          const spec = parseTaskSpec({ goal, cwd, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c), { allowGeneral: assigned.length > 0 });
+          assignTaskSteps(spec, assigned, requestKey);
           const wantedGoal = normalizeGoal(spec.goal);
           const existing = assistant.tasks
             .list("active", 50)
-            .find((t) => t.origin === "user" && !t.allowWrites && t.cwd === spec.cwd && normalizeGoal(t.goal) === wantedGoal);
+            .find((t) => t.origin === "user" && !t.allowWrites && t.cwd === spec.cwd && normalizeGoal(t.goal) === wantedGoal && !requestKey && sameWorker(assistant.tasks.steps(t.id)[0]?.worker, assigned[0]?.worker));
           if (existing) {
             return {
               ok: true,
@@ -269,10 +302,11 @@ export class VoiceTools {
             ? { ...baseProfile, policy: { ...baseProfile.policy, allowProjectWrites: true } }
             : baseProfile;
           const spec = parseTaskSpec({ goal, cwd, allowWrites: true, ...(str(args["title"], 120) ? { title: str(args["title"], 120) } : {}) }, effectiveProfile, (c) => assistant.projectKey(c));
+          assignTaskSteps(spec, assigned, requestKey);
           const wantedGoal = normalizeGoal(spec.goal);
           const existing = assistant.tasks
             .list("active", 50)
-            .find((t) => t.allowWrites && t.cwd === spec.cwd && normalizeGoal(t.goal) === wantedGoal);
+            .find((t) => t.allowWrites && t.cwd === spec.cwd && normalizeGoal(t.goal) === wantedGoal && !requestKey && sameWorker(assistant.tasks.steps(t.id)[0]?.worker, assigned[0]?.worker));
           if (existing) {
             if (awaitsApproval(existing)) {
               return {

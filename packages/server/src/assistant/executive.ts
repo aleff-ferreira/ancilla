@@ -4,7 +4,7 @@ import { CapabilityGuard, normalizeTaintTags, sanitizeQuarantinedOutput, type Mu
 import type { DagAdapterHandlers } from "./dag.js";
 import { validateDagTopology, validateVerifyCommandSpec } from "./planner.js";
 import { ConflictError, NotFoundError, ValidationError } from "./store.js";
-import { awaitsApproval, stepPrompt, runVerifier, runVerifyExec, TERMINAL_TASK, type FileRead, type NewTask, type Schedule, type Task, type TaskAttempt, type TaskStatus, type TaskStep, type TaskStore } from "./tasks.js";
+import { sameWorker, type TaskWorker, awaitsApproval, stepPrompt, runVerifier, runVerifyExec, TERMINAL_TASK, type FileRead, type NewTask, type Schedule, type Task, type TaskAttempt, type TaskStatus, type TaskStep, type TaskStore } from "./tasks.js";
 import type { AssistantProfile } from "./types.js";
 
 /** What a web task reports about itself while the assistant's browser works on it. */
@@ -77,9 +77,9 @@ export interface ExecutiveHost {
   /** The key a folder is known by in memory scopes. */
   projectKey(cwd: string): string;
   /** Whether a Muse host can be reached for this folder and account now. */
-  hostAvailable(cwd: string, account: string | null): Promise<{ ok: boolean; reason?: string }>;
+  hostAvailable(cwd: string, account: string | null, worker?: TaskWorker | null): Promise<{ ok: boolean; reason?: string }>;
   /** `modelId` is the model the thread starts on; absent leaves it to Muse. */
-  startSession(input: { cwd: string; account: string | null; title: string; modelId?: string | null; allowWrites?: boolean }): Promise<{ sessionId: string }>;
+  startSession(input: { cwd: string; account: string | null; title: string; modelId?: string | null; allowWrites?: boolean; worker?: TaskWorker }): Promise<{ sessionId: string }>;
   /** Puts a thread on a model, doing nothing when it is on it already. Only a call's thread is ever asked to; a task keeps its model. */
   setModel?(sessionId: string, modelId: string): Promise<void>;
   /**
@@ -233,7 +233,10 @@ export class Executive {
     if (!profile.enabled) throw new ConflictError("The assistant is switched off.");
     if (!spec.allowWrites || !this.writesAllowed(profile)) throw new ConflictError("Project writes are off in the assistant's settings, so a change cannot be proposed.");
     const waiting = this.tasks.byStatus(["paused"]).filter(awaitsApproval);
-    const same = waiting.find((t) => t.goal === spec.goal && t.cwd === spec.cwd);
+    const replay = spec.voiceRequestKey ? this.tasks.voiceRequest(spec.voiceRequestKey) : null;
+    if (replay) return replay;
+    const same = !spec.voiceRequestKey && waiting.find((t) => t.goal === spec.goal && t.cwd === spec.cwd &&
+      sameWorker(this.tasks.steps(t.id)[0]?.worker, spec.steps[0]?.worker));
     if (same) return same;
     if (waiting.length >= MAX_PROPOSALS) throw new ConflictError(`${MAX_PROPOSALS} proposals already wait for the user's approval. They need to approve or decline one first.`);
     this.requireRoom();
@@ -748,8 +751,12 @@ export class Executive {
       this.block(task, `The time budget is used up (${task.maxMinutes} minutes). Extend it to continue.`);
       return;
     }
-    const reach = await this.host.hostAvailable(task.cwd, task.account);
+    const reach = await this.host.hostAvailable(task.cwd, task.account, step.worker);
     if (!reach.ok) {
+      if (step.worker) {
+        this.wait(task, `Waiting for ${step.worker.label}: ${reach.reason ?? "worker unavailable"}.`);
+        return;
+      }
       if (step.effect === "read" && this.opts.fallbackRead?.available().ok) {
         const notes = await this.opts.memory({ text: `${task.goal}\n${step.title}`, sessionId: null, project: task.project, account: task.account });
         const current = this.tasks.get(taskId);
@@ -787,15 +794,15 @@ export class Executive {
       this.wait(task, `Muse is not reachable${reach.reason ? `: ${reach.reason}` : ""}. Trying again shortly.`);
       return;
     }
-    let sessionId = task.sessionId;
+    let sessionId = step.worker ? step.workerSessionId : task.sessionId;
     if (!sessionId) {
       try {
-        sessionId = (await this.host.startSession({ cwd: task.cwd, account: task.account, title: `Task: ${task.title}`, allowWrites: task.allowWrites })).sessionId;
+        sessionId = (await this.host.startSession({ cwd: task.cwd, account: task.account, title: `Task: ${task.title}`, allowWrites: task.allowWrites && (!step.worker || step.effect === "write"), ...(step.worker ? { worker: step.worker } : {}) })).sessionId;
       } catch (error) {
         this.wait(task, `Could not open a thread for it: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
-      this.tasks.setSession(taskId, sessionId);
+      this.tasks.setSession(taskId, sessionId, step.worker ? step.id : undefined);
     }
     this.watch(sessionId);
     const notes = await this.opts.memory({ text: `${task.goal}\n${step.title}`, sessionId, project: task.project, account: task.account });
@@ -1075,6 +1082,7 @@ export class Executive {
       this.tasks.finishAttempt(attempt.id, "succeeded", "The turn finished without an error.");
       let nextTask = task;
       if (turnSummary) {
+        if (step.worker) this.tasks.updateStep(step.id, { outputJson: { answer: turnSummary.slice(0, 3_000) } });
         const merged = task.result ? `${task.result}\n\n${turnSummary}` : turnSummary;
         nextTask = this.tasks.setStatus(task.id, task.status, task.reason, { result: merged });
       }

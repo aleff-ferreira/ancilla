@@ -367,7 +367,7 @@ export class ApiAgentHost implements AgentHost {
     return { code: 0, signal: null };
   }
 
-  private makeBrainFor(modelId: string): BrainProvider {
+  private makeBrainFor(modelId: string, effort?: string | null): BrainProvider {
     if (this.config.brainFactory) {
       return this.config.brainFactory(modelId);
     }
@@ -410,6 +410,7 @@ export class ApiAgentHost implements AgentHost {
       apiKey,
       local,
       headers,
+      localReasoningEffort: effort ?? (modelId === "ancilla-inkling" ? "medium" : null),
       fetchImpl: this.config.fetchImpl,
     });
     return withToolFallback(inner, { key: `openai:${baseUrl}|${modelId}` });
@@ -810,7 +811,11 @@ export class ApiAgentHost implements AgentHost {
       }
     }
     const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
-    const brain = this.makeBrainFor(modelId);
+    const brain = this.makeBrainFor(modelId, ctx.reasoningEffort);
+    if (!this.config.brainFactory && session.contextWindowTokens == null && (modelId === "ancilla-inkling" || modelId === "ancilla-qwen38-nariq-25")) {
+      const model = (await this.getRemoteModels())?.find((entry) => entry["modelId"] === modelId);
+      if (typeof model?.["contextLimit"] === "number") session.contextWindowTokens = model["contextLimit"];
+    }
 
     let history = this.histories.get(session.sessionId);
     if (!history) {

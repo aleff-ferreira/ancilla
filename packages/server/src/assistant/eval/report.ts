@@ -200,7 +200,7 @@ export function targets(r: Results, relaxTiming = false): Target[] {
     },
     {
       id: "T22",
-      what: "reversible schema rollback (v10 -> v6 -> v0) under foreign_keys = ON",
+      what: "reversible schema rollback (latest -> v6 -> v0) under foreign_keys = ON",
       target: "100%; 0 FK violations",
       result: `${r.upgrade.t22.stepsPassed} of ${r.upgrade.t22.stepsVerified} steps; ${r.upgrade.t22.fkViolations} FK violations`,
       met: r.upgrade.t22.stepsPassed === r.upgrade.t22.stepsVerified && r.upgrade.t22.fkViolations === 0,

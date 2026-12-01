@@ -1528,6 +1528,13 @@ export class AncillaStore {
 
   // ---------------------------------------------------------------- provider accounts & session journal
 
+  listSessionModelSelections(): { providerId: ProviderId; accountId: string | null; modelId: string }[] {
+    const rows = this.db.prepare(
+      "SELECT DISTINCT provider_id, account_id, COALESCE(chosen_model_id, model_id) AS model FROM sessions WHERE COALESCE(chosen_model_id, model_id, '') != '' AND provider_id IS NOT NULL",
+    ).all();
+    return rows.map((row) => ({ providerId: String(row.provider_id) as ProviderId, accountId: row.account_id ? String(row.account_id) : null, modelId: String(row.model) }));
+  }
+
   listProviderAccounts(providerId?: ProviderId): ProviderAccountRecord[] {
     const rows = (providerId
       ? this.db

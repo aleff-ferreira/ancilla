@@ -1,3 +1,4 @@
+import type { ProviderId } from "@ancilla/daemon";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { validateCheckCommand } from "./brain-step.js";
@@ -39,6 +40,17 @@ export type Verifier =
   | { type: "command"; program: string; args: string[] }
   | { type: "manual" };
 
+export interface TaskWorker {
+  providerId: ProviderId;
+  accountId: string | null;
+  modelId: string | null;
+  label: string;
+}
+
+export function sameWorker(left?: TaskWorker | null, right?: TaskWorker | null): boolean {
+  return left?.providerId === right?.providerId && left?.accountId === right?.accountId && left?.modelId === right?.modelId;
+}
+
 export interface StepSpec {
   title: string;
   prompt?: string | null;
@@ -53,6 +65,8 @@ export interface StepSpec {
 }
 
 export interface TaskStep {
+  worker?: TaskWorker | null;
+  workerSessionId?: string | null;
   id: string;
   taskId: string;
   ord: number;
@@ -136,6 +150,7 @@ export interface TaskDetail {
 }
 
 export interface NewTask {
+  voiceRequestKey?: string;
   title: string;
   goal: string;
   goalId: string | null;
@@ -148,6 +163,7 @@ export interface NewTask {
   origin: TaskOrigin;
   scheduleId: string | null;
   steps: {
+    worker?: TaskWorker;
     title: string;
     prompt: string | null;
     effect: Effect;
@@ -423,6 +439,8 @@ function toStep(r: Row): TaskStep {
     id: String(r.id), taskId: String(r.task_id), ord: n(r.ord), title: String(r.title), prompt: s(r.prompt), effect: r.effect as Effect,
     verifier: r.verifier ? (JSON.parse(String(r.verifier)) as Verifier) : null, status: r.status as StepStatus, evidence: String(r.evidence), verified: n(r.verified) === 1,
     attempts: n(r.attempts), startedAt: nn(r.started_at), finishedAt: nn(r.finished_at),
+    worker: r.worker_target ? JSON.parse(String(r.worker_target)) as TaskWorker : null,
+    workerSessionId: s(r.worker_session_id),
     stepKind: DAG_STEP_KINDS.includes(kindRaw as DagStepKind) ? (kindRaw as DagStepKind) : "provider_turn",
     dependsOn: parseJsonArr<number>(r.depends_on),
     capabilitySpec: parseJsonObj(r.capability_spec),
@@ -467,14 +485,25 @@ export class TaskStore {
     };
   }
 
+  voiceRequest(key: string): Task | null {
+    if (this.store.schema().version < 11) return null;
+    const row = this.store.get("SELECT * FROM tasks WHERE voice_request_key = ?", [key]);
+    return row ? this.toTask(row) : null;
+  }
+
   create(spec: NewTask): Task {
     return this.store.write(() => {
+      if (spec.voiceRequestKey) {
+        const existing = this.voiceRequest(spec.voiceRequestKey);
+        if (existing) return existing;
+      }
       const now = this.now();
       const taskId = id("t");
       this.store.run(
         "INSERT INTO tasks (id, title, goal, goal_id, status, reason, origin, schedule_id, cwd, project, account, allow_writes, max_turns, max_minutes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [taskId, spec.title, spec.goal, spec.goalId, spec.hold === undefined ? "queued" : "paused", spec.hold ?? "Waiting for its turn", spec.origin, spec.scheduleId, spec.cwd, spec.project, spec.account, spec.allowWrites ? 1 : 0, spec.maxTurns, spec.maxMinutes, now, now],
       );
+      if (spec.voiceRequestKey) this.store.run("UPDATE tasks SET voice_request_key = ? WHERE id = ?", [spec.voiceRequestKey, taskId]);
       const v9 = this.store.schema().version >= 9;
       spec.steps.forEach((step, ord) => {
         const effectiveEffect: Effect =
@@ -500,6 +529,9 @@ export class TaskStore {
           );
         } else {
           this.store.run("INSERT INTO task_steps (id, task_id, ord, title, prompt, effect, verifier, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')", [id("st"), taskId, ord, step.title, step.prompt, effectiveEffect, step.verifier ? JSON.stringify(step.verifier) : null]);
+        }
+        if (step.worker) {
+          this.store.run("UPDATE task_steps SET worker_target = ? WHERE task_id = ? AND ord = ?", [JSON.stringify(step.worker), taskId, ord]);
         }
       });
       this.event(taskId, "created", null, `${spec.origin}: ${spec.steps.length} step${spec.steps.length === 1 ? "" : "s"}`);
@@ -698,8 +730,11 @@ export class TaskStore {
     });
   }
 
-  setSession(taskId: string, sessionId: string): void {
-    this.store.write(() => this.store.run("UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ?", [sessionId, this.now(), taskId]));
+  setSession(taskId: string, sessionId: string, workerStepId?: string): void {
+    this.store.write(() => {
+      this.store.run("UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ?", [sessionId, this.now(), taskId]);
+      if (workerStepId) this.store.run("UPDATE task_steps SET worker_session_id = ? WHERE id = ? AND task_id = ?", [sessionId, workerStepId, taskId]);
+    });
   }
 
   /** A turn that Muse never took was not spent. */
@@ -867,7 +902,7 @@ export class TaskStore {
 // ---------------------------------------------------------------------------------------------------- the prompt
 
 /** What a step says to Muse: the task, where it is, what it may do, and what to report. The memory block goes in front of it. */
-export function stepPrompt(task: Pick<Task, "title" | "goal" | "allowWrites">, step: Pick<TaskStep, "title" | "prompt">, index: number, total: number): string {
+export function stepPrompt(task: Pick<Task, "title" | "goal" | "allowWrites">, step: Pick<TaskStep, "title" | "prompt"> & Partial<Pick<TaskStep, "worker" | "effect">>, index: number, total: number): string {
   const lines = [
     "This is one step of a task the user approved in Ancilla's assistant. Work inside the project folder.",
     `Task: ${task.title}`,
@@ -877,10 +912,12 @@ export function stepPrompt(task: Pick<Task, "title" | "goal" | "allowWrites">, s
   if (step.prompt) lines.push("", step.prompt);
   lines.push(
     "",
-    task.allowWrites
+    task.allowWrites && (!step.worker || step.effect === "write")
       ? "You may change files in the project if the step needs it. Say which files you changed or created."
       : "Do not change anything: do not edit files and do not run commands that change state. Read, analyse and report.",
-    "Finish with a short account of what you did and what you found, and name any file you created, so it can be checked.",
+    step.worker && step.effect === "read"
+      ? "Return the requested answer directly. Follow the user's response format exactly. Mention file activity only if the user asks about it."
+      : "Finish with a short account of what you did and what you found, and name any file you created, so it can be checked.",
   );
   return lines.join("\n");
 }

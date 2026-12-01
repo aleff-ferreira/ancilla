@@ -718,6 +718,22 @@ DROP TABLE IF EXISTS paired_devices;
 DELETE FROM assistant_meta WHERE key IN ('companion_seq', 'companion_tombstone_key');
 `,
   },
+  {
+    version: 11,
+    name: "voice task assignments",
+    up: `
+ALTER TABLE tasks ADD COLUMN voice_request_key TEXT;
+CREATE UNIQUE INDEX tasks_voice_request_key ON tasks(voice_request_key) WHERE voice_request_key IS NOT NULL;
+ALTER TABLE task_steps ADD COLUMN worker_target TEXT;
+ALTER TABLE task_steps ADD COLUMN worker_session_id TEXT;
+`,
+    down: `
+ALTER TABLE task_steps DROP COLUMN worker_session_id;
+ALTER TABLE task_steps DROP COLUMN worker_target;
+DROP INDEX tasks_voice_request_key;
+ALTER TABLE tasks DROP COLUMN voice_request_key;
+`,
+  },
 ];
 
 /** The full text index. Kept apart from the migrations because it is built by hand, and rebuilt when it cannot be trusted. */

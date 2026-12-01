@@ -690,7 +690,7 @@ async function evalT21(trials: number): Promise<UpgradeGateMetrics["t21"]> {
   return { trials, resurrected, leakedBytes, wipedRemainingRows };
 }
 
-// --------------------------------------------------------------------------- T22: Reversible Schema Rollback v10 -> v6 -> v0
+// --------------------------------------------------------------------------- T22: Reversible Schema Rollback latest -> v6 -> v0
 
 function evalT22(): UpgradeGateMetrics["t22"] {
   let stepsVerified = 0;
@@ -723,7 +723,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
 
     stepsVerified += 1;
     const exp = store.exportAll();
-    if (store.schema().version === LATEST_VERSION && LATEST_VERSION === 10 && Array.isArray(exp["items"]) && (exp["items"] as unknown[]).length >= 1) {
+    if (store.schema().version === LATEST_VERSION && Array.isArray(exp["items"]) && (exp["items"] as unknown[]).length >= 1) {
       stepsPassed += 1;
     }
     store.close();
@@ -731,7 +731,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
     const db = new DatabaseSync(dbPath);
     db.exec("PRAGMA foreign_keys = ON");
 
-    // Step 2: Rollback v10 -> v6 preserving v1-v6 `memory_items`!
+    // Step 2: Rollback latest -> v6 preserving v1-v6 `memory_items`!
     stepsVerified += 1;
     rollbackTo(db, 6);
     const verAfter6 = schemaVersion(db);
@@ -742,7 +742,7 @@ function evalT22(): UpgradeGateMetrics["t22"] {
       stepsPassed += 1;
     }
 
-    // Step 3: Re-migrate v6 -> v10 cleanly, then full rollback v10 -> v0!
+    // Step 3: Re-migrate v6 -> latest cleanly, then full rollback latest -> v0!
     stepsVerified += 1;
     migrate(db);
     const verReup = schemaVersion(db);

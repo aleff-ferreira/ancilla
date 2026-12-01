@@ -1349,6 +1349,7 @@ export type AssistantVerifier =
 
 export interface AssistantStepView {
   id: string;
+  worker?: { label: string; modelId: string | null } | null;
   ord: number;
   title: string;
   prompt: string | null;

@@ -56,6 +56,7 @@ export interface HostEvent {
 }
 
 export interface VoiceHost {
+  assignNamed?(text: string, turn: number, requestId?: string): Promise<{ tool?: string; text: string } | null>;
   persona(): Persona;
   /**
    * The notes that bear on what was just said, as a block to put before it. The memory also reads the message, so that
