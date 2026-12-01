@@ -72,6 +72,8 @@ export function resolveWorker(name: string, workers: readonly VoiceWorker[]): Vo
 }
 
 function clause(text: string, workers: readonly VoiceWorker[]): { name: string; goal: string } | null {
+  // App controls operate the current screen. Their tool and button names are not worker names.
+  if (/^use\s+(?:(?:the|your)\s+)?(?:control[_ ]app\b|(?:call|app)\s+controls?\b|(?:end call|hang up)\s+button\b)/i.test(text)) return null;
   const front = /^(?:ask|tell|use|have|instruct|get)\s+(.{1,90}?)\s+(?:to\s+)(.+)$/i.exec(text);
   if (front) return { name: front[1]!, goal: front[2]! };
   const addressed = /^(.{1,60}?)\s+to\s+(.+)$/i.exec(text);

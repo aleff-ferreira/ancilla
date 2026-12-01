@@ -1,3 +1,4 @@
+import { ASSISTANT_TABS as TABS, type AssistantTab as Tab } from "../../model/wantedTab.js";
 import { useEffect, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
@@ -22,8 +23,6 @@ import { PersonaPanel } from "./PersonaPanel.js";
 import { ProfilePanel } from "./ProfilePanel.js";
 import { Suggestion, TasksPanel } from "./TasksPanel.js";
 
-type Tab = "home" | "memory" | "tasks" | "connectors" | "desktop" | "persona" | "voice" | "settings";
-const TABS: readonly Tab[] = ["home", "memory", "tasks", "connectors", "desktop", "persona", "voice", "settings"];
 
 /**
  * The assistant's home. A first visit is an introduction: a face, a voice, a name, and only then is it switched on. After

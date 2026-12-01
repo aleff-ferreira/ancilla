@@ -1,4 +1,6 @@
 import { useSyncExternalStore } from "react";
+import { operateNamedControl } from "../../model/voice/screenControls.js";
+import { wantAssistantTab } from "../../model/wantedTab.js";
 import type { AncillaController } from "../../model/controller.js";
 import type { AppState } from "../../model/store.js";
 import type { CallView } from "../../model/voice/callState.js";
@@ -80,7 +82,15 @@ export function startCall(controller: AncillaController, options: TalkOptions = 
   if (active && callIsLive(active)) return active;
   const io = browserCallIO(() => controller.voiceSocketUrl());
   const project = options.project !== undefined ? options.project : activeVoiceProject(controller.store?.get());
-  const session = new CallSession(io, { mode: options.mode ?? "hands-free", lang: null, project, ...(options.resume ? { resume: options.resume } : {}) });
+  const session = new CallSession(io, {
+    mode: options.mode ?? "hands-free", lang: null, project,
+    ...(options.resume ? { resume: options.resume } : {}),
+    operateControl: operateNamedControl,
+    openTab(tab) {
+      wantAssistantTab(tab);
+      controller.navigate({ kind: "assistant" });
+    },
+  });
   active = session;
   session.subscribe(() => syncTauriVoiceCallActive(callIsLive(active)));
   notify();

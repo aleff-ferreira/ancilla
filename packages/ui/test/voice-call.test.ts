@@ -11,7 +11,7 @@ import { CAPTURE_FRAME_SAMPLES, CAPTURE_PROCESSOR, CAPTURE_WORKLET_SOURCE } from
 import { PlaybackLedger, WebPlayer, type Player } from "../src/model/voice/player.js";
 import { AUDIO_IN, AUDIO_OUT, decodeAudioOut, encodeMicFrame, parseServerMessage, type ServerMessage } from "../src/model/voice/protocol.js";
 import { micName } from "../src/model/voice/browser.js";
-import { CallSession, type CallIO, type MicHandle, type MicState, type SocketLike } from "../src/model/voice/session.js";
+import { CallSession, type CallIO, type CallOptions, type MicHandle, type MicState, type SocketLike } from "../src/model/voice/session.js";
 
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -304,7 +304,7 @@ function reporting(options: { muted?: boolean; label?: string } = {}) {
   };
 }
 
-function rig(options: { micFails?: Error; url?: string | null; mic?: Partial<MicHandle> } = {}) {
+function rig(options: { micFails?: Error; url?: string | null; mic?: Partial<MicHandle> } & Pick<CallOptions, "openTab" | "operateControl"> = {}) {
   const socket = new FakeSocket();
   const player = new FakePlayer();
   let feed: ((pcm: Int16Array, rms: number) => void) | null = null;
@@ -321,7 +321,7 @@ function rig(options: { micFails?: Error; url?: string | null; mic?: Partial<Mic
     createPlayer: () => player,
     dispose: () => void disposed++,
   };
-  const session = new CallSession(io, { mode: "hands-free", lang: null, project: "/work/atlas" });
+  const session = new CallSession(io, { mode: "hands-free", lang: null, project: "/work/atlas", ...options });
   return { socket, player, mic, session, feed: (pcm: Int16Array, rms = 0.1) => feed?.(pcm, rms), disposed: () => disposed };
 }
 
@@ -682,5 +682,49 @@ describe("a call, from the page", () => {
     assert.equal(idleEvents.at(-1)?.utterance, 2);
     assert.equal(idleEvents.at(-1)?.played, 2400);
     player.close();
+  });
+});
+
+describe("controls from a live assistant call", () => {
+  it("releases capture and playback on the ended message even if the socket close is delayed", async () => {
+    const r = rig();
+    await r.session.start();
+    r.socket.open();
+    r.socket.say(READY);
+    r.socket.say({ type: "ended", reason: "You ended the call." });
+    assert.equal(r.session.view.status, "ended");
+    assert.equal(r.mic.stopped, true);
+    assert.equal(r.player.closed, true);
+    assert.equal(r.socket.closed?.code, 1000);
+    assert.equal(r.disposed(), 1);
+    const frames = r.socket.frames();
+    r.feed(new Int16Array(512));
+    r.socket.say(READY);
+    r.socket.onclose?.({ code: 1006, reason: "" });
+    r.session.end();
+    assert.equal(r.socket.frames(), frames);
+    assert.equal(r.session.view.status, "ended");
+    assert.equal(r.disposed(), 1);
+    assert.equal(r.socket.texts().filter(m => m.type === "end").length, 0);
+  });
+
+  it("acknowledges task navigation and microphone and mode switches after the client applies them", async () => {
+    const tabs: string[] = [];
+    const r = rig({ openTab: tab => tabs.push(tab), operateControl: command => command.kind === "press_control" && command.label === "New task" });
+    await r.session.start();
+    r.socket.open();
+    assert.equal(r.socket.texts()[0]?.appControls, true);
+    r.socket.say(READY);
+    r.socket.say({ type: "app_control", id: 1, action: "open_tasks" });
+    assert.deepEqual(tabs, ["tasks"]);
+    r.socket.say({ type: "app_control", id: 2, action: "mute_microphone" });
+    assert.equal(r.session.view.muted, true);
+    r.socket.say({ type: "app_control", id: 3, action: "push_to_talk" });
+    assert.equal(r.session.view.mode, "push-to-talk");
+    r.socket.say({ type: "app_control", id: 4, action: { kind: "press_control", label: "New task" } });
+    r.socket.say({ type: "app_control", id: 5, action: { kind: "press_control", label: "Absent label" } });
+    assert.deepEqual(r.socket.texts().filter(m => m.type === "app_control_result").map(m => [m.id, m.ok]), [[1,true],[2,true],[3,true],[4,true],[5,false]]);
+    assert.deepEqual(r.socket.texts().find(m => m.type === "mode"), {type:"mode", mode:"push-to-talk"});
+    r.session.end();
   });
 });

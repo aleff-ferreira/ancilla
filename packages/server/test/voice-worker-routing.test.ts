@@ -43,6 +43,8 @@ it("interprets English assignments, corrections, dependencies and ambiguous name
   assert.equal(assignmentIntent("Start a background task to sort three words.", []), null);
   assert.equal(assignmentIntent("What does Nari do?", workers), null);
   assert.equal(assignmentIntent("Ask me to review the answer.", workers), null);
+  assert.equal(assignmentIntent("Use the control_app tool with the end_call action to disconnect us.", workers), null);
+  assert.equal(assignmentIntent("Use your call controls to mute me.", workers), null);
   assert.match(String(resolveWorker("Nari", [...workers, ...voiceWorkers([{ ...nari, id: "other" }])])), /Which/);
   assert.deepEqual(assignmentIntent("Ask Raven to sort the list", []), { problem: "I don't have a configured worker named Raven." });
 });

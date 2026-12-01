@@ -67,6 +67,7 @@ export function noticeOf(task: Task, needsUser: ((sessionId: string) => boolean)
 }
 
 export interface AssistantVoiceHostDeps {
+  liveControls?: { spec: ToolSpec; run(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> };
   workers?: () => readonly import("./worker-routing.js").VoiceWorker[];
   assistant: AssistantService;
   conversations: ConversationStore;
@@ -392,6 +393,7 @@ export class AssistantVoiceHost implements VoiceHost {
   tools(): ToolSpec[] {
     return [
       ...this.voiceTools.specs(),
+      ...(this.deps.liveControls ? [this.deps.liveControls.spec] : []),
       ...(this.harnessTools ? this.harnessTools.specs() : []),
       ...(this.workspaceTools ? this.workspaceTools.specs() : []),
     ];
@@ -406,6 +408,7 @@ export class AssistantVoiceHost implements VoiceHost {
   }
 
   runTool(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> {
+    if (this.deps.liveControls && call.name === this.deps.liveControls.spec.name) return this.deps.liveControls.run(call, context);
     if (this.harnessTools && HARNESS_TOOL_NAMES.has(call.name)) return this.harnessTools.run(call);
     if (this.workspaceTools && WORKSPACE_TOOL_NAMES.has(call.name)) return this.workspaceTools.run(call, context.turn);
     return this.voiceTools.run(call, context.turn);

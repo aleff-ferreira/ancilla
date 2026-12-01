@@ -1,3 +1,4 @@
+import { directLiveAction, discussesControl, namesRequestedControl, parseLiveAction, refersToHangup, type LiveAction } from "./live-controls.js";
 import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -278,6 +279,9 @@ export class VoiceSession {
   private muted = false;
   private micAutoPaused = false;
   private pttDown = false;
+  private screenControls = false;
+  private controlId = 0;
+  private readonly pendingControls = new Map<number, (ok: boolean) => void>();
   private closed = false;
   private started = false;
   private echoCancelled = false;
@@ -414,6 +418,7 @@ export class VoiceSession {
       }
     }
     this.mode = hello.mode;
+    this.screenControls = hello.appControls === true;
     this.echoCancelled = hello.echoCancelled;
     // The pilot needs a page that can pause the voice and a browser that cancels the echo; without either the call is the usual one.
     if (this.cfg.interruptPilot && hello.pause === true && hello.echoCancelled && hello.mode === "hands-free") {
@@ -580,6 +585,21 @@ export class VoiceSession {
           }
         });
         break;
+      case "app_control_result":
+        this.pendingControls.get(message.id)?.(message.ok);
+        break;
+      case "mode":
+        this.enqueue(async () => {
+          if (this.mode === message.mode) return;
+          this.mode = message.mode;
+          this.pttDown = false;
+          this.disposeStream();
+          this.userText = "";
+          this.carry = new Float32Array(0);
+          this.taker = this.newTaker();
+          this.syncExpectAnswer();
+        });
+        break;
       case "resume_mic":
         this.enqueue(async () => {
           if (!this.micAutoPaused) return;
@@ -608,9 +628,50 @@ export class VoiceSession {
     }
   }
 
+  async controlFromModel(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> {
+    const reply = this.reply;
+    const action = parseLiveAction(call.arguments);
+    if (!action || this.closed || !reply?.userText || reply.turn !== context.turn || context.signal.aborted) {
+      return { ok: false, text: "No current user request is available for that control." };
+    }
+    if (discussesControl(reply.userText) || (action === "end_call" && !refersToHangup(reply.userText)) ||
+        (typeof action === "object" && !namesRequestedControl(reply.userText, action))) {
+      return { ok: false, text: "The user has not asked to apply that control now." };
+    }
+    return this.applyLiveAction(action);
+  }
+
+  async applyLiveAction(action: LiveAction): Promise<ToolResult> {
+    if (this.closed) return { ok: false, text: "This call has already ended." };
+    if (action === "end_call") {
+      void this.close("You ended the call.");
+      return { ok: true, text: "The call ended." };
+    }
+    if (action === "stop_speaking") {
+      this.interruptReply("the user asked for silence");
+      this.cancelPendingReply();
+      return { ok: true, text: "Speech stopped." };
+    }
+    if (!this.screenControls) return { ok: false, text: "This client does not support that screen control." };
+    const id = ++this.controlId;
+    const ok = await new Promise<boolean>((resolve) => {
+      const finish = (applied: boolean) => {
+        cancelTimeout();
+        this.pendingControls.delete(id);
+        resolve(applied);
+      };
+      const cancelTimeout = this.deps.scheduler.after(3500, () => finish(false));
+      this.pendingControls.set(id, finish);
+      this.send({ type: "app_control", id, action });
+    });
+    if (ok) return { ok, text: "The app applied the control." };
+    return { ok, text: typeof action === "object" ? "The app could not operate a single available control with that label." : "The app did not confirm the control." };
+  }
+
   async close(reason: string): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const finish of this.pendingControls.values()) finish(false);
     this.cancelTick?.();
     this.unsubscribe?.();
     this.unsubscribeApprovals?.();
@@ -1168,6 +1229,7 @@ export class VoiceSession {
    */
   private holdFor(reason: TurnEndReason, text: string, fragments: number): number {
     if (!this.isSlow() || this.mode !== "hands-free" || this.cfg.slowHoldMs <= 0) return 0;
+    if (directLiveAction(text, this.deps.host.persona().name)) return 0;
     if (reason === "command" || reason === "max-silence" || reason === "max-length") return 0;
     if (isStopIntent(text) || fragments > 4 || text.length > 450) return 0;
     if (this.deps.host.pendingApproval?.()) return 0;
@@ -1315,6 +1377,15 @@ export class VoiceSession {
     this.assistantAskedQuestion = false;
     this.syncExpectAnswer();
 
+    const personaName = this.deps.host.persona().name;
+    const newAction = directLiveAction(text, personaName);
+    const previousFragment = this.held?.text ?? this.pendingMerge?.text;
+    if (newAction && previousFragment && !discussesControl(previousFragment)) {
+      this.held?.cancel?.();
+      this.settleFlight(this.held?.flight ?? null, "superseded-by-control");
+      this.held = null;
+      this.pendingMerge = null;
+    }
     const held = this.held;
     if (held) {
       // Words that were being held for a slow brain, and the person has now said more (or typed): one turn, the earlier words first.
@@ -1358,6 +1429,18 @@ export class VoiceSession {
     if (lang !== "unknown") this.userLang = lang;
     this.send({ type: "user", turn, text: said, source });
     this.deps.host.record({ turn, role: "user", text: said, source, at: this.deps.scheduler.now() });
+
+    const action = said === text && !previousFragment ? newAction : directLiveAction(said, personaName);
+    if (action) {
+      this.history.push({ role: "user", content: said });
+      if (flight) flight.turn = turn;
+      this.settleFlight(flight, "app-control");
+      void this.applyLiveAction(action).then((result) => {
+        if (!result.ok) this.send({ type: "notice", level: "warn", text: result.text });
+      });
+      if (!this.closed && this.agent === "idle") this.send({ type: "state", state: this.muted ? "idle" : "listening" });
+      return;
+    }
 
     if (this.judge && source === "voice" && this.isPureStop(said)) {
       // "Stop" cut a reply off, and that is all it asked: the voice is silent and nothing is answered. Tasks that are running go on.
@@ -1617,8 +1700,10 @@ export class VoiceSession {
           ? `[Tool actions already completed earlier in this turn before the user continued speaking — do not repeat them: ${this.abortedToolNotes.splice(0).join("; ")}]`
           : null;
       // What moves (the time, the live state) goes in front of the person's words, so that the system text is the same on every turn.
+      const availableTools = host.tools();
       const prompt = buildSystemPrompt(host.persona(), new Date(scheduler.now()), this.replyLang(), {
         compact: talker,
+        liveControls: availableTools.some(t => t.name === "control_app"),
         codeSwitched: hasCodeSwitch(text),
         liveState: host.liveState?.() ?? null,
       });
@@ -1631,7 +1716,7 @@ export class VoiceSession {
         { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${text}` : text, rawUserText: text },
       ];
       this.history.push({ role: "user", content: text });
-      const tools = selectToolsForTurn(text, host.tools(), [...this.recentToolNames], { talker });
+      const tools = selectToolsForTurn(text, availableTools, [...this.recentToolNames], { talker });
       const rounds: ChatMessage[] = [...(routed?.rounds ?? [])];
       let round = 0;
       let failed = false;

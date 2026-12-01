@@ -1,3 +1,4 @@
+import { CompanionDeviceStore } from "../src/companion/store.js";
 /**
  * The voice around the call: what is kept of a conversation, the settings and the key that is never sent back, the tools
  * that start and steer tasks, and a whole call over a real WebSocket with the models replaced by doubles. The last group
@@ -253,7 +254,7 @@ describe("what the voice can do with tasks", () => {
 // -----------------------------------------------------------------------------------------------------------------------
 // A call over a real socket
 
-const SENTENCES = { 1: "What time is it", 2: "Remind me to call Marcos tomorrow" };
+const SENTENCES = { 1: "What time is it", 2: "Remind me to call Marcos tomorrow", 3: "Well like to end this call." };
 
 function fakeEngineSet(): SherpaEngineSet {
   const asr = new FakeAsr(SENTENCES, systemScheduler, 0);
@@ -412,6 +413,70 @@ describe("a call over a socket", () => {
     const closed = await client.closed;
     assert.equal(closed.code, 1000);
     assert.equal(rig.voice.status().call.active, false);
+  });
+
+  it("ends the call from a finalized hands-free or push-to-talk request without consulting the model", async () => {
+    let modelCalls = 0;
+    const r = await callRig(() => { modelCalls++; return { text: "Unexpected." }; });
+    for (const mode of ["hands-free", "push-to-talk"]) {
+      const c = await connect(r.url);
+      c.ws.send(hello({ mode }));
+      await c.waitFor(m => m.type === "ready");
+      if (mode === "push-to-talk") c.ws.send(JSON.stringify({ type: "ptt", down: true }));
+      await speak(c, 3, 1200);
+      if (mode === "push-to-talk") c.ws.send(JSON.stringify({ type: "ptt", down: false }));
+      else await quiet(c, 1600);
+      await c.waitFor(m => m.type === "ended");
+      assert.equal((await c.closed).code, 1000);
+      assert.equal(r.voice.status().call.active, false);
+      assert.ok(c.texts.some(m => m.type === "user" && m.source === "voice" && m.text === "Well like to end this call."));
+      assert.equal(c.audio.length, 0);
+    }
+    assert.equal(modelCalls, 0);
+  });
+
+  it("lets a model end its own live call and keeps a quoted or negative request open", async () => {
+    const r = await callRig((messages) => messages.at(-1)?.role === "tool"
+      ? { text: "The call is still open." }
+      : { tool: { name: "control_app", args: { action: "end_call" } } });
+    const c = await connect(r.url);
+    c.ws.send(hello());
+    await c.waitFor(m => m.type === "ready");
+    for (const [index, text] of ["Please do not hang up.", "Are you there?"].entries()) {
+      c.ws.send(JSON.stringify({ type: "text", text }));
+      await c.waitFor(m => m.type === "assistant" && m.turn === index + 1 && m.done);
+      assert.equal(r.voice.status().call.active, true);
+    }
+    c.ws.send(JSON.stringify({ type: "text", text: "I need to get off the line. Take care." }));
+    await c.waitFor(m => m.type === "ended");
+    assert.equal((await c.closed).code, 1000);
+    assert.equal(r.voice.status().call.active, false);
+  });
+
+  it("scopes a connected hang-up to the conversation and the calling device", async () => {
+    const r = await callRig();
+    const devices = new CompanionDeviceStore();
+    const register = (name: string) => devices.registerDevice(r.store, { name, platform: "test" }).device.deviceId;
+    const tablet = register("Tablet"), desktop = register("Desktop"), other = register("Other");
+    const a = await connect(r.url);
+    a.ws.send(hello({ deviceId: tablet, handoff: "coexist" }));
+    await a.waitFor(m => m.type === "ready");
+    const conversationId = r.voice.status().call.conversation!;
+    const b = await connect(r.url);
+    b.ws.send(hello({ resume: conversationId, deviceId: desktop, handoff: "coexist" }));
+    await b.waitFor(m => m.type === "ready");
+    const missing = await r.voice.runConnectedTurn({ conversationId, text: "Hang up.", deviceId: other });
+    assert.match(missing.assistantUtterance?.text ?? "", /no active call/i);
+    const ended = await r.voice.runConnectedTurn({ conversationId, text: "Hang up.", deviceId: desktop });
+    assert.deepEqual(ended.toolsRan, ["control_app"]);
+    await b.waitFor(m => m.type === "ended");
+    assert.equal((await b.closed).code, 1000);
+    a.ws.send(JSON.stringify({ type: "ping", t: 13 }));
+    await a.waitFor(m => m.type === "pong" && m.t === 13);
+    assert.equal(r.voice.status().call.active, true);
+    a.ws.send(JSON.stringify({ type: "text", text: "End the call." }));
+    await a.closed;
+    assert.equal(r.voice.status().call.active, false);
   });
 
   it("keeps General, the configured voice project and an explicitly resumed call distinct", async () => {

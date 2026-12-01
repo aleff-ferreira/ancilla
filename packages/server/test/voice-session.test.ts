@@ -1,3 +1,4 @@
+import { directLiveAction } from "../src/voice/live-controls.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ChatMessage } from "../src/voice/brain.js";
@@ -556,5 +557,26 @@ describe("a slow brain, such as a Muse thread", () => {
     await finished(rig);
     const at = (rig.client.of("user")[0]?.at ?? 0) - stopped;
     assert.ok(at <= 840, `asked after ${at} ms`);
+  });
+});
+
+describe("direct live app controls", () => {
+  it("recognizes a request on this call, including the captured transcription", () => {
+    for (const text of ["Well like to end this call.", "GLaDOS, I'd like to end this call.", "Can you please hang up now?", "Stop the voice call.", "Don't restart it. Just end this call.", "Please disconnect me.", "Would you mind hanging up?", "Press the End call button.", "Let's wrap up our call.", "I'd like to get off the line. Please use your call control to disconnect us.", "Encerre a chamada.", "Cuelga la llamada."]) {
+      assert.equal(directLiveAction(text, "GLaDOS"), "end_call", text);
+    }
+    assert.equal(directLiveAction("End call.", "GLaDOS"), "end_call");
+    assert.equal(directLiveAction("Please open the tasks tab.", "GLaDOS"), "open_tasks");
+    assert.equal(directLiveAction("Mute my microphone.", "GLaDOS"), "mute_microphone");
+    assert.equal(directLiveAction("Stop talking.", "GLaDOS"), "stop_speaking");
+    assert.deepEqual(directLiveAction("Please press the New task button.", "GLaDOS"), { kind: "press_control", label: "New task" });
+    assert.deepEqual(directLiveAction('Set the Task goal field to "Keep Case, please!".', "GLaDOS"), { kind: "set_field", label: "Task goal", value: "Keep Case, please!" });
+    assert.equal(directLiveAction("Set a reminder to call Ana tomorrow.", "GLaDOS"), null);
+  });
+
+  it("leaves a call open for questions, quotations, negations, future actions and unrelated tasks", () => {
+    for (const text of ["Please don't hang up.", "How do I end the call?", "Don't just end the call.", "Repeat: 'end the call'.", "She said, hang up.", "She told me yesterday, hang up.", "Don't ever, hang up.", "If I say goodbye, hang up.", "End the call when I'm done.", "End the call, actually don't.", "Ask Inkling to explain how to end a call.", "Hang up the picture.", "Are you there?", "Goodbye, everyone on the other call."]) {
+      assert.equal(directLiveAction(text, "GLaDOS"), null, text);
+    }
   });
 });

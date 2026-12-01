@@ -1,3 +1,5 @@
+import type { AssistantTab } from "../wantedTab.js";
+
 /**
  * The page's side of the call's wire format. Audio goes as binary frames, everything else as JSON text, over one
  * WebSocket (the server's `voice/protocol.ts` is the other half, and a test holds the two to the same bytes).
@@ -40,12 +42,17 @@ export interface TurnMetrics {
   groundedEntities?: string[] | null;
 }
 
+export type NamedControl = { kind: "press_control"; label: string } | { kind: "set_field"; label: string; value: string };
+export type ScreenAction = "mute_microphone" | "unmute_microphone" | "hands_free" | "push_to_talk" | `open_${AssistantTab}` | NamedControl;
+
 export type ClientMessage =
-  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean }
+  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean; appControls?: boolean }
   | { type: "playback"; utterance: number; samples: number }
   | { type: "interrupt"; utterance: number; samples: number }
   | { type: "text"; text: string }
   | { type: "mute"; on: boolean }
+  | { type: "mode"; mode: CallMode }
+  | { type: "app_control_result"; id: number; ok: boolean }
   | { type: "resume_mic" }
   | { type: "ptt"; down: boolean }
   | { type: "decide"; id: string; allow: boolean }
@@ -75,6 +82,7 @@ export type ServerMessage =
   | { type: "metrics"; metrics: TurnMetrics }
   | { type: "pong"; t: number }
   | { type: "error"; code: string; message: string }
+  | { type: "app_control"; id: number; action: ScreenAction }
   | { type: "ended"; reason: string };
 
 /** One frame of microphone audio (16 kHz, mono) as the bytes to send. */

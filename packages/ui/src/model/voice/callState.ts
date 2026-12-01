@@ -152,6 +152,7 @@ export function reduceServer(view: CallView, message: ServerMessage, now: number
     case "speak_end":
     case "pong":
     case "pause":
+    case "app_control":
     case "resume":
       return view;
     case "duck":
@@ -176,6 +177,7 @@ export function reduceServer(view: CallView, message: ServerMessage, now: number
         status: view.status === "failed" ? "failed" : "ended",
         endedReason: message.reason,
         phase: "idle",
+        talking: false,
         partial: "",
         heard: false,
         approval: null,

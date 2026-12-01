@@ -21,7 +21,7 @@ const PURE_PLEASANTRY_RE =
  * work for `delegate_task`, which hands it to the assistant's own model. `use_connector` is in the list only while an account is
  * connected, because the host offers it only then.
  */
-export const TALKER_TOOL_NAMES: readonly string[] = ["delegate_task", "propose_change", "browse", "use_connector", "list_tasks", "task_status", "cancel_task", "recall"];
+export const TALKER_TOOL_NAMES: readonly string[] = ["delegate_task", "propose_change", "browse", "use_connector", "list_tasks", "task_status", "cancel_task", "recall", "control_app"];
 
 export const PINNED_USE_CONNECTOR_SPEC: ToolSpec = {
   name: "use_connector",

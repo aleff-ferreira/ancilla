@@ -47,7 +47,7 @@ const MANY = ["delegate_task", "propose_change", "browse", "list_tasks", "task_s
 
 describe("the tools of a talker", () => {
   it("are the seven it can choose among (and the connected accounts, while there are any), in the host's order, on every turn", () => {
-    assert.deepEqual([...TALKER_TOOL_NAMES], ["delegate_task", "propose_change", "browse", "use_connector", "list_tasks", "task_status", "cancel_task", "recall"]);
+    assert.deepEqual([...TALKER_TOOL_NAMES], ["delegate_task", "propose_change", "browse", "use_connector", "list_tasks", "task_status", "cancel_task", "recall", "control_app"]);
     const talker = names(selectToolsForTurn("What is the plan for the release?", MANY, [], { talker: true }));
     assert.deepEqual(talker, ["delegate_task", "propose_change", "browse", "list_tasks", "task_status", "cancel_task", "recall"]);
     assert.deepEqual(names(selectToolsForTurn("Hello", MANY, [], { talker: true })), talker, "a greeting does not take them away: a changed tool list is a prompt read again");

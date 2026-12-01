@@ -1,3 +1,6 @@
+export const ASSISTANT_TABS = ["home", "memory", "tasks", "connectors", "desktop", "persona", "voice", "settings"] as const;
+export type AssistantTab = typeof ASSISTANT_TABS[number];
+
 /**
  * "Go to the assistant's Voice tab": the call card, the sidebar and the settings all send a person there, and the tab is
  * the assistant page's own state, so the request is held here until the page takes it. Said again while the page is open,

@@ -160,7 +160,7 @@ describe("a call that opens with a model on this computer", () => {
     assert.match(body["messages"][0].content, /^You are Vesper, a personal assistant speaking with its user in a live voice call\./);
     assert.doesNotMatch(body["messages"][0].content, /local time/, "nothing in it moves");
     const offered = body["tools"].map((t: { function: { name: string } }) => t.function.name);
-    assert.deepEqual(offered, ["delegate_task", "propose_change", "list_tasks", "task_status", "cancel_task", "recall"], "pause and resume are not among them, and there is no browser or account here");
+    assert.deepEqual(offered, ["delegate_task", "propose_change", "list_tasks", "task_status", "cancel_task", "recall", "control_app"], "pause and resume are not among them, and there is no browser or account here");
     assert.ok(offered.length <= 8);
     await sleep(100);
     assert.equal(server.seen.length, 1, "once");

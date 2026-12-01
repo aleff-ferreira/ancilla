@@ -1,3 +1,5 @@
+import type { ScreenAction } from "./live-controls.js";
+
 /**
  * The wire format of a call. Audio travels as binary frames, everything else as JSON text, over one WebSocket.
  *
@@ -25,13 +27,15 @@ export type ClientMessage =
    * Opens the call. `thread` names the conversation to go on from (null: the last one, or a new one); `project` is the folder
    * work started by voice runs in. Either may be left out.
    */
-  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean; deviceId?: string | null; handoff?: CallHandoff }
+  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean; appControls?: boolean; deviceId?: string | null; handoff?: CallHandoff }
   | { type: "playback"; utterance: number; samples: number }
   | { type: "interrupt"; utterance: number; samples: number }
   | { type: "text"; text: string }
   | { type: "mute"; on: boolean }
   | { type: "ptt"; down: boolean }
   | { type: "decide"; id: string; allow: boolean }
+  | { type: "mode"; mode: CallMode }
+  | { type: "app_control_result"; id: number; ok: boolean }
   | { type: "resume_mic" }
   | { type: "end" }
   | { type: "ping"; t: number };
@@ -88,6 +92,7 @@ export type ServerMessage =
   | { type: "metrics"; metrics: TurnMetrics }
   | { type: "pong"; t: number }
   | { type: "error"; code: string; message: string }
+  | { type: "app_control"; id: number; action: ScreenAction }
   | { type: "ended"; reason: string };
 
 const MODES: readonly string[] = ["hands-free", "push-to-talk"];
@@ -135,6 +140,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
         resume,
         thread,
         ...(value["project"] !== undefined ? { project } : {}),
+        ...(value["appControls"] === true ? { appControls: true } : {}),
         ...(value["pause"] === true ? { pause: true } : {}),
         ...(deviceId !== undefined && deviceId !== null ? { deviceId } : {}),
         ...(handoff !== undefined ? { handoff } : {}),
@@ -153,6 +159,12 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case "mute":
       return typeof value["on"] === "boolean" ? { type: "mute", on: value["on"] } : null;
+    case "mode":
+      return value["mode"] === "hands-free" || value["mode"] === "push-to-talk" ? { type: "mode", mode: value["mode"] } : null;
+    case "app_control_result": {
+      const id = uint(value["id"]);
+      return id !== null && typeof value["ok"] === "boolean" ? { type: "app_control_result", id, ok: value["ok"] } : null;
+    }
     case "ptt":
       return typeof value["down"] === "boolean" ? { type: "ptt", down: value["down"] } : null;
     case "decide": {

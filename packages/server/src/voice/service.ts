@@ -1,3 +1,4 @@
+import { controlTool, directLiveAction } from "./live-controls.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -666,6 +667,7 @@ export class VoiceService {
     );
     void activeChosen.brain.warm?.();
     const host = new AssistantVoiceHost({
+      liveControls: { spec: controlTool(hello.appControls === true), run: (call, context) => session.controlFromModel(call, context) },
       assistant,
       conversations: store,
       conversationId: conversation,
@@ -786,7 +788,7 @@ export class VoiceService {
     // The person can hang up from the screen ("end"), which closes the session from inside: the socket and the service follow.
     let opened: ActiveCall | null = null;
     const flightLog = this.flightLog();
-    const session = new VoiceSession({
+    const session: VoiceSession = new VoiceSession({
       engines: set.engines,
       brain: liveBrain,
       host,
@@ -1018,7 +1020,13 @@ export class VoiceService {
       }
     }
 
-    const assignment = await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
+    const action = directLiveAction(cleanText, host.persona().name);
+    const ownCall = action && [...this.calls.values()].find(c => c.deviceId === deviceId && c.conversation === input.conversationId);
+    const control = action && ownCall ? await ownCall.session.applyLiveAction(action)
+      : action === "end_call" ? { ok: false, text: "There is no active call in this conversation on this device." } : null;
+    const assignment = control
+      ? { text: control.text, ...(control.ok ? { tool: "control_app" } : {}) }
+      : await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
     const toolsRan: string[] = assignment?.tool ? [assignment.tool] : [];
     let fullReply = assignment?.text ?? "";
     let failed = false;

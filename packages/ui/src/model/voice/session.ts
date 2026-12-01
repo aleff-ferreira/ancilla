@@ -1,5 +1,6 @@
+import { ASSISTANT_TABS, type AssistantTab } from "../wantedTab.js";
 import { initialCall, reduceServer, withTyped, type CallView } from "./callState.js";
-import { PROTOCOL_VERSION, decodeAudioOut, encodeMicFrame, parseServerMessage, type CallMode, type ClientMessage } from "./protocol.js";
+import { PROTOCOL_VERSION, decodeAudioOut, encodeMicFrame, parseServerMessage, type CallMode, type ClientMessage, type NamedControl, type ScreenAction } from "./protocol.js";
 import type { Player } from "./player.js";
 
 /**
@@ -54,6 +55,8 @@ export interface CallOptions {
   lang: string | null;
   project: string | null;
   resume?: string | null;
+  openTab?: (tab: AssistantTab) => void;
+  operateControl?: (control: NamedControl) => boolean;
 }
 
 const OPEN = 1;
@@ -262,6 +265,7 @@ export class CallSession {
       thread: null,
       project: this.options.project,
       // This page can silence the voice and keep its place; whether anything asks it to is a setting on the server.
+      ...(this.options.openTab ? { appControls: true } : {}),
       ...(this.io.pausable ? { pause: true } : {}),
     });
   }
@@ -300,6 +304,7 @@ export class CallSession {
   }
 
   private onData(data: unknown): void {
+    if (this.closing) return;
     if (typeof data === "string") {
       const message = parseServerMessage(data);
       if (!message) return;
@@ -346,9 +351,19 @@ export class CallSession {
           this.player?.resume?.();
         }
         break;
+      case "app_control": {
+        let ok = false;
+        try {
+          ok = this.applyScreenAction(message.action);
+        } catch {
+          ok = false;
+        }
+        this.sendMessage({ type: "app_control_result", id: message.id, ok });
+        return;
+      }
       case "ended":
-        this.player?.stop();
-        break;
+        this.finish(message.reason, false);
+        return;
       default:
         break;
     }
@@ -373,7 +388,7 @@ export class CallSession {
     const peak = framePeakInt16(pcm, reportedPeak);
     this.micLevel = Math.min(1, rms * 6);
     this.listenForSilence(peak);
-    if (this.state.muted || this.state.micPaused) return;
+    if (this.closing || this.state.muted || this.state.micPaused) return;
     if (this.state.status !== "ready") {
       const copy = pcm.slice();
       const voiced = peak > PRE_READY_VOICE_PEAK;
@@ -406,12 +421,14 @@ export class CallSession {
   }
 
   private onSocketClosed(code: number, reason: string): void {
+    if (this.closing) return;
     if (this.reportTimer) {
       clearInterval(this.reportTimer);
       this.reportTimer = null;
     }
     this.player?.stop();
-    if (this.closing || this.state.status === "ended" || this.state.status === "failed") {
+    if (this.state.status === "ended" || this.state.status === "failed") {
+      this.closing = true;
       this.releaseMachine();
       return;
     }
@@ -428,11 +445,13 @@ export class CallSession {
         return;
       }
     }
+    this.closing = true;
     this.set({ ...this.state, status: this.state.status === "ready" || this.state.status === "connecting" ? "failed" : this.state.status, error: this.state.error ?? (reason || "The connection to Ancilla was lost.") });
     this.releaseMachine();
   }
 
   private releaseMachine(): void {
+    this.micLevel = 0;
     this.clearPreReady();
     this.mic?.stop();
     this.mic = null;
@@ -459,6 +478,27 @@ export class CallSession {
     this.set(withTyped(this.state, trimmed));
   }
 
+  private applyScreenAction(action: ScreenAction): boolean {
+    if (this.state.status !== "ready") return false;
+    if (typeof action === "object") return this.options.operateControl?.(action) === true;
+    switch (action) {
+      case "mute_microphone":
+      case "unmute_microphone":
+        this.setMuted(action === "mute_microphone");
+        return true;
+      case "push_to_talk":
+      case "hands_free":
+        this.setMode(action === "push_to_talk" ? "push-to-talk" : "hands-free");
+        return true;
+      default: {
+        const tab = ASSISTANT_TABS.find(name => action === "open_" + name);
+        if (!tab || !this.options.openTab) return false;
+        this.options.openTab(tab);
+        return true;
+      }
+    }
+  }
+
   setMuted(on: boolean): void {
     if (on === this.state.muted) return;
     if (on) this.clearPreReady();
@@ -476,6 +516,7 @@ export class CallSession {
   setMode(mode: CallMode): void {
     if (mode === this.state.mode) return;
     this.set({ ...this.state, mode, talking: false });
+    this.sendMessage({ type: "mode", mode });
   }
 
   /** Push to talk: the button is down or up. */
@@ -505,15 +546,20 @@ export class CallSession {
   }
 
   end(): void {
+    this.finish("You ended the call.", true);
+  }
+
+  private finish(reason: string, notifyServer: boolean): void {
     if (this.closing) return;
     this.closing = true;
-    this.sendMessage({ type: "end" });
+    if (notifyServer) this.sendMessage({ type: "end" });
     if (this.reportTimer) {
       clearInterval(this.reportTimer);
       this.reportTimer = null;
     }
     this.releaseMachine();
     const socket = this.socket;
+    this.socket = null;
     if (socket) {
       try {
         socket.close(1000, "the person hung up");
@@ -521,6 +567,6 @@ export class CallSession {
         /* already closed */
       }
     }
-    this.set({ ...this.state, status: this.state.status === "failed" ? "failed" : "ended", phase: "idle", heard: false, partial: "", endedReason: this.state.endedReason ?? "You ended the call." });
+    this.set(reduceServer(this.state, { type: "ended", reason }, this.clock()));
   }
 }
