@@ -640,7 +640,7 @@ export class VoiceSession {
   }
 
   requestedControl(text: string, source: "voice" | "text" = "text"): LiveAction | null {
-    const words = text.toLowerCase().trim().replace(/[.!?,]+$/, "");
+    const words = text.toLowerCase().replace(/[,.!?]+/g, " ").replace(/\s+/g, " ").trim();
     const confirming = this.deps.scheduler.now() <= this.confirmHangupUntil;
     this.confirmHangupUntil = -Infinity;
     if (confirming && /^(?:yes(?: please)?|please do|correct|go ahead)$/.test(words)) return "end_call";

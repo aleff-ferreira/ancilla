@@ -574,7 +574,10 @@ describe("direct live app controls", () => {
       const ambiguous = call.session.requestedControl("And the call.", "voice");
       assert.equal(ambiguous, "confirm_hangup");
       await call.session.applyLiveAction(ambiguous!);
-      assert.equal(call.session.requestedControl("No."), "keep_call");
+      assert.equal(call.session.requestedControl("No, thanks.", "voice"), "keep_call");
+      await call.session.applyLiveAction(ambiguous!);
+      assert.equal(call.session.requestedControl("Yes, please.", "voice"), "end_call");
+      assert.equal(call.session.requestedControl("Yes, please.", "voice"), null);
       assert.equal(call.client.of("ended").length, 0);
       await say("Please end this call in ten minutes.");
       assert.match(call.client.of("assistant").at(-1)!.msg.text, /end this call at/);
