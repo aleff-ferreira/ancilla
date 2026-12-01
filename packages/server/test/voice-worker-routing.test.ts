@@ -49,6 +49,21 @@ it("interprets English assignments, corrections, dependencies and ambiguous name
   assert.deepEqual(assignmentIntent("Ask Raven to sort the list", []), { problem: "I don't have a configured worker named Raven." });
 });
 
+it("recognizes the spoken NariQ name in a delegation and preserves exact worker and task names", () => {
+  const request = "Ask Nariku to spell Nariku.";
+  const spoken = assignmentIntent(request, workers, "voice");
+  assert.ok(spoken && "assignments" in spoken);
+  assert.equal(spoken.assignments[0]?.worker.accountId, nari.id);
+  assert.equal(spoken.assignments[0]?.goal, "spell Nariku");
+  assert.deepEqual(assignmentIntent(request, workers, "text"), { problem: "I don't have a configured worker named Nariku." });
+  assert.equal(assignmentIntent("What does Nariku mean?", workers, "voice"), null);
+
+  const exact = account("exact", "Nariku", "another-model", "http://localhost:8099/v1");
+  const named = assignmentIntent(request, voiceWorkers([nari, exact]), "voice");
+  assert.ok(named && "assignments" in named);
+  assert.equal(named.assignments[0]?.worker.accountId, exact.id);
+});
+
 it("pins both steps to different sessions and replays the same spoken request only once", async () => {
   const db = MemoryStore.open(":memory:");
   db.saveProfile({ enabled: true });

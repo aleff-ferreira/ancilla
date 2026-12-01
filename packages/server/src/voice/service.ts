@@ -1044,12 +1044,12 @@ export class VoiceService {
     }
 
     const ownCall = [...this.calls.values()].find(c => !c.ended && c.deviceId === deviceId && c.conversation === input.conversationId);
-    const action = ownCall ? ownCall.session.requestedControl(cleanText) : directLiveAction(cleanText, host.persona().name);
+    const action = ownCall ? ownCall.session.requestedControl(cleanText, source) : directLiveAction(cleanText, host.persona().name);
     const control = action && ownCall ? await ownCall.session.applyLiveAction(action)
       : action ? { ok: false, text: "There is no active call in this conversation on this device." } : null;
     const assignment = control
       ? { text: control.text, ...(control.ok ? { tool: "control_app" } : {}) }
-      : await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
+      : await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined, source);
     const toolsRan: string[] = assignment?.tool ? [assignment.tool] : [];
     let fullReply = assignment?.text ?? "";
     let failed = false;

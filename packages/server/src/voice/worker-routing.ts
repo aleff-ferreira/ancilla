@@ -94,7 +94,11 @@ function clause(text: string, workers: readonly VoiceWorker[]): { name: string; 
   return null;
 }
 
-export function assignmentIntent(utterance: string, workers: readonly VoiceWorker[]): AssignmentIntent | null {
+export function assignmentIntent(utterance: string, workers: readonly VoiceWorker[], source: "voice" | "text" = "text"): AssignmentIntent | null {
+  // An exact configured name takes precedence over a spelling from the English recognizer.
+  if (source === "voice" && /\bnariku\b/i.test(utterance) && !workers.some(w => w.aliases.some(alias => compact(alias) === "nariku"))) {
+    workers = workers.map(w => w.local && w.modelId === "ancilla-qwen38-nariq-25" ? { ...w, aliases: [...w.aliases, "Nariku"] } : w);
+  }
   let text = utterance.trim().replace(/^(?:(?:hey\s+)?ancilla[,\s]+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please?\s+)?/i, "").replace(/[.!?]+$/, "");
   const background = /^(?:start|create|queue|run)\s+(?:a\s+)?(?:new\s+)?background\s+(?:task|job)\s+(to|for)\s+(.+)$/is.exec(text);
   if (background) {

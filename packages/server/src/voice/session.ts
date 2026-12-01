@@ -1731,7 +1731,7 @@ export class VoiceSession {
           }
         }
       }
-      const assignment = await host.assignNamed?.(text, reply.turn);
+      const assignment = await host.assignNamed?.(text, reply.turn, undefined, source);
       if (reply.aborted) return;
       if (assignment) {
         if (assignment.tool) reply.completedTools.push(assignment.tool);

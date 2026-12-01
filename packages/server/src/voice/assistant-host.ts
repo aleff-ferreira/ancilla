@@ -399,8 +399,8 @@ export class AssistantVoiceHost implements VoiceHost {
     ];
   }
 
-  assignNamed(text: string, turn: number, requestId?: string): Promise<{ tool?: string; text: string } | null> {
-    return this.voiceTools.assignNamed(text, turn, requestId);
+  assignNamed(text: string, turn: number, requestId?: string, source: "voice" | "text" = "text"): Promise<{ tool?: string; text: string } | null> {
+    return this.voiceTools.assignNamed(text, turn, requestId, source);
   }
 
   findTask(ref: string): TaskMatch {

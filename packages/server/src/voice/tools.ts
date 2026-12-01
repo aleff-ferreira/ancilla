@@ -230,8 +230,8 @@ export class VoiceTools {
     return this.deps.project();
   }
 
-  async assignNamed(text: string, turn: number, requestId?: string): Promise<{ tool?: string; text: string } | null> {
-    const intent = assignmentIntent(text, this.deps.workers?.() ?? []);
+  async assignNamed(text: string, turn: number, requestId?: string, source: "voice" | "text" = "text"): Promise<{ tool?: string; text: string } | null> {
+    const intent = assignmentIntent(text, this.deps.workers?.() ?? [], source);
     if (!intent) return null;
     if ("problem" in intent) return { text: intent.problem };
     const assignments = intent.assignments;
