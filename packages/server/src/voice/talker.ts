@@ -36,7 +36,7 @@ export function standaloneQuestion(text: string, history: readonly ChatMessage[]
 }
 
 export function standalonePrefix(persona: Pick<Persona, "name" | "language" | "tone">): PromptPrefix {
-  return { system: ["You are " + persona.name + ".", "Answer the question directly and briefly in " + (persona.language || "English") + ". Use plain speech.", persona.tone].filter(Boolean).join(" "), tools: [] };
+  return { system: ["You are " + persona.name + ".", "Answer the question directly and briefly in " + (persona.language || "English") + ". Use plain speech. When asked for only the answer, give just the name or value. For a count, give the numeral alone.", persona.tone].filter(Boolean).join(" "), tools: [] };
 }
 
 /** What every request of the call starts with: the system text and the tools. Both are the same for the whole call. */

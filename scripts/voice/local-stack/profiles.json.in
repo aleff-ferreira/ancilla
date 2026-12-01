@@ -23,11 +23,12 @@
         "--ubatch-size",
         "64",
         "--flash-attn",
-        "on"
+        "on",
+        "--no-warmup"
       ],
       "placements": [
         {
-          "minFreeMiB": 6750,
+          "minFreeMiB": 9000,
           "args": [
             "-ngl",
             "99",
@@ -36,7 +37,7 @@
           ]
         },
         {
-          "minFreeMiB": 6200,
+          "minFreeMiB": 8200,
           "args": [
             "-ngl",
             "99",
@@ -45,7 +46,7 @@
           ]
         },
         {
-          "minFreeMiB": 5500,
+          "minFreeMiB": 7200,
           "args": [
             "-ngl",
             "99",
@@ -54,7 +55,7 @@
           ]
         },
         {
-          "minFreeMiB": 4400,
+          "minFreeMiB": 5200,
           "args": [
             "-ngl",
             "99",
@@ -63,7 +64,7 @@
           ]
         },
         {
-          "minFreeMiB": 3200,
+          "minFreeMiB": 4000,
           "args": [
             "-ngl",
             "99",
@@ -72,7 +73,7 @@
           ]
         },
         {
-          "minFreeMiB": 1900,
+          "minFreeMiB": 2350,
           "args": [
             "-ngl",
             "12",
