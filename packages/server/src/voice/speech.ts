@@ -21,7 +21,7 @@ export interface SpeechDeps {
   /** Called when the first sound of the reply is on its way to the speakers. */
   onFirstAudio: () => void;
   /** Called whenever a queued segment begins sending audio (including after an interim thinking filler drained). */
-  onAudioActive?: () => void;
+  onAudioActive?: (answer: boolean, firstSample: number) => void;
   /** Called when all currently queued audio has finished playing while `finish()` has not yet been called. */
   onQueueDrained?: () => void;
   /** Called with every stretch of audio sent, and where in the reply it begins, for whoever needs to know how loud the voice is. */
@@ -239,7 +239,7 @@ export class SpeechOut {
             samples += piece.length;
             if (!segmentStartedAudio) {
               segmentStartedAudio = true;
-              this.deps.onAudioActive?.();
+              this.deps.onAudioActive?.(trackInLedger, startedAt);
             }
             if (!this.firstSent) {
               this.firstSent = true;

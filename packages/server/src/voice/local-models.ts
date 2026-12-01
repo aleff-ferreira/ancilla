@@ -10,6 +10,8 @@
 export interface LocalModel {
   id: string;
   sizeBytes: number | null;
+  phase?: string;
+  queued?: number;
 }
 
 export interface LocalServer {
@@ -70,7 +72,9 @@ function modelsOf(items: unknown[], idKey: string, sizeKey: string | null): Loca
     const id = record[idKey];
     if (typeof id !== "string" || id === "") return [];
     const size = sizeKey ? record[sizeKey] : null;
-    return [{ id, sizeBytes: typeof size === "number" ? size : null }];
+    const phase = typeof record.phase === "string" && ["unloaded", "queued", "loading", "generating", "resident"].includes(record.phase) ? record.phase : null;
+    return [{ id, sizeBytes: typeof size === "number" ? size : null, ...(phase ? { phase } : {}),
+      ...(Number.isSafeInteger(record.queued) && Number(record.queued) >= 0 ? { queued: Number(record.queued) } : {}) }];
   });
 }
 

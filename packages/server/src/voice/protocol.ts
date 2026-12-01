@@ -59,6 +59,14 @@ export interface TurnMetrics {
   firstTokenMs: number | null;
   firstAudioMs: number | null;
   totalMs: number | null;
+  modelRequestMs?: number;
+  promptEvalMs?: number;
+  modelQueueMs?: number;
+  modelWakeMs?: number;
+  firstFillerAudioMs?: number;
+  firstAnswerAudioMs?: number;
+  firstPlaybackMs?: number;
+  firstAnswerPlaybackMs?: number;
   bargeIn: boolean;
   endpointReason?: string;
   asrRefineMs?: number;

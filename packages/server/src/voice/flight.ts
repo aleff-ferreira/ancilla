@@ -42,6 +42,7 @@ export interface FlightLine {
   };
   /** From the person going quiet to the first sound of the answer. */
   firstAudioMs: number | null;
+  timing?: Record<string, number>;
 }
 
 const MAX_BYTES = 256 * 1024;

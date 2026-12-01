@@ -39,6 +39,7 @@ export type BrainEvent =
   | { type: "text"; delta: string }
   | { type: "tool"; call: ToolCall }
   | { type: "usage"; inputTokens: number; outputTokens: number }
+  | { type: "timing"; promptMs?: number; queueMs?: number; wakeMs?: number }
   | { type: "done"; reason: "stop" | "tool" | "length" }
   /** Something the person should be told that does not stop the answer: shown on the call, the answer goes on. */
   | { type: "notice"; text: string }
@@ -83,6 +84,7 @@ export interface BrainProvider {
 // LM Studio, vLLM and the compatibility layers of the other large providers.
 
 export interface OpenAiOptions {
+  enableThinking?: boolean;
   localReasoningEffort?: string | null;
   baseUrl: string;
   model: string;
@@ -290,7 +292,9 @@ export class OpenAiCompatibleProvider implements BrainProvider {
         ...(usedStreamOptions ? { stream_options: { include_usage: true } } : {}),
         ...(useKwargs ? { chat_template_kwargs: o.model === "ancilla-inkling"
           ? { reasoning_effort: o.localReasoningEffort ?? "minimal" }
-          : { enable_thinking: o.model === "ancilla-qwen38-nariq-25" && !!o.localReasoningEffort && !["none", "minimal"].includes(o.localReasoningEffort) } } : {}),
+          : { enable_thinking: o.model === "ancilla-qwen38-nariq-25"
+              ? !!o.localReasoningEffort && !["none", "minimal"].includes(o.localReasoningEffort)
+              : o.enableThinking ?? false } } : {}),
         ...(!omitTemperature ? { temperature: request.temperature ?? o.temperature ?? 0.7 } : {}),
       };
       if (request.maxTokens) {
@@ -413,11 +417,17 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
-          let json: { choices?: Array<{ delta?: { content?: string | null; tool_calls?: WireToolCall[] }; finish_reason?: string | null }>; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+          let json: { choices?: Array<{ delta?: { content?: string | null; tool_calls?: WireToolCall[] }; finish_reason?: string | null }>; timings?: { prompt_ms?: number; queue_ms?: number; wake_ms?: number }; usage?: { prompt_tokens?: number; completion_tokens?: number } };
           try {
             json = JSON.parse(data);
           } catch {
             continue;
+          }
+          if (json.timings) {
+            const finiteMs = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+            yield { type: "timing", ...(finiteMs(json.timings.prompt_ms) ? { promptMs: json.timings.prompt_ms! } : {}),
+              ...(finiteMs(json.timings.queue_ms) ? { queueMs: json.timings.queue_ms! } : {}),
+              ...(finiteMs(json.timings.wake_ms) ? { wakeMs: json.timings.wake_ms! } : {}) };
           }
           if (json.usage) usage = { inputTokens: json.usage.prompt_tokens ?? 0, outputTokens: json.usage.completion_tokens ?? 0 };
           const choice = json.choices?.[0];

@@ -53,7 +53,7 @@ export function buildSystemPrompt(
     "If the user interrupts you, drop what you were saying and answer the new thing. What they heard of your last reply is what is shown to you: do not repeat what they heard.",
     "Work that takes time goes to the background through your tools; say so in a few words and carry on talking. Multiple background tasks can run at the same time: answering a new question or starting another task never stops already-running tasks, and you only pause or cancel a task when the user asks. Share relevant progress, blockers or finished results concisely.",
   ];
-  if (options.liveControls) lines.push('You control this app. When the user wants to hang up, immediately call control_app with {"action":"end_call"}. For other app controls, call the tool and rely on its result. A spoken promise does not operate the app.');
+  if (options.liveControls) lines.push('You control this app. When the user asks to hang up now, call control_app with {"action":"end_call"}. For other app controls, call the tool and rely on its result. A spoken promise does not operate the app.');
   if (persona.tone) lines.push(`How you sound: ${persona.tone}`);
   const moving = [`The local time is ${now.toLocaleString("en-GB", { weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })}.`];
   if (lang === "pt" && !persona.language) moving.push("The user is speaking Portuguese now.");

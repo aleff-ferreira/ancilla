@@ -1,0 +1,13 @@
+[Unit]
+Description=Ancilla local voice model servers
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/ancilla-voice/local-model-service.py %h/.local/share/ancilla-voice/profiles.json
+Environment=PATH=/usr/lib/wsl/lib:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=18
+
+[Install]
+WantedBy=default.target

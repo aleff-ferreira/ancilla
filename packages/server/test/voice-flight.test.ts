@@ -226,8 +226,9 @@ describe("what a call writes in the flight recorder", () => {
     await finished(rig);
     const only = rig.flights[0] as FlightLine;
     assert.deepEqual(Object.keys(only).sort(), [
-      "at", "brain", "call", "confidence", "endReason", "fate", "firstAudioMs", "fragments", "reread", "rules", "silenceMs", "speechMs", "streamer", "text", "turn", "v",
+      "at", "brain", "call", "confidence", "endReason", "fate", "firstAudioMs", "fragments", "reread", "rules", "silenceMs", "speechMs", "streamer", "text", "timing", "turn", "v",
     ]);
-    assert.ok(JSON.stringify(only).length < 500, `${JSON.stringify(only).length} characters for a turn`);
+    for (const value of Object.values(only.timing ?? {})) assert.ok(typeof value === "number");
+    assert.ok(JSON.stringify(only).length < 850, `${JSON.stringify(only).length} characters for a turn`);
   });
 });

@@ -409,7 +409,7 @@ interface LocalServerView {
   id: string;
   label: string;
   baseUrl: string;
-  models: { id: string; sizeBytes: number | null }[];
+  models: { id: string; sizeBytes: number | null; phase?: string; queued?: number }[];
 }
 
 const TOOL_WORDS = {
@@ -630,7 +630,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
                   ? [<Chip key={s.id}>{s.label}: no model loaded</Chip>]
                   : s.models.slice(0, 8).map((m) => (
                       <Button key={`${s.id}:${m.id}`} size="xs" variant={draft.kind === "openai" && draft.baseUrl === s.baseUrl && draft.model === m.id ? "primary" : "secondary"} onClick={() => void apply({ kind: "openai", baseUrl: s.baseUrl, model: m.id, local: true, apiKeyEnv: "" })}>
-                        {s.label} · {m.id}
+                        {s.label} · {m.id}{m.phase ? " · " + m.phase : ""}{m.queued ? " (" + m.queued + " waiting)" : ""}
                       </Button>
                     )),
               )}

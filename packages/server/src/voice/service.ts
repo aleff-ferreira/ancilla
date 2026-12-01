@@ -24,7 +24,7 @@ import type { ClientMessage, ServerMessage, TurnMetrics } from "./protocol.js";
 import { serialize } from "./protocol.js";
 import { systemScheduler, type Scheduler } from "./scheduler.js";
 import { VoiceSession } from "./session.js";
-import { isTalkerBrain, primeBrain, talkerPrefix } from "./talker.js";
+import { isTalkerBrain, primeBrain, standalonePrefix, standaloneQuestion } from "./talker.js";
 import { guessLanguage, hasCodeSwitch } from "./text.js";
 import { selectToolsForTurn } from "./tool-router.js";
 import { S2sVoiceTransport, type S2sTransportOptions } from "./s2s-transport.js";
@@ -170,6 +170,27 @@ export class VoiceService {
   private engines: VoiceEngineSet | null = null;
   private loading: Promise<VoiceEngineSet> | null = null;
   private stale = false;
+  private brainPrime: { key: string; controller: AbortController; at: number; running: boolean } | null = null;
+
+  private warmConversation(settings: VoiceSettings): void {
+    if (settings.brain.kind !== "openai" || !settings.brain.local || this.closed || this.calls.size) return;
+    const profile = this.deps.assistant(false)?.store.getProfile();
+    if (!profile) return;
+    const persona = { name: profile.name, language: profile.communication.language.trim(), tone: null };
+    const key = JSON.stringify([settings.brain, persona]);
+    const now = this.scheduler.now();
+    if (this.brainPrime?.key === key && now - this.brainPrime.at < 120_000) return;
+    this.brainPrime?.controller.abort();
+    const { brain } = makeBrain(settings, { project: settings.defaultProject, name: persona.name, museSession: null, rememberMuseSession: () => {} }, this.brainDeps());
+    const entry = { key, controller: new AbortController(), at: now, running: true };
+    this.brainPrime = entry;
+    void primeBrain(brain, () => standalonePrefix(persona), AbortSignal.any([entry.controller.signal, AbortSignal.timeout(30000)])).finally(() => { entry.running = false; });
+  }
+
+  private prioritizeTurn(): void {
+    if (this.brainPrime?.running) this.brainPrime.controller.abort();
+  }
+
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly calls = new Map<string, ActiveCall>();
   private attachLock: Promise<void> = Promise.resolve();
@@ -464,6 +485,7 @@ export class VoiceService {
   /** Loads the models ahead of a call, so that the first words are not the slowest. Never throws. */
   async prewarm(): Promise<void> {
     try {
+      this.warmConversation(this.effectiveSettings());
       await this.ensureEngines();
       // A call may never follow: the models are let go after the idle time, as they are after a call.
       if (this.active === null && !this.closed) this.scheduleUnload();
@@ -686,7 +708,7 @@ export class VoiceService {
       log: (line) => this.deps.log(line),
     });
     // A model that keeps what it has read of a prompt reads the start of this call's prompt (the system text and the tools) now, while the person settles in.
-    if (activeChosen.brain.capabilities.prefixCache) void primeBrain(activeChosen.brain, () => talkerPrefix(host));
+    this.warmConversation(activeSettings);
     let pendingHttpSwitchLabel: string | null = null;
     const self = this;
     const liveBrain: BrainProvider = {
@@ -776,6 +798,7 @@ export class VoiceService {
             ),
           };
         }
+        self.prioritizeTurn();
         yield* activeChosen.brain.stream(effectiveRequest);
       },
     };
@@ -1020,10 +1043,10 @@ export class VoiceService {
       }
     }
 
-    const action = directLiveAction(cleanText, host.persona().name);
-    const ownCall = action && [...this.calls.values()].find(c => c.deviceId === deviceId && c.conversation === input.conversationId);
+    const ownCall = [...this.calls.values()].find(c => !c.ended && c.deviceId === deviceId && c.conversation === input.conversationId);
+    const action = ownCall ? ownCall.session.requestedControl(cleanText) : directLiveAction(cleanText, host.persona().name);
     const control = action && ownCall ? await ownCall.session.applyLiveAction(action)
-      : action === "end_call" ? { ok: false, text: "There is no active call in this conversation on this device." } : null;
+      : action ? { ok: false, text: "There is no active call in this conversation on this device." } : null;
     const assignment = control
       ? { text: control.text, ...(control.ok ? { tool: "control_app" } : {}) }
       : await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined);
@@ -1036,10 +1059,11 @@ export class VoiceService {
         priorHistory = priorHistory.slice(0, -1);
       }
       const talker = isTalkerBrain(chosen.brain.capabilities);
-      const context = await host.context(cleanText, source);
+      const standalone = talker && !pending && !approvalOutcomeNote && standaloneQuestion(cleanText, priorHistory);
+      const context = standalone ? null : await host.context(cleanText, source);
       const detected = guessLanguage(cleanText);
       const replyLang = detected === "unknown" ? "en" : detected;
-      const prompt = buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
+      const prompt = standalone ? { ...standalonePrefix(host.persona()), context: "" } : buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
         compact: talker,
         codeSwitched: hasCodeSwitch(cleanText),
         liveState: host.liveState(),
@@ -1050,15 +1074,16 @@ export class VoiceService {
 
       const base: ChatMessage[] = [
         { role: "system", content: prompt.system },
-        ...priorHistory,
+        ...(standalone ? [] : priorHistory),
         { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${cleanText}` : cleanText, rawUserText: cleanText },
       ];
-      const tools = selectToolsForTurn(cleanText, host.tools(), [], { talker });
+      const tools = standalone ? [] : selectToolsForTurn(cleanText, host.tools(), [], { talker });
       const rounds: ChatMessage[] = [];
       const abort = new AbortController();
       for (let round = 1; round <= 6; round += 1) {
         const calls: ToolCall[] = [];
         let roundText = "";
+        this.prioritizeTurn();
         for await (const event of chosen.brain.stream({
           messages: [...base, ...rounds],
           tools: round > 5 ? [] : tools,
@@ -1210,6 +1235,7 @@ export class VoiceService {
   /** Ends all open calls and lets go of the models. */
   async close(): Promise<void> {
     this.closed = true;
+    this.prioritizeTurn();
     this.cancelIdle();
     await Promise.all([...this.calls.values()].map((c) => this.endCall(c, "Ancilla is shutting down")));
     const set = this.engines;

@@ -1,4 +1,4 @@
-import { directLiveAction, discussesControl, namesRequestedControl, parseLiveAction, refersToHangup, type LiveAction } from "./live-controls.js";
+import { CALL_HOTWORDS, deferredHangup, directLiveAction, discussesControl, isCallTimer, namesRequestedControl, parseLiveAction, refersToHangup, timerAnswer, type LiveAction } from "./live-controls.js";
 import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,7 @@ import type { CallMode, ClientMessage, ServerMessage } from "./protocol.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import type { Scheduler } from "./scheduler.js";
 import { SpeechOut } from "./speech.js";
-import { isTalkerBrain, TalkerTurn } from "./talker.js";
+import { isTalkerBrain, standalonePrefix, standaloneQuestion, TalkerTurn } from "./talker.js";
 import { guessLanguage, hasCodeSwitch, isBackchannel, isStopIntent, paceForText, SpeechChunker, wordsOf, type Lang } from "./text.js";
 import { selectToolsForTurn } from "./tool-router.js";
 import { DEFAULT_TURN_CONFIG, TurnTaker, type AgentActivity, type FrameAux, type TurnConfig, type TurnEndReason, type TurnEvent } from "./turn.js";
@@ -280,6 +280,9 @@ export class VoiceSession {
   private micAutoPaused = false;
   private pttDown = false;
   private screenControls = false;
+  private confirmHangupUntil = -Infinity;
+  private askedHangupTime = false;
+  private cancelHangupTimer: (() => void) | null = null;
   private controlId = 0;
   private readonly pendingControls = new Map<number, (ok: boolean) => void>();
   private closed = false;
@@ -532,6 +535,11 @@ export class VoiceSession {
     switch (message.type) {
       case "playback":
         this.playout?.reported(message.utterance, message.samples, this.deps.scheduler.now());
+        if (this.reply?.trace && this.reply.speech.utterance === message.utterance && message.samples > 0 && this.reply.speech.started) {
+          const trace = this.reply.trace;
+          trace.firstPlayback ??= this.deps.scheduler.now();
+          if (trace.firstAnswerSample !== null && Math.min(this.reply.speech.sentSamples, message.samples) > trace.firstAnswerSample) trace.firstAnswerPlayback ??= this.deps.scheduler.now();
+        }
         if (this.reply && this.reply.speech.utterance === message.utterance) this.reply.speech.reportPlayed(message.samples);
         break;
       case "interrupt":
@@ -548,7 +556,10 @@ export class VoiceSession {
             this.interruptReply("typed text");
             this.cancelPendingReply();
           }
-          this.beginUserTurn(trimmed, "text", null);
+          const trace = new TurnTrace(this.turnCounter + 1);
+          trace.speechEnd = trace.turnEnd = this.deps.scheduler.now();
+          trace.endpointReason = "text";
+          this.beginUserTurn(trimmed, "text", trace);
         });
         break;
       case "decide":
@@ -628,13 +639,25 @@ export class VoiceSession {
     }
   }
 
+  requestedControl(text: string, source: "voice" | "text" = "text"): LiveAction | null {
+    const words = text.toLowerCase().trim().replace(/[.!?,]+$/, "");
+    const confirming = this.deps.scheduler.now() <= this.confirmHangupUntil;
+    this.confirmHangupUntil = -Infinity;
+    if (confirming && /^(?:yes(?: please)?|please do|correct|go ahead)$/.test(words)) return "end_call";
+    if (confirming && /^(?:no(?: thanks)?|keep it open|cancel)$/.test(words)) return "keep_call";
+    if (source === "voice" && /^(?:and|i['’]?m) (?:the|this) call$/.test(words)) return "confirm_hangup";
+    const action = (this.askedHangupTime ? timerAnswer(text) : null) ?? directLiveAction(text, this.deps.host.persona().name);
+    this.askedHangupTime = false;
+    return action;
+  }
+
   async controlFromModel(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> {
     const reply = this.reply;
     const action = parseLiveAction(call.arguments);
     if (!action || this.closed || !reply?.userText || reply.turn !== context.turn || context.signal.aborted) {
       return { ok: false, text: "No current user request is available for that control." };
     }
-    if (discussesControl(reply.userText) || (action === "end_call" && !refersToHangup(reply.userText)) ||
+    if (isCallTimer(action) || deferredHangup(reply.userText) || discussesControl(reply.userText) || (action === "end_call" && !refersToHangup(reply.userText)) ||
         (typeof action === "object" && !namesRequestedControl(reply.userText, action))) {
       return { ok: false, text: "The user has not asked to apply that control now." };
     }
@@ -643,6 +666,25 @@ export class VoiceSession {
 
   async applyLiveAction(action: LiveAction): Promise<ToolResult> {
     if (this.closed) return { ok: false, text: "This call has already ended." };
+    if (action === "confirm_hangup") {
+      this.confirmHangupUntil = this.deps.scheduler.now() + 30000;
+      return { ok: true, text: "Did you want me to end this call?" };
+    }
+    if (action === "keep_call") return { ok: true, text: "I’ll keep this call open." };
+    if (isCallTimer(action)) {
+      this.askedHangupTime = action.kind === "clarify_end_time";
+      if (action.kind === "clarify_end_time") return { ok: false, text: "How long from now should I end this call? Give a duration in seconds, minutes, hours, or days." };
+      const previous = this.cancelHangupTimer;
+      if (action.kind === "schedule_end_call") {
+        const due = this.deps.scheduler.now() + action.delayMs;
+        this.cancelHangupTimer = this.deps.scheduler.after(action.delayMs, () => { void this.close("The scheduled call timer ended this call."); });
+        previous?.();
+        return { ok: true, text: "I’ll end this call at " + new Date(due).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "long" }) + "." };
+      }
+      previous?.();
+      this.cancelHangupTimer = null;
+      return previous ? { ok: true, text: "I cancelled the timer. This call will stay open." } : { ok: false, text: "This call has no hang-up timer." };
+    }
     if (action === "end_call") {
       void this.close("You ended the call.");
       return { ok: true, text: "The call ended." };
@@ -671,6 +713,8 @@ export class VoiceSession {
   async close(reason: string): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.cancelHangupTimer?.();
+    this.cancelHangupTimer = null;
     for (const finish of this.pendingControls.values()) finish(false);
     this.cancelTick?.();
     this.unsubscribe?.();
@@ -947,6 +991,7 @@ export class VoiceSession {
             candidate !== "" &&
             !this.pendingMerge &&
             this.speculativeContext?.text !== candidate &&
+            !(isTalkerBrain(this.deps.brain.capabilities) && standaloneQuestion(candidate, this.history)) &&
             this.deps.host.previewContext
           ) {
             this.speculativeContext = {
@@ -1004,7 +1049,7 @@ export class VoiceSession {
 
   private async openStream(fromSample: number): Promise<void> {
     const stream = await this.deps.engines.asr.open(this.lang, {
-      vocabulary: this.deps.host.vocabulary?.(),
+      vocabulary: [...CALL_HOTWORDS, ...(this.deps.host.vocabulary?.() ?? [])],
     });
     this.stream = stream;
     stream.onPartial = (result) => {
@@ -1378,7 +1423,7 @@ export class VoiceSession {
     this.syncExpectAnswer();
 
     const personaName = this.deps.host.persona().name;
-    const newAction = directLiveAction(text, personaName);
+    const newAction = this.requestedControl(text, source);
     const previousFragment = this.held?.text ?? this.pendingMerge?.text;
     if (newAction && previousFragment && !discussesControl(previousFragment)) {
       this.held?.cancel?.();
@@ -1436,6 +1481,12 @@ export class VoiceSession {
       if (flight) flight.turn = turn;
       this.settleFlight(flight, "app-control");
       void this.applyLiveAction(action).then((result) => {
+        if (this.closed || turn !== this.turnCounter || action === "stop_speaking") return;
+        if (isCallTimer(action) || action === "confirm_hangup" || action === "keep_call" || !result.ok) {
+          this.history.push({ role: "assistant", content: result.text });
+          this.deps.host.record({ turn, role: "assistant", text: result.text, source, at: this.deps.scheduler.now() });
+          this.sayDirect(result.text, false);
+        }
         if (!result.ok) this.send({ type: "notice", level: "warn", text: result.text });
       });
       if (!this.closed && this.agent === "idle") this.send({ type: "state", state: this.muted ? "idle" : "listening" });
@@ -1513,7 +1564,13 @@ export class VoiceSession {
       voiceFor: (text) => this.voiceFor(text),
       aheadMs: this.cfg.aheadMs,
       onFirstAudio: () => this.onFirstAudio(reply),
-      onAudioActive: () => {
+      onAudioActive: (answer, firstSample) => {
+        if (reply.trace && !reply.aborted) {
+          if (answer) {
+            reply.trace.firstAnswerAudio ??= this.deps.scheduler.now();
+            reply.trace.firstAnswerSample ??= firstSample;
+          } else reply.trace.firstFillerAudio ??= this.deps.scheduler.now();
+        }
         if (!reply.aborted && this.reply === reply) this.setAgent("speaking");
       },
       onQueueDrained: () => {
@@ -1680,17 +1737,18 @@ export class VoiceSession {
         if (assignment.tool) reply.completedTools.push(assignment.tool);
         return await this.sayWithoutModel(reply, text, assignment.text, null);
       }
-      if (prewarmedContext) {
+      const talker = isTalkerBrain(brain.capabilities);
+      const standalone = talker && !pending && !candidateNote && !approvalOutcomeNote && !this.abortedToolNotes.length && standaloneQuestion(text, this.history);
+      if (!standalone && prewarmedContext) {
         await prewarmedContext.catch(() => null);
         if (reply.aborted) return;
       }
-      const context = await host.context(text, source);
+      const context = standalone ? null : await host.context(text, source);
       if (reply.aborted) return;
       if (reply.trace && host.wasLastContextCacheHit) {
         reply.trace.contextCacheHit = host.wasLastContextCacheHit();
       }
       // A model on this computer is routed first (see talker.ts): a few requests need no model to choose the tool, or to answer.
-      const talker = isTalkerBrain(brain.capabilities);
       const routed = talker ? await this.talkerTurn.prepare(text, host, this.replyLang(), { turn: reply.turn, signal: reply.abort.signal }) : null;
       if (reply.aborted) return;
       if (routed?.say) return await this.sayWithoutModel(reply, text, routed.say, routed.asked);
@@ -1700,8 +1758,8 @@ export class VoiceSession {
           ? `[Tool actions already completed earlier in this turn before the user continued speaking — do not repeat them: ${this.abortedToolNotes.splice(0).join("; ")}]`
           : null;
       // What moves (the time, the live state) goes in front of the person's words, so that the system text is the same on every turn.
-      const availableTools = host.tools();
-      const prompt = buildSystemPrompt(host.persona(), new Date(scheduler.now()), this.replyLang(), {
+      const availableTools = standalone ? [] : host.tools();
+      const prompt = standalone ? { ...standalonePrefix(host.persona()), context: "" } : buildSystemPrompt(host.persona(), new Date(scheduler.now()), this.replyLang(), {
         compact: talker,
         liveControls: availableTools.some(t => t.name === "control_app"),
         codeSwitched: hasCodeSwitch(text),
@@ -1712,12 +1770,13 @@ export class VoiceSession {
         .join("\n\n");
       const base: ChatMessage[] = [
         { role: "system", content: prompt.system },
-        ...this.history.slice(-this.cfg.maxHistory),
+        ...(standalone ? [] : this.history.slice(-this.cfg.maxHistory)),
         { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${text}` : text, rawUserText: text },
       ];
       this.history.push({ role: "user", content: text });
       const tools = selectToolsForTurn(text, availableTools, [...this.recentToolNames], { talker });
       const rounds: ChatMessage[] = [...(routed?.rounds ?? [])];
+      const requestedControl = !discussesControl(text) && (refersToHangup(text) || /^(?:(?:could|can|would) you |please )*(?:click|press|tap|activate|select|set the .+ field|mute|unmute)\b/i.test(text));
       let round = 0;
       let failed = false;
       for (;;) {
@@ -1727,6 +1786,7 @@ export class VoiceSession {
         let roundText = "";
         if (reply.flight) reply.flight.runs++;
         reply.brainStartedAt ??= scheduler.now();
+        if (reply.trace) reply.trace.modelRequest ??= reply.brainStartedAt;
         reply.brainOpen++;
         try {
           for await (const event of brain.stream({
@@ -1735,6 +1795,7 @@ export class VoiceSession {
             signal: reply.abort.signal,
           })) {
             if (reply.aborted) return;
+            if (requestedControl && event.type === "text") continue;
             this.onBrainEvent(reply, event, calls, startedTools, (t) => (roundText += t));
             if (event.type === "error") failed = true;
           }
@@ -1749,6 +1810,10 @@ export class VoiceSession {
         }
         if (failed) break;
         if (calls.length === 0) {
+          if (requestedControl) {
+            roundText = "I couldn’t confirm that app control.";
+            reply.speech.enqueue(roundText);
+          }
           reply.full += roundText;
           break;
         }
@@ -1768,6 +1833,11 @@ export class VoiceSession {
           }
           if (started) started.accounted = true;
           reply.completedTools.push(summary);
+          if (call.name === "control_app" && requestedControl) {
+            reply.full = result.text;
+            reply.speech.enqueue(result.text);
+            break;
+          }
           if (result.narration && !reply.sentFirstToken) {
             reply.sentFirstToken = true;
             for (const piece of new SpeechChunker(() => this.replyLang()).push(result.narration + " ")) reply.speech.enqueue(piece);
@@ -1781,6 +1851,7 @@ export class VoiceSession {
             ...(result.narration ? { spokenNarration: result.narration } : {}),
           });
         }
+        if (requestedControl && calls.some(call => call.name === "control_app")) break;
       }
       this.clearTrailingFlush(reply);
       if (reply.aborted) return;
@@ -1883,6 +1954,13 @@ export class VoiceSession {
         this.deps.log(`the model said: ${event.text}`);
         this.send({ type: "notice", level: "warn", text: event.text });
         break;
+      case "timing":
+        if (reply.trace) {
+          if (event.promptMs !== undefined) reply.trace.promptEvalMs = (reply.trace.promptEvalMs ?? 0) + event.promptMs;
+          if (event.queueMs !== undefined) reply.trace.modelQueueMs = (reply.trace.modelQueueMs ?? 0) + event.queueMs;
+          if (event.wakeMs !== undefined) reply.trace.modelWakeMs = (reply.trace.modelWakeMs ?? 0) + event.wakeMs;
+        }
+        break;
       case "usage":
       case "done":
         break;
@@ -1894,6 +1972,10 @@ export class VoiceSession {
     if (text !== "") this.history.push({ role: "assistant", content: text });
     this.updateQuestionState(text);
     this.deps.host.record({ turn: reply.turn, role: "assistant", text, source: reply.source === "event" ? "event" : "voice", at: this.deps.scheduler.now() });
+    if (reply.trace) {
+      reply.trace.completed = this.deps.scheduler.now();
+      this.send({ type: "metrics", metrics: reply.trace.snapshot() });
+    }
     this.settleFlight(reply.flight, "answered", reply.trace);
     this.reply = null;
     this.setAgent("idle");
@@ -2012,6 +2094,7 @@ export class VoiceSession {
         fragments: flight.fragments,
         brain: { runs: flight.runs, cancelled: flight.cancelled, firstTokenMs: flight.firstTokenMs },
         firstAudioMs: trace ? trace.snapshot().firstAudioMs : null,
+        ...(trace ? { timing: Object.fromEntries(Object.entries(trace.snapshot()).filter(([key, value]) => key.endsWith("Ms") && typeof value === "number")) } : {}),
       });
     } catch (error) {
       this.deps.log(`the flight recorder failed: ${error instanceof Error ? error.message : String(error)}`);

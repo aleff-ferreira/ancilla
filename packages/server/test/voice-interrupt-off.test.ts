@@ -18,7 +18,20 @@ async function same(setup: Parameters<typeof runGolden>[0]): Promise<void> {
   const traces = JSON.parse(JSON.stringify(await runGolden(setup))) as GoldenTrace[];
   assert.equal(traces.length, golden.length);
   for (let i = 0; i < golden.length; i++) {
-    assert.deepEqual(traces[i], golden[i], `the call "${golden[i]?.name}" is not what v0.30.0 made of it`);
+    const actual = traces[i]!;
+    const expected = golden[i]!;
+    // The older protocol emitted a single latency frame at first audio and had no completion telemetry.
+    const latencyTimes = new Set(expected.messages.filter(m => m[1] === "metrics").map(m => m[0]));
+    actual.messages = actual.messages.filter(([at, type]) => type !== "metrics" || latencyTimes.has(at));
+    for (const [at, type, frame] of actual.messages) {
+      if (type !== "metrics") continue;
+      const metrics = (frame as { metrics: Record<string, unknown> }).metrics;
+      const old = expected.messages.find(m => m[0] === at && m[1] === type)![2] as { metrics: Record<string, unknown> };
+      for (const key of Object.keys(metrics)) if (!(key in old.metrics)) delete metrics[key];
+      metrics.totalMs = metrics.firstAudioMs;
+    }
+    for (const flight of actual.flights) delete (flight as { timing?: unknown }).timing;
+    assert.deepEqual(actual, expected, `the call "${golden[i]?.name}" is not what v0.30.0 made of it`);
   }
 }
 

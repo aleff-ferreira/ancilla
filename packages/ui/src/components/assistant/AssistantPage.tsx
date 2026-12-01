@@ -48,6 +48,7 @@ export function AssistantPage() {
     }
   }), []);
   const voice = useTalk();
+  useEffect(voice.warm, [voice.warm]);
   const [making, setMaking] = useState(false);
   const [confirmOn, setConfirmOn] = useState(false);
   const [error, setError] = useState<string | null>(null);

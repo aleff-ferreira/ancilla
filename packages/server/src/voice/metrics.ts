@@ -13,6 +13,16 @@ export class TurnTrace {
   asrFinal: number | null = null;
   firstToken: number | null = null;
   firstAudio: number | null = null;
+  modelRequest: number | null = null;
+  promptEvalMs: number | null = null;
+  modelQueueMs: number | null = null;
+  modelWakeMs: number | null = null;
+  firstFillerAudio: number | null = null;
+  firstAnswerAudio: number | null = null;
+  firstAnswerSample: number | null = null;
+  firstPlayback: number | null = null;
+  firstAnswerPlayback: number | null = null;
+  completed: number | null = null;
   bargeIn = false;
   endpointReason: string | null = null;
   asrRefineMs: number | null = null;
@@ -35,7 +45,15 @@ export class TurnTrace {
       asrMs: this.since(this.asrFinal),
       firstTokenMs: this.since(this.firstToken),
       firstAudioMs: this.since(this.firstAudio),
-      totalMs: this.since(this.firstAudio),
+      totalMs: this.since(this.completed),
+      ...(this.modelRequest !== null ? { modelRequestMs: this.since(this.modelRequest)! } : {}),
+      ...(this.promptEvalMs !== null ? { promptEvalMs: this.promptEvalMs } : {}),
+      ...(this.modelQueueMs !== null ? { modelQueueMs: this.modelQueueMs } : {}),
+      ...(this.modelWakeMs !== null ? { modelWakeMs: this.modelWakeMs } : {}),
+      ...(this.firstFillerAudio !== null ? { firstFillerAudioMs: this.since(this.firstFillerAudio)! } : {}),
+      ...(this.firstAnswerAudio !== null ? { firstAnswerAudioMs: this.since(this.firstAnswerAudio)! } : {}),
+      ...(this.firstPlayback !== null ? { firstPlaybackMs: this.since(this.firstPlayback)! } : {}),
+      ...(this.firstAnswerPlayback !== null ? { firstAnswerPlaybackMs: this.since(this.firstAnswerPlayback)! } : {}),
       bargeIn: this.bargeIn,
       ...(this.endpointReason !== null ? { endpointReason: this.endpointReason } : {}),
       ...(this.asrRefineMs !== null ? { asrRefineMs: Math.round(this.asrRefineMs) } : {}),

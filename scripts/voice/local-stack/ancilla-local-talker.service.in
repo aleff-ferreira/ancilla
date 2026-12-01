@@ -1,0 +1,17 @@
+[Unit]
+Description=Ancilla local conversation model
+ConditionPathExists=@MODEL_ROOT@
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=-1
+Environment=LD_LIBRARY_PATH=@MODEL_ROOT@/research-2026-09-26/mainline-b11222/llama-b11222:@LIBRARY_DIR@:/usr/lib/wsl/lib
+ExecStart=@MODEL_ROOT@/research-2026-09-26/mainline-b11222/llama-b11222/llama-server --model @MODEL_ROOT@/ancilla-voice/talker/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --alias ancilla-local-talker --host 127.0.0.1 --port 8084 --ctx-size 8192 --parallel 1 --threads 10 --threads-batch 16 --batch-size 512 --ubatch-size 256 --device none -ngl 0 --jinja --cache-ram 128 --sleep-idle-seconds 600 --no-webui
+Nice=5
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

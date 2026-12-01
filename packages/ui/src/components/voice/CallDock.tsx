@@ -393,8 +393,8 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
                   {view.model}
                 </span>
               ) : null}
-              {live && view.status === "ready" && lastMetric?.firstAudioMs != null ? (
-                <span className="shrink-0 text-2xs text-subtle">({(lastMetric.firstAudioMs / 1000).toFixed(1)}s)</span>
+              {live && view.status === "ready" && lastMetric?.firstAnswerAudioMs != null ? (
+                <span className="shrink-0 text-2xs text-subtle">({(lastMetric.firstAnswerAudioMs / 1000).toFixed(1)}s)</span>
               ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
@@ -926,8 +926,8 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
               />
             ) : null}
             <span className="truncate">{phaseLabel(view)}</span>
-            {live && view.status === "ready" && last?.firstAudioMs != null ? (
-              <span className="shrink-0 text-subtle">· {(last.firstAudioMs / 1000).toFixed(1)} s</span>
+            {live && view.status === "ready" && last?.firstAnswerAudioMs != null ? (
+              <span className="shrink-0 text-subtle">· {(last.firstAnswerAudioMs / 1000).toFixed(1)} s</span>
             ) : null}
           </div>
           {activeTasks.length === 1 ? (

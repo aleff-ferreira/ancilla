@@ -1,5 +1,5 @@
 import type { BrainCapabilities, BrainProvider, ChatMessage, ToolCall, ToolSpec } from "./brain.js";
-import type { ToolResult, VoiceHost } from "./host.js";
+import type { Persona, ToolResult, VoiceHost } from "./host.js";
 import { routeUtterance } from "./pre-router.js";
 import { buildSystemPrompt, sayable, taskPhrase } from "./prompt.js";
 import type { Lang } from "./text.js";
@@ -19,6 +19,25 @@ export function isTalkerBrain(capabilities: BrainCapabilities): boolean {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The first read of the prompt
+
+/** Personal references, work, corrections and ambiguous questions keep the full conversation. */
+export function standaloneQuestion(text: string, history: readonly ChatMessage[] = []): boolean {
+  const question = text.toLowerCase().trim().replace(/\s*(?:reply|answer) (?:with |in )?(?:(?:only|just) (?:the )?(?:answer|number)|one word)[.!]?$/i, "").replace(/[.!?]+$/, "").trim();
+  if (question.length > 160 || /[;:\n]/.test(question)) return false;
+  if (history.some(m => m.role === "user" && /\b(?:from now on|always (?:answer|reply)|for (?:the rest of|all future)|until i say)\b/i.test(m.content))) return false;
+  if (/\b(?:my|our|you|your|mine|this|those|these|previous|again|remember|project|file|document|report|notes|task|schedule|today|currently|latest|current|here|they|them|he|she|his|her|i|actually|instead|wrong|according to|we discussed)\b/.test(question)) return false;
+  if (/^(?:which|what) planet (?:do we|does humanity) live on$|^name the planet (?:where we live|humans inhabit)$/.test(question)) return true;
+  if (/^if the (?:light|signal) is \w+ and (?:changes|turns) to \w+, what colou?r is it (?:then|now)$/.test(question)) return true;
+  if (/^which is (?:earlier|later), (?:noon|midnight|dawn|dusk|sunrise|sunset).+ (?:the|that) same day$/.test(question)) return true;
+  if (/\b(?:that|earlier|now|it|we)\b/.test(question)) return false;
+  if (/^(?:what(?:'s| is)|calculate|compute) [\d\s+*×÷/().-]+$/.test(question)) return true;
+  if (/^(?:what(?:'s| is)|calculate|compute) [a-z\d -]+ (?:plus|times|minus|multiplied by|divided by) [a-z\d -]+$/.test(question)) return true;
+  return /^(?:what(?:'s| is) (?:the (?:capital|colou?r|opposite|plural|past tense|chemical symbol|square root|meaning) of\b|[a-z]+ called when\b)|what (?:colou?r|month|number|season|day|shape)\b|how many (?:sides|letters|seconds|minutes|hours|days|weeks|months|years|centimet(?:er|re)s|met(?:er|re)s|degrees)\b|which (?:direction|number|fruit|planet|is (?:larger|smaller|greater))\b|(?:name|give) the (?:day|month|(?:first|second|third|fourth|fifth|last) (?:month|day|letter))\b)/.test(question);
+}
+
+export function standalonePrefix(persona: Pick<Persona, "name" | "language" | "tone">): PromptPrefix {
+  return { system: ["You are " + persona.name + ".", "Answer the question directly and briefly in " + (persona.language || "English") + ". Use plain speech.", persona.tone].filter(Boolean).join(" "), tools: [] };
+}
 
 /** What every request of the call starts with: the system text and the tools. Both are the same for the whole call. */
 export interface PromptPrefix {

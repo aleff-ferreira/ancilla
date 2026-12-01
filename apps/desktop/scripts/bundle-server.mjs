@@ -1,4 +1,5 @@
 import esbuild from "esbuild";
+import { createHash } from "node:crypto";
 import child_process from "node:child_process";
 import fs from "node:fs/promises";
 import moduleKit from "node:module";
@@ -140,7 +141,17 @@ async function buildAsrWorkerBundle() {
 
 await prepareResourceDirectories();
 await fs.copyFile(path.join(repositoryRoot, "packages/server/sidecars/windows-private-wifi.ps1"), path.join(tauriResourcesDir, "windows-private-wifi.ps1"));
+const localVoiceDir = path.join(tauriResourcesDir, "local-voice");
+await fs.cp(path.join(repositoryRoot, "scripts/voice/local-stack"), localVoiceDir, { recursive: true, filter: (p) => !p.endsWith("__pycache__") });
+await fs.copyFile(path.join(repositoryRoot, "scripts/voice/local-model-service.py"), path.join(localVoiceDir, "local-model-service.py"));
 await stageFrontendAssets();
+const assetDir = path.join(tauriResourcesDir, "frontend", "assets");
+const assets = {};
+for (const file of (await fs.readdir(assetDir)).sort()) {
+  assets[file] = createHash("sha256").update(await fs.readFile(path.join(assetDir, file))).digest("hex");
+}
+await fs.writeFile(path.join(tauriResourcesDir, "frontend-assets.json"), JSON.stringify(assets, null, 2) + "\n");
+await fs.copyFile(path.join(scriptDirectory, "retain-frontend-assets.ps1"), path.join(tauriResourcesDir, "retain-frontend-assets.ps1"));
 await stageLegalArtifacts();
 await buildServerBundle();
 await buildSentinelBundle();

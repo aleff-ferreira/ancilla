@@ -410,6 +410,7 @@ export class ApiAgentHost implements AgentHost {
       apiKey,
       local,
       headers,
+      enableThinking: !!effort && effort !== "none",
       localReasoningEffort: effort ?? (modelId === "ancilla-inkling" ? "medium" : null),
       fetchImpl: this.config.fetchImpl,
     });

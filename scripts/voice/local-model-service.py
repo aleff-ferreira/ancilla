@@ -8,16 +8,94 @@ import hashlib
 import http.client
 import json
 import os
+import re
+import select
+import socket
 import signal
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
 class InsufficientMemory(RuntimeError):
     pass
+
+
+@dataclass(eq=False)
+class QueuedRequest:
+    model: str
+    bypassed: bool = False
+
+
+class WorkerQueue:
+    """One GPU slot, with at most one resident job ahead of the oldest waiter."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.waiting = []
+        self.current = None
+        self.phase = "idle"
+
+    def next(self, resident):
+        oldest = self.waiting[0]
+        if not oldest.bypassed:
+            return next((job for job in self.waiting if job.model == resident), oldest)
+        return oldest
+
+    @contextlib.contextmanager
+    def reserve(self, model, resident, cancelled):
+        job = QueuedRequest(model)
+        with self.changed:
+            self.waiting.append(job)
+            try:
+                while True:
+                    if cancelled():
+                        raise ConnectionAbortedError("The waiting request was cancelled.")
+                    if self.current is None and self.next(resident()) is job:
+                        if self.waiting[0] is not job:
+                            self.waiting[0].bypassed = True
+                        self.current = job
+                        self.phase = "loading"
+                        break
+                    self.changed.wait(0.2)
+            finally:
+                self.waiting.remove(job)
+                self.changed.notify_all()
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.current = None
+                self.phase = "idle"
+                self.changed.notify_all()
+
+    def status(self, model, resident):
+        with self.changed:
+            queued = sum(job.model == model for job in self.waiting)
+            phase = self.phase if self.current and self.current.model == model else "queued" if queued else "resident" if resident == model else "unloaded"
+            return {"loaded": resident == model, "phase": phase, "queued": queued, "queueDepth": len(self.waiting)}
+
+
+def peer_closed(connection):
+    if not select.select([connection], [], [], 0)[0]:
+        return False
+    try:
+        return not connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        return False
+    except ConnectionError:
+        return True
+
+
+def placement_margin(profile, placement):
+    args = placement["args"]
+    for flag in ("-ngl", "--gpu-layers"):
+        if flag in args and args[args.index(flag) + 1] == "0":
+            return 0
+    return max(0, profile.get("headroomMiB", 0))
 
 
 class Engine:
@@ -27,6 +105,7 @@ class Engine:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.idle_seconds = idle_seconds
         self.lock = threading.Lock()
+        self.queue = WorkerQueue()
         self.active = None
         self.child = None
         self.last_use = 0
@@ -39,6 +118,10 @@ class Engine:
                 try:
                     if self.child and time.monotonic() - self.last_use > self.idle_seconds:
                         self.unload()
+                    elif self.active and time.monotonic() - self.last_use > 3:
+                        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                            if self.free_vram() < max(1024, self.profiles[self.active].get("reserveMiB", 1024)):
+                                self.unload()
                 finally:
                     self.lock.release()
 
@@ -58,17 +141,23 @@ class Engine:
         return int(result.stdout.splitlines()[0])
 
     def start(self, model):
-        if self.active == model and self.child and self.child.poll() is None:
-            return
-        self.unload()
         profile = self.profiles[model]
+        reserve = max(1024, profile.get("reserveMiB", 1024))
+        if self.active == model and self.child and self.child.poll() is None and self.free_vram() >= reserve:
+            return
         if not Path(profile["weights"]).is_file():
             raise RuntimeError(f"The weights for {model} are still unavailable.")
+        binary = Path(profile["binary"])
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise RuntimeError(f"The engine binary for {model} is missing or not executable.")
+        self.unload()
         with (self.log_dir / "gpu-placement.lock").open("a") as lease:
             fcntl.flock(lease.fileno(), fcntl.LOCK_EX)
-            free = self.free_vram()
+            free = 0
             for placement in profile["placements"]:
-                if placement["minFreeMiB"] > free:
+                free = self.free_vram()
+                margin = placement_margin(profile, placement)
+                if placement["minFreeMiB"] + margin > free:
                     continue
                 try:
                     self.start_placement(model, profile, placement)
@@ -85,21 +174,34 @@ class Engine:
                 "--jinja", *profile["args"], *placement["args"]]
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = ":".join([str(binary.parent), *profile.get("libraries", []), "/usr/lib/wsl/lib"])
-        with (self.log_dir / (model + ".log")).open("ab") as log:
+        logfile = self.log_dir / (model + ".log")
+        with logfile.open("ab") as log:
             log.write(("\n" + json.dumps({"launch": args, "time": time.time()}) + "\n").encode())
             log.flush()
+            start_offset = log.tell()
             self.child = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         stop = time.monotonic() + 150
+        check_memory_at = time.monotonic()
+        reserve = max(1024, profile.get("reserveMiB", 1024))
         try:
             while time.monotonic() < stop:
                 if self.child.poll() is not None:
-                    raise RuntimeError(f"{model} failed to load. See its local engine log.")
+                    with logfile.open("rb") as log:
+                        log.seek(max(start_offset, logfile.stat().st_size - 65536))
+                        tail = log.read().decode(errors="replace")
+                    if re.search(r"CUDA(?: error[: ]+|\s+)out of memory|cudaMalloc[^\n]*(?:failed|out of memory)|failed to allocate[^\n]*(?:CUDA|GPU)[^\n]*buffer", tail, re.I):
+                        raise InsufficientMemory(f"{model} exceeded available GPU memory.")
+                    raise RuntimeError(f"{model} failed to load (exit {self.child.returncode}). See its local engine log.")
+                if time.monotonic() >= check_memory_at:
+                    if self.free_vram() < reserve:
+                        raise InsufficientMemory(f"Loading {model} reached the foreground GPU reserve.")
+                    check_memory_at = time.monotonic() + 0.5
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
                 try:
                     conn.request("GET", "/v1/models")
                     reply = conn.getresponse()
                     if reply.status == 200 and any(row.get("id") == model for row in json.load(reply).get("data", [])):
-                        if self.free_vram() < profile.get("reserveMiB", 1024):
+                        if self.free_vram() < reserve + placement_margin(profile, placement):
                             raise InsufficientMemory(f"{model} would consume the foreground GPU reserve.")
                         self.active = model
                         return
@@ -114,13 +216,18 @@ class Engine:
             raise
 
     @contextlib.contextmanager
-    def acquire(self, model):
-        with self.lock:
-            if self.closed.is_set():
-                raise RuntimeError("Model service is stopping.")
-            self.start(model)
+    def acquire(self, model, cancelled=lambda: False):
+        entered = time.monotonic()
+        with self.queue.reserve(model, lambda: self.active, lambda: self.closed.is_set() or cancelled()), self.lock:
+            if cancelled() or self.closed.is_set():
+                raise ConnectionAbortedError("The request ended before placement.")
+            selected = time.monotonic()
             try:
-                yield self.profiles[model]
+                self.start(model)
+                loaded = time.monotonic()
+                with self.queue.changed:
+                    self.queue.phase = "generating"
+                yield self.profiles[model], (selected - entered) * 1000, (loaded - selected) * 1000
             finally:
                 self.last_use = time.monotonic()
 
@@ -229,14 +336,15 @@ class Handler(BaseHTTPRequestHandler):
         model, engine = self.server.model, self.server.engine
         profile = engine.profiles[model]
         ready = Path(profile["weights"]).is_file()
+        status = engine.queue.status(model, engine.active)
         if self.path.rstrip("/") == "/v1/models":
             if not ready:
                 return self.send_json(503, {"error": {"message": f"Waiting for {model} weights."}})
             self.send_json(200, {"object": "list", "data": [{"id": model, "object": "model", "context_length": profile["context"],
-                           "max_output_tokens": profile["maxOutput"], "loaded": engine.active == model}]})
+                           "max_output_tokens": profile["maxOutput"], **status}]})
         elif self.path in ("/health", "/v1/health"):
             self.send_json(200 if ready else 503, {"status": "ready" if ready else "missing_weights",
-                                "model": model, "loaded": engine.active == model})
+                                "model": model, **status})
         else:
             self.send_json(404, {"error": "Unknown endpoint."})
 
@@ -257,13 +365,14 @@ class Handler(BaseHTTPRequestHandler):
             model = self.server.model
             if body.get("model") != model:
                 raise ValueError("The requested model does not match this endpoint.")
-            with self.server.engine.acquire(model) as profile:
+            with self.server.engine.acquire(model, lambda: peer_closed(self.connection)) as (profile, queue_ms, load_ms):
                 fit_request(profile, body)
                 conn = http.client.HTTPConnection("127.0.0.1", profile["enginePort"], timeout=240)
                 try:
                     conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
                     response = conn.getresponse()
                     self.send_response(response.status)
+                    self.send_header("Server-Timing", f"queue;dur={queue_ms:.1f}, load;dur={load_ms:.1f}")
                     self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
                     self.end_headers()
                     started = True
@@ -279,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                             receipt.finish(model, response.status)
                 finally:
                     conn.close()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except (OSError, RuntimeError, ValueError, http.client.HTTPException, KeyError) as error:
             if not started:

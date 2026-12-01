@@ -1,0 +1,169 @@
+{
+  "idleSeconds": 180,
+  "logDir": "@MODEL_ROOT@/ancilla-voice/logs",
+  "models": {
+    "ancilla-inkling": {
+      "port": 8082,
+      "enginePort": 18082,
+      "binary": "@MODEL_ROOT@/ancilla-voice/inkling/runtime/llama-server",
+      "weights": "@MODEL_ROOT@/ancilla-voice/inkling/Inkling-2-Mini-UD-Q3_K_XL.gguf",
+      "libraries": [
+        "@LIBRARY_DIR@"
+      ],
+      "context": 4096,
+      "maxOutput": 512,
+      "reserveMiB": 1024,
+      "args": [
+        "--threads",
+        "14",
+        "--threads-batch",
+        "14",
+        "--batch-size",
+        "128",
+        "--ubatch-size",
+        "64",
+        "--flash-attn",
+        "on"
+      ],
+      "placements": [
+        {
+          "minFreeMiB": 6750,
+          "args": [
+            "-ngl",
+            "99",
+            "--n-cpu-moe",
+            "16"
+          ]
+        },
+        {
+          "minFreeMiB": 6200,
+          "args": [
+            "-ngl",
+            "99",
+            "--n-cpu-moe",
+            "17"
+          ]
+        },
+        {
+          "minFreeMiB": 5500,
+          "args": [
+            "-ngl",
+            "99",
+            "--n-cpu-moe",
+            "19"
+          ]
+        },
+        {
+          "minFreeMiB": 4400,
+          "args": [
+            "-ngl",
+            "99",
+            "--n-cpu-moe",
+            "21"
+          ]
+        },
+        {
+          "minFreeMiB": 3200,
+          "args": [
+            "-ngl",
+            "99",
+            "--n-cpu-moe",
+            "23"
+          ]
+        },
+        {
+          "minFreeMiB": 1900,
+          "args": [
+            "-ngl",
+            "12",
+            "--cpu-moe"
+          ]
+        },
+        {
+          "minFreeMiB": 1080,
+          "args": [
+            "-ngl",
+            "0"
+          ]
+        }
+      ],
+      "template": {
+        "reasoning_effort": "minimal"
+      },
+      "headroomMiB": 1024
+    },
+    "ancilla-qwen38-nariq-25": {
+      "port": 8083,
+      "enginePort": 18083,
+      "binary": "@MODEL_ROOT@/ancilla-voice/nariq/runtime/nari-llama.cpp-b12431-nariv0-bin-linux-cuda-12.8-x64/llama-server",
+      "weights": "@MODEL_ROOT@/ancilla-voice/nariq/Qwen3.8-27B-NariQ-2.5bpw.gguf",
+      "libraries": [
+        "@MODEL_ROOT@/ancilla-voice/nariq/runtime/cudart-nari-llama.cpp-b12431-nariv0-linux-cuda-12.8-x64",
+        "@LIBRARY_DIR@"
+      ],
+      "context": 4096,
+      "maxOutput": 512,
+      "reserveMiB": 1024,
+      "args": [
+        "--threads",
+        "20",
+        "--threads-batch",
+        "20",
+        "--batch-size",
+        "128",
+        "--ubatch-size",
+        "64",
+        "--flash-attn",
+        "on"
+      ],
+      "placements": [
+        {
+          "minFreeMiB": 6750,
+          "args": [
+            "-ngl",
+            "39"
+          ]
+        },
+        {
+          "minFreeMiB": 6350,
+          "args": [
+            "-ngl",
+            "36"
+          ]
+        },
+        {
+          "minFreeMiB": 5550,
+          "args": [
+            "-ngl",
+            "28"
+          ]
+        },
+        {
+          "minFreeMiB": 4500,
+          "args": [
+            "-ngl",
+            "22"
+          ]
+        },
+        {
+          "minFreeMiB": 2700,
+          "args": [
+            "-ngl",
+            "10"
+          ]
+        },
+        {
+          "minFreeMiB": 1150,
+          "args": [
+            "-ngl",
+            "0"
+          ]
+        }
+      ],
+      "template": {
+        "enable_thinking": false
+      },
+      "headroomMiB": 1024
+    }
+  }
+}

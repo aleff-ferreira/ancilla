@@ -20,10 +20,15 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  IfFileExists "$INSTDIR\resources\retain-frontend-assets.ps1" 0 +3
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\retain-frontend-assets.ps1" -Resources "$INSTDIR\resources" -Action Save`
+  Pop $0
   !insertmacro AncillaStopSentinel
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\retain-frontend-assets.ps1" -Resources "$INSTDIR\resources" -Action Retain`
+  Pop $0
   nsExec::Exec `"$SYSDIR\schtasks.exe" /Change /TN "Ancilla Sentinel" /ENABLE`
   Pop $0
   nsExec::Exec `"$SYSDIR\schtasks.exe" /Run /TN "Ancilla Sentinel"`

@@ -104,7 +104,12 @@ describe("the clock of a turn", () => {
     trace.asrFinal = 1620;
     trace.firstToken = 1900;
     trace.firstAudio = 2150;
-    assert.deepEqual(trace.snapshot(), { turn: 4, endpointMs: 480, asrMs: 620, firstTokenMs: 900, firstAudioMs: 1150, totalMs: 1150, bargeIn: false });
+    assert.equal(trace.snapshot().totalMs, null);
+    trace.completed = 2850;
+    trace.firstFillerAudio = 2150;
+    trace.firstAnswerAudio = 2400;
+    trace.firstAnswerPlayback = 2500;
+    assert.deepEqual(trace.snapshot(), { firstFillerAudioMs: 1150, firstAnswerAudioMs: 1400, firstAnswerPlaybackMs: 1500, turn: 4, endpointMs: 480, asrMs: 620, firstTokenMs: 900, firstAudioMs: 1150, totalMs: 1850, bargeIn: false });
     assert.equal(new TurnTrace(5).snapshot().firstAudioMs, null);
   });
 

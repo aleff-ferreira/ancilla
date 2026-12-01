@@ -112,7 +112,7 @@ describe("a call that answers", () => {
       await finished(rig, i + 1);
       await rig.client.quiet(300);
     }
-    for (const m of rig.client.of("metrics")) if (m.msg.metrics.firstAudioMs !== null) totals.push(m.msg.metrics.firstAudioMs);
+    for (const m of rig.client.of("metrics")) if (m.msg.metrics.totalMs !== null && m.msg.metrics.firstAnswerAudioMs !== undefined) totals.push(m.msg.metrics.firstAnswerAudioMs);
     const s = summarize(totals);
     assert.equal(s.n, 8);
     assert.ok((s.p50 as number) <= 1000 && (s.p95 as number) <= 1100, `p50 ${s.p50} p95 ${s.p95} ms`);
@@ -561,10 +561,47 @@ describe("a slow brain, such as a Muse thread", () => {
 });
 
 describe("direct live app controls", () => {
+  for (const mode of ["hands-free", "push-to-talk"] as const) {
+    it("schedules, replaces and cancels only its own timer in " + mode, async () => {
+      const options = { sentences: {}, mode, script: () => ({ ttftMs: 0, text: "Unexpected model turn." }) };
+      const call = await makeRig(options);
+      const other = await makeRig(options);
+      const say = async (text: string) => {
+        call.session.onMessage({ type: "text", text });
+        await call.client.sched.advance(0);
+      };
+      assert.equal(call.session.requestedControl("And the call.", "text"), null);
+      const ambiguous = call.session.requestedControl("And the call.", "voice");
+      assert.equal(ambiguous, "confirm_hangup");
+      await call.session.applyLiveAction(ambiguous!);
+      assert.equal(call.session.requestedControl("No."), "keep_call");
+      assert.equal(call.client.of("ended").length, 0);
+      await say("Please end this call in ten minutes.");
+      assert.match(call.client.of("assistant").at(-1)!.msg.text, /end this call at/);
+      await say("End this call after three seconds.");
+      await say("Cancel the hang-up timer.");
+      await call.client.sched.advance(3100);
+      assert.equal(call.client.of("ended").length, 0);
+      await say("End this call tomorrow.");
+      assert.match(call.client.of("assistant").at(-1)!.msg.text, /How long/);
+      await say("In two seconds.");
+      await call.client.sched.advance(1999);
+      assert.equal(call.client.of("ended").length, 0);
+      await call.client.sched.advance(1);
+      await call.client.sched.advance(600000);
+      assert.equal(call.client.of("ended").length, 1);
+      assert.equal(call.brain.requests.length, 0);
+      assert.equal(other.client.of("ended").length, 0);
+      await other.session.close("test finished");
+    });
+  }
   it("recognizes a request on this call, including the captured transcription", () => {
     for (const text of ["Well like to end this call.", "GLaDOS, I'd like to end this call.", "Can you please hang up now?", "Stop the voice call.", "Don't restart it. Just end this call.", "Please disconnect me.", "Would you mind hanging up?", "Press the End call button.", "Let's wrap up our call.", "I'd like to get off the line. Please use your call control to disconnect us.", "Encerre a chamada.", "Cuelga la llamada."]) {
       assert.equal(directLiveAction(text, "GLaDOS"), "end_call", text);
     }
+    assert.deepEqual(directLiveAction("End the call when I'm done.", "GLaDOS"), { kind: "clarify_end_time" });
+    assert.deepEqual(directLiveAction("Press the New task button, please.", "GLaDOS"), { kind: "press_control", label: "New task" });
+    assert.deepEqual(directLiveAction('Press "Yes, please".', "GLaDOS"), { kind: "press_control", label: "Yes, please" });
     assert.equal(directLiveAction("End call.", "GLaDOS"), "end_call");
     assert.equal(directLiveAction("Please open the tasks tab.", "GLaDOS"), "open_tasks");
     assert.equal(directLiveAction("Mute my microphone.", "GLaDOS"), "mute_microphone");
@@ -575,7 +612,7 @@ describe("direct live app controls", () => {
   });
 
   it("leaves a call open for questions, quotations, negations, future actions and unrelated tasks", () => {
-    for (const text of ["Please don't hang up.", "How do I end the call?", "Don't just end the call.", "Repeat: 'end the call'.", "She said, hang up.", "She told me yesterday, hang up.", "Don't ever, hang up.", "If I say goodbye, hang up.", "End the call when I'm done.", "End the call, actually don't.", "Ask Inkling to explain how to end a call.", "Hang up the picture.", "Are you there?", "Goodbye, everyone on the other call."]) {
+    for (const text of ["Please don't hang up.", "How do I end the call?", "Don't just end the call.", "Repeat: 'end the call'.", "She said, hang up.", "She told me yesterday, hang up.", "Don't ever, hang up.", "If I say goodbye, hang up.", "End the call, actually don't.", "Ask Inkling to explain how to end a call.", "Hang up the picture.", "Are you there?", "Goodbye, everyone on the other call."]) {
       assert.equal(directLiveAction(text, "GLaDOS"), null, text);
     }
   });

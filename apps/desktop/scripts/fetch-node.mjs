@@ -128,11 +128,12 @@ async function resolveNodeArtifacts(triple) {
       ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
       : "tar";
 
-  child_process.execFileSync(
-    tarProgram,
-    ["-xf", archivePath, "-C", localCacheDir, `${spec.archiveBase}/${spec.executableRelPath}`, `${spec.archiveBase}/LICENSE`],
-    { stdio: "inherit" },
-  );
+  const files = [`${spec.archiveBase}/${spec.executableRelPath}`, `${spec.archiveBase}/LICENSE`];
+  if (spec.format === "zip" && process.platform === "linux") {
+    child_process.execFileSync("unzip", ["-o", archivePath, ...files, "-d", localCacheDir], { stdio: "inherit" });
+  } else {
+    child_process.execFileSync(tarProgram, ["-xf", archivePath, "-C", localCacheDir, ...files], { stdio: "inherit" });
+  }
 
   return { binary: binaryPath, license: licensePath };
 }

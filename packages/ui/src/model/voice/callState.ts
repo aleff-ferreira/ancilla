@@ -166,7 +166,7 @@ export function reduceServer(view: CallView, message: ServerMessage, now: number
     case "notice":
       return { ...view, notice: { level: message.level, text: message.text } };
     case "metrics":
-      return { ...view, metrics: [...view.metrics, message.metrics].slice(-MAX_METRICS) };
+      return { ...view, metrics: [...view.metrics.filter(m => m.turn !== message.metrics.turn), message.metrics].slice(-MAX_METRICS) };
     case "error": {
       const fatal = message.code === "unavailable" || message.code === "version";
       return fatal ? { ...view, status: "failed", error: message.message } : { ...view, notice: { level: "warn", text: message.message } };

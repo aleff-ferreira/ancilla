@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.35.2
+
+### Fixed
+
+- Schedule, replace, or cancel a timer to end the current call. Button requests accept trailing “please.”
+- Short factual questions reach the local conversation model with a smaller prompt. The call reports answer audio and playback separately from a thinking sound.
+- Local workers report queue and load state. The router retries lower GPU placements after a confirmed memory allocation failure.
+
 ## 0.35.1
 
 ### Fixed

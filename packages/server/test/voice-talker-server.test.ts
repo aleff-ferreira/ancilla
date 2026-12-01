@@ -152,16 +152,14 @@ describe("a call that opens with a model on this computer", () => {
     return { server, handle };
   }
 
-  it("reads the start of its prompt before anyone speaks: the persona's system text and the talker's tools", async () => {
+  it("warms the short conversational prefix once before the first turn", async () => {
     const { server, handle } = await open(true);
     await until(() => server.seen.length >= 1);
     const body = server.seen[0]?.body ?? {};
     assert.equal(body["max_tokens"], 1);
-    assert.match(body["messages"][0].content, /^You are Vesper, a personal assistant speaking with its user in a live voice call\./);
+    assert.match(body["messages"][0].content, /^You are Vesper\./);
     assert.doesNotMatch(body["messages"][0].content, /local time/, "nothing in it moves");
-    const offered = body["tools"].map((t: { function: { name: string } }) => t.function.name);
-    assert.deepEqual(offered, ["delegate_task", "propose_change", "list_tasks", "task_status", "cancel_task", "recall", "control_app"], "pause and resume are not among them, and there is no browser or account here");
-    assert.ok(offered.length <= 8);
+    assert.deepEqual(body["tools"] ?? [], []);
     await sleep(100);
     assert.equal(server.seen.length, 1, "once");
     await handle.close("test");
