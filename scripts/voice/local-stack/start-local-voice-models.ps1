@@ -74,7 +74,9 @@ try {
     if ($desktop.HasExited) { return }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $wsl
-    $info.Arguments = '-d "' + $distro + '" --exec /usr/bin/python3 "' + $linuxScript + '"'
+    # WSL takes redundant quotes around a single-word distro name literally.
+    $distroArg = if ($distro.Contains(' ')) { '"' + $distro + '"' } else { $distro }
+    $info.Arguments = '-d ' + $distroArg + ' --exec /usr/bin/python3 "' + $linuxScript + '"'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
