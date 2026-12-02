@@ -1577,17 +1577,6 @@ export interface DesktopStatusView {
   presence: DesktopPresenceView;
 }
 
-/** The "keep running when the window is closed" state: whether it can be offered, whether it is on, and who is running the Sentinel right now. */
-export interface DesktopStandaloneView {
-  available: boolean;
-  reason: string | null;
-  registered: boolean;
-  via: "task" | "run-key" | null;
-  stale: boolean;
-  owner: "this-app" | "standalone" | "other" | "nobody";
-  note: string | null;
-}
-
 /** The networks the order can be told to keep: the one this PC is connected to now, and the ones its Wi-Fi log mentions. */
 export interface DesktopProfilesView {
   connected: string | null;

@@ -283,7 +283,7 @@ impl ResidentState {
     }
 
     fn should_hide_main_to_tray(&self, quit: &Quit) -> bool {
-        self.is_tray_ready() && self.has_active_backend() && !quit.allows_destroy() && quit.phase() == QuitPhase::Idle
+        !cfg!(windows) && self.is_tray_ready() && self.has_active_backend() && !quit.allows_destroy() && quit.phase() == QuitPhase::Idle
     }
 }
 
@@ -697,6 +697,26 @@ fn command<S: AsRef<OsStr>>(program: S) -> Command {
         process_cmd.creation_flags(FLAG_CREATE_NO_WINDOW);
     }
     process_cmd
+}
+
+#[cfg(windows)]
+fn start_desktop_voice_session(app: &tauri::AppHandle) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let config = PathBuf::from(local).join("AncillaVoiceModels").join("model-volume.json");
+    if !config.is_file() { return; }
+    let Some(script) = app.path().resource_dir().ok()
+        .and_then(|dir| find_resource(&dir, "local-voice/start-local-voice-models.ps1")) else { return };
+    let Some(system) = std::env::var_os("SystemRoot") else { return };
+    let shell = PathBuf::from(system).join(r"System32/WindowsPowerShell/v1.0/powershell.exe");
+    let log = app.path().app_log_dir().ok()
+        .and_then(|dir| OpenOptions::new().create(true).append(true).open(dir.join("voice-session.log")).ok());
+    let result = command(shell)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script).arg("-Config").arg(config)
+        .arg("-DesktopProcessId").arg(std::process::id().to_string())
+        .stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null)).spawn();
+    if let Err(error) = result { eprintln!("Could not start the local voice services: {error}"); }
 }
 
 fn node_runs(program: &Path) -> bool {
@@ -1676,7 +1696,11 @@ fn main() {
             let async_app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 let destination_target = match boot_server(&async_app_handle) {
-                    Ok(announced_url) => announced_url,
+                    Ok(announced_url) => {
+                        #[cfg(windows)]
+                        start_desktop_voice_session(&async_app_handle);
+                        announced_url
+                    }
                     Err(startup_error) => {
                         if CUSTOM_FRAME {
                             let _ = primary_window.set_decorations(true);
@@ -2338,7 +2362,7 @@ mod tests {
         resident.set_tray_ready(true);
         assert!(!resident.should_hide_main_to_tray(&quit), "error or splash window without active backend must quit, never hide to tray");
         *super::locked(&resident.authenticated_url) = Some("http://127.0.0.1:4100/?token=abc".into());
-        assert!(resident.should_hide_main_to_tray(&quit));
+        assert_eq!(resident.should_hide_main_to_tray(&quit), !cfg!(windows));
         quit.allow_destroy();
         assert!(!resident.should_hide_main_to_tray(&quit));
 

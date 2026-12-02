@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.35.3
+
+### Fixed
+
+- Open Ancilla to start the Windows desktop app and its configured local voice workers. Closing the main window quits the app and stops its workers.
+- Desktop and Settings now offer Wi-Fi monitoring and the approved reconnect order only while the app is open. Upgrading removes the former sign-in registrations.
+
 ## 0.35.2
 
 ### Fixed

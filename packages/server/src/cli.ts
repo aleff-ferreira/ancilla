@@ -40,7 +40,9 @@ function formatCliUsage(): string {
     `  --workspace-root <dir>  restrict project, session, and file APIs to this directory (repeatable)`,
     ``,
     `Subcommands:`,
-    `  service install|status|uninstall   manage opt-in user-session background daemon`,
+    process.platform === "win32"
+      ? `  service status|uninstall   inspect or remove a legacy resident service`
+      : `  service install|status|uninstall   manage an opt-in user-session daemon`,
   ];
   return usageLines.join("\n");
 }

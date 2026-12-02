@@ -9,6 +9,10 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    "version": "0.35.3",
+    "body": "### Fixed\n\n- Open Ancilla to start the Windows desktop app and its configured local voice workers. Closing the main window quits the app and stops its workers.\n- Desktop and Settings now offer Wi-Fi monitoring and the approved reconnect order only while the app is open. Upgrading removes the former sign-in registrations."
+  },
+  {
     "version": "0.35.2",
     "body": "### Fixed\n\n- Schedule, replace, or cancel a timer to end the current call. Button requests accept trailing “please.”\n- Short factual questions reach the local conversation model with a smaller prompt. The call reports answer audio and playback separately from a thinking sound.\n- Local workers report queue and load state. The router retries lower GPU placements after a confirmed memory allocation failure."
   },

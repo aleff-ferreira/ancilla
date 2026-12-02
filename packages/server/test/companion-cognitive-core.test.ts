@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -30,7 +30,7 @@ import { MemoryStore, ValidationError } from "../src/assistant/store.js";
 import { parseTaskSpec, TaskStore } from "../src/assistant/tasks.js";
 import { WorkingMemoryAdapter } from "../src/assistant/workingMemoryAdapter.js";
 import { FileSecretStore, readMasterKeyFromFd } from "../src/connectors/secrets.js";
-import { renderLaunchdPlist, renderSystemdUnit, renderWindowsTaskXml } from "../src/daemonService.js";
+import { renderLaunchdPlist, renderSystemdUnit, runDaemonServiceCommand } from "../src/daemonService.js";
 import { CapabilityGuard, McpSchemaPinStore } from "../src/security/capabilityGuard.js";
 import { AncillaServer } from "../src/server.js";
 import { matchTrilingualStop, VapTurnProjector } from "../src/voice/interrupt.js";
@@ -397,7 +397,7 @@ describe("Persistent Cognitive Core — edge cases, boundaries, and security inv
     }
   });
 
-  it("awaits CLI service subcommands, emits UTF-8 Task Scheduler XML, and isolates concurrent FileSecretStore writes", async () => {
+  it("awaits CLI service subcommands, rejects Windows sign-in installation, and isolates concurrent FileSecretStore writes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ancilla-cli-reg-"));
     try {
       const cliPath = join(__dirname, "..", "src", "cli.js");
@@ -406,28 +406,11 @@ describe("Persistent Cognitive Core — edge cases, boundaries, and security inv
       assert.equal(typeof parsed.installed, "boolean");
       assert.equal(typeof parsed.running, "boolean");
 
-      const xml = renderWindowsTaskXml({
-        nodePath: "C:\\Program Files\\nodejs\\node.exe",
-        serverEntryPath: "C:\\ancilla\\server.cjs",
-        host: "127.0.0.1",
-        port: 4317,
-        dataDir: "C:\\Users\\user\\.ancilla",
-        tokenPath: "C:\\Users\\user\\.ancilla\\ancilla.token",
-      });
-      assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
-      assert.ok(!xml.includes("UTF-16"));
-      assert.throws(
-        () =>
-          renderWindowsTaskXml({
-            nodePath: "C:\\Program Files\\nodejs\\node.exe",
-            serverEntryPath: "C:\\ancilla\\server.cjs",
-            host: "127.0.0.1",
-            port: 4317,
-            dataDir: 'C:\\Users\\bad"quote\\.ancilla',
-            tokenPath: "C:\\Users\\user\\.ancilla\\ancilla.token",
-          }),
-        /double quotes/,
-      );
+      await assert.rejects(runDaemonServiceCommand("install", {
+        platform: "win32", dataDir: join(dir, "never-created"),
+        execImpl: () => assert.fail("No OS registration command should run"),
+      }), /Open the Ancilla desktop app/);
+      assert.equal(existsSync(join(dir, "never-created")), false);
 
       const unit = renderSystemdUnit({
         nodePath: "/opt/node$22/bin/node",

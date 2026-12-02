@@ -1,11 +1,6 @@
 # Desktop mode: the Sentinel
 
-Status: preview, Windows only, off until you switch it on. This is Desktop mode so far: a watcher that reads what Windows
-records about Wi-Fi and power, judges it with fixed rules, and keeps a history and an audit, one standing order that keeps
-Wi-Fi connected by itself once you have approved it (see "The order"), a way to keep all of that running when the Ancilla window
-is closed (see "Keeping it running when the window is closed"), and a note of what happened while you were away (see "Away").
-The screens (see "The screens") approve the order and switch the background Sentinel on, through the routes below. There is no
-model in it.
+Desktop mode is a Windows preview. While Ancilla is open, the Sentinel can watch Wi-Fi and power events, keep a local history, and carry out an approved Wi-Fi reconnect order. Turn on Watch in Desktop or Settings to use it.
 
 ## What it reads, and what it never does
 
@@ -29,13 +24,7 @@ kept, because Windows keeps that log at about 1 MB and rolls it over.
 
 ## Where things are kept
 
-In the data folder, under `sentinel/`: `history.sqlite` (events 90 days, adapter readings one a minute for 14 days, findings
-180 days), `audit.jsonl`, `settings.json` and a copy of `collector.ps1`. Nothing is created until something asks about the
-Sentinel or Watch is on. Network names are kept as plain text, only on this machine. The background Sentinel adds `instance.lock`
-(who runs the Sentinel now), `attach.token` (the secret the app presents to it), `standalone.log` (its own small log, 1 MB then
-one older copy) and, only while "keep running when the window is closed" is on, `launch.ps1`, `task.xml` and `registration.json`
-(what was registered, so that a move of the install is noticed). The folder is inside your Windows profile, which other standard
-users cannot read; the token is not meant to be readable by anyone else.
+The Sentinel keeps its history, audit, settings and collector in the app data folder under `sentinel/`. The instance lock prevents two open copies from watching the same data folder. Event history covers 90 days and adapter records cover 180 days.
 
 ## Away
 
@@ -46,7 +35,7 @@ and there was input within the last minute (the return is stamped with the time 
 begins at the last input, not at the reading); while the lock screen is up, typing the PIN does not end it. With no way to read the
 idle time, an unlocked screen on a machine that is awake ends it. The Sentinel **behaves exactly the same while you are away**:
 the order, the notices and the retries do not change, because that is when they matter. The absence is only recorded: `away` and
-`back` in the audit, and the absence is saved in the history so that a restart, or the hand-over to the background Sentinel, goes on
+`back` in the audit, and the absence is saved in the history so that the next session goes on
 with it. Switching Watch off during an absence forgets it (`away-forgotten`): nobody saw the rest of it.
 
 When you are back after at least 5 minutes, one finding of kind `away-summary` is written: how long you were away, how many times
@@ -55,44 +44,9 @@ open, and the causes (the driver ended the connection, no access point in range,
 the system does near a sleep and what you do yourself. It has no network name in it. It is a warning when something dropped and
 only history when nothing did ("The Wi-Fi stayed connected."). A shorter absence is recorded in the audit and not summarized.
 
-## Keeping it running when the window is closed
+## When the watcher runs
 
-The Sentinel is a module, and it runs in one of two places: inside the app's server, which ends with the window, or as a process
-of its own, `sentinel.cjs`, one bundled file started with the node that ships with Ancilla (it needs no `node_modules`; a test reads
-the compiled files and fails if its imports are anything but node's built-in modules and the Sentinel's own). It is the same code
-and the same folder, so settings, order, history and audit carry on across the move. **Only one runs at a time**: a lock file
-(`instance.lock`, created exclusively, rewritten every 5 s, stale after 20 s or when its process is gone, taken over by exactly one
-of several that find it stale) names the owner. The app takes the lock and runs the Sentinel itself when nobody else has it; when
-the standalone one holds it the app attaches to it instead, over HTTP on `127.0.0.1` and a port the standalone process chose
-(written in the lock file), with a token from `attach.token` in the request. The standalone server answers only a `Host` of
-`127.0.0.1:<port>` or `localhost:<port>` (a web page cannot reach it by a name that points at the loopback address), compares the
-token in constant time, answers the same requests the app does, streams "something changed" events (so the screens update as
-before) and stops when asked. A standalone process that finds the app's Sentinel running waits, and takes over within 3 s of the
-app letting go: that is how the order carries on after the window closes. A process that finds its lock taken over (the machine
-slept longer than the lock allows) stops acting at once and waits.
-
-It starts at sign-in only if **you** switch it on and confirm (the **Keep running when the window is closed** switch opens a
-dialog that says what will be created, and only the dialog's confirm button sends `POST /api/assistant/desktop/standalone` with
-`{"enable": true}`; nothing else does). That registers, for your own account and with your own rights, with no administrator
-prompt:
-
-- a **scheduled task** named "Ancilla Sentinel": at your sign-in, no time limit, not stopped on battery, one instance at a time,
-  restarted by Windows after a failure (every minute, up to 999 times) and started again every 5 minutes if it is not running. It
-  runs `launch.ps1` through PowerShell without a window (a console window would otherwise stay open), and that script starts the node
-  of this install on `sentinel.cjs` hidden and waits for it, so that the task is seen running and its exit code is the Sentinel's.
-  The script also passes its own process id (`--parent-pid`), and the Sentinel ends cleanly, within 2 s, when that process is gone:
-  in the live check the Sentinel the script had started was still running 1.5 s after its task was ended, so ending the script is
-  not relied on to end the Sentinel;
-- or, where Windows refuses a task to a standard account, a value in **your own Run key**, `HKCU\...\Run\Ancilla Sentinel`, that
-  starts the same script at sign-in. Nothing restarts it there if it stops, and the answer says so.
-
-Then the app releases its own Sentinel, starts the standalone one now (so that nobody has to sign out and in) and attaches to it.
-`{"enable": false}` stops the standalone Sentinel, removes the task and the Run value and the files it made, and the app runs the
-Sentinel itself again. Uninstalling Ancilla removes both too (an installer hook that also stops a running Sentinel, because it
-runs from the install folder, and during an update turns the task off while files are replaced, then back on). The registration
-runs only these commands, by full path, with an argument list and no shell, and refuses any other: `schtasks /Create /TN ... /XML ...
-/F`, `/Delete`, `/Run`, `/End`, `/Query` for that one task, and `reg add`, `delete` and `query` for that one value.
-
+Opening the Windows app restores Watch if you enabled it. Closing the main window stops the watcher and its approved order. Minimizing the window keeps the current session open. The installer removes legacy Windows sign-in registrations during upgrades.
 ## What counts as a problem
 
 Measured on one real PC over 40 days: 82 disconnects, 45 by the driver, 27 by the person, 10 by policy or a state change; 35
@@ -189,23 +143,11 @@ which the probe leaves out.
 ## The screens
 
 Everything starts off, and the screens say so. They are in two places that read and change the same state: the **Desktop** tab of
-the Assistant page, and a **Desktop mode** section of Settings that holds only the three switches.
+the Assistant page, and a **Desktop mode** section of Settings that holds only the two switches.
 
-**The switches.** *Watch the Wi-Fi* (the Sentinel reads the Windows log), *Let the approved order act* (Act: the order may run by
-itself), and *Keep running when the window is closed* (registers the start at sign-in, see above). The last one takes two steps,
-because it changes your Windows sign-in. Turning it on only opens a dialog, the same one in the tab and in Settings, that says in
-plain words what will be created: a scheduled task named "Ancilla Sentinel" for your own account, which starts the Sentinel at
-sign-in with your own rights and no administrator prompt, and which Windows starts again if it stops; your own Run list instead,
-if Windows refuses the task (nothing restarts it there); and that turning the switch off, or uninstalling Ancilla, removes it.
-Only the dialog's confirm button sends the call, once. Cancel, Escape and a click outside the dialog send nothing and leave the
-switch off (the switch shows what is set up, not what was asked). Turning the switch off only takes the start away, so it acts at
-once, with no dialog. The decision is a plain function (`keepRunningControls` in `packages/ui/src/model/desktop.ts`), and a test
-reads the compiled screens and fails if anything else builds the call. After the confirmation, starting the background Sentinel
-can take up to 20 seconds, so the switch shows progress and the request is not cut off at 10 seconds, and a refusal (not Windows,
-no bundle in this install, another process holds the Sentinel, it did not start in time) is shown in the server's own words. On a
-computer that is not Windows every switch is off and says why.
+*Watch the Wi-Fi* reads Windows events while the app is open. *Let the approved order act* allows the approved order to reconnect Wi-Fi during that session. Both switches are off by default.
 
-**Looking starts nothing.** Any request to the Sentinel except `GET /settings` makes the server open its history, take the lock
+**Looking starts nothing.** Any active Sentinel route except `GET /settings` makes the server open its history, take the lock
 and start its heartbeat, on every platform. So the app, at start and whenever the stream comes back, and the Settings section ask
 for the saved settings first, and read anything else only when Watch is on; the Settings section never reads the status. Only the
 Desktop tab, which a person opens on purpose, and a click on a switch start the Sentinel on a machine that never had Desktop mode
@@ -239,9 +181,7 @@ are never raised: they wait for a **daily digest** at 09:00 by the machine's clo
 something and only while the Sentinel is watching. The summary of an absence is shown once when you are back, and stays on the Desktop
 tab until you press *Got it*. One outage gives one critical: while the order is armed, the engine's own "Wi-Fi is down" is
 history and the order's notice ("Wi-Fi is down and the order has not fixed it") is the one that is raised; with no armed order the
-engine's finding is the critical one. Pressing a notice opens the Desktop tab. These notices need the Ancilla window (or the web
-page) to be open: the background Sentinel has no screen of its own, so with the window closed the order carries on and what it
-found waits on the Desktop tab.
+engine's finding is the critical one. Pressing a notice opens the Desktop tab.
 
 ## The interface
 
@@ -254,10 +194,7 @@ from the status of the link and the Sentinel's own history, no command is run). 
 defaults; it saves and returns the pin and the card text, and approves nothing), `POST /order/approve` with `{"pin": "..."}` (the
 pin that was shown; any other is refused) and `DELETE /order/approval`. All settings start off. Switching Watch on is refused
 off Windows. The status also carries `presence` (`state` unknown, here or away, since when, why, the last reading), and the
-findings include `away-summary`. The background Sentinel: `GET /standalone` (whether it can be offered here and why not, whether
-a start at sign-in is registered, by a task or the Run key, whether that is for another install than this one, and who runs the
-Sentinel now: this app, the standalone process, another process or nobody) and `POST /standalone` with `{"enable": true}` or
-`{"enable": false}`. A request that reaches the app while another Ancilla process runs the Sentinel gets a 409 that names it.
+findings include `away-summary`. Legacy requests to `/standalone` return HTTP 410.
 
 ## Measured
 
@@ -272,62 +209,20 @@ On the PC the rules were first drawn from (Windows 11 25H2, a Wi-Fi 7 adapter, 2
   of CPU to start and read an hour of log back, 11 threads, no process left behind. That is the price of a PowerShell script
   with no new toolchain; a compiled collector would be smaller.
 - Reading the log back from the start (51 days, 834 lines) took 3.5 s.
-- The standalone Sentinel, the real compiled entry run with the Ancilla node on that PC for a minute with Watch on and Act off: it
-  held the lock 0.3 s after it started; the node process takes 42 MB of working set and, with its PowerShell collector and that
-  process's console host, the whole thing about 153 MB; 1.3 s of CPU to start (the 45-day log read) and then 0.2 s over the next
-  51 s, about 0.4% of one core for node and PowerShell together, presence every 10 s included (the collector alone was 0.17% before
-  presence); presence readings reached the app over loopback with the token ("here", not locked, idle times of 0 to 1.6 s while
-  the person worked); it stopped cleanly when asked (exit 0, lock released, no process left) and the audit chain verified.
-  Presence costs: 0.26 s once to compile the idle stub, 2 ms per `GetLastInputInfo` call, about 8 ms per `LogonUI` lookup.
-- The same Sentinel as the single bundled file built the way the desktop script builds it (esbuild, one 135 KB file, 21 inputs, all
-  of them in `sentinel/`, `canonical.ts` and `errors.ts`; it requires only node's own modules), run with the Ancilla node from a
-  folder with no `node_modules` anywhere above it: it held the lock after 0.4 s, took 35 to 38 MB, showed live presence over
-  loopback and stopped cleanly.
-- The registration, run once live with the person's yes, as a standard account (not an administrator, no prompt): `schtasks
-  /Create` from the generated XML was accepted (so the Run key fallback was not needed and not exercised), `/Run` started the
-  Sentinel and it took the lock, and `/Delete` removed the task. Task Scheduler had also accepted the same XML when it was only
-  parsed into an in-memory task (a logon trigger for the account, a 5-minute repetition, the account's own token, least privilege, no
-  time limit, one instance, restart after failure every minute 999 times). The Sentinel the task had started was still running
-  1.5 s after the task was ended and removed, which is why the launch script now passes `--parent-pid`.
 - The screens: 59 tests of the words, requests, routing and notifications (plus 3 server tests: the profile list, the settings
   route, and that the host answers the saved settings without starting the Sentinel); 28 deliberate breaks of the compiled code,
   one per behavior (the wifi-down demotion, a first reading that is news, a finding said twice, the sticky flag, the batch, the
-  digest hour, an approval offered for an edited order, a stale order shown, a wrong pin, the standalone call built by another
-  switch, the dry-run default, the profile filter, a boot read that does not ask whether Watch is on, a digest asked for after Watch
+  digest hour, an approval offered for an edited order, a stale order shown, a wrong pin, the dry-run default, the profile filter, a boot read that does not ask whether Watch is on, a digest asked for after Watch
   was switched off, a host that starts the Sentinel to answer the saved settings, a Settings section that reads the status), each
   made a test fail.
-- The confirmation of the keep-running switch: 11 more tests (a flip only opens the dialog and sends nothing; the confirm sends
-  `enable: true` once, and a second click while the dialog closes sends nothing; Cancel, Escape and a click outside send nothing
-  and the switch stays off; flipping off acts at once; the dialog's words; the tab and Settings render the one view that holds
-  it), and 27 deliberate breaks of the compiled code (a flip that sends, a confirm that sends nothing, `enable: false` or twice, a
-  cancel that sends, an Escape that registers, buttons wired to each other, a dialog that is always open or missing from one
-  place, the words about the task name, the restart, the Run list and the uninstall), each made a test fail. In the web demo, with
-  its fake client and nothing registered, a headless browser flipped the switch: the dialog opened and the switch stayed off;
-  2.6 s after Cancel, and after Escape, the switch was still off with no progress shown (a stray call would have turned it on after
-  1.5 s); a confirm closed the dialog, showed the progress line and 2.8 s later the switch was on; flipping it off showed progress
-  at once with no dialog. The same dialog opened from the Settings section.
 
 ## Limits
 
-- Unless you switch on the background Sentinel it runs inside the Ancilla server and stops when the app does. With it on, it runs
-  from sign-in to sign-out: after a reboot nobody is logged in, so nothing of the Sentinel runs until you log in (Windows' own
-  auto-connect still works then); a fixed-command watchdog at system level would cover that and needs the administrator helper
-  that is not decided. A PC that is asleep, shut down or signed out is not watched.
-- Not run live: the lock screen reading (a `LogonUI.exe` in your session is how Windows 10 and 11 show it, but it was not seen here
-  because the session never locked the screen; only "not locked" and idle times were read); a machine whose policy refuses a
-  logon task to a standard account (here it was accepted, so the Run key fallback has only been tested against a command double);
-  what the installer hooks do (they need an installer to run in; the release rehearsal builds one and shows whether the script
-  compiles); the start at sign-in after an actual sign-out; and the Sentinel ending with its task after `--parent-pid` was added
-  (the real-process test shows it ends within seconds of its launcher; the live check was not repeated).
-- A console window can flash at sign-in: the launch script starts the Sentinel hidden, but PowerShell creates its own console
-  before it can hide itself. Not observed: the live check started the task by hand, not at a sign-in.
+- The Sentinel watches while Ancilla is open and the PC is awake. Windows manages its own network connection outside that session.
+- The lock screen reading has only been tested with an unlocked session.
 - The order cannot restart the adapter or the Wi-Fi service (administrator rights), cannot fix a weak signal, a dead router or
   a PC that is asleep.
-- Not run on the real PC: the Settings switch itself and its confirmation dialog (the live registration above was run by a
-  script, not from a click on the switch), and whether a critical notice stays on screen in the desktop shell (the notification
-  plugin it uses takes no "stay" flag; a browser does). The screens were checked in the web demo, where the routes are answered
-  from made-up networks, and by tests.
-- The notices come from the open window: with it closed the order still acts, and the summary and findings wait on the Desktop tab.
+- The desktop shell controls how long its native notifications remain visible.
 - The order was run live on one PC with one Wi-Fi network; a PC with two present Wi-Fi adapters gets a notice and no action.
 - The reconnect for a missing internet was not run live: a half-dead link cannot be made without changing a firewall or network
   setting. It is proven on a fake clock (3 minutes, then every 10, the second proof, the guards), and the TCP part was run live,

@@ -1,4 +1,4 @@
-import type { DesktopDigestView, DesktopFindingView, DesktopManifestView, DesktopOrderView, DesktopProfilesView, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "@ancilla/ui";
+import type { DesktopDigestView, DesktopFindingView, DesktopManifestView, DesktopOrderView, DesktopProfilesView, DesktopSettingsView, DesktopStatusView } from "@ancilla/ui";
 
 /**
  * Desktop mode in the browser demo: the Sentinel's HTTP surface answered from a small in-memory state, so that the Desktop tab can
@@ -56,7 +56,6 @@ export class DemoDesktop {
   private settings: DesktopSettingsView = { watch: true, act: false, dryRun: false };
   private manifest: DesktopManifestView | null = manifestOf(["Example Home"], null);
   private approval: { pin: string; at: number } | null = null;
-  private keepRunning = false;
   private readonly findings: DesktopFindingView[] = [
     {
       id: "away-summary:1@1",
@@ -86,10 +85,6 @@ export class DemoDesktop {
     };
   }
 
-  private standalone(): DesktopStandaloneView {
-    return { available: true, reason: null, registered: this.keepRunning, via: this.keepRunning ? "task" : null, stale: false, owner: this.keepRunning ? "standalone" : "this-app", note: null };
-  }
-
   async route(method: string, sub: string, query: URLSearchParams, body: Record<string, unknown>): Promise<unknown> {
     if (method === "GET" && sub === "") {
       const status: DesktopStatusView = {
@@ -108,13 +103,6 @@ export class DemoDesktop {
     if (method === "PATCH" && sub === "/settings") {
       for (const key of ["watch", "act", "dryRun"] as const) if (typeof body[key] === "boolean") this.settings[key] = body[key];
       return { settings: { ...this.settings } };
-    }
-    if (method === "GET" && sub === "/standalone") return { standalone: this.standalone() };
-    if (method === "POST" && sub === "/standalone") {
-      // Registering the start at sign-in and waiting for the standalone process to take over is not instant.
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
-      this.keepRunning = body["enable"] === true;
-      return { standalone: this.standalone() };
     }
     if (method === "GET" && sub === "/profiles") {
       const profiles: DesktopProfilesView = { connected: "Example Home", known: [{ name: "Example Home", lastSeen: Date.now() - MIN }, { name: "Example Phone", lastSeen: Date.now() - 26 * 3_600_000 }, { name: "Example Cafe", lastSeen: Date.now() - 9 * 24 * 3_600_000 }] };

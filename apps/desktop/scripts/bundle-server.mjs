@@ -112,19 +112,6 @@ async function buildServerBundle() {
   });
 }
 
-// The Sentinel as a process of its own, started at sign-in by the task the person switches on in Settings. It runs on node's built-in
-// modules only (packages/server/test/sentinel-standalone-imports.test.ts keeps it so), so the single file is all it needs.
-async function buildSentinelBundle() {
-  await esbuild.build({
-    entryPoints: [path.join(repositoryRoot, "packages", "server", "src", "sentinel", "main.ts")],
-    bundle: true,
-    platform: "node",
-    format: "cjs",
-    outfile: path.join(tauriResourcesDir, "sentinel.cjs"),
-    logLevel: "info",
-  });
-}
-
 async function buildAsrWorkerBundle() {
   const asrEntry = path.join(repositoryRoot, "packages", "server", "src", "voice", "engines", "asr-worker.ts");
   const asrOutput = path.join(tauriResourcesDir, "asr-worker.cjs");
@@ -142,6 +129,7 @@ async function buildAsrWorkerBundle() {
 await prepareResourceDirectories();
 await fs.copyFile(path.join(repositoryRoot, "packages/server/sidecars/windows-private-wifi.ps1"), path.join(tauriResourcesDir, "windows-private-wifi.ps1"));
 const localVoiceDir = path.join(tauriResourcesDir, "local-voice");
+await fs.rm(localVoiceDir, { recursive: true, force: true });
 await fs.cp(path.join(repositoryRoot, "scripts/voice/local-stack"), localVoiceDir, { recursive: true, filter: (p) => !p.endsWith("__pycache__") });
 await fs.copyFile(path.join(repositoryRoot, "scripts/voice/local-model-service.py"), path.join(localVoiceDir, "local-model-service.py"));
 await stageFrontendAssets();
@@ -154,7 +142,6 @@ await fs.writeFile(path.join(tauriResourcesDir, "frontend-assets.json"), JSON.st
 await fs.copyFile(path.join(scriptDirectory, "retain-frontend-assets.ps1"), path.join(tauriResourcesDir, "retain-frontend-assets.ps1"));
 await stageLegalArtifacts();
 await buildServerBundle();
-await buildSentinelBundle();
 await buildAsrWorkerBundle();
 
 console.log("bundled desktop resources into src-tauri/resources");

@@ -13,12 +13,11 @@ import {
   nextDigestAt,
   routeDesktop,
   spokenMs,
-  standaloneLine,
   startingPick,
   switchesReads,
 } from "../src/model/desktop.js";
 import type { DesktopSeverity } from "../src/types.js";
-import { finding, manifest, noOrder, order, settings, standalone } from "./desktop-fixtures.js";
+import { finding, manifest, noOrder, order, settings } from "./desktop-fixtures.js";
 
 /**
  * Desktop mode, as the screens read it: the words of the order, which networks the card offers and what it sends, what is still
@@ -88,13 +87,12 @@ describe("which networks the card offers, and what it sends", () => {
     assert.equal(isEdited(noOrder(), ["Example Home"], ""), false, "nothing is saved yet, so there is nothing to differ from");
   });
 
-  it("sends exactly what was shown: the pin on the card for the approval, the one setting for a switch, and the standalone call only when built for that switch", () => {
+  it("sends exactly what was shown: the pin on the card for the approval, the one setting for a switch", () => {
     const shown = order();
     assert.deepEqual(desktopRequests.approve(shown), { method: "POST", path: "/desktop/order/approve", body: { pin: shown.pin } });
     assert.deepEqual(desktopRequests.revoke(), { method: "DELETE", path: "/desktop/order/approval" });
     assert.deepEqual(desktopRequests.setting({ dryRun: true }), { method: "PATCH", path: "/desktop/settings", body: { dryRun: true } });
     assert.deepEqual(desktopRequests.setting({ watch: false }), { method: "PATCH", path: "/desktop/settings", body: { watch: false } });
-    assert.deepEqual(desktopRequests.standalone(true), { method: "POST", path: "/desktop/standalone", body: { enable: true } });
     assert.deepEqual(desktopRequests.saveOrder(shown, ["Example Home"], ""), { method: "PUT", path: "/desktop/order", body: { ...shown.manifest, fallback: null } });
   });
 });
@@ -124,14 +122,6 @@ describe("what the switches read", () => {
 });
 
 describe("the keep-running switch, in words", () => {
-  it("says why it is not offered, and what it does when it is on", () => {
-    assert.equal(standaloneLine(null), "");
-    assert.equal(standaloneLine(standalone({ available: false, reason: "Only on the installed app." })), "Only on the installed app.");
-    assert.match(standaloneLine(standalone()), /^Off: the Sentinel stops when you close Ancilla\./);
-    assert.match(standaloneLine(standalone({ registered: true, via: "task", owner: "standalone" })), /starts when you sign in, and again if it stops\. It is running in the background now\./);
-    assert.match(standaloneLine(standalone({ registered: true, via: "run-key", owner: "this-app" })), /starts when you sign in\. It will take over when you close the window\./);
-    assert.match(standaloneLine(standalone({ registered: true, via: "task", owner: "nobody", stale: true })), /It is not running yet\. It is set up for another install/);
-  });
 });
 
 describe("which findings are news, and how loudly", () => {

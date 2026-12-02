@@ -1,4 +1,4 @@
-import type { DesktopFindingView, DesktopManifestView, DesktopOrderView, DesktopSettingsView, DesktopStandaloneView, DesktopStatusView } from "../src/types.js";
+import type { DesktopFindingView, DesktopManifestView, DesktopOrderView, DesktopSettingsView, DesktopStatusView } from "../src/types.js";
 
 /** Fixtures for Desktop mode. Every network is made up. */
 
@@ -34,7 +34,6 @@ export const noOrder = (): DesktopOrderView => order({ manifest: null, pin: null
 
 export const settings = (over: Partial<DesktopSettingsView> = {}): DesktopSettingsView => ({ watch: false, act: false, dryRun: false, ...over });
 
-export const standalone = (over: Partial<DesktopStandaloneView> = {}): DesktopStandaloneView => ({ available: true, reason: null, registered: false, via: null, stale: false, owner: "this-app", note: null, ...over });
 
 export const status = (over: Partial<DesktopStatusView> = {}): DesktopStatusView => ({
   supported: true,

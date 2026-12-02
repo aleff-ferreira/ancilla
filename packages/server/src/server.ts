@@ -172,7 +172,6 @@ import { isDeviceTokenPathAllowed, isWorkspacePathAllowed, normalizeWorkspaceRoo
 import { CloudSyncManager } from "./cloud/syncManager.js";
 import { PowerShellCollector } from "./sentinel/collector.js";
 import { SentinelHost } from "./sentinel/host.js";
-import { standaloneSupport } from "./sentinel/registrar.js";
 import { isSentinelPath } from "./sentinel/routes.js";
 import { SentinelService } from "./sentinel/service.js";
 import { runBrainReadStep, runBrainWriteStep } from "./assistant/brain-step.js";
@@ -199,7 +198,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.35.2";
+export const ANCILLA_VERSION = "0.35.3";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -1438,14 +1437,10 @@ export class AncillaServer {
     return this.connectorRunner;
   }
 
-  /**
-   * Whoever runs the Sentinel, made on first use: this process (it watches the machine only when the person has switched Watch on)
-   * or the standalone Sentinel that the person asked, in Settings, to keep running when the window is closed.
-   */
+  /** Opens the in-process desktop watcher on demand. */
   private sentinelHostFor(): SentinelHost {
     if (!this.sentinelHost) {
       const folder = this.options.dataDir === ":memory:" ? null : join(this.options.dataDir, "sentinel");
-      const { registrar, unavailable } = standaloneSupport({ dir: folder });
       this.sentinelHost = new SentinelHost({
         dir: folder,
         makeService: () =>
@@ -1455,10 +1450,7 @@ export class AncillaServer {
             emit: (event) => this.emit("ancilla", event),
             log: (line) => this.log(line),
           }),
-        emit: (event) => this.emit("ancilla", event),
         log: (line) => this.log(line),
-        registrar,
-        unavailable,
       });
     }
     return this.sentinelHost;
@@ -2593,8 +2585,7 @@ export class AncillaServer {
     ) {
       this.cloudSyncFor().startAutoSyncIfConfigured();
     }
-    // The Sentinel opens here only when Watch was left on; otherwise it opens when something asks about it. It is taken over here,
-    // or, when the standalone Sentinel already runs it, attached to. Cloud hosts do not run the desktop Wi-Fi/power Sentinel.
+    // Restore the watcher for this app session if the user left Watch on.
     if (!this.closed && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
       try {
         await this.sentinelHostFor().start();

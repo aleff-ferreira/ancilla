@@ -35,8 +35,8 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.35.2**
-    You can schedule or cancel a hang-up during a call. Short questions get a faster reply, and local worker status shows when a model is waiting, loading, or answering.
+    **New in 0.35.3**
+    Open Ancilla to start the Windows app and its local voice models. Closing the main window stops the app, its workers, and desktop monitoring. Upgrading removes its old sign-in tasks.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

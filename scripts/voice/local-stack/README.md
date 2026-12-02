@@ -1,7 +1,7 @@
 # Local voice services
 
-Run `python3 prepare.py --model-root /mnt/ai/models --library-dir /path/to/cuda/lib --output /tmp/ancilla-voice-stage` inside WSL. Use the root containing the models and runtimes listed in the templates. The script validates both worker binaries and weights before staging files.
+Inside WSL, run `python3 prepare.py --model-root /mnt/ai/models --library-dir /path/to/cuda/lib --output /tmp/ancilla-voice-stage`. Copy the staged router and JSON profiles into `~/.local/share/ancilla-voice/`. The conversation model uses the CPU. Named jobs share one GPU slot and expose their status on loopback.
 
-Copy the generated Python router and JSON profile into `~/.local/share/ancilla-voice/` and the two user units into `~/.config/systemd/user/`. Run `systemctl --user daemon-reload` and start the two services. The conversation service uses CPU. Named jobs share one GPU slot. Each worker exposes its phase and queue depth through its loopback health endpoint.
+The Windows desktop starts these workers when you open Ancilla and stops them when you close its main window. The model volume configuration lives in `%LOCALAPPDATA%\AncillaVoiceModels\model-volume.json`. Set `distro` to the WSL distribution, `uuid` to the ext4 filesystem identifier, `mount` to its Linux mount point, `disk` to the absolute Windows VHD path and `attachTask` to the existing on-demand volume attachment task.
 
-The optional Windows sign-in launcher reads `model-volume.json` beside the script. Supply the WSL distribution in `distro`, the ext4 filesystem identifier in `uuid`, the Linux mount point in `mount`, the absolute Windows VHD path in `disk`, and the name of the existing attachment task in `attachTask`. It validates the task and the mounted filesystem before starting the user services.
+The launcher verifies the attachment command and the mounted filesystem. Existing installations can use their saved conversation-model arguments from `ancilla-local-talker.service`. The desktop launches the model processes directly as the WSL user.

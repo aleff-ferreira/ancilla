@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage model profiles and user units without touching running services."""
+"""Stage desktop voice profiles and their model router."""
 
 import argparse
 import json
@@ -31,6 +31,10 @@ def main():
         for key in ("weights", "binary"):
             if not Path(profile[key]).is_file():
                 cli.error(f"{model} {key} is missing at {profile[key]}")
+    talker = json.loads(inputs["desktop-talker.json"])["argv"]
+    for path in (talker[0], talker[talker.index("--model") + 1]):
+        if not Path(path).is_file():
+            cli.error(f"The conversation model requires {path}")
     router = here / "local-model-service.py"
     if not router.is_file():
         router = here.parent / router.name

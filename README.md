@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.35.2:** Schedule or cancel a hang-up during a call, get faster replies to short questions, and see when local workers are waiting, loading, or answering. [Read the release notes](docs/CHANGELOG.md#0352).
+> **New in 0.35.3:** Windows starts Ancilla when you open the app. Closing its main window stops desktop monitoring and the local voice workers. [Release notes](docs/CHANGELOG.md#0353).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 
 /**
  * Opt-in user-space service installer for running `ancilla-server` as a persistent background resident daemon
- * (`systemd --user` on Linux, `LaunchAgents` on macOS, or user Scheduled Task on Windows).
+ * (`systemd --user` on Linux or `LaunchAgents` on macOS). Windows retains status and removal for legacy tasks.
  *
  * Never runs with root/admin elevation, never enables itself without an explicit `ancilla-server service install`,
  * and binds strictly to `127.0.0.1` with a generated 256-bit `--token` stored in `<dataDir>/resident.token` (mode 0600)
@@ -182,55 +182,6 @@ export function renderLaunchdPlist(opts: {
   ].join("\n");
 }
 
-export function renderWindowsTaskXml(opts: {
-  nodePath: string;
-  serverEntryPath: string;
-  dataDir: string;
-  host: string;
-  port: number;
-  tokenPath: string;
-}): string {
-  validateHostAndPort(opts.host, opts.port);
-  for (const [label, p] of [
-    ["nodePath", opts.nodePath],
-    ["serverEntryPath", opts.serverEntryPath],
-    ["dataDir", opts.dataDir],
-    ["tokenPath", opts.tokenPath],
-  ] as const) {
-    assertSafeServiceValue(label, p);
-    if (p.includes('"')) {
-      throw new Error(`Invalid resident service ${label}: double quotes are not permitted in Windows paths.`);
-    }
-  }
-  const cmdArgs = [
-    `"${opts.serverEntryPath}"`,
-    `--host ${opts.host}`,
-    `--port ${opts.port}`,
-    `--data-dir "${opts.dataDir}"`,
-    `--token-file "${opts.tokenPath}"`,
-    "--resident",
-  ].join(" ");
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
-    "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>",
-    "  <Settings>",
-    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
-    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
-    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
-    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
-    "  </Settings>",
-    '  <Actions Context="Author">',
-    "    <Exec>",
-    `      <Command>${xmlEscape(opts.nodePath)}</Command>`,
-    `      <Arguments>${xmlEscape(cmdArgs)}</Arguments>`,
-    "    </Exec>",
-    "  </Actions>",
-    "</Task>",
-    "",
-  ].join("\n");
-}
-
 export async function runDaemonServiceCommand(
   action: ServiceAction,
   options: DaemonServiceOptions,
@@ -246,6 +197,12 @@ export async function runDaemonServiceCommand(
   const unitPath = unitPathForPlatform(platform, home, dataDir);
   const tokenPath = join(dataDir, "resident.token");
 
+  if (action === "install" && platform === "win32") {
+    throw new Error("Open the Ancilla desktop app to start it on Windows.");
+  }
+  if (action === "install" && platform !== "linux" && platform !== "darwin") {
+    throw new Error("Service installation is available on Linux and macOS.");
+  }
   if (action === "install") {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     mkdirSync(dirname(unitPath), { recursive: true });
@@ -269,9 +226,7 @@ export async function runDaemonServiceCommand(
             tokenPath,
             logPath: join(dataDir, "resident-server.log"),
           })
-        : platform === "win32"
-          ? renderWindowsTaskXml({ nodePath, serverEntryPath, dataDir, host, port, tokenPath })
-          : renderSystemdUnit({ nodePath, serverEntryPath, dataDir, host, port, tokenPath });
+        : renderSystemdUnit({ nodePath, serverEntryPath, dataDir, host, port, tokenPath });
 
     writeFileSync(unitPath, content, "utf8");
     if (options.dryRun) {
@@ -290,29 +245,16 @@ export async function runDaemonServiceCommand(
         detail: enabled.ok ? "systemd --user ancilla.service enabled and started." : `Unit written; systemctl reported: ${enabled.stderr.trim()}`,
       };
     }
-    if (platform === "darwin") {
-      exec("launchctl", ["unload", unitPath]);
-      const loaded = exec("launchctl", ["load", "-w", unitPath]);
-      return {
-        platform,
-        installed: true,
-        running: loaded.ok,
-        unitPath,
-        dataDir,
-        port,
-        detail: loaded.ok ? "LaunchAgent app.ancilla.server loaded." : `Plist written; launchctl reported: ${loaded.stderr.trim()}`,
-      };
-    }
-    const created = exec("schtasks", ["/Create", "/TN", "AncillaResidentServer", "/XML", unitPath, "/F"]);
-    if (created.ok) exec("schtasks", ["/Run", "/TN", "AncillaResidentServer"]);
+    exec("launchctl", ["unload", unitPath]);
+    const loaded = exec("launchctl", ["load", "-w", unitPath]);
     return {
       platform,
       installed: true,
-      running: created.ok,
+      running: loaded.ok,
       unitPath,
       dataDir,
       port,
-      detail: created.ok ? "Scheduled Task AncillaResidentServer registered." : `Task XML written; schtasks reported: ${created.stderr.trim()}`,
+      detail: loaded.ok ? "LaunchAgent app.ancilla.server loaded." : `Plist written; launchctl reported: ${loaded.stderr.trim()}`,
     };
   }
 
