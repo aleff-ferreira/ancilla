@@ -15,7 +15,7 @@ Ancilla is an open-source desktop and web workspace built for Meta's Muse Code C
 - `packages/daemon`: MSP protocol integration (`@muse-code/sdk`), `muse serve` stdio supervision, and SQLite persistence.
 - `packages/server`: HTTP and Server-Sent Events (SSE) API bridge, CLI profile management, assistant runtime, and research orchestration.
 - `packages/ui`: Shared React interface and state models consumed by both desktop and web targets.
-- `apps/desktop`: Tauri v2 native desktop shell (`src-tauri`) bundling the server sidecar across Windows (native and WSL2), macOS, and Linux.
+- `apps/desktop`: Tauri v2 native desktop shell (`src-tauri`) bundling the server sidecar across Windows (native and WSL2) and Linux.
 - `apps/web`: Browser entry point and standalone simulated demo environment.
 
 ## Building and Testing

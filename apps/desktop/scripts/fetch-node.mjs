@@ -18,16 +18,6 @@ const TARGET_DISTRIBUTIONS = {
     format: "zip",
     executableRelPath: "node.exe",
   },
-  "aarch64-apple-darwin": {
-    archiveBase: `node-${PINNED_NODE_RELEASE}-darwin-arm64`,
-    format: "tar.gz",
-    executableRelPath: "bin/node",
-  },
-  "x86_64-apple-darwin": {
-    archiveBase: `node-${PINNED_NODE_RELEASE}-darwin-x64`,
-    format: "tar.gz",
-    executableRelPath: "bin/node",
-  },
   "x86_64-unknown-linux-gnu": {
     archiveBase: `node-${PINNED_NODE_RELEASE}-linux-x64`,
     format: "tar.gz",
@@ -44,9 +34,6 @@ function detectHostTriple() {
   const { platform, arch } = process;
   if (platform === "win32") {
     return "x86_64-pc-windows-msvc";
-  }
-  if (platform === "darwin") {
-    return arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
   }
   if (platform === "linux") {
     return arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
@@ -160,32 +147,15 @@ async function installRuntimeLicense(sourceLicensePath) {
   console.log(`license ready: ${legalLicenseDest}`);
 }
 
-if (!activeTarget) {
-  throw new Error("Target triple could not be determined. Please set ANCILLA_NODE_TARGET environment variable.");
+if (!Object.hasOwn(TARGET_DISTRIBUTIONS, activeTarget)) {
+  throw new Error(`Unsupported desktop runtime target: ${activeTarget ?? process.platform}. Choose a Windows or Linux target.`);
 }
 
 await fs.rm(tauriBinariesDir, { recursive: true, force: true });
 await fs.mkdir(tauriBinariesDir, { recursive: true });
 
-if (activeTarget === "universal-apple-darwin") {
-  const armArtifacts = await resolveNodeArtifacts("aarch64-apple-darwin");
-  const x64Artifacts = await resolveNodeArtifacts("x86_64-apple-darwin");
-
-  await installSidecarBinary(armArtifacts.binary, "aarch64-apple-darwin");
-  await installSidecarBinary(x64Artifacts.binary, "x86_64-apple-darwin");
-
-  const universalBinaryPath = path.join(tauriBinariesDir, "node-universal-apple-darwin");
-  child_process.execFileSync("lipo", ["-create", armArtifacts.binary, x64Artifacts.binary, "-output", universalBinaryPath], {
-    stdio: "inherit",
-  });
-  await fs.chmod(universalBinaryPath, 0o755);
-  console.log(`sidecar ready: ${universalBinaryPath}`);
-
-  await installRuntimeLicense(armArtifacts.license);
-} else {
-  const targetArtifacts = await resolveNodeArtifacts(activeTarget);
-  await installSidecarBinary(targetArtifacts.binary, activeTarget);
-  await installRuntimeLicense(targetArtifacts.license);
-}
+const targetArtifacts = await resolveNodeArtifacts(activeTarget);
+await installSidecarBinary(targetArtifacts.binary, activeTarget);
+await installRuntimeLicense(targetArtifacts.license);
 
 console.log(`bundled Node.js ${PINNED_NODE_RELEASE} for ${activeTarget}`);

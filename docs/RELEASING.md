@@ -1,6 +1,6 @@
 # Releasing Ancilla
 
-A release is a `vX.Y.Z` tag on `main`. Pushing the tag runs the [Release workflow](../.github/workflows/release.yml), which builds the desktop app for Windows, macOS and Linux into a **private draft** release. Nothing is public until a last job has checked the whole draft and published it. The release is then "Ancilla vX.Y.Z", with `latest.json` for Windows, macOS and AppImage updates. Linux packages are updated by installing the next package.
+A release is a `vX.Y.Z` tag on `main`. Pushing the tag runs the [Release workflow](../.github/workflows/release.yml), which builds the desktop app for Windows and Linux into a **private draft** release. Nothing is public until a last job has checked the whole draft and published it. The release is then "Ancilla vX.Y.Z", with `latest.json` for Windows and AppImage updates. Linux packages are updated by installing the next package.
 
 > **Status.** This draft-first pipeline was written and reviewed without being run on GitHub: its pure parts (signature verification, the draft checks, the version and attribution rules, the workflow's structure) are tested in `scripts/test`, but the workflow itself, the uploads through `gh api` and the approval step are not. Rehearse it (below) before relying on it for a real release, and read the log of that first run.
 
@@ -20,9 +20,9 @@ The workflow asks for `contents: write` and nothing else, and uploads with its o
 
 ### 2. A tag ruleset for `v*` (required)
 
-The signing key is a repository secret, so **any tag that matches `v*` runs the three build jobs with the key**, and anyone who can push to the repository can push a tag. Create a tag ruleset (Settings, Rules, Rulesets, New tag ruleset) that targets `v*`, is active, and restricts creation, update and deletion of those tags to the maintainer.
+The signing key is a repository secret, so **any tag that matches `v*` runs the two build jobs with the key**, and anyone who can push to the repository can push a tag. Create a tag ruleset (Settings, Rules, Rulesets, New tag ruleset) that targets `v*`, is active, and restricts creation, update and deletion of those tags to the maintainer.
 
-A ruleset does not cover a manual run: anyone who can write to the repository can also start the workflow by hand from a branch, and the workflow that runs is the one on that branch, with the key (see [Rehearsing](#rehearsing)). That is why write access to this repository is trust in the signing key. The alternative that closes it is to move the key out of the repository secrets into a secret of an environment whose deployment policy allows only `v*` tags, and name that environment in the three build jobs. The workflow does not do that today: the build jobs would wait on the environment, and a rehearsal from a branch would no longer get the key.
+A ruleset does not cover a manual run: anyone who can write to the repository can also start the workflow by hand from a branch, and the workflow that runs is the one on that branch, with the key (see [Rehearsing](#rehearsing)). That is why write access to this repository is trust in the signing key. The alternative that closes it is to move the key out of the repository secrets into a secret of an environment whose deployment policy allows only `v*` tags, and name that environment in the two build jobs. The workflow does not do that today: the build jobs would wait on the environment, and a rehearsal from a branch would no longer get the key.
 
 ### 3. The updater signing key
 
@@ -40,7 +40,7 @@ Every build job checks for `TAURI_SIGNING_PRIVATE_KEY` before anything else and 
 
 > **Back the key up**, somewhere other than this machine: a password manager, an encrypted drive. If it is lost, no later release can be signed with it, and every installed copy of Ancilla stops updating for good; the only way forward is for each user to download and install a new build by hand. If it leaks, replace it (below) as soon as you can.
 
-The key reaches only the three build jobs. The publish job and the rehearsal's closing job have no secret at all but the workflow's own token.
+The key reaches only the two build jobs. The publish job and the rehearsal's closing job have no secret at all but the workflow's own token.
 
 ## Cutting a release
 
@@ -77,7 +77,7 @@ The key reaches only the three build jobs. The publish job and the rehearsal's c
    git push origin v0.20.4
    ```
 
-8. Wait for the three builds. A **draft** release "Ancilla v0.20.4" appears on the Releases page, visible only to people who can write to the repository. Review it there (see [Reviewing the draft](#reviewing-the-draft)), then approve the `publish` job in the run's page. It checks everything again and publishes.
+8. Wait for both builds. A **draft** release "Ancilla v0.20.4" appears on the Releases page, visible only to people who can write to the repository. Review it there (see [Reviewing the draft](#reviewing-the-draft)), then approve the `publish` job in the run's page. It checks everything again and publishes.
 9. Afterwards, update an older installed copy with Check for updates, in Settings or the command palette.
 
 ## Rehearsing
@@ -88,7 +88,7 @@ gh workflow run release.yml --repo aleff-ferreira/ancilla --ref <branch> -f dry_
 
 (`--repo` explicitly targets the official repository `aleff-ferreira/ancilla`.) A rehearsal runs the whole pipeline from a branch or tag, with the real signing key, and publishes nothing:
 
-- The three builds run as for a release, into a draft tagged `dry-run-<run id>`. The draft is created as a **prerelease**, so even a mistake that published it could never become the latest release the updater reads.
+- Both builds run as for a release, into a draft tagged `dry-run-<run id>`. The draft is created as a **prerelease**, so even a mistake that published it could never become the latest release the updater reads.
 - The `dry-run` job then runs the checks the publish job runs: the configuration against the previous release's, every asset, `latest.json`, every signature against its installer's bytes and the trusted key, the AppImage's digest. It never publishes.
 - Because those include the **version going up**, rehearse a tree whose version is already the next one (after `version:bump`), not the last release's: a rehearsal of the version that is already published fails its early check within seconds, which is the check working.
 - That job ends by deleting the draft, whether the builds passed, failed or were cancelled. If it cannot (a deleted run, a revoked token), delete a leftover `dry-run-*` draft by hand.
@@ -99,18 +99,17 @@ A rehearsal proves that the builds, the repack, the signing, the verification ag
 
 ## What the workflow does
 
-Three build jobs run one after another: Windows, then macOS, then Linux. Each merges its platform into the draft's `latest.json`, and running them side by side could drop a platform from auto-update. Expect the whole run to take a while; the universal macOS build alone is 15 to 25 minutes.
+Windows creates the draft first. Linux adds its packages to the same draft so the two jobs update `latest.json` in sequence.
 
 **Windows**, first: checks the key, notes when the run started, checks the tag against the version in the files (a rehearsal on a branch only checks the files against each other), then **refuses a tag that already has a published release and deletes any draft an earlier attempt left for it**, since tauri-action finds a release by tag, published or not, and would write into it. It also reads the trusted updater key (below) at once, and compares `tauri.conf.json` with the previous release's (the same comparison the publish job makes, listed there), so that a repository with no published release to take it from, or a configuration that would strand installed copies, fails in seconds and not after the builds. Then it builds, signs and uploads to a new draft.
 
 Jobs that verify the updater key fetch the release tags during checkout. They can then read the previous release’s configuration from a private repository after checkout removes its credential. Downloads from a private release require GitHub access. The desktop updater requests its feed anonymously.
 
-**macOS** and **Linux** add their platforms to the same draft, and each stops if it found a different draft from the Windows job's.
+The **Linux** job checks that its upload went to the draft created by the Windows job.
 
 | Platform | To install | For the updater |
 | --- | --- | --- |
 | Windows x64 | `Ancilla_X.Y.Z_x64-setup.exe` | the same installer, plus its `.sig` |
-| macOS, Apple Silicon and Intel | `Ancilla_X.Y.Z_universal.dmg` | an `.app.tar.gz`, plus its `.sig` |
 | Linux x86_64, Debian/Ubuntu | `Ancilla_X.Y.Z_amd64.deb` | install the next package manually |
 | Linux x86_64, Fedora/RPM | `Ancilla-X.Y.Z-1.x86_64.rpm` | install the next package manually |
 | Linux x86_64, portable | `Ancilla_X.Y.Z_amd64.AppImage` | the same AppImage, plus its `.sig` |
@@ -144,11 +143,11 @@ Linux packages keep Node in `/usr/lib/Ancilla/resources/node`, with the server a
 
 ## Reviewing the draft
 
-Before approving the publish job, open the draft on the Releases page and look at what no check can judge: the notes read as they should (they are also what the app shows as the update's notes), the right five installers and `latest.json` are there, nothing odd is attached. For a release that changes how the desktop app starts, do more first: see [Before a release that changes the boot path](#before-a-release-that-changes-the-boot-path).
+Before approving the publish job, open the draft on the Releases page and look at what no check can judge: the notes read as they should (they are also what the app shows as the update's notes), the four installers and `latest.json` are there, nothing odd is attached. For a release that changes how the desktop app starts, do more first: see [Before a release that changes the boot path](#before-a-release-that-changes-the-boot-path).
 
 ## When something goes wrong
 
-- **A build job failed on something passing**, like a runner or an upload: re-run the failed jobs from the Actions page. A re-run of the Windows job deletes its draft and starts a new one, and the macOS and Linux jobs then have to run again too (use "Re-run all jobs"); a re-run of the macOS or Linux job adds to the draft that is there, merging its platform into the `latest.json` that is there. The Linux job's last step names which of these applies when it fails: after an AppImage or signature that could not be uploaded, `latest.json` is still whole and the Linux job alone is enough; after a `latest.json` that could not be uploaded, the draft has none, a Linux job run alone would write one that lists Linux only (and the publish checks would refuse it), and the whole workflow has to run again.
+- **A build job failed on something passing**, like a runner or an upload: re-run the failed jobs from the Actions page. A re-run of the Windows job deletes its draft and starts a new one, and the Linux job must run again (use "Re-run all jobs"); a re-run of the Linux job adds to the draft that is there, merging its platform into the `latest.json` that is there. The Linux job's last step names which of these applies when it fails: after an AppImage or signature that could not be uploaded, `latest.json` is still whole and the Linux job alone is enough; after a `latest.json` that could not be uploaded, the draft has none, a Linux job run alone would write one that lists Linux only (and the publish checks would refuse it), and the whole workflow has to run again.
 - **The publish job failed its checks**: the log lists every problem. The draft is still private and nothing was published. Fix the cause and re-run the build job that made the bad part, or delete the draft and run the whole workflow again. A problem in `tauri.conf.json` (the key, the endpoints, the identifier, a version that is not higher) is in the tree, so it needs a new commit; the tag is on the old one, so either delete the draft and the tag and tag the new commit (fine while nothing is published) or release the next patch version.
 - **The publish job failed at or after the PATCH** (the log stops after "Check the draft and publish it" started sending, a timeout or a lost response, or it says the release is still a draft or was published as a prerelease): **look at the Releases page before re-running anything.** The release may already be public, in which case a re-run only fails with "the release is not a draft (it is already published)" and the work to do is to look at the public `latest.json` yourself, as the last step of the job would have. If it is still a draft, a re-run is safe: it checks everything again. If it is public but wrong (a prerelease, another tag), pull it as described below.
 - **A whole tag needs building again**: `gh workflow run release.yml --repo aleff-ferreira/ancilla --ref vX.Y.Z`, only while the tag has **no published release**. It runs the workflow as it was at that tag, so a tag made before this pipeline existed runs the old, publish-first workflow: do not use it on those.
@@ -172,8 +171,8 @@ Wrong or missing signatures, a missing platform or a wrong URL never strand a co
 
 The publish job's checks cannot see a build that is signed correctly but does not start, and auto-update would deliver it within minutes. Until the checks below exist as tooling, treat each as a gate that is done by hand, and write down what you saw, before the first release that changes how the desktop app starts (its shell, the server it spawns, its sign-in on localhost; the 0.21.0 plan):
 
-- **Installer launch on every system**, from the draft's own installers: Windows (the setup program, then launch), macOS (the disk image, first launch with the right-click Open), Linux (the `.deb` from the system path, and the AppImage with and without FUSE and a session bus). In each, a real window opens and the app is authenticated against its own server, not only a port file or `/api/health`.
-- **An update from the previous release to this one**, N to N+1: serve a `latest.json` for the new build locally, build the new version with its updater endpoint overridden by `--config`, install the old release, and let it update. This runs the old updater code against the new feed and then the new app's first start after an update. Do it on Windows, macOS and the AppImage.
+- **Installer launch on every system**, from the draft's own installers: Windows (the setup program, then launch), and Linux (the `.deb` from the system path, and the AppImage with and without FUSE and a session bus). In each, a real window opens and the app is authenticated against its own server, not only a port file or `/api/health`.
+- **An update from the previous release to this one**, N to N+1: serve a `latest.json` for the new build locally, build the new version with its updater endpoint overridden by `--config`, install the old release, and let it update. This runs the old updater code against the new feed and then the new app's first start after an update. Do it on Windows and the AppImage.
 - **Dogfood** the draft's installers on Windows with a project in WSL, which is where most things differ.
 - **Know the kill switch** above, and that it protects only copies that have not yet downloaded.
 
@@ -203,11 +202,10 @@ The Linux installer smoke (`linux-appimage.yml`, on every pull request that touc
 ## What users see
 
 - **Windows**: the installer is not Authenticode-signed yet, so SmartScreen may warn about an unrecognised app; More info, then Run anyway. Updates install in passive mode, with a small progress window and no questions.
-- **macOS**: the app is not notarized by Apple, so its first launch needs a right-click on the app, then Open. It is signed ad hoc rather than with a Developer ID, so macOS asks again for access to protected folders after each update.
 - **Linux**: open the `.deb` or `.rpm` in the system software installer; it adds the application-menu icon and installs dependencies. Home offers guided Muse installation and sign-in; Settings offers an optional desktop shortcut. The AppImage must be marked executable once and can install its launcher from inside the app. AppImages update themselves; system packages link to the latest installer.
 - **Standalone Installation**: Ancilla is an independent desktop and web environment with its own dedicated bundle identifier (`app.ancilla.desktop`), cryptographic update signing key, and official release update address. It installs into its own dedicated application directories and manages user data and configurations cleanly.
 
-A release is published whole now, so a copy never sees a `latest.json` that lacks its platform because another platform finished first. (Releases up to 0.20.3 were public from the Windows job on and gained macOS and Linux later; the app still treats a missing platform as "up to date".)
+Windows and Linux installers are published together. The last published release with macOS installers was [v0.35.0](https://github.com/aleff-ferreira/ancilla/releases/tag/v0.35.0). (Releases up to 0.20.3 were public from the Windows job on and gained macOS and Linux later; the app still treats a missing platform as "up to date".)
 
 ## Replacing the signing key
 
@@ -250,5 +248,5 @@ The hook refuses only when the check says so with its own exit status (3). If no
 - **The AppImage runtime.** `appimagetool` is pinned by checksum, but it fetches the newest runtime when it runs. Pin the runtime deliberately, after testing a launch on an old distribution with FUSE.
 - **Provenance of a tag.** A tag on a commit that never went green or was never on `main` publishes. Check the commit's check runs and that it is on `main` before the build jobs.
 - **`linux-appimage.yml`**: widen its path filters (they miss the daemon, UI, web, lockfile and scripts that the bundle includes) and make its "skip until Linux bundling lands" guard fail instead of passing quietly.
-- **Keep the pins current.** The actions in `release.yml` (checkout, setup-node, rust-toolchain, tauri-action) are pinned to full commits with the tag in a comment, because the three build jobs hold the signing key and a moved tag or branch must not change what runs beside it. Pins go stale: add Dependabot for the `github-actions` ecosystem so that each bump arrives as a pull request to review, and pin the actions of the other workflows the same way. `dtolnay/rust-toolchain` is asked for `stable` by name, so the Rust version still floats; pin a version when a release needs a reproducible toolchain.
+- **Keep the pins current.** The actions in `release.yml` (checkout, setup-node, rust-toolchain, tauri-action) are pinned to full commits with the tag in a comment, because the two build jobs hold the signing key and a moved tag or branch must not change what runs beside it. Pins go stale: add Dependabot for the `github-actions` ecosystem so that each bump arrives as a pull request to review, and pin the actions of the other workflows the same way. `dtolnay/rust-toolchain` is asked for `stable` by name, so the Rust version still floats; pin a version when a release needs a reproducible toolchain.
 - **Dead updater entries**: `latest.json` still lists `deb` and `rpm`, which no installed copy reads. The checks accept them and do not require them.

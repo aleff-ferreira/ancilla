@@ -49,7 +49,6 @@ body:
       label: Operating System
       options:
         - Windows
-        - macOS
         - Linux
     validations:
       required: true
@@ -57,7 +56,7 @@ body:
     id: os-details
     attributes:
       label: Operating System Details
-      placeholder: "Windows 11 24H2, macOS 15.5, Ubuntu 24.04 LTS"
+      placeholder: "Windows 11 24H2, Ubuntu 24.04 LTS"
   - type: dropdown
     id: agent-provider
     attributes:
@@ -65,7 +64,7 @@ body:
       options:
         - Meta Muse (Native Windows)
         - Meta Muse (WSL2 Ubuntu)
-        - Meta Muse (macOS / Linux)
+        - Meta Muse (Linux)
         - Anthropic Claude Code
         - OpenAI Codex
         - Agent Client Protocol (ACP)

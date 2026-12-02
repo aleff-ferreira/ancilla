@@ -9,7 +9,7 @@ import { BrowserError, BrowserService, type BrowserEvent, type ScreencastFrame }
 
 /**
  * The service against a real browser, whichever Edge, Chrome, Chromium or Brave this machine has. Without one the
- * tests are skipped with the reason; the CI runners (Windows, macOS, Linux) all have one. A fixture page is served from
+ * tests are skipped with the reason; the CI runners (Windows and Linux) all have one. A fixture page is served from
  * a local http server so nothing leaves the machine.
  */
 

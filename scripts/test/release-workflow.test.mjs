@@ -16,7 +16,7 @@ const workflow = (name) => parseYaml(read(`.github/workflows/${name}`));
 const release = workflow("release.yml");
 const text = read(".github/workflows/release.yml");
 const jobs = release.jobs;
-const BUILDS = ["desktop-windows", "desktop-macos", "desktop-linux"];
+const BUILDS = ["desktop-windows", "desktop-linux"];
 const steps = (job) => jobs[job].steps;
 const stepNamed = (job, pattern) => {
   const found = steps(job).filter((step) => pattern.test(step.name ?? ""));
@@ -110,7 +110,7 @@ describe("release.yml: triggers and names", () => {
     assert.equal(release.env.RELEASE_PRERELEASE, "${{ inputs.dry_run && 'true' || 'false' }}");
   });
 
-  test("its jobs are the three builds, the publish job and the rehearsal's closing job", () => {
+  test("its jobs are the two builds, the publish job and the rehearsal's closing job", () => {
     assert.deepEqual(Object.keys(jobs), [...BUILDS, "publish", "dry-run"]);
   });
 
@@ -203,7 +203,7 @@ describe("release.yml: nothing is public until the publish job says so", () => {
     assert.ok(steps("dry-run").indexOf(discard) === steps("dry-run").length - 1, "the cleanup is the last step");
   });
 
-  test("no job other than the three builds can reach the signing key", () => {
+  test("no job other than the two builds can reach the signing key", () => {
     for (const job of ["publish", "dry-run"]) assert.doesNotMatch(json(jobs[job]), new RegExp(KEY));
     for (const job of BUILDS) assert.match(json(jobs[job]), new RegExp(KEY));
   });
@@ -225,7 +225,6 @@ describe("release.yml: the builds", () => {
 
   test("runners are pinned to the images they resolved to on the day of the last release", () => {
     assert.equal(jobs["desktop-windows"]["runs-on"], "windows-2025-vs2026");
-    assert.equal(jobs["desktop-macos"]["runs-on"], "macos-26");
     assert.equal(jobs["desktop-linux"]["runs-on"], "ubuntu-22.04");
     assert.equal(jobs.publish["runs-on"], "ubuntu-24.04");
     assert.equal(jobs["dry-run"]["runs-on"], "ubuntu-24.04");
@@ -236,8 +235,7 @@ describe("release.yml: the builds", () => {
 
   test("the builds run one after another, so latest.json is never written by two at once", () => {
     assert.equal(jobs["desktop-windows"].needs, undefined);
-    assert.equal(jobs["desktop-macos"].needs, "desktop-windows");
-    assert.deepEqual(jobs["desktop-linux"].needs, ["desktop-windows", "desktop-macos"]);
+    assert.equal(jobs["desktop-linux"].needs, "desktop-windows");
   });
 
   test("the Windows job refuses a published tag and deletes stale drafts before it builds, and checks the tag", () => {
@@ -269,22 +267,21 @@ describe("release.yml: the builds", () => {
     assert.match(stepNamed("desktop-linux", /^Verify/).run, /check-release-draft\.mjs trusted-conf\b/);
   });
 
-  test("the Windows job reports the release id and when it started; the others check they found the same draft", () => {
+  test("the Windows job reports the release id and when it started; Linux checks that it found the same draft", () => {
     assert.equal(jobs["desktop-windows"].outputs.release_id, "${{ steps.tauri.outputs.releaseId }}");
     assert.match(jobs["desktop-windows"].outputs.started_at, /steps\.started\.outputs\.at/);
     assert.ok(indexOfStep("desktop-windows", /when this run started/i) <= 2, "recorded before any slow step");
-    for (const job of ["desktop-macos", "desktop-linux"]) {
-      const same = stepNamed(job, /same draft/i);
-      assert.match(json(same.env), /needs\.desktop-windows\.outputs\.release_id/);
-      assert.match(json(same.env), /steps\.tauri\.outputs\.releaseId/);
-      assert.equal(same.env.RELEASE_ID, "${{ steps.tauri.outputs.releaseId }}");
-      assert.equal(same.env.EXPECTED_ID, "${{ needs.desktop-windows.outputs.release_id }}");
-      assert.ok(steps(job).indexOf(same) > steps(job).findIndex((step) => step.id === "tauri"));
-      // The environment says what the two ids are; the script must be what compares them and stops the job.
-      assert.match(same.run, /\[ -z "\$RELEASE_ID" \] \|\| \[ "\$RELEASE_ID" != "\$EXPECTED_ID" \]/, `${job}: compares the two ids, and refuses an empty one`);
-      assert.match(same.run, /\bexit 1\b/, `${job}: and fails the job`);
-      assert.equal((same.run.match(/\bexit \d+\b/g) ?? []).length, 1, `${job}: with no other way out`);
-    }
+    const job = "desktop-linux";
+    const same = stepNamed(job, /same draft/i);
+    assert.match(json(same.env), /needs\.desktop-windows\.outputs\.release_id/);
+    assert.match(json(same.env), /steps\.tauri\.outputs\.releaseId/);
+    assert.equal(same.env.RELEASE_ID, "${{ steps.tauri.outputs.releaseId }}");
+    assert.equal(same.env.EXPECTED_ID, "${{ needs.desktop-windows.outputs.release_id }}");
+    assert.ok(steps(job).indexOf(same) > steps(job).findIndex((step) => step.id === "tauri"));
+    // The environment says what the two ids are; the script must be what compares them and stops the job.
+    assert.match(same.run, /\[ -z "\$RELEASE_ID" \] \|\| \[ "\$RELEASE_ID" != "\$EXPECTED_ID" \]/, `${job}: compares the two ids, and refuses an empty one`);
+    assert.match(same.run, /\bexit 1\b/, `${job}: and fails the job`);
+    assert.equal((same.run.match(/\bexit \d+\b/g) ?? []).length, 1, `${job}: with no other way out`);
   });
 });
 
@@ -384,7 +381,7 @@ describe("release.yml: the actions it runs", () => {
     for (const { job, step } of uses) {
       assert.match(step.uses, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${job}: ${step.uses}`);
     }
-    // Each line on its own: five checkouts read alike, and one without its comment must not hide behind the others.
+    // Each line on its own: the checkouts read alike, and one without its comment must not hide behind the others.
     assert.equal(usesLines.length, uses.length);
     for (const line of usesLines) assert.match(line, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+(?:\.\d+){0,2}$/, line);
   });
@@ -396,14 +393,13 @@ describe("release.yml: the actions it runs", () => {
 
   test("the Rust toolchain is asked for by name, since a pinned action no longer takes it from its branch", () => {
     const toolchains = uses.filter(({ step }) => step.uses.startsWith("dtolnay/rust-toolchain@"));
-    assert.deepEqual(toolchains.map(({ job }) => job), ["desktop-windows", "desktop-macos", "desktop-linux"]);
+    assert.deepEqual(toolchains.map(({ job }) => job), ["desktop-windows", "desktop-linux"]);
     for (const { job, step } of toolchains) assert.equal(step.with?.toolchain, "stable", job);
-    assert.equal(toolchains.find(({ job }) => job === "desktop-macos").step.with.targets, "x86_64-apple-darwin");
   });
 
   test("a checkout leaves no credential in .git/config for the steps that follow: nothing here pushes", () => {
     const checkouts = uses.filter(({ step }) => step.uses.startsWith("actions/checkout@"));
-    assert.equal(checkouts.length, 5, "the three builds, publish and the rehearsal's closing job");
+    assert.equal(checkouts.length, 4, "the two builds, publish and the rehearsal's closing job");
     for (const { job, step } of checkouts) assert.equal(step.with?.["persist-credentials"], false, job);
     for (const [job, { steps: list }] of Object.entries(jobs)) {
       for (const step of list) assert.doesNotMatch(step.run ?? "", /git push|git commit|git tag/, job);
@@ -545,9 +541,11 @@ describe("CI and the root test command run the script tests on every operating s
     assert.equal(pkg.scripts.test, "npm run test --workspaces --if-present && npm run test:scripts");
   });
 
-  test("ci.yml runs them in the node job, which is a matrix over all three systems", () => {
+  test("ci.yml runs them in the node job, which is a matrix over the supported desktop systems", () => {
     const ci = workflow("ci.yml");
-    assert.deepEqual(ci.jobs.node.strategy.matrix.os.length, 3);
+    const supported = ["windows-2025-vs2026", "ubuntu-24.04"];
+    assert.deepEqual(ci.jobs.node.strategy.matrix.os, supported);
+    assert.deepEqual(ci.jobs.rust.strategy.matrix.os, supported);
     const found = ci.jobs.node.steps.filter((step) => /npm run test:scripts/.test(step.run ?? ""));
     assert.equal(found.length, 1);
     assert.equal(found[0].if, undefined, "on every system, not only Linux");

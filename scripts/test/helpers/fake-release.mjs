@@ -15,10 +15,6 @@ export function platformAssets(version) {
   return {
     "windows-x86_64": `Ancilla_${version}_x64-setup.exe`,
     "windows-x86_64-nsis": `Ancilla_${version}_x64-setup.exe`,
-    "darwin-aarch64": "Ancilla_universal.app.tar.gz",
-    "darwin-x86_64": "Ancilla_universal.app.tar.gz",
-    "darwin-aarch64-app": "Ancilla_universal.app.tar.gz",
-    "darwin-x86_64-app": "Ancilla_universal.app.tar.gz",
     "linux-x86_64": `Ancilla_${version}_amd64.AppImage`,
     "linux-x86_64-appimage": `Ancilla_${version}_amd64.AppImage`,
     "linux-x86_64-deb": `Ancilla_${version}_amd64.deb`,
@@ -45,13 +41,10 @@ export function updaterConf({ version, pubkey, identifier = IDENTIFIER, endpoint
 export function buildDraft({ version = "0.20.4", dryRun = false, tag = dryRun ? "dry-run-123456" : `v${version}`, key = generateKey(), createdAt = UPLOADED } = {}) {
   const names = [
     `Ancilla_${version}_x64-setup.exe`,
-    `Ancilla_${version}_universal.dmg`,
-    "Ancilla_universal.app.tar.gz",
     `Ancilla_${version}_amd64.AppImage`,
     `Ancilla_${version}_amd64.deb`,
     `Ancilla-${version}-1.x86_64.rpm`,
   ];
-  const signedNames = names.filter((name) => !name.endsWith(".dmg"));
   const files = new Map();
   const assets = [];
   const signatures = {};
@@ -73,11 +66,9 @@ export function buildDraft({ version = "0.20.4", dryRun = false, tag = dryRun ? 
   for (const name of names) {
     const bytes = Buffer.from(`the bytes of ${name}\n`.repeat(20), "utf8");
     add(name, bytes);
-    if (signedNames.includes(name)) {
-      const text = signatureText(key, bytes, { trustedComment: `timestamp:1790000000\tfile:${name}` });
-      signatures[`${name}.sig`] = text;
-      add(`${name}.sig`, Buffer.from(text, "utf8"));
-    }
+    const text = signatureText(key, bytes, { trustedComment: `timestamp:1790000000\tfile:${name}` });
+    signatures[`${name}.sig`] = text;
+    add(`${name}.sig`, Buffer.from(text, "utf8"));
   }
   const platforms = {};
   for (const [platform, name] of Object.entries(platformAssets(version))) {

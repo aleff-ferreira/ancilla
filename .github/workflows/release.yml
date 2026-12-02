@@ -36,17 +36,17 @@ env:
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
     **New in 0.35.3**
-    Open Ancilla to start the Windows app and its local voice models. Closing the main window stops the app, its workers, and desktop monitoring. Upgrading removes its old sign-in tasks.
+    Open Ancilla to start the Windows app and its local voice models. Closing the main window stops the app, its workers, and desktop monitoring. Upgrading removes its old sign-in tasks. Desktop releases now support Windows and Linux.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
     **Getting started.** Ancilla bundles Node.js. Open Settings to add a provider or sign in to an account, then choose it under New threads. You can start in General before adding a project.
 
-    **Which file.** Windows: `x64-setup.exe`. macOS, Apple Silicon and Intel: `universal.dmg`. Linux x86_64: **amd64.deb** for Ubuntu/Debian/Mint or **x86_64.rpm** for Fedora and compatible distributions; open it with your software installer, then launch Ancilla from the application menu. For a portable copy, use **amd64.AppImage**, allow executing it in your file manager, and open it; setup can install its launcher. If FUSE is unavailable, run it with `--appimage-extract-and-run`. Desktop shortcuts are available in **Settings → Linux setup**; some desktops require right-clicking the shortcut and choosing **Allow Launching**.
+    **Which file.** Windows: `x64-setup.exe`. Linux x86_64: **amd64.deb** for Ubuntu/Debian/Mint or **x86_64.rpm** for Fedora and compatible distributions; open it with your software installer, then launch Ancilla from the application menu. For a portable copy, use **amd64.AppImage**, allow executing it in your file manager, and open it; setup can install its launcher. If FUSE is unavailable, run it with `--appimage-extract-and-run`. Desktop shortcuts are available in **Settings → Linux setup**; some desktops require right-clicking the shortcut and choosing **Allow Launching**.
 
-    **Updates.** Windows, macOS and AppImage builds accept only updates signed with Ancilla's key. For `.deb` and `.rpm`, download and open the next package; Settings links to the latest release.
+    **Updates.** Windows and AppImage builds accept only updates signed with Ancilla's key. For `.deb` and `.rpm`, download and open the next package; Settings links to the latest release.
 
-    **Unsigned installers.** The Windows installer is not Authenticode-signed yet, so SmartScreen may warn about an unrecognised app: choose More info, then Run anyway. The macOS app is not notarized by Apple yet, so its first launch needs a right-click on the app, then Open.
+    **Windows installer.** The Windows installer is not Authenticode-signed yet, so SmartScreen may warn about an unrecognised app: choose More info, then Run anyway.
 
     **Licenses.** Ancilla is free software under the [GNU AGPL v3](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/LICENSE). The third-party software each build bundles, Node.js among it, is listed with its licenses in [THIRD_PARTY_NOTICES.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md), which also ships inside the app.
 
@@ -113,7 +113,7 @@ jobs:
         run: node scripts/check-release-draft.mjs prepare --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
       # The key installed copies trust is the one the newest published release had (docs/RELEASING.md). The Linux job
       # and the publish job read it again, and fail when it cannot be read: this finds that out now, in seconds, and
-      # not after the Windows and macOS builds, for a repository that has no published release yet or a tag that cannot
+      # not after the Windows build, for a repository that has no published release yet or a tag that cannot
       # be fetched. It also makes the comparison with that release which the publish job makes, so that a config whose
       # key, update endpoints, identifier or version is wrong fails here and not after the builds. A replaced key needs
       # a manual run with rotate_key; a pushed tag never gets it.
@@ -171,82 +171,10 @@ jobs:
           retryAttempts: 3
           args: --target x86_64-pc-windows-msvc
 
-  desktop-macos:
-    permissions:
-      contents: write
-    # After Windows, not beside it: both jobs merge their platform into the release's latest.json,
-    # which is a read-modify-write that concurrent jobs could clobber, silently dropping a platform
-    # from auto-update.
-    needs: desktop-windows
-    # The image macos-latest resolved to when 0.20.3 was released (Apple Silicon, run 36533903301).
-    runs-on: macos-26
-    timeout-minutes: 75
-    outputs:
-      release_id: ${{ steps.tauri.outputs.releaseId }}
-    steps:
-      - name: Check the updater signing key
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            echo "::error title=TAURI_SIGNING_PRIVATE_KEY is not set::Add the updater's private key as the repository secret TAURI_SIGNING_PRIVATE_KEY (docs/RELEASING.md, one-time setup), then run this again. Without it nothing can be signed, and installed copies refuse an unsigned update."
-            exit 1
-          fi
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          toolchain: stable
-          # universal-apple-darwin needs both halves installed; aarch64 is already the runner default.
-          targets: x86_64-apple-darwin
-      - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
-      # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
-      - id: tauri
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
-        env:
-          # Which Node.js sidecar beforeBuildCommand bundles (apps/desktop/scripts/fetch-node.mjs).
-          ANCILLA_NODE_TARGET: universal-apple-darwin
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Signs the installer for the in-app updater, which also publishes latest.json.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          # Empty unless the key has a password; see the Windows job.
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ env.RELEASE_TAG }}
-          releaseName: "Ancilla ${{ env.RELEASE_TAG }}"
-          releaseBody: ${{ env.RELEASE_BODY }}
-          # A draft: private until the publish job has checked it and says otherwise.
-          releaseDraft: true
-          # Never a prerelease for a real release; see the Windows job.
-          prerelease: ${{ env.RELEASE_PRERELEASE }}
-          # GitHub sometimes refuses a large asset upload ("Error saving asset"); retrying saves a manual job rerun.
-          retryAttempts: 3
-          # One universal binary for Apple Silicon and Intel; the macOS bundles come from tauri.macos.conf.json.
-          args: --target universal-apple-darwin
-      # A second draft for this tag, or a published release, would split the release in two: stop if this job's
-      # upload did not go to the draft the Windows job made.
-      - name: Check this job found the same draft
-        shell: bash
-        env:
-          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
-          EXPECTED_ID: ${{ needs.desktop-windows.outputs.release_id }}
-        run: |
-          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" != "$EXPECTED_ID" ]; then
-            echo "::error title=Two releases for one tag::This job uploaded to release '$RELEASE_ID', but the Windows job made '$EXPECTED_ID'."
-            exit 1
-          fi
-
   desktop-linux:
     permissions:
       contents: write
-    needs: [desktop-windows, desktop-macos]
+    needs: desktop-windows
     # Not on 24.04 yet: the AppImage carries this image's glibc as its floor, so a newer image would stop it starting
     # on older distributions. GitHub is retiring the 22.04 image (unsupported from 2027-04-17), so this has to be
     # decided before then (docs/RELEASING.md, follow-ups). Unlike the other jobs it was pinned already.
@@ -394,7 +322,7 @@ jobs:
   # Approve it in the repository's "release" environment (docs/RELEASING.md).
   publish:
     if: github.ref_type == 'tag' && !inputs.dry_run
-    needs: [desktop-windows, desktop-macos, desktop-linux]
+    needs: [desktop-windows, desktop-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: release
@@ -452,7 +380,7 @@ jobs:
   # deleted, also when a build failed or the run was cancelled.
   dry-run:
     if: ${{ always() && inputs.dry_run }}
-    needs: [desktop-windows, desktop-macos, desktop-linux]
+    needs: [desktop-windows, desktop-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

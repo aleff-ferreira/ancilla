@@ -2,7 +2,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/aleff-ferreira/ancilla.svg?label=latest)](https://github.com/aleff-ferreira/ancilla/releases/latest)
-[![Platform](https://img.shields.io/badge/installer-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/aleff-ferreira/ancilla/releases/latest)
+[![Platform](https://img.shields.io/badge/installer-Windows%20%7C%20Linux-blue.svg)](https://github.com/aleff-ferreira/ancilla/releases/latest)
 
 ![Ancilla — Deep research. Agents in view. An AMAZONIA WORKS product.](docs/assets/readme-hero.svg)
 
@@ -11,7 +11,7 @@
 An open-source desktop and web app (`AGPL-3.0-only`) for Meta's **Muse Code CLI** (`muse`), **OpenAI Codex** (`codex`),
 **Anthropic Claude Code** (`claude`), **Google Gemini CLI** (`gemini`), **GitHub Copilot CLI** (`copilot`), **Kimi**,
 **Qwen**, **OpenCode**, **Agent Client Protocol (ACP)** agents, and **Direct API / local model servers** (OpenRouter,
-Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on Windows, macOS and Linux.
+Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on Windows and Linux.
 
 **[Download Ancilla](https://github.com/aleff-ferreira/ancilla/releases/latest)** ·
 [See it in action](#see-it-in-action) · [Supported subscriptions](#supported-ai-subscriptions-and-providers) ·
@@ -207,7 +207,7 @@ local HTTP model endpoints configured in **Settings → Providers**. Ancilla reu
 separate Ancilla account to create. To connect a Muse login directly from the app:
 
 1. **Install Muse if needed.** On Linux, choose **Install Muse Code** in Ancilla; the app downloads Meta's installer
-   and shows any browser approval it needs. On Windows and macOS, setup shows the command for your selected runtime;
+   and shows any browser approval it needs. On Windows, setup shows the command for your selected runtime;
    finish installation, then choose **Check installation**.
 2. **Choose Sign in with Meta** on Home or in **Settings → Accounts**. Use the Meta account that owns your Muse Code plan.
 3. **Open Meta sign-in**, check or enter the displayed code, and approve access in the browser. Return to Ancilla for
@@ -228,10 +228,6 @@ WSL2? Ancilla uses it when native Muse is not installed; set `ANCILLA_MUSE_RUNTI
 [`runtime.json`](docs/muse-recovery.md#runtime-configuration), to keep WSL when both are.
 
 `ANCILLA_HOST_START_TIMEOUT_MS`, or `"hostStartTimeoutMs"` in `runtime.json`, sets how long a Muse host may take to answer its start before Ancilla gives up on it (whole milliseconds, 0 to 2147483647; the default is `300000`, and `0` turns the limit off; the variable wins over the file, and a value that is not a whole number of milliseconds is ignored with a line in the log).
-
-**macOS:** open `Ancilla_<version>_universal.dmg`; one build runs on Apple Silicon and Intel. The app is not
-Apple-notarized yet, so the first launch needs a right-click on the app, then **Open** (on recent macOS, **System
-Settings > Privacy & Security > Open Anyway**).
 
 ### Linux: install, sign in, choose a folder
 
@@ -260,7 +256,7 @@ desktop shortcut, then relaunch when prompted. If FUSE is unavailable, start it 
 `./Ancilla_*.AppImage --appimage-extract-and-run`; launcher setup remembers that fallback. No separate Node.js install
 is needed for any format.
 
-Windows, macOS and AppImage installations receive signed automatic updates, which Settings can pause.
+Windows and AppImage installations use signed updates when they can reach the update feed. Settings can pause update checks.
 For `.deb` and `.rpm` installations, download and open the new package to update; Settings links to it. Linux builds
 use Ubuntu 22.04 as their build baseline; your distribution must provide compatible GTK/WebKit system libraries.
 To hear about new versions, use **Watch > Custom > Releases** at the top of this page.
@@ -319,8 +315,8 @@ A local `tauri build` signs update artifacts, so it needs `TAURI_SIGNING_PRIVATE
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` set; pass `--config '{"bundle":{"createUpdaterArtifacts":false}}'` to skip that
 for a build you only run yourself.
 
-Releases ride on tags: pushing `vX.Y.Z` runs the Release workflow, which builds the Windows installer, then the universal
-macOS build, then the Linux packages and AppImage, into a private draft release with the updater's `latest.json`. A last
+Releases ride on tags: pushing `vX.Y.Z` runs the Release workflow, which builds the Windows installer,
+then the Linux packages and AppImage, into a private draft release with the updater's `latest.json`. A last
 job checks the whole draft, every signature against its file, and publishes it; a tag that already has a published
 release is never built again. A published release must not be marked prerelease, or the updater will not see it.
 [Releasing](docs/RELEASING.md) has the steps, the rehearsal and what to do when something goes wrong.

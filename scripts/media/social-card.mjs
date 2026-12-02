@@ -31,7 +31,7 @@ try {
       '<div style="font-family:' + SERIF + ';font-weight:400;font-size:84px;line-height:1.03;letter-spacing:-2.6px">Deep research.<br>Agents in view.</div>' +
       '<div style="margin-top:34px;font-size:25px;line-height:1.4;color:#a9bbaf;max-width:500px">Research, monitoring and approvals for Muse Code, on desktop and the web.</div>');
     el('div', 'position:absolute;left:72px;bottom:52px;display:flex;gap:12px;font-size:17px;color:#9fb3a7',
-      '<span style="padding:8px 16px;border:1px solid rgba(99,205,169,.38);border-radius:999px">Windows, macOS, Linux</span><span style="padding:8px 16px;border:1px solid rgba(99,205,169,.38);border-radius:999px">Unofficial, AGPL-3.0</span>');
+      '<span style="padding:8px 16px;border:1px solid rgba(99,205,169,.38);border-radius:999px">Windows and Linux</span><span style="padding:8px 16px;border:1px solid rgba(99,205,169,.38);border-radius:999px">Unofficial, AGPL-3.0</span>');
     const frame = el('div', 'position:absolute;left:648px;top:112px;width:700px;height:430px;border-radius:18px;overflow:hidden;border:1px solid rgba(255,255,255,.14);box-shadow:0 34px 90px rgba(0,0,0,.65),0 0 0 6px rgba(99,205,169,.05)');
     const img = document.createElement('img');
     // The screenshot is 1440 wide; show the part that starts at (x, y) at the given scale.

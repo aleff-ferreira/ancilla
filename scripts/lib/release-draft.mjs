@@ -19,10 +19,6 @@ import { SignatureError, messageFor, parsePublicKey, parseSignature, publicKeyFr
 export const REQUIRED_PLATFORMS = Object.freeze([
   "windows-x86_64",
   "windows-x86_64-nsis",
-  "darwin-aarch64",
-  "darwin-x86_64",
-  "darwin-aarch64-app",
-  "darwin-x86_64-app",
   "linux-x86_64",
   "linux-x86_64-appimage",
 ]);
@@ -32,10 +28,6 @@ export const OPTIONAL_PLATFORMS = Object.freeze(["linux-x86_64-deb", "linux-x86_
 const PLATFORM_KIND = {
   "windows-x86_64": "exe",
   "windows-x86_64-nsis": "exe",
-  "darwin-aarch64": "app",
-  "darwin-x86_64": "app",
-  "darwin-aarch64-app": "app",
-  "darwin-x86_64-app": "app",
   "linux-x86_64": "appimage",
   "linux-x86_64-appimage": "appimage",
   "linux-x86_64-deb": "deb",
@@ -44,13 +36,10 @@ const PLATFORM_KIND = {
 
 const KINDS = {
   exe: ({ productName, version }) => `${productName}_${version}_x64-setup.exe`,
-  dmg: ({ productName, version }) => `${productName}_${version}_universal.dmg`,
-  app: ({ productName }) => `${productName}_universal.app.tar.gz`,
   appimage: ({ productName, version }) => `${productName}_${version}_amd64.AppImage`,
   deb: ({ productName, version }) => `${productName}_${version}_amd64.deb`,
   rpm: ({ productName, version }) => `${productName}-${version}-1.x86_64.rpm`,
 };
-const UNSIGNED = new Set(["dmg"]);
 
 /** The asset a platform's update points at. */
 export function assetForPlatform(platform, { productName, version }) {
@@ -63,12 +52,12 @@ export function assetForPlatform(platform, { productName, version }) {
  * @returns {{ name: string }[]}
  */
 export function expectedAssets({ productName, version, linuxPackages = true }) {
-  const kinds = ["exe", "dmg", "app", "appimage", ...(linuxPackages ? ["deb", "rpm"] : [])];
+  const kinds = ["exe", "appimage", ...(linuxPackages ? ["deb", "rpm"] : [])];
   const assets = [];
   for (const kind of kinds) {
     const name = KINDS[kind]({ productName, version });
     assets.push({ name });
-    if (!UNSIGNED.has(kind)) assets.push({ name: `${name}.sig` });
+    assets.push({ name: `${name}.sig` });
   }
   assets.push({ name: "latest.json" });
   return assets;

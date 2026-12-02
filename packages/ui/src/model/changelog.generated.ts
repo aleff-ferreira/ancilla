@@ -10,7 +10,7 @@ export interface ChangelogEntry {
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
     "version": "0.35.3",
-    "body": "### Fixed\n\n- Open Ancilla to start the Windows desktop app and its configured local voice workers. Closing the main window quits the app and stops its workers.\n- Desktop and Settings now offer Wi-Fi monitoring and the approved reconnect order only while the app is open. Upgrading removes the former sign-in registrations."
+    "body": "### Changed\n\n- Desktop releases and updater packages now target Windows x64 and Linux x86_64. The last published macOS installers are in v0.35.0.\n\n### Fixed\n\n- Open Ancilla to start the Windows desktop app and its configured local voice workers. Closing the main window quits the app and stops its workers.\n- Desktop and Settings now offer Wi-Fi monitoring and the approved reconnect order only while the app is open. Upgrading removes the former sign-in registrations."
   },
   {
     "version": "0.35.2",

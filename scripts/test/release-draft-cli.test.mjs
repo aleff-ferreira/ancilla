@@ -299,10 +299,10 @@ describe("the commands", () => {
 
   test("check fails, with one annotation per problem, when something is wrong", async () => {
     const draft = buildDraft();
-    draft.release.assets = draft.release.assets.filter((a) => a.name !== "Ancilla_0.20.4_universal.dmg");
+    draft.release.assets = draft.release.assets.filter((a) => a.name !== "Ancilla_0.20.4_amd64.deb");
     const h = harness({ draft, files: confs(draft) });
     assert.equal(await runCommand(checkArgs("check"), h.deps), 1);
-    assert.match(h.err.join("\n"), /::error title=Release draft check::missing asset Ancilla_0\.20\.4_universal\.dmg/);
+    assert.match(h.err.join("\n"), /::error title=Release draft check::missing asset Ancilla_0\.20\.4_amd64\.deb/);
   });
 
   test("check takes the version and the product from the config, and the digest the build reported", async () => {
@@ -321,11 +321,11 @@ describe("the commands", () => {
 
   test("a real release is checked with the AppImage's digest from the Linux job, and without it the check fails", async () => {
     const draft = buildDraft();
-    const bare = checkArgs("check", ["--expect-sha256", `Ancilla_0.20.4_universal.dmg=${"a".repeat(64)}`]);
+    const bare = checkArgs("check", ["--expect-sha256", `latest.json=${"a".repeat(64)}`]);
     const h = harness({ draft, files: confs(draft) });
     assert.equal(await runCommand(bare, h.deps), 1);
     assert.match(h.err.join("\n"), /no sha256 was given for Ancilla_0\.20\.4_amd64\.AppImage/);
-    assert.match(h.err.join("\n"), /universal\.dmg.*matches no signed asset/);
+    assert.match(h.err.join("\n"), /latest\.json.*matches no signed asset/);
     const without = harness({ draft, files: confs(draft) });
     const args = checkArgs("publish");
     args.splice(args.indexOf("--expect-sha256"), 2);

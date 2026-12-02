@@ -39,7 +39,7 @@ const removeAsset = (draft, name) => {
 };
 
 describe("the assets a release must have", () => {
-  test("are named from the product and version, twelve in all with deb and rpm", () => {
+  test("are named from the product and version, nine in all with deb and rpm", () => {
     const assets = expectedAssets({ productName: "Ancilla", version: "0.20.3" });
     assert.deepEqual(
       assets.map((entry) => entry.name).sort(),
@@ -50,15 +50,12 @@ describe("the assets a release must have", () => {
         "Ancilla_0.20.3_amd64.AppImage.sig",
         "Ancilla_0.20.3_amd64.deb",
         "Ancilla_0.20.3_amd64.deb.sig",
-        "Ancilla_0.20.3_universal.dmg",
         "Ancilla_0.20.3_x64-setup.exe",
         "Ancilla_0.20.3_x64-setup.exe.sig",
-        "Ancilla_universal.app.tar.gz",
-        "Ancilla_universal.app.tar.gz.sig",
         "latest.json",
       ],
     );
-    assert.equal(expectedAssets({ productName: "Ancilla", version: "0.20.3", linuxPackages: false }).length, 8);
+    assert.equal(expectedAssets({ productName: "Ancilla", version: "0.20.3", linuxPackages: false }).length, 5);
   });
 
   test("carry only the name: nothing reads a flag that says which are signed", () => {
@@ -72,17 +69,12 @@ describe("the assets a release must have", () => {
     const base = read("tauri.conf.json");
     assert.deepEqual(base.bundle.targets, ["nsis"]);
     assert.equal(base.bundle.createUpdaterArtifacts, true);
-    assert.deepEqual(read("tauri.macos.conf.json").bundle.targets.slice().sort(), ["app", "dmg"]);
     assert.deepEqual(read("tauri.linux.conf.json").bundle.targets.slice().sort(), ["appimage", "deb", "rpm"]);
     assert.equal(base.productName, "Ancilla");
   });
 
   test("the platforms are the ones the updater looks up", () => {
     assert.deepEqual([...REQUIRED_PLATFORMS].sort(), [
-      "darwin-aarch64",
-      "darwin-aarch64-app",
-      "darwin-x86_64",
-      "darwin-x86_64-app",
       "linux-x86_64",
       "linux-x86_64-appimage",
       "windows-x86_64",
@@ -137,10 +129,10 @@ describe("auditing a draft", () => {
 
   test("a missing platform is named", () => {
     const draft = copy(good);
-    delete draft.manifest.platforms["darwin-aarch64"];
+    delete draft.manifest.platforms["windows-x86_64-nsis"];
     delete draft.manifest.platforms["linux-x86_64"];
     const problems = audit(draft);
-    assert.ok(problems.some((p) => /missing platform darwin-aarch64/.test(p)), problems.join("\n"));
+    assert.ok(problems.some((p) => /missing platform windows-x86_64-nsis/.test(p)), problems.join("\n"));
     assert.ok(problems.some((p) => /missing platform linux-x86_64\b/.test(p)), problems.join("\n"));
   });
 
@@ -265,11 +257,11 @@ describe("auditing a draft", () => {
 
   test("missing, extra and duplicated assets are named", () => {
     const missing = copy(good);
-    removeAsset(missing, "Ancilla_0.20.4_universal.dmg");
-    removeAsset(missing, "Ancilla_universal.app.tar.gz.sig");
+    removeAsset(missing, "Ancilla_0.20.4_amd64.deb");
+    removeAsset(missing, "Ancilla_0.20.4_x64-setup.exe.sig");
     const missingProblems = audit(missing).join("\n");
-    assert.match(missingProblems, /missing asset Ancilla_0\.20\.4_universal\.dmg/);
-    assert.match(missingProblems, /missing asset Ancilla_universal\.app\.tar\.gz\.sig/);
+    assert.match(missingProblems, /missing asset Ancilla_0\.20\.4_amd64\.deb/);
+    assert.match(missingProblems, /missing asset Ancilla_0\.20\.4_x64-setup\.exe\.sig/);
 
     const extra = copy(good);
     extra.release.assets.push({ ...asset(extra, "latest.json"), id: 1, name: "Ancilla_0.20.3_amd64.AppImage" });
@@ -308,14 +300,26 @@ describe("auditing a draft", () => {
     const draft = copy(good);
     draft.release.draft = false;
     draft.manifest.version = "9.9.9";
-    delete draft.manifest.platforms["darwin-x86_64"];
+    delete draft.manifest.platforms["windows-x86_64"];
     removeAsset(draft, "Ancilla_0.20.4_amd64.deb");
     assert.ok(audit(draft).length >= 4);
   });
 });
 
 describe("auditing the real releases", () => {
-  test("the real v0.20.3 passes as a draft of itself", () => {
+  function retiredMacEntries(version) {
+    return [
+      `unexpected asset Ancilla_${version}_universal.dmg`,
+      "unexpected asset Ancilla_universal.app.tar.gz",
+      "unexpected asset Ancilla_universal.app.tar.gz.sig",
+      "unexpected platform darwin-aarch64",
+      "unexpected platform darwin-aarch64-app",
+      "unexpected platform darwin-x86_64",
+      "unexpected platform darwin-x86_64-app",
+    ].sort();
+  }
+
+  test("the Windows and Linux files from v0.20.3 pass, and its retired Mac files and targets are rejected", () => {
     const { release, latest, sigs } = fixture("release-v0.20.3.json");
     const problems = auditDraft({
       release: { ...release, draft: true },
@@ -324,7 +328,7 @@ describe("auditing the real releases", () => {
       expect: { repo: REPO, tag: "v0.20.3", version: "0.20.3", productName: "Ancilla", dryRun: false, startedAt: "2026-09-29T06:58:00Z" },
       trustedKeyText: RELEASE_PUBLIC_KEY,
     });
-    assert.deepEqual(problems, []);
+    assert.deepEqual(problems.sort(), retiredMacEntries("0.20.3"));
   });
 
   test("the real v0.20.3 fails against its own key replaced, with a stale start time and as a published release", () => {
@@ -345,10 +349,11 @@ describe("auditing the real releases", () => {
       expect: { repo: REPO, tag: "v0.20.2", version: "0.20.2", productName: "Ancilla", dryRun: false, startedAt: "2026-09-28T15:30:00Z", linuxPackages: false },
       trustedKeyText: RELEASE_PUBLIC_KEY,
     };
-    assert.deepEqual(auditDraft(input), []);
+    assert.deepEqual(auditDraft(input).sort(), retiredMacEntries("0.20.2"));
     const problems = auditDraft({ ...input, expect: { ...input.expect, linuxPackages: true } });
+    assert.deepEqual(problems.filter((p) => !p.startsWith("missing asset ")).sort(), retiredMacEntries("0.20.2"));
     assert.deepEqual(
-      problems.map((p) => /missing asset (\S+)/.exec(p)?.[1]).sort(),
+      problems.filter((p) => p.startsWith("missing asset ")).map((p) => p.slice("missing asset ".length)).sort(),
       ["Ancilla-0.20.2-1.x86_64.rpm", "Ancilla-0.20.2-1.x86_64.rpm.sig", "Ancilla_0.20.2_amd64.deb", "Ancilla_0.20.2_amd64.deb.sig"],
     );
   });
@@ -392,7 +397,6 @@ describe("the bytes of the artifacts", () => {
       "Ancilla_0.20.4_amd64.AppImage",
       "Ancilla_0.20.4_amd64.deb",
       "Ancilla_0.20.4_x64-setup.exe",
-      "Ancilla_universal.app.tar.gz",
     ]);
   });
 
@@ -418,14 +422,14 @@ describe("the bytes of the artifacts", () => {
   test("a signature from another key fails", async () => {
     const draft = copy(good);
     const problems = await bytesCheck(draft, { trustedKeyText: publicKeyText(generateKey()) });
-    assert.equal(problems.length, 5);
+    assert.equal(problems.length, 4);
     assert.match(problems[0], /signed with key/);
   });
 
   test("the digest GitHub reports must be that of the bytes", async () => {
     const draft = copy(good);
-    asset(draft, "Ancilla_universal.app.tar.gz").digest = `sha256:${"0".repeat(64)}`;
-    assert.match((await bytesCheck(draft)).join("\n"), /Ancilla_universal\.app\.tar\.gz: GitHub reports digest sha256:0{64}, the bytes hash to sha256:[0-9a-f]{64}/);
+    asset(draft, "Ancilla_0.20.4_x64-setup.exe").digest = `sha256:${"0".repeat(64)}`;
+    assert.match((await bytesCheck(draft)).join("\n"), /Ancilla_0\.20\.4_x64-setup\.exe: GitHub reports digest sha256:0{64}, the bytes hash to sha256:[0-9a-f]{64}/);
   });
 
   test("the AppImage the Linux job built must be the one in the draft", async () => {
@@ -443,8 +447,7 @@ describe("the bytes of the artifacts", () => {
     assert.equal(problems.length, 1);
     assert.match(problems[0], new RegExp(`${skewed.replace(/\./g, "\\.")}.*matches no signed asset`));
     // An asset that exists but is never downloaded (no .sig) is not compared either.
-    const dmg = "Ancilla_0.20.4_universal.dmg";
-    assert.match((await bytesCheck(good, { expectedSha256: { [dmg]: "0".repeat(64) } })).join("\n"), /universal\.dmg.*matches no signed asset/);
+    assert.match((await bytesCheck(good, { expectedSha256: { "latest.json": "0".repeat(64) } })).join("\n"), /latest\.json.*matches no signed asset/);
     // Every name is reported, and a name that was compared is not.
     const name = "Ancilla_0.20.4_amd64.AppImage";
     const built = sha256(good.files.get(asset(good, name).id));
@@ -508,7 +511,7 @@ describe("checking and publishing a draft through the client", () => {
 
   for (const [what, damage] of [
     ["a stale asset", (draft) => (asset(draft, "Ancilla_0.20.4_amd64.deb").created_at = "2026-01-01T00:00:00Z")],
-    ["a missing platform", (draft) => delete draft.manifest.platforms["darwin-aarch64"]],
+    ["a missing platform", (draft) => delete draft.manifest.platforms["windows-x86_64-nsis"]],
     ["an untagged URL", (draft) => (draft.manifest.platforms["linux-x86_64"].url = `https://github.com/${REPO}/releases/download/untagged-aaaa/Ancilla_0.20.4_amd64.AppImage`)],
     ["an installer changed after signing", (draft) => setAssetBytes(draft, "Ancilla_0.20.4_x64-setup.exe", Buffer.from("tampered"))],
     ["a version that is not the tag", (draft) => (draft.manifest.version = "0.20.9")],
@@ -1104,7 +1107,7 @@ describe("replacing the AppImage in a draft", () => {
     assert.equal(manifest.platforms["linux-x86_64-appimage"].signature, signature);
     assert.equal(manifest.platforms["windows-x86_64"].signature, before.platforms["windows-x86_64"].signature);
     assert.equal(manifest.platforms["linux-x86_64"].url, `https://github.com/${REPO}/releases/download/v0.20.4/${name}`);
-    assert.equal(rewrittenUrls, 10);
+    assert.equal(rewrittenUrls, Object.keys(before.platforms).length);
     for (const platform of Object.values(manifest.platforms)) {
       assert.doesNotMatch(platform.url, /untagged-/);
     }
@@ -1163,7 +1166,7 @@ describe("replacing the AppImage in a draft", () => {
     const after = await client.getRelease(777);
     const names = after.assets.map((a) => a.name).sort();
     assert.equal(new Set(names).size, names.length, "no name twice");
-    assert.equal(names.length, 12);
+    assert.equal(names.length, 9);
     assert.equal(result.sha256, sha256(Buffer.from("the repacked AppImage, without the wayland libraries")));
     // What is in the draft now passes the audit, with the new signature in latest.json.
     const loaded = JSON.parse(client.files.get(after.assets.find((a) => a.name === "latest.json").id).toString("utf8"));

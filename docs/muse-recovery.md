@@ -22,7 +22,7 @@ To avoid triggering MSP workflow decode errors caused by pre-workflow `session/r
 
 On startup, `ancilla-server` checks for an optional `runtime.json` (UTF-8 or UTF-16) inside its active data directory:
 
-- **Desktop (Windows / macOS / Linux):** `%APPDATA%\app.ancilla.desktop` / `~/Library/Application Support/app.ancilla.desktop` / `~/.local/share/app.ancilla.desktop`
+- **Desktop (Windows / Linux):** `%APPDATA%\app.ancilla.desktop` / `~/.local/share/app.ancilla.desktop`
 - **Standalone CLI / Server:** `~/.ancilla` or the `--data-dir` path
 
 Supported `runtime.json` fields:

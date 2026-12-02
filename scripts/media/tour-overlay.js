@@ -92,7 +92,7 @@
       <div class="tc-brand">${mark}<strong>Ancilla</strong></div>
       <h1><span>Free and open source.</span></h1>
       <div class="tc-url">github.com/aleff-ferreira/ancilla</div>
-      <div class="tc-os">Windows, macOS and Linux. Uses your Muse login, no extra API keys.</div>
+      <div class="tc-os">Windows and Linux. Uses your Muse login, no extra API keys.</div>
       <small>Unofficial community project, not affiliated with Meta. AGPL-3.0. Shown with sample data.</small></div>`,
   };
 

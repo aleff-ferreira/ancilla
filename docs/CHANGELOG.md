@@ -2,6 +2,10 @@
 
 ## 0.35.3
 
+### Changed
+
+- Desktop releases and updater packages now target Windows x64 and Linux x86_64. The last published macOS installers are in v0.35.0.
+
 ### Fixed
 
 - Open Ancilla to start the Windows desktop app and its configured local voice workers. Closing the main window quits the app and stops its workers.

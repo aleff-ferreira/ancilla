@@ -19,7 +19,7 @@ Ancilla is structured as a high-performance monorepo composed of decoupled packa
 ```
 ancilla/
 ├── apps/
-│   ├── desktop/            # Native Tauri 2 wrapper (macOS, Windows, Linux)
+│   ├── desktop/            # Native Tauri 2 wrapper (Windows, Linux)
 │   └── web/                # Vite React single-page application & client
 ├── packages/
 │   ├── daemon/             # Subprocess supervision, SQLite store, WSL translation, multi-provider runners
@@ -100,5 +100,5 @@ ancilla/
 ## 5. Verification & Quality Assurance Baseline
 
 - **Test Suite Integrity**: Ancilla maintains a comprehensive test suite of >4,300 unit and integration tests across all packages (`npm test`).
-- **Deterministic Artifacts**: Release pipelines generate verified binaries (macOS universal DMG/app, Windows NSIS installer, Linux AppImage/DEB/RPM).
+- **Deterministic Artifacts**: Release pipelines generate verified binaries (Windows NSIS installer and Linux AppImage/DEB/RPM).
 - **Attribution Enforcement**: Repository hooks strictly enforce independent authorship and license compliance (`npm run attribution:check`).
