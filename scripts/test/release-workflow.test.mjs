@@ -267,21 +267,21 @@ describe("release.yml: the builds", () => {
     assert.match(stepNamed("desktop-linux", /^Verify/).run, /check-release-draft\.mjs trusted-conf\b/);
   });
 
-  test("the Windows job reports the release id and when it started; Linux checks that it found the same draft", () => {
+  test("Linux verifies and uses the Windows draft ID for both uploads", () => {
+    const draftId = "${{ needs.desktop-windows.outputs.release_id }}";
     assert.equal(jobs["desktop-windows"].outputs.release_id, "${{ steps.tauri.outputs.releaseId }}");
     assert.match(jobs["desktop-windows"].outputs.started_at, /steps\.started\.outputs\.at/);
-    assert.ok(indexOfStep("desktop-windows", /when this run started/i) <= 2, "recorded before any slow step");
+    assert.ok(indexOfStep("desktop-windows", /when this run started/i) <= 2);
     const job = "desktop-linux";
-    const same = stepNamed(job, /same draft/i);
-    assert.match(json(same.env), /needs\.desktop-windows\.outputs\.release_id/);
-    assert.match(json(same.env), /steps\.tauri\.outputs\.releaseId/);
-    assert.equal(same.env.RELEASE_ID, "${{ steps.tauri.outputs.releaseId }}");
-    assert.equal(same.env.EXPECTED_ID, "${{ needs.desktop-windows.outputs.release_id }}");
-    assert.ok(steps(job).indexOf(same) > steps(job).findIndex((step) => step.id === "tauri"));
-    // The environment says what the two ids are; the script must be what compares them and stops the job.
-    assert.match(same.run, /\[ -z "\$RELEASE_ID" \] \|\| \[ "\$RELEASE_ID" != "\$EXPECTED_ID" \]/, `${job}: compares the two ids, and refuses an empty one`);
-    assert.match(same.run, /\bexit 1\b/, `${job}: and fails the job`);
-    assert.equal((same.run.match(/\bexit \d+\b/g) ?? []).length, 1, `${job}: with no other way out`);
+    const verify = stepNamed(job, /check the Windows draft/i);
+    const upload = steps(job).find((step) => step.id === "tauri");
+    assert.ok(steps(job).indexOf(verify) < steps(job).indexOf(upload));
+    assert.equal(verify.env.RELEASE_ID, draftId);
+    assert.match(verify.run, /gh api "repos\/\$GITHUB_REPOSITORY\/releases\/\$RELEASE_ID"/);
+    assert.match(verify.run, /jq -e.*\.draft == true and \.tag_name == \$tag and \(\.id \| tostring\) == \$id/);
+    assert.equal(upload.with.releaseId, draftId);
+    assert.equal(upload.with.tagName, "${{ env.RELEASE_TAG }}");
+    assert.equal(steps(job).find((step) => step.run?.includes("replace-appimage --repo")).env.RELEASE_ID, draftId);
   });
 });
 

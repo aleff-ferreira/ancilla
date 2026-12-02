@@ -731,11 +731,27 @@ export function ghClient({ repo, exec, sleep = realSleep, log = () => {} }) {
   return {
     getRelease: (id) => json(["api", `repos/${repo}/releases/${id}`]),
     async listReleases() {
+      // The REST release list can omit private drafts that are accessible by ID.
+      const [owner, name] = repo.split("/");
+      const query = `query($owner:String!, $name:String!, $after:String) {
+        repository(owner:$owner, name:$name) {
+          releases(first:100, after:$after, orderBy:{field:CREATED_AT, direction:DESC}) {
+            nodes { id:databaseId tag_name:tagName draft:isDraft }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }`;
       const all = [];
-      for (let page = 1; ; page++) {
-        const batch = await json(["api", `repos/${repo}/releases?per_page=100&page=${page}`]);
-        all.push(...batch);
-        if (batch.length < 100) return all;
+      let after;
+      for (;;) {
+        const args = ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`];
+        if (after) args.push("-f", `after=${after}`);
+        const { data } = await json(args);
+        const { nodes, pageInfo } = data.repository.releases;
+        all.push(...nodes);
+        if (!pageInfo.hasNextPage) return all;
+        if (!pageInfo.endCursor || pageInfo.endCursor === after) throw new Error("GitHub returned no new cursor for the next page of releases");
+        after = pageInfo.endCursor;
       }
     },
     async getReleaseByTag(tag) {

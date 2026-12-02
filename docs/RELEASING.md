@@ -105,7 +105,7 @@ Windows creates the draft first. Linux adds its packages to the same draft so th
 
 Jobs that verify the updater key fetch the release tags during checkout. They can then read the previous release’s configuration from a private repository after checkout removes its credential. Downloads from a private release require GitHub access. The desktop updater requests its feed anonymously.
 
-The **Linux** job checks that its upload went to the draft created by the Windows job.
+The **Linux** job reads the Windows draft by its numeric release ID, verifies its tag and draft status, and uses that same ID for the Linux uploads and AppImage replacement.
 
 | Platform | To install | For the updater |
 | --- | --- | --- |

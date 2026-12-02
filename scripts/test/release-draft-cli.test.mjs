@@ -25,6 +25,10 @@ describe("the gh client", () => {
     };
     return { calls, exec };
   }
+  function releasePage(nodes, endCursor = null) {
+    const pageInfo = { endCursor, hasNextPage: endCursor !== null };
+    return JSON.stringify({ data: { repository: { releases: { nodes, pageInfo } } } });
+  }
   const notFound = () => Object.assign(new Error("Command failed: gh api"), { stderr: Buffer.from("gh: Not Found (HTTP 404)\n") });
 
   test("reads a release by id with the REST path and never by tag", async () => {
@@ -33,12 +37,12 @@ describe("the gh client", () => {
     assert.deepEqual(calls, [["api", `repos/${REPO}/releases/5`]]);
   });
 
-  test("lists releases page by page until a short page", async () => {
-    const page = (n, from) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ id: from + i })));
-    const { calls, exec } = recorder([page(100, 0), page(100, 100), page(3, 200)]);
+  test("lists every release until GitHub reports the last cursor", async () => {
+    const page = (count, from, cursor) => releasePage(Array.from({ length: count }, (_, i) => ({ id: from + i })), cursor);
+    const { calls, exec } = recorder([page(100, 0, "page2"), page(100, 100, "page3"), page(3, 200, null)]);
     const releases = await ghClient({ repo: REPO, exec }).listReleases();
     assert.equal(releases.length, 203);
-    assert.deepEqual(calls.map((args) => args[1]), [`repos/${REPO}/releases?per_page=100&page=1`, `repos/${REPO}/releases?per_page=100&page=2`, `repos/${REPO}/releases?per_page=100&page=3`]);
+    assert.deepEqual(calls.map((args) => args.find((arg) => arg.startsWith("after="))), [undefined, "after=page2", "after=page3"]);
   });
 
   test("a release by tag is null on a 404 and an error on anything else", async () => {
@@ -137,12 +141,16 @@ describe("the gh client", () => {
       }
     });
 
-    test("listing releases tries only the page that failed again", async () => {
-      const page = (n, from) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ id: from + i })));
-      const { calls, exec } = recorder([page(100, 0), status(502), page(2, 100)]);
+    test("lists private drafts and published releases and retries only the failed page", async () => {
+      const first = { id: 7, tag_name: "dry-run-123", draft: true };
+      const second = { id: 6, tag_name: "v0.20.3", draft: false };
+      const { calls, exec } = recorder([releasePage([first], "next"), status(502), releasePage([second])]);
       const releases = await ghClient({ repo: REPO, exec, sleep: async () => {} }).listReleases();
-      assert.equal(releases.length, 102);
-      assert.deepEqual(calls.map((args) => args[1]), [`repos/${REPO}/releases?per_page=100&page=1`, `repos/${REPO}/releases?per_page=100&page=2`, `repos/${REPO}/releases?per_page=100&page=2`]);
+      assert.deepEqual(releases, [first, second]);
+      assert.ok(calls.every((args) => args[1] === "graphql" && args.some((arg) => arg.includes("draft:isDraft"))));
+      assert.equal(calls[0].includes("after=next"), false);
+      assert.ok(calls[1].includes("after=next"));
+      assert.deepEqual(calls[1], calls[2]);
     });
 
     test("a write is never repeated by the client: a delete, the PATCH and an upload each go out once", async () => {

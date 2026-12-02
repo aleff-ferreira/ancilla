@@ -210,6 +210,16 @@ jobs:
         run: bash scripts/apt-install-ubuntu.sh libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools rpm libarchive-tools desktop-file-utils xvfb xdotool python3-xlib dbus
       - run: npm ci
       - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
+      - name: Check the Windows draft before uploading
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.desktop-windows.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+            jq -e --arg tag "$RELEASE_TAG" --arg id "$RELEASE_ID" '.draft == true and .tag_name == $tag and (.id | tostring) == $id'
       # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -222,6 +232,7 @@ jobs:
           # Empty unless the key has a password; see the Windows job.
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          releaseId: ${{ needs.desktop-windows.outputs.release_id }}
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: "Ancilla ${{ env.RELEASE_TAG }}"
           releaseBody: ${{ env.RELEASE_BODY }}
@@ -232,16 +243,6 @@ jobs:
           # GitHub sometimes refuses a large asset upload ("Error saving asset"); retrying saves a manual job rerun.
           retryAttempts: 3
           args: --target x86_64-unknown-linux-gnu
-      - name: Check this job found the same draft
-        shell: bash
-        env:
-          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
-          EXPECTED_ID: ${{ needs.desktop-windows.outputs.release_id }}
-        run: |
-          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" != "$EXPECTED_ID" ]; then
-            echo "::error title=Two releases for one tag::This job uploaded to release '$RELEASE_ID', but the Windows job made '$EXPECTED_ID'."
-            exit 1
-          fi
       - name: Check every Linux installer contains its runtime and application-menu icon
         run: bash apps/desktop/scripts/verify-linux-bundles.sh apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle
       # The package a user installs with apt, started from /usr/bin/ancilla, as the installer smoke test does: quit
@@ -314,7 +315,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           APPIMAGE: ${{ steps.repack.outputs.path }}
-          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
+          RELEASE_ID: ${{ needs.desktop-windows.outputs.release_id }}
         run: node scripts/check-release-draft.mjs replace-appimage --repo "$GITHUB_REPOSITORY" --release-id "$RELEASE_ID" --tag "$RELEASE_TAG" --appimage "$APPIMAGE"
 
   # The only job that can make a release public, and the only one that does so, and it holds no signing key: it
