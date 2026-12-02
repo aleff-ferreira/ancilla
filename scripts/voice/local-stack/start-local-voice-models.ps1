@@ -16,7 +16,9 @@ if (-not $RetireStartup) {
     [void]$desktop.Handle
 }
 $site = Get-Content -Raw -LiteralPath $Config | ConvertFrom-Json
-$wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+# The Windows installer can launch this helper from a 32-bit PowerShell process.
+$systemBin = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+$wsl = Join-Path (Join-Path $env:SystemRoot $systemBin) 'wsl.exe'
 $uuid = [guid]::Parse($site.uuid).ToString()
 $distro = [string]$site.distro
 $mount = [string]$site.mount

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -6,12 +7,30 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SESSION = Path(__file__).parent / "local-stack/desktop-session.py"
 
 
 class DesktopSessionTests(unittest.TestCase):
+    def test_retirement_removes_only_the_old_voice_unit_links(self):
+        spec = importlib.util.spec_from_file_location("desktop_session", SESSION)
+        session = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(session)
+        with tempfile.TemporaryDirectory() as temp:
+            units = Path(temp)
+            wants = units / "default.target.wants"
+            wants.mkdir()
+            for name in (*session.LEGACY, "another.service"):
+                (units / name).touch()
+                (wants / name).symlink_to(units / name)
+            with patch.object(session, "UNITS", units), patch.object(session.subprocess, "run"):
+                session.retire_startup()
+                session.retire_startup()
+            self.assertEqual([f.name for f in wants.iterdir()], ["another.service"])
+            self.assertTrue(all((units / name).is_file() for name in session.LEGACY))
+
     def test_restart_waits_until_the_previous_workers_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             data = Path(temp) / ".local/share/ancilla-voice"

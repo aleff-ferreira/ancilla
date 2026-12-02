@@ -17,11 +17,16 @@ UNITS = Path.home() / ".config/systemd/user"
 LEGACY = ("ancilla-voice-models.service", "ancilla-local-talker.service")
 
 
-def retire_startup():
+def startup_links():
     for name in LEGACY:
         for link in UNITS.glob(f"*.wants/{name}"):
             if link.is_symlink() and link.resolve() == (UNITS / name).resolve():
-                link.unlink()
+                yield link
+
+
+def retire_startup():
+    for link in startup_links():
+        link.unlink(missing_ok=True)
     runtime = Path("/run/user") / str(os.getuid())
     if (runtime / "bus").is_socket():
         env = {**os.environ, "XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
@@ -70,6 +75,8 @@ def run():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if select.select([sys.stdin], [], [], 0)[0]:
             return
+        if any(startup_links()):
+            retire_startup()
         talker = talker_profile()
         workers = {
             "router": ([sys.executable, DATA / "local-model-service.py", DATA / "profiles.json"],
