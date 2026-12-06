@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.35.3:** Windows starts Ancilla when you open the app. Closing its main window stops desktop monitoring and the local voice workers. [Release notes](docs/CHANGELOG.md#0353).
+> **New in 0.36.0:** Discover online machines on your Tailscale account with live GPU VRAM stats, configure port-safe Tailscale Serve tunnels, and auto-detect local or remote Unsloth Studio, Ollama, LM Studio, and vLLM servers in Settings. [Release notes](docs/CHANGELOG.md#0360).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

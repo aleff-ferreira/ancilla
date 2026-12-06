@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import qrcode from "qrcode-generator";
 import { useController } from "../../app/context.js";
+import type { CompanionFleetSnapshot, DiscoveredFleetMachine, DiscoveredModelServer } from "../../client.js";
 import { Button } from "../ui/primitives.js";
 
 interface WifiStatus {
@@ -13,10 +14,22 @@ interface WifiStatus {
   authentication?: "WPA" | "SAE";
 }
 
+interface ConnectivityStatus {
+  lanUrls: string[];
+  remoteUrl?: string;
+  tunnelStatus: "inactive" | "running" | "error";
+  tunnelMode?: "off" | "cloudflared" | "tailscale" | "external";
+  tunnelError?: string;
+}
+
 interface PairingCode {
   qrPayload: string;
   expiresAt: number;
   pairCode: string;
+}
+
+function formatGiB(mib: number): string {
+  return `${(mib / 1024).toFixed(1)} GiB`;
 }
 
 function LocalQr({ value, label }: { value: string; label: string }) {
@@ -35,8 +48,12 @@ function wifiField(value: string): string {
 }
 
 function CompanionControls() {
-  const client = useController().client;
+  const controller = useController();
+  const client = controller.client;
   const [wifi, setWifi] = useState<WifiStatus | null>(null);
+  const [connectivity, setConnectivity] = useState<ConnectivityStatus | null>(null);
+  const [fleet, setFleet] = useState<CompanionFleetSnapshot | null>(null);
+  const [fleetNotice, setFleetNotice] = useState("");
   const [devices, setDevices] = useState<string[]>([]);
   const [joinQr, setJoinQr] = useState("");
   const [pairing, setPairing] = useState<PairingCode | null>(null);
@@ -51,11 +68,19 @@ function CompanionControls() {
       setWifi((event as CustomEvent<WifiStatus>).detail);
     }
     window.addEventListener("ancilla-hotspot-status", onHotspotStatus);
-    client.companion?.<WifiStatus>("GET", "/private-wifi").then(
+    client?.companion?.<WifiStatus>("GET", "/private-wifi").then(
       (status) => { if (active && !opened) setWifi(status); },
       (err: Error) => { if (active && !opened) setWifi({ state: "unavailable", reason: err.message }); },
     );
-    client.companion?.<{ devices: { name: string; revokedAt?: number }[] }>("GET", "/devices").then(
+    client?.companion?.<ConnectivityStatus>("GET", "/connectivity").then(
+      (conn) => { if (active) setConnectivity(conn); },
+      () => {},
+    );
+    client?.companion?.<CompanionFleetSnapshot>("GET", "/fleet").then(
+      (snapshot) => { if (active) setFleet(snapshot); },
+      () => {},
+    );
+    client?.companion?.<{ devices: { name: string; revokedAt?: number }[] }>("GET", "/devices").then(
       (result) => { if (active) setDevices(result.devices.filter((device) => !device.revokedAt).map((device) => device.name)); },
       () => {},
     );
@@ -67,6 +92,78 @@ function CompanionControls() {
     const timeout = setTimeout(() => setPairing(null), Math.max(0, pairing.expiresAt - Date.now()));
     return () => clearTimeout(timeout);
   }, [pairing]);
+
+  async function refreshFleet() {
+    if (!client.companion || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const snapshot = await client.companion<CompanionFleetSnapshot>("GET", "/fleet");
+      setFleet(snapshot);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function controlTailscaleTunnel(action: "start" | "stop") {
+    if (!client.companion || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const conn = await client.companion<ConnectivityStatus>(
+        "POST",
+        "/connectivity/tunnel",
+        action === "start" ? { action: "start", mode: "tailscale" } : { action: "stop" },
+      );
+      setConnectivity(conn);
+      setPairing(null);
+      if (conn.tunnelStatus === "error" && conn.tunnelError) {
+        setError(conn.tunnelError);
+      }
+      const snapshot = await client.companion<CompanionFleetSnapshot>("GET", "/fleet").catch(() => null);
+      if (snapshot) setFleet(snapshot);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function connectMachineServer(machine: DiscoveredFleetMachine, server: DiscoveredModelServer) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setFleetNotice("");
+    try {
+      const slug = `${machine.hostname}-${server.kind}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 40) || "remote";
+      const accountId = `api-tailnet-${slug}`;
+      const defaultModelId = server.activeModel ?? server.models[0] ?? (server.kind === "unsloth" ? "qwen4" : "local-model");
+      const customModels = server.models.filter((model) => model !== defaultModelId);
+      const saved = await controller.saveProviderAccount(null, {
+        id: accountId,
+        upsert: true,
+        providerId: "api",
+        name: `${machine.hostname} · ${server.label.replace(/\s*\(local\)$/i, "")}`,
+        apiKind: "openai",
+        apiBaseUrl: server.baseUrl,
+        defaultModelId,
+        customModels,
+      });
+      if (saved) {
+        setFleetNotice(`Connected "${saved.name}" (${server.baseUrl}) under Direct API & local models.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function perform(action: "start" | "stop" | "join" | "status" | "pair" | "set-startup", enabled?: boolean) {
     if (!client.companion || busy) return;
@@ -130,12 +227,123 @@ function CompanionControls() {
         <Button size="sm" variant="ghost" disabled={busy || !wifi} onClick={() => void perform("status")}>Refresh hotspot status</Button>
       </div>
       <div className="space-y-2 border-t border-line pt-3">
-        <p className="text-muted">To pair a new phone, join the same network and scan the pairing QR inside Ancilla.</p>
+        <p className="text-muted">To pair a new phone, join the same network or enable Tailscale remote access, then scan the pairing QR inside Ancilla.</p>
         <Button size="sm" disabled={busy} onClick={() => void perform("pair")}>{pairing ? "Generate new pairing QR" : "Pair phone"}</Button>
         {pairing ? <div className="space-y-2">
           <LocalQr value={pairing.qrPayload} label="Ancilla phone pairing QR" />
           <p>Pairing code <strong className="font-mono">{pairing.pairCode}</strong></p>
         </div> : null}
+      </div>
+      <div className="space-y-2 border-t border-line pt-3">
+        <h3 className="font-medium">Tailscale remote access</h3>
+        <p className="text-muted">
+          Expose this Ancilla host over your private Tailscale network without colliding with existing HTTPS services.
+        </p>
+        {connectivity?.tunnelStatus === "running" && connectivity.remoteUrl ? (
+          <p className="text-xs">
+            Remote URL:{" "}
+            <a className="font-mono text-accent underline" href={connectivity.remoteUrl} target="_blank" rel="noreferrer">
+              {connectivity.remoteUrl}
+            </a>
+          </p>
+        ) : null}
+        {connectivity?.tunnelStatus === "error" && connectivity.tunnelError ? (
+          <p className="text-xs text-danger-text">{connectivity.tunnelError}</p>
+        ) : null}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void controlTailscaleTunnel("start")}>
+            {connectivity?.tunnelStatus === "running" && connectivity.tunnelMode === "tailscale"
+              ? "Reconnect Tailscale tunnel"
+              : "Enable Tailscale remote access"}
+          </Button>
+          {connectivity?.tunnelStatus === "running" ? (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void controlTailscaleTunnel("stop")}>
+              Stop remote tunnel
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <div className="space-y-2 border-t border-line pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-medium">Machines on your account</h3>
+            <p className="text-xs text-muted">
+              {fleet?.tailscaleConnected
+                ? `Tailscale account: ${fleet.accountLogin ?? fleet.accountName ?? "connected"}${fleet.tailnet ? ` · ${fleet.tailnet}` : ""}`
+                : "Sign in to Tailscale to discover your other online workstations, laptops, and phones."}
+            </p>
+          </div>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void refreshFleet()}>
+            Refresh machines
+          </Button>
+        </div>
+        {fleet?.machines?.length ? (
+          <div className="space-y-2">
+            {fleet.machines.map((machine) => (
+              <div key={machine.id} className="space-y-1.5 rounded-lg border border-line bg-sunken/40 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-block h-2 w-2 rounded-full ${machine.online ? "bg-emerald-500" : "bg-muted"}`}
+                      aria-hidden="true"
+                    />
+                    <span className="font-medium">{machine.hostname}</span>
+                    {machine.isSelf ? <span className="rounded bg-active px-1.5 py-0.5 text-2xs text-muted">This machine</span> : null}
+                    <span className="text-xs text-muted">{machine.online ? "Online" : "Offline"}</span>
+                  </div>
+                  <span className="font-mono text-2xs text-muted">
+                    {[machine.os, machine.tailscaleIp].filter(Boolean).join(" · ")}
+                  </span>
+                </div>
+                {machine.hardware?.gpus?.length ? (
+                  <div className="flex flex-wrap gap-2 text-2xs text-muted">
+                    {machine.hardware.gpus.map((gpu) => (
+                      <span key={gpu.index} className="rounded border border-line/70 bg-surface px-2 py-0.5 font-mono">
+                        GPU{gpu.index}: {gpu.name} · {formatGiB(gpu.memoryUsedMiB)}/{formatGiB(gpu.memoryTotalMiB)} · {gpu.utilizationPct}% · {gpu.temperatureC}°C
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                {(machine.ancillaUrl || machine.studioUrl || machine.modelServers.length > 0) ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {machine.modelServers.map((server) => (
+                      <Button
+                        key={server.id}
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void connectMachineServer(machine, server)}
+                      >
+                        Use {machine.isSelf ? "local" : machine.hostname} {server.kind === "unsloth" ? "Unsloth Studio" : server.label}
+                      </Button>
+                    ))}
+                    {machine.ancillaUrl ? (
+                      <a
+                        href={machine.ancillaUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-7 items-center rounded-lg border border-line px-2.5 text-xs font-medium text-fg hover:bg-hover"
+                      >
+                        Open remote Ancilla
+                      </a>
+                    ) : null}
+                    {machine.studioUrl ? (
+                      <a
+                        href={machine.studioUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-7 items-center rounded-lg border border-line px-2.5 text-xs font-medium text-fg hover:bg-hover"
+                      >
+                        Open Unsloth Studio
+                      </a>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {fleetNotice ? <p className="text-xs text-ok-text">{fleetNotice}</p> : null}
       </div>
       {error ? <p role="alert" className="text-danger-text">{error}</p> : null}
     </div>

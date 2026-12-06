@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
+import type { LocalProviderDiscoveryResult } from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
 import { projectForCwd } from "../../model/status.js";
 import type { AccountView, ApiProviderKind, ProviderAccountView, ProviderAuthStatus, ProviderId, ProviderView } from "../../types.js";
@@ -67,6 +68,15 @@ const API_PRESETS: readonly {
     needsKey: true,
   },
   {
+    id: "unsloth",
+    label: "Unsloth Studio (local)",
+    apiKind: "openai",
+    baseUrl: "http://127.0.0.1:8888/v1",
+    defaultModelId: "qwen4",
+    customModels: "qwen4-long, cellgemma",
+    needsKey: false,
+  },
+  {
     id: "ollama",
     label: "Ollama (local)",
     apiKind: "openai",
@@ -118,6 +128,22 @@ function isProviderAccount(a: ProviderAccountView | AccountView): a is ProviderA
 
 function isLocalEndpointUrl(url: string | null | undefined): boolean {
   return Boolean(url && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url));
+}
+
+function isTailscaleEndpointUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith(".ts.net")) return true;
+    const m = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
+    if (m) {
+      const octet2 = Number(m[1]);
+      return octet2 >= 64 && octet2 <= 127;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function authBadge(auth: ProviderAuthStatus | null | undefined, binaryAvailable: boolean): { tone: "ok" | "warn" | "neutral"; label: string } {
@@ -246,11 +272,16 @@ function ApiEndpointModal(props: {
   const [customModels, setCustomModels] = useState("");
   const [useForProject, setUseForProject] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [discovery, setDiscovery] = useState<LocalProviderDiscoveryResult | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!props.open) {
       return;
     }
+    setDiscovery(null);
+    setScanError(null);
     if (props.editing) {
       setName(props.editing.name);
       setApiKind(props.editing.apiKind ?? "openai");
@@ -278,6 +309,32 @@ function ApiEndpointModal(props: {
     setDefaultModelId(preset.defaultModelId);
     setCustomModels(preset.customModels);
   };
+
+  async function scanServers() {
+    if (!controller.client?.discoverLocalProviders || scanning) {
+      return;
+    }
+    setScanning(true);
+    setScanError(null);
+    try {
+      const result = await controller.client.discoverLocalProviders();
+      setDiscovery(result);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  function applyDiscoveredServer(label: string, baseUrlValue: string, models: string[], activeModel?: string) {
+    const primary = activeModel ?? models[0] ?? "qwen4";
+    const others = models.filter((m) => m !== primary);
+    setName(label);
+    setApiKind("openai");
+    setBaseUrl(baseUrlValue);
+    setDefaultModelId(primary);
+    setCustomModels(others.join(", "));
+  }
 
   async function submit() {
     if (!name.trim() || !baseUrl.trim() || saving) {
@@ -323,7 +380,14 @@ function ApiEndpointModal(props: {
       <div className="mt-4 flex flex-col gap-3">
         {!props.editing ? (
           <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted">Presets</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted">Presets</span>
+              {controller.client?.discoverLocalProviders ? (
+                <Button size="sm" variant="ghost" loading={scanning} onClick={() => void scanServers()}>
+                  <ArrowsClockwiseIcon size={12} /> Scan local & tailnet servers
+                </Button>
+              ) : null}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {API_PRESETS.map((preset) => (
                 <Button key={preset.id} size="sm" variant="secondary" onClick={() => applyPreset(preset)}>
@@ -331,6 +395,51 @@ function ApiEndpointModal(props: {
                 </Button>
               ))}
             </div>
+            {scanError ? <p className="text-xs text-danger-text">{scanError}</p> : null}
+            {discovery ? (
+              <div className="space-y-1.5 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs">
+                {discovery.hardware.gpus.length > 0 ? (
+                  <p className="font-mono text-2xs text-muted">
+                    Hardware: {discovery.hardware.gpus.map((g) => `${g.name} (${Math.round(g.memoryTotalMiB / 1024)} GiB)`).join(" + ")}
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-1.5">
+                  {discovery.localServers.map((srv) => (
+                    <Button
+                      key={srv.id}
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => applyDiscoveredServer(srv.label, srv.baseUrl, srv.models, srv.activeModel)}
+                    >
+                      {srv.label}
+                      {srv.models.length > 0 ? ` (${srv.models.length})` : ""}
+                    </Button>
+                  ))}
+                  {discovery.tailnetMachines.flatMap((machine) =>
+                    machine.modelServers.map((srv) => (
+                      <Button
+                        key={`${machine.id}-${srv.id}`}
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          applyDiscoveredServer(
+                            `${machine.hostname} · ${srv.label}`,
+                            srv.baseUrl,
+                            srv.models,
+                            srv.activeModel,
+                          )
+                        }
+                      >
+                        {machine.hostname} · {srv.kind}
+                      </Button>
+                    )),
+                  )}
+                  {discovery.localServers.length === 0 && discovery.tailnetMachines.length === 0 ? (
+                    <span className="text-muted">No running local or tailnet model servers detected.</span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
         <div className="flex flex-col gap-1.5">
@@ -892,6 +1001,7 @@ export function ProvidersSettings() {
         </Row>
         {(apiProvider?.accounts ?? []).filter(isProviderAccount).map((acct) => {
           const isLocal = isLocalEndpointUrl(acct.apiBaseUrl);
+          const isTailnet = !isLocal && isTailscaleEndpointUrl(acct.apiBaseUrl);
           const isActiveForProject =
             Boolean(activeProject) &&
             activeProject?.defaultProviderId === "api" &&
@@ -907,6 +1017,8 @@ export function ProvidersSettings() {
                     <StatusPill tone="neutral">Key saved</StatusPill>
                   ) : isLocal ? (
                     <StatusPill tone="neutral">Local</StatusPill>
+                  ) : isTailnet ? (
+                    <StatusPill tone="neutral">Tailnet</StatusPill>
                   ) : (
                     <StatusPill tone="warn">Missing API key</StatusPill>
                   )}

@@ -178,6 +178,22 @@ describe("ProvidersSettings, ProviderQuotasSection, About, and ThreadRow badges"
           createdAt: "2026-10-01T00:00:00.000Z",
           lastUsedAt: null,
         },
+        {
+          id: "api-tailnet-unsloth",
+          providerId: "api",
+          name: "calderon-workstation · Unsloth Studio",
+          runtimeOverride: null,
+          binaryPath: null,
+          customArgs: [],
+          apiKind: "openai",
+          apiBaseUrl: "https://calderon-workstation.tail66f23f.ts.net:8888/v1",
+          hasApiKey: false,
+          stripAmbientKeys: false,
+          defaultModelId: "qwen4",
+          customModels: [],
+          createdAt: "2026-12-06T00:00:00.000Z",
+          lastUsedAt: null,
+        },
       ],
     },
   ];
@@ -193,6 +209,9 @@ describe("ProvidersSettings, ProviderQuotasSection, About, and ThreadRow badges"
     assert.match(plain, /Ambient API keys detected \(OPENAI_API_KEY\)/);
     assert.match(plain, /OpenRouter/);
     assert.match(plain, /Key saved/);
+    assert.match(plain, /calderon-workstation/);
+    assert.match(plain, /Tailnet/);
+    assert.doesNotMatch(plain, /Missing API key/);
   });
 
   it("renders honest non-Muse quota cards on Usage and stays absent when empty", () => {

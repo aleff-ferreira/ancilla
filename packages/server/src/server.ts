@@ -144,6 +144,7 @@ import type { SessionApprovalView } from "./assistant/companionSync.js";
 import { AuthorizationHub, LaunchManager, type PlannedSpawn } from "./assistant/launcher.js";
 import { awaitsApproval } from "./assistant/tasks.js";
 import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
+import { discoverProvidersSnapshot, discoverTailnetFleet, type FleetSnapshot } from "./companion/fleet.js";
 import { handleCompanion, isCompanionPath, type CompanionAuthContext, type CompanionConnectivityView } from "./companion/routes.js";
 import { CompanionDeviceStore } from "./companion/store.js";
 import { CompanionTlsStore } from "./companion/tls.js";
@@ -198,7 +199,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.35.3";
+export const ANCILLA_VERSION = "0.36.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -2734,15 +2735,27 @@ export class AncillaServer {
       ...(tunnel.remoteUrl ? { remoteUrl: tunnel.remoteUrl } : {}),
       tunnelStatus: tunnel.tunnelStatus,
       tunnelMode: tunnel.mode,
+      ...(tunnel.error ? { tunnelError: tunnel.error } : {}),
       serverRole: this.options.cloudMode ? "cloud" : "desktop",
       ...(this.hotspotStartup.readyAt && this.hotspotStartup.enabled ? { hotspotReadyAt: this.hotspotStartup.readyAt } : {}),
     };
+  }
+
+  private async companionFleet(): Promise<FleetSnapshot> {
+    const listenAddr = this.server.address();
+    const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+    const tunnel = this.companionTunnel.snapshot();
+    return discoverTailnetFleet({
+      localPort,
+      ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+    });
   }
 
   private async controlCompanionTunnel(opts: {
     action: "start" | "stop";
     mode?: TunnelMode;
     remoteUrl?: string;
+    tailscalePort?: number;
   }): Promise<CompanionConnectivityView> {
     if (opts.action === "stop") {
       await this.companionTunnel.stop();
@@ -2761,6 +2774,7 @@ export class AncillaServer {
       mode,
       localPort,
       ...(opts.remoteUrl ? { remoteUrl: opts.remoteUrl } : {}),
+      ...(opts.tailscalePort !== undefined ? { tailscalePort: opts.tailscalePort } : {}),
     });
     return this.companionConnectivity();
   }
@@ -5162,6 +5176,7 @@ export class AncillaServer {
           ensureTls: () => this.ensureCompanionTls(),
           connectivity: () => this.companionConnectivity(),
           controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
+          fleet: () => this.companionFleet(),
           sessionSummary: (session, cwd) => this.summary(session, cwd),
           sessionApprovals: () => this.listSessionApprovalDetails(),
           connectorApprovals: () => this.connectorState?.registry.gate.heldCards() ?? [],
@@ -5291,6 +5306,23 @@ export class AncillaServer {
       return true;
     }
 
+    if (method === "GET" && path === "/api/providers/discover") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server session may scan local and tailnet model servers.");
+      }
+      const listenAddr = this.server.address();
+      const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+      const tunnel = this.companionTunnel.snapshot();
+      this.json(
+        res,
+        200,
+        await discoverProvidersSnapshot({
+          localPort,
+          ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+        }),
+      );
+      return true;
+    }
     if (method === "GET" && path === "/api/providers") {
       const refresh = url.searchParams.get("refresh") === "true";
       this.json(res, 200, await this.listProvidersView(refresh));

@@ -57,6 +57,71 @@ export interface TurnOptions {
   readonly attachments?: OutgoingAttachment[];
 }
 
+export interface DiscoveredGpuInfo {
+  index: number;
+  name: string;
+  memoryUsedMiB: number;
+  memoryTotalMiB: number;
+  utilizationPct: number;
+  temperatureC: number;
+  powerDrawW?: number;
+}
+
+export interface DiscoveredHardwareSummary {
+  hostname: string;
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  totalMemoryMiB: number;
+  freeMemoryMiB: number;
+  gpus: DiscoveredGpuInfo[];
+}
+
+export interface DiscoveredModelServer {
+  id: string;
+  kind: "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
+  label: string;
+  baseUrl: string;
+  reachable: boolean;
+  models: string[];
+  activeModel?: string;
+  requiresAuth?: boolean;
+}
+
+export interface DiscoveredFleetMachine {
+  id: string;
+  hostname: string;
+  dnsName?: string;
+  tailscaleIp?: string;
+  os: string;
+  online: boolean;
+  isSelf: boolean;
+  lastSeen?: string;
+  ancillaUrl?: string;
+  studioUrl?: string;
+  modelServers: DiscoveredModelServer[];
+  hardware?: DiscoveredHardwareSummary;
+}
+
+export interface CompanionFleetSnapshot {
+  ok: boolean;
+  tailscaleConnected: boolean;
+  accountLogin?: string;
+  accountName?: string;
+  tailnet?: string;
+  selfMachineId?: string;
+  localHardware: DiscoveredHardwareSummary;
+  machines: DiscoveredFleetMachine[];
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LocalProviderDiscoveryResult {
+  hardware: DiscoveredHardwareSummary;
+  localServers: DiscoveredModelServer[];
+  tailnetMachines: DiscoveredFleetMachine[];
+}
+
 export interface ApprovalDecisionInput {
   readonly sessionId: string;
   readonly approvalId: string;
@@ -153,6 +218,7 @@ export interface AncillaClient {
   removeAccount(targetId: string): Promise<void>;
   setProjectDefaultAccount(projectCwd: string, chosenAccountId: string | null, chosenProviderId?: ProviderId): Promise<void>;
   listProviders?(forceRefresh?: boolean): Promise<ProvidersCatalogView>;
+  discoverLocalProviders?(): Promise<LocalProviderDiscoveryResult>;
   createProviderAccount?(rawPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   updateProviderAccount?(targetId: string, deltaPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   deleteProviderAccount?(targetId: string): Promise<void>;

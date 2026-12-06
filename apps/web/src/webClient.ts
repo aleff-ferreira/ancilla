@@ -28,6 +28,7 @@ import type {
   GoogleDriveFolderList,
   GoogleDriveSyncResult,
   LinuxSetupView,
+  LocalProviderDiscoveryResult,
   ModelCatalog,
   ModelOption,
   OutputRange,
@@ -746,6 +747,10 @@ export class WebAncillaClient implements AncillaClient {
 
   public async listProviders(forceUpdate = false): Promise<ProvidersCatalogView> {
     return callDaemon<ProvidersCatalogView>("GET", `/api/providers${forceUpdate ? "?refresh=1" : ""}`);
+  }
+
+  public async discoverLocalProviders(): Promise<LocalProviderDiscoveryResult> {
+    return callDaemon<LocalProviderDiscoveryResult>("GET", "/api/providers/discover");
   }
 
   public async createProviderAccount(paramsMap: Record<string, unknown>): Promise<ProviderAccountView> {

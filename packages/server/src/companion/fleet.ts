@@ -1,0 +1,661 @@
+import { execFile } from "node:child_process";
+import http from "node:http";
+import https from "node:https";
+import os from "node:os";
+import { promisify } from "node:util";
+import { findTailscaleBinary, matchesLocalServeTarget, parseTailscaleServeStatus, tailscaleUrlForPort } from "./tunnel.js";
+
+const execFileAsync = promisify(execFile);
+
+export type FleetExecFn = (
+  file: string,
+  args: string[],
+  options: { timeout: number; windowsHide: boolean },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export interface FleetHttpProbeResponse {
+  status: number;
+  body: string;
+}
+
+export type FleetHttpProbeFn = (url: string, timeoutMs: number) => Promise<FleetHttpProbeResponse | null>;
+
+export interface FleetGpuInfo {
+  index: number;
+  name: string;
+  memoryUsedMiB: number;
+  memoryTotalMiB: number;
+  utilizationPct: number;
+  temperatureC: number;
+  powerDrawW?: number;
+}
+
+export interface FleetHardwareSummary {
+  hostname: string;
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  totalMemoryMiB: number;
+  freeMemoryMiB: number;
+  gpus: FleetGpuInfo[];
+}
+
+export type FleetModelServerKind = "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
+
+export interface FleetModelServer {
+  id: string;
+  kind: FleetModelServerKind;
+  label: string;
+  baseUrl: string;
+  reachable: boolean;
+  models: string[];
+  activeModel?: string;
+  requiresAuth?: boolean;
+}
+
+export interface FleetMachine {
+  id: string;
+  hostname: string;
+  dnsName?: string;
+  tailscaleIp?: string;
+  os: string;
+  online: boolean;
+  isSelf: boolean;
+  lastSeen?: string;
+  ancillaUrl?: string;
+  studioUrl?: string;
+  modelServers: FleetModelServer[];
+  hardware?: FleetHardwareSummary;
+}
+
+export interface FleetSnapshot {
+  ok: boolean;
+  tailscaleConnected: boolean;
+  accountLogin?: string;
+  accountName?: string;
+  tailnet?: string;
+  selfMachineId?: string;
+  localHardware: FleetHardwareSummary;
+  machines: FleetMachine[];
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LocalProviderDiscoverySnapshot {
+  hardware: FleetHardwareSummary;
+  localServers: FleetModelServer[];
+  tailnetMachines: FleetMachine[];
+}
+
+const defaultExec: FleetExecFn = (file, args, options) => execFileAsync(file, args, options);
+
+const MAX_PROBE_BYTES = 262_144;
+
+/** Direct HTTP/HTTPS GET probe using Node built-ins to avoid HTTP_PROXY env interference on loopback/tailnet traffic. */
+export function defaultHttpProbe(rawUrl: string, timeoutMs: number): Promise<FleetHttpProbeResponse | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: FleetHttpProbeResponse | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      finish(null);
+      return;
+    }
+    const transport = parsed.protocol === "https:" ? https : parsed.protocol === "http:" ? http : null;
+    if (!transport) {
+      finish(null);
+      return;
+    }
+
+    const req = transport.request(
+      parsed,
+      {
+        method: "GET",
+        timeout: timeoutMs,
+        headers: { accept: "application/json" },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (total < MAX_PROBE_BYTES) {
+            const remaining = MAX_PROBE_BYTES - total;
+            chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+            total += chunk.length;
+          }
+        });
+        res.on("end", () => {
+          finish({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", () => finish(null));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on("error", () => finish(null));
+    req.end();
+  });
+}
+
+function parseFiniteNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+export function parseNvidiaSmiCsv(csvText: string): FleetGpuInfo[] {
+  const gpus: FleetGpuInfo[] = [];
+  for (const rawLine of csvText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",").map((part) => part.trim());
+    if (parts.length < 6) continue;
+    const index = parseFiniteNumber(parts[0]);
+    const name = parts[1];
+    const memoryUsedMiB = parseFiniteNumber(parts[2]);
+    const memoryTotalMiB = parseFiniteNumber(parts[3]);
+    const utilizationPct = parseFiniteNumber(parts[4]);
+    const temperatureC = parseFiniteNumber(parts[5]);
+    const powerDrawW = parseFiniteNumber(parts[6]);
+    if (
+      index === null ||
+      !name ||
+      memoryUsedMiB === null ||
+      memoryTotalMiB === null ||
+      utilizationPct === null ||
+      temperatureC === null
+    ) {
+      continue;
+    }
+    gpus.push({
+      index: Math.trunc(index),
+      name,
+      memoryUsedMiB: Math.round(memoryUsedMiB),
+      memoryTotalMiB: Math.round(memoryTotalMiB),
+      utilizationPct: Math.round(utilizationPct),
+      temperatureC: Math.round(temperatureC),
+      ...(powerDrawW !== null ? { powerDrawW: Math.round(powerDrawW * 10) / 10 } : {}),
+    });
+  }
+  return gpus;
+}
+
+export async function collectLocalHardware(exec: FleetExecFn = defaultExec): Promise<FleetHardwareSummary> {
+  const mib = 1024 * 1024;
+  let gpus: FleetGpuInfo[] = [];
+  try {
+    const { stdout } = await exec(
+      "nvidia-smi",
+      [
+        "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits",
+      ],
+      { timeout: 2000, windowsHide: true },
+    );
+    gpus = parseNvidiaSmiCsv(stdout);
+  } catch {
+    gpus = [];
+  }
+  return {
+    hostname: os.hostname(),
+    platform: process.platform,
+    arch: process.arch,
+    cpuCount: os.cpus().length,
+    totalMemoryMiB: Math.round(os.totalmem() / mib),
+    freeMemoryMiB: Math.round(os.freemem() / mib),
+    gpus,
+  };
+}
+
+function parseJsonSafe(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractModelIdsFromOpenAiPayload(rawBody: string): string[] {
+  const parsed = parseJsonSafe(rawBody);
+  if (!parsed || !Array.isArray(parsed["data"])) return [];
+  const ids: string[] = [];
+  for (const item of parsed["data"]) {
+    if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+      const id = (item as { id: string }).id.trim();
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function extractModelIdsFromOllamaTags(rawBody: string): string[] {
+  const parsed = parseJsonSafe(rawBody);
+  if (!parsed || !Array.isArray(parsed["models"])) return [];
+  const ids: string[] = [];
+  for (const item of parsed["models"]) {
+    if (item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string") {
+      const name = (item as { name: string }).name.trim();
+      if (name && !ids.includes(name)) ids.push(name);
+    }
+  }
+  return ids;
+}
+
+async function probeUnslothEndpoint(
+  rootUrl: string,
+  probe: FleetHttpProbeFn,
+  timeoutMs: number,
+  machineLabel?: string,
+): Promise<FleetModelServer | null> {
+  const cleanRoot = rootUrl.replace(/\/+$/, "");
+  const [modelsRes, healthRes] = await Promise.all([
+    probe(`${cleanRoot}/v1/models`, timeoutMs),
+    probe(`${cleanRoot}/api/health`, timeoutMs),
+  ]);
+  const healthJson = healthRes ? parseJsonSafe(healthRes.body) : null;
+  const serviceName = typeof healthJson?.["service"] === "string" ? healthJson["service"] : "";
+  const isUnslothHealth = healthRes?.status === 200 && /unsloth/i.test(serviceName);
+  const modelsAuth = modelsRes?.status === 401 || modelsRes?.status === 403;
+  const modelsOk = modelsRes?.status === 200;
+
+  if (!isUnslothHealth && !modelsOk && !modelsAuth) {
+    return null;
+  }
+  const models = modelsOk && modelsRes ? extractModelIdsFromOpenAiPayload(modelsRes.body) : [];
+  return {
+    id: `unsloth:${cleanRoot}`,
+    kind: "unsloth",
+    label: machineLabel ? `Unsloth Studio (${machineLabel})` : "Unsloth Studio",
+    baseUrl: `${cleanRoot}/v1`,
+    reachable: true,
+    models,
+    ...(models[0] ? { activeModel: models[0] } : {}),
+    ...(modelsAuth ? { requiresAuth: true } : {}),
+  };
+}
+
+async function probeOpenAiCompatibleEndpoint(opts: {
+  id: string;
+  kind: FleetModelServerKind;
+  label: string;
+  baseUrl: string;
+  ollamaTagsUrl?: string;
+  probe: FleetHttpProbeFn;
+  timeoutMs: number;
+}): Promise<FleetModelServer | null> {
+  const cleanBase = opts.baseUrl.replace(/\/+$/, "");
+  const [modelsRes, tagsRes] = await Promise.all([
+    opts.probe(`${cleanBase}/models`, opts.timeoutMs),
+    opts.ollamaTagsUrl ? opts.probe(opts.ollamaTagsUrl, opts.timeoutMs) : Promise.resolve(null),
+  ]);
+  const authRequired = modelsRes?.status === 401 || modelsRes?.status === 403;
+  const openAiModels = modelsRes?.status === 200 ? extractModelIdsFromOpenAiPayload(modelsRes.body) : [];
+  const ollamaModels = tagsRes?.status === 200 ? extractModelIdsFromOllamaTags(tagsRes.body) : [];
+  const reachable = modelsRes?.status === 200 || authRequired || tagsRes?.status === 200;
+  if (!reachable) return null;
+  const models = openAiModels.length > 0 ? openAiModels : ollamaModels;
+  return {
+    id: opts.id,
+    kind: opts.kind,
+    label: opts.label,
+    baseUrl: cleanBase,
+    reachable: true,
+    models,
+    ...(models[0] ? { activeModel: models[0] } : {}),
+    ...(authRequired ? { requiresAuth: true } : {}),
+  };
+}
+
+export async function discoverLocalModelServers(opts: {
+  probe?: FleetHttpProbeFn;
+  timeoutMs?: number;
+} = {}): Promise<FleetModelServer[]> {
+  const probe = opts.probe ?? defaultHttpProbe;
+  const timeoutMs = opts.timeoutMs ?? 1200;
+
+  const checks = await Promise.all([
+    probeUnslothEndpoint("http://127.0.0.1:8888", probe, timeoutMs),
+    probeOpenAiCompatibleEndpoint({
+      id: "ollama:11434",
+      kind: "ollama",
+      label: "Ollama (local)",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      ollamaTagsUrl: "http://127.0.0.1:11434/api/tags",
+      probe,
+      timeoutMs,
+    }),
+    probeOpenAiCompatibleEndpoint({
+      id: "lmstudio:1234",
+      kind: "lmstudio",
+      label: "LM Studio (local)",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      probe,
+      timeoutMs,
+    }),
+    probeOpenAiCompatibleEndpoint({
+      id: "vllm:8000",
+      kind: "vllm",
+      label: "vLLM / llama.cpp (local)",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      probe,
+      timeoutMs,
+    }),
+  ]);
+
+  return checks.filter((server): server is FleetModelServer => server !== null);
+}
+
+interface RawTailscaleNode {
+  ID?: string;
+  UserID?: number | string;
+  HostName?: string;
+  DNSName?: string;
+  OS?: string;
+  TailscaleIPs?: string[];
+  Online?: boolean;
+  LastSeen?: string;
+}
+
+interface RawTailscaleStatus {
+  BackendState?: string;
+  CurrentTailnet?: { Name?: string; MagicDNSSuffix?: string };
+  Self?: RawTailscaleNode;
+  Peer?: Record<string, RawTailscaleNode>;
+  User?: Record<string, { LoginName?: string; DisplayName?: string }>;
+}
+
+function firstIpv4(ips: string[] | undefined): string | undefined {
+  if (!Array.isArray(ips)) return undefined;
+  return ips.find((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip));
+}
+
+function cleanDnsName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().replace(/\.$/, "");
+  return trimmed || undefined;
+}
+
+function sameUserId(a: number | string | undefined, b: number | string | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  return String(a) === String(b);
+}
+
+function isMobileOs(osName: string): boolean {
+  const lower = osName.toLowerCase();
+  return lower === "android" || lower === "ios";
+}
+
+async function probeRemotePeer(
+  node: { hostname: string; dnsName: string; tailscaleIp?: string },
+  probe: FleetHttpProbeFn,
+  timeoutMs: number,
+): Promise<{ ancillaUrl?: string; studioUrl?: string; modelServers: FleetModelServer[] }> {
+  const [studioRemote, ancilla8787, ancilla443] = await Promise.all([
+    probeUnslothEndpoint(`https://${node.dnsName}:8888`, probe, timeoutMs, node.hostname),
+    probe(`https://${node.dnsName}:8787/api/health`, timeoutMs),
+    probe(`https://${node.dnsName}/api/health`, timeoutMs),
+  ]);
+
+  let ancillaUrl: string | undefined;
+  for (const candidate of [
+    { res: ancilla8787, url: `https://${node.dnsName}:8787` },
+    { res: ancilla443, url: `https://${node.dnsName}` },
+  ]) {
+    if (candidate.res?.status === 200) {
+      const parsed = parseJsonSafe(candidate.res.body);
+      if (parsed?.["ok"] === true && typeof parsed?.["version"] === "string") {
+        ancillaUrl = candidate.url;
+        break;
+      }
+    }
+  }
+
+  const modelServers: FleetModelServer[] = [];
+  if (studioRemote) {
+    modelServers.push(studioRemote);
+  }
+  return {
+    ...(ancillaUrl ? { ancillaUrl } : {}),
+    ...(studioRemote ? { studioUrl: `https://${node.dnsName}:8888` } : {}),
+    modelServers,
+  };
+}
+
+function mapLocalServersForTailnet(
+  localServers: FleetModelServer[],
+  serveRoutes: { port: number; proxyTarget: string; url: string }[],
+  selfDnsName: string | undefined,
+): { servers: FleetModelServer[]; studioUrl?: string } {
+  let studioUrl: string | undefined;
+  const mapped = localServers.map((server) => {
+    let urlPort: number | null = null;
+    try {
+      const u = new URL(server.baseUrl);
+      urlPort = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+    } catch {
+      urlPort = null;
+    }
+    if (urlPort !== null) {
+      const route = serveRoutes.find((r) => matchesLocalServeTarget(r.proxyTarget, urlPort));
+      if (route) {
+        const cleanRouteUrl = route.url.replace(/\/+$/, "");
+        if (server.kind === "unsloth") studioUrl = cleanRouteUrl;
+        return {
+          ...server,
+          baseUrl: `${cleanRouteUrl}/v1`,
+        };
+      }
+    }
+    if (server.kind === "unsloth" && selfDnsName) {
+      return server;
+    }
+    return server;
+  });
+  return { servers: mapped, ...(studioUrl ? { studioUrl } : {}) };
+}
+
+export async function discoverTailnetFleet(opts: {
+  localPort?: number;
+  currentRemoteUrl?: string;
+  exec?: FleetExecFn;
+  probe?: FleetHttpProbeFn;
+  timeoutMs?: number;
+  preloadedServers?: FleetModelServer[];
+} = {}): Promise<FleetSnapshot> {
+  const exec = opts.exec ?? defaultExec;
+  const probe = opts.probe ?? defaultHttpProbe;
+  const timeoutMs = opts.timeoutMs ?? 1200;
+  const bin = findTailscaleBinary();
+
+  const [localHardware, localServers, statusResult, serveResult] = await Promise.all([
+    collectLocalHardware(exec),
+    opts.preloadedServers ? Promise.resolve(opts.preloadedServers) : discoverLocalModelServers({ probe, timeoutMs }),
+    bin
+      ? exec(bin, ["status", "--json"], { timeout: 3000, windowsHide: true }).catch(() => null)
+      : Promise.resolve(null),
+    bin
+      ? exec(bin, ["serve", "status", "--json"], { timeout: 3000, windowsHide: true }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const fallbackSelf: FleetMachine = {
+    id: "self",
+    hostname: localHardware.hostname,
+    os: localHardware.platform,
+    online: true,
+    isSelf: true,
+    modelServers: localServers,
+    hardware: localHardware,
+  };
+
+  if (!statusResult) {
+    return {
+      ok: true,
+      tailscaleConnected: false,
+      localHardware,
+      machines: [fallbackSelf],
+      updatedAt: Date.now(),
+    };
+  }
+
+  let parsedStatus: RawTailscaleStatus | null = null;
+  try {
+    parsedStatus = JSON.parse(statusResult.stdout) as RawTailscaleStatus;
+  } catch {
+    return {
+      ok: true,
+      tailscaleConnected: false,
+      localHardware,
+      machines: [fallbackSelf],
+      updatedAt: Date.now(),
+      error: "Unable to parse tailscale status output.",
+    };
+  }
+
+  if (parsedStatus.BackendState !== "Running" || !parsedStatus.Self) {
+    return {
+      ok: true,
+      tailscaleConnected: false,
+      localHardware,
+      machines: [fallbackSelf],
+      updatedAt: Date.now(),
+      error: `Tailscale backend state is ${parsedStatus.BackendState ?? "unknown"}.`,
+    };
+  }
+
+  const selfNode = parsedStatus.Self;
+  const selfDns = cleanDnsName(selfNode.DNSName);
+  const serveState = parseTailscaleServeStatus(serveResult?.stdout ?? "", selfDns);
+  const selfUserId = selfNode.UserID;
+  const userInfo = selfUserId !== undefined ? parsedStatus.User?.[String(selfUserId)] : undefined;
+  const accountLogin = userInfo?.LoginName || parsedStatus.CurrentTailnet?.Name;
+  const accountName = userInfo?.DisplayName;
+  const tailnet = parsedStatus.CurrentTailnet?.MagicDNSSuffix;
+
+  const { servers: selfModelServers, studioUrl } = mapLocalServersForTailnet(localServers, serveState.routes, selfDns);
+  const servedAncillaRoute =
+    opts.localPort !== undefined
+      ? serveState.routes.find((r) => matchesLocalServeTarget(r.proxyTarget, opts.localPort!))
+      : undefined;
+  const ancillaUrl = opts.currentRemoteUrl ?? servedAncillaRoute?.url;
+
+  const selfMachine: FleetMachine = {
+    id: selfNode.ID ?? "self",
+    hostname: selfNode.HostName?.trim() || localHardware.hostname,
+    ...(selfDns ? { dnsName: selfDns } : {}),
+    ...(firstIpv4(selfNode.TailscaleIPs) ? { tailscaleIp: firstIpv4(selfNode.TailscaleIPs) } : {}),
+    os: selfNode.OS ?? localHardware.platform,
+    online: selfNode.Online !== false,
+    isSelf: true,
+    ...(ancillaUrl ? { ancillaUrl } : {}),
+    ...(studioUrl ? { studioUrl } : {}),
+    modelServers: selfModelServers,
+    hardware: localHardware,
+  };
+
+  const peersRaw = Object.values(parsedStatus.Peer ?? {}).filter(
+    (peer) => peer && (!selfUserId || sameUserId(peer.UserID, selfUserId)),
+  );
+
+  const onlineDesktopPeers = peersRaw
+    .filter((peer) => peer.Online === true && !isMobileOs(peer.OS ?? "") && cleanDnsName(peer.DNSName))
+    .slice(0, 12);
+
+  const probedById = new Map<
+    string,
+    { ancillaUrl?: string; studioUrl?: string; modelServers: FleetModelServer[] }
+  >();
+  await Promise.all(
+    onlineDesktopPeers.map(async (peer) => {
+      const dnsName = cleanDnsName(peer.DNSName);
+      const id = peer.ID ?? dnsName ?? "";
+      if (!dnsName || !id) return;
+      const result = await probeRemotePeer(
+        {
+          hostname: peer.HostName?.trim() || dnsName,
+          dnsName,
+          tailscaleIp: firstIpv4(peer.TailscaleIPs),
+        },
+        probe,
+        timeoutMs,
+      );
+      probedById.set(id, result);
+    }),
+  );
+
+  const peerMachines: FleetMachine[] = peersRaw.map((peer) => {
+    const dnsName = cleanDnsName(peer.DNSName);
+    const id = peer.ID ?? dnsName ?? peer.HostName ?? "peer";
+    const probed = probedById.get(id);
+    const lastSeen =
+      peer.LastSeen && !peer.LastSeen.startsWith("0001-01-01") ? peer.LastSeen : undefined;
+    return {
+      id,
+      hostname: peer.HostName?.trim() || dnsName || id,
+      ...(dnsName ? { dnsName } : {}),
+      ...(firstIpv4(peer.TailscaleIPs) ? { tailscaleIp: firstIpv4(peer.TailscaleIPs) } : {}),
+      os: peer.OS ?? "unknown",
+      online: peer.Online === true,
+      isSelf: false,
+      ...(lastSeen ? { lastSeen } : {}),
+      ...(probed?.ancillaUrl ? { ancillaUrl: probed.ancillaUrl } : {}),
+      ...(probed?.studioUrl ? { studioUrl: probed.studioUrl } : {}),
+      modelServers: probed?.modelServers ?? [],
+    };
+  });
+
+  peerMachines.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.hostname.localeCompare(b.hostname);
+  });
+
+  return {
+    ok: true,
+    tailscaleConnected: true,
+    ...(accountLogin ? { accountLogin } : {}),
+    ...(accountName ? { accountName } : {}),
+    ...(tailnet ? { tailnet } : {}),
+    selfMachineId: selfMachine.id,
+    localHardware,
+    machines: [selfMachine, ...peerMachines],
+    updatedAt: Date.now(),
+  };
+}
+
+export async function discoverProvidersSnapshot(opts: {
+  localPort?: number;
+  currentRemoteUrl?: string;
+  exec?: FleetExecFn;
+  probe?: FleetHttpProbeFn;
+  timeoutMs?: number;
+} = {}): Promise<LocalProviderDiscoverySnapshot> {
+  const localServers = await discoverLocalModelServers({ probe: opts.probe, timeoutMs: opts.timeoutMs });
+  const fleet = await discoverTailnetFleet({ ...opts, preloadedServers: localServers });
+  const tailnetMachines = fleet.machines.filter((m) => !m.isSelf && m.online && m.modelServers.length > 0);
+  return {
+    hardware: fleet.localHardware,
+    localServers,
+    tailnetMachines,
+  };
+}

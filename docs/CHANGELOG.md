@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.36.0
+
+### New
+
+- **Same-account Tailscale fleet discovery and hardware telemetry.** `GET /api/companion/fleet` (`packages/server/src/companion/fleet.ts`) discovers online and offline machines belonging to the same Tailscale user account, reports local CPU/memory/NVIDIA GPU VRAM and utilization telemetry via `nvidia-smi`, and probes online desktop hosts for Ancilla and local model servers. **Settings → Android phone** (`AndroidCompanion.tsx`) now shows live online status, GPU stats, remote web links, and a one-click action to connect any machine's model server under Direct API.
+- **Unsloth Studio preset and local/tailnet model server auto-discovery.** **Settings → Providers** (`ProvidersSettings.tsx`, `GET /api/providers/discover`) adds a built-in **Unsloth Studio (local)** preset (`http://127.0.0.1:8888/v1`), recognizes private `*.ts.net` and `100.64.0.0/10` endpoints without missing-key warnings, and scans running Unsloth Studio, Ollama, LM Studio, and vLLM/llama.cpp servers locally and across your tailnet to populate model lists in one click.
+
+### Fixed
+
+- **Tailscale Serve tunnel provisioning avoids port collisions.** `CompanionTunnelAdapter` (`packages/server/src/companion/tunnel.ts`) now inspects `tailscale serve status --json`, reuses any existing Tailscale Serve route pointing at Ancilla's local port, automatically chooses an unoccupied HTTPS port when `:443` or another port is in use by another service, configures `tailscale serve --bg --yes --https=<port>`, and removes only the route Ancilla created on shutdown.
+
 ## 0.35.3
 
 ### Changed

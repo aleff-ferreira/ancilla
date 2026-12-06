@@ -7,6 +7,7 @@ import { NotFoundError, ValidationError } from "../assistant/store.js";
 import type { WriteCard } from "../connectors/gate.js";
 import { VoiceUnavailableError, type VoiceService } from "../voice/service.js";
 import type { CompanionDeviceStore } from "./store.js";
+import type { FleetSnapshot } from "./fleet.js";
 import type { TunnelMode, TunnelSnapshot } from "./tunnel.js";
 
 export const COMPANION_PREFIX = "/api/companion";
@@ -27,6 +28,7 @@ export interface CompanionConnectivityView {
   remoteUrl?: string;
   tunnelStatus: TunnelSnapshot["tunnelStatus"];
   tunnelMode?: TunnelMode;
+  tunnelError?: string;
   serverRole?: "cloud" | "desktop";
   hotspotReadyAt?: number;
 }
@@ -47,7 +49,9 @@ export interface CompanionRouteHost {
     action: "start" | "stop";
     mode?: TunnelMode;
     remoteUrl?: string;
+    tailscalePort?: number;
   }) => Promise<CompanionConnectivityView>;
+  fleet?: () => Promise<FleetSnapshot>;
   sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
   sessionApprovals: () => SessionApprovalView[];
   connectorApprovals?: () => WriteCard[];
@@ -235,6 +239,17 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
     return { status: 200, body: conn };
   }
 
+  // 5b. GET /api/companion/fleet (authorized desktop or device)
+  if (method === "GET" && sub === "/fleet") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to inspect tailnet machines.");
+    }
+    if (!host.fleet) {
+      return { status: 503, body: { error: "Fleet discovery is unavailable." } };
+    }
+    return { status: 200, body: await host.fleet() };
+  }
+
   // 6. POST /api/companion/connectivity/tunnel (admin only)
   if (method === "POST" && sub === "/connectivity/tunnel") {
     if (!host.isServerAuthorized) {
@@ -256,10 +271,19 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
       return badRequest('mode must be "off", "cloudflared", "tailscale", or "external".', "mode");
     }
     const remoteUrl = strOpt(body["remoteUrl"]) ?? undefined;
+    let tailscalePort: number | undefined;
+    if (body["tailscalePort"] !== undefined) {
+      const portNum = typeof body["tailscalePort"] === "number" ? body["tailscalePort"] : Number(body["tailscalePort"]);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return badRequest("tailscalePort must be an integer between 1 and 65535.", "tailscalePort");
+      }
+      tailscalePort = portNum;
+    }
     const conn = await host.controlTunnel({
       action,
       ...(rawMode ? { mode: rawMode } : {}),
       ...(remoteUrl ? { remoteUrl } : {}),
+      ...(tailscalePort !== undefined ? { tailscalePort } : {}),
     });
     return { status: 200, body: conn };
   }
