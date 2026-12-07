@@ -20,8 +20,10 @@ import {
   prepareTag,
   publishDraft,
   replaceAppImage,
+  replaceWindowsInstaller,
   resolveTrustedConfig,
   rewriteManifestForAppImage,
+  rewriteManifestForWindows,
 } from "../lib/release-draft.mjs";
 import { ENDPOINTS, IDENTIFIER, REPO, buildDraft, draftInputs, fakeClient, platformAssets, setAssetBytes, sha256, updaterConf } from "./helpers/fake-release.mjs";
 import { RELEASE_PUBLIC_KEY } from "./fixtures/tauri-signed.mjs";
@@ -1413,5 +1415,45 @@ describe("the key installed copies trust", () => {
     });
     const git = fakeGit({ shows: { "v0.20.3": confText("K") } });
     assert.equal((await resolveTrustedConfig({ client, git, path: "x" })).tag, "v0.20.3");
+  });
+});
+
+describe("replacing the Windows installer with an Authenticode-signed one", () => {
+  const dirs = [];
+  after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+  test("rewrites Windows platform signatures and uploads signed .exe, .sig, and latest.json by release id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ancilla-win-replace-"));
+    dirs.push(dir);
+    const key = generateKey();
+    const draft = buildDraft({ key });
+    const name = "Ancilla_0.20.4_x64-setup.exe";
+    const installerPath = join(dir, name);
+    const signedBytes = Buffer.from("Authenticode signed NSIS installer");
+    writeFileSync(installerPath, signedBytes);
+    writeFileSync(`${installerPath}.sig`, `${signatureText(key, signedBytes)}\n`);
+
+    const client = fakeClient({ releases: [draft.release], files: draft.files });
+    const result = await replaceWindowsInstaller({
+      client,
+      releaseId: draft.release.id,
+      repo: REPO,
+      tag: "v0.20.4",
+      installerPath,
+      sleep: async () => {},
+    });
+    assert.equal(result.sha256, sha256(signedBytes));
+    assert.equal(result.size, signedBytes.length);
+
+    const after = await client.getRelease(draft.release.id);
+    const loadedManifest = JSON.parse(client.files.get(after.assets.find((a) => a.name === "latest.json").id).toString("utf8"));
+    const sigText = client.files.get(after.assets.find((a) => a.name === `${name}.sig`).id).toString("utf8");
+    assert.equal(loadedManifest.platforms["windows-x86_64"].signature, sigText.trim());
+    assert.equal(loadedManifest.platforms["windows-x86_64-nsis"].signature, sigText.trim());
+    assert.equal(loadedManifest.platforms["windows-x86_64"].url, `https://github.com/${REPO}/releases/download/v0.20.4/${name}`);
+
+    const brokenManifest = structuredClone(draft.manifest);
+    delete brokenManifest.platforms["windows-x86_64-nsis"];
+    assert.throws(() => rewriteManifestForWindows(brokenManifest, { repo: REPO, tag: "v0.20.4", assetName: name, signature: "x" }), /no windows-x86_64-nsis/);
   });
 });

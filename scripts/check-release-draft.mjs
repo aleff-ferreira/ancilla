@@ -13,6 +13,7 @@
 // --allow-key-rotation lets plugins.updater.pubkey differ from the previous release's, for a deliberate replacement of the
 // signing key. Signatures are still checked against the previous release's key. A push cannot ask for it.
 //   replace-appimage  put the repacked, re-signed AppImage in the draft and update latest.json
+//   replace-windows   put the Authenticode-signed, re-signed Windows installer in the draft and update latest.json
 //   poll              after publishing, report (never fail) whether the public latest.json names the new version
 //
 // Needs gh, signed in through GH_TOKEN or GITHUB_TOKEN. Run it with no arguments for the options.

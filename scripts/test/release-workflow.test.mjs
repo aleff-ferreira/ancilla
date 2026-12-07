@@ -388,7 +388,34 @@ describe("release.yml: the actions it runs", () => {
 
   test("the first-party and third-party actions that run beside the signing key are the ones pinned", () => {
     const names = new Set(uses.map(({ step }) => step.uses.split("@")[0]));
-    assert.deepEqual([...names].sort(), ["actions/checkout", "actions/setup-node", "dtolnay/rust-toolchain", "tauri-apps/tauri-action"]);
+    assert.deepEqual([...names].sort(), [
+      "actions/checkout",
+      "actions/setup-node",
+      "actions/upload-artifact",
+      "dtolnay/rust-toolchain",
+      "signpath/github-action-submit-signing-request",
+      "tauri-apps/tauri-action",
+    ]);
+  });
+
+  test("SignPath Foundation Windows signing stays confined to desktop-windows and feeds windows_sha256 to publish and dry-run", () => {
+    assert.equal(jobs["desktop-windows"].outputs.windows_sha256, "${{ steps.signpath_resign.outputs.sha256 }}");
+    const checkCfg = stepNamed("desktop-windows", /Check Windows Authenticode signing configuration/i);
+    assert.equal(checkCfg.id, "signpath_config");
+    assert.equal(checkCfg.env.SIGNPATH_API_TOKEN, "${{ secrets.SIGNPATH_API_TOKEN }}");
+    const signStep = stepNamed("desktop-windows", /Sign Windows installer with SignPath/i);
+    assert.equal(signStep.with["wait-for-completion"], true);
+    assert.equal(signStep.with["skip-decompress"], true);
+    const resign = stepNamed("desktop-windows", /Verify Authenticode signature and re-sign updater artifact/i);
+    assert.match(resign.run, /Get-AuthenticodeSignature/);
+    assert.match(resign.run, /tauri\.cmd" signer sign/);
+    const replaceWin = stepNamed("desktop-windows", /Replace the Windows installer in the draft/i);
+    assert.match(replaceWin.run, /check-release-draft\.mjs replace-windows\b/);
+    for (const job of ["desktop-linux", "publish", "dry-run"]) {
+      assert.doesNotMatch(json(jobs[job]), /SIGNPATH_/);
+    }
+    assert.equal(stepNamed("publish", /check the draft and publish/i).env.WINDOWS_SHA256, "${{ needs.desktop-windows.outputs.windows_sha256 }}");
+    assert.equal(stepNamed("dry-run", /publish checks/i).env.WINDOWS_SHA256, "${{ needs.desktop-windows.outputs.windows_sha256 }}");
   });
 
   test("the Rust toolchain is asked for by name, since a pinned action no longer takes it from its branch", () => {

@@ -35,8 +35,8 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.38.0**
-    Fixes remote Tailscale `401` model routing and automatically displays every model offered by connected workstations in the picker, eliminates cropped toolbar and sidebar controls with a refined forest-emerald visual finish, and upgrades the Windows NSIS installer and uninstaller with custom artwork and PowerShell-free install hooks.
+    **New in 0.38.1**
+    Fixes Windows NSIS upgrade and uninstall flow (`LogicLib.nsh` hooks) and adds SignPath Foundation Authenticode signing readiness and `docs/CODE_SIGNING_POLICY.md`, on top of `0.38.0`'s Tailscale mesh routing fixes, complete remote model picker, non-crushing forest-emerald UI layout, and branded NSIS artwork.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
@@ -62,6 +62,7 @@ jobs:
     outputs:
       release_id: ${{ steps.tauri.outputs.releaseId }}
       started_at: ${{ steps.started.outputs.at }}
+      windows_sha256: ${{ steps.signpath_resign.outputs.sha256 }}
     steps:
       # First, so a missing key fails in seconds instead of after a full build that could not be signed.
       - name: Check the updater signing key
@@ -170,6 +171,92 @@ jobs:
           # GitHub sometimes refuses a large asset upload ("Error saving asset"); retrying saves a manual job rerun.
           retryAttempts: 3
           args: --target x86_64-pc-windows-msvc
+      - name: Check Windows Authenticode signing configuration
+        id: signpath_config
+        shell: bash
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          set -euo pipefail
+          installers=(apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe)
+          [ "${#installers[@]}" -eq 1 ]
+          echo "installer_path=${installers[0]}" >> "$GITHUB_OUTPUT"
+          echo "installer_name=$(basename "${installers[0]}")" >> "$GITHUB_OUTPUT"
+          if [ -n "${SIGNPATH_API_TOKEN}" ] && [ -n "${SIGNPATH_ORG_ID}" ] && [ -n "${SIGNPATH_PROJECT_SLUG}" ] && [ -n "${SIGNPATH_SIGNING_POLICY_SLUG}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=SignPath signing not configured::SIGNPATH_API_TOKEN / SIGNPATH_ORG_ID / SIGNPATH_PROJECT_SLUG / SIGNPATH_SIGNING_POLICY_SLUG secrets are not all set; keeping unsigned Windows installer (docs/RELEASING.md)."
+          fi
+      - name: Upload Windows installer for SignPath
+        id: upload_windows
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-unsigned-installer
+          path: ${{ steps.signpath_config.outputs.installer_path }}
+          retention-days: 1
+      - name: Sign Windows installer with SignPath
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload_windows.outputs.artifact-id }}
+          wait-for-completion: true
+          skip-decompress: true
+          output-artifact-directory: ${{ runner.temp }}/signed-windows
+      - name: Verify Authenticode signature and re-sign updater artifact
+        id: signpath_resign
+        if: steps.signpath_config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNED_DIR: ${{ runner.temp }}/signed-windows
+          INSTALLER_NAME: ${{ steps.signpath_config.outputs.installer_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:SIGNED_DIR $env:INSTALLER_NAME
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Signed installer missing at $exe" }
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature check failed ($($sig.Status)): $($sig.StatusMessage)"
+          }
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue "$exe.sig"
+          & "$env:GITHUB_WORKSPACE\node_modules\.bin\tauri.cmd" signer sign $exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$exe.sig")) {
+            throw 'Failed to re-sign Authenticode-signed Windows installer for updater'
+          }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "path=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Verify signed Windows installer against trusted updater key
+        if: steps.signpath_config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_EXE: ${{ steps.signpath_resign.outputs.path }}
+        run: |
+          set -euo pipefail
+          node scripts/check-release-draft.mjs trusted-conf --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/trusted-tauri.conf.json"
+          node scripts/verify-updater-signature.mjs --conf "$RUNNER_TEMP/trusted-tauri.conf.json" "$SIGNED_EXE"
+      - name: Replace the Windows installer in the draft
+        if: steps.signpath_config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_EXE: ${{ steps.signpath_resign.outputs.path }}
+          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
+        run: node scripts/check-release-draft.mjs replace-windows --repo "$GITHUB_REPOSITORY" --release-id "$RELEASE_ID" --tag "$RELEASE_TAG" --installer "$SIGNED_EXE"
 
   desktop-linux:
     permissions:
@@ -354,10 +441,15 @@ jobs:
           RELEASE_ID: ${{ needs.desktop-windows.outputs.release_id }}
           STARTED_AT: ${{ needs.desktop-windows.outputs.started_at }}
           APPIMAGE_SHA256: ${{ needs.desktop-linux.outputs.appimage_sha256 }}
+          WINDOWS_SHA256: ${{ needs.desktop-windows.outputs.windows_sha256 }}
           ROTATE_KEY: ${{ inputs.rotate_key }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          extra=()
+          if [ -n "$WINDOWS_SHA256" ]; then
+            extra+=(--expect-sha256 "Ancilla_${version}_x64-setup.exe=$WINDOWS_SHA256")
+          fi
           rotate=()
           if [ "$ROTATE_KEY" = "true" ]; then
             rotate=(--allow-key-rotation)
@@ -370,6 +462,7 @@ jobs:
             --trusted-conf "$RUNNER_TEMP/trusted-tauri.conf.json" \
             --started-at "$STARTED_AT" \
             --expect-sha256 "Ancilla_${version}_amd64.AppImage=$APPIMAGE_SHA256" \
+            "${extra[@]}" \
             "${rotate[@]}"
       # Only a look: a CDN that is slow must never undo a release that passed every check.
       - name: Look at the public latest.json (a warning only)
@@ -408,10 +501,15 @@ jobs:
           RELEASE_ID: ${{ needs.desktop-windows.outputs.release_id }}
           STARTED_AT: ${{ needs.desktop-windows.outputs.started_at }}
           APPIMAGE_SHA256: ${{ needs.desktop-linux.outputs.appimage_sha256 }}
+          WINDOWS_SHA256: ${{ needs.desktop-windows.outputs.windows_sha256 }}
           ROTATE_KEY: ${{ inputs.rotate_key }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          extra=()
+          if [ -n "$WINDOWS_SHA256" ]; then
+            extra+=(--expect-sha256 "Ancilla_${version}_x64-setup.exe=$WINDOWS_SHA256")
+          fi
           rotate=()
           if [ "$ROTATE_KEY" = "true" ]; then
             rotate=(--allow-key-rotation)
@@ -425,6 +523,7 @@ jobs:
             --trusted-conf "$RUNNER_TEMP/trusted-tauri.conf.json" \
             --started-at "$STARTED_AT" \
             --expect-sha256 "Ancilla_${version}_amd64.AppImage=$APPIMAGE_SHA256" \
+            "${extra[@]}" \
             "${rotate[@]}"
       - name: Delete the rehearsal's draft
         if: always()

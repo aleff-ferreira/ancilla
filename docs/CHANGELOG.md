@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.38.1
+
+### Fixed
+
+- **Reliable Windows NSIS upgrade and uninstall flow (`hooks.nsh`).** Replaced fragile opcode-count relative jumps (`IfFileExists ... 0 +5`) across `nsExec::Exec` plugin calls in `apps/desktop/src-tauri/nsis/hooks.nsh` with `!include LogicLib.nsh` structured `${If}` / `${AndIf}` / `${Else}` / `${EndIf}` blocks so upgrading over an existing installation or uninstalling never mis-jumps or fails with `NSIS Error: Error launching installer` / `Unable to uninstall!`.
+- **Cargo manifest cleanup (`Cargo.toml`).** Removed the duplicate `homepage` key in `apps/desktop/src-tauri/Cargo.toml` to eliminate Cargo build warnings.
+
+### Changed
+
+- **SignPath Foundation Windows Authenticode signing pipeline & policy.** Published [Code Signing Policy](CODE_SIGNING_POLICY.md) (`SignPath.io` / `SignPath Foundation`), added signing setup steps to [Releasing](RELEASING.md), added `replace-windows` manifest & Minisign re-verification support in `scripts/lib/release-draft.mjs`, and wired pinned `actions/upload-artifact` + `signpath/github-action-submit-signing-request` signing and re-signing steps into `.github/workflows/release.yml` (activating automatically once the repository is public and `SIGNPATH_*` secrets are configured).
+
 ## 0.38.0
 
 ### Fixed

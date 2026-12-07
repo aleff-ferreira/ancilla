@@ -527,6 +527,32 @@ export function rewriteManifestForAppImage(manifest, { repo, tag, assetName, sig
   return { manifest: next, rewrittenUrls };
 }
 
+/**
+ * latest.json with the Windows installer's new updater signature, and every download URL pointing at the tag rather
+ * than the draft's temporary `untagged-...` address. The input is not modified.
+ */
+export function rewriteManifestForWindows(manifest, { repo, tag, assetName, signature }) {
+  const next = structuredClone(manifest);
+  const keys = ["windows-x86_64", "windows-x86_64-nsis"];
+  for (const key of keys) {
+    if (!next.platforms?.[key]) throw new Error(`latest.json has no ${key} entry to put the Windows installer's signature in`);
+  }
+  for (const key of keys) {
+    const url = String(next.platforms[key].url ?? "");
+    if (url.split("/").pop() !== assetName) throw new Error(`latest.json's ${key} does not point at ${assetName}: ${url}`);
+    next.platforms[key].signature = signature;
+  }
+  let rewrittenUrls = 0;
+  for (const entry of Object.values(next.platforms)) {
+    if (typeof entry?.url !== "string") continue;
+    const fixed = entry.url.replace(/\/download\/untagged-[^/]+\//, `/download/${encodeURIComponent(tag)}/`);
+    if (fixed !== entry.url) rewrittenUrls++;
+    entry.url = fixed;
+  }
+  for (const key of keys) next.platforms[key].url = downloadUrl(repo, tag, assetName);
+  return { manifest: next, rewrittenUrls };
+}
+
 function sha256OfFile(path) {
   return new Promise((resolve, reject) => {
     const hash = createHash("sha256");
@@ -614,6 +640,47 @@ export async function replaceAppImage({ client, releaseId, repo, tag, appImagePa
       { name, filePath: appImagePath, size, digest, then: `latest.json was not touched, and still lists every platform. Run the failed Linux job again: it puts the AppImage back.` },
       { name: sigName, filePath: `${appImagePath}.sig`, size: statSync(`${appImagePath}.sig`).size, then: `The new ${name} is in the draft, but latest.json was not touched and still holds the old signature. Run the failed Linux job again.` },
       { name: "latest.json", filePath: latestPath, size: statSync(latestPath).size, then: "The draft has no latest.json now, and a Linux job run alone would write one that lists Linux only. Run the whole workflow again: its first job deletes this draft and starts a new one." },
+    ];
+    for (const write of writes) {
+      try {
+        await putAsset({ client, releaseId, ...write, sleep, log });
+      } catch (error) {
+        throw new Error(`${error.message}. ${write.then}`, { cause: error });
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  return { sha256: digest, size, rewrittenUrls };
+}
+
+/**
+ * Puts the Authenticode-signed, freshly re-signed Windows installer in the private draft, replacing the unsigned
+ * installer the bundler built, and updates latest.json with its new updater signature.
+ */
+export async function replaceWindowsInstaller({ client, releaseId, repo, tag, installerPath, readFile = readFileSync, sleep = realSleep, log = () => {} }) {
+  const name = basename(installerPath);
+  const sigName = `${name}.sig`;
+  const signature = readLocal(`${installerPath}.sig`, readFile).trim();
+  const size = statSync(installerPath).size;
+  const digest = await sha256OfFile(installerPath);
+
+  const release = await client.getRelease(releaseId);
+  const byName = (wanted) => release.assets.filter((asset) => asset.name === wanted);
+  if (byName(name).length === 0) throw new Error(`The draft has no ${name} to replace`);
+  const latest = byName("latest.json")[0];
+  if (!latest) throw new Error("The draft has no latest.json");
+  const manifest = JSON.parse((await client.downloadAsset(latest.id)).toString("utf8").replace(/^\u{FEFF}/u, ""));
+  const { manifest: next, rewrittenUrls } = rewriteManifestForWindows(manifest, { repo, tag, assetName: name, signature });
+
+  const scratch = mkdtempSync(join(tmpdir(), "ancilla-win-latest-"));
+  try {
+    const latestPath = join(scratch, "latest.json");
+    writeFileSync(latestPath, JSON.stringify(next, null, 2));
+    const writes = [
+      { name, filePath: installerPath, size, digest, then: "latest.json was not touched, and still holds the previous signature. Re-run the Windows job." },
+      { name: sigName, filePath: `${installerPath}.sig`, size: statSync(`${installerPath}.sig`).size, then: `The signed ${name} is in the draft, but latest.json still holds the old signature. Re-run the Windows job.` },
+      { name: "latest.json", filePath: latestPath, size: statSync(latestPath).size, then: "The draft has no latest.json now. Re-run the release workflow from the Windows job." },
     ];
     for (const write of writes) {
       try {
@@ -848,6 +915,7 @@ const USAGE = `Usage: node scripts/check-release-draft.mjs <command> [options]
   discard           --repo OWNER/NAME --tag dry-run-ID
   trusted-conf      --repo OWNER/NAME --out FILE [--path PATH] [--conf tauri.conf.json [--allow-key-rotation]]
   replace-appimage  --repo OWNER/NAME --release-id ID --tag TAG --appimage FILE
+  replace-windows   --repo OWNER/NAME --release-id ID --tag TAG --installer FILE
   poll              --repo OWNER/NAME --tag TAG [--attempts N] [--delay-ms MS]`;
 
 const COMMANDS = {
@@ -857,6 +925,7 @@ const COMMANDS = {
   publish: { required: ["release-id", "tag", "conf", "trusted-conf", "started-at"], known: ["repo", "release-id", "tag", "conf", "trusted-conf", "started-at"], flags: ["dry-run", "allow-key-rotation"], repeatable: ["expect-sha256"] },
   "trusted-conf": { required: ["out"], known: ["repo", "out", "path", "conf"], flags: ["allow-key-rotation"] },
   "replace-appimage": { required: ["release-id", "tag", "appimage"], known: ["repo", "release-id", "tag", "appimage"] },
+  "replace-windows": { required: ["release-id", "tag", "installer"], known: ["repo", "release-id", "tag", "installer"] },
   poll: { required: ["tag"], known: ["repo", "tag", "attempts", "delay-ms"] },
 };
 
@@ -956,6 +1025,11 @@ export async function runCommand(argv, deps) {
     if (command === "replace-appimage") {
       const result = await replaceAppImage({ client, releaseId: Number(options["release-id"]), repo: options.repo, tag: options.tag, appImagePath: options.appimage, sleep: deps.sleep, log: say });
       say(`Replaced the AppImage in release ${options["release-id"]}: sha256=${result.sha256} size=${result.size}; rewrote ${result.rewrittenUrls} download URL${result.rewrittenUrls === 1 ? "" : "s"}.`);
+      return 0;
+    }
+    if (command === "replace-windows") {
+      const result = await replaceWindowsInstaller({ client, releaseId: Number(options["release-id"]), repo: options.repo, tag: options.tag, installerPath: options.installer, sleep: deps.sleep, log: say });
+      say(`Replaced the Windows installer in release ${options["release-id"]}: sha256=${result.sha256} size=${result.size}; rewrote ${result.rewrittenUrls} download URL${result.rewrittenUrls === 1 ? "" : "s"}.`);
       return 0;
     }
     // check and publish

@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.38.0:** Fixes remote Tailscale `401` model routing and auto-populates every available model in the picker, eliminates cropped Composer/Sidebar/Header controls with a refined forest-emerald UI finish, and upgrades the Windows installer and uninstaller with branded artwork and PowerShell-free hooks. [Release notes](docs/CHANGELOG.md#0380).
+> **New in 0.38.1:** Fixes the Windows NSIS installer upgrade and uninstall flow (`LogicLib.nsh` hooks) and adds full SignPath Foundation Authenticode signing readiness and public Code Signing Policy alongside all `0.38.0` Tailscale mesh, UI, and installer refinements. [Release notes](docs/CHANGELOG.md#0381).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
@@ -423,6 +423,11 @@ The desktop app makes an automatic **update check** soon after launch and every 
 [GitHub Releases](https://github.com/aleff-ferreira/ancilla/releases). A newer version's installer is downloaded from
 the same release, and its signature is verified before it installs. **Pause updates** in Settings stops the automatic
 checks. The web app has no updater.
+
+### Code signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+See [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) for the trusted CI build pipeline, roles, verification command, and privacy policy.
 
 Other connections follow from the work you request or the content you open:
 

@@ -242,6 +242,21 @@ Every commit message is checked: by the `commit-msg` hook (`.githooks/`, install
 
 The hook refuses only when the check says so with its own exit status (3). If node cannot run the check at all, whatever the reason (no node on the PATH, a node too old to parse the script, a loader that fails), the hook says so and falls back to the narrower pattern for credit lines; that is never a refusal by itself.
 
+## Windows Authenticode signing (SignPath Foundation)
+
+Official Windows installers (`Ancilla_X.Y.Z_x64-setup.exe`) eliminate Windows SmartScreen "Unknown publisher" warnings automatically when signed through [SignPath Foundation](https://signpath.org/) in GitHub Actions (see [Code Signing Policy](CODE_SIGNING_POLICY.md)).
+
+To activate Authenticode signing for releases:
+
+1. Ensure the repository is public and open-source under GNU AGPL v3, then submit an application at [signpath.org/projects/apply](https://signpath.org/projects/apply/) referencing `docs/CODE_SIGNING_POLICY.md`.
+2. In SignPath, configure a project pointing to `aleff-ferreira/ancilla` with GitHub Actions connector verification for `.github/workflows/release.yml` (`release-signing` policy).
+3. Add these four repository secrets on GitHub (`Settings → Secrets and variables → Actions`):
+   - `SIGNPATH_API_TOKEN`
+   - `SIGNPATH_ORG_ID`
+   - `SIGNPATH_PROJECT_SLUG`
+   - `SIGNPATH_SIGNING_POLICY_SLUG`
+4. Push a new `vX.Y.Z` tag. When all four secrets are set, `desktop-windows` automatically submits the built NSIS installer to SignPath, verifies `Get-AuthenticodeSignature` is `Valid`, re-signs the Tauri `.sig` updater signature, verifies it against the trusted updater key, replaces the Windows installer in the draft release, and passes its SHA-256 digest to `publish`.
+
 ## Follow-ups, not done
 
 - **The Linux runner.** The AppImage is built on `ubuntu-22.04`, which fixes the oldest glibc it runs on. GitHub is retiring that image (deprecation began 2026-09-17, unsupported from 2027-04-17, with brownouts that fail jobs before then). Moving to 24.04 raises the glibc floor and renames `libfuse2` to `libfuse2t64`; the alternative is a 22.04 container. Decide before April 2027, and rehearse the change. `ubuntu-latest` moves to 26.04 in November 2026, which is why no workflow here uses it.

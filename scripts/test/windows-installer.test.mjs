@@ -32,13 +32,24 @@ function readBmpInfo(bmpPath) {
 }
 
 describe("Windows NSIS installer hygiene and visual assets", () => {
-  test("hooks.nsh avoids PowerShell Bypass and Stop-Process Defender triggers and guards schtasks", () => {
+  test("hooks.nsh uses LogicLib cleanly without relative jumps or PowerShell Defender triggers", () => {
     const hooks = readFileSync(hooksPath, "utf8");
+    assert.match(hooks, /^!include LogicLib\.nsh/m);
+    assert.match(hooks, /\$\{If\}/);
+    assert.match(hooks, /\$\{EndIf\}/);
+    assert.doesNotMatch(hooks, /\s\+[0-9]+/);
     assert.doesNotMatch(hooks, /powershell\.exe/i);
     assert.doesNotMatch(hooks, /ExecutionPolicy\s+Bypass/i);
     assert.doesNotMatch(hooks, /Get-CimInstance|Stop-Process/i);
     assert.match(hooks, /TaskCache\\Tree\\\$\{NAME\}/);
     assert.match(hooks, /retain-frontend-assets\.cjs/);
+  });
+
+  test("CODE_SIGNING_POLICY.md publishes SignPath Foundation policy and required attribution", () => {
+    const policy = readFileSync(join(root, "docs/CODE_SIGNING_POLICY.md"), "utf8");
+    assert.match(policy, /SignPath\.io/);
+    assert.match(policy, /SignPath Foundation/);
+    assert.match(policy, /AGPL-3\.0/);
   });
 
   test("NSIS artwork and metadata are wired cleanly in tauri.conf.json with valid 24-bit BMPs", () => {
