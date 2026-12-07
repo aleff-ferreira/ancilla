@@ -372,6 +372,10 @@ export class ApiAgentHost implements AgentHost {
     return { code: 0, signal: null };
   }
 
+  clearModelCache(): void {
+    this.cachedRemoteModels = null;
+  }
+
   private makeBrainFor(modelId: string, effort?: string | null): BrainProvider {
     if (this.config.brainFactory) {
       return this.config.brainFactory(modelId);
@@ -683,11 +687,13 @@ export class ApiAgentHost implements AgentHost {
           const id = strVal(m?.["id"]) ?? strVal(m?.["name"]);
           if (!m || !id || nonChatPattern.test(id)) continue;
           const topProvider = asRec(m["top_provider"]);
+          const loadSettings = asRec(m["load_settings"]);
           const contextLimit =
             numVal(m["context_length"]) ??
             numVal(topProvider?.["context_length"]) ??
             numVal(m["contextWindow"]) ??
-            numVal(m["max_model_len"]);
+            numVal(m["max_model_len"]) ??
+            numVal(loadSettings?.["max_seq_length"]);
           const outputLimit =
             numVal(topProvider?.["max_completion_tokens"]) ?? numVal(m["max_output_tokens"]);
           out.push({

@@ -130,7 +130,7 @@ export function MenuSeparator({ className }: { className?: string } = {}) {
 }
 
 function ScrimOverlay() {
-  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.1_0.01_255/0.45)]" />;
+  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.1_0.01_175/0.46)] backdrop-blur-[3px]" />;
 }
 
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };

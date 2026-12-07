@@ -64,8 +64,9 @@
   --sh-keyword: oklch(0.5 0.17 20);
   --sh-comment: oklch(0.55 0.01 255);
   /* Elevation: a hairline ring plus a short layered shadow, never a wide blur. */
-  --elev-btn: 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0.2 0.02 255 / 0.06);
-  --elev-card: 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 255 / 0.04), 0 2px 6px oklch(0.2 0.02 255 / 0.04);
+  --elev-btn: 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0.2 0.02 170 / 0.06);
+  --elev-card: 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 170 / 0.04), 0 4px 12px -4px oklch(0.2 0.02 170 / 0.06);
+  --canvas-glow: radial-gradient(92% 48% at 50% -10%, color-mix(in oklch, var(--brand) 5.5%, transparent) 0%, transparent 72%);
   /* First-run folder art (Rare UI FolderComponent), in the brand family. */
   --folder-back: oklch(0.62 0.09 170);
   --folder-flap: oklch(0.5 0.09 170 / 0.75);
@@ -142,8 +143,9 @@
   --sh-keyword: oklch(0.76 0.13 20);
   --sh-comment: oklch(0.62 0.01 255);
   /* In dark mode the ring turns into a faint light edge that melts into the shadow. */
-  --elev-btn: 0 0 0 1px oklch(1 0 0 / 0.1), 0 1px 2px oklch(0 0 0 / 0.3);
-  --elev-card: 0 0 0 1px oklch(1 0 0 / 0.09), 0 1px 2px oklch(0 0 0 / 0.2), 0 2px 6px oklch(0 0 0 / 0.2);
+  --elev-btn: inset 0 1px 0 oklch(1 0 0 / 0.06), 0 0 0 1px oklch(1 0 0 / 0.1), 0 1px 2px oklch(0 0 0 / 0.34);
+  --elev-card: inset 0 1px 0 oklch(1 0 0 / 0.05), 0 0 0 1px oklch(1 0 0 / 0.09), 0 2px 6px oklch(0 0 0 / 0.24), 0 8px 20px -8px oklch(0 0 0 / 0.35);
+  --canvas-glow: radial-gradient(88% 46% at 52% -8%, color-mix(in oklch, var(--brand) 7%, transparent) 0%, transparent 72%);
   --folder-back: oklch(0.4 0.055 170);
   --folder-flap: oklch(0.32 0.055 170 / 0.8);
   --folder-edge: oklch(0.6 0.085 165);
@@ -239,7 +241,7 @@
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --shadow-pop: 0 0 0 1px var(--border-strong), 0 8px 12px -8px oklch(0 0 0 / 0.3), 0 2px 4px -1px oklch(0 0 0 / 0.12);
+  --shadow-pop: inset 0 1px 0 oklch(1 0 0 / 0.06), 0 0 0 1px var(--border-strong), 0 12px 28px -10px oklch(0 0 0 / 0.38), 0 4px 10px -2px oklch(0 0 0 / 0.18);
   --shadow-soft: 0 1px 2px oklch(0 0 0 / 0.06), 0 0 0 1px var(--border);
   --shadow-btn: var(--elev-btn);
   --shadow-card: var(--elev-card);
@@ -282,7 +284,9 @@
 
   body {
     margin: 0;
-    background: var(--bg);
+    background-color: var(--bg);
+    background-image: var(--canvas-glow);
+    background-repeat: no-repeat;
     color: var(--fg);
     font-family: var(--font-sans);
     font-size: var(--text-base);
@@ -354,10 +358,11 @@
     position: absolute;
     left: 4px;
     top: 50%;
-    width: 2px;
+    width: 2.5px;
     height: 14px;
-    border-radius: 1px;
+    border-radius: 2px;
     background: var(--selection-line);
+    box-shadow: 0 0 8px color-mix(in oklch, var(--brand) 45%, transparent);
     transform: translateY(-50%);
     pointer-events: none;
   }
@@ -369,11 +374,30 @@
     box-shadow: inset 0 1px var(--border);
   }
   .composer-surface {
-    border-radius: 14px;
-    box-shadow: 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0 0 0 / 0.05);
+    border-radius: 16px;
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.065),
+      0 0 0 1px var(--border-strong),
+      0 2px 6px oklch(0 0 0 / 0.08),
+      0 10px 28px -12px oklch(0 0 0 / 0.22);
   }
   .composer-surface:focus-within {
-    box-shadow: 0 0 0 1px var(--focus-ring);
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.08),
+      0 0 0 1px color-mix(in oklch, var(--brand) 65%, transparent),
+      0 0 0 3.5px color-mix(in oklch, var(--brand) 12%, transparent),
+      0 14px 32px -12px oklch(0 0 0 / 0.34);
+  }
+  .composer-surface[data-running="true"]::after {
+    content: "";
+    position: absolute;
+    inset-inline: 18px;
+    top: 0;
+    height: 1.5px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, transparent, var(--brand), transparent);
+    opacity: 0.72;
+    pointer-events: none;
   }
 
   /* Running indicator: a quarter ring that turns. Reduced motion keeps the ring, drops the turn. */
@@ -620,9 +644,10 @@
   }
   .prose-ancilla :not(pre) > code {
     font-size: 0.86em;
-    padding: 0.12em 0.36em;
+    padding: 0.14em 0.38em;
     border-radius: 5px;
     background: var(--bg-active);
+    box-shadow: inset 0 0 0 1px var(--border);
     color: var(--fg);
     overflow-wrap: anywhere;
   }

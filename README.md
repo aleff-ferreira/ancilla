@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.37.1:** Fixes assistant startup visibility and keyless Tailscale mesh turns while cutting proxy and streaming latency with cached model routing, non-blocking machine sync, TCP_NODELAY/flush SSE delivery, live reasoning deltas, and 60fps UI token rendering. [Release notes](docs/CHANGELOG.md#0371).
+> **New in 0.38.0:** Fixes remote Tailscale `401` model routing and auto-populates every available model in the picker, eliminates cropped Composer/Sidebar/Header controls with a refined forest-emerald UI finish, and upgrades the Windows installer and uninstaller with branded artwork and PowerShell-free hooks. [Release notes](docs/CHANGELOG.md#0380).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

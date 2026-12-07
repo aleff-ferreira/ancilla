@@ -65,6 +65,13 @@ export interface FleetHardwareSummary {
 
 export type FleetModelServerKind = "ancilla-mesh" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
 
+export interface FleetModelDetails {
+  displayName?: string;
+  description?: string;
+  contextLength?: number;
+  aliasFor?: string;
+}
+
 export interface FleetModelServer {
   id: string;
   kind: FleetModelServerKind;
@@ -72,6 +79,7 @@ export interface FleetModelServer {
   baseUrl: string;
   reachable: boolean;
   models: string[];
+  modelDetails?: Record<string, FleetModelDetails>;
   activeModel?: string;
   requiresAuth?: boolean;
 }
@@ -284,6 +292,72 @@ export function extractModelIdsFromOpenAiPayload(rawBody: string): string[] {
   return ids;
 }
 
+/**
+ * Extracts per-model display names, context lengths, and alias relationships from an
+ * OpenAI-compatible `/v1/models` payload (such as Unsloth Studio) and prioritizes friendly aliases.
+ */
+export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
+  models: string[];
+  modelDetails: Record<string, FleetModelDetails>;
+} {
+  const parsed = parseJsonSafe(rawBody);
+  if (!parsed || !Array.isArray(parsed["data"])) return { models: [], modelDetails: {} };
+  const aliases: string[] = [];
+  const canonicals: string[] = [];
+  const seen = new Set<string>();
+  const modelDetails: Record<string, FleetModelDetails> = {};
+
+  for (const item of parsed["data"]) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawId = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+
+    const aliasFor = typeof rec["alias_for"] === "string" && rec["alias_for"].trim() ? rec["alias_for"].trim() : undefined;
+    const displayName =
+      typeof rec["display_name"] === "string" && rec["display_name"].trim()
+        ? rec["display_name"].trim()
+        : typeof rec["name"] === "string" && rec["name"].trim()
+          ? rec["name"].trim()
+          : undefined;
+    const quant = typeof rec["quant"] === "string" && rec["quant"].trim() ? rec["quant"].trim() : undefined;
+    const loadSettings =
+      rec["load_settings"] && typeof rec["load_settings"] === "object" && !Array.isArray(rec["load_settings"])
+        ? (rec["load_settings"] as Record<string, unknown>)
+        : null;
+    const contextLength =
+      typeof rec["context_length"] === "number" && Number.isFinite(rec["context_length"])
+        ? rec["context_length"]
+        : typeof rec["max_model_len"] === "number" && Number.isFinite(rec["max_model_len"])
+          ? rec["max_model_len"]
+          : typeof loadSettings?.["max_seq_length"] === "number" && Number.isFinite(loadSettings["max_seq_length"])
+            ? loadSettings["max_seq_length"]
+            : undefined;
+    const descriptionParts: string[] = [];
+    if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
+    else if (quant) descriptionParts.push(quant);
+    if (contextLength) descriptionParts.push(`${Math.round(contextLength / 1024)}K ctx`);
+
+    const details: FleetModelDetails = {};
+    if (displayName) details.displayName = displayName;
+    if (descriptionParts.length > 0) details.description = descriptionParts.join(" · ");
+    if (contextLength !== undefined) details.contextLength = contextLength;
+    if (aliasFor) details.aliasFor = aliasFor;
+    if (Object.keys(details).length > 0) {
+      modelDetails[rawId] = details;
+    }
+
+    if (aliasFor) aliases.push(rawId);
+    else canonicals.push(rawId);
+  }
+
+  return {
+    models: [...aliases, ...canonicals],
+    modelDetails,
+  };
+}
+
 function extractModelIdsFromOllamaTags(rawBody: string): string[] {
   const parsed = parseJsonSafe(rawBody);
   if (!parsed || !Array.isArray(parsed["models"])) return [];
@@ -319,7 +393,9 @@ async function probeUnslothEndpoint(
   if (!isUnslothHealth && !modelsOk && !modelsAuth) {
     return null;
   }
-  const models = modelsOk && modelsRes ? extractModelIdsFromOpenAiPayload(modelsRes.body) : [];
+  const parsedMeta = modelsOk && modelsRes ? extractModelMetadataFromOpenAiPayload(modelsRes.body) : { models: [], modelDetails: {} };
+  const models = parsedMeta.models;
+  const hasDetails = Object.keys(parsedMeta.modelDetails).length > 0;
   return {
     id: `unsloth:${cleanRoot}`,
     kind: "unsloth",
@@ -327,6 +403,7 @@ async function probeUnslothEndpoint(
     baseUrl: `${cleanRoot}/v1`,
     reachable: true,
     models,
+    ...(hasDetails ? { modelDetails: parsedMeta.modelDetails } : {}),
     ...(models[0] ? { activeModel: models[0] } : {}),
     ...(modelsAuth && !apiKey ? { requiresAuth: true } : {}),
   };
@@ -372,7 +449,7 @@ export async function discoverLocalModelServers(opts: {
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetModelServer[]> {
   const probe = opts.probe ?? defaultHttpProbe;
-  const timeoutMs = opts.timeoutMs ?? 1200;
+  const timeoutMs = Math.min(opts.timeoutMs ?? 600, 1200);
   const keys = opts.backendApiKeys ?? {};
 
   const checks = await Promise.all([
@@ -493,13 +570,14 @@ async function probeRemotePeer(
   node: { hostname: string; dnsName: string; tailscaleIp?: string },
   probe: FleetHttpProbeFn,
   timeoutMs: number,
+  remoteMeshTimeoutMs = Math.max(timeoutMs, 3500),
 ): Promise<{
   ancillaUrl?: string;
   studioUrl?: string;
   hardware?: FleetHardwareSummary;
   modelServers: FleetModelServer[];
 }> {
-  const meshTimeoutMs = Math.min(timeoutMs, 900);
+  const meshTimeoutMs = remoteMeshTimeoutMs;
   const [mesh8787, mesh443] = await Promise.all([
     probe(`https://${node.dnsName}:8787/api/mesh/info`, meshTimeoutMs),
     probe(`https://${node.dnsName}/api/mesh/info`, meshTimeoutMs),
@@ -527,6 +605,11 @@ async function probeRemotePeer(
   if (meshData && meshOrigin) {
     const rawModels = Array.isArray(meshData["models"]) ? meshData["models"] : [];
     const models = rawModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0);
+    const rawDetails = meshData["modelDetails"];
+    const modelDetails =
+      rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
+        ? (rawDetails as Record<string, FleetModelDetails>)
+        : undefined;
     const rawOpenAiUrl = typeof meshData["openaiBaseUrl"] === "string" ? meshData["openaiBaseUrl"].trim() : "";
     const meshBaseUrl = rawOpenAiUrl ? rawOpenAiUrl.replace(/\/+$/, "") : `${meshOrigin}/api/mesh/v1`;
     if (models.length > 0) {
@@ -537,6 +620,7 @@ async function probeRemotePeer(
         baseUrl: meshBaseUrl,
         reachable: true,
         models,
+        ...(modelDetails ? { modelDetails } : {}),
         activeModel: models[0],
         requiresAuth: false,
       });
@@ -620,12 +704,14 @@ export async function discoverTailnetFleet(opts: {
   exec?: FleetExecFn;
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
+  remoteTimeoutMs?: number;
   preloadedServers?: FleetModelServer[];
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetSnapshot> {
   const exec = opts.exec ?? defaultExec;
   const probe = opts.probe ?? defaultHttpProbe;
   const timeoutMs = opts.timeoutMs ?? 1200;
+  const remoteTimeoutMs = opts.remoteTimeoutMs ?? Math.max(timeoutMs, 3500);
   const bin = findTailscaleBinary();
 
   const [localHardware, localServers, statusResult, serveResult] = await Promise.all([
@@ -746,6 +832,7 @@ export async function discoverTailnetFleet(opts: {
         },
         probe,
         timeoutMs,
+        remoteTimeoutMs,
       );
       probedById.set(id, result);
     }),

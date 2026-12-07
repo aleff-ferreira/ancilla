@@ -1663,35 +1663,45 @@ function SidebarBottomBar() {
   ].filter(Boolean);
 
   return (
-    <div className="flex h-11 shrink-0 items-center gap-0.5 border-t border-line px-2">
-      <Tip label={footerHoverText} side="top" align="start">
-        <div className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-xs text-muted" tabIndex={0}>
-          <span className={cn("size-1.5 shrink-0 rounded-full", connectionBanner.dotClass)} aria-hidden="true" />
-          <span className="truncate">{connectionBanner.message}</span>
+    <div className="flex shrink-0 flex-col gap-1.5 border-t border-line/80 px-2.5 pt-2 pb-2">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <Tip label={footerHoverText} side="top" align="start">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted" tabIndex={0}>
+            <span className={cn("size-1.5 shrink-0 rounded-full", connectionBanner.dotClass)} aria-hidden="true" />
+            <span className="truncate font-medium">{connectionBanner.message}</span>
+          </div>
+        </Tip>
+        <div className="flex shrink-0 items-center gap-1">
+          <PlanPill />
+          <ActivityButton />
         </div>
-      </Tip>
-      <ActivityButton />
-      <TipIconButton
-        tip="Refresh threads from Muse"
-        label="Refresh threads from Muse"
-        icon={<ArrowsClockwiseIcon size={14} className={cn(scanningForThreads && "animate-spin")} />}
-        onClick={() => void ctrl.discoverAll()}
-        disabled={scanningForThreads}
-        side="top"
-      />
-      <PlanPill />
-      {bottomNavButtons.map((btn) => btn && (
-        <TipIconButton
-          key={btn.id}
-          tip={btn.tip}
-          label={btn.label}
-          icon={btn.icon}
-          onClick={() => ctrl.navigate(btn.dest)}
-          side="top"
-        />
-      ))}
-      <ApplicationUpdatesMenu />
-      <AppAppearanceMenu />
+      </div>
+      <div className="flex items-center justify-between gap-0.5">
+        <div className="flex items-center gap-0.5">
+          <TipIconButton
+            tip="Refresh threads from Muse"
+            label="Refresh threads from Muse"
+            icon={<ArrowsClockwiseIcon size={14} className={cn(scanningForThreads && "animate-spin")} />}
+            onClick={() => void ctrl.discoverAll()}
+            disabled={scanningForThreads}
+            side="top"
+          />
+          {bottomNavButtons.map((btn) => btn && (
+            <TipIconButton
+              key={btn.id}
+              tip={btn.tip}
+              label={btn.label}
+              icon={btn.icon}
+              onClick={() => ctrl.navigate(btn.dest)}
+              side="top"
+            />
+          ))}
+        </div>
+        <div className="flex items-center gap-0.5">
+          <ApplicationUpdatesMenu />
+          <AppAppearanceMenu />
+        </div>
+      </div>
     </div>
   );
 }

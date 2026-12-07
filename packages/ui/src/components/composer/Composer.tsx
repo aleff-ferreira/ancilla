@@ -252,7 +252,6 @@ function ComposerToolbarMeters({
 }) {
   const showHaltButton = isRunning && Boolean(sessionId) && hasInput;
   return ( <>
-      <span className="min-w-2 flex-1" />
       {sessionId ? <SpeedReadout sessionId={sessionId} /> : null}
       {sessionId ? <CostMeter sessionId={sessionId} /> : null}
       {sessionId ? <ContextMeter sessionId={sessionId} /> : null}
@@ -305,8 +304,10 @@ function ComposerActionTrigger({
           else onSubmit();
         }}
         className={cn(
-          "ml-1 inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-150 active:scale-95",
-          canStopTurn ? "bg-inverse text-inverse-fg" : "bg-brand text-brand-fg hover:bg-brand-hover disabled:bg-active disabled:text-subtle",
+          "ml-1 inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color,box-shadow] duration-150 active:scale-95",
+          canStopTurn
+            ? "bg-inverse text-inverse-fg shadow-sm"
+            : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[0_2px_10px_-2px_color-mix(in_oklch,var(--brand)_55%,transparent)] disabled:bg-active disabled:text-subtle",
         )}>
         <SwapIcon value={iconState}>
           {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
@@ -576,8 +577,9 @@ export function Composer(props: ComposerProps) {
     : (!textNonEmpty && stagedFiles.length === 0) || props.readOnly || isStarting;
 
   return ( <div
+      data-running={props.running ? "true" : undefined}
       className={cn(
-        "composer-surface relative min-w-0 max-w-full bg-raised transition-shadow duration-150 ease-out",
+        "composer-surface @container relative min-w-0 max-w-full bg-raised transition-shadow duration-200 ease-out",
         props.readOnly && "opacity-75",
       )}
       onMouseDown={(e) => {
@@ -650,35 +652,41 @@ export function Composer(props: ComposerProps) {
           props.variant === "home" && "min-h-[76px]",
         )} />
 
-      <div className="flex items-center gap-1.5 px-3 pb-2.5">
-        <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
-        <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
-        <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-        <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-        <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-        <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
-        <ComposerToolbarMeters
-          sessionId={props.sessionId}
-          isRunning={props.running}
-          hasInput={textNonEmpty}
-          isHalting={isStoppingCurrent}
-          onHalt={() => void controller.stop(props.sessionId as string)} />
+      <div className="flex items-end justify-between gap-2 px-3 pt-0.5 pb-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
+          <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+          <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
+          <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
+          <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
+          <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+          <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+        </div>
 
-        {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isCommandPrefix && !composerText.startsWith("/") && (
-          <button type="button" className="shrink-0 rounded px-2 py-1 text-xs text-muted hover:bg-hover hover:text-fg"
-            disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
-            onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
-        )}
-        <ComposerActionTrigger
-          isExecuting={isStarting}
-          isStopping={isStoppingCurrent}
-          canStopTurn={showHaltButton}
-          isResearchActive={isResearchTurn}
-          isShellCommand={isCommandPrefix}
-          hasPendingInput={props.running}
-          isDisabled={actionButtonDisabled}
-          onStop={() => void controller.stop(props.sessionId as string)}
-          onSubmit={() => void handleSendDispatch(false)} />
+        <div className="flex shrink-0 items-center gap-1 self-end">
+          <ComposerToolbarMeters
+            sessionId={props.sessionId}
+            isRunning={props.running}
+            hasInput={textNonEmpty}
+            isHalting={isStoppingCurrent}
+            onHalt={() => void controller.stop(props.sessionId as string)} />
+
+          {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isCommandPrefix && !composerText.startsWith("/") && (
+            <button type="button" className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+              disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
+              onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
+          )}
+          <ComposerActionTrigger
+            isExecuting={isStarting}
+            isStopping={isStoppingCurrent}
+            canStopTurn={showHaltButton}
+            isResearchActive={isResearchTurn}
+            isShellCommand={isCommandPrefix}
+            hasPendingInput={props.running}
+            isDisabled={actionButtonDisabled}
+            onStop={() => void controller.stop(props.sessionId as string)}
+            onSubmit={() => void handleSendDispatch(false)} />
+        </div>
       </div></div>
   );
 }
@@ -686,11 +694,13 @@ export function Composer(props: ComposerProps) {
 type ToolbarTriggerProps = ButtonHTMLAttributes<HTMLButtonElement> & { icon: ReactNode; label: ReactNode; tone?: "warn" };
 
 export const ToolbarTrigger = forwardRef<HTMLButtonElement, ToolbarTriggerProps>(function ToolbarTrigger({ icon, label, tone, className, ...rest }, ref) {
-  const triggerToneClass = tone === "warn" ? "text-warn-text hover:text-warn-text" : undefined;
-  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted transition-colors duration-100 hover:bg-hover hover:text-fg data-[state=open]:bg-hover data-[state=open]:text-fg", triggerToneClass, className)}>
-      <span className="shrink-0">{icon}</span>
+  const triggerToneClass = tone === "warn"
+    ? "border-warn-line/50 bg-warn-soft/80 text-warn-text hover:border-warn-line hover:bg-warn-soft hover:text-warn-text data-[state=open]:border-warn-line"
+    : "border-transparent text-muted hover:border-line/70 hover:bg-hover hover:text-fg data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg";
+  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color] duration-150", triggerToneClass, className)}>
+      <span className="shrink-0 opacity-85">{icon}</span>
       <span className="flex min-w-0 items-center truncate">{label}</span>
-      <CaretDownIcon size={12} className="shrink-0 opacity-60" />
+      <CaretDownIcon size={11} className="shrink-0 opacity-55" />
     </button>);
 });
 
@@ -946,8 +956,14 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
   };
 
   const handleOpenToggle = (nextOpen: boolean) => {
-    if (nextOpen) controller.setPicker("model");
-    else controller.closePicker("model");
+    if (nextOpen) {
+      controller.setPicker("model");
+      if (providerId === "api" || computedMenu.models.length <= 1) {
+        void controller.refreshModels({ ...scope, force: providerId === "api" });
+      }
+    } else {
+      controller.closePicker("model");
+    }
   };
 
   return ( <>
@@ -957,7 +973,7 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
             aria-label={buttonAccessibleLabel}
             tone={isUnavailable ? "warn" : undefined}
             icon={<CpuIcon size={13} />}
-            label={<span className="flex min-w-0 items-center truncate"><span className="truncate">{triggerName}</span>{trigger.note ? <span className="ml-1 shrink-0">({trigger.note})</span> : null}{trigger.contributor ? <span className="ml-1.5"><ContributorBadge tip /></span> : null}</span>} />
+            label={<span className="flex min-w-0 items-center"><span className="max-w-[168px] truncate text-fg/90">{triggerName}</span>{trigger.note ? <span className="ml-1 shrink-0">({trigger.note})</span> : null}{trigger.contributor ? <span className="ml-1.5"><ContributorBadge tip /></span> : null}</span>} />
         </MenuTrigger>
         <MenuContent side={props.side} className="w-[300px]">
           <ModelMenuBody
@@ -981,6 +997,18 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
           onCancel={() => setModalActive(false)} />
       </Modal></>
   );
+}
+
+/** Returns a concise toolbar pill label for AccountPicker while preserving the full description for hover/aria. */
+export function compactAccountTriggerLabel(
+  providerId: ProviderId,
+  displayLabel: string,
+  accountName?: string | null,
+): string {
+  if (providerId === "api" && accountName) {
+    return accountName.replace(/\s+\([^)]*(?:RTX|GTX|Radeon|GPU|Apple|MiB|GiB)[^)]*\)\s*$/i, "").trim() || accountName;
+  }
+  return displayLabel;
 }
 
 /** Account and provider selection popover for home/new thread and idle thread scopes. */
@@ -1020,15 +1048,19 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   const compositeKey = formatSelectionKey(selectedProviderId, selectedAccountId);
 
   let displayLabel: string;
+  let resolvedAccountName: string | null = null;
   if (selectedProviderId === "muse") {
     const foundName = activeAccounts?.find((acct) => acct.id === selectedAccountId)?.name;
+    resolvedAccountName = foundName ?? null;
     displayLabel = validAltProviders.length > 0 ? (foundName ? `Muse · ${foundName}` : "Meta Muse") : (foundName ?? "Default login");
   } else {
     const prov = activeProviders?.find((p) => p.id === selectedProviderId);
     const acct = prov?.accounts.find((a) => a.id === selectedAccountId);
+    resolvedAccountName = acct?.name ?? null;
     const shortBadge = providerBadgeName(selectedProviderId);
     displayLabel = acct ? `${shortBadge} · ${acct.name}` : (prov?.displayName ?? shortBadge);
   }
+  const pillLabel = compactAccountTriggerLabel(selectedProviderId, displayLabel, resolvedAccountName);
 
   const handleAccountChange = (chosenComposite: string) => {
     if (chosenComposite === "inherit" && projectInfo) {
@@ -1055,9 +1087,11 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   };
 
   return ( <Menu open={isPickerOpen} onOpenChange={(nxt) => (nxt ? controller.setPicker("account") : controller.closePicker("account"))}>
-      <MenuTrigger asChild>
-        <ToolbarTrigger disabled={props.disabled} aria-label={`Account: ${displayLabel}`} icon={<UserIcon size={13} />} label={<span className="truncate">{displayLabel}</span>} />
-      </MenuTrigger>
+      <Tip label={displayLabel}>
+        <MenuTrigger asChild>
+          <ToolbarTrigger disabled={props.disabled} aria-label={`Account: ${displayLabel}`} icon={<UserIcon size={13} />} label={<span className="max-w-[160px] truncate">{pillLabel}</span>} />
+        </MenuTrigger>
+      </Tip>
       <MenuContent side={props.variant === "home" ? "bottom" : "top"} className="w-[320px]">
         <MenuLabel>{validAltProviders.length > 0 || activeProviders !== null ? "Provider & Account" : "Account"}</MenuLabel>
         <MenuRadioGroup value={!session && projectInfo?.inheritsThreadProvider ? "inherit" : compositeKey} onValueChange={handleAccountChange}>
@@ -1165,7 +1199,10 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
       : "Research mode";
 
   const triggerSplitGroup = (
-    <span className="inline-flex items-stretch rounded-lg">
+    <span className={cn(
+      "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border transition-[background-color,border-color] duration-150",
+      isModeArmed ? "border-brand-line bg-brand-soft" : "border-transparent hover:border-line/70",
+    )}>
       <button
         type="button"
         aria-pressed={isModeArmed}
@@ -1173,11 +1210,11 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
         disabled={controlDisabled}
         onClick={() => controller.setResearchMode(!isModeArmed)}
         className={cn(
-          "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-l-lg px-2 text-xs font-medium transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50",
-          isModeArmed ? "bg-accent-soft text-accent-text hover:bg-accent-soft" : "text-muted hover:bg-hover hover:text-fg",
+          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-l-lg px-2 text-xs font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50",
+          isModeArmed ? "text-brand-text" : "text-muted hover:bg-hover hover:text-fg",
         )}>
         <BinocularsIcon size={13} className="shrink-0" />
-        <span className="truncate">Research</span>
+        <span>Research</span>
       </button>
       <Popover.Trigger asChild>
         <button
@@ -1185,10 +1222,10 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
           aria-label="Research options"
           disabled={controlDisabled}
           className={cn(
-            "inline-flex h-7 items-center rounded-r-lg pr-1.5 pl-0.5 transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50 data-[state=open]:bg-hover data-[state=open]:text-fg",
-            isModeArmed ? "bg-accent-soft text-accent-text" : "text-muted hover:bg-hover hover:text-fg",
+            "inline-flex h-7 shrink-0 items-center rounded-r-lg pr-1.5 pl-0.5 transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50 data-[state=open]:bg-hover data-[state=open]:text-fg",
+            isModeArmed ? "text-brand-text hover:bg-brand-soft" : "text-muted hover:bg-hover hover:text-fg",
           )}>
-          <CaretDownIcon size={12} className="shrink-0 opacity-60" />
+          <CaretDownIcon size={11} className="shrink-0 opacity-60" />
         </button>
       </Popover.Trigger>
     </span>
@@ -1215,7 +1252,7 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
         </Tip>
       )}
 
-      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} onOpenAutoFocus={(e) => { e.preventDefault(); initialFieldRef.current?.focus(); }} className="z-50 w-72 rounded-xl border border-line bg-raised p-3 text-xs shadow-xl outline-none">
+      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} onOpenAutoFocus={(e) => { e.preventDefault(); initialFieldRef.current?.focus(); }} className="pop z-[var(--z-dropdown)] w-72 rounded-xl bg-raised p-3 text-xs shadow-pop outline-none">
           <div className="flex items-center justify-between pb-2">
             <span className="font-semibold text-fg">Research run options</span>
             <span className="text-2xs text-subtle">Saved per run</span>
@@ -1340,7 +1377,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
           icon={<BrainIcon size={13} />}
           label={effortTextLabel} />
       </Popover.Trigger>
-      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} className="z-50 w-72 rounded-xl border border-line bg-raised p-3 text-xs shadow-xl outline-none">
+      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} className="pop z-[var(--z-dropdown)] w-72 rounded-xl bg-raised p-3 text-xs shadow-pop outline-none">
           <div className="flex items-center justify-between pb-2">
             <span className="font-semibold text-fg">Reasoning effort</span>
             <Tip label="Higher effort thinks longer for more thorough answers, but each turn takes more time.">
@@ -1671,8 +1708,8 @@ function FooterBranchPill({ branchName }: { branchName: string }) {
 
 export function ComposerFooter(props: { cwd: string | null; branch: string | null; running: boolean; lead?: ReactNode }) {
   const footerHint = props.running
-    ? `Enter queues, ${MOD}+Enter adds to this turn, Esc stops`
-    : "Enter to send, Shift+Enter for a new line, / for commands, ! for shell";
+    ? `Enter queues · ${MOD}+Enter steers · Esc stops`
+    : "Enter to send · Shift+Enter newline · / commands · ! shell";
 
   return ( <div className="flex h-8 items-center gap-3 px-2 text-xs text-subtle">
       {props.lead}

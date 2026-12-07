@@ -35,8 +35,8 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.37.1**
-    Fixes assistant card visibility during boot, allows keyless `*.ts.net` and `100.64.0.0/10` Tailscale mesh turns across `ApiAgentHost`, voice workers, and Composer, removes blocking Tailscale probes from `/api/providers?refresh=1` and `/api/mesh/v1/*` inference calls, and streams reasoning deltas and tokens in real time with `TCP_NODELAY`, HTTP keep-alive, and 16 ms UI flushing.
+    **New in 0.38.0**
+    Fixes remote Tailscale `401` model routing and automatically displays every model offered by connected workstations in the picker, eliminates cropped toolbar and sidebar controls with a refined forest-emerald visual finish, and upgrades the Windows NSIS installer and uninstaller with custom artwork and PowerShell-free install hooks.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

@@ -24,7 +24,8 @@ const meshHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
 
 const MESH_CATALOG_TTL_MS = 30_000;
 const MESH_CATALOG_MISS_REFRESH_MS = 2_000;
-const MESH_INFO_TTL_MS = 5_000;
+const MESH_INFO_TTL_MS = 30_000;
+const MESH_INFO_STALE_TTL_MS = 300_000;
 
 export interface MeshCatalogResult {
   models: string[];
@@ -106,8 +107,33 @@ export class MeshCache {
     const fingerprint = fingerprintBackendKeys(keys);
     const now = Date.now();
     const cur = this.info;
-    if (cur && cur.keyFingerprint === fingerprint && now - cur.fetchedAt < MESH_INFO_TTL_MS) {
-      return cur.value;
+    if (cur && cur.keyFingerprint === fingerprint) {
+      const ageMs = now - cur.fetchedAt;
+      if (ageMs < MESH_INFO_TTL_MS) {
+        return cur.value;
+      }
+      if (ageMs < MESH_INFO_STALE_TTL_MS) {
+        if (!this.inflightInfo) {
+          const refreshTask = buildMeshInfo(opts)
+            .then((value) => {
+              this.info = { fetchedAt: Date.now(), keyFingerprint: fingerprint, value };
+              this.catalog = {
+                models: value.info.models,
+                routesByModel: value.routesByModel,
+                orderedServers: value.servers,
+                fetchedAt: Date.now(),
+                keyFingerprint: fingerprint,
+              };
+              return value;
+            })
+            .finally(() => {
+              this.inflightInfo = null;
+            });
+          this.inflightInfo = refreshTask;
+          void refreshTask.catch(() => undefined);
+        }
+        return cur.value;
+      }
     }
     if (this.inflightInfo) {
       return this.inflightInfo;
@@ -335,6 +361,9 @@ export interface MeshModelRoute {
   backendKind: FleetModelServerKind;
   backendLabel: string;
   backendBaseUrl: string;
+  displayName?: string;
+  description?: string;
+  contextLength?: number;
 }
 
 export interface MeshInfoSnapshot {
@@ -347,6 +376,7 @@ export interface MeshInfoSnapshot {
   accountName?: string;
   hardware: FleetHardwareSummary;
   models: string[];
+  modelDetails?: Record<string, { displayName?: string; description?: string; contextLength?: number; aliasFor?: string }>;
   backends: { kind: FleetModelServerKind; label: string; models: string[] }[];
   openaiBaseUrl?: string;
   updatedAt: number;
@@ -381,12 +411,16 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
   for (const srv of orderedServers) {
     for (const modelId of srv.models) {
       if (!routesByModel.has(modelId)) {
+        const detail = srv.modelDetails?.[modelId];
         models.push(modelId);
         routesByModel.set(modelId, {
           id: modelId,
           backendKind: srv.kind,
           backendLabel: srv.label,
           backendBaseUrl: srv.baseUrl.replace(/\/+$/, ""),
+          ...(detail?.displayName ? { displayName: detail.displayName } : {}),
+          ...(detail?.description ? { description: detail.description } : {}),
+          ...(detail?.contextLength !== undefined ? { contextLength: detail.contextLength } : {}),
         });
       }
     }
@@ -437,6 +471,14 @@ export async function buildMeshInfo(opts: {
     }
   }
 
+  const modelDetails: Record<string, { displayName?: string; description?: string; contextLength?: number; aliasFor?: string }> = {};
+  for (const srv of orderedServers) {
+    if (!srv.modelDetails) continue;
+    for (const [id, detail] of Object.entries(srv.modelDetails)) {
+      if (!modelDetails[id]) modelDetails[id] = detail;
+    }
+  }
+
   return {
     info: {
       ok: true,
@@ -448,6 +490,7 @@ export async function buildMeshInfo(opts: {
       ...(identity.accountName ? { accountName: identity.accountName } : {}),
       hardware,
       models,
+      ...(Object.keys(modelDetails).length > 0 ? { modelDetails } : {}),
       backends: orderedServers.map((srv) => ({
         kind: srv.kind,
         label: srv.label,
@@ -546,12 +589,18 @@ export async function handleMeshRequest(
     });
     writeJsonResponse(res, 200, {
       object: "list",
-      data: models.map((id) => ({
-        id,
-        object: "model",
-        created: 0,
-        owned_by: routesByModel.get(id)?.backendLabel ?? "ancilla-mesh",
-      })),
+      data: models.map((id) => {
+        const route = routesByModel.get(id);
+        return {
+          id,
+          object: "model",
+          created: 0,
+          owned_by: route?.backendLabel ?? "ancilla-mesh",
+          ...(route?.displayName ? { display_name: route.displayName } : {}),
+          ...(route?.description ? { description: route.description } : {}),
+          ...(route?.contextLength !== undefined ? { context_length: route.contextLength } : {}),
+        };
+      }),
     });
     return true;
   }

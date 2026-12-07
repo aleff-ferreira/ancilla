@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ancilla",
-  "version": "0.37.1",
+  "version": "0.38.0",
   "identifier": "app.ancilla.desktop",
   "build": {
     "beforeBuildCommand": "npm run build --workspace @ancilla/web && npm run bundle:server --workspace ancilla-desktop && npm run fetch:node --workspace ancilla-desktop",
@@ -29,6 +29,11 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
+    "publisher": "AMAZONIA WORKS",
+    "copyright": "Copyright © AMAZONIA WORKS",
+    "shortDescription": "Desktop workspace for AI coding agents and models",
+    "longDescription": "Ancilla is an open-source desktop and web workspace for AI coding agents, deep research, voice companion workflows, and local or Tailscale-shared models.",
+    "homepage": "https://github.com/aleff-ferreira/ancilla",
     "externalBin": [
       "binaries/node"
     ],
@@ -42,7 +47,7 @@
       "resources/frontend",
       "resources/local-voice",
       "resources/frontend-assets.json",
-      "resources/retain-frontend-assets.ps1",
+      "resources/retain-frontend-assets.cjs",
       "resources/legal"
     ],
     "targets": [
@@ -50,6 +55,11 @@
     ],
     "windows": {
       "nsis": {
+        "headerImage": "./nsis/header.bmp",
+        "sidebarImage": "./nsis/sidebar.bmp",
+        "installerIcon": "./icons/icon.ico",
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
         "installerHooks": "./nsis/hooks.nsh"
       }
     }

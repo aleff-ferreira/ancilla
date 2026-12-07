@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.38.0
+
+### Fixed
+
+- **Zero-config Tailscale mesh routing and complete remote model lists.** Raised the remote peer `/api/mesh/info` timeout from `900 ms` to `3500 ms` and warmed the workstation mesh cache at startup with `30 s` fresh / `5 min` stale-while-revalidate caching so cold Tailscale TLS handshakes never fall back to auth-gated `:8888` endpoints (`401 Not authenticated`). `syncTailnetMeshProviders()` now automatically migrates existing sessions, project defaults, and new-thread preferences off stale keyless `:8888` accounts onto authenticated `api-mesh-*` routes, **Settings → Providers** no longer offers `Use for new threads` for unauthenticated `requiresAuth` backends, and `ModelPicker` / `ApiAgentHost` automatically fetch and display every model reported by the remote mesh (prioritizing Unsloth short aliases alongside full model IDs).
+- **Non-crushing Composer toolbar, Sidebar dock, and ThreadHeader layout.** Replaced the non-wrapping Composer action strip with an adaptive wrapping cluster (`ToolbarTrigger` with `shrink-0 whitespace-nowrap`) and concise host labels (`calderon-workstation` with full GPU details on hover) so model names, reasoning effort, permissions, research controls, and account badges never clip into single-letter stubs. Refactored the Sidebar footer into a two-row status + utility dock and improved ThreadHeader spacing so titles and status badges stay legible at narrow window widths.
+
+### Changed
+
+- **Elevated forest-emerald UI depth and Windows NSIS installer/uninstaller craft.** Added ambient canvas lighting, specular top highlights, luminous Composer focus rings, blurred modal scrims, and refined card/code borders across light and dark modes while preserving reduced-motion support. Added branded 24-bit AMAZONIA WORKS header and sidebar artwork for both the Windows NSIS installer and uninstaller (`tauri.conf.json`, `Cargo.toml`) and replaced PowerShell/WMI install hooks (`hooks.nsh`) with pure Node asset retention (`retain-frontend-assets.cjs`) and registry-guarded legacy task cleanup so clean installs spawn no PowerShell or `ExecutionPolicy Bypass` subprocesses.
+
 ## 0.37.1
 
 ### Fixed

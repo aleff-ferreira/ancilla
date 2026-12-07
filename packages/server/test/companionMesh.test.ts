@@ -427,4 +427,98 @@ describe("Ancilla Tailscale Mesh identity, OpenAI proxy, and URL recognition", (
       upstream.close();
     }
   });
+
+  it("allows sufficient remote peer timeout for cold Tailscale TLS probes and migrates stale :8888 account references to ancilla-mesh", async () => {
+    const seenMeshTimeouts: number[] = [];
+    const exec: FleetExecFn = async (_bin, args) => {
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            BackendState: "Running",
+            CurrentTailnet: { Name: "owner@example.com" },
+            User: { "1001": { LoginName: "owner@example.com", DisplayName: "Owner" } },
+            Self: { ID: "s1", UserID: 1001, HostName: "laptop", DNSName: "laptop.tail1.ts.net.", OS: "windows", TailscaleIPs: ["100.66.76.64"], Online: true },
+            Peer: {
+              ws: { ID: "w1", UserID: 1001, HostName: "ws", DNSName: "ws.tail1.ts.net.", OS: "linux", TailscaleIPs: ["100.64.20.7"], Online: true },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const probe: FleetHttpProbeFn = async (url, timeoutMs) => {
+      if (url.endsWith("/api/mesh/info")) {
+        seenMeshTimeouts.push(timeoutMs);
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            version: "0.38.0",
+            hostname: "ws",
+            models: ["qwen4", "qwen4-long", "cellgemma"],
+            openaiBaseUrl: "https://ws.tail1.ts.net:8787/api/mesh/v1",
+          }),
+        };
+      }
+      return null;
+    };
+    await discoverTailnetFleet({ exec, probe });
+    assert.ok(seenMeshTimeouts.every((ms) => ms >= 3000), `expected >= 3000ms timeout, got ${seenMeshTimeouts.join(",")}`);
+
+    const dataDir = await tempDir("ancilla-mesh-migrate-");
+    const srv = new AncillaServer({
+      port: 0,
+      dataDir,
+      platform: process.platform,
+      home: dataDir,
+      musePath: "muse",
+      hostFactory: () => ({
+        start: async () => ({ initializeResult: { serverInfo: { name: "muse", version: "1.4.0" } } }),
+        connection: new FakeConnection() as never,
+        close: async () => ({ code: 0, signal: null }),
+        onExit: () => undefined,
+      }),
+      opener: async () => undefined,
+    });
+    try {
+      const store = (srv as unknown as {
+        store: {
+          upsertProject: (cwd: string) => unknown;
+          upsertProviderAccount: (v: Record<string, unknown>) => unknown;
+          setDefaultProvider: (cwd: string, p: string, a: string | null) => void;
+          threadProvider: () => { providerId: string; accountId: string | null };
+          getProviderAccount: (id: string) => Record<string, unknown> | null;
+          migrateProviderAccountReferences: (from: string, to: string, prov?: string) => number;
+          deleteProviderAccount: (id: string) => boolean;
+        };
+      }).store;
+      store.upsertProject("");
+      store.upsertProviderAccount({
+        id: "api-tailnet-ws-unsloth",
+        providerId: "api",
+        name: "ws · Unsloth Studio",
+        apiKind: "openai",
+        apiBaseUrl: "https://ws.tail1.ts.net:8888/v1",
+        defaultModelId: "qwen4",
+      });
+      store.upsertProviderAccount({
+        id: "api-mesh-ws",
+        providerId: "api",
+        name: "ws (2× RTX 4090)",
+        apiKind: "openai",
+        apiBaseUrl: "https://ws.tail1.ts.net:8787/api/mesh/v1",
+        defaultModelId: "qwen4",
+        customModels: ["qwen4-long", "cellgemma"],
+      });
+      store.setDefaultProvider("", "api", "api-tailnet-ws-unsloth");
+      const changes = store.migrateProviderAccountReferences("api-tailnet-ws-unsloth", "api-mesh-ws", "api");
+      assert.ok(changes >= 1);
+      store.deleteProviderAccount("api-tailnet-ws-unsloth");
+      assert.equal(store.getProviderAccount("api-tailnet-ws-unsloth"), null);
+      assert.deepEqual(store.threadProvider(), { providerId: "api", accountId: "api-mesh-ws" });
+    } finally {
+      await srv.close();
+    }
+  });
 });

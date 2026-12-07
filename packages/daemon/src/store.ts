@@ -1601,6 +1601,24 @@ export class AncillaStore {
     this.db.prepare(`UPDATE provider_accounts SET last_used_at = ? WHERE id = ?`).run(at, id);
   }
 
+  /**
+   * Reassigns existing sessions, project defaults, and the global new-thread default
+   * from an obsolete provider account ID to its replacement account ID.
+   */
+  migrateProviderAccountReferences(fromAccountId: string, toAccountId: string, toProviderId: ProviderId = "api"): number {
+    if (!fromAccountId || !toAccountId || fromAccountId === toAccountId) return 0;
+    const normalizedProvider = normalizeProviderId(toProviderId);
+    return this.transaction(() => {
+      const updatedSessions = this.db
+        .prepare(`UPDATE sessions SET provider_id = ?, account_id = ? WHERE account_id = ?`)
+        .run(normalizedProvider, toAccountId, fromAccountId);
+      const updatedProjects = this.db
+        .prepare(`UPDATE projects SET default_provider_id = ?, default_account_id = ?, updated_at = ? WHERE default_account_id = ?`)
+        .run(normalizedProvider, toAccountId, nowIso(), fromAccountId);
+      return Number(updatedSessions.changes) + Number(updatedProjects.changes);
+    });
+  }
+
   deleteProviderAccount(id: string): boolean {
     const existing = this.getProviderAccount(id);
     const result = this.db.prepare(`DELETE FROM provider_accounts WHERE id = ?`).run(id);

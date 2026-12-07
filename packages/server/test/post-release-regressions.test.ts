@@ -488,4 +488,47 @@ describe("post-0.33.0 regressions: Windows opener, Direct API keys, Muse catalog
     assert.deepEqual(toolNames, ["web_search", "web_fetch"]);
     await host.close();
   });
+
+  it("returns all remote models in ApiAgentHost model listing and refreshes cleanly when cache is cleared", async () => {
+    let callCount = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      if (String(input).endsWith("/models")) {
+        callCount += 1;
+        return new Response(
+          JSON.stringify({
+            object: "list",
+            data:
+              callCount === 1
+                ? [{ id: "qwen4", load_settings: { max_seq_length: 65536 } }]
+                : [
+                    { id: "qwen4", load_settings: { max_seq_length: 65536 } },
+                    { id: "qwen4-long", load_settings: { max_seq_length: 131072 } },
+                    { id: "cellgemma" },
+                  ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected URL ${String(input)}`);
+    };
+
+    const host = new ApiAgentHost({
+      accountName: "calderon-workstation",
+      apiKind: "openai",
+      baseUrl: "https://calderon-workstation.tail66f23f.ts.net:8787/api/mesh/v1",
+      defaultModelId: "qwen4",
+      resolveApiKey: () => null,
+      fetchImpl,
+    });
+    await host.start("test");
+    const first = (await host.connection.command("model/list", {})) as { models: Array<{ modelId: string; contextLimit?: number }> };
+    assert.deepEqual(first.models.map((m) => m.modelId), ["qwen4"]);
+    assert.equal(first.models[0]?.contextLimit, 65536);
+
+    host.clearModelCache();
+    const second = (await host.connection.command("model/list", {})) as { models: Array<{ modelId: string; contextLimit?: number }> };
+    assert.deepEqual(second.models.map((m) => m.modelId), ["qwen4", "qwen4-long", "cellgemma"]);
+    assert.equal(second.models[1]?.contextLimit, 131072);
+    await host.close();
+  });
 });

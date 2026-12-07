@@ -7,7 +7,7 @@ import { ControllerProvider } from "../src/app/context.js";
 import { FrameProvider, type WindowFrame } from "../src/app/frame.js";
 import type { AncillaClient } from "../src/client.js";
 import { BrowserPanel } from "../src/components/browser/BrowserPanel.js";
-import { Composer } from "../src/components/composer/Composer.js";
+import { compactAccountTriggerLabel, Composer } from "../src/components/composer/Composer.js";
 import { ActivityDrawer, type ActivityDrawerProps } from "../src/components/crew/ActivityDrawer.js";
 import { ThreadView } from "../src/components/thread/ThreadView.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
@@ -340,6 +340,13 @@ describe("post-0.33.0 UI regressions: BrowserPanel caption safety, ActivityDrawe
     assert.equal(updated?.providerId, "api");
     assert.equal(updated?.accountId, "api-openai-main");
     assert.equal(updated?.modelId, "gpt-5.4");
+
+    assert.equal(
+      compactAccountTriggerLabel("api", "API · calderon-workstation (2× RTX 4090)", "calderon-workstation (2× RTX 4090)"),
+      "calderon-workstation",
+    );
+    assert.match(composerHtml, /flex-wrap items-center/, "Composer toolbar must wrap gracefully instead of crushing controls");
+    assert.match(composerHtml, /shrink-0 items-center gap-1\.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap/, "ToolbarTrigger must not compress to 1-letter stubs");
     ctrl.dispose();
   });
 });

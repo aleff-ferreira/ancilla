@@ -5,6 +5,7 @@ import {
   discoverLocalModelServers,
   discoverProvidersSnapshot,
   discoverTailnetFleet,
+  extractModelMetadataFromOpenAiPayload,
   parseNvidiaSmiCsv,
   type FleetExecFn,
   type FleetHttpProbeFn,
@@ -229,5 +230,29 @@ describe("Companion Tailscale fleet discovery and local hardware telemetry", () 
       body: async () => ({}),
     });
     assert.equal(authorized?.status, 200);
+  });
+
+  it("orders Unsloth aliases first and extracts context metadata without dropping raw repo models", () => {
+    const raw = JSON.stringify({
+      object: "list",
+      data: [
+        { id: "unsloth/Qwen4-35B-A3B-GGUF", quant: "UD-Q8_K_XL", display_name: "Qwen4-35B-A3B-GGUF" },
+        { id: "google/cellgemma-e4b", display_name: "cellgemma-e4b" },
+        { id: "qwen4", alias_for: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", load_settings: { max_seq_length: 65536 } },
+        { id: "qwen4-long", alias_for: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", load_settings: { max_seq_length: 131072 } },
+        { id: "cellgemma", alias_for: "google/cellgemma-e4b" },
+      ],
+    });
+    const parsed = extractModelMetadataFromOpenAiPayload(raw);
+    assert.deepEqual(parsed.models, [
+      "qwen4",
+      "qwen4-long",
+      "cellgemma",
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "google/cellgemma-e4b",
+    ]);
+    assert.equal(parsed.modelDetails["qwen4"]?.contextLength, 65536);
+    assert.equal(parsed.modelDetails["qwen4-long"]?.contextLength, 131072);
+    assert.equal(parsed.modelDetails["unsloth/Qwen4-35B-A3B-GGUF"]?.displayName, "Qwen4-35B-A3B-GGUF");
   });
 });

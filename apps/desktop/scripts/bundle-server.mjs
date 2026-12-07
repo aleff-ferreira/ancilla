@@ -139,7 +139,7 @@ for (const file of (await fs.readdir(assetDir)).sort()) {
   assets[file] = createHash("sha256").update(await fs.readFile(path.join(assetDir, file))).digest("hex");
 }
 await fs.writeFile(path.join(tauriResourcesDir, "frontend-assets.json"), JSON.stringify(assets, null, 2) + "\n");
-await fs.copyFile(path.join(scriptDirectory, "retain-frontend-assets.ps1"), path.join(tauriResourcesDir, "retain-frontend-assets.ps1"));
+await fs.copyFile(path.join(scriptDirectory, "retain-frontend-assets.cjs"), path.join(tauriResourcesDir, "retain-frontend-assets.cjs"));
 await stageLegalArtifacts();
 await buildServerBundle();
 await buildAsrWorkerBundle();

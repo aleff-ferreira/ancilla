@@ -28,7 +28,7 @@ import { FolderArt } from "./FolderArt.js";
 import { MuseSubscriptionCard } from "../settings/MuseSignIn.js";
 import { LinuxSetupCard } from "../settings/LinuxSetup.js";
 
-const HERO_TITLE_STYLE = "font-display text-[2.125rem] leading-[1.15] font-normal tracking-[-0.015em] text-fg text-balance";
+const HERO_TITLE_STYLE = "font-display text-[2.125rem] leading-[1.14] font-normal tracking-[-0.022em] text-fg text-balance";
 
 export function nearCapHint(
   project: ProjectView,
@@ -161,15 +161,15 @@ function RecentThreadCard({
   return (
     <nav className="mt-12" aria-label={`Recent threads in ${project?.displayName ?? "General"}`}>
       <h2 className="px-2 text-xs font-medium text-subtle">Recent in {project?.displayName ?? "General"}</h2>
-      <ul className="mt-1.5 flex flex-col list-none p-0">
+      <ul className="mt-2 flex flex-col gap-0.5 list-none p-0">
         {recentSessions.map((item) => (
           <li key={item.sessionId}>
             <button
               type="button"
               onClick={() => onLaunch(item.sessionId)}
-              className="flex h-9 w-full items-center gap-3 rounded-md px-2 text-left transition-colors hover:bg-hover"
+              className="group/recent flex h-9 w-full items-center gap-3 rounded-lg border border-transparent px-2.5 text-left transition-[background-color,border-color,color] duration-150 hover:border-line/70 hover:bg-raised/85 hover:shadow-[var(--shadow-soft)]"
             >
-              <span className="flex-1 min-w-0 truncate text-sm text-muted">{item.title}</span>
+              <span className="flex-1 min-w-0 truncate text-sm text-muted transition-colors group-hover/recent:text-fg">{item.title}</span>
               <span className="shrink-0 text-xs text-subtle tabular-nums">{relativeTime(item.activityAt, clockNow)}</span>
             </button></li>
         ))}

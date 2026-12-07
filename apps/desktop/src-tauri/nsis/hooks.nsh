@@ -1,5 +1,9 @@
-; Older installations registered per-user logon tasks. Remove them on upgrade and uninstall.
+; Ancilla Windows installer & uninstaller NSIS hooks.
+; Cleanly upgrades previous installations without spawning PowerShell or WMI child processes.
+
 !macro AncillaRemoveLegacyTask NAME
+  ReadRegStr $1 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\${NAME}" "Id"
+  StrCmp $1 "" +5
   nsExec::Exec '"$SYSDIR\schtasks.exe" /End /TN "${NAME}"'
   Pop $0
   nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "${NAME}" /F'
@@ -11,25 +15,27 @@
   !insertmacro AncillaRemoveLegacyTask "Ancilla Local Voice Models"
   !insertmacro AncillaRemoveLegacyTask "AncillaResidentServer"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Ancilla Sentinel"
-  ; The old Run entry could leave the standalone process outside a scheduled task.
-  System::Call 'kernel32::SetEnvironmentVariable(t "ANCILLA_UPGRADE_NODE", t "$INSTDIR\node.exe") i.r0'
-  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter $\"Name='node.exe'$\" | Where-Object { $$_.ExecutablePath -eq $$env:ANCILLA_UPGRADE_NODE -and $$_.CommandLine -match '[/\\]sentinel\.cjs\b' } | ForEach-Object { Stop-Process -Id $$_.ProcessId }"`
-  Pop $0
+  IfFileExists "$INSTDIR\resources\sentinel.cjs" 0 +2
   Delete "$INSTDIR\resources\sentinel.cjs"
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  IfFileExists "$INSTDIR\resources\retain-frontend-assets.ps1" 0 +3
-  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\retain-frontend-assets.ps1" -Resources "$INSTDIR\resources" -Action Save'
+  IfFileExists "$INSTDIR\node.exe" 0 +5
+  IfFileExists "$INSTDIR\resources\retain-frontend-assets.cjs" 0 +4
+  IfFileExists "$INSTDIR\resources\frontend-assets.json" 0 +3
+  nsExec::Exec '"$INSTDIR\node.exe" "$INSTDIR\resources\retain-frontend-assets.cjs" --resources "$INSTDIR\resources" --action save'
   Pop $0
   !insertmacro AncillaRemoveLegacyStartup
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\retain-frontend-assets.ps1" -Resources "$INSTDIR\resources" -Action Retain'
+  IfFileExists "$INSTDIR\node.exe" 0 +7
+  IfFileExists "$INSTDIR\resources\retain-frontend-assets.cjs" 0 +6
+  IfFileExists "$LOCALAPPDATA\AncillaBackups\frontend-previous\frontend-assets.json" 0 +3
+  nsExec::Exec '"$INSTDIR\node.exe" "$INSTDIR\resources\retain-frontend-assets.cjs" --resources "$INSTDIR\resources" --action retain'
   Pop $0
   IfFileExists "$LOCALAPPDATA\AncillaVoiceModels\model-volume.json" 0 +3
-  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\local-voice\start-local-voice-models.ps1" -RetireStartup'
+  nsExec::Exec '"$INSTDIR\node.exe" "$INSTDIR\resources\retain-frontend-assets.cjs" --resources "$INSTDIR\resources" --action retire-voice'
   Pop $0
 !macroend
 

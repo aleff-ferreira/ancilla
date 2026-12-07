@@ -211,7 +211,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.37.1";
+export const ANCILLA_VERSION = "0.38.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -2643,6 +2643,17 @@ export class AncillaServer {
       }
     }
     if (!this.closed && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
+      const warmPort = boundPort;
+      const warmTunnel = this.companionTunnel.snapshot();
+      void this.meshCache
+        .getInfo({
+          version: ANCILLA_VERSION,
+          localPort: warmPort,
+          ...(warmTunnel.remoteUrl ? { currentRemoteUrl: warmTunnel.remoteUrl } : {}),
+          backendApiKeys: readMeshBackendConfig(this.options.dataDir).backendApiKeys,
+          verifier: this.tailscaleIdentity,
+        })
+        .catch(() => undefined);
       this.meshSyncTimer = setTimeout(() => {
         this.meshSyncTimer = null;
         void this.syncTailnetMeshProviders().catch(() => undefined);
@@ -2807,6 +2818,9 @@ export class AncillaServer {
       const syncedAccounts: string[] = [];
       let changed = false;
 
+      let migratedSessions = false;
+      const allApiAccounts = this.store.listProviderAccounts("api");
+
       for (const machine of fleet.machines) {
         if (machine.isSelf || !machine.online) continue;
         const candidate =
@@ -2860,9 +2874,33 @@ export class AncillaServer {
           }
           changed = true;
         }
+
+        // Self-heal stale keyless direct-Unsloth (:8888) accounts pointing at this peer by migrating to the authenticated mesh account.
+        if (candidate.kind === "ancilla-mesh") {
+          const hostMatches = [machine.dnsName?.toLowerCase(), machine.tailscaleIp?.toLowerCase()].filter(
+            (v): v is string => Boolean(v),
+          );
+          for (const acct of allApiAccounts) {
+            if (acct.id === id || acct.secretKeyId) continue;
+            const rawBase = acct.apiBaseUrl?.toLowerCase() ?? "";
+            const isLegacySlug = acct.id === `api-tailnet-${slug}-unsloth`;
+            const isPeerUnslothUrl =
+              hostMatches.some((h) => rawBase.includes(`${h}:8888`));
+            if (!isLegacySlug && !isPeerUnslothUrl) continue;
+
+            const moved = this.store.migrateProviderAccountReferences(acct.id, id, "api");
+            if (moved > 0) migratedSessions = true;
+            await this.closeProviderAccountHosts("api", acct.id, "Migrated to Ancilla Mesh.").catch(() => undefined);
+            this.store.deleteProviderAccount(acct.id);
+            changed = true;
+          }
+        }
         syncedAccounts.push(id);
       }
 
+      if (migratedSessions) {
+        this.notifySessionsChange();
+      }
       if (changed) {
         this.emit("ancilla", { type: "providers-changed" });
       }
@@ -6037,6 +6075,9 @@ export class AncillaServer {
       const providerId: ProviderId = providerParam ? providerParam : "muse";
       if (targetSessionParam) {
         const host = await this.hostForSession(targetSessionParam);
+        if (refresh && host.handle instanceof ApiAgentHost) {
+          host.handle.clearModelCache();
+        }
         const listed = await this.listHostModels(host, targetSessionParam);
         if (refresh && asRecord(listed)?.["source"] === "bundledCatalog") {
           const sess = this.store.findSession(targetSessionParam)?.session;
@@ -11170,7 +11211,12 @@ export class AncillaServer {
     }
 
     if (providerId === "api") {
-      if (!force) {
+      if (force) {
+        const candidate = accountId ? await this.runningHostOf(accountId, "api") : null;
+        if (candidate?.handle instanceof ApiAgentHost) {
+          candidate.handle.clearModelCache();
+        }
+      } else {
         const candidate = accountId ? await this.runningHostOf(accountId, "api") : null;
         if (candidate && !this.staleAfterLoginHosts.has(candidate)) {
           return { models: await candidate.manager.listModels(undefined), hostVersion: candidate.serverVersion };

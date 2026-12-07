@@ -470,10 +470,10 @@ function ThreadHeader(props: {
         {showTitleInput ? (
           <TitleField initial={session.title} onDone={handleTitleDone} />
         ) : (
-          <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-0 flex-1 cursor-text truncate overflow-hidden text-sm font-semibold text-nowrap text-ellipsis text-fg">{session.title}</h1>
+          <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-[80px] flex-1 cursor-text truncate overflow-hidden text-sm font-semibold text-nowrap text-ellipsis text-fg">{session.title}</h1>
         )}
         {session.cwd || session.scope === "general" ? (
-          <span className="hidden min-w-0 shrink @min-[420px]:flex">
+          <span className="hidden min-w-0 shrink @min-[500px]:flex">
             {session.scope === "general" ? <span className="text-xs text-muted">General</span> : <ProjectFolderBadge session={session} running={props.running || props.busy} />}
           </span>
         ) : null}
@@ -488,6 +488,8 @@ function ThreadHeader(props: {
       {props.running ? <StopTurnHeaderButton sessionId={session.sessionId} /> : null}
 
       <HiddenCardsButton sessionId={session.sessionId} running={props.running} />
+
+      <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line/80 @min-[500px]:block" />
 
       <CrewToggle
         active={activeSide === "crew"}

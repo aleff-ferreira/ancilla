@@ -935,7 +935,7 @@ export function ProvidersSettings() {
   async function useMachineForThreads(machine: DiscoveredFleetMachine) {
     const srv =
       machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable) ??
-      machine.modelServers.find((s) => s.reachable);
+      machine.modelServers.find((s) => s.reachable && !s.requiresAuth);
     if (!srv || syncingFleet) return;
     setSyncingFleet(true);
     setFleetStatus(null);
@@ -1102,7 +1102,8 @@ export function ProvidersSettings() {
           </Row>
           {(fleet?.machines ?? []).map((machine) => {
             const meshServer = machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable);
-            const primaryServer = meshServer ?? machine.modelServers.find((s) => s.reachable);
+            const openServer = meshServer ?? machine.modelServers.find((s) => s.reachable && !s.requiresAuth);
+            const authOnlyServer = !openServer ? machine.modelServers.find((s) => s.reachable && s.requiresAuth) : undefined;
             const gpus = machine.hardware?.gpus ?? [];
             return (
               <Row
@@ -1126,9 +1127,11 @@ export function ProvidersSettings() {
                   gpus.length > 0
                     ? gpus.map((g) => `${g.name} (${(g.memoryTotalMiB / 1024).toFixed(0)} GiB)`).join(" + ")
                     : null,
-                  primaryServer && primaryServer.models.length > 0
-                    ? `Models: ${primaryServer.models.slice(0, 5).join(", ")}${primaryServer.models.length > 5 ? "…" : ""}`
-                    : null,
+                  openServer && openServer.models.length > 0
+                    ? `Models: ${openServer.models.slice(0, 5).join(", ")}${openServer.models.length > 5 ? "…" : ""}`
+                    : authOnlyServer
+                      ? "Ancilla mesh not detected yet — update Ancilla on this machine or click Sync machines to retry"
+                      : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -1139,7 +1142,7 @@ export function ProvidersSettings() {
                       Share this machine
                     </Button>
                   ) : null}
-                  {!machine.isSelf && primaryServer ? (
+                  {!machine.isSelf && openServer ? (
                     <Button
                       size="sm"
                       variant="primary"
