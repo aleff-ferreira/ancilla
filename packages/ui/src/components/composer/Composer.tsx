@@ -44,6 +44,25 @@ function useDraft(storageKey: string): [string, (nextVal: string) => void] {
   return [draftValue, updateDraft];
 }
 
+function isLocalOrTailscaleEndpointUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+    if (host.endsWith(".ts.net")) return true;
+    const cgnat = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
+    if (cgnat) {
+      const octet2 = Number(cgnat[1]);
+      return octet2 >= 64 && octet2 <= 127;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** Slash menu state payload paired with its input prefix string. */
 type SlashMenuView = SlashMenuState & { prefix: string };
 
@@ -1076,7 +1095,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
                     label={prov.id === "api" ? `API · ${acct.name}` : `${providerBadgeName(prov.id)} · ${acct.name}`}
                     description={
                       prov.id === "api"
-                        ? (!acct.hasApiKey && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(acct.apiBaseUrl ?? "")
+                        ? (!acct.hasApiKey && !isLocalOrTailscaleEndpointUrl(acct.apiBaseUrl)
                             ? "Missing API key — edit in Settings"
                             : (acct.apiBaseUrl ?? acct.apiKind ?? "Direct API"))
                         : (acct.auth?.summary ?? (acct.auth?.state === "authenticated" ? "Signed in" : "Sign in in Settings"))

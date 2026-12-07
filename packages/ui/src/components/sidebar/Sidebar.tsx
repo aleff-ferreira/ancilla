@@ -1627,6 +1627,7 @@ function AppAppearanceMenu() {
 function SidebarBottomBar() {
   const ctrl = useController();
   const hideAssistantChip = useApp((s) => s.prefs.assistantInvite === "hidden");
+  const hasAssistantGlance = useApp((s) => s.assistantGlance !== null);
   const hostEnv = useApp((s) => s.env);
   const serverConnection = useApp((s) => s.connection);
   const scanningForThreads = useApp((s) => s.discovering);
@@ -1656,7 +1657,7 @@ function SidebarBottomBar() {
   const footerHoverText = daemonIssue ?? (hostEnv?.musePath ? `${hostEnv.musePath}  |  Ancilla ${hostEnv.version}` : `Ancilla ${hostEnv?.version ?? ""}`);
 
   const bottomNavButtons = [
-    hideAssistantChip ? { id: "asst", tip: "Assistant: memory and tasks", label: "Assistant", icon: <BrainIcon size={14} />, dest: { kind: "assistant" as const } } : null,
+    hideAssistantChip || !hasAssistantGlance ? { id: "asst", tip: "Assistant: memory and tasks", label: "Assistant", icon: <BrainIcon size={14} />, dest: { kind: "assistant" as const } } : null,
     { id: "usage", tip: "Usage and cost", label: "Usage and cost", icon: <ChartBarIcon size={14} />, dest: { kind: "usage" as const } },
     { id: "settings", tip: "Settings", label: "Settings", icon: <GearSixIcon size={14} />, dest: { kind: "settings" as const } },
   ].filter(Boolean);

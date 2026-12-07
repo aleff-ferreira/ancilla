@@ -37,6 +37,7 @@ export type ChatMessage =
 
 export type BrainEvent =
   | { type: "text"; delta: string }
+  | { type: "thought"; delta: string }
   | { type: "tool"; call: ToolCall }
   | { type: "usage"; inputTokens: number; outputTokens: number }
   | { type: "timing"; promptMs?: number; queueMs?: number; wakeMs?: number }
@@ -156,25 +157,33 @@ export class ThinkTagFilter {
   private trimLeading = false;
 
   push(delta: string): string {
-    if (delta === "") return "";
+    return this.pushWithThought(delta).text;
+  }
+
+  pushWithThought(delta: string): { text: string; thought: string } {
+    if (delta === "") return { text: "", thought: "" };
     this.buffer += delta;
-    let out = "";
+    let text = "";
+    let thought = "";
     for (;;) {
       if (this.thinking) {
         const close = this.buffer.toLowerCase().indexOf("</think>");
         if (close < 0) {
           // Keep only a possible partial `</think>` tail.
           const tail = partialTagTail(this.buffer, "</think>");
+          const emitLen = this.buffer.length - tail.length;
+          if (emitLen > 0) thought += this.buffer.slice(0, emitLen);
           this.buffer = tail;
-          return out;
+          return { text, thought };
         }
+        if (close > 0) thought += this.buffer.slice(0, close);
         this.buffer = this.buffer.slice(close + "</think>".length);
         this.thinking = false;
         this.trimLeading = true;
       }
       if (this.trimLeading) {
         this.buffer = this.buffer.replace(/^\s+/, "");
-        if (this.buffer === "") return out;
+        if (this.buffer === "") return { text, thought };
         this.trimLeading = false;
       }
       const open = this.buffer.toLowerCase().indexOf("<think>");
@@ -182,23 +191,28 @@ export class ThinkTagFilter {
         const tail = partialTagTail(this.buffer, "<think>");
         const emitLen = this.buffer.length - tail.length;
         if (emitLen > 0) {
-          out += this.buffer.slice(0, emitLen);
+          text += this.buffer.slice(0, emitLen);
           this.buffer = tail;
         }
-        return out;
+        return { text, thought };
       }
-      if (open > 0) out += this.buffer.slice(0, open);
+      if (open > 0) text += this.buffer.slice(0, open);
       this.buffer = this.buffer.slice(open + "<think>".length);
       this.thinking = true;
     }
   }
 
   finish(): string {
-    const rest = this.thinking ? "" : this.trimLeading ? this.buffer.replace(/^\s+/, "") : this.buffer;
+    return this.finishWithThought().text;
+  }
+
+  finishWithThought(): { text: string; thought: string } {
+    const text = this.thinking ? "" : this.trimLeading ? this.buffer.replace(/^\s+/, "") : this.buffer;
+    const thought = this.thinking ? this.buffer : "";
     this.buffer = "";
     this.thinking = false;
     this.trimLeading = false;
-    return rest;
+    return { text, thought };
   }
 }
 
@@ -417,7 +431,19 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
-          let json: { choices?: Array<{ delta?: { content?: string | null; tool_calls?: WireToolCall[] }; finish_reason?: string | null }>; timings?: { prompt_ms?: number; queue_ms?: number; wake_ms?: number }; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+          let json: {
+            choices?: Array<{
+              delta?: {
+                content?: string | null;
+                reasoning_content?: string | null;
+                reasoning?: string | null;
+                tool_calls?: WireToolCall[];
+              };
+              finish_reason?: string | null;
+            }>;
+            timings?: { prompt_ms?: number; queue_ms?: number; wake_ms?: number };
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
           try {
             json = JSON.parse(data);
           } catch {
@@ -433,8 +459,13 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           const choice = json.choices?.[0];
           if (!choice) continue;
           const delta = choice.delta;
+          const reasoningDelta = delta?.reasoning_content || delta?.reasoning;
+          if (typeof reasoningDelta === "string" && reasoningDelta !== "") {
+            yield { type: "thought", delta: reasoningDelta };
+          }
           if (delta?.content) {
-            const visible = think.push(delta.content);
+            const { text: visible, thought } = think.pushWithThought(delta.content);
+            if (thought !== "") yield { type: "thought", delta: thought };
             if (visible !== "") yield { type: "text", delta: visible };
           }
           for (const tc of delta?.tool_calls ?? []) {
@@ -454,8 +485,9 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       return;
     }
     if (request.signal.aborted) return;
-    const tail = think.finish();
-    if (tail !== "") yield { type: "text", delta: tail };
+    const tail = think.finishWithThought();
+    if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
+    if (tail.text !== "") yield { type: "text", delta: tail.text };
     for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
       if (c.name !== "") yield { type: "tool", call: { id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`, name: c.name, arguments: c.args === "" ? "{}" : c.args } };
     }
@@ -585,8 +617,15 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           }
           const type = evt["type"];
           if (type === "response.output_text.delta" && typeof evt["delta"] === "string") {
-            const visible = think.push(evt["delta"]);
+            const { text: visible, thought } = think.pushWithThought(evt["delta"]);
+            if (thought !== "") yield { type: "thought", delta: thought };
             if (visible !== "") yield { type: "text", delta: visible };
+          } else if (
+            (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") &&
+            typeof evt["delta"] === "string" &&
+            evt["delta"] !== ""
+          ) {
+            yield { type: "thought", delta: evt["delta"] };
           } else if (type === "response.output_item.added") {
             const idx = typeof evt["output_index"] === "number" ? evt["output_index"] : calls.size;
             const item = evt["item"] as { type?: string; call_id?: string; id?: string; name?: string; arguments?: string } | undefined;
@@ -646,8 +685,9 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     }
 
     if (request.signal.aborted) return;
-    const tail = think.finish();
-    if (tail !== "") yield { type: "text", delta: tail };
+    const tail = think.finishWithThought();
+    if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
+    if (tail.text !== "") yield { type: "text", delta: tail.text };
     for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
       if (c.name !== "") {
         yield {
@@ -849,10 +889,13 @@ export class AnthropicProvider implements BrainProvider {
             }
           } else if (type === "content_block_delta") {
             const index = typeof evt["index"] === "number" ? evt["index"] : 0;
-            const delta = evt["delta"] as { type?: string; text?: string; partial_json?: string } | undefined;
+            const delta = evt["delta"] as { type?: string; text?: string; thinking?: string; partial_json?: string } | undefined;
             if (delta?.type === "text_delta" && delta.text) {
-              const visible = think.push(delta.text);
+              const { text: visible, thought } = think.pushWithThought(delta.text);
+              if (thought !== "") yield { type: "thought", delta: thought };
               if (visible !== "") yield { type: "text", delta: visible };
+            } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking !== "") {
+              yield { type: "thought", delta: delta.thinking };
             } else if (delta?.type === "input_json_delta" && delta.partial_json) {
               const have = calls.get(index);
               if (have) have.args += delta.partial_json;
@@ -880,8 +923,9 @@ export class AnthropicProvider implements BrainProvider {
     }
 
     if (request.signal.aborted) return;
-    const tail = think.finish();
-    if (tail !== "") yield { type: "text", delta: tail };
+    const tail = think.finishWithThought();
+    if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
+    if (tail.text !== "") yield { type: "text", delta: tail.text };
     for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
       if (c.name !== "") yield { type: "tool", call: { id: c.id || `toolu_${Math.random().toString(36).slice(2, 10)}`, name: c.name, arguments: c.args === "" ? "{}" : c.args } };
     }
@@ -1085,9 +1129,15 @@ export class GoogleGenAiProvider implements BrainProvider {
           if (!first) continue;
           if (first.finishReason) finishReason = first.finishReason;
           for (const part of first.content?.parts ?? []) {
-            if (part.thought === true) continue;
+            if (part.thought === true) {
+              if (typeof part.text === "string" && part.text !== "") {
+                yield { type: "thought", delta: part.text };
+              }
+              continue;
+            }
             if (typeof part.text === "string" && part.text !== "") {
-              const visible = think.push(part.text);
+              const { text: visible, thought } = think.pushWithThought(part.text);
+              if (thought !== "") yield { type: "thought", delta: thought };
               if (visible !== "") yield { type: "text", delta: visible };
             } else if (part.functionCall?.name) {
               calls.push({
@@ -1113,8 +1163,9 @@ export class GoogleGenAiProvider implements BrainProvider {
     }
 
     if (request.signal.aborted) return;
-    const tail = think.finish();
-    if (tail !== "") yield { type: "text", delta: tail };
+    const tail = think.finishWithThought();
+    if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
+    if (tail.text !== "") yield { type: "text", delta: tail.text };
     for (const c of calls) {
       yield { type: "tool", call: c };
     }

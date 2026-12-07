@@ -19,6 +19,121 @@ import { findTailscaleBinary, matchesLocalServeTarget, parseTailscaleServeStatus
 const execFileAsync = promisify(execFile);
 const defaultExec: FleetExecFn = (file, args, options) => execFileAsync(file, args, options);
 
+const meshHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const meshHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
+const MESH_CATALOG_TTL_MS = 30_000;
+const MESH_CATALOG_MISS_REFRESH_MS = 2_000;
+const MESH_INFO_TTL_MS = 5_000;
+
+export interface MeshCatalogResult {
+  models: string[];
+  routesByModel: Map<string, MeshModelRoute>;
+  orderedServers: FleetModelServer[];
+}
+
+interface CachedMeshCatalog extends MeshCatalogResult {
+  fetchedAt: number;
+  keyFingerprint: string;
+}
+
+interface CachedMeshInfo {
+  fetchedAt: number;
+  keyFingerprint: string;
+  value: { info: MeshInfoSnapshot; servers: FleetModelServer[]; routesByModel: Map<string, MeshModelRoute> };
+}
+
+function fingerprintBackendKeys(keys: Partial<Record<FleetModelServerKind, string>>): string {
+  return VALID_BACKEND_KINDS.map((k) => `${k}:${keys[k] ? keys[k]!.length : 0}:${keys[k]?.slice(-4) ?? ""}`).join("|");
+}
+
+export class MeshCache {
+  private catalog: CachedMeshCatalog | null = null;
+  private inflightCatalog: Promise<CachedMeshCatalog> | null = null;
+  private info: CachedMeshInfo | null = null;
+  private inflightInfo: Promise<{ info: MeshInfoSnapshot; servers: FleetModelServer[]; routesByModel: Map<string, MeshModelRoute> }> | null = null;
+
+  async getCatalog(opts: {
+    backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
+    probe?: FleetHttpProbeFn;
+    timeoutMs?: number;
+    requestedModel?: string | null;
+  }): Promise<MeshCatalogResult> {
+    const keys = opts.backendApiKeys ?? {};
+    const fingerprint = fingerprintBackendKeys(keys);
+    const now = Date.now();
+    const cur = this.catalog;
+    if (cur && cur.keyFingerprint === fingerprint && now - cur.fetchedAt < MESH_CATALOG_TTL_MS) {
+      if (!opts.requestedModel || cur.routesByModel.has(opts.requestedModel) || now - cur.fetchedAt < MESH_CATALOG_MISS_REFRESH_MS) {
+        return cur;
+      }
+    }
+    if (this.inflightCatalog) {
+      return this.inflightCatalog;
+    }
+    const task = discoverLocalModelServers({
+      probe: opts.probe,
+      timeoutMs: opts.timeoutMs ?? 1200,
+      backendApiKeys: keys,
+    })
+      .then((servers) => {
+        const entry: CachedMeshCatalog = {
+          ...buildMeshModelCatalog(servers),
+          fetchedAt: Date.now(),
+          keyFingerprint: fingerprint,
+        };
+        this.catalog = entry;
+        return entry;
+      })
+      .finally(() => {
+        this.inflightCatalog = null;
+      });
+    this.inflightCatalog = task;
+    return task;
+  }
+
+  async getInfo(opts: {
+    version: string;
+    localPort?: number;
+    currentRemoteUrl?: string;
+    backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
+    verifier?: TailscaleIdentityVerifier;
+    exec?: FleetExecFn;
+    probe?: FleetHttpProbeFn;
+    timeoutMs?: number;
+  }): Promise<{ info: MeshInfoSnapshot; servers: FleetModelServer[]; routesByModel: Map<string, MeshModelRoute> }> {
+    const keys = opts.backendApiKeys ?? {};
+    const fingerprint = fingerprintBackendKeys(keys);
+    const now = Date.now();
+    const cur = this.info;
+    if (cur && cur.keyFingerprint === fingerprint && now - cur.fetchedAt < MESH_INFO_TTL_MS) {
+      return cur.value;
+    }
+    if (this.inflightInfo) {
+      return this.inflightInfo;
+    }
+    const task = buildMeshInfo(opts)
+      .then((value) => {
+        this.info = { fetchedAt: Date.now(), keyFingerprint: fingerprint, value };
+        this.catalog = {
+          models: value.info.models,
+          routesByModel: value.routesByModel,
+          orderedServers: value.servers,
+          fetchedAt: Date.now(),
+          keyFingerprint: fingerprint,
+        };
+        return value;
+      })
+      .finally(() => {
+        this.inflightInfo = null;
+      });
+    this.inflightInfo = task;
+    return task;
+  }
+}
+
+const defaultMeshCache = new MeshCache();
+
 export const MESH_PREFIX = "/api/mesh";
 
 export function isMeshPath(path: string): boolean {
@@ -399,15 +514,17 @@ export async function handleMeshRequest(
     exec?: FleetExecFn;
     probe?: FleetHttpProbeFn;
     timeoutMs?: number;
+    cache?: MeshCache;
   },
 ): Promise<boolean> {
   if (!isMeshPath(path)) return false;
   const sub = path.slice(MESH_PREFIX.length);
   const method = (req.method ?? "GET").toUpperCase();
   const { backendApiKeys } = opts.backendConfig();
+  const cache = opts.cache ?? (opts.probe || opts.exec ? new MeshCache() : defaultMeshCache);
 
   if (method === "GET" && sub === "/info") {
-    const { info } = await buildMeshInfo({
+    const { info } = await cache.getInfo({
       version: opts.version,
       localPort: opts.localPort,
       currentRemoteUrl: opts.currentRemoteUrl,
@@ -422,19 +539,14 @@ export async function handleMeshRequest(
   }
 
   if (method === "GET" && sub === "/v1/models") {
-    const { info, routesByModel } = await buildMeshInfo({
-      version: opts.version,
-      localPort: opts.localPort,
-      currentRemoteUrl: opts.currentRemoteUrl,
+    const { models, routesByModel } = await cache.getCatalog({
       backendApiKeys,
-      verifier: opts.verifier,
-      exec: opts.exec,
       probe: opts.probe,
       timeoutMs: opts.timeoutMs,
     });
     writeJsonResponse(res, 200, {
       object: "list",
-      data: info.models.map((id) => ({
+      data: models.map((id) => ({
         id,
         object: "model",
         created: 0,
@@ -463,19 +575,15 @@ export async function handleMeshRequest(
       requestedModel = null;
     }
 
-    const { servers, routesByModel } = await buildMeshInfo({
-      version: opts.version,
-      localPort: opts.localPort,
-      currentRemoteUrl: opts.currentRemoteUrl,
+    const { orderedServers, routesByModel } = await cache.getCatalog({
       backendApiKeys,
-      verifier: opts.verifier,
-      exec: opts.exec,
       probe: opts.probe,
       timeoutMs: opts.timeoutMs,
+      requestedModel,
     });
 
     const route = requestedModel ? routesByModel.get(requestedModel) : undefined;
-    const fallbackServer = servers[0];
+    const fallbackServer = orderedServers[0];
     const targetKind = route?.backendKind ?? fallbackServer?.kind;
     const targetBaseUrl = route?.backendBaseUrl ?? fallbackServer?.baseUrl?.replace(/\/+$/, "");
 
@@ -507,12 +615,16 @@ export async function handleMeshRequest(
       ...(localApiKey ? { authorization: `Bearer ${localApiKey}` } : {}),
     };
 
+    res.socket?.setNoDelay?.(true);
+
     await new Promise<void>((resolve) => {
       const transport = upstreamUrl.protocol === "https:" ? https : http;
+      const agent = upstreamUrl.protocol === "https:" ? meshHttpsAgent : meshHttpAgent;
       const upstreamReq = transport.request(
         upstreamUrl,
         {
           method: "POST",
+          agent,
           headers: upstreamHeaders,
           timeout: 600_000,
         },
@@ -523,6 +635,7 @@ export async function handleMeshRequest(
             "cache-control": "no-store",
             "x-accel-buffering": "no",
           });
+          res.flushHeaders?.();
           upstreamRes.on("data", (chunk: Buffer) => {
             if (!res.writableEnded) res.write(chunk);
           });
@@ -536,6 +649,7 @@ export async function handleMeshRequest(
           });
         },
       );
+      upstreamReq.setNoDelay?.(true);
 
       const onClientClose = () => {
         upstreamReq.destroy();

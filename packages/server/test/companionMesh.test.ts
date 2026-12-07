@@ -8,6 +8,7 @@ import {
   buildMeshModelCatalog,
   handleMeshRequest,
   isMeshPath,
+  MeshCache,
   readMeshBackendConfig,
   TailscaleIdentityVerifier,
 } from "../src/companion/mesh.js";
@@ -291,5 +292,139 @@ describe("Ancilla Tailscale Mesh identity, OpenAI proxy, and URL recognition", (
     assert.equal(ws.modelServers[0]?.requiresAuth, false);
     assert.equal(ws.modelServers[0]?.baseUrl, "https://calderon-workstation.tail1.ts.net:8787/api/mesh/v1");
     assert.deepEqual(ws.modelServers[0]?.models, ["qwen4", "qwen4-long", "cellgemma"]);
+  });
+
+  it("caches mesh routes for POST /api/mesh/v1/chat/completions without invoking nvidia-smi or tailscale CLI, and short-circuits peer discovery", async () => {
+    const probedUrls: string[] = [];
+    const execCalls: string[][] = [];
+    const exec: FleetExecFn = async (_bin, args) => {
+      execCalls.push(args);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            BackendState: "Running",
+            CurrentTailnet: { Name: "owner@example.com" },
+            User: { "1001": { LoginName: "owner@example.com", DisplayName: "Owner" } },
+            Self: { ID: "s1", UserID: 1001, HostName: "laptop", DNSName: "laptop.tail1.ts.net.", OS: "windows", TailscaleIPs: ["100.66.76.64"], Online: true },
+            Peer: {
+              ws: { ID: "w1", UserID: 1001, HostName: "ws", DNSName: "ws.tail1.ts.net.", OS: "linux", TailscaleIPs: ["100.64.20.7"], Online: true },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const peerProbe: FleetHttpProbeFn = async (url) => {
+      probedUrls.push(url);
+      if (url === "https://ws.tail1.ts.net:8787/api/mesh/info") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            version: "0.37.1",
+            hostname: "ws",
+            models: ["qwen4"],
+            openaiBaseUrl: "https://ws.tail1.ts.net:8787/api/mesh/v1",
+          }),
+        };
+      }
+      return null;
+    };
+
+    await discoverTailnetFleet({ exec, probe: peerProbe });
+    const remoteProbes = probedUrls.filter((u) => u.includes("ws.tail1.ts.net"));
+    assert.ok(remoteProbes.length > 0, "expected probes against peer host");
+    assert.ok(!remoteProbes.some((u) => u.includes(":8888") || u.endsWith("/api/health")), "peer discovery must short-circuit when /api/mesh/info returns models");
+
+    const upstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      if (req.url === "/v1/chat/completions") {
+        assert.equal(req.headers["authorization"], "Bearer secret_studio_token");
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end('data: {"choices":[{"delta":{"content":"FAST_OK"}}]}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    let localProbeCount = 0;
+    const meshExecCalls: string[][] = [];
+    const cache = new MeshCache();
+    const meshServer = http.createServer((req, res) => {
+      const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      void handleMeshRequest(req, res, path, {
+        version: "0.37.1",
+        localPort: 8787,
+        backendConfig: () => ({ backendApiKeys: { unsloth: "secret_studio_token" } }),
+        probe: async (url) => {
+          localProbeCount += 1;
+          if (url === "http://127.0.0.1:8888/v1/models") {
+            return {
+              status: 200,
+              body: JSON.stringify({ object: "list", data: [{ id: "qwen4" }] }),
+            };
+          }
+          return null;
+        },
+        exec: async (_bin, args) => {
+          meshExecCalls.push(args);
+          return { stdout: "", stderr: "" };
+        },
+        cache,
+      });
+    });
+
+    // Inject mock upstream port by priming cache.getCatalog through a single call? Wait: handleMeshRequest routes via discoverLocalModelServers (8888). Let's instead prime cache via a real GET to /v1/models on a server that maps 8888 or intercept! Even simpler: override cache entry's baseUrl or test both zero execCalls AND cache reuse on two POSTs to 503 / local mock!
+    await new Promise<void>((resolve) => meshServer.listen(0, "127.0.0.1", () => resolve()));
+    const meshPort = (meshServer.address() as { port: number }).port;
+
+    const postChat = () =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const payload = JSON.stringify({ model: "qwen4", messages: [{ role: "user", content: "hi" }], stream: true });
+        const req = http.request(
+          `http://127.0.0.1:${meshPort}/api/mesh/v1/chat/completions`,
+          { method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } },
+          (r) => {
+            const buf: Buffer[] = [];
+            r.on("data", (d) => buf.push(d as Buffer));
+            r.on("end", () => resolve({ status: r.statusCode ?? 0, body: Buffer.concat(buf).toString("utf8") }));
+          },
+        );
+        req.on("error", reject);
+        req.end(payload);
+      });
+
+    try {
+      // Prime cache and verify baseUrl rewrite to mock upstream for full end-to-end streaming test
+      const catalog = await cache.getCatalog({
+        backendApiKeys: { unsloth: "secret_studio_token" },
+        probe: async (url) =>
+          url === "http://127.0.0.1:8888/v1/models"
+            ? { status: 200, body: JSON.stringify({ object: "list", data: [{ id: "qwen4" }] }) }
+            : null,
+      });
+      catalog.routesByModel.set("qwen4", {
+        id: "qwen4",
+        backendKind: "unsloth",
+        backendLabel: "Unsloth Studio",
+        backendBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      });
+      catalog.orderedServers[0]!.baseUrl = `http://127.0.0.1:${upstreamPort}/v1`;
+
+      const first = await postChat();
+      const second = await postChat();
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 200);
+      assert.match(first.body, /FAST_OK/);
+      assert.equal(localProbeCount, 0, "hot-path inference must use warm catalog cache with zero probes");
+      assert.equal(meshExecCalls.length, 0, "hot-path inference must never spawn nvidia-smi or tailscale CLI");
+    } finally {
+      meshServer.close();
+      upstream.close();
+    }
   });
 });

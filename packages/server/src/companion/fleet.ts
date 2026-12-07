@@ -150,6 +150,12 @@ export function defaultHttpProbe(
         headers: { accept: "application/json", ...(extraHeaders ?? {}) },
       },
       (res) => {
+        const contentType = String(res.headers["content-type"] ?? "").toLowerCase();
+        if (/^(?:multipart|video|audio|image)\//i.test(contentType)) {
+          res.destroy();
+          finish(null);
+          return;
+        }
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
@@ -168,6 +174,8 @@ export function defaultHttpProbe(
         res.on("error", () => finish(null));
       },
     );
+
+    req.setNoDelay?.(true);
 
     const timer = setTimeout(() => {
       req.destroy();
@@ -491,12 +499,10 @@ async function probeRemotePeer(
   hardware?: FleetHardwareSummary;
   modelServers: FleetModelServer[];
 }> {
-  const [mesh8787, mesh443, studioRemote, ancilla8787, ancilla443] = await Promise.all([
-    probe(`https://${node.dnsName}:8787/api/mesh/info`, timeoutMs),
-    probe(`https://${node.dnsName}/api/mesh/info`, timeoutMs),
-    probeUnslothEndpoint(`https://${node.dnsName}:8888`, probe, timeoutMs, node.hostname),
-    probe(`https://${node.dnsName}:8787/api/health`, timeoutMs),
-    probe(`https://${node.dnsName}/api/health`, timeoutMs),
+  const meshTimeoutMs = Math.min(timeoutMs, 900);
+  const [mesh8787, mesh443] = await Promise.all([
+    probe(`https://${node.dnsName}:8787/api/mesh/info`, meshTimeoutMs),
+    probe(`https://${node.dnsName}/api/mesh/info`, meshTimeoutMs),
   ]);
 
   let meshOrigin: string | undefined;
@@ -511,22 +517,6 @@ async function probeRemotePeer(
         meshOrigin = candidate.origin;
         meshData = parsed;
         break;
-      }
-    }
-  }
-
-  let ancillaUrl: string | undefined = meshOrigin;
-  if (!ancillaUrl) {
-    for (const candidate of [
-      { res: ancilla8787, url: `https://${node.dnsName}:8787` },
-      { res: ancilla443, url: `https://${node.dnsName}` },
-    ]) {
-      if (candidate.res?.status === 200) {
-        const parsed = parseJsonSafe(candidate.res.body);
-        if (parsed?.["ok"] === true && typeof parsed?.["version"] === "string") {
-          ancillaUrl = candidate.url;
-          break;
-        }
       }
     }
   }
@@ -550,6 +540,33 @@ async function probeRemotePeer(
         activeModel: models[0],
         requiresAuth: false,
       });
+      return {
+        ancillaUrl: meshOrigin,
+        ...(hardware ? { hardware } : {}),
+        modelServers,
+      };
+    }
+  }
+
+  const [studioRemote, ancilla8787, ancilla443] = await Promise.all([
+    probeUnslothEndpoint(`https://${node.dnsName}:8888`, probe, timeoutMs, node.hostname),
+    meshOrigin ? Promise.resolve(null) : probe(`https://${node.dnsName}:8787/api/health`, timeoutMs),
+    meshOrigin ? Promise.resolve(null) : probe(`https://${node.dnsName}/api/health`, timeoutMs),
+  ]);
+
+  let ancillaUrl: string | undefined = meshOrigin;
+  if (!ancillaUrl) {
+    for (const candidate of [
+      { res: ancilla8787, url: `https://${node.dnsName}:8787` },
+      { res: ancilla443, url: `https://${node.dnsName}` },
+    ]) {
+      if (candidate.res?.status === 200) {
+        const parsed = parseJsonSafe(candidate.res.body);
+        if (parsed?.["ok"] === true && typeof parsed?.["version"] === "string") {
+          ancillaUrl = candidate.url;
+          break;
+        }
+      }
     }
   }
 

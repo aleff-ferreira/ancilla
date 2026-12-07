@@ -151,6 +151,10 @@ const API_AGENT_TOOLS: ToolSpec[] = [
   },
 ];
 
+const API_GENERAL_TOOLS: ToolSpec[] = API_AGENT_TOOLS.filter(
+  (tool) => tool.name === "web_search" || tool.name === "web_fetch",
+);
+
 function parseToolArgs(raw: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -804,8 +808,7 @@ export class ApiAgentHost implements AgentHost {
     const { session, turnId, prompt, images, signal } = ctx;
     if (!this.config.brainFactory) {
       const configuredKey = this.config.resolveApiKey();
-      const isLocalEndpoint =
-        this.config.local ?? /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(this.config.baseUrl);
+      const isLocalEndpoint = this.config.local ?? isLocalOrTailscaleUrl(this.config.baseUrl);
       if (!configuredKey && !isLocalEndpoint) {
         throw new Error(
           `No API key is saved for "${this.config.accountName ?? "Direct API"}". Open Settings -> Providers -> Edit to save your API key.`,
@@ -840,12 +843,19 @@ export class ApiAgentHost implements AgentHost {
       history = await this.compactHistory(session, history, 4, signal);
     }
 
-    const systemPrompt = [
-      `You are a coding agent working inside workspace "${session.workspaceRoot}".`,
-      "Inspect existing files with list_folder, search_files, and read_file before editing.",
-      "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
-      "Be concise, accurate, and never fabricate command output or file contents.",
-    ].join(" ");
+    const resolvedWorkspace = this.config.projectForSession
+      ? this.config.projectForSession(session.sessionId)
+      : session.workspaceRoot;
+    const hasWorkspace = Boolean(resolvedWorkspace && resolvedWorkspace.trim() !== "");
+    const activeTools = hasWorkspace ? API_AGENT_TOOLS : API_GENERAL_TOOLS;
+    const systemPrompt = hasWorkspace
+      ? [
+          `You are a coding agent working inside workspace "${resolvedWorkspace}".`,
+          "Inspect existing files with list_folder, search_files, and read_file before editing.",
+          "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
+          "Be concise, accurate, and never fabricate command output or file contents.",
+        ].join(" ")
+      : "You are a helpful, direct AI assistant. Answer clearly and concisely. Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs.";
 
     let totalIn = 0;
     let totalOut = 0;
@@ -855,28 +865,46 @@ export class ApiAgentHost implements AgentHost {
       if (signal.aborted) return;
 
       const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...history];
+      let reasoningItemId: string | null = null;
       let msgItemId: string | null = null;
       let assistantText = "";
       const toolCalls: ToolCall[] = [];
 
       for await (const ev of brain.stream({
         messages,
-        tools: API_AGENT_TOOLS,
+        tools: activeTools,
         signal,
         maxTokens: 4096,
       })) {
-        if (ev.type === "text") {
+        if (ev.type === "thought") {
+          if (!reasoningItemId) {
+            reasoningItemId = this.runtime.startReasoning(session, turnId);
+          }
+          this.runtime.deltaReasoning(session, turnId, reasoningItemId, ev.delta);
+        } else if (ev.type === "text") {
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(session, turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
           assistantText += ev.delta;
           if (!msgItemId) {
             msgItemId = this.runtime.startAgentMessage(session, turnId);
           }
           this.runtime.deltaAgentMessage(session, turnId, msgItemId, ev.delta);
         } else if (ev.type === "tool") {
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(session, turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
           toolCalls.push(ev.call);
         } else if (ev.type === "usage") {
           totalIn += ev.inputTokens;
           totalOut += ev.outputTokens;
         } else if (ev.type === "error") {
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(session, turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
           if (msgItemId) {
             this.runtime.completeAgentMessage(session, turnId, msgItemId, assistantText);
           }
@@ -884,6 +912,10 @@ export class ApiAgentHost implements AgentHost {
         }
       }
 
+      if (reasoningItemId) {
+        this.runtime.completeReasoning(session, turnId, reasoningItemId);
+        reasoningItemId = null;
+      }
       if (msgItemId) {
         this.runtime.completeAgentMessage(session, turnId, msgItemId, assistantText);
       }

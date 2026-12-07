@@ -153,6 +153,7 @@ import {
 import {
   handleMeshRequest,
   isMeshPath,
+  MeshCache,
   readMeshBackendConfig,
   TailscaleIdentityVerifier,
 } from "./companion/mesh.js";
@@ -210,7 +211,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.37.0";
+export const ANCILLA_VERSION = "0.37.1";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -1009,7 +1010,11 @@ export class AncillaServer {
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
   private readonly tailscaleIdentity = new TailscaleIdentityVerifier();
+  private readonly meshCache = new MeshCache();
   private meshSyncTimer: NodeJS.Timeout | null = null;
+  private fleetCache: { at: number; value: FleetSnapshot } | null = null;
+  private inflightFleet: Promise<FleetSnapshot> | null = null;
+  private inflightMeshSync: Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }> | null = null;
   private cloudSyncManager: CloudSyncManager | null = null;
   private readonly trustedHosts: ReadonlySet<string>;
   private readonly enforceHost: boolean;
@@ -2761,88 +2766,116 @@ export class AncillaServer {
     };
   }
 
-  private async companionFleet(): Promise<FleetSnapshot> {
+  private async companionFleet(force = false): Promise<FleetSnapshot> {
+    if (!force && this.fleetCache && Date.now() - this.fleetCache.at < 15_000) {
+      return this.fleetCache.value;
+    }
+    if (this.inflightFleet) {
+      return this.inflightFleet;
+    }
     const listenAddr = this.server.address();
     const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     const tunnel = this.companionTunnel.snapshot();
     const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
-    return discoverTailnetFleet({
+    const task = discoverTailnetFleet({
       localPort,
       ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
       backendApiKeys,
-    });
+    })
+      .then((snapshot) => {
+        this.fleetCache = { at: Date.now(), value: snapshot };
+        return snapshot;
+      })
+      .finally(() => {
+        this.inflightFleet = null;
+      });
+    this.inflightFleet = task;
+    return task;
   }
 
   private async syncTailnetMeshProviders(
     precomputedFleet?: FleetSnapshot,
   ): Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }> {
-    const fleet = precomputedFleet ?? (await this.companionFleet());
-    if (this.options.cloudMode) {
-      return { fleet, syncedAccounts: [] };
+    if (!precomputedFleet && this.inflightMeshSync) {
+      return this.inflightMeshSync;
     }
-    const syncedAccounts: string[] = [];
-    let changed = false;
-
-    for (const machine of fleet.machines) {
-      if (machine.isSelf || !machine.online) continue;
-      const candidate =
-        machine.modelServers.find((srv) => srv.kind === "ancilla-mesh" && srv.reachable && srv.models.length > 0) ??
-        machine.modelServers.find((srv) => srv.reachable && !srv.requiresAuth && srv.models.length > 0);
-      if (!candidate) continue;
-
-      const slug =
-        machine.hostname
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "")
-          .slice(0, 40) || machine.id.slice(0, 12);
-      const id = `api-mesh-${slug}`;
-      const gpus = machine.hardware?.gpus ?? [];
-      let label = machine.hostname;
-      if (gpus.length > 0) {
-        const firstGpu = gpus[0]!.name.replace(/^NVIDIA GeForce /i, "");
-        label = gpus.length > 1 ? `${machine.hostname} (${gpus.length}× ${firstGpu})` : `${machine.hostname} (${firstGpu})`;
+    const task = (async () => {
+      const fleet = precomputedFleet ?? (await this.companionFleet(true));
+      if (this.options.cloudMode) {
+        return { fleet, syncedAccounts: [] };
       }
-      const apiBaseUrl = candidate.baseUrl.replace(/\/+$/, "");
-      const defaultModelId = candidate.activeModel ?? candidate.models[0] ?? null;
-      const customModels = candidate.models.filter((model) => model !== defaultModelId);
+      const syncedAccounts: string[] = [];
+      let changed = false;
 
-      const existing = this.store.getProviderAccount(id);
-      const sameModels =
-        existing !== null &&
-        existing.customModels.length === customModels.length &&
-        existing.customModels.every((m, idx) => m === customModels[idx]);
-      const upToDate =
-        existing !== null &&
-        existing.providerId === "api" &&
-        existing.name === label &&
-        existing.apiKind === "openai" &&
-        existing.apiBaseUrl === apiBaseUrl &&
-        existing.defaultModelId === defaultModelId &&
-        sameModels;
+      for (const machine of fleet.machines) {
+        if (machine.isSelf || !machine.online) continue;
+        const candidate =
+          machine.modelServers.find((srv) => srv.kind === "ancilla-mesh" && srv.reachable && srv.models.length > 0) ??
+          machine.modelServers.find((srv) => srv.reachable && !srv.requiresAuth && srv.models.length > 0);
+        if (!candidate) continue;
 
-      if (!upToDate) {
-        this.store.upsertProviderAccount({
-          id,
-          providerId: "api",
-          name: label,
-          apiKind: "openai",
-          apiBaseUrl,
-          defaultModelId,
-          customModels,
-        });
-        if (existing) {
-          await this.closeProviderAccountHosts("api", id, "Tailnet machine models updated.").catch(() => undefined);
+        const slug =
+          machine.hostname
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 40) || machine.id.slice(0, 12);
+        const id = `api-mesh-${slug}`;
+        const gpus = machine.hardware?.gpus ?? [];
+        let label = machine.hostname;
+        if (gpus.length > 0) {
+          const firstGpu = gpus[0]!.name.replace(/^NVIDIA GeForce /i, "");
+          label = gpus.length > 1 ? `${machine.hostname} (${gpus.length}× ${firstGpu})` : `${machine.hostname} (${firstGpu})`;
         }
-        changed = true;
-      }
-      syncedAccounts.push(id);
-    }
+        const apiBaseUrl = candidate.baseUrl.replace(/\/+$/, "");
+        const defaultModelId = candidate.activeModel ?? candidate.models[0] ?? null;
+        const customModels = candidate.models.filter((model) => model !== defaultModelId);
 
-    if (changed) {
-      this.emit("ancilla", { type: "providers-changed" });
+        const existing = this.store.getProviderAccount(id);
+        const sameModels =
+          existing !== null &&
+          existing.customModels.length === customModels.length &&
+          existing.customModels.every((m, idx) => m === customModels[idx]);
+        const upToDate =
+          existing !== null &&
+          existing.providerId === "api" &&
+          existing.name === label &&
+          existing.apiKind === "openai" &&
+          existing.apiBaseUrl === apiBaseUrl &&
+          existing.defaultModelId === defaultModelId &&
+          sameModels;
+
+        if (!upToDate) {
+          this.store.upsertProviderAccount({
+            id,
+            providerId: "api",
+            name: label,
+            apiKind: "openai",
+            apiBaseUrl,
+            defaultModelId,
+            customModels,
+          });
+          if (existing) {
+            await this.closeProviderAccountHosts("api", id, "Tailnet machine models updated.").catch(() => undefined);
+          }
+          changed = true;
+        }
+        syncedAccounts.push(id);
+      }
+
+      if (changed) {
+        this.emit("ancilla", { type: "providers-changed" });
+      }
+      return { fleet, syncedAccounts };
+    })();
+
+    if (!precomputedFleet) {
+      this.inflightMeshSync = task.finally(() => {
+        this.inflightMeshSync = null;
+      });
+      return this.inflightMeshSync;
     }
-    return { fleet, syncedAccounts };
+    return task;
   }
 
   private async controlCompanionTunnel(opts: {
@@ -5279,7 +5312,7 @@ export class AncillaServer {
           ensureTls: () => this.ensureCompanionTls(),
           connectivity: () => this.companionConnectivity(),
           controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
-          fleet: () => this.companionFleet(),
+          fleet: (force) => this.companionFleet(force),
           syncFleet: () => this.syncTailnetMeshProviders(),
           sessionSummary: (session, cwd) => this.summary(session, cwd),
           sessionApprovals: () => this.listSessionApprovalDetails(),
@@ -5310,6 +5343,7 @@ export class AncillaServer {
         ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
         backendConfig: () => readMeshBackendConfig(this.options.dataDir),
         verifier: this.tailscaleIdentity,
+        cache: this.meshCache,
       });
     }
     if (path === "/api/research" || path.startsWith("/api/research/") || path === "/api/research-settings") {
@@ -5448,7 +5482,7 @@ export class AncillaServer {
       const refreshRaw = url.searchParams.get("refresh");
       const refresh = refreshRaw === "true" || refreshRaw === "1";
       if (refresh && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
-        await this.syncTailnetMeshProviders().catch(() => undefined);
+        void this.syncTailnetMeshProviders().catch(() => undefined);
       }
       this.json(res, 200, await this.listProvidersView(refresh));
       return true;
@@ -6205,12 +6239,14 @@ export class AncillaServer {
   private nextSseEventId = 0;
 
   private serveEvents(outgoingRes: ServerResponse, req?: IncomingMessage, url?: URL): void {
+    outgoingRes.socket?.setNoDelay?.(true);
     outgoingRes.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       connection: "keep-alive",
       "x-accel-buffering": "no",
     });
+    outgoingRes.flushHeaders?.();
     const rawHeader = req?.headers?.["last-event-id"];
     const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     const rawCursor = headerVal ?? url?.searchParams.get("lastEventId") ?? undefined;

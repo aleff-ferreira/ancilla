@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.37.1
+
+### Fixed
+
+- **Assistant card visibility and non-blocking startup.** Removed synchronous Tailscale fleet probing from `GET /api/providers?refresh=1`, started `loadAssistantGlance()` early at boot with automatic retry backoff on transient startup/503 responses (while preserving quiet behavior on 404), handled `providers-changed` SSE events cleanly to leave Onboarding once synced Tailscale machines arrive, and kept the sidebar footer Assistant button accessible whenever the sidebar card is collapsed or loading.
+- **Keyless Tailscale endpoints across chat turns and voice workers.** `ApiAgentHost` (`handleRunTurn`), `voiceWorkers`, and the thread Composer menu now recognize `*.ts.net` and `100.64.0.0/10` Tailscale mesh URLs as private endpoints that require no saved API key.
+- **Fast MJPEG/media termination and peer short-circuiting.** `defaultHttpProbe` immediately aborts non-JSON streaming media responses (`multipart/`, `video/`, `audio/`, `image/`), and `probeRemotePeer` short-circuits redundant `:8888` and `/api/health` checks once `/api/mesh/info` returns reachable models.
+
+### Changed
+
+- **Real-time model streaming, mesh proxy caching, and live reasoning deltas.** Added a `MeshCache` for `/api/mesh/v1/*` routing (eliminating per-request `nvidia-smi` and `tailscale serve status` subprocesses on inference calls) alongside HTTP keep-alive agents, `TCP_NODELAY`, and immediate header/chunk flushing on SSE and mesh proxy streams. `OpenAiCompatibleProvider`, `AnthropicProvider`, `GoogleGenAiProvider`, and `ApiAgentHost` now stream reasoning and `<think>` blocks live as `thought` deltas before answer text arrives, paired with leaner General-chat tool schemas, a `16 ms` event flush cadence, and faster sampled markdown updates (`120 ms`).
+
 ## 0.37.0
 
 ### New

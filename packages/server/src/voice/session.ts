@@ -1962,6 +1962,7 @@ export class VoiceSession {
         }
         break;
       case "usage":
+      case "thought":
       case "done":
         break;
     }

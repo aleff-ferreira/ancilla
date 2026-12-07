@@ -1664,6 +1664,10 @@ export interface ServerHostEvent {
   message: string;
 }
 
+export interface ServerProvidersChangedEvent {
+  readonly type: "providers-changed";
+}
+
 export interface ServerConnectionEvent {
   type: "connection";
   state: "open" | "lost";
@@ -1682,4 +1686,5 @@ export type AncillaEvent =
   | ServerProviderUsageEvent
   | ServerLoginCompletedEvent
   | ServerHostEvent
+  | ServerProvidersChangedEvent
   | ServerConnectionEvent;

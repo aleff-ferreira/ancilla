@@ -1,5 +1,6 @@
 import type { ProviderAccountRecord } from "@ancilla/daemon";
 import type { NewTask, TaskWorker } from "../assistant/tasks.js";
+import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
 
 export interface VoiceWorker extends TaskWorker {
   aliases: string[];
@@ -25,7 +26,7 @@ export function voiceWorkers(
 ): VoiceWorker[] {
   const configured: VoiceWorker[] = accounts.flatMap((account) => {
     const models = [...new Set([account.defaultModelId, ...account.customModels].filter((id): id is string => Boolean(id)))];
-    const local = account.providerId === "api" && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(account.apiBaseUrl ?? "");
+    const local = account.providerId === "api" && isLocalOrTailscaleUrl(account.apiBaseUrl);
     return (models.length ? models : account.providerId !== "api" ? [null] : []).map((modelId) => {
       const primary = modelId === account.defaultModelId || models.length === 1;
       const aliases = [modelId ?? "", ...(primary ? [account.name, ...(account.providerId === "api" ? [] : [account.providerId])] : [])];

@@ -167,7 +167,7 @@ export interface SendOptions extends TurnDelivery {
   raw?: boolean; command?: ParsedSlash; onLanded?: (turnId: string) => void;
 }
 
-export const FLUSH_MS = 24;
+export const FLUSH_MS = 16;
 export const TOAST_MS = { info: 5000, success: 4000, error: 9000 } as const;
 export const SKILLS_FRESH_MS = 60_000;
 export const SKILLS_RETRY_MS = 10_000;
@@ -390,6 +390,8 @@ export class AncillaController {
   private sandboxSettingsRev: number = 0;
   private researchSettingsRev: number = 0;
   private assistantGlanceRev: number = 0;
+  private assistantGlanceRetryHandle: unknown | null = null;
+  private assistantGlanceRetries: number = 0;
   private waitingSeen: Map<string, string> | null = null;
   /** The Sentinel's findings the last reading held, by id (null until the first reading, which is not news). */
   private desktopSeen: Map<string, DesktopSeverity> | null = null;
@@ -557,6 +559,7 @@ export class AncillaController {
       this.loginPollHandle,
       this.providerLoginPollHandle,
       this.linuxSetupPollHandle,
+      this.assistantGlanceRetryHandle,
       this.desktopBatchTimer,
       this.desktopDigestTimer,
     ];
@@ -568,6 +571,7 @@ export class AncillaController {
 
     this.desktopBatchTimer = null;
     this.desktopDigestTimer = null;
+    this.assistantGlanceRetryHandle = null;
     this.staleHandle = null;
     this.resyncHandle = null;
     this.loginPollHandle = null;
@@ -596,6 +600,7 @@ export class AncillaController {
 if (this.disposed || currentRev !== this.bootRev) return;
 
       this.update((st) => ({ ...st, env: detectedEnv }));
+      void this.loadAssistantGlance();
 
       if (detectedEnv.platform === "linux") {
         void this.refreshLinuxSetup();
@@ -647,7 +652,6 @@ if (this.disposed || currentRev !== this.bootRev) return;
       void this.loadPlanUsage();
       void this.loadAccounts();
       void this.loadProviders();
-      void this.loadAssistantGlance();
       void this.readDesktop();
     } catch (err) {
       if (this.disposed || currentRev !== this.bootRev) return;
@@ -1327,18 +1331,32 @@ if (currentRev === this.titleSettingsRev) {
     }
   }
   async loadAssistantGlance(): Promise<void> {
+    if (this.assistantGlanceRetryHandle !== null) {
+      this.platform.cancel(this.assistantGlanceRetryHandle);
+      this.assistantGlanceRetryHandle = null;
+    }
     const rev = ++this.assistantGlanceRev;
     try {
       const status = await this.client.assistant<AssistantStatusView>("GET", "");
       const profile = status?.profile;
+      this.assistantGlanceRetries = 0;
       if (rev !== this.assistantGlanceRev || !profile?.character) return;
       this.update((s) => ({
         ...s,
         assistantGlance: { enabled: profile.enabled, name: profile.name, character: profile.character, open: status.tasks?.open ?? 0, needsYou: status.tasks?.needsYou ?? 0, running: status.tasks?.running ?? 0 },
       }));
       this.noteWaiting(status.tasks?.waiting);
-    } catch {
-      /* an older server answers 404: there is no assistant to show */
+    } catch (err) {
+      /* an older server answers 404: there is no assistant to show; transient startup/network errors retry with backoff */
+      const status = err && typeof err === "object" && "status" in err ? Number((err as { status?: unknown }).status) : null;
+      if (status !== 404 && !this.disposed && rev === this.assistantGlanceRev && this.assistantGlanceRetries < 3) {
+        const delayMs = [1_000, 2_500, 5_000][this.assistantGlanceRetries]!;
+        this.assistantGlanceRetries += 1;
+        this.assistantGlanceRetryHandle = this.platform.schedule(() => {
+          this.assistantGlanceRetryHandle = null;
+          void this.loadAssistantGlance();
+        }, delayMs);
+      }
     }
   }
 
@@ -2018,6 +2036,29 @@ if (rev === this.yoloSettingsRev) {
       }
       case "sessions-changed": {
         this.scheduleRefresh();
+        break;
+      }
+      case "providers-changed": {
+        void this.loadProviders(false).then(() => {
+          if (this.disposed) return;
+          const st = this.state;
+          if (st.env && !st.env.museFound && !st.sessionsLoaded) {
+            const hasAlt = (st.providers ?? []).some((p) => {
+              if (p.id === "muse") return false;
+              return p.id === "api" ? p.accounts.length > 0 : (p.binary.available || p.accounts.length > 0);
+            });
+            if (hasAlt) {
+              void this.refresh().then(() => {
+                if (this.disposed) return;
+                this.update((cur) => ({ ...cur, boot: "ready" }));
+                this.refreshModelsInUse(false);
+                if (this.state.assistantGlance === null) {
+                  void this.loadAssistantGlance();
+                }
+              });
+            }
+          }
+        });
         break;
       }
       case "host": {

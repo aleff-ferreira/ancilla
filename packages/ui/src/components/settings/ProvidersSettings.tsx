@@ -898,7 +898,7 @@ export function ProvidersSettings() {
       if (controller.client?.syncCompanionFleet) {
         const res = await controller.client.syncCompanionFleet();
         setFleet(res.fleet);
-        await controller.loadProviders?.(true);
+        await controller.loadProviders?.(false);
         setFleetStatus(
           res.syncedAccounts.length > 0
             ? `Synced ${res.syncedAccounts.length} remote machine${res.syncedAccounts.length === 1 ? "" : "s"}.`

@@ -431,4 +431,61 @@ describe("post-0.33.0 regressions: Windows opener, Direct API keys, Muse catalog
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("allows keyless ApiAgentHost turns on Tailscale mesh URLs and streams live reasoning before text", async () => {
+    const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: unknown, init?: { body?: unknown }) => {
+      seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        [
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking step 1. " }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Final answer." }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 6 } })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join(""),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const host = new ApiAgentHost({
+      accountName: "calderon-workstation",
+      apiKind: "openai",
+      baseUrl: "https://calderon-workstation.tail66f23f.ts.net:8787/api/mesh/v1",
+      defaultModelId: "qwen4",
+      projectForSession: () => "",
+      resolveApiKey: () => null,
+      fetchImpl,
+    });
+    await host.start("test");
+    host.connection.onNotification((n) => {
+      notifications.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> });
+    });
+
+    const started = (await host.connection.command("session/start", { workspaceRoot: "" })) as {
+      session: { sessionId: string };
+    };
+    await host.connection.command("turn/start", {
+      sessionId: started.session.sessionId,
+      input: [{ type: "text", text: "Say hi" }],
+    });
+
+    await waitFor(
+      () => notifications.some((n) => n.method === "turn/completed"),
+      "tailscale keyless ApiAgentHost turn completion",
+    );
+
+    const turnDone = notifications.find((n) => n.method === "turn/completed");
+    assert.equal(turnDone?.params["error"], undefined);
+    const thoughtIdx = notifications.findIndex((n) => n.method === "item/delta" && n.params["field"] === "summary.0");
+    const textIdx = notifications.findIndex((n) => n.method === "item/delta" && n.params["field"] === "text");
+    assert.ok(thoughtIdx >= 0, "expected live reasoning delta");
+    assert.ok(textIdx > thoughtIdx, "expected agentMessage delta after reasoning delta");
+
+    // General chats without workspaceRoot omit filesystem/shell tools to keep prompts lean
+    const toolNames = ((seenBodies[0]?.["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).map(
+      (t) => t.function?.name,
+    );
+    assert.deepEqual(toolNames, ["web_search", "web_fetch"]);
+    await host.close();
+  });
 });

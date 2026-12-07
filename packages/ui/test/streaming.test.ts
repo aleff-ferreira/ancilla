@@ -42,9 +42,9 @@ describe("streamRenderMode dynamic layout policy", () => {
 
   describe("streaming threshold configuration constants", () => {
     it("preserves established performance threshold invariants", () => {
-      assert.strictEqual(STREAM_WORD_LIMIT, 10_000, "word animation boundary");
-      assert.strictEqual(STREAM_SAMPLE_LIMIT, 30_000, "sampled snapshot boundary");
-      assert.strictEqual(STREAM_SAMPLE_MS, 500, "sampling throttle interval");
+      assert.strictEqual(STREAM_WORD_LIMIT, 2_500, "word animation boundary");
+      assert.strictEqual(STREAM_SAMPLE_LIMIT, 25_000, "sampled snapshot boundary");
+      assert.strictEqual(STREAM_SAMPLE_MS, 120, "sampling throttle interval");
       assert.ok(STREAM_WORD_LIMIT < STREAM_SAMPLE_LIMIT, "word threshold must be strictly below sample threshold");
     });
   });

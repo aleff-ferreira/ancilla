@@ -51,7 +51,7 @@ export interface CompanionRouteHost {
     remoteUrl?: string;
     tailscalePort?: number;
   }) => Promise<CompanionConnectivityView>;
-  fleet?: () => Promise<FleetSnapshot>;
+  fleet?: (force?: boolean) => Promise<FleetSnapshot>;
   syncFleet?: () => Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }>;
   sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
   sessionApprovals: () => SessionApprovalView[];
@@ -248,7 +248,8 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
     if (!host.fleet) {
       return { status: 503, body: { error: "Fleet discovery is unavailable." } };
     }
-    return { status: 200, body: await host.fleet() };
+    const force = req.query.get("refresh") === "1" || req.query.get("refresh") === "true";
+    return { status: 200, body: await host.fleet(force) };
   }
 
   // 5c. POST /api/companion/fleet/sync (admin only)

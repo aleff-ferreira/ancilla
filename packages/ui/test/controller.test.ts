@@ -6620,4 +6620,160 @@ describe("per-provider default chat models and scoped preferences", () => {
 
     stop();
   });
+
+  it("retries loadAssistantGlance on transient 503 failure while staying null on 404, and leaves Onboarding on providers-changed", async () => {
+    let attempts = 0;
+    const client = new MockAncillaRpcClient();
+    const origAssistant = client.assistant.bind(client);
+    client.assistant = async <T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> => {
+      if (method === "GET" && path === "") {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error("Booting") as Error & { status?: number };
+          err.status = 503;
+          throw err;
+        }
+        return {
+          available: true,
+          profile: {
+            enabled: true,
+            name: "Vesper",
+            character: {
+              avatar: { form: "optic", hue: 195, glow: 70, detail: 1, seed: 7 },
+              voice: { archetype: "dry", warmth: 1, humor: 4, directness: 3, curiosity: 1, formality: 2 },
+              callsUser: "Alex",
+              quirks: [],
+              presence: "tone",
+              showBond: true,
+              setupAt: 1,
+            },
+          },
+          tasks: { open: 0, needsYou: 0, running: 0 },
+        } as T;
+      }
+      return origAssistant(method, path, body);
+    };
+
+    const scheduled: Array<{ fn: () => void; delay: number }> = [];
+    const controller = new AncillaController(client, {
+      ...platform(),
+      schedule: (fn, delay) => {
+        scheduled.push({ fn, delay });
+        return scheduled.length;
+      },
+    });
+    const stop = controller.start();
+    await settleController();
+    assert.strictEqual(controller.store.get().assistantGlance, null);
+    assert.ok(scheduled.some((s) => s.delay === 1_000), "503 error schedules retry backoff");
+    const retryTask = scheduled.find((s) => s.delay === 1_000)!;
+    retryTask.fn();
+    await settleController();
+    assert.strictEqual(controller.store.get().assistantGlance?.name, "Vesper");
+    stop();
+
+    // 404 does not schedule retry
+    const client404 = new MockAncillaRpcClient();
+    client404.assistant = async () => {
+      const err = new Error("Not found") as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    };
+    const scheduled404: number[] = [];
+    const ctrl404 = new AncillaController(client404, {
+      ...platform(),
+      schedule: (_fn, delay) => {
+        scheduled404.push(delay);
+        return scheduled404.length;
+      },
+    });
+    const stop404 = ctrl404.start();
+    await settleController();
+    assert.strictEqual(ctrl404.store.get().assistantGlance, null);
+    assert.ok(!scheduled404.includes(1_000));
+    stop404();
+
+    // providers-changed exits Onboarding when Tailscale mesh provider arrives without Muse
+    const meshClient = new MockAncillaRpcClient();
+    (meshClient as AncillaClient).probeEnvironment = async () => ({
+      platform: "win32",
+      runtime: "native",
+      wslAvailable: false,
+      defaultDistro: null,
+      museFound: false,
+      musePath: null,
+      version: "0.37.1",
+      persistent: true,
+    });
+    let currentCatalog: import("../src/types.js").ProvidersCatalogView = {
+      providers: [],
+      accounts: [],
+      ambientKeyOverrides: {},
+      remoteDeployment: false,
+      license: "AGPL-3.0-only",
+      sourceOfferUrl: "https://github.com/aleff-ferreira/ancilla",
+    };
+    (meshClient as AncillaClient).listProviders = async () => currentCatalog;
+    const { controller: meshCtrl, stop: stopMesh } = await started(meshClient);
+    assert.strictEqual(meshCtrl.store.get().sessionsLoaded, false);
+    const meshProvider = {
+      id: "api",
+      displayName: "Direct API",
+      vendorName: "Direct API",
+      subscriptionSummary: "",
+      binaryName: null,
+      serveArgs: [],
+      loginArgs: null,
+      installDocsUrl: null,
+      usageDashboardUrl: null,
+      capabilities: {
+        transport: "http-api",
+        authKind: "none",
+        supportsResume: true,
+        supportsFork: false,
+        supportsCompact: false,
+        supportsSteer: false,
+        supportsReasoningEffort: false,
+        supportsApprovalModes: [],
+        supportsInteractiveQuestions: false,
+        supportsSkills: false,
+        supportsGoals: false,
+        supportsSubagents: false,
+        supportsOutputPaging: false,
+        supportsImageAttachments: false,
+        supportsNativeWebSearch: false,
+        quotaSupport: "none",
+      },
+      binary: { providerId: "api", available: true, runtime: "builtin", binaryPath: null, distro: null, version: null },
+      ambientKeyOverrides: [],
+      defaultAuth: { state: "ready", summary: "Tailscale", email: null, planTier: null, authMethod: "none" },
+      accounts: [
+        {
+          id: "api-mesh-ws",
+          providerId: "api",
+          name: "ws (RTX 4090)",
+          runtimeOverride: null,
+          binaryPath: null,
+          customArgs: [],
+          apiKind: "openai",
+          apiBaseUrl: "https://ws.tail1.ts.net:8787/api/mesh/v1",
+          hasApiKey: false,
+          stripAmbientKeys: true,
+          defaultModelId: "qwen4",
+          customModels: [],
+          createdAt: "2026-12-07T00:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+    } as unknown as import("../src/types.js").ProvidersCatalogView["providers"][number];
+    currentCatalog = {
+      ...currentCatalog,
+      providers: [meshProvider],
+    };
+    meshClient.handler?.({ type: "providers-changed" });
+    await settleController();
+    await settleController();
+    assert.strictEqual(meshCtrl.store.get().sessionsLoaded, true);
+    stopMesh();
+  });
 });

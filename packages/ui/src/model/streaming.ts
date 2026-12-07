@@ -8,13 +8,13 @@
  */
 
 /** Maximum document character length eligible for smooth per-word entry animations. */
-export const STREAM_WORD_LIMIT = 10_000;
+export const STREAM_WORD_LIMIT = 2_500;
 
 /** Length threshold above which rendering switches from plain layout to periodic sampled snapshots. */
-export const STREAM_SAMPLE_LIMIT = 30_000;
+export const STREAM_SAMPLE_LIMIT = 25_000;
 
 /** Sampling cadence in milliseconds applied to high-volume streaming outputs. */
-export const STREAM_SAMPLE_MS = 500;
+export const STREAM_SAMPLE_MS = 120;
 
 export type StreamRenderMode = "static" | "words" | "plain" | "sampled";
 
