@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.38.2
+
+### Fixed
+
+- **Seamless Windows NSIS upgrade from `<= 0.37.1` across publisher change (`AncillaOnGuiInit`).** Setting `bundle.publisher` to `AMAZONIA WORKS` in `0.38.0` moved the NSIS install-path registry key (`MANUPRODUCTKEY`) from `HKCU\Software\ancilla\Ancilla` to `HKCU\Software\AMAZONIA WORKS\Ancilla`, causing Tauri bundler's `PageLeaveReinstall` to pass an empty `_?=` directory to the existing `uninstall.exe` and fail with `NSIS Error: Error launching installer` / `Unable to uninstall!` when choosing **Uninstall before installing** (upstream Tauri issue #16716). `apps/desktop/src-tauri/nsis/hooks.nsh` now defines `MUI_CUSTOMFUNCTION_GUIINIT AncillaOnGuiInit` to migrate `HKCU\Software\AMAZONIA WORKS\Ancilla` from `HKCU\Software\ancilla\Ancilla`, `UninstallString`, or `InstallLocation` before `PageReinstall` runs.
+
 ## 0.38.1
 
 ### Fixed

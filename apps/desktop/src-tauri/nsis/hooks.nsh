@@ -3,6 +3,69 @@
 
 !include LogicLib.nsh
 
+!ifndef MUI_CUSTOMFUNCTION_GUIINIT
+  !define MUI_CUSTOMFUNCTION_GUIINIT AncillaOnGuiInit
+!endif
+
+Function AncillaOnGuiInit
+  Push $0
+  Push $1
+  Push $2
+
+  ; Tauri bundler <= 2.13.0 reads HKCU "Software\<publisher>\<product>" for `_?=<dir>`
+  ; in PageLeaveReinstall. Pre-0.38.0 installs used publisher "ancilla" while 0.38.0 and newer
+  ; use "AMAZONIA WORKS", so seed the new key before PageReinstall runs.
+  ReadRegStr $0 HKCU "Software\AMAZONIA WORKS\Ancilla" ""
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\ancilla\Ancilla" ""
+
+    ${If} $0 == ""
+      ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ancilla" "UninstallString"
+      ${If} $1 != ""
+        StrCpy $2 $1 1
+        ${If} $2 == "$\""
+          StrCpy $1 $1 "" 1
+        ${EndIf}
+        StrCpy $2 $1 1 -1
+        ${If} $2 == "$\""
+          StrCpy $1 $1 -1
+        ${EndIf}
+        ${GetParent} "$1" $0
+      ${EndIf}
+    ${EndIf}
+
+    ${If} $0 == ""
+      ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ancilla" "InstallLocation"
+      ${If} $1 != ""
+        StrCpy $2 $1 1
+        ${If} $2 == "$\""
+          StrCpy $1 $1 "" 1
+        ${EndIf}
+        StrCpy $2 $1 1 -1
+        ${If} $2 == "$\""
+          StrCpy $1 $1 -1
+        ${EndIf}
+        StrCpy $2 $1 1 -1
+        ${If} $2 == "\"
+          StrCpy $1 $1 -1
+        ${EndIf}
+        StrCpy $0 $1
+      ${EndIf}
+    ${EndIf}
+
+    ${If} $0 != ""
+      WriteRegStr HKCU "Software\AMAZONIA WORKS\Ancilla" "" "$0"
+      ${If} $INSTDIR == "$LOCALAPPDATA\Ancilla"
+        StrCpy $INSTDIR "$0"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 !macro AncillaRemoveLegacyTask NAME
   ReadRegStr $1 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\${NAME}" "Id"
   ${If} $1 != ""

@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.38.1:** Fixes the Windows NSIS installer upgrade and uninstall flow (`LogicLib.nsh` hooks) and adds full SignPath Foundation Authenticode signing readiness and public Code Signing Policy alongside all `0.38.0` Tailscale mesh, UI, and installer refinements. [Release notes](docs/CHANGELOG.md#0381).
+> **New in 0.38.2:** Fixes the Windows NSIS **Uninstall before installing** error (`NSIS Error: Error launching installer` / `Unable to uninstall!`) when upgrading from `<= 0.37.1` by migrating the legacy `ancilla` publisher registry key to `AMAZONIA WORKS` before uninstall runs, alongside `LogicLib.nsh` hooks, SignPath Foundation signing readiness, and `0.38.0`'s Tailscale mesh and forest-emerald UI refinements. [Release notes](docs/CHANGELOG.md#0382).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

@@ -45,6 +45,18 @@ describe("Windows NSIS installer hygiene and visual assets", () => {
     assert.match(hooks, /retain-frontend-assets\.cjs/);
   });
 
+  test("hooks.nsh seeds the AMAZONIA WORKS publisher key from legacy installs before PageReinstall", () => {
+    const hooks = readFileSync(hooksPath, "utf8");
+    assert.match(hooks, /!define MUI_CUSTOMFUNCTION_GUIINIT AncillaOnGuiInit/);
+    assert.match(hooks, /Function AncillaOnGuiInit/);
+    assert.match(hooks, /ReadRegStr \$0 HKCU "Software\\AMAZONIA WORKS\\Ancilla" ""/);
+    assert.match(hooks, /ReadRegStr \$0 HKCU "Software\\ancilla\\Ancilla" ""/);
+    assert.match(hooks, /Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ancilla" "UninstallString"/);
+    assert.match(hooks, /\$\{GetParent\}/);
+    assert.match(hooks, /Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ancilla" "InstallLocation"/);
+    assert.match(hooks, /WriteRegStr HKCU "Software\\AMAZONIA WORKS\\Ancilla" "" "\$0"/);
+  });
+
   test("CODE_SIGNING_POLICY.md publishes SignPath Foundation policy and required attribution", () => {
     const policy = readFileSync(join(root, "docs/CODE_SIGNING_POLICY.md"), "utf8");
     assert.match(policy, /SignPath\.io/);
