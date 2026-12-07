@@ -17,6 +17,7 @@ import type {
   ApprovalMode,
   AttachmentView,
   CloudRootEntry,
+  CompanionFleetSnapshot,
   DirectoryListing,
   EnvironmentStatus,
   EventHandler,
@@ -751,6 +752,10 @@ export class WebAncillaClient implements AncillaClient {
 
   public async discoverLocalProviders(): Promise<LocalProviderDiscoveryResult> {
     return callDaemon<LocalProviderDiscoveryResult>("GET", "/api/providers/discover");
+  }
+
+  public async syncCompanionFleet(): Promise<{ fleet: CompanionFleetSnapshot; syncedAccounts: string[] }> {
+    return callDaemon<{ fleet: CompanionFleetSnapshot; syncedAccounts: string[] }>("POST", "/api/companion/fleet/sync", {});
   }
 
   public async createProviderAccount(paramsMap: Record<string, unknown>): Promise<ProviderAccountView> {

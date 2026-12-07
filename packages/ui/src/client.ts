@@ -79,7 +79,7 @@ export interface DiscoveredHardwareSummary {
 
 export interface DiscoveredModelServer {
   id: string;
-  kind: "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
+  kind: "ancilla-mesh" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
   label: string;
   baseUrl: string;
   reachable: boolean;
@@ -219,6 +219,7 @@ export interface AncillaClient {
   setProjectDefaultAccount(projectCwd: string, chosenAccountId: string | null, chosenProviderId?: ProviderId): Promise<void>;
   listProviders?(forceRefresh?: boolean): Promise<ProvidersCatalogView>;
   discoverLocalProviders?(): Promise<LocalProviderDiscoveryResult>;
+  syncCompanionFleet?(): Promise<{ fleet: CompanionFleetSnapshot; syncedAccounts: string[] }>;
   createProviderAccount?(rawPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   updateProviderAccount?(targetId: string, deltaPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   deleteProviderAccount?(targetId: string): Promise<void>;

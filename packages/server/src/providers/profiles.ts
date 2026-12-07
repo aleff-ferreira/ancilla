@@ -11,6 +11,7 @@ import {
   type ProviderId,
 } from "@ancilla/daemon";
 import type { SecretStore } from "../connectors/secrets.js";
+import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
 
 function windowsToWslPath(p: string): string | null {
   try {
@@ -235,12 +236,12 @@ export class ProfileIsolator {
         };
       }
       const baseUrl = account.apiBaseUrl ?? "";
-      const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl);
+      const isLocal = isLocalOrTailscaleUrl(baseUrl);
       const hasKey = this.resolveApiKey(account) !== null;
       if (hasKey || isLocal) {
         return {
           state: "ready",
-          summary: isLocal && !hasKey ? "Local endpoint (no key required)" : "API key stored locally",
+          summary: isLocal && !hasKey ? "Local or tailnet endpoint (no key required)" : "API key stored locally",
           email: null,
           planTier: account.apiKind ?? "openai",
           authMethod: isLocal && !hasKey ? "local" : "api-key",

@@ -52,6 +52,7 @@ export interface CompanionRouteHost {
     tailscalePort?: number;
   }) => Promise<CompanionConnectivityView>;
   fleet?: () => Promise<FleetSnapshot>;
+  syncFleet?: () => Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }>;
   sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
   sessionApprovals: () => SessionApprovalView[];
   connectorApprovals?: () => WriteCard[];
@@ -248,6 +249,17 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
       return { status: 503, body: { error: "Fleet discovery is unavailable." } };
     }
     return { status: 200, body: await host.fleet() };
+  }
+
+  // 5c. POST /api/companion/fleet/sync (admin only)
+  if (method === "POST" && sub === "/fleet/sync") {
+    if (!host.isServerAuthorized) {
+      return forbidden("Only a desktop/admin session may sync remote tailnet model accounts.");
+    }
+    if (!host.syncFleet) {
+      return { status: 503, body: { error: "Fleet sync is unavailable." } };
+    }
+    return { status: 200, body: await host.syncFleet() };
   }
 
   // 6. POST /api/companion/connectivity/tunnel (admin only)

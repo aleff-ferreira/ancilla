@@ -144,7 +144,18 @@ import type { SessionApprovalView } from "./assistant/companionSync.js";
 import { AuthorizationHub, LaunchManager, type PlannedSpawn } from "./assistant/launcher.js";
 import { awaitsApproval } from "./assistant/tasks.js";
 import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
-import { discoverProvidersSnapshot, discoverTailnetFleet, type FleetSnapshot } from "./companion/fleet.js";
+import {
+  discoverProvidersSnapshot,
+  discoverTailnetFleet,
+  isLocalOrTailscaleUrl,
+  type FleetSnapshot,
+} from "./companion/fleet.js";
+import {
+  handleMeshRequest,
+  isMeshPath,
+  readMeshBackendConfig,
+  TailscaleIdentityVerifier,
+} from "./companion/mesh.js";
 import { handleCompanion, isCompanionPath, type CompanionAuthContext, type CompanionConnectivityView } from "./companion/routes.js";
 import { CompanionDeviceStore } from "./companion/store.js";
 import { CompanionTlsStore } from "./companion/tls.js";
@@ -199,7 +210,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.36.0";
+export const ANCILLA_VERSION = "0.37.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -997,6 +1008,8 @@ export class AncillaServer {
   private readonly hotspotStartup: HotspotStartupPreference;
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
+  private readonly tailscaleIdentity = new TailscaleIdentityVerifier();
+  private meshSyncTimer: NodeJS.Timeout | null = null;
   private cloudSyncManager: CloudSyncManager | null = null;
   private readonly trustedHosts: ReadonlySet<string>;
   private readonly enforceHost: boolean;
@@ -1858,7 +1871,7 @@ export class AncillaServer {
             apiKey: this.profilesFor().resolveApiKey(account),
             defaultModelId: account.defaultModelId,
             label: account.name || "API",
-            local: /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl),
+            local: isLocalOrTailscaleUrl(baseUrl),
           };
         },
         providerName: (rawProviderId, accountId) => {
@@ -2624,6 +2637,13 @@ export class AncillaServer {
         this.log(`companion tunnel failed to start: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    if (!this.closed && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
+      this.meshSyncTimer = setTimeout(() => {
+        this.meshSyncTimer = null;
+        void this.syncTailnetMeshProviders().catch(() => undefined);
+      }, 1500);
+      this.meshSyncTimer.unref?.();
+    }
     return { port: boundPort, host: this.options.host };
   }
 
@@ -2745,10 +2765,84 @@ export class AncillaServer {
     const listenAddr = this.server.address();
     const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     const tunnel = this.companionTunnel.snapshot();
+    const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
     return discoverTailnetFleet({
       localPort,
       ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+      backendApiKeys,
     });
+  }
+
+  private async syncTailnetMeshProviders(
+    precomputedFleet?: FleetSnapshot,
+  ): Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }> {
+    const fleet = precomputedFleet ?? (await this.companionFleet());
+    if (this.options.cloudMode) {
+      return { fleet, syncedAccounts: [] };
+    }
+    const syncedAccounts: string[] = [];
+    let changed = false;
+
+    for (const machine of fleet.machines) {
+      if (machine.isSelf || !machine.online) continue;
+      const candidate =
+        machine.modelServers.find((srv) => srv.kind === "ancilla-mesh" && srv.reachable && srv.models.length > 0) ??
+        machine.modelServers.find((srv) => srv.reachable && !srv.requiresAuth && srv.models.length > 0);
+      if (!candidate) continue;
+
+      const slug =
+        machine.hostname
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || machine.id.slice(0, 12);
+      const id = `api-mesh-${slug}`;
+      const gpus = machine.hardware?.gpus ?? [];
+      let label = machine.hostname;
+      if (gpus.length > 0) {
+        const firstGpu = gpus[0]!.name.replace(/^NVIDIA GeForce /i, "");
+        label = gpus.length > 1 ? `${machine.hostname} (${gpus.length}× ${firstGpu})` : `${machine.hostname} (${firstGpu})`;
+      }
+      const apiBaseUrl = candidate.baseUrl.replace(/\/+$/, "");
+      const defaultModelId = candidate.activeModel ?? candidate.models[0] ?? null;
+      const customModels = candidate.models.filter((model) => model !== defaultModelId);
+
+      const existing = this.store.getProviderAccount(id);
+      const sameModels =
+        existing !== null &&
+        existing.customModels.length === customModels.length &&
+        existing.customModels.every((m, idx) => m === customModels[idx]);
+      const upToDate =
+        existing !== null &&
+        existing.providerId === "api" &&
+        existing.name === label &&
+        existing.apiKind === "openai" &&
+        existing.apiBaseUrl === apiBaseUrl &&
+        existing.defaultModelId === defaultModelId &&
+        sameModels;
+
+      if (!upToDate) {
+        this.store.upsertProviderAccount({
+          id,
+          providerId: "api",
+          name: label,
+          apiKind: "openai",
+          apiBaseUrl,
+          defaultModelId,
+          customModels,
+        });
+        if (existing) {
+          await this.closeProviderAccountHosts("api", id, "Tailnet machine models updated.").catch(() => undefined);
+        }
+        changed = true;
+      }
+      syncedAccounts.push(id);
+    }
+
+    if (changed) {
+      this.emit("ancilla", { type: "providers-changed" });
+    }
+    return { fleet, syncedAccounts };
   }
 
   private async controlCompanionTunnel(opts: {
@@ -2903,6 +2997,10 @@ export class AncillaServer {
     if (this.settleTimer !== null) {
       clearInterval(this.settleTimer);
       this.settleTimer = null;
+    }
+    if (this.meshSyncTimer !== null) {
+      clearTimeout(this.meshSyncTimer);
+      this.meshSyncTimer = null;
     }
     this.titleQueue.length = 0;
     // Research jobs go first: their workers still need the hosts to take the interrupts. A server refused by the
@@ -3490,10 +3588,15 @@ export class AncillaServer {
       httpMethod === "GET" &&
       routePath === "/api/health";
     const isLoginPost = httpMethod === "POST" && routePath === "/api/auth" && (!isRemote || this.options.token !== null);
+    const meshAuthorized =
+      isMeshPath(routePath) &&
+      !this.options.cloudMode &&
+      (await this.tailscaleIdentity.verifyRequest(incomingReq)).ok;
     if (
       !isLoginPost &&
       !isPairComplete &&
       !isPublicHealth &&
+      !meshAuthorized &&
       !this.authorized(incomingReq, opts) &&
       !(isMcpPost && this.mcpAuthorized(incomingReq))
     ) {
@@ -5177,6 +5280,7 @@ export class AncillaServer {
           connectivity: () => this.companionConnectivity(),
           controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
           fleet: () => this.companionFleet(),
+          syncFleet: () => this.syncTailnetMeshProviders(),
           sessionSummary: (session, cwd) => this.summary(session, cwd),
           sessionApprovals: () => this.listSessionApprovalDetails(),
           connectorApprovals: () => this.connectorState?.registry.gate.heldCards() ?? [],
@@ -5192,6 +5296,21 @@ export class AncillaServer {
         this.json(res, reply.status, reply.body);
         return true;
       }
+    }
+    if (isMeshPath(path)) {
+      if (this.options.cloudMode) {
+        throw new HttpError(403, "Mesh endpoints are disabled in cloud mode.");
+      }
+      const listenAddr = this.server.address();
+      const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+      const tunnel = this.companionTunnel.snapshot();
+      return handleMeshRequest(req, res, path, {
+        version: ANCILLA_VERSION,
+        localPort,
+        ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+        backendConfig: () => readMeshBackendConfig(this.options.dataDir),
+        verifier: this.tailscaleIdentity,
+      });
     }
     if (path === "/api/research" || path.startsWith("/api/research/") || path === "/api/research-settings") {
       if (await this.routeResearch(method, path, url, req, res)) {
@@ -5313,18 +5432,24 @@ export class AncillaServer {
       const listenAddr = this.server.address();
       const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
       const tunnel = this.companionTunnel.snapshot();
+      const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
       this.json(
         res,
         200,
         await discoverProvidersSnapshot({
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+          backendApiKeys,
         }),
       );
       return true;
     }
     if (method === "GET" && path === "/api/providers") {
-      const refresh = url.searchParams.get("refresh") === "true";
+      const refreshRaw = url.searchParams.get("refresh");
+      const refresh = refreshRaw === "true" || refreshRaw === "1";
+      if (refresh && !this.options.cloudMode && this.options.dataDir !== ":memory:") {
+        await this.syncTailnetMeshProviders().catch(() => undefined);
+      }
       this.json(res, 200, await this.listProvidersView(refresh));
       return true;
     }
@@ -11653,7 +11778,7 @@ export class AncillaServer {
     if (account?.providerId !== "api") return null;
     const apiKey = this.profilesFor().resolveApiKey(account);
     const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
-    const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl);
+    const local = isLocalOrTailscaleUrl(baseUrl);
     if (!apiKey && !local) return null;
     const model = modelOverride ?? session.modelId ?? account.defaultModelId ?? "gpt-5.3-codex";
     const kind = account.apiKind ?? "openai";

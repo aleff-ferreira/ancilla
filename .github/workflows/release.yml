@@ -35,8 +35,8 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.36.0**
-    Discover online machines on the same Tailscale account with live GPU VRAM stats, connect a remote workstation's models in one click, provision port-safe Tailscale Serve tunnels without colliding with existing HTTPS services, and auto-detect local or tailnet Unsloth Studio, Ollama, LM Studio, and vLLM servers.
+    **New in 0.37.0**
+    Automatic zero-config Tailscale model mesh lets any online desktop or phone signed into the same Tailscale account list and run models on your workstation GPUs over `/api/mesh/v1` without copying API keys, configuring URLs manually, or typing model IDs, alongside live GPU stats and one-click switching under Settings -> Providers.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

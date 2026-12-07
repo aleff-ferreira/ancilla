@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.0
+
+### New
+
+- **Zero-config Tailscale model mesh.** Ancilla now exposes `/api/mesh/info` and an OpenAI-compatible streaming proxy at `/api/mesh/v1/*` (`packages/server/src/companion/mesh.ts`) authenticated fail-closed to machines signed into the same Tailscale user account (`Tailscale-User-Login` + `X-Forwarded-For` peer IP matching the same `UserID`, plus paired Android companion devices). Local backend credentials from `mesh-backends.json` are injected strictly server-side so remote clients never need to copy or paste Unsloth Studio API keys.
+- **Automatic account machine sync and keyless Tailscale endpoints.** `AncillaServer` automatically registers and refreshes reachable same-account Tailscale machines (`api-mesh-*`, `POST /api/companion/fleet/sync`), recognizes `*.ts.net` and `100.64.0.0/10` addresses across provider auth probes and API chat/title hosts (`isLocalOrTailscaleUrl`), and adds a **Connected machines (Tailscale)** section in **Settings → Providers** with live remote GPU specs, model lists, and one-click thread activation.
+
 ## 0.36.0
 
 ### New

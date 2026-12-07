@@ -56,6 +56,7 @@ export function validateCloudStartup(input: CloudStartupValidationInput): string
 }
 
 const COMPANION_PREFIX = "/api/companion";
+const MESH_PREFIX = "/api/mesh";
 const TASK_APPROVAL_PATH = /^\/api\/assistant\/tasks\/[A-Za-z0-9_-]{1,80}\/(?:approve|cancel)$/;
 const CONNECTOR_QUESTION_PATH = /^\/api\/assistant\/connectors\/question\/[A-Za-z0-9_-]{1,64}$/;
 const CONNECTOR_PROPOSAL_PATH = /^\/api\/assistant\/connectors\/proposals(?:\/[A-Za-z0-9_-]{1,64})?$/;
@@ -73,6 +74,17 @@ export function isDeviceTokenPathAllowed(method: string, path: string): boolean 
   if (path === "/api/events" && m === "GET") return true;
   if (path === "/api/voice/ws" && m === "GET") return true;
   if (path === COMPANION_PREFIX || path.startsWith(`${COMPANION_PREFIX}/`)) return true;
+  if (path === `${MESH_PREFIX}/info` && m === "GET") return true;
+  if (path === `${MESH_PREFIX}/v1/models` && m === "GET") return true;
+  if (
+    m === "POST" &&
+    (path === `${MESH_PREFIX}/v1/chat/completions` ||
+      path === `${MESH_PREFIX}/v1/responses` ||
+      path === `${MESH_PREFIX}/v1/completions` ||
+      path === `${MESH_PREFIX}/v1/embeddings`)
+  ) {
+    return true;
+  }
   if (path === "/api/approvals/decide" && m === "POST") return true;
   if (m === "POST" && TASK_APPROVAL_PATH.test(path)) return true;
   if ((m === "GET" || m === "POST") && CONNECTOR_QUESTION_PATH.test(path)) return true;

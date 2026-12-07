@@ -1,6 +1,10 @@
 import { useEffect, useId, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
-import type { LocalProviderDiscoveryResult } from "../../client.js";
+import type {
+  CompanionFleetSnapshot,
+  DiscoveredFleetMachine,
+  LocalProviderDiscoveryResult,
+} from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
 import { projectForCwd } from "../../model/status.js";
 import type { AccountView, ApiProviderKind, ProviderAccountView, ProviderAuthStatus, ProviderId, ProviderView } from "../../types.js";
@@ -858,9 +862,21 @@ export function ProvidersSettings() {
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [editingApi, setEditingApi] = useState<ProviderAccountView | null>(null);
   const [acpModalOpen, setAcpModalOpen] = useState(false);
+  const [fleet, setFleet] = useState<CompanionFleetSnapshot | null>(null);
+  const [syncingFleet, setSyncingFleet] = useState(false);
+  const [fleetStatus, setFleetStatus] = useState<string | null>(null);
 
   useEffect(() => {
     void controller.loadProviders?.();
+  }, [controller]);
+
+  useEffect(() => {
+    let active = true;
+    controller.client?.companion?.<CompanionFleetSnapshot>("GET", "/fleet").then(
+      (snap) => { if (active) setFleet(snap); },
+      () => {},
+    );
+    return () => { active = false; };
   }, [controller]);
 
   if (providers === null) {
@@ -873,6 +889,93 @@ export function ProvidersSettings() {
   const apiProvider = providers.find((p) => p.id === "api");
   const customAcpProviders = providers.filter((p) => p.id.startsWith("acp:") || p.id === "acp-custom");
   const ambientVars = [...new Set(Object.values(ambientKeyOverrides).flat())];
+
+  async function syncMachines() {
+    if (syncingFleet) return;
+    setSyncingFleet(true);
+    setFleetStatus(null);
+    try {
+      if (controller.client?.syncCompanionFleet) {
+        const res = await controller.client.syncCompanionFleet();
+        setFleet(res.fleet);
+        await controller.loadProviders?.(true);
+        setFleetStatus(
+          res.syncedAccounts.length > 0
+            ? `Synced ${res.syncedAccounts.length} remote machine${res.syncedAccounts.length === 1 ? "" : "s"}.`
+            : "Machines refreshed.",
+        );
+      } else if (controller.client?.companion) {
+        const snap = await controller.client.companion<CompanionFleetSnapshot>("GET", "/fleet");
+        setFleet(snap);
+        await controller.loadProviders?.(true);
+      }
+    } catch (err) {
+      setFleetStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingFleet(false);
+    }
+  }
+
+  async function shareLocalMachine() {
+    if (!controller.client?.companion || syncingFleet) return;
+    setSyncingFleet(true);
+    setFleetStatus(null);
+    try {
+      await controller.client.companion("POST", "/connectivity/tunnel", { action: "start", mode: "tailscale" });
+      const snap = await controller.client.companion<CompanionFleetSnapshot>("GET", "/fleet");
+      setFleet(snap);
+      setFleetStatus("This machine is now shared over your private Tailscale network.");
+    } catch (err) {
+      setFleetStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingFleet(false);
+    }
+  }
+
+  async function useMachineForThreads(machine: DiscoveredFleetMachine) {
+    const srv =
+      machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable) ??
+      machine.modelServers.find((s) => s.reachable);
+    if (!srv || syncingFleet) return;
+    setSyncingFleet(true);
+    setFleetStatus(null);
+    try {
+      const slug =
+        machine.hostname
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || "machine";
+      const isMesh = srv.kind === "ancilla-mesh";
+      const id = isMesh ? `api-mesh-${slug}` : `api-tailnet-${slug}-${srv.kind}`.slice(0, 56);
+      const gpus = machine.hardware?.gpus ?? [];
+      let label = isMesh ? machine.hostname : `${machine.hostname} · ${srv.label.replace(/\s*\(local\)$/i, "")}`;
+      if (isMesh && gpus.length > 0) {
+        const gpuName = gpus[0]!.name.replace(/^NVIDIA GeForce /i, "");
+        label = gpus.length > 1 ? `${machine.hostname} (${gpus.length}× ${gpuName})` : `${machine.hostname} (${gpuName})`;
+      }
+      const defaultModelId = srv.activeModel ?? srv.models[0] ?? "qwen4";
+      const customModels = srv.models.filter((m) => m !== defaultModelId);
+      const saved = await controller.saveProviderAccount(null, {
+        id,
+        upsert: true,
+        providerId: "api",
+        name: label,
+        apiKind: "openai",
+        apiBaseUrl: srv.baseUrl,
+        defaultModelId,
+        customModels,
+      });
+      if (saved) {
+        await controller.setThreadProvider("api", saved.id);
+        setFleetStatus(`New threads now use ${saved.name} (${defaultModelId}).`);
+      }
+    } catch (err) {
+      setFleetStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingFleet(false);
+    }
+  }
 
   return (
     <>
@@ -982,6 +1085,79 @@ export function ProvidersSettings() {
           );
         })}
       </Section>
+
+      {controller.client?.companion ? (
+        <Section title="Connected machines (Tailscale)">
+          <Row
+            label="Use models from your other online machines"
+            description={
+              fleet?.tailscaleConnected
+                ? `Signed in on Tailscale as ${fleet.accountLogin ?? fleet.accountName ?? "connected"}${fleet.tailnet ? ` · ${fleet.tailnet}` : ""}. Online machines running Ancilla share their GPU models automatically with no API key required.`
+                : "Sign in to Tailscale on this device and your workstation to share GPU models automatically across all your machines."
+            }
+          >
+            <Button size="sm" variant="secondary" loading={syncingFleet} onClick={() => void syncMachines()}>
+              <ArrowsClockwiseIcon size={13} /> Sync machines
+            </Button>
+          </Row>
+          {(fleet?.machines ?? []).map((machine) => {
+            const meshServer = machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable);
+            const primaryServer = meshServer ?? machine.modelServers.find((s) => s.reachable);
+            const gpus = machine.hardware?.gpus ?? [];
+            return (
+              <Row
+                key={machine.id}
+                label={
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-block h-2 w-2 rounded-full ${machine.online ? "bg-emerald-500" : "bg-muted"}`}
+                      aria-hidden="true"
+                    />
+                    <span>{machine.hostname}</span>
+                    <StatusPill tone={machine.online ? "ok" : "neutral"}>
+                      {machine.online ? "Online" : "Offline"}
+                    </StatusPill>
+                    {machine.isSelf ? <StatusPill tone="neutral">This machine</StatusPill> : null}
+                    {meshServer ? <StatusPill tone="ok">Auto-connected · No key needed</StatusPill> : null}
+                  </span>
+                }
+                description={[
+                  [machine.os, machine.tailscaleIp].filter(Boolean).join(" · "),
+                  gpus.length > 0
+                    ? gpus.map((g) => `${g.name} (${(g.memoryTotalMiB / 1024).toFixed(0)} GiB)`).join(" + ")
+                    : null,
+                  primaryServer && primaryServer.models.length > 0
+                    ? `Models: ${primaryServer.models.slice(0, 5).join(", ")}${primaryServer.models.length > 5 ? "…" : ""}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {machine.isSelf && !machine.ancillaUrl ? (
+                    <Button size="sm" variant="secondary" disabled={syncingFleet} onClick={() => void shareLocalMachine()}>
+                      Share this machine
+                    </Button>
+                  ) : null}
+                  {!machine.isSelf && primaryServer ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={syncingFleet}
+                      onClick={() => void useMachineForThreads(machine)}
+                    >
+                      <CheckCircleIcon size={13} /> Use for new threads
+                    </Button>
+                  ) : null}
+                </div>
+              </Row>
+            );
+          })}
+          {fleetStatus ? (
+            <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{fleetStatus}</div>
+          ) : null}
+        </Section>
+      ) : null}
 
       <Section title="Direct API & local models">
         <Row

@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.36.0:** Discover online machines on your Tailscale account with live GPU VRAM stats, configure port-safe Tailscale Serve tunnels, and auto-detect local or remote Unsloth Studio, Ollama, LM Studio, and vLLM servers in Settings. [Release notes](docs/CHANGELOG.md#0360).
+> **New in 0.37.0:** Automatic zero-config Tailscale model mesh shares GPUs and models across all online machines signed into the same Tailscale account without manual API keys or URL setup, with live GPU telemetry and one-click thread switching in **Settings → Providers**. [Release notes](docs/CHANGELOG.md#0370).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

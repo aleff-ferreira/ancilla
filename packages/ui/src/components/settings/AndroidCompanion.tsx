@@ -137,19 +137,22 @@ function CompanionControls() {
     setError("");
     setFleetNotice("");
     try {
-      const slug = `${machine.hostname}-${server.kind}`
+      const slug = `${machine.hostname}`
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-|-$/g, "")
         .slice(0, 40) || "remote";
-      const accountId = `api-tailnet-${slug}`;
+      const isMesh = server.kind === "ancilla-mesh";
+      const accountId = isMesh
+        ? `api-mesh-${slug}`
+        : `api-tailnet-${slug}-${server.kind}`.slice(0, 56);
       const defaultModelId = server.activeModel ?? server.models[0] ?? (server.kind === "unsloth" ? "qwen4" : "local-model");
       const customModels = server.models.filter((model) => model !== defaultModelId);
       const saved = await controller.saveProviderAccount(null, {
         id: accountId,
         upsert: true,
         providerId: "api",
-        name: `${machine.hostname} · ${server.label.replace(/\s*\(local\)$/i, "")}`,
+        name: isMesh ? machine.hostname : `${machine.hostname} · ${server.label.replace(/\s*\(local\)$/i, "")}`,
         apiKind: "openai",
         apiBaseUrl: server.baseUrl,
         defaultModelId,
@@ -314,7 +317,9 @@ function CompanionControls() {
                         disabled={busy}
                         onClick={() => void connectMachineServer(machine, server)}
                       >
-                        Use {machine.isSelf ? "local" : machine.hostname} {server.kind === "unsloth" ? "Unsloth Studio" : server.label}
+                        {server.kind === "ancilla-mesh"
+                          ? `Use ${machine.hostname} models (keyless)`
+                          : `Use ${machine.isSelf ? "local" : machine.hostname} ${server.kind === "unsloth" ? "Unsloth Studio" : server.label}`}
                       </Button>
                     ))}
                     {machine.ancillaUrl ? (

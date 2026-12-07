@@ -20,6 +20,7 @@ import {
   type SessionJournal,
 } from "@ancilla/daemon";
 import { isProtectedProjectPath } from "../assistant/brain-step.js";
+import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
 import { FileError, listFolder, readProjectFile, searchProjectFiles, writeProjectFile } from "../files.js";
 import {
   AnthropicProvider,
@@ -373,7 +374,7 @@ export class ApiAgentHost implements AgentHost {
     }
     const apiKey = this.config.resolveApiKey();
     const baseUrl = this.config.baseUrl;
-    const local = this.config.local ?? /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl);
+    const local = this.config.local ?? isLocalOrTailscaleUrl(baseUrl);
 
     if (this.config.apiKind === "anthropic") {
       const inner = new AnthropicProvider({
@@ -569,7 +570,7 @@ export class ApiAgentHost implements AgentHost {
     }
     const apiKey = this.config.resolveApiKey();
     const baseUrl = this.config.baseUrl.replace(/\/+$/, "");
-    const local = this.config.local ?? /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(baseUrl);
+    const local = this.config.local ?? isLocalOrTailscaleUrl(baseUrl);
     if (!apiKey && !local) {
       return null;
     }
