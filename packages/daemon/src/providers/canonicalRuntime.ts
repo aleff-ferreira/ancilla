@@ -111,6 +111,14 @@ function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+export function computeContextPressure(usedTokens: number, windowTokens: number): "normal" | "warning" | "blocked" {
+  if (!Number.isFinite(windowTokens) || windowTokens <= 0) return "normal";
+  const ratio = Math.max(0, usedTokens) / windowTokens;
+  if (ratio >= 0.95) return "blocked";
+  if (ratio >= 0.78) return "warning";
+  return "normal";
+}
+
 /**
  * Shared MSP-compatible `CommandConnection` implementation for non-Muse providers
  * (ACP, Codex App-Server, Claude stream-json, and built-in Direct API/Local).
@@ -911,6 +919,92 @@ export class CanonicalSessionRuntime implements CommandConnection {
     });
   }
 
+  emitContextUsage(session: CanonicalSessionState, usedTokens: number, windowTokens?: number | null): void {
+    session.lastUsedTokens = Number.isFinite(usedTokens) ? Math.max(0, Math.round(usedTokens)) : session.lastUsedTokens;
+    if (typeof windowTokens === "number" && Number.isFinite(windowTokens) && windowTokens > 0) {
+      session.contextWindowTokens = Math.trunc(windowTokens);
+    }
+    if (session.contextWindowTokens) {
+      this.emitLive(session, "session/contextUsage", {
+        usedTokens: session.lastUsedTokens,
+        windowTokens: session.contextWindowTokens,
+        pressure: computeContextPressure(session.lastUsedTokens, session.contextWindowTokens),
+      });
+    }
+  }
+
+  startCompaction(
+    session: CanonicalSessionState,
+    options: {
+      itemId?: string;
+      turnId?: string | null;
+      trigger: "auto" | "manual";
+      tokensBefore?: number;
+    },
+  ): string {
+    const itemId = options.itemId ?? randomUUID();
+    this.upsertItem(
+      session,
+      {
+        itemId,
+        ...(options.turnId ? { turnId: options.turnId } : {}),
+        kind: "compaction",
+        status: "inProgress",
+        revision: 1,
+        trigger: options.trigger,
+        ...(typeof options.tokensBefore === "number" ? { tokensBefore: options.tokensBefore } : {}),
+        recordedAt: new Date().toISOString(),
+      },
+      false,
+    );
+    return itemId;
+  }
+
+  completeCompaction(
+    session: CanonicalSessionState,
+    itemId: string,
+    outcome: {
+      turnId?: string | null;
+      trigger: "auto" | "manual";
+      outcome: "compacted" | "noop" | "failed";
+      tokensBefore?: number;
+      tokensAfter?: number;
+      summaryText?: string;
+      reason?: string;
+    },
+  ): void {
+    const existing = session.items.get(itemId);
+    const tokensBefore =
+      typeof outcome.tokensBefore === "number"
+        ? outcome.tokensBefore
+        : typeof existing?.["tokensBefore"] === "number"
+          ? (existing["tokensBefore"] as number)
+          : undefined;
+    const turnId = outcome.turnId ?? (typeof existing?.["turnId"] === "string" ? existing["turnId"] : undefined);
+    this.upsertItem(
+      session,
+      {
+        ...(existing ?? {}),
+        itemId,
+        ...(turnId ? { turnId } : {}),
+        kind: "compaction",
+        status: "completed",
+        revision: Number(existing?.["revision"] ?? 1) + 1,
+        trigger: outcome.trigger,
+        outcome: outcome.outcome,
+        ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+        ...(typeof outcome.tokensAfter === "number" ? { tokensAfter: outcome.tokensAfter } : {}),
+        ...(outcome.summaryText ? { text: outcome.summaryText } : {}),
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
+        recordedAt: (existing?.["recordedAt"] as string | undefined) ?? new Date().toISOString(),
+      },
+      true,
+    );
+    if (outcome.outcome === "compacted" && typeof outcome.tokensAfter === "number") {
+      this.emitContextUsage(session, outcome.tokensAfter);
+    }
+  }
+
   recordTokenUsage(
     session: CanonicalSessionState,
     turnId: string,
@@ -940,6 +1034,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
       modelId: usage.modelId ?? session.modelId,
       promptTokens,
       totalTokens: promptTokens + outTokens,
+      ...(session.contextWindowTokens ? { contextWindowTokens: session.contextWindowTokens } : {}),
       durationMs: usage.durationMs ?? null,
       usage: {
         inputTokens: usage.inputTokens,
@@ -957,12 +1052,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
     });
 
     if (session.contextWindowTokens) {
-      const ratio = session.lastUsedTokens / session.contextWindowTokens;
-      this.emitLive(session, "session/contextUsage", {
-        usedTokens: session.lastUsedTokens,
-        windowTokens: session.contextWindowTokens,
-        pressure: ratio >= 0.85 ? "high" : ratio >= 0.65 ? "elevated" : "normal",
-      });
+      this.emitContextUsage(session, session.lastUsedTokens);
     }
   }
 
@@ -1275,6 +1365,15 @@ export class CanonicalSessionRuntime implements CommandConnection {
         const itemId = item ? str(item["itemId"]) : null;
         if (item && itemId) {
           session.items.set(itemId, item);
+          if (
+            ev.method === "item/completed" &&
+            item["kind"] === "compaction" &&
+            item["outcome"] === "compacted" &&
+            typeof item["tokensAfter"] === "number" &&
+            Number.isFinite(item["tokensAfter"])
+          ) {
+            session.lastUsedTokens = item["tokensAfter"];
+          }
         }
       } else if (ev.method === "turn/completed") {
         session.turnCount += 1;
@@ -1283,6 +1382,12 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (cum) {
           session.cumulativePromptTokens = Number(cum["promptTokens"] ?? session.cumulativePromptTokens);
           session.cumulativeOutputTokens = Number(cum["outputTokens"] ?? session.cumulativeOutputTokens);
+        }
+        if (typeof ev.params["totalTokens"] === "number" && Number.isFinite(ev.params["totalTokens"])) {
+          session.lastUsedTokens = ev.params["totalTokens"];
+        }
+        if (typeof ev.params["contextWindowTokens"] === "number" && Number.isFinite(ev.params["contextWindowTokens"])) {
+          session.contextWindowTokens = ev.params["contextWindowTokens"];
         }
       }
     }
@@ -1308,7 +1413,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
         ? {
             usedTokens: session.lastUsedTokens,
             windowTokens: session.contextWindowTokens,
-            pressure: "normal",
+            pressure: computeContextPressure(session.lastUsedTokens, session.contextWindowTokens),
           }
         : null,
       tokenUsage: {

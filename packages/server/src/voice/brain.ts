@@ -39,13 +39,13 @@ export type BrainEvent =
   | { type: "text"; delta: string }
   | { type: "thought"; delta: string }
   | { type: "tool"; call: ToolCall }
-  | { type: "usage"; inputTokens: number; outputTokens: number }
+  | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number }
   | { type: "timing"; promptMs?: number; queueMs?: number; wakeMs?: number }
   | { type: "done"; reason: "stop" | "tool" | "length" }
   /** Something the person should be told that does not stop the answer: shown on the call, the answer goes on. */
   | { type: "notice"; text: string }
-  /** `code` says why, when the caller can do something about it: "tools-unsupported" is a server that turned the request down because it cannot take tools. */
-  | { type: "error"; message: string; retryable: boolean; code?: "tools-unsupported" };
+  /** `code` says why, when the caller can do something about it: "tools-unsupported" or "context-overflow". */
+  | { type: "error"; message: string; retryable: boolean; code?: "tools-unsupported" | "context-overflow" };
 
 export interface BrainRequest {
   messages: ChatMessage[];
@@ -106,15 +106,259 @@ export interface OpenAiOptions {
 const TOOLS_NOT_TAKEN = /does not support tools?|support tool|tools? (param|parameter)|unsupported[^.]{0,30}tools?|--jinja|tool[_ -]?choice|tool[_ -]?use|tool[_ -]?call|function[_ -]?call/i;
 const STREAM_OPTIONS_REFUSED = /stream[_ -]?options|include[_ -]?usage/i;
 const TEMPLATE_KWARGS_REFUSED = /chat[_ -]?template[_ -]?kwargs/i;
+const REASONING_EFFORT_REFUSED = /['"`]?reasoning[_ -]?effort['"`]?|unsupported\s+value:\s*['"`]?reasoning[_ -]?effort['"`]?|unknown\s+field[^.\n]{0,40}reasoning[_ -]?effort/i;
 const MAX_TOKENS_REFUSED = /max_completion_tokens|['"`]?max_tokens['"`]?\s+is\s+not\s+supported/i;
 const TEMPERATURE_REFUSED = /['"`]?temperature['"`]?\s+does\s+not\s+support|unsupported\s+value:\s*['"`]?temperature['"`]?|temperature[^.\n]{0,40}only[^.\n]{0,20}default/i;
 const RESPONSES_ONLY_REFUSED = /v1\/responses|only\s+supported\s+in\s+[^\n]*responses|not\s+supported\s+in\s+[^\n]*chat\/completions/i;
+export const CONTEXT_OVERFLOW_RE =
+  /exceeds?\s+the\s+(?:available\s+)?context\s+(?:size|length|window)|exceed_context_size|maximum\s+context\s+(?:length|window|tokens)|context[_\s-]length[_\s-]?exceeded|max_model_len|\bn_ctx\b|prompt\s+is\s+too\s+long|exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens|too\s+many\s+(?:input\s+)?tokens|input\s+tokens?[^.\n]{0,40}exceed|requested\s+\d[\d,]*\s+tokens\s+(?:in\s+the\s+messages|exceed)/i;
 const TOOL_REFUSAL_STATUS = new Set([400, 404, 422, 500, 501]);
+const OVERFLOW_STATUS = new Set([400, 413, 422]);
 const streamOptionsUnsupported = new Set<string>();
 const templateKwargsUnsupported = new Set<string>();
+const reasoningEffortUnsupported = new Set<string>();
 const maxTokensUnsupported = new Set<string>();
 const temperatureUnsupported = new Set<string>();
 const responsesOnlyModels = new Set<string>();
+
+export function parseContextLimitFromError(detail: string): number | null {
+  if (!detail) return null;
+  const patterns = [
+    /(?:available\s+)?context\s+(?:size|length|window)\s*(?:is|of|:|=|\()\s*(\d[\d,]*)\s*(?:tokens?)?/i,
+    /(?:n_ctx|max_model_len|context_length)\s*(?:is|of|:|=|\()\s*(\d[\d,]*)/i,
+    />\s*(\d[\d,]*)\s*(?:maximum|max|limit|tokens?\s+maximum)/i,
+    /maximum\s+(?:is|of|:)?\s*(\d[\d,]*)\s*tokens/i,
+  ];
+  for (const re of patterns) {
+    const match = re.exec(detail);
+    if (!match?.[1]) continue;
+    const n = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n >= 1024 && n <= 2_000_000) {
+      return Math.trunc(n);
+    }
+  }
+  return null;
+}
+
+function extractFirstBalancedObject(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function escapeRawControlCharsInStrings(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      inString = false;
+      continue;
+    }
+    if (ch === "\n") {
+      out += "\\n";
+    } else if (ch === "\r") {
+      out += "\\r";
+    } else if (ch === "\t") {
+      out += "\\t";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function tryParsePlainObject(candidate: string): Record<string, unknown> | null {
+  try {
+    let parsed: unknown = JSON.parse(candidate);
+    if (typeof parsed === "string") {
+      parsed = JSON.parse(parsed);
+    }
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* keep trying repairs */
+  }
+  return null;
+}
+
+/**
+ * Repairs near-valid JSON arguments commonly emitted by local open-weight models
+ * (double-encoded JSON strings, markdown code fences, trailing commas, unquoted JS keys,
+ * and literal newlines inside strings). Returns the original string intact when valid or unrecoverable.
+ */
+export function repairToolCallArguments(raw: string): {
+  json: string;
+  parsed: Record<string, unknown> | null;
+  repaired: boolean;
+} {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return { json: "{}", parsed: {}, repaired: false };
+  }
+  try {
+    const direct: unknown = JSON.parse(trimmed);
+    if (typeof direct === "object" && direct !== null && !Array.isArray(direct)) {
+      return { json: trimmed, parsed: direct as Record<string, unknown>, repaired: false };
+    }
+  } catch {
+    /* attempt structured repair below */
+  }
+
+  let base = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const extracted = extractFirstBalancedObject(base);
+  if (extracted) {
+    base = extracted;
+  }
+
+  const candidates = new Set<string>();
+  const pushVariant = (s: string): void => {
+    candidates.add(s);
+    candidates.add(s.replace(/,(\s*[}\]])/g, "$1"));
+  };
+
+  pushVariant(base);
+  const quotedKeys = base.replace(/([{,]\s*)([A-Za-z_][\w-]*)\s*:/g, '$1"$2":');
+  pushVariant(quotedKeys);
+  pushVariant(escapeRawControlCharsInStrings(base));
+  pushVariant(escapeRawControlCharsInStrings(quotedKeys));
+
+  for (const cand of candidates) {
+    const obj = tryParsePlainObject(cand);
+    if (obj) {
+      return { json: JSON.stringify(obj), parsed: obj, repaired: true };
+    }
+  }
+  return { json: raw, parsed: null, repaired: false };
+}
+
+function parseXmlParamValue(raw: string): unknown {
+  const stripped = raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+  const trimmed = stripped.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^(?:\{[\s\S]*\}|\[[\s\S]*\])$/.test(trimmed)) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      /* keep raw string when not valid JSON */
+    }
+  }
+  return stripped;
+}
+
+/**
+ * Extracts inline `<tool_call>` JSON or `<function=NAME><parameter=KEY>` blocks emitted into
+ * visible text by local open-weight models when structured `tool_calls` deltas are absent.
+ */
+export function extractInlineToolCalls(
+  text: string,
+  knownTools: ReadonlySet<string>,
+): { cleanedText: string; calls: ToolCall[] } {
+  if (!text.includes("<tool_call>")) {
+    return { cleanedText: text, calls: [] };
+  }
+  const calls: ToolCall[] = [];
+  let counter = 0;
+
+  const cleaned = text.replace(/<tool_call>([\s\S]*?)<\/tool_call>/gi, (fullMatch, innerRaw: string) => {
+    const inner = innerRaw.trim();
+    const fnMatch = /^<function=([A-Za-z_][\w.-]*)>([\s\S]*?)<\/function>$/i.exec(inner);
+    if (fnMatch) {
+      const name = fnMatch[1]!.trim();
+      if (!knownTools.has(name)) {
+        return fullMatch;
+      }
+      const argsObj: Record<string, unknown> = {};
+      const fnBody = fnMatch[2] ?? "";
+      for (const paramMatch of fnBody.matchAll(/<parameter=([A-Za-z_][\w.-]*)>([\s\S]*?)<\/parameter>/gi)) {
+        const key = paramMatch[1]!.trim();
+        argsObj[key] = parseXmlParamValue(paramMatch[2] ?? "");
+      }
+      calls.push({
+        id: `inline_${++counter}`,
+        name,
+        arguments: JSON.stringify(argsObj),
+      });
+      return "";
+    }
+
+    const repaired = repairToolCallArguments(inner);
+    if (repaired.parsed) {
+      const name = typeof repaired.parsed["name"] === "string" ? repaired.parsed["name"].trim() : "";
+      if (!name || !knownTools.has(name)) {
+        return fullMatch;
+      }
+      const rawArgs = repaired.parsed["arguments"] ?? repaired.parsed["parameters"] ?? {};
+      let argJson = "{}";
+      if (typeof rawArgs === "string") {
+        const checked = repairToolCallArguments(rawArgs);
+        argJson = checked.parsed ? JSON.stringify(checked.parsed) : checked.json;
+      } else if (typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)) {
+        argJson = JSON.stringify(rawArgs);
+      }
+      calls.push({
+        id: `inline_${++counter}`,
+        name,
+        arguments: argJson,
+      });
+      return "";
+    }
+    return fullMatch;
+  });
+
+  if (calls.length === 0) {
+    return { cleanedText: text, calls: [] };
+  }
+  return {
+    cleanedText: cleaned.replace(/\n{3,}/g, "\n\n").trim(),
+    calls,
+  };
+}
 
 function normalizeOpenAiBaseUrl(rawBase: string): string {
   const cleaned = rawBase
@@ -292,10 +536,12 @@ export class OpenAiCompatibleProvider implements BrainProvider {
 
     // A model of this computer that thinks first (Qwen3.5 does) is told not to: a voice that thinks for seconds is no voice. A server that does not know the field ignores it, and one that refuses it is not sent it again.
     let useKwargs = o.local === true && !templateKwargsUnsupported.has(base);
+    let useReasoningEffort =
+      o.local === true && typeof o.localReasoningEffort === "string" && o.localReasoningEffort.trim() !== "" && !reasoningEffortUnsupported.has(base);
     let usedStreamOptions = !streamOptionsUnsupported.has(base);
     let useMaxCompletionTokens = isOpenAiReasoningOrGpt5 || maxTokensUnsupported.has(initialModelKey);
     let omitTemperature =
-      (isOpenAiReasoningOrGpt5 && request.temperature === undefined && o.temperature === undefined) ||
+      ((o.local === true || isOpenAiReasoningOrGpt5) && request.temperature === undefined && o.temperature === undefined) ||
       temperatureUnsupported.has(initialModelKey);
 
     const send = async (): Promise<Response> => {
@@ -309,6 +555,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           : { enable_thinking: o.model === "ancilla-qwen38-nariq-25"
               ? !!o.localReasoningEffort && !["none", "minimal"].includes(o.localReasoningEffort)
               : o.enableThinking ?? false } } : {}),
+        ...(useReasoningEffort && o.localReasoningEffort ? { reasoning_effort: o.localReasoningEffort } : {}),
         ...(!omitTemperature ? { temperature: request.temperature ?? o.temperature ?? 0.7 } : {}),
       };
       if (request.maxTokens) {
@@ -371,20 +618,25 @@ export class OpenAiCompatibleProvider implements BrainProvider {
         return;
       }
 
-      if (attempt < 3 && response.status === 404 && !o.local && !/\/v\d+[a-z0-9-]*$/i.test(base)) {
+      if (attempt < 4 && response.status === 404 && !o.local && !/\/v\d+[a-z0-9-]*$/i.test(base)) {
         base = `${base}/v1`;
         continue;
       }
 
-      if (attempt < 3 && (response.status === 400 || response.status === 422)) {
+      if (attempt < 4 && (response.status === 400 || response.status === 422)) {
         const kwargsRefused = useKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
+        const effortRefused = useReasoningEffort && REASONING_EFFORT_REFUSED.test(detail);
         const optionsRefused = usedStreamOptions && STREAM_OPTIONS_REFUSED.test(detail);
         const maxTokensRefused = !useMaxCompletionTokens && Boolean(request.maxTokens) && MAX_TOKENS_REFUSED.test(detail);
         const tempRefused = !omitTemperature && TEMPERATURE_REFUSED.test(detail);
-        if (kwargsRefused || optionsRefused || maxTokensRefused || tempRefused) {
+        if (kwargsRefused || effortRefused || optionsRefused || maxTokensRefused || tempRefused) {
           if (kwargsRefused) {
             templateKwargsUnsupported.add(base);
             useKwargs = false;
+          }
+          if (effortRefused) {
+            reasoningEffortUnsupported.add(base);
+            useReasoningEffort = false;
           }
           if (optionsRefused) {
             streamOptionsUnsupported.add(base);
@@ -405,19 +657,30 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     }
 
     if (!response.ok || !response.body) {
-      const detail = (errorDetail ?? "").slice(0, 300);
-      const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
+      const detail = (errorDetail ?? "").slice(0, 400);
+      const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+      const toolsRefused =
+        !isOverflow &&
+        request.tools.length > 0 &&
+        TOOL_REFUSAL_STATUS.has(response.status) &&
+        TOOLS_NOT_TAKEN.test(detail);
       yield {
         type: "error",
         message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
-        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
-        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+        retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
+        ...(isOverflow
+          ? { code: "context-overflow" as const }
+          : toolsRefused
+            ? { code: "tools-unsupported" as const }
+            : {}),
       };
       return;
     }
     const calls = new Map<number, { id: string; name: string; args: string }>();
     let finish: string | null = null;
-    let usage: { inputTokens: number; outputTokens: number } | null = null;
+    let usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number } | null = null;
+    let lastCacheN = 0;
+    let accumulatedText = "";
     const think = new ThinkTagFilter();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -432,6 +695,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
           let json: {
+            error?: { message?: string };
             choices?: Array<{
               delta?: {
                 content?: string | null;
@@ -441,21 +705,55 @@ export class OpenAiCompatibleProvider implements BrainProvider {
               };
               finish_reason?: string | null;
             }>;
-            timings?: { prompt_ms?: number; queue_ms?: number; wake_ms?: number };
-            usage?: { prompt_tokens?: number; completion_tokens?: number };
+            timings?: { prompt_ms?: number; queue_ms?: number; wake_ms?: number; cache_n?: number };
+            usage?: {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              prompt_tokens_details?: { cached_tokens?: number };
+              completion_tokens_details?: { reasoning_tokens?: number };
+            };
           };
           try {
             json = JSON.parse(data);
           } catch {
             continue;
           }
+          if (json.error?.message) {
+            const errMsg = json.error.message;
+            yield {
+              type: "error",
+              message: `The model stopped answering: ${errMsg}`,
+              retryable: false,
+              ...(CONTEXT_OVERFLOW_RE.test(errMsg) ? { code: "context-overflow" as const } : {}),
+            };
+            return;
+          }
           if (json.timings) {
             const finiteMs = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+            if (finiteMs(json.timings.cache_n)) {
+              lastCacheN = Math.trunc(json.timings.cache_n!);
+            }
             yield { type: "timing", ...(finiteMs(json.timings.prompt_ms) ? { promptMs: json.timings.prompt_ms! } : {}),
               ...(finiteMs(json.timings.queue_ms) ? { queueMs: json.timings.queue_ms! } : {}),
               ...(finiteMs(json.timings.wake_ms) ? { wakeMs: json.timings.wake_ms! } : {}) };
           }
-          if (json.usage) usage = { inputTokens: json.usage.prompt_tokens ?? 0, outputTokens: json.usage.completion_tokens ?? 0 };
+          if (json.usage) {
+            const cachedDetails =
+              typeof json.usage.prompt_tokens_details?.cached_tokens === "number" && Number.isFinite(json.usage.prompt_tokens_details.cached_tokens)
+                ? Math.max(0, Math.trunc(json.usage.prompt_tokens_details.cached_tokens))
+                : 0;
+            const cachedTokens = cachedDetails > 0 ? cachedDetails : lastCacheN;
+            const reasoningTokens =
+              typeof json.usage.completion_tokens_details?.reasoning_tokens === "number" && Number.isFinite(json.usage.completion_tokens_details.reasoning_tokens)
+                ? Math.max(0, Math.trunc(json.usage.completion_tokens_details.reasoning_tokens))
+                : 0;
+            usage = {
+              inputTokens: json.usage.prompt_tokens ?? 0,
+              outputTokens: json.usage.completion_tokens ?? 0,
+              ...(cachedTokens > 0 ? { cachedTokens } : {}),
+              ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+            };
+          }
           const choice = json.choices?.[0];
           if (!choice) continue;
           const delta = choice.delta;
@@ -466,7 +764,10 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           if (delta?.content) {
             const { text: visible, thought } = think.pushWithThought(delta.content);
             if (thought !== "") yield { type: "thought", delta: thought };
-            if (visible !== "") yield { type: "text", delta: visible };
+            if (visible !== "") {
+              if (request.tools.length > 0) accumulatedText += visible;
+              yield { type: "text", delta: visible };
+            }
           }
           for (const tc of delta?.tool_calls ?? []) {
             const i = tc.index ?? 0;
@@ -487,12 +788,29 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     if (request.signal.aborted) return;
     const tail = think.finishWithThought();
     if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
-    if (tail.text !== "") yield { type: "text", delta: tail.text };
+    if (tail.text !== "") {
+      if (request.tools.length > 0) accumulatedText += tail.text;
+      yield { type: "text", delta: tail.text };
+    }
+    const emittedCalls: ToolCall[] = [];
     for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
-      if (c.name !== "") yield { type: "tool", call: { id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`, name: c.name, arguments: c.args === "" ? "{}" : c.args } };
+      if (c.name !== "") {
+        emittedCalls.push({
+          id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`,
+          name: c.name,
+          arguments: c.args === "" ? "{}" : c.args,
+        });
+      }
+    }
+    if (emittedCalls.length === 0 && request.tools.length > 0 && accumulatedText.includes("<tool_call>")) {
+      const recovered = extractInlineToolCalls(accumulatedText, new Set(request.tools.map((t) => t.name)));
+      emittedCalls.push(...recovered.calls);
+    }
+    for (const call of emittedCalls) {
+      yield { type: "tool", call };
     }
     if (usage) yield { type: "usage", ...usage };
-    yield { type: "done", reason: calls.size > 0 ? "tool" : finish === "length" ? "length" : "stop" };
+    yield { type: "done", reason: emittedCalls.length > 0 ? "tool" : finish === "length" ? "length" : "stop" };
   }
 
   private async *streamResponses(base: string, request: BrainRequest): AsyncGenerator<BrainEvent> {
@@ -578,16 +896,25 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     if (!response.ok || !response.body) {
       let detail = "";
       try {
-        detail = (await response.text()).slice(0, 300);
+        detail = (await response.text()).slice(0, 400);
       } catch {
         /* the body is only for the message */
       }
-      const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
+      const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+      const toolsRefused =
+        !isOverflow &&
+        request.tools.length > 0 &&
+        TOOL_REFUSAL_STATUS.has(response.status) &&
+        TOOLS_NOT_TAKEN.test(detail);
       yield {
         type: "error",
         message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
-        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
-        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+        retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
+        ...(isOverflow
+          ? { code: "context-overflow" as const }
+          : toolsRefused
+            ? { code: "tools-unsupported" as const }
+            : {}),
       };
       return;
     }
@@ -669,7 +996,12 @@ export class OpenAiCompatibleProvider implements BrainProvider {
             const respErr = (evt["response"] as { error?: { message?: string } } | undefined)?.error;
             const directErr = evt["error"] as { message?: string } | undefined;
             const msg = respErr?.message ?? directErr?.message ?? (typeof evt["message"] === "string" ? evt["message"] : "stream error");
-            yield { type: "error", message: `The model stopped answering: ${msg}`, retryable: false };
+            yield {
+              type: "error",
+              message: `The model stopped answering: ${msg}`,
+              retryable: false,
+              ...(CONTEXT_OVERFLOW_RE.test(msg) ? { code: "context-overflow" as const } : {}),
+            };
             return;
           }
         }
@@ -831,16 +1163,25 @@ export class AnthropicProvider implements BrainProvider {
     if (!response.ok || !response.body) {
       let detail = "";
       try {
-        detail = (await response.text()).slice(0, 300);
+        detail = (await response.text()).slice(0, 400);
       } catch {
         /* the body is only for the message */
       }
-      const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
+      const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+      const toolsRefused =
+        !isOverflow &&
+        request.tools.length > 0 &&
+        TOOL_REFUSAL_STATUS.has(response.status) &&
+        TOOLS_NOT_TAKEN.test(detail);
       yield {
         type: "error",
         message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
-        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
-        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+        retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
+        ...(isOverflow
+          ? { code: "context-overflow" as const }
+          : toolsRefused
+            ? { code: "tools-unsupported" as const }
+            : {}),
       };
       return;
     }
@@ -911,7 +1252,13 @@ export class AnthropicProvider implements BrainProvider {
             }
           } else if (type === "error") {
             const err = evt["error"] as { type?: string; message?: string } | undefined;
-            yield { type: "error", message: `The model stopped answering: ${err?.message ?? "stream error"}`, retryable: err?.type === "overloaded_error" || err?.type === "rate_limit_error" };
+            const errMsg = err?.message ?? "stream error";
+            yield {
+              type: "error",
+              message: `The model stopped answering: ${errMsg}`,
+              retryable: err?.type === "overloaded_error" || err?.type === "rate_limit_error",
+              ...(CONTEXT_OVERFLOW_RE.test(errMsg) ? { code: "context-overflow" as const } : {}),
+            };
             return;
           }
         }
@@ -1068,16 +1415,25 @@ export class GoogleGenAiProvider implements BrainProvider {
     if (!response.ok || !response.body) {
       let detail = "";
       try {
-        detail = (await response.text()).slice(0, 300);
+        detail = (await response.text()).slice(0, 400);
       } catch {
         /* the body is only for the message */
       }
-      const toolsRefused = request.tools.length > 0 && TOOL_REFUSAL_STATUS.has(response.status) && TOOLS_NOT_TAKEN.test(detail);
+      const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+      const toolsRefused =
+        !isOverflow &&
+        request.tools.length > 0 &&
+        TOOL_REFUSAL_STATUS.has(response.status) &&
+        TOOLS_NOT_TAKEN.test(detail);
       yield {
         type: "error",
         message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
-        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
-        ...(toolsRefused ? { code: "tools-unsupported" as const } : {}),
+        retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
+        ...(isOverflow
+          ? { code: "context-overflow" as const }
+          : toolsRefused
+            ? { code: "tools-unsupported" as const }
+            : {}),
       };
       return;
     }
@@ -1409,6 +1765,7 @@ export function forgetToolModes(): void {
   learnedToolModes.clear();
   streamOptionsUnsupported.clear();
   templateKwargsUnsupported.clear();
+  reasoningEffortUnsupported.clear();
 }
 
 /** `key` names the server and model, so what was learned about one is not applied to another. */

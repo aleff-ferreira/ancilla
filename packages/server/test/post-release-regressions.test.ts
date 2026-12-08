@@ -435,7 +435,13 @@ describe("post-0.33.0 regressions: Windows opener, Direct API keys, Muse catalog
   it("allows keyless ApiAgentHost turns on Tailscale mesh URLs and streams live reasoning before text", async () => {
     const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
     const seenBodies: Array<Record<string, unknown>> = [];
-    const fetchImpl = (async (_url: unknown, init?: { body?: unknown }) => {
+    const fetchImpl = (async (url: unknown, init?: { body?: unknown }) => {
+      if (String(url).endsWith("/models")) {
+        return new Response(
+          JSON.stringify({ object: "list", data: [{ id: "qwen4", context_length: 65536 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
       return new Response(
         [

@@ -306,6 +306,10 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
   const canonicals: string[] = [];
   const seen = new Set<string>();
   const modelDetails: Record<string, FleetModelDetails> = {};
+  const metaList: Array<{ rawId: string; aliasFor?: string; descriptionParts: string[] }> = [];
+
+  const positiveInt = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
 
   for (const item of parsed["data"]) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
@@ -327,13 +331,11 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
         ? (rec["load_settings"] as Record<string, unknown>)
         : null;
     const contextLength =
-      typeof rec["context_length"] === "number" && Number.isFinite(rec["context_length"])
-        ? rec["context_length"]
-        : typeof rec["max_model_len"] === "number" && Number.isFinite(rec["max_model_len"])
-          ? rec["max_model_len"]
-          : typeof loadSettings?.["max_seq_length"] === "number" && Number.isFinite(loadSettings["max_seq_length"])
-            ? loadSettings["max_seq_length"]
-            : undefined;
+      positiveInt(rec["context_length"]) ??
+      positiveInt(rec["max_model_len"]) ??
+      positiveInt(rec["context_window"]) ??
+      positiveInt(rec["n_ctx"]) ??
+      positiveInt(loadSettings?.["max_seq_length"]);
     const descriptionParts: string[] = [];
     if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
     else if (quant) descriptionParts.push(quant);
@@ -347,9 +349,61 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (Object.keys(details).length > 0) {
       modelDetails[rawId] = details;
     }
+    metaList.push({ rawId, ...(aliasFor ? { aliasFor } : {}), descriptionParts });
 
     if (aliasFor) aliases.push(rawId);
     else canonicals.push(rawId);
+  }
+
+  const canonicalSet = new Set(canonicals);
+  const resolveCanonicalTarget = (target: string): string => {
+    if (canonicalSet.has(target) || /^[A-Za-z]:[\\/]/.test(target)) return target;
+    const colonIdx = target.indexOf(":");
+    return colonIdx > 0 ? target.slice(0, colonIdx).trim() : target;
+  };
+
+  // Pass 2a: an alias without explicit contextLength inherits from its canonical model.
+  for (const entry of metaList) {
+    if (!entry.aliasFor) continue;
+    const details = modelDetails[entry.rawId];
+    if (details?.contextLength !== undefined) continue;
+    const targetId = resolveCanonicalTarget(entry.aliasFor);
+    const inherited = modelDetails[targetId]?.contextLength ?? modelDetails[entry.aliasFor]?.contextLength;
+    if (inherited !== undefined) {
+      const next = details ? { ...details } : { aliasFor: entry.aliasFor };
+      next.contextLength = inherited;
+      entry.descriptionParts.push(`${Math.round(inherited / 1024)}K ctx`);
+      next.description = entry.descriptionParts.join(" · ");
+      modelDetails[entry.rawId] = next;
+    }
+  }
+
+  // Pass 2b: unloaded canonical models without contextLength inherit from pointing aliases
+  // (preferring standard aliases over `-long` variants, then conservative minimum).
+  const aliasesByTarget = new Map<string, Array<{ id: string; contextLength: number }>>();
+  for (const entry of metaList) {
+    if (!entry.aliasFor) continue;
+    const ctx = modelDetails[entry.rawId]?.contextLength;
+    if (ctx === undefined) continue;
+    const targetId = resolveCanonicalTarget(entry.aliasFor);
+    const list = aliasesByTarget.get(targetId) ?? [];
+    list.push({ id: entry.rawId, contextLength: ctx });
+    aliasesByTarget.set(targetId, list);
+  }
+  for (const entry of metaList) {
+    if (entry.aliasFor) continue;
+    const existing = modelDetails[entry.rawId];
+    if (existing?.contextLength !== undefined) continue;
+    const candidates = aliasesByTarget.get(entry.rawId);
+    if (!candidates || candidates.length === 0) continue;
+    const nonLong = candidates.filter((c) => !/-long$/i.test(c.id));
+    const pool = nonLong.length > 0 ? nonLong : candidates;
+    const minCtx = Math.min(...pool.map((c) => c.contextLength));
+    const next: FleetModelDetails = existing ? { ...existing } : {};
+    next.contextLength = minCtx;
+    entry.descriptionParts.push(`${Math.round(minCtx / 1024)}K ctx`);
+    next.description = entry.descriptionParts.join(" · ");
+    modelDetails[entry.rawId] = next;
   }
 
   return {
@@ -426,11 +480,15 @@ async function probeOpenAiCompatibleEndpoint(opts: {
     opts.ollamaTagsUrl ? opts.probe(opts.ollamaTagsUrl, opts.timeoutMs) : Promise.resolve(null),
   ]);
   const authRequired = modelsRes?.status === 401 || modelsRes?.status === 403;
-  const openAiModels = modelsRes?.status === 200 ? extractModelIdsFromOpenAiPayload(modelsRes.body) : [];
+  const openAiMeta =
+    modelsRes?.status === 200
+      ? extractModelMetadataFromOpenAiPayload(modelsRes.body)
+      : { models: [], modelDetails: {} };
   const ollamaModels = tagsRes?.status === 200 ? extractModelIdsFromOllamaTags(tagsRes.body) : [];
   const reachable = modelsRes?.status === 200 || authRequired || tagsRes?.status === 200;
   if (!reachable) return null;
-  const models = openAiModels.length > 0 ? openAiModels : ollamaModels;
+  const models = openAiMeta.models.length > 0 ? openAiMeta.models : ollamaModels;
+  const hasDetails = openAiMeta.models.length > 0 && Object.keys(openAiMeta.modelDetails).length > 0;
   return {
     id: opts.id,
     kind: opts.kind,
@@ -438,6 +496,7 @@ async function probeOpenAiCompatibleEndpoint(opts: {
     baseUrl: cleanBase,
     reachable: true,
     models,
+    ...(hasDetails ? { modelDetails: openAiMeta.modelDetails } : {}),
     ...(models[0] ? { activeModel: models[0] } : {}),
     ...(authRequired && !opts.apiKey ? { requiresAuth: true } : {}),
   };

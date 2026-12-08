@@ -20,12 +20,15 @@ import {
   type SessionJournal,
 } from "@ancilla/daemon";
 import { isProtectedProjectPath } from "../assistant/brain-step.js";
-import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
+import { extractModelMetadataFromOpenAiPayload, isLocalOrTailscaleUrl } from "../companion/fleet.js";
 import { FileError, listFolder, readProjectFile, searchProjectFiles, writeProjectFile } from "../files.js";
 import {
   AnthropicProvider,
+  extractInlineToolCalls,
   GoogleGenAiProvider,
   OpenAiCompatibleProvider,
+  parseContextLimitFromError,
+  repairToolCallArguments,
   withToolFallback,
   type BrainProvider,
   type ChatImage,
@@ -34,28 +37,30 @@ import {
   type ToolSpec,
 } from "../voice/brain.js";
 import { CapabilityGuard } from "../security/capabilityGuard.js";
+import {
+  clampRoundMaxTokens,
+  computeHarnessBudget,
+  estimateConversationTokens,
+  estimateHistoryTokens,
+  estimateMessageTokens,
+  findSafeCompactionSplit,
+  isReadOnlyAgentTool,
+  preparePrefixForSummarizer,
+  pruneStaleToolResults,
+  stripResidualThinkTags,
+  ToolLoopGuard,
+  truncateToolOutput,
+  type HarnessBudget,
+} from "./localHarness.js";
 
-const MAX_TOOL_ROUNDS = 16;
-const MAX_READ_CHARS = 24_000;
-const MAX_CMD_OUTPUT_CHARS = 32_000;
+const MAX_TOOL_ROUNDS = 40;
+const MAX_COMPACTIONS_PER_TURN = 3;
+const MAX_READ_CHARS = 20_000;
+const MAX_CMD_OUTPUT_CHARS = 24_000;
+const MAX_RAW_CMD_BUFFER_CHARS = 256_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const CMD_TIMEOUT_MS = 90_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
-const AUTO_COMPACT_RATIO = 0.75;
-
-function estimateChatHistoryTokens(messages: readonly ChatMessage[]): number {
-  let chars = 0;
-  for (const m of messages) {
-    chars += m.content.length + 16;
-    if (m.role === "assistant" && m.toolCalls) {
-      for (const tc of m.toolCalls) chars += tc.name.length + tc.arguments.length + 24;
-    }
-    if (m.role === "user" && m.images && m.images.length > 0) {
-      chars += m.images.length * 1200;
-    }
-  }
-  return Math.ceil(chars / 4);
-}
 
 const API_AGENT_TOOLS: ToolSpec[] = [
   {
@@ -70,11 +75,14 @@ const API_AGENT_TOOLS: ToolSpec[] = [
   },
   {
     name: "read_file",
-    description: "Read UTF-8 text from a file inside the workspace.",
+    description:
+      "Read UTF-8 text from a file inside the workspace. Use optional 1-based start_line/end_line for large files.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path inside the workspace." },
+        start_line: { type: "integer", description: "Optional 1-based starting line number (inclusive)." },
+        end_line: { type: "integer", description: "Optional 1-based ending line number (inclusive)." },
       },
       required: ["path"],
     },
@@ -156,15 +164,7 @@ const API_GENERAL_TOOLS: ToolSpec[] = API_AGENT_TOOLS.filter(
 );
 
 function parseToolArgs(raw: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    /* ignore */
-  }
-  return {};
+  return repairToolCallArguments(raw).parsed ?? {};
 }
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
@@ -317,6 +317,7 @@ export class ApiAgentHost implements AgentHost {
   readonly capabilities: ProviderCapabilities = API_CAPABILITIES;
   private readonly runtime: CanonicalSessionRuntime;
   private readonly histories = new Map<string, ChatMessage[]>();
+  private readonly resolvedContextModels = new Map<string, string>();
   private cachedRemoteModels: { models: Record<string, unknown>[]; fetchedAtMs: number } | null = null;
   private remoteInFlight: Promise<Record<string, unknown>[] | null> | null = null;
   private closed = false;
@@ -340,12 +341,57 @@ export class ApiAgentHost implements AgentHost {
           modelId: session.modelId ?? config.defaultModelId ?? defaultModelForKind(config.apiKind, config.baseUrl),
         };
       },
+      onSetModel: async (session, modelId) => {
+        await this.resolveContextWindowTokens(session, modelId);
+        this.runtime.emitContextUsage(session, session.lastUsedTokens);
+      },
       onRunTurn: (ctx) => this.handleRunTurn(ctx),
       onInterruptTurn: async () => undefined,
       onListModels: () => this.handleListModels(),
       onCompactSession: (session) => this.handleCompactSession(session),
       onForkSession: (source, newSessionId) => this.handleForkSession(source, newSessionId),
     });
+  }
+
+  private async resolveContextWindowTokens(session: CanonicalSessionState, modelId: string): Promise<number> {
+    const previousResolvedModel = this.resolvedContextModels.get(session.sessionId);
+    const modelChanged = previousResolvedModel !== undefined && previousResolvedModel !== modelId;
+    if (!modelChanged && session.contextWindowTokens !== null && session.contextWindowTokens > 0) {
+      return session.contextWindowTokens;
+    }
+    if (this.config.brainFactory && !this.config.fetchImpl) {
+      return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+    }
+    const models = await this.getRemoteModels();
+    if (!models) {
+      if (modelChanged) {
+        session.contextWindowTokens = null;
+        this.resolvedContextModels.set(session.sessionId, modelId);
+      }
+      return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+    }
+    const stripVariant = (id: string): string => {
+      if (/^[A-Za-z]:[\\/]/.test(id)) return id;
+      const idx = id.indexOf(":");
+      return idx > 0 ? id.slice(0, idx).trim() : id;
+    };
+    const normTarget = modelId.trim().toLowerCase();
+    const bareTarget = stripVariant(modelId).toLowerCase();
+    const matched =
+      models.find((entry) => entry["modelId"] === modelId) ??
+      models.find((entry) => String(entry["modelId"] ?? "").trim().toLowerCase() === normTarget) ??
+      models.find((entry) => stripVariant(String(entry["modelId"] ?? "")).toLowerCase() === bareTarget);
+    const limit =
+      typeof matched?.["contextLimit"] === "number" && Number.isFinite(matched["contextLimit"]) && matched["contextLimit"] > 0
+        ? Math.trunc(matched["contextLimit"])
+        : null;
+    if (limit !== null) {
+      session.contextWindowTokens = limit;
+    } else if (modelChanged) {
+      session.contextWindowTokens = null;
+    }
+    this.resolvedContextModels.set(session.sessionId, modelId);
+    return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
   }
 
   get connection(): CommandConnection {
@@ -427,18 +473,38 @@ export class ApiAgentHost implements AgentHost {
   }
 
   private rebuildHistoryFromItems(session: CanonicalSessionState, excludeUserTurnId?: string): ChatMessage[] {
-    const history: ChatMessage[] = [];
+    const items = [...session.items.values()];
+    let lastCompactionIdx = -1;
+    let compactionSummary = "";
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i]!;
+      if (
+        it["kind"] === "compaction" &&
+        it["outcome"] === "compacted" &&
+        typeof it["text"] === "string" &&
+        it["text"].trim() !== ""
+      ) {
+        lastCompactionIdx = i;
+        compactionSummary = it["text"].trim();
+        break;
+      }
+    }
+
+    const tailHistory: ChatMessage[] = [];
     let pendingCalls: ToolCall[] = [];
     let pendingResults: Extract<ChatMessage, { role: "tool" }>[] = [];
     const flushToolGroup = (): void => {
       if (pendingCalls.length === 0) return;
-      history.push({ role: "assistant", content: "", toolCalls: pendingCalls });
-      history.push(...pendingResults);
+      tailHistory.push({ role: "assistant", content: "", toolCalls: pendingCalls });
+      tailHistory.push(...pendingResults);
       pendingCalls = [];
       pendingResults = [];
     };
 
-    for (const item of session.items.values()) {
+    const startIdx = lastCompactionIdx >= 0 ? lastCompactionIdx + 1 : 0;
+    for (let i = startIdx; i < items.length; i += 1) {
+      const item = items[i]!;
+      if (item["kind"] === "compaction") continue;
       if (item["kind"] === "toolCall") {
         const toolName = typeof item["tool"] === "string" ? item["tool"] : "";
         if (!toolName) continue;
@@ -479,14 +545,25 @@ export class ApiAgentHost implements AgentHost {
         if (texts.length === 0 && typeof item["text"] === "string") texts.push(item["text"]);
         const text = texts.join("\n");
         if (text || images.length > 0) {
-          history.push({ role: "user", content: text, ...(images.length > 0 ? { images } : {}) });
+          tailHistory.push({ role: "user", content: text, ...(images.length > 0 ? { images } : {}) });
         }
       } else if (item["kind"] === "agentMessage" && typeof item["text"] === "string" && item["text"].trim() !== "") {
-        history.push({ role: "assistant", content: item["text"] });
+        tailHistory.push({ role: "assistant", content: stripResidualThinkTags(item["text"]) });
       }
     }
     flushToolGroup();
-    return history;
+
+    if (lastCompactionIdx >= 0 && compactionSummary) {
+      if (tailHistory[0]?.role === "assistant") {
+        return [{ role: "user", content: `[Compacted prior context]\n\n${compactionSummary}` }, ...tailHistory];
+      }
+      return [
+        { role: "user", content: "[Compacted prior context]" },
+        { role: "assistant", content: compactionSummary },
+        ...tailHistory,
+      ];
+    }
+    return tailHistory;
   }
 
   private async handleListModels(): Promise<{ models: Record<string, unknown>[]; source?: string } | null> {
@@ -681,6 +758,9 @@ export class ApiAgentHost implements AgentHost {
             ? body["models"]
             : null;
         if (!items) continue;
+        const parsedMeta = Array.isArray(body?.["data"])
+          ? extractModelMetadataFromOpenAiPayload(JSON.stringify({ data: items }))
+          : null;
         const out: Record<string, unknown>[] = [];
         for (const item of items) {
           const m = asRec(item);
@@ -688,18 +768,22 @@ export class ApiAgentHost implements AgentHost {
           if (!m || !id || nonChatPattern.test(id)) continue;
           const topProvider = asRec(m["top_provider"]);
           const loadSettings = asRec(m["load_settings"]);
+          const metaDetail = parsedMeta?.modelDetails[id];
           const contextLimit =
             numVal(m["context_length"]) ??
             numVal(topProvider?.["context_length"]) ??
             numVal(m["contextWindow"]) ??
             numVal(m["max_model_len"]) ??
-            numVal(loadSettings?.["max_seq_length"]);
+            numVal(m["n_ctx"]) ??
+            numVal(loadSettings?.["max_seq_length"]) ??
+            metaDetail?.contextLength ??
+            null;
           const outputLimit =
             numVal(topProvider?.["max_completion_tokens"]) ?? numVal(m["max_output_tokens"]);
           out.push({
             modelId: id,
-            displayLabel: strVal(m["name"]) ?? strVal(m["display_name"]) ?? id,
-            description: strVal(m["description"]) ?? "",
+            displayLabel: strVal(m["name"]) ?? strVal(m["display_name"]) ?? metaDetail?.displayName ?? id,
+            description: strVal(m["description"]) ?? metaDetail?.description ?? "",
             providerId: "api",
             ...(contextLimit !== null ? { contextLimit, contextWindowTokens: contextLimit } : {}),
             ...(outputLimit !== null ? { outputLimit } : {}),
@@ -722,92 +806,386 @@ export class ApiAgentHost implements AgentHost {
   ): Promise<{ externalSessionId?: string | null }> {
     const existing = this.histories.get(source.sessionId) ?? this.rebuildHistoryFromItems(source);
     this.histories.set(newSessionId, existing.map((m) => ({ ...m })));
+    const resolvedModel = this.resolvedContextModels.get(source.sessionId);
+    if (resolvedModel) {
+      this.resolvedContextModels.set(newSessionId, resolvedModel);
+    }
     return { externalSessionId: newSessionId };
   }
 
-  private async compactHistory(session: CanonicalSessionState, history: ChatMessage[], keepTail = 0, signal?: AbortSignal): Promise<ChatMessage[]> {
-    if (history.length <= Math.max(4, keepTail + 2)) {
-      return history;
-    }
-    let splitAt = history.length - keepTail;
-    // Never split between an assistant tool_calls message and its subsequent tool outputs.
-    while (splitAt > 0 && history[splitAt]?.role === "tool") {
-      splitAt -= 1;
-    }
-    if (splitAt <= 2) return history;
-    const prefix = history.slice(0, splitAt);
-    const tail = history.slice(splitAt);
+  private async compactHistory(
+    session: CanonicalSessionState,
+    history: ChatMessage[],
+    options: {
+      trigger: "auto" | "manual";
+      turnId?: string | null;
+      keepTail: number;
+      emergency?: boolean;
+      forMidTurnContinuation?: boolean;
+      systemPrompt?: string;
+      tools?: readonly ToolSpec[];
+      windowTokens?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ history: ChatMessage[]; outcome: "compacted" | "noop" | "failed"; tokensBefore: number; tokensAfter: number }> {
+    const sys = options.systemPrompt ?? "";
+    const tools = options.tools ?? [];
+    const tokensBefore = estimateConversationTokens(sys, tools, history);
+    const winTokens = options.windowTokens ?? session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
 
-    const project = this.config.projectForSession?.(session.sessionId) ?? session.workspaceRoot;
-    let packet = this.config.workingMemoryCompactor?.(session, prefix, project) ?? null;
-    if (!packet) {
-      const structured = renderWorkingMemoryPacket(
-        projectWorkingMemoryPacket({
-          sessionId: session.sessionId,
-          project,
-          providerId: "api",
-          reason: "compaction_75pct",
-          messages: prefix
-            .filter((m) => m.role === "user" || m.role === "assistant" || m.role === "tool")
-            .map((m) => ({
-              role: m.role as "user" | "assistant" | "tool",
-              text:
-                m.role === "assistant" && m.toolCalls?.length
-                  ? [m.content, ...m.toolCalls.map((tc) => `${tc.name}(${tc.arguments.slice(0, 120)})`)].filter(Boolean).join("\n")
-                  : m.content,
-            })),
-        }),
-      );
-      const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
-      const brain = this.makeBrainFor(modelId);
+    if (options.trigger === "manual" && (history.length < 2 || (history.length <= 2 && estimateHistoryTokens(history) < 200))) {
+      const compactItemId = this.runtime.startCompaction(session, {
+        turnId: options.turnId,
+        trigger: options.trigger,
+        tokensBefore,
+      });
+      this.runtime.completeCompaction(session, compactItemId, {
+        turnId: options.turnId,
+        trigger: options.trigger,
+        outcome: "noop",
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        reason: "Not enough conversation history to compact yet.",
+      });
+      return { history, outcome: "noop", tokensBefore, tokensAfter: tokensBefore };
+    }
+
+    const split = findSafeCompactionSplit(history, options.keepTail, Boolean(options.emergency));
+    if (!split || split.prefix.length === 0) {
+      return { history, outcome: "noop", tokensBefore, tokensAfter: tokensBefore };
+    }
+
+    const compactItemId = this.runtime.startCompaction(session, {
+      turnId: options.turnId,
+      trigger: options.trigger,
+      tokensBefore,
+    });
+
+    try {
+      const { prefix, tail } = split;
+      const project = this.config.projectForSession?.(session.sessionId) ?? session.workspaceRoot;
+      const customPacket = this.config.workingMemoryCompactor?.(session, prefix, project) ?? null;
+      const structured =
+        customPacket ??
+        renderWorkingMemoryPacket(
+          projectWorkingMemoryPacket({
+            sessionId: session.sessionId,
+            project,
+            providerId: "api",
+            reason: options.trigger === "auto" ? "compaction_75pct" : "manual",
+            messages: prefix
+              .filter((m) => m.role === "user" || m.role === "assistant" || m.role === "tool")
+              .map((m) => ({
+                role: m.role as "user" | "assistant" | "tool",
+                text:
+                  m.role === "assistant" && m.toolCalls?.length
+                    ? [m.content, ...m.toolCalls.map((tc) => `${tc.name}(${tc.arguments.slice(0, 120)})`)].filter(Boolean).join("\n")
+                    : m.content,
+              })),
+          }),
+        );
+
       let summary = "";
-      try {
-        for await (const ev of brain.stream({
-          messages: [
-            {
-              role: "system",
-              content:
-                "Summarize pinned constraints, active goal, verified workspace files/commands, and key decisions concisely (<= 800 tokens) so work can continue without losing constraints or verifiers.",
-            },
-            ...prefix,
-            { role: "user", content: "Provide a concise structured continuation summary." },
-          ],
-          tools: [],
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
-          maxTokens: 512,
-          temperature: 0.2,
-        })) {
-          if (ev.type === "text") summary += ev.delta;
+      const prefixTokens = estimateHistoryTokens(prefix);
+      if (prefixTokens >= 120) {
+        const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
+        const summaryBrain = this.makeBrainFor(modelId, "none");
+        const preparedPrefix = preparePrefixForSummarizer(prefix, Math.floor(winTokens * 0.55));
+        const maxSummaryTokens = Math.min(1200, Math.max(384, Math.floor(winTokens * 0.12)));
+        try {
+          for await (const ev of summaryBrain.stream({
+            messages: [
+              {
+                role: "system",
+                content:
+                  "Summarize the active objective, pinned constraints, verified file paths, command results, modified files, and key decisions concisely so work can continue seamlessly. Do not call tools or output JSON tool calls.",
+              },
+              ...preparedPrefix,
+              {
+                role: "user",
+                content: "Write a concise, factual continuation summary covering key findings, verified facts, and next steps. Do not invoke any tools.",
+              },
+            ],
+            tools: [],
+            signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+            maxTokens: maxSummaryTokens,
+            temperature: 0.2,
+          })) {
+            if (ev.type === "text") summary += ev.delta;
+          }
+        } catch {
+          /* deterministic WorkingMemoryPacket below preserves constraints, files, and verifiers */
         }
-      } catch {
-        /* deterministic WorkingMemoryPacket below still preserves constraints, files, and verifiers */
       }
-      packet = summary.trim() ? `${structured}\n\nSummary:\n${summary.trim()}` : structured;
+
+      const cleanSummary = stripResidualThinkTags(summary).trim();
+      let packet = cleanSummary
+        ? `${structured}\n\nSummary:\n${cleanSummary}`
+        : structured;
+      if (!packet) {
+        const lines = prefix
+          .filter((m) => m.content.trim().length > 0)
+          .slice(-12)
+          .map((m) => `[${m.role}] ${m.content.replace(/\s+/g, " ").slice(0, 320)}`);
+        packet = lines.join("\n") || "[Compacted prior session state]";
+      }
+
+      const maxPacketChars = Math.max(2400, Math.floor(winTokens * 0.28 * 3.4));
+      if (packet.length > maxPacketChars) {
+        packet = truncateToolOutput(packet, maxPacketChars, "file", "packet compacted");
+      }
+
+      let compacted: ChatMessage[];
+      if (tail.length === 0) {
+        compacted = options.forMidTurnContinuation
+          ? [
+              { role: "user", content: `[Compacted prior context]\n\n${packet}` },
+              { role: "assistant", content: "Understood. Continuing with the compacted working context." },
+              { role: "user", content: "Continue the task from the compacted context above without repeating already-completed work." },
+            ]
+          : [
+              { role: "user", content: "[Compacted prior context]" },
+              { role: "assistant", content: packet },
+            ];
+      } else if (tail[0]?.role === "assistant") {
+        compacted = [{ role: "user", content: `[Compacted prior context]\n\n${packet}` }, ...tail];
+      } else {
+        compacted = [
+          { role: "user", content: "[Compacted prior context]" },
+          { role: "assistant", content: packet },
+          ...tail,
+        ];
+      }
+
+      this.histories.set(session.sessionId, compacted);
+      const tokensAfter = estimateConversationTokens(sys, tools, compacted);
+      this.runtime.completeCompaction(session, compactItemId, {
+        turnId: options.turnId,
+        trigger: options.trigger,
+        outcome: "compacted",
+        tokensBefore,
+        tokensAfter,
+        summaryText: packet,
+      });
+      return { history: compacted, outcome: "compacted", tokensBefore, tokensAfter };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.runtime.completeCompaction(session, compactItemId, {
+        turnId: options.turnId,
+        trigger: options.trigger,
+        outcome: "failed",
+        tokensBefore,
+        reason,
+      });
+      return { history, outcome: "failed", tokensBefore, tokensAfter: tokensBefore };
     }
-    if (!packet) {
-      const lines = prefix
-        .filter((m) => m.content.trim().length > 0)
-        .slice(-12)
-        .map((m) => `[${m.role}] ${m.content.replace(/\s+/g, " ").slice(0, 320)}`);
-      packet = lines.join("\n");
-    }
-    if (!packet) return history;
-    const compacted: ChatMessage[] = [
-      { role: "user", content: "[Compacted prior context]" },
-      { role: "assistant", content: packet },
-      ...tail,
-    ];
-    this.histories.set(session.sessionId, compacted);
-    return compacted;
   }
 
   private async handleCompactSession(session: CanonicalSessionState): Promise<unknown> {
     const history = this.histories.get(session.sessionId) ?? this.rebuildHistoryFromItems(session);
-    if (history.length <= 4) {
-      return { ok: true };
+    const result = await this.compactHistory(session, history, {
+      trigger: "manual",
+      keepTail: 0,
+      windowTokens: session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+    });
+    return {
+      ok: result.outcome !== "failed",
+      outcome: result.outcome,
+      tokensBefore: result.tokensBefore,
+      tokensAfter: result.tokensAfter,
+    };
+  }
+
+  private async ensureContextBudgetBeforeRound(params: {
+    session: CanonicalSessionState;
+    turnId: string;
+    history: ChatMessage[];
+    systemPrompt: string;
+    activeTools: readonly ToolSpec[];
+    windowTokens: number;
+    budget: HarnessBudget;
+    measuredEstimate: number;
+    autoCompactionsThisTurn: number;
+    signal: AbortSignal;
+  }): Promise<{ history: ChatMessage[]; effectiveTokens: number; compacted: boolean; pruned: boolean }> {
+    let history = params.history;
+    let effectiveTokens = Math.max(
+      estimateConversationTokens(params.systemPrompt, params.activeTools, history),
+      params.measuredEstimate,
+    );
+    let pruned = false;
+    let compacted = false;
+
+    if (effectiveTokens >= params.budget.pruneTriggerTokens) {
+      const pruneRes = pruneStaleToolResults(history, {
+        keepRecentToolMessages: params.budget.keepRecentToolMessages,
+        minChars: params.budget.pruneMinToolChars,
+      });
+      if (pruneRes.prunedCount > 0) {
+        history = pruneRes.history;
+        this.histories.set(params.session.sessionId, history);
+        pruned = true;
+        effectiveTokens = estimateConversationTokens(params.systemPrompt, params.activeTools, history);
+      }
     }
-    await this.compactHistory(session, history, 0);
-    return { ok: true };
+
+    if (effectiveTokens >= params.budget.compactTriggerTokens && params.autoCompactionsThisTurn < MAX_COMPACTIONS_PER_TURN) {
+      const compactRes = await this.compactHistory(params.session, history, {
+        trigger: "auto",
+        turnId: params.turnId,
+        keepTail: params.budget.keepRecentToolMessages,
+        emergency: false,
+        forMidTurnContinuation: true,
+        systemPrompt: params.systemPrompt,
+        tools: params.activeTools,
+        windowTokens: params.windowTokens,
+        signal: params.signal,
+      });
+      if (compactRes.outcome === "compacted") {
+        history = compactRes.history;
+        compacted = true;
+        effectiveTokens = compactRes.tokensAfter;
+      }
+    }
+
+    return { history, effectiveTokens, compacted, pruned };
+  }
+
+  private async streamSingleModelRound(params: {
+    brain: BrainProvider;
+    modelId: string;
+    session: CanonicalSessionState;
+    turnId: string;
+    messages: ChatMessage[];
+    tools: readonly ToolSpec[];
+    knownTools: ReadonlySet<string>;
+    maxTokens: number;
+    signal: AbortSignal;
+    temperature?: number;
+  }): Promise<{
+    assistantText: string;
+    toolCalls: ToolCall[];
+    roundIn: number;
+    roundOut: number;
+    roundCached: number;
+    roundReasoning: number;
+    sawUsage: boolean;
+    doneReason: "stop" | "tool" | "length";
+    overflowError: string | null;
+  }> {
+    let reasoningItemId: string | null = null;
+    let msgItemId: string | null = null;
+    let assistantText = "";
+    const toolCalls: ToolCall[] = [];
+    let roundIn = 0;
+    let roundOut = 0;
+    let roundCached = 0;
+    let roundReasoning = 0;
+    let sawUsage = false;
+    let doneReason: "stop" | "tool" | "length" = "stop";
+    const roundStartedAt = Date.now();
+
+    for await (const ev of params.brain.stream({
+      messages: params.messages,
+      tools: [...params.tools],
+      signal: params.signal,
+      maxTokens: params.maxTokens,
+      ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+    })) {
+      if (ev.type === "thought") {
+        if (!reasoningItemId) {
+          reasoningItemId = this.runtime.startReasoning(params.session, params.turnId);
+        }
+        this.runtime.deltaReasoning(params.session, params.turnId, reasoningItemId, ev.delta);
+      } else if (ev.type === "text") {
+        if (reasoningItemId) {
+          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+          reasoningItemId = null;
+        }
+        assistantText += ev.delta;
+        if (!msgItemId) {
+          msgItemId = this.runtime.startAgentMessage(params.session, params.turnId);
+        }
+        this.runtime.deltaAgentMessage(params.session, params.turnId, msgItemId, ev.delta);
+      } else if (ev.type === "tool") {
+        if (reasoningItemId) {
+          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+          reasoningItemId = null;
+        }
+        toolCalls.push(ev.call);
+      } else if (ev.type === "usage") {
+        roundIn = ev.inputTokens;
+        roundOut = ev.outputTokens;
+        roundCached = ev.cachedTokens ?? 0;
+        roundReasoning = ev.reasoningTokens ?? 0;
+        sawUsage = true;
+      } else if (ev.type === "done") {
+        doneReason = ev.reason;
+      } else if (ev.type === "error") {
+        if (reasoningItemId) {
+          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+          reasoningItemId = null;
+        }
+        if (msgItemId) {
+          this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, assistantText);
+          msgItemId = null;
+        }
+        if (ev.code === "context-overflow") {
+          return {
+            assistantText,
+            toolCalls,
+            roundIn,
+            roundOut,
+            roundCached,
+            roundReasoning,
+            sawUsage,
+            doneReason,
+            overflowError: ev.message,
+          };
+        }
+        throw new Error(ev.message);
+      }
+    }
+
+    if (reasoningItemId) {
+      this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+      reasoningItemId = null;
+    }
+
+    let visibleText = assistantText;
+    if (toolCalls.length > 0 && visibleText.includes("<tool_call>")) {
+      visibleText = extractInlineToolCalls(visibleText, params.knownTools).cleanedText;
+    }
+    if (msgItemId) {
+      this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, visibleText);
+      msgItemId = null;
+    }
+
+    if (sawUsage && (roundIn > 0 || roundOut > 0)) {
+      const clampedCached = Math.min(roundIn, roundCached);
+      const uncachedInput = Math.max(0, roundIn - clampedCached);
+      this.runtime.recordTokenUsage(params.session, params.turnId, {
+        modelId: params.modelId,
+        inputTokens: uncachedInput,
+        outputTokens: roundOut,
+        ...(clampedCached > 0 ? { cachedTokens: clampedCached, cacheReadTokens: clampedCached } : {}),
+        ...(roundReasoning > 0 ? { reasoningTokens: roundReasoning } : {}),
+        durationMs: Date.now() - roundStartedAt,
+        contextWindowTokens: params.session.contextWindowTokens,
+      });
+    }
+
+    return {
+      assistantText: stripResidualThinkTags(visibleText),
+      toolCalls,
+      roundIn,
+      roundOut,
+      roundCached,
+      roundReasoning,
+      sawUsage,
+      doneReason,
+      overflowError: null,
+    };
   }
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
@@ -822,14 +1200,15 @@ export class ApiAgentHost implements AgentHost {
       }
     }
     const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
+    const thinkingEnabled = Boolean(ctx.reasoningEffort && ctx.reasoningEffort !== "none");
     const brain = this.makeBrainFor(modelId, ctx.reasoningEffort);
-    if (!this.config.brainFactory && session.contextWindowTokens == null && (modelId === "ancilla-inkling" || modelId === "ancilla-qwen38-nariq-25")) {
-      const model = (await this.getRemoteModels())?.find((entry) => entry["modelId"] === modelId);
-      if (typeof model?.["contextLimit"] === "number") session.contextWindowTokens = model["contextLimit"];
-    }
+    await this.resolveContextWindowTokens(session, modelId);
 
-    let history = this.histories.get(session.sessionId);
-    if (!history) {
+    const existingHistory = this.histories.get(session.sessionId);
+    let history: ChatMessage[];
+    if (existingHistory) {
+      history = existingHistory;
+    } else {
       // The runtime already journaled this turn. Its prompt and attachments are appended below.
       history = this.rebuildHistoryFromItems(session, turnId);
       this.histories.set(session.sessionId, history);
@@ -843,17 +1222,12 @@ export class ApiAgentHost implements AgentHost {
       ...(chatImages.length > 0 ? { images: chatImages } : {}),
     });
 
-    const windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
-    const thresholdTokens = Math.floor(windowTokens * AUTO_COMPACT_RATIO);
-    if (estimateChatHistoryTokens(history) >= thresholdTokens && history.length > 6) {
-      history = await this.compactHistory(session, history, 4, signal);
-    }
-
     const resolvedWorkspace = this.config.projectForSession
       ? this.config.projectForSession(session.sessionId)
       : session.workspaceRoot;
     const hasWorkspace = Boolean(resolvedWorkspace && resolvedWorkspace.trim() !== "");
     const activeTools = hasWorkspace ? API_AGENT_TOOLS : API_GENERAL_TOOLS;
+    const knownTools = new Set(activeTools.map((t) => t.name));
     const systemPrompt = hasWorkspace
       ? [
           `You are a coding agent working inside workspace "${resolvedWorkspace}".`,
@@ -863,96 +1237,278 @@ export class ApiAgentHost implements AgentHost {
         ].join(" ")
       : "You are a helpful, direct AI assistant. Answer clearly and concisely. Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs.";
 
-    let totalIn = 0;
-    let totalOut = 0;
-    const startedAt = Date.now();
+    const loopGuard = new ToolLoopGuard();
+    let lastMeasuredPromptTokens = 0;
+    let lastMeasuredOutputTokens = 0;
+    let unmeasuredAddedTokens = 0;
+    let autoCompactionsThisTurn = 0;
+    let lengthRecoveryUsed = false;
+    let executedAnyTools = false;
+    let didFinishWithoutTools = false;
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       if (signal.aborted) return;
 
-      const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...history];
-      let reasoningItemId: string | null = null;
-      let msgItemId: string | null = null;
-      let assistantText = "";
-      const toolCalls: ToolCall[] = [];
+      let windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      let budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
 
-      for await (const ev of brain.stream({
-        messages,
-        tools: activeTools,
+      const measuredEstimate =
+        lastMeasuredPromptTokens > 0 ? lastMeasuredPromptTokens + lastMeasuredOutputTokens + unmeasuredAddedTokens : 0;
+      const preflight = await this.ensureContextBudgetBeforeRound({
+        session,
+        turnId,
+        history,
+        systemPrompt,
+        activeTools,
+        windowTokens,
+        budget,
+        measuredEstimate,
+        autoCompactionsThisTurn,
         signal,
-        maxTokens: 4096,
-      })) {
-        if (ev.type === "thought") {
-          if (!reasoningItemId) {
-            reasoningItemId = this.runtime.startReasoning(session, turnId);
+      });
+      history = preflight.history;
+      if (preflight.pruned || preflight.compacted) {
+        lastMeasuredPromptTokens = 0;
+        lastMeasuredOutputTokens = 0;
+        unmeasuredAddedTokens = 0;
+      }
+      if (preflight.compacted) {
+        autoCompactionsThisTurn += 1;
+      }
+      let effectiveTokens = preflight.effectiveTokens;
+
+      let roundOutcome: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
+      for (let overflowAttempt = 0; overflowAttempt < 3; overflowAttempt += 1) {
+        if (signal.aborted) return;
+        windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+        budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+        const maxTokens = clampRoundMaxTokens(budget.maxOutputTokens, windowTokens, effectiveTokens);
+
+        const attemptResult = await this.streamSingleModelRound({
+          brain,
+          modelId,
+          session,
+          turnId,
+          messages: [{ role: "system", content: systemPrompt }, ...history],
+          tools: activeTools,
+          knownTools,
+          maxTokens,
+          signal,
+        });
+        if (!attemptResult.overflowError) {
+          roundOutcome = attemptResult;
+          break;
+        }
+        if (overflowAttempt >= 2) {
+          throw new Error(attemptResult.overflowError);
+        }
+
+        const parsedLimit = parseContextLimitFromError(attemptResult.overflowError);
+        if (parsedLimit && (!session.contextWindowTokens || parsedLimit < session.contextWindowTokens)) {
+          session.contextWindowTokens = parsedLimit;
+          windowTokens = parsedLimit;
+        }
+        const emergencyPrune = pruneStaleToolResults(history, {
+          keepRecentToolMessages: overflowAttempt === 0 ? 1 : 0,
+          minChars: 300,
+        });
+        if (emergencyPrune.prunedCount > 0) {
+          history = emergencyPrune.history;
+          this.histories.set(session.sessionId, history);
+        }
+        const emergencyRes = await this.compactHistory(session, history, {
+          trigger: "auto",
+          turnId,
+          keepTail: overflowAttempt === 0 ? 2 : 0,
+          emergency: true,
+          forMidTurnContinuation: true,
+          systemPrompt,
+          tools: activeTools,
+          windowTokens,
+          signal,
+        });
+        if (emergencyRes.outcome === "compacted") {
+          history = emergencyRes.history;
+          autoCompactionsThisTurn += 1;
+          effectiveTokens = emergencyRes.tokensAfter;
+        } else if (overflowAttempt === 0) {
+          const fullRes = await this.compactHistory(session, history, {
+            trigger: "auto",
+            turnId,
+            keepTail: 0,
+            emergency: true,
+            forMidTurnContinuation: true,
+            systemPrompt,
+            tools: activeTools,
+            windowTokens,
+            signal,
+          });
+          if (fullRes.outcome !== "compacted") {
+            throw new Error(attemptResult.overflowError);
           }
-          this.runtime.deltaReasoning(session, turnId, reasoningItemId, ev.delta);
-        } else if (ev.type === "text") {
-          if (reasoningItemId) {
-            this.runtime.completeReasoning(session, turnId, reasoningItemId);
-            reasoningItemId = null;
-          }
-          assistantText += ev.delta;
-          if (!msgItemId) {
-            msgItemId = this.runtime.startAgentMessage(session, turnId);
-          }
-          this.runtime.deltaAgentMessage(session, turnId, msgItemId, ev.delta);
-        } else if (ev.type === "tool") {
-          if (reasoningItemId) {
-            this.runtime.completeReasoning(session, turnId, reasoningItemId);
-            reasoningItemId = null;
-          }
-          toolCalls.push(ev.call);
-        } else if (ev.type === "usage") {
-          totalIn += ev.inputTokens;
-          totalOut += ev.outputTokens;
-        } else if (ev.type === "error") {
-          if (reasoningItemId) {
-            this.runtime.completeReasoning(session, turnId, reasoningItemId);
-            reasoningItemId = null;
-          }
-          if (msgItemId) {
-            this.runtime.completeAgentMessage(session, turnId, msgItemId, assistantText);
-          }
-          throw new Error(ev.message);
+          history = fullRes.history;
+          autoCompactionsThisTurn += 1;
+          effectiveTokens = fullRes.tokensAfter;
+        } else {
+          throw new Error(attemptResult.overflowError);
+        }
+        lastMeasuredPromptTokens = 0;
+        lastMeasuredOutputTokens = 0;
+        unmeasuredAddedTokens = 0;
+      }
+
+      if (!roundOutcome) {
+        break;
+      }
+
+      if (round === 0 && session.contextWindowTokens == null && (!this.config.brainFactory || Boolean(this.config.fetchImpl))) {
+        this.clearModelCache();
+        await this.resolveContextWindowTokens(session, modelId);
+        if (session.contextWindowTokens !== null) {
+          this.runtime.emitContextUsage(session, session.lastUsedTokens);
         }
       }
 
-      if (reasoningItemId) {
-        this.runtime.completeReasoning(session, turnId, reasoningItemId);
-        reasoningItemId = null;
+      let { assistantText, toolCalls } = roundOutcome;
+      if (roundOutcome.sawUsage && roundOutcome.roundIn > 0) {
+        lastMeasuredPromptTokens = roundOutcome.roundIn;
+        lastMeasuredOutputTokens = roundOutcome.roundOut;
+        unmeasuredAddedTokens = 0;
+      } else {
+        unmeasuredAddedTokens += estimateMessageTokens({ role: "assistant", content: assistantText, ...(toolCalls.length > 0 ? { toolCalls } : {}) });
       }
-      if (msgItemId) {
-        this.runtime.completeAgentMessage(session, turnId, msgItemId, assistantText);
+
+      if (toolCalls.length === 0 && roundOutcome.doneReason === "length" && assistantText.trim() === "" && !lengthRecoveryUsed) {
+        lengthRecoveryUsed = true;
+        const fastBrain = this.makeBrainFor(modelId, "none");
+        const recoveryMaxTokens = clampRoundMaxTokens(Math.min(4096, budget.maxOutputTokens), windowTokens, effectiveTokens);
+        const recovery = await this.streamSingleModelRound({
+          brain: fastBrain,
+          modelId,
+          session,
+          turnId,
+          messages: [
+            { role: "system", content: systemPrompt },
+            ...history,
+            {
+              role: "user",
+              content:
+                "Your previous response exhausted the output token limit before emitting a visible reply. Provide the next tool call or your concise final answer directly now.",
+            },
+          ],
+          tools: activeTools,
+          knownTools,
+          maxTokens: recoveryMaxTokens,
+          signal,
+        });
+        assistantText = recovery.assistantText;
+        toolCalls = recovery.toolCalls;
+        if (recovery.sawUsage && recovery.roundIn > 0) {
+          lastMeasuredPromptTokens = recovery.roundIn;
+          lastMeasuredOutputTokens = recovery.roundOut;
+          unmeasuredAddedTokens = 0;
+        }
       }
 
       if (toolCalls.length === 0) {
         if (assistantText.trim() !== "") {
           history.push({ role: "assistant", content: assistantText });
+          didFinishWithoutTools = true;
         }
         break;
       }
 
-      history.push({ role: "assistant", content: assistantText, toolCalls });
+      const normalizedCalls = toolCalls.map((call) => {
+        const repaired = repairToolCallArguments(call.arguments);
+        return repaired.repaired ? { ...call, arguments: repaired.json } : call;
+      });
+      history.push({ role: "assistant", content: assistantText, toolCalls: normalizedCalls });
+      executedAnyTools = true;
 
-      for (const call of toolCalls) {
-        if (signal.aborted) return;
-        const output = await this.executeToolWithApproval(session, turnId, call, signal);
-        history.push({
+      const toolLimits = {
+        maxReadChars: budget.maxReadChars,
+        maxCmdOutputChars: budget.maxCmdOutputChars,
+      };
+      const appendToolResult = (call: ToolCall, rawOutput: string): void => {
+        const isErr = rawOutput.startsWith("Error:");
+        const warning = loopGuard.record(call.name, parseToolArgs(call.arguments), isErr);
+        const finalContent = warning ? `${rawOutput}\n\n${warning}` : rawOutput;
+        const toolMsg: ChatMessage = {
           role: "tool",
           toolCallId: call.id,
           name: call.name,
-          content: output,
-        });
+          content: finalContent,
+        };
+        history.push(toolMsg);
+        unmeasuredAddedTokens += estimateMessageTokens(toolMsg);
+      };
+
+      let idx = 0;
+      while (idx < normalizedCalls.length) {
+        if (signal.aborted) return;
+        const current = normalizedCalls[idx]!;
+        if (isReadOnlyAgentTool(current.name)) {
+          const batch: ToolCall[] = [];
+          while (idx < normalizedCalls.length && isReadOnlyAgentTool(normalizedCalls[idx]!.name)) {
+            batch.push(normalizedCalls[idx]!);
+            idx += 1;
+          }
+          const outputs = await Promise.all(
+            batch.map((c) => this.executeToolWithApproval(session, turnId, c, signal, toolLimits)),
+          );
+          for (let j = 0; j < batch.length; j += 1) {
+            appendToolResult(batch[j]!, outputs[j]!);
+          }
+        } else {
+          const output = await this.executeToolWithApproval(session, turnId, current, signal, toolLimits);
+          appendToolResult(current, output);
+          idx += 1;
+        }
       }
     }
 
-    if (totalIn > 0 || totalOut > 0) {
-      this.runtime.recordTokenUsage(session, turnId, {
-        inputTokens: totalIn,
-        outputTokens: totalOut,
-        durationMs: Date.now() - startedAt,
+    if (!didFinishWithoutTools && executedAnyTools && !signal.aborted) {
+      const windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      const budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+      const measuredEstimate =
+        lastMeasuredPromptTokens > 0 ? lastMeasuredPromptTokens + lastMeasuredOutputTokens + unmeasuredAddedTokens : 0;
+      const preflight = await this.ensureContextBudgetBeforeRound({
+        session,
+        turnId,
+        history,
+        systemPrompt,
+        activeTools: [],
+        windowTokens,
+        budget,
+        measuredEstimate,
+        autoCompactionsThisTurn,
+        signal,
       });
+      history = preflight.history;
+      const synthesisPrompt: ChatMessage = {
+        role: "user",
+        content:
+          "You have reached the tool step limit for this turn. Using only the verified files and command outputs already in context above, present a clear, accurate final answer summarizing your findings and any remaining gaps.",
+      };
+      const finalMaxTokens = clampRoundMaxTokens(
+        budget.maxOutputTokens,
+        windowTokens,
+        preflight.effectiveTokens + estimateMessageTokens(synthesisPrompt),
+      );
+      const finalOutcome = await this.streamSingleModelRound({
+        brain,
+        modelId,
+        session,
+        turnId,
+        messages: [{ role: "system", content: systemPrompt }, ...history, synthesisPrompt],
+        tools: [],
+        knownTools,
+        maxTokens: finalMaxTokens,
+        signal,
+      });
+      if (finalOutcome.assistantText.trim() !== "") {
+        history.push(synthesisPrompt, { role: "assistant", content: finalOutcome.assistantText });
+      }
     }
   }
 
@@ -961,6 +1517,10 @@ export class ApiAgentHost implements AgentHost {
     turnId: string,
     call: ToolCall,
     signal: AbortSignal,
+    limits: { maxReadChars: number; maxCmdOutputChars: number } = {
+      maxReadChars: MAX_READ_CHARS,
+      maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
+    },
   ): Promise<string> {
     const args = parseToolArgs(call.arguments);
     const cmdText = call.name === "shell" && typeof args["command"] === "string" ? args["command"] : undefined;
@@ -1022,7 +1582,7 @@ export class ApiAgentHost implements AgentHost {
     }
 
     try {
-      const output = await this.runToolBody(session, turnId, itemId, call.name, args, signal);
+      const output = await this.runToolBody(session, turnId, itemId, call.name, args, signal, limits);
       this.runtime.completeToolCall(session, turnId, itemId, {
         status: "completed",
         output,
@@ -1046,6 +1606,10 @@ export class ApiAgentHost implements AgentHost {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    limits: { maxReadChars: number; maxCmdOutputChars: number } = {
+      maxReadChars: MAX_READ_CHARS,
+      maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
+    },
   ): Promise<string> {
     const root = session.workspaceRoot || process.cwd();
 
@@ -1066,9 +1630,36 @@ export class ApiAgentHost implements AgentHost {
       if (file.content === undefined) {
         return `[${file.kind}: ${file.path}, ${file.size} bytes — binary/media file]`;
       }
-      return file.content.length > MAX_READ_CHARS
-        ? `${file.content.slice(0, MAX_READ_CHARS)}\n... (truncated at ${MAX_READ_CHARS} chars)`
-        : file.content;
+      const parseLineParam = (raw: unknown): number | null => {
+        const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+        return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : null;
+      };
+      const startLine = parseLineParam(args["start_line"]);
+      const endLine = parseLineParam(args["end_line"]);
+      if (startLine !== null || endLine !== null) {
+        const lines = file.content.split(/\r?\n/);
+        const totalLines = lines.length;
+        const start = startLine !== null ? Math.max(1, Math.min(startLine, Math.max(1, totalLines))) : 1;
+        const end = endLine !== null ? Math.max(start, Math.min(endLine, totalLines)) : totalLines;
+        const sliced = totalLines === 0 ? "" : lines.slice(start - 1, end).join("\n");
+        const body = truncateToolOutput(
+          sliced,
+          limits.maxReadChars,
+          "file",
+          `narrow start_line/end_line range (total ${totalLines} lines)`,
+        );
+        return `[${file.path} lines ${start}-${end} of ${totalLines}]\n${body}`;
+      }
+      if (file.content.length <= limits.maxReadChars) {
+        return file.content;
+      }
+      const totalLines = file.content.split(/\r?\n/).length;
+      return truncateToolOutput(
+        file.content,
+        limits.maxReadChars,
+        "file",
+        `use read_file with start_line/end_line (${totalLines} lines total)`,
+      );
     }
 
     if (name === "search_files") {
@@ -1128,13 +1719,20 @@ export class ApiAgentHost implements AgentHost {
           windowsHide: true,
         });
         let out = "";
+        let streamSent = 0;
         let timedOut = false;
         const append = (buf: Buffer): void => {
           const text = buf.toString("utf8");
-          if (out.length < MAX_CMD_OUTPUT_CHARS) {
-            const slice = text.slice(0, MAX_CMD_OUTPUT_CHARS - out.length);
-            out += slice;
+          if (streamSent < 48_000) {
+            const slice = text.slice(0, 48_000 - streamSent);
+            streamSent += slice.length;
             this.runtime.deltaToolOutput(session, turnId, itemId, slice);
+          }
+          out += text;
+          if (out.length > MAX_RAW_CMD_BUFFER_CHARS) {
+            const keepHead = 48_000;
+            const keepTail = MAX_RAW_CMD_BUFFER_CHARS - keepHead;
+            out = `${out.slice(0, keepHead)}\n... [command stream clipped] ...\n${out.slice(-keepTail)}`;
           }
         };
         child.stdout.on("data", append);
@@ -1165,7 +1763,11 @@ export class ApiAgentHost implements AgentHost {
           clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
           const header = timedOut ? "[timed out]" : `[exit ${code ?? 0}]`;
-          resolveCmd(`${header}\n${out.trim() || "(no output)"}`);
+          const trimmed = out.trim();
+          const body = trimmed
+            ? truncateToolOutput(trimmed, limits.maxCmdOutputChars, "command", "rerun targeted command if full output is needed")
+            : "(no output)";
+          resolveCmd(`${header}\n${body}`);
         });
       });
     }
@@ -1235,7 +1837,7 @@ export class ApiAgentHost implements AgentHost {
         .replace(/<[^>]+>/g, " ")
         .replace(/\s+/g, " ")
         .trim();
-      return `URL: ${parsedUrl.toString()}\n\n${stripped.slice(0, MAX_READ_CHARS)}`;
+      return `URL: ${parsedUrl.toString()}\n\n${truncateToolOutput(stripped, limits.maxReadChars, "file")}`;
     }
 
     throw new Error(`Unknown tool "${name}".`);
