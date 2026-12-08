@@ -41,11 +41,11 @@ export function Pick<T extends string | number | null>({
     : "overflow-x-auto overscroll-x-contain [scrollbar-width:thin]";
 
   return (
-    <div className={cn("flex max-w-full min-w-0 items-center gap-1 rounded-lg bg-sunken p-0.5", flowStyle, className)}>
+    <div className={cn("flex max-w-full min-w-0 items-center gap-1 rounded-xl border border-line/75 bg-sunken/85 p-1", flowStyle, className)}>
       {options.map((item) => {
         const isChosen = item.value === value;
         const buttonTheme = isChosen
-          ? "selected-control bg-raised text-fg"
+          ? "selected-control bg-raised text-fg shadow-[0_1px_2px_oklch(0_0_0/0.08)]"
           : "text-muted hover:text-fg";
         return (
           <button
@@ -56,7 +56,7 @@ export function Pick<T extends string | number | null>({
             title={item.hint}
             type="button"
             className={cn(
-              "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-40",
+              "h-[28px] shrink-0 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-40",
               buttonTheme,
             )}
           >
@@ -70,11 +70,12 @@ export function Pick<T extends string | number | null>({
 
 export function Section({ title, children }: { title: ReactNode; children: ReactNode }) {
   return (
-    <section className="mt-6">
-      <h2 className="mb-2 flex items-center gap-2 text-xs leading-4 font-medium tracking-[0.04em] text-muted uppercase">
+    <section className="mt-7">
+      <h2 className="mb-2.5 flex items-center gap-2 font-mono text-[11px] leading-4 font-semibold tracking-[0.07em] text-muted uppercase">
+        <span className="size-1.5 rounded-full bg-brand/80" aria-hidden="true" />
         {title}
       </h2>
-      <div className="overflow-hidden rounded-xl bg-raised shadow-panel">{children}</div>
+      <div className="overflow-hidden rounded-2xl border border-line/80 bg-raised/95 shadow-[var(--shadow-card)]">{children}</div>
     </section>
   );
 }
@@ -92,7 +93,7 @@ export function Row({
 }) {
   const textTone = descriptionClassName ?? "text-muted";
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-t border-line px-4 py-3 first:border-t-0">
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-t border-line px-5 py-3.5 first:border-t-0">
       <div className="min-w-[13rem] flex-1 basis-64">
         <p className="text-sm text-fg">{label}</p>
         {description ? <p className={cn("mt-0.5 text-xs text-pretty", textTone)}>{description}</p> : null}

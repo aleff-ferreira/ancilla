@@ -74,51 +74,57 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
     }
   };
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-[440px] flex-col justify-center px-6" role="main">
-      <h1 className="text-lg font-semibold text-fg">{"Connect to a daemon"}</h1>
-      <p className="mt-1 text-xs text-pretty text-muted" id="daemon-connect-desc">
-        Leave the address empty to use the server that served this page. A daemon elsewhere has to be started with{" "}
-        <code className="mx-1 rounded bg-sunken px-1 py-0.5 font-mono text-2xs">--allow-origin {window.location.origin}</code>{" "}
-        {"and, unless it is on this machine, reached over HTTPS."}
-      </p>
-      <form className="mt-5 flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
-        <label className="flex flex-col gap-1" htmlFor="daemon-address-input">
-          <span className="text-sm text-fg">{"Address"}</span>
-          <input
-            id="daemon-address-input"
-            autoFocus={true}
-            autoComplete="url"
-            value={targetAddress}
-            onChange={(e) => setTargetAddress(e.target.value)}
-            placeholder={"https://box.example:3127"}
-            className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
-          />
-        </label>
-        <label className="flex flex-col gap-1" htmlFor="daemon-token-input">
-          <span className="text-sm text-fg">{"Token"}</span>
-          <input
-            id="daemon-token-input"
-            type={"password"}
-            autoComplete="current-password"
-            value={authToken}
-            onChange={(e) => setAuthToken(e.target.value)}
-            placeholder={"Only if the daemon was started with --token"}
-            className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
-          />
-        </label>
-        {errorMessage ? (
-          <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-pretty text-danger-text">
-            {errorMessage}
-          </p>
-        ) : null}
-        <button
-          type={"submit"}
-          aria-label="Connect to daemon"
-          disabled={isVerifying}
-          aria-busy={isVerifying}
-          className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg transition-colors duration-100 hover:bg-brand-hover disabled:opacity-60"
-        >{isVerifying ? "Verifying..." : "Connect"}</button>
-      </form>
+    <main className="cyber-grid-canvas mx-auto flex min-h-dvh w-full items-center justify-center px-6 py-10" role="main">
+      <div className="w-full max-w-[440px] rounded-2xl border border-line/80 bg-raised/90 p-6 shadow-[var(--shadow-card)] backdrop-blur-xl">
+        <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-brand-line/40 bg-brand-soft/60 px-2.5 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.06em] text-brand-text uppercase">
+          <span className="telemetry-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
+          <span>Ancilla Link</span>
+        </div>
+        <h1 className="text-lg font-semibold tracking-[-0.01em] text-fg">{"Connect to a daemon"}</h1>
+        <p className="mt-1 text-xs text-pretty text-muted" id="daemon-connect-desc">
+          Leave the address empty to use the server that served this page. A daemon elsewhere has to be started with{" "}
+          <code className="mx-1 rounded bg-sunken px-1 py-0.5 font-mono text-2xs">--allow-origin {window.location.origin}</code>{" "}
+          {"and, unless it is on this machine, reached over HTTPS."}
+        </p>
+        <form className="mt-5 flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
+          <label className="flex flex-col gap-1" htmlFor="daemon-address-input">
+            <span className="text-sm text-fg">{"Address"}</span>
+            <input
+              id="daemon-address-input"
+              autoFocus={true}
+              autoComplete="url"
+              value={targetAddress}
+              onChange={(e) => setTargetAddress(e.target.value)}
+              placeholder={"https://box.example:3127"}
+              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+            />
+          </label>
+          <label className="flex flex-col gap-1" htmlFor="daemon-token-input">
+            <span className="text-sm text-fg">{"Token"}</span>
+            <input
+              id="daemon-token-input"
+              type={"password"}
+              autoComplete="current-password"
+              value={authToken}
+              onChange={(e) => setAuthToken(e.target.value)}
+              placeholder={"Only if the daemon was started with --token"}
+              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+            />
+          </label>
+          {errorMessage ? (
+            <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-pretty text-danger-text">
+              {errorMessage}
+            </p>
+          ) : null}
+          <button
+            type={"submit"}
+            aria-label="Connect to daemon"
+            disabled={isVerifying}
+            aria-busy={isVerifying}
+            className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg shadow-[0_2px_10px_-2px_color-mix(in_oklch,var(--brand)_45%,transparent)] transition-colors duration-100 hover:bg-brand-hover disabled:opacity-60"
+          >{isVerifying ? "Verifying..." : "Connect"}</button>
+        </form>
+      </div>
     </main>
   );
 }

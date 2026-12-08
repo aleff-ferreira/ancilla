@@ -8,8 +8,8 @@ function StopTurnHeaderButton({ sessionId }: { sessionId: string }) {
 
 function GitBranchHeaderChip({ branch }: { branch: string | null }) {
   if (!branch) return null;
-  return ( <span className="hidden min-w-0 items-center gap-1 text-xs text-subtle lg:flex">
-      <GitBranchIcon size={12} className="shrink-0" /><span className="truncate font-mono text-2xs">{branch}</span>
+  return ( <span className="hidden min-w-0 items-center gap-1.5 rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-xs text-subtle lg:flex">
+      <GitBranchIcon size={11} className="shrink-0 text-brand-text/80" /><span className="truncate font-mono text-[11px]">{branch}</span>
     </span>
   );
 }
@@ -141,7 +141,7 @@ export function ThreadView(props: { sessionId: string }) {
   return ( <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
       <ThreadHeader session={session} thread={thread} running={running} busy={busy} crew={crew} crewStale={crewStale} />
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        <div className="@container flex min-w-0 flex-1 flex-col">
+        <div className="@container cyber-grid-canvas flex min-w-0 flex-1 flex-col">
           {thread ? <Transcript sessionId={props.sessionId} thread={thread} /> : <div className="min-h-0 flex-1" />}
           <Dock session={session} thread={thread} running={running} crew={crew} crewStale={crewStale} />
         </div>
@@ -463,7 +463,7 @@ function ThreadHeader(props: {
     }
   };
 
-  return ( <header data-drag-region {...dragAreaProps} className="@container flex h-12 shrink-0 items-center gap-1.5 overflow-hidden border-b border-line px-3">
+  return ( <header data-drag-region {...dragAreaProps} className="@container flex h-12 shrink-0 items-center gap-2 overflow-hidden border-b border-line/80 bg-bg/80 px-4 backdrop-blur-md">
       <TrafficLightSpacer />
       <SidebarToggle />
       <div className="flex min-w-0 flex-1 items-center gap-2 pl-1">

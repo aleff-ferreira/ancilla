@@ -206,7 +206,7 @@ function SidebarNavItem({
 }) {
   const rowTone = isSelected ? "text-fg" : "text-muted hover:bg-hover hover:text-fg";
   return (
-    <button type="button" onClick={onActivate} aria-current={isSelected ? "page" : undefined} className={cn("selection-row group/nav relative flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-sm transition-colors duration-100", rowTone)}>
+    <button type="button" onClick={onActivate} aria-current={isSelected ? "page" : undefined} className={cn("selection-row group/nav relative flex h-[34px] w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors duration-100", rowTone)}>
       <span className="flex size-4 shrink-0 items-center justify-center">{iconElement}</span>
       <span className="min-w-0 flex-1 truncate text-left">{itemLabel}</span>
       <span className="hidden shrink-0 @min-[16rem]:block">
@@ -228,11 +228,17 @@ function SidebarHeader({
   onSearchThreads: () => void;
 }) {
   const topDrag = useOverlayDragProps();
+  const version = useApp((s) => s.env?.version ?? null);
   return (
-    <div data-drag-region {...topDrag} className="flex flex-col gap-px px-2 pt-2 pb-1.5">
-      <div className="mb-2 flex h-8 items-center gap-2 pr-0.5 pl-1.5">
+    <div data-drag-region {...topDrag} className="flex flex-col gap-0.5 px-2.5 pt-2.5 pb-2">
+      <div className="mb-2 flex h-8 items-center gap-2 pr-0.5 pl-1">
         <Logo size={22} />
-        <span className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Ancilla</span>
+        <span className="text-[14px] font-semibold tracking-[-0.015em] text-fg">Ancilla</span>
+        {version ? (
+          <span className="rounded-md border border-line/75 bg-sunken/80 px-1.5 py-px font-mono text-[10px] font-medium tracking-[0.02em] text-subtle">
+            {`v${version}`}
+          </span>
+        ) : null}
         <span className="flex-1" />
         <TipIconButton tip="Hide sidebar" label="Hide sidebar" icon={<SidebarSimpleIcon size={16} />} shortcut={[MOD, "B"]} onClick={onCollapseSidebar} />
       </div>
@@ -1663,11 +1669,11 @@ function SidebarBottomBar() {
   ].filter(Boolean);
 
   return (
-    <div className="flex shrink-0 flex-col gap-1.5 border-t border-line/80 px-2.5 pt-2 pb-2">
-      <div className="flex items-center justify-between gap-2 px-1">
+    <div className="flex shrink-0 flex-col gap-2 border-t border-line/80 bg-sunken/40 px-3 pt-2.5 pb-2.5">
+      <div className="flex items-center justify-between gap-2 px-0.5">
         <Tip label={footerHoverText} side="top" align="start">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted" tabIndex={0}>
-            <span className={cn("size-1.5 shrink-0 rounded-full", connectionBanner.dotClass)} aria-hidden="true" />
+            <span className={cn("telemetry-dot size-1.5 shrink-0 rounded-full", connectionBanner.dotClass)} aria-hidden="true" />
             <span className="truncate font-medium">{connectionBanner.message}</span>
           </div>
         </Tip>
@@ -1676,8 +1682,8 @@ function SidebarBottomBar() {
           <ActivityButton />
         </div>
       </div>
-      <div className="flex items-center justify-between gap-0.5">
-        <div className="flex items-center gap-0.5">
+      <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center gap-1">
           <TipIconButton
             tip="Refresh threads from Muse"
             label="Refresh threads from Muse"

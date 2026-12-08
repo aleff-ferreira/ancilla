@@ -20,6 +20,7 @@ import { Button, Logo, Spinner, cn } from "../ui/primitives.js";
 import {
   ArrowsClockwiseIcon,
   CaretDownIcon,
+  CaretRightIcon,
   CheckIcon,
   FolderIcon,
   FolderPlusIcon,
@@ -28,7 +29,48 @@ import { FolderArt } from "./FolderArt.js";
 import { MuseSubscriptionCard } from "../settings/MuseSignIn.js";
 import { LinuxSetupCard } from "../settings/LinuxSetup.js";
 
-const HERO_TITLE_STYLE = "font-display text-[2.125rem] leading-[1.14] font-normal tracking-[-0.022em] text-fg text-balance";
+const HERO_TITLE_STYLE = "font-display text-[2.2rem] leading-[1.14] font-normal tracking-[-0.025em] text-fg text-balance";
+
+function SystemTelemetryStrip({
+  providerId,
+  accountId,
+}: {
+  providerId: string;
+  accountId: string | null;
+}) {
+  const ctrl = useController();
+  const providers = useApp((s) => s.providers);
+  const accounts = useApp((s) => s.accounts);
+  const version = useApp((s) => s.env?.version ?? null);
+
+  let targetName = "Meta Muse";
+  if (providerId === "muse") {
+    const matched = accountId ? accounts?.find((a) => a.id === accountId)?.name : null;
+    targetName = matched ? `Muse · ${matched}` : "Meta Muse";
+  } else {
+    const prov = providers?.find((p) => p.id === providerId);
+    const acct = accountId ? prov?.accounts.find((a) => a.id === accountId) : null;
+    targetName = acct?.name ?? prov?.displayName ?? providerId;
+  }
+
+  return (
+    <div className="mb-4 flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => ctrl.navigate({ kind: "settings" })}
+        title="Open provider and connection settings"
+        className="inline-flex h-7 items-center gap-2 rounded-full border border-line/80 bg-raised/75 px-3 text-xs text-muted shadow-[var(--shadow-soft)] backdrop-blur-md transition-[border-color,background-color,color] duration-150 hover:border-brand-line/60 hover:bg-raised hover:text-fg"
+      >
+        <span className="telemetry-dot size-1.5 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+        <span className="font-mono text-[10.5px] font-semibold tracking-[0.09em] text-fg/85 uppercase">
+          Ancilla{version ? ` ${version}` : ""}
+        </span>
+        <span aria-hidden="true" className="text-line-strong">/</span>
+        <span className="max-w-[260px] truncate font-medium text-brand-text">{targetName}</span>
+      </button>
+    </div>
+  );
+}
 
 export function nearCapHint(
   project: ProjectView,
@@ -120,11 +162,11 @@ function ProjectSelectorMenu({
       <Menu>
         <MenuTrigger asChild>
           <button
-            className="inline-flex items-baseline gap-1 rounded-md text-brand-text underline decoration-dotted decoration-[1.5px] underline-offset-[7px] outline-offset-4 transition-colors hover:decoration-solid data-[state=open]:decoration-solid"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-brand-line/40 bg-brand-soft/65 px-2.5 py-0.5 text-brand-text shadow-[inset_0_1px_0_oklch(1_0_0/0.06)] transition-[background-color,border-color,box-shadow] duration-150 hover:border-brand-line/80 hover:bg-brand-soft data-[state=open]:border-brand-line data-[state=open]:bg-brand-soft"
             type="button"
           >
             <span>{project?.displayName ?? "General"}</span>
-            <CaretDownIcon size={22} weight="regular" aria-hidden="true" className="translate-y-[3px] self-center" />
+            <CaretDownIcon size={20} weight="regular" aria-hidden="true" className="translate-y-[1px] self-center opacity-80" />
           </button>
         </MenuTrigger>
         <MenuContent className="w-[320px] p-1">
@@ -159,18 +201,22 @@ function RecentThreadCard({
   if (!recentSessions.length) return null;
 
   return (
-    <nav className="mt-12" aria-label={`Recent threads in ${project?.displayName ?? "General"}`}>
-      <h2 className="px-2 text-xs font-medium text-subtle">Recent in {project?.displayName ?? "General"}</h2>
-      <ul className="mt-2 flex flex-col gap-0.5 list-none p-0">
+    <nav className="mt-10" aria-label={`Recent threads in ${project?.displayName ?? "General"}`}>
+      <h2 className="flex items-center gap-2 px-1 font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
+        <span className="size-1 rounded-full bg-brand/75" aria-hidden="true" />
+        Recent in {project?.displayName ?? "General"}
+      </h2>
+      <ul className="mt-2.5 flex flex-col gap-1.5 list-none p-0">
         {recentSessions.map((item) => (
           <li key={item.sessionId}>
             <button
               type="button"
               onClick={() => onLaunch(item.sessionId)}
-              className="group/recent flex h-9 w-full items-center gap-3 rounded-lg border border-transparent px-2.5 text-left transition-[background-color,border-color,color] duration-150 hover:border-line/70 hover:bg-raised/85 hover:shadow-[var(--shadow-soft)]"
+              className="group/recent flex h-10 w-full items-center gap-3 rounded-xl border border-line/65 bg-raised/60 px-3.5 text-left backdrop-blur-sm transition-[background-color,border-color,box-shadow,color] duration-150 hover:border-brand-line/55 hover:bg-raised/95 hover:shadow-[var(--shadow-soft)]"
             >
               <span className="flex-1 min-w-0 truncate text-sm text-muted transition-colors group-hover/recent:text-fg">{item.title}</span>
-              <span className="shrink-0 text-xs text-subtle tabular-nums">{relativeTime(item.activityAt, clockNow)}</span>
+              <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{relativeTime(item.activityAt, clockNow)}</span>
+              <CaretRightIcon size={12} className="shrink-0 text-subtle opacity-0 transition-opacity duration-150 group-hover/recent:opacity-80" aria-hidden="true" />
             </button></li>
         ))}
       </ul>
@@ -216,8 +262,9 @@ export function NewThread(props: { cwd: string | null }) {
   return (
     <div className="flex-1 flex flex-col h-full min-w-0">
       <TopBar />
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <main className="mx-auto flex min-h-full w-full max-w-[720px] flex-col justify-center px-6 pt-6 pb-[12vh]">
+      <div className="cyber-grid-canvas min-h-0 flex-1 overflow-y-auto">
+        <main className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-center px-6 pt-8 pb-[10vh]">
+          <SystemTelemetryStrip providerId={providerId} accountId={accountId} />
           <h1 className={HERO_TITLE_STYLE}>
             Start a thread in <ProjectSelectorMenu project={matchedProject} projects={workspaceProjects} />
           </h1>

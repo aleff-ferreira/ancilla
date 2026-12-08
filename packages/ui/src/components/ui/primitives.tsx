@@ -12,7 +12,7 @@ export const isMac: boolean = typeof navigator !== "undefined" && Boolean(naviga
 export const MOD = isMac ? "Cmd" : "Ctrl";
 
 export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
-  const base = "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-line bg-raised px-1 font-sans text-2xs font-medium text-muted";
+  const base = "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-line-strong/80 bg-sunken/90 px-1 font-mono text-[10px] font-medium tracking-[0.02em] text-muted shadow-[inset_0_-1px_0_var(--border)]";
   return <kbd className={cn(base, className)}>{children}</kbd>;
 }
 
@@ -31,7 +31,7 @@ export function Shimmer({ children, className }: { children: ReactNode; classNam
 
 export function Toggle({ checked, onChange, label, disabled, id, className }: { checked: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean; id?: string; className?: string }) {
   return (
-    <Switch.Root id={id} checked={checked} onCheckedChange={onChange} disabled={disabled} aria-label={label} className={cn("relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full bg-line-strong outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-accent", className)}>
+    <Switch.Root id={id} checked={checked} onCheckedChange={onChange} disabled={disabled} aria-label={label} className={cn("relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full bg-line-strong outline-none transition-[background-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-brand data-[state=checked]:shadow-[0_0_10px_color-mix(in_oklch,var(--brand)_40%,transparent)]", className)}>
       <Switch.Thumb className="block size-3.5 translate-x-0.5 rounded-full bg-white shadow-[0_1px_2px_oklch(0_0_0/0.3)] transition-transform duration-150 ease-out data-[state=checked]:translate-x-4" />
     </Switch.Root>
   );
@@ -47,9 +47,9 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 function resolveButtonClasses(v: ButtonVariant, s: ButtonSize): string {
   let style = "";
   switch (v) {
-    case "primary": style = "bg-inverse text-inverse-fg hover:opacity-90"; break;
-    case "accent": style = "bg-accent text-accent-fg hover:bg-accent-hover"; break;
-    case "secondary": style = "bg-raised text-fg shadow-btn hover:bg-hover"; break;
+    case "primary": style = "bg-inverse text-inverse-fg shadow-[inset_0_1px_0_oklch(1_0_0/0.12),0_1px_3px_oklch(0_0_0/0.22)] hover:opacity-92"; break;
+    case "accent": style = "bg-accent text-accent-fg shadow-[0_1px_4px_oklch(0_0_0/0.22)] hover:bg-accent-hover"; break;
+    case "secondary": style = "bg-raised text-fg shadow-btn hover:border-line-strong hover:bg-hover"; break;
     case "ghost": style = "text-muted hover:bg-hover hover:text-fg"; break;
     case "danger": style = "text-danger-text shadow-[0_0_0_1px_var(--border-strong)] hover:bg-danger-soft"; break;
   }

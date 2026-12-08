@@ -14,25 +14,27 @@
  */
 :root {
   color-scheme: light;
-  --bg: oklch(0.992 0.002 170);
-  --bg-sidebar: oklch(0.967 0.004 170);
+  --bg: oklch(0.986 0.004 176);
+  --bg-sidebar: oklch(0.958 0.006 178);
   --bg-raised: oklch(1 0 0);
-  --bg-sunken: oklch(0.962 0.004 170);
-  --bg-hover: oklch(0.25 0.02 170 / 0.05);
-  --bg-active: oklch(0.25 0.02 170 / 0.085);
-  --bg-inverse: oklch(0.22 0.01 170);
-  --fg-inverse: oklch(0.985 0.002 170);
-  --border: oklch(0.25 0.02 170 / 0.1);
-  --border-strong: oklch(0.25 0.02 170 / 0.2);
-  --fg: oklch(0.2 0.01 170);
-  --fg-muted: oklch(0.43 0.012 170);
-  --fg-subtle: oklch(0.49 0.012 170);
-  --brand: oklch(0.51201 0.09518 173.605);
-  --brand-hover: oklch(0.45576 0.08594 171.69);
+  --bg-sunken: oklch(0.952 0.006 178);
+  --bg-hover: oklch(0.24 0.024 175 / 0.055);
+  --bg-active: oklch(0.24 0.024 175 / 0.09);
+  --bg-inverse: oklch(0.19 0.015 178);
+  --fg-inverse: oklch(0.985 0.003 172);
+  --border: oklch(0.22 0.02 175 / 0.1);
+  --border-strong: oklch(0.22 0.02 175 / 0.19);
+  --fg: oklch(0.185 0.014 176);
+  --fg-muted: oklch(0.42 0.015 175);
+  --fg-subtle: oklch(0.5 0.015 175);
+  --brand: oklch(0.505 0.125 168);
+  --brand-hover: oklch(0.445 0.115 167);
   --brand-fg: oklch(1 0 0);
-  --brand-text: var(--brand-hover);
-  --brand-soft: color-mix(in oklch, var(--brand) 9%, transparent);
-  --brand-line: color-mix(in oklch, var(--brand) 30%, transparent);
+  --brand-text: oklch(0.435 0.115 167);
+  --brand-soft: color-mix(in oklch, var(--brand) 10%, transparent);
+  --brand-line: color-mix(in oklch, var(--brand) 34%, transparent);
+  --cyber: oklch(0.54 0.135 204);
+  --cyber-soft: color-mix(in oklch, var(--cyber) 10%, transparent);
   --selection-bg: var(--brand-soft);
   --selection-line: var(--brand);
   --focus-ring: var(--brand-text);
@@ -65,8 +67,10 @@
   --sh-comment: oklch(0.55 0.01 255);
   /* Elevation: a hairline ring plus a short layered shadow, never a wide blur. */
   --elev-btn: 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0.2 0.02 170 / 0.06);
-  --elev-card: 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 170 / 0.04), 0 4px 12px -4px oklch(0.2 0.02 170 / 0.06);
-  --canvas-glow: radial-gradient(92% 48% at 50% -10%, color-mix(in oklch, var(--brand) 5.5%, transparent) 0%, transparent 72%);
+  --elev-card: 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 175 / 0.04), 0 8px 22px -10px oklch(0.2 0.02 175 / 0.09);
+  --canvas-glow:
+    radial-gradient(85% 44% at 48% -8%, color-mix(in oklch, var(--brand) 7%, transparent) 0%, transparent 72%),
+    radial-gradient(52% 38% at 92% 4%, color-mix(in oklch, var(--cyber) 5.5%, transparent) 0%, transparent 74%);
   /* First-run folder art (Rare UI FolderComponent), in the brand family. */
   --folder-back: oklch(0.62 0.09 170);
   --folder-flap: oklch(0.5 0.09 170 / 0.75);
@@ -99,23 +103,27 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: oklch(0.178 0.009 175);
-  --bg-sidebar: oklch(0.152 0.008 175);
-  --bg-raised: oklch(0.22 0.012 175);
-  --bg-sunken: oklch(0.148 0.008 175);
-  --bg-hover: oklch(0.98 0.008 165 / 0.05);
-  --bg-active: oklch(0.98 0.008 165 / 0.085);
-  --bg-inverse: oklch(0.95 0.008 160);
-  --fg-inverse: oklch(0.17 0.008 175);
-  --border: oklch(0.98 0.008 165 / 0.08);
-  --border-strong: oklch(0.98 0.008 165 / 0.15);
-  --fg: oklch(0.955 0.008 160);
-  --fg-muted: oklch(0.76 0.01 165);
-  --fg-subtle: oklch(0.67 0.012 165);
-  --brand: oklch(0.77294 0.15349 163.223);
-  --brand-hover: oklch(0.84519 0.12995 164.978);
-  --brand-fg: oklch(0.21981 0.02976 168.555);
-  --brand-text: oklch(0.84519 0.12995 164.978);
+  --bg: oklch(0.13 0.011 182);
+  --bg-sidebar: oklch(0.106 0.012 184);
+  --bg-raised: oklch(0.168 0.014 180);
+  --bg-sunken: oklch(0.098 0.01 185);
+  --bg-hover: oklch(0.98 0.012 170 / 0.055);
+  --bg-active: oklch(0.98 0.014 170 / 0.095);
+  --bg-inverse: oklch(0.955 0.008 165);
+  --fg-inverse: oklch(0.14 0.012 182);
+  --border: oklch(0.98 0.012 170 / 0.085);
+  --border-strong: oklch(0.98 0.015 170 / 0.16);
+  --fg: oklch(0.955 0.008 165);
+  --fg-muted: oklch(0.77 0.012 172);
+  --fg-subtle: oklch(0.65 0.014 175);
+  --brand: oklch(0.79 0.165 164);
+  --brand-hover: oklch(0.85 0.145 166);
+  --brand-fg: oklch(0.15 0.025 172);
+  --brand-text: oklch(0.84 0.145 166);
+  --brand-soft: color-mix(in oklch, var(--brand) 12%, transparent);
+  --brand-line: color-mix(in oklch, var(--brand) 38%, transparent);
+  --cyber: oklch(0.76 0.135 200);
+  --cyber-soft: color-mix(in oklch, var(--cyber) 12%, transparent);
   --accent: oklch(0.58 0.18 257);
   --accent-hover: oklch(0.63 0.17 257);
   --accent-fg: oklch(0.99 0 0);
@@ -143,9 +151,11 @@
   --sh-keyword: oklch(0.76 0.13 20);
   --sh-comment: oklch(0.62 0.01 255);
   /* In dark mode the ring turns into a faint light edge that melts into the shadow. */
-  --elev-btn: inset 0 1px 0 oklch(1 0 0 / 0.06), 0 0 0 1px oklch(1 0 0 / 0.1), 0 1px 2px oklch(0 0 0 / 0.34);
-  --elev-card: inset 0 1px 0 oklch(1 0 0 / 0.05), 0 0 0 1px oklch(1 0 0 / 0.09), 0 2px 6px oklch(0 0 0 / 0.24), 0 8px 20px -8px oklch(0 0 0 / 0.35);
-  --canvas-glow: radial-gradient(88% 46% at 52% -8%, color-mix(in oklch, var(--brand) 7%, transparent) 0%, transparent 72%);
+  --elev-btn: inset 0 1px 0 oklch(1 0 0 / 0.07), 0 0 0 1px oklch(1 0 0 / 0.11), 0 1px 2px oklch(0 0 0 / 0.4);
+  --elev-card: inset 0 1px 0 oklch(1 0 0 / 0.065), 0 0 0 1px oklch(1 0 0 / 0.095), 0 4px 12px oklch(0 0 0 / 0.34), 0 14px 32px -12px oklch(0 0 0 / 0.5);
+  --canvas-glow:
+    radial-gradient(84% 46% at 50% -10%, color-mix(in oklch, var(--brand) 10.5%, transparent) 0%, transparent 72%),
+    radial-gradient(50% 34% at 88% 4%, color-mix(in oklch, var(--cyber) 7.5%, transparent) 0%, transparent 75%);
   --folder-back: oklch(0.4 0.055 170);
   --folder-flap: oklch(0.32 0.055 170 / 0.8);
   --folder-edge: oklch(0.6 0.085 165);
@@ -183,6 +193,8 @@
   --color-brand-text: var(--brand-text);
   --color-brand-soft: var(--brand-soft);
   --color-brand-line: var(--brand-line);
+  --color-cyber: var(--cyber);
+  --color-cyber-soft: var(--cyber-soft);
   --color-selection: var(--selection-bg);
   --color-selection-line: var(--selection-line);
   --color-focus: var(--focus-ring);
@@ -241,7 +253,7 @@
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --shadow-pop: inset 0 1px 0 oklch(1 0 0 / 0.06), 0 0 0 1px var(--border-strong), 0 12px 28px -10px oklch(0 0 0 / 0.38), 0 4px 10px -2px oklch(0 0 0 / 0.18);
+  --shadow-pop: inset 0 1px 0 oklch(1 0 0 / 0.08), 0 0 0 1px var(--border-strong), 0 16px 36px -12px oklch(0 0 0 / 0.44), 0 4px 12px -2px oklch(0 0 0 / 0.2);
   --shadow-soft: 0 1px 2px oklch(0 0 0 / 0.06), 0 0 0 1px var(--border);
   --shadow-btn: var(--elev-btn);
   --shadow-card: var(--elev-card);
@@ -373,31 +385,50 @@
     /* An inset rule preserves the list's existing height and scroll behavior. */
     box-shadow: inset 0 1px var(--border);
   }
+  .cyber-grid-canvas {
+    background-image: radial-gradient(color-mix(in oklch, var(--fg) 10%, transparent) 1px, transparent 1px);
+    background-size: 24px 24px;
+    background-position: 12px 12px;
+  }
+  :root:not([data-theme="dark"]) .cyber-grid-canvas {
+    background-image: radial-gradient(color-mix(in oklch, var(--brand) 11%, transparent) 1px, transparent 1px);
+  }
+  :root[data-theme="dark"] .cyber-grid-canvas {
+    background-image: radial-gradient(color-mix(in oklch, var(--brand) 14%, transparent) 1px, transparent 1px);
+  }
+  .telemetry-dot {
+    box-shadow: 0 0 9px color-mix(in oklch, var(--brand) 65%, transparent);
+    animation: ancilla-beacon 2.6s var(--ease-in-out) infinite;
+  }
   .composer-surface {
-    border-radius: 16px;
+    border-radius: 20px;
+    backdrop-filter: blur(14px);
     box-shadow:
-      inset 0 1px 0 oklch(1 0 0 / 0.065),
+      inset 0 1px 0 oklch(1 0 0 / 0.08),
       0 0 0 1px var(--border-strong),
-      0 2px 6px oklch(0 0 0 / 0.08),
-      0 10px 28px -12px oklch(0 0 0 / 0.22);
+      0 3px 10px oklch(0 0 0 / 0.09),
+      0 14px 36px -14px oklch(0 0 0 / 0.28);
   }
   .composer-surface:focus-within {
     box-shadow:
-      inset 0 1px 0 oklch(1 0 0 / 0.08),
-      0 0 0 1px color-mix(in oklch, var(--brand) 65%, transparent),
-      0 0 0 3.5px color-mix(in oklch, var(--brand) 12%, transparent),
-      0 14px 32px -12px oklch(0 0 0 / 0.34);
+      inset 0 1px 0 oklch(1 0 0 / 0.1),
+      0 0 0 1px color-mix(in oklch, var(--brand) 72%, transparent),
+      0 0 0 4px color-mix(in oklch, var(--brand) 13%, transparent),
+      0 18px 42px -12px oklch(0 0 0 / 0.36),
+      0 0 28px -8px color-mix(in oklch, var(--cyber) 24%, transparent);
   }
   .composer-surface[data-running="true"]::after {
     content: "";
     position: absolute;
-    inset-inline: 18px;
+    inset-inline: 22px;
     top: 0;
-    height: 1.5px;
+    height: 2px;
     border-radius: 9999px;
-    background: linear-gradient(90deg, transparent, var(--brand), transparent);
-    opacity: 0.72;
+    background: linear-gradient(90deg, transparent 0%, var(--brand) 38%, var(--cyber) 62%, transparent 100%);
+    background-size: 200% 100%;
+    opacity: 0.85;
     pointer-events: none;
+    animation: ancilla-scan-bar 2.1s linear infinite;
   }
 
   /* Running indicator: a quarter ring that turns. Reduced motion keeps the ring, drops the turn. */
@@ -489,13 +520,14 @@
   .prose-ancilla.streaming > :is(ul, ol):last-child > li:last-child::after {
     content: "";
     display: inline-block;
-    width: 2px;
+    width: 2.5px;
     height: 1.05em;
-    margin-inline-start: 2px;
-    border-radius: 1px;
-    background: currentColor;
+    margin-inline-start: 3px;
+    border-radius: 1.5px;
+    background: var(--brand);
+    box-shadow: 0 0 8px color-mix(in oklch, var(--brand) 60%, transparent);
     vertical-align: text-bottom;
-    opacity: 0.75;
+    opacity: 0.9;
   }
 
   /* Agent prose. Product scale: 15px, 1.6 leading, measured column. */
@@ -669,10 +701,13 @@
     color: var(--fg-muted);
   }
 
+  .code-surface {
+    box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.045), 0 0 0 1px var(--border-strong), 0 4px 14px -8px oklch(0 0 0 / 0.25);
+  }
   .code-surface pre {
     margin: 0;
     font-size: 12.5px;
-    line-height: 1.6;
+    line-height: 1.65;
     tab-size: 2;
   }
 
@@ -3035,6 +3070,27 @@
   }
 }
 
+@keyframes ancilla-scan-bar {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@keyframes ancilla-beacon {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.88);
+  }
+}
+
 /* The swatch beside each code theme in the picker: its keyword colour, so the menu shows what it changes. */
 .code-swatch-ancilla {
   background: oklch(0.5 0.17 20);
@@ -4239,17 +4295,24 @@
   flex: none;
   padding: 3px 9px;
   border-radius: 8px;
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
   font-size: 11.5px;
   font-weight: 600;
 }
 .companion-chip[data-state="invite"] {
-  background: linear-gradient(135deg, color-mix(in oklab, var(--accent) 13%, var(--bg-raised)), var(--bg-raised) 70%);
-  box-shadow: 0 0 0 1px color-mix(in oklab, var(--accent) 35%, var(--border));
+  background: linear-gradient(135deg, color-mix(in oklab, var(--brand) 12%, var(--bg-raised)), color-mix(in oklab, var(--cyber) 6%, var(--bg-raised)) 72%);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand) 36%, var(--border));
 }
 .companion-chip[data-state="invite"] .cc-name {
   font-weight: 650;
+}
+.companion-chip[data-state="invite"] .cc-sub {
+  font-size: 11px;
+  line-height: 14px;
+  white-space: normal;
+  text-overflow: clip;
 }
 .companion-chip[data-state="invite"][data-invite="pulse"]::before {
   content: "";
@@ -4258,7 +4321,7 @@
   padding: 1.5px;
   border-radius: 13px;
   pointer-events: none;
-  background: conic-gradient(from var(--cc-a), transparent 0 52%, var(--accent) 74%, color-mix(in oklab, var(--accent) 35%, white) 88%, transparent 100%);
+  background: conic-gradient(from var(--cc-a), transparent 0 50%, var(--brand) 74%, var(--cyber) 88%, transparent 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
@@ -4534,6 +4597,8 @@
 @media (prefers-reduced-motion: reduce) {
   .spin-ring,
   .attention-pulse,
+  .telemetry-dot,
+  .composer-surface[data-running="true"]::after,
   .sheet-in,
   /* The exit rule carries an attribute, so it outranks a bare .sheet-in here. */
   .sheet-in[data-state="closed"],

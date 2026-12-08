@@ -122,12 +122,19 @@ export const CodeBlock = memo(function CodeBlock({ code, language, className }: 
   }, [code, language]);
 
   return (
-    <div className={cn("code-surface group/code my-3 overflow-hidden rounded-xl bg-sunken shadow-[0_0_0_1px_var(--border)]", className)}>
-      <header className="flex h-8 items-center justify-between pl-3.5 pr-1">
-        <span className="font-mono text-2xs text-subtle">{language ?? "text"}</span>
-        <CopyButton text={code} label="Copy code" className="opacity-60 group-hover/code:opacity-100 focus-visible:opacity-100" />
+    <div className={cn("code-surface group/code my-3 overflow-hidden rounded-xl bg-sunken/95", className)}>
+      <header className="flex h-9 items-center justify-between border-b border-line/75 bg-raised/65 pr-1.5 pl-3.5">
+        <div className="flex items-center gap-2">
+          <span className="flex items-center gap-1 opacity-55" aria-hidden="true">
+            <span className="size-2 rounded-full bg-line-strong" />
+            <span className="size-2 rounded-full bg-line-strong" />
+            <span className="size-2 rounded-full bg-brand/70" />
+          </span>
+          <span className="font-mono text-[11px] font-medium tracking-[0.06em] text-subtle uppercase">{language ?? "text"}</span>
+        </div>
+        <CopyButton text={code} label="Copy code" className="opacity-65 group-hover/code:opacity-100 focus-visible:opacity-100" />
       </header>
-      <pre className="max-h-[480px] overflow-auto pb-3 px-3.5">
+      <pre className="max-h-[480px] overflow-auto px-4 py-3">
         {formattedHtml !== null ? <code dangerouslySetInnerHTML={{ __html: formattedHtml }} /> : <code>{code}</code>}
       </pre>
     </div>

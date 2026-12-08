@@ -214,13 +214,13 @@ function TurnCompletionBar({ turn, speed, cost }: { turn: TurnView; speed: TurnS
   const separatorElement = <span aria-hidden="true" className="text-line-strong">·</span>;
 
   return (
-    <div className="flex h-6 items-center gap-1.5 text-xs text-subtle">
+    <div className="flex h-6 items-center gap-1.5 font-mono text-[11px] text-subtle">
       {finishMoment !== null && <Tip label={`Completed ${formatFullDate(finishMoment)}`}><span tabIndex={0} className="tabular-nums">Completed {formatClock(finishMoment)}</span></Tip>}
       {executionTime !== null && !hasSubItems && <>{finishMoment !== null && separatorElement}<span className="tabular-nums">{formatDuration(executionTime)}</span></>}
       {speed && (
         <>
           {(finishMoment !== null || (executionTime !== null && !hasSubItems)) && separatorElement}
-          <Tip label={`${formatTokens(speed.outputTokens)} output tokens over ${formatDuration(speed.generationMs)} of model calls`}><span tabIndex={0} className="tabular-nums">{formatSpeed(speed.tokensPerSecond)}</span></Tip>
+          <Tip label={`${formatTokens(speed.outputTokens)} output tokens over ${formatDuration(speed.generationMs)} of model calls`}><span tabIndex={0} className="text-brand-text/90 tabular-nums">{formatSpeed(speed.tokensPerSecond)}</span></Tip>
         </>
       )}
       {cost && cost.cost > 0 && (
@@ -243,14 +243,14 @@ function UserPromptBubble({ item, sentAt, files = [], sessionId, running, readOn
     <div className="flex justify-end">
       <div className="group/prompt flex max-w-[85%] flex-col items-end gap-1">
         {files.length > 0 && <SentAttachments files={files} className="pb-0.5" />}
-        <div className={cn("relative rounded-2xl rounded-tr-md bg-active px-4 py-2.5 text-md leading-relaxed whitespace-pre-wrap text-fg [overflow-wrap:anywhere]", isLengthy && !isFullOpen && "max-h-[16.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,black_70%,transparent)]")}>{promptBody}</div>
+        <div className={cn("relative rounded-2xl rounded-tr-sm border border-brand-line/35 bg-brand-soft/65 px-[18px] py-3 text-md leading-relaxed whitespace-pre-wrap text-fg shadow-[var(--shadow-soft)] dark:bg-brand-soft/45 [overflow-wrap:anywhere]", isLengthy && !isFullOpen && "max-h-[16.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,black_70%,transparent)]")}>{promptBody}</div>
         <div className="flex h-6 items-center gap-1">
           <div className="flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/prompt:opacity-100 focus-within:opacity-100">
             {isLengthy && <button type="button" onClick={() => setIsFullOpen((v) => !v)} className="rounded-md px-1.5 py-0.5 text-xs text-subtle hover:bg-hover hover:text-fg">{isFullOpen ? "Show less" : "Show all"}</button>}
             <CopyButton text={promptBody} label="Copy prompt" />
             {!readOnly && promptBody && <PromptActionButtons sessionId={sessionId} text={promptBody} files={files} running={running} />}
           </div>
-          {sentAt !== null && <Tip label={`Sent ${formatFullDate(sentAt)}`}><span tabIndex={0} className="px-1 text-xs text-subtle tabular-nums">{formatClock(sentAt)}</span></Tip>}
+          {sentAt !== null && <Tip label={`Sent ${formatFullDate(sentAt)}`}><span tabIndex={0} className="px-1 font-mono text-[11px] text-subtle tabular-nums">{formatClock(sentAt)}</span></Tip>}
         </div>
       </div>
     </div>
@@ -267,7 +267,7 @@ function LocalShellExecutionRow({ run, sessionId }: { run: ShellRun; sessionId: 
 
 function InTransitPromptIndicator({ echo }: { echo: LocalEcho }) {
   const attachedFiles = echo.attachments ?? [];
-  return <div className="enter-up flex flex-col items-end gap-1.5">{attachedFiles.length > 0 && <SentAttachments files={attachedFiles} className="max-w-[85%] opacity-75" />}{echo.text && <div className="max-w-[85%] rounded-2xl rounded-tr-md bg-active px-4 py-2.5 text-md leading-relaxed whitespace-pre-wrap text-fg opacity-75">{echo.text}</div>}<span className="flex items-center gap-1.5 text-2xs text-subtle"><Spinner size={9} />{resolveEchoDispositionLabel(echo.disposition)}</span></div>;
+  return <div className="enter-up flex flex-col items-end gap-1.5">{attachedFiles.length > 0 && <SentAttachments files={attachedFiles} className="max-w-[85%] opacity-75" />}{echo.text && <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-brand-line/30 bg-brand-soft/50 px-[18px] py-3 text-md leading-relaxed whitespace-pre-wrap text-fg opacity-80 dark:bg-brand-soft/35">{echo.text}</div>}<span className="flex items-center gap-1.5 text-2xs text-subtle"><Spinner size={9} />{resolveEchoDispositionLabel(echo.disposition)}</span></div>;
 }
 
 function UnconfirmedOutcomeBanner({ sessionId, latest }: { sessionId: string; latest: boolean }) {
@@ -458,7 +458,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
     <FileLinksContext.Provider value={markdownFileHandlers}>
       <div className="relative min-h-0 flex-1">
         <div ref={scrollRef} className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]">
-          <div ref={contentRef} className="mx-auto flex w-full max-w-[776px] flex-col gap-8 px-4 pt-8 pb-10 @min-[520px]:px-6">
+          <div ref={contentRef} className="mx-auto flex w-full max-w-[800px] flex-col gap-9 px-4 pt-8 pb-10 @min-[520px]:px-6">
             {thread.truncated && <p className="text-center text-xs text-subtle">Earlier turns are not shown. Open the session in Muse to see the full history.</p>}
             {thread.load === "loading" && isTranscriptBlank && <TranscriptSkeletonCards />}
             {chronologicalEntries.map((entry) =>
@@ -487,7 +487,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
             {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate />}
           </div>
         </div>
-        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-raised px-3 text-xs font-medium text-muted shadow-pop hover:text-fg"><ArrowDownIcon size={13} /> Latest</button></div>)}
+        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-brand-line/45 bg-raised/90 px-3 text-xs font-medium text-muted shadow-pop backdrop-blur-md transition-colors hover:border-brand-line hover:text-fg"><ArrowDownIcon size={13} /> Latest</button></div>)}
       </div>
     </FileLinksContext.Provider>
   );

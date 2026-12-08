@@ -27,8 +27,8 @@ export const MenuTrigger = DropdownMenu.Trigger;
 export const MenuRadioGroup = DropdownMenu.RadioGroup;
 export const MenuSub = DropdownMenu.Sub;
 
-const MENU_BOX_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(360px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-xl bg-raised p-1 text-sm text-fg shadow-pop outline-none";
-const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2 py-1.5 outline-none select-none data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
+const MENU_BOX_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl border border-line/60 bg-raised/95 p-1.5 text-sm text-fg shadow-pop backdrop-blur-xl outline-none";
+const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-colors duration-100 data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function guardCloseAutoFocus(evt: Event) {
   if (typeof document === "undefined") return;
@@ -79,7 +79,7 @@ export function MenuOption({ value, icon, label, description, badge, disabled }:
         <span className="flex items-center gap-2"><span className="truncate font-medium">{label}</span>{badge}</span>
         {descNode}
       </div>
-      <DropdownMenu.ItemIndicator className="mt-0.5 shrink-0 text-accent-text"><CheckIcon size={14} /></DropdownMenu.ItemIndicator>
+      <DropdownMenu.ItemIndicator className="mt-0.5 shrink-0 text-brand-text"><CheckIcon size={14} /></DropdownMenu.ItemIndicator>
     </DropdownMenu.RadioItem>;
 }
 
@@ -96,14 +96,14 @@ export function MenuCheck({ checked, onChange, children, description }: MenuChec
     >
       <div className="min-w-0 flex-1"><span className="block">{children}</span>{descElement}</div>
       <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
-        <DropdownMenu.ItemIndicator className="text-accent-text"><CheckIcon size={14} /></DropdownMenu.ItemIndicator>
+        <DropdownMenu.ItemIndicator className="text-brand-text"><CheckIcon size={14} /></DropdownMenu.ItemIndicator>
       </span>
     </DropdownMenu.CheckboxItem>;
 }
 
 export type MenuLabelProps = { children: ReactNode };
 export function MenuLabel({ children }: MenuLabelProps) {
-  return <DropdownMenu.Label className="px-2 pt-1.5 pb-1 text-xs font-medium text-subtle">{children}</DropdownMenu.Label>;
+  return <DropdownMenu.Label className="px-2.5 pt-2 pb-1 font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">{children}</DropdownMenu.Label>;
 }
 
 export type MenuSubTriggerProps = { icon?: ReactNode; children: ReactNode; hint?: ReactNode; disabled?: boolean };
@@ -130,7 +130,7 @@ export function MenuSeparator({ className }: { className?: string } = {}) {
 }
 
 function ScrimOverlay() {
-  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.1_0.01_175/0.46)] backdrop-blur-[3px]" />;
+  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.08_0.014_182/0.54)] backdrop-blur-[5px]" />;
 }
 
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };
@@ -162,7 +162,7 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
 
 export type ModalProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string; hideTitle?: boolean; bare?: boolean };
 
-const MODAL_BASE_CLASS = "modal-pop fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl bg-raised text-fg shadow-pop outline-none";
+const MODAL_BASE_CLASS = "modal-pop fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl border border-line/70 bg-raised/95 text-fg shadow-pop backdrop-blur-xl outline-none";
 
 export function Modal({ open, onOpenChange, title, description, children, className, hideTitle, bare }: ModalProps) {
   function guardAutoFocus(evt: Event) {
