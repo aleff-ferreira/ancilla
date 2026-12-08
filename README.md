@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.38.2:** Fixes the Windows NSIS **Uninstall before installing** error (`NSIS Error: Error launching installer` / `Unable to uninstall!`) when upgrading from `<= 0.37.1` by migrating the legacy `ancilla` publisher registry key to `AMAZONIA WORKS` before uninstall runs, alongside `LogicLib.nsh` hooks, SignPath Foundation signing readiness, and `0.38.0`'s Tailscale mesh and forest-emerald UI refinements. [Release notes](docs/CHANGELOG.md#0382).
+> **New in 0.39.0:** Adds local and Tailscale mesh visual media routing (`/api/mesh/v1/images/*`, `/api/mesh/media/*`) with image generation/editing/upscaling tools and inline Markdown rendering, auto-registered local mesh models, refined Composer contrast, and a hardened local-model context-compaction harness. [Release notes](docs/CHANGELOG.md#0390).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

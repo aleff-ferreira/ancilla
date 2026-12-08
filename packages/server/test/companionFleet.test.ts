@@ -255,4 +255,41 @@ describe("Companion Tailscale fleet discovery and local hardware telemetry", () 
     assert.equal(parsed.modelDetails["qwen4-long"]?.contextLength, 131072);
     assert.equal(parsed.modelDetails["unsloth/Qwen4-35B-A3B-GGUF"]?.displayName, "Qwen4-35B-A3B-GGUF");
   });
+
+  it("discovers local media backend on port 8890 and preserves model capabilities and readiness metadata", async () => {
+    const probe: FleetHttpProbeFn = async (url) => {
+      if (url === "http://127.0.0.1:8890/v1/models") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "sensenova-u1.6",
+                capabilities: ["image-generation", "image-editing"],
+                ready: true,
+              },
+              {
+                id: "flux-1-dev",
+                capabilities: ["image-generation"],
+                ready: false,
+              },
+            ],
+          }),
+        };
+      }
+      return null;
+    };
+
+    const servers = await discoverLocalModelServers({ probe });
+    const media = servers.find((s) => s.kind === "media");
+    assert.ok(media, "expected media server to be discovered on 8890");
+    assert.equal(media.baseUrl, "http://127.0.0.1:8890/v1");
+    assert.deepEqual(media.models, ["sensenova-u1.6", "flux-1-dev"]);
+    assert.deepEqual(media.modelDetails?.["sensenova-u1.6"]?.capabilities, ["image-generation", "image-editing"]);
+    assert.equal(media.modelDetails?.["sensenova-u1.6"]?.ready, true);
+    assert.deepEqual(media.modelDetails?.["flux-1-dev"]?.capabilities, ["image-generation"]);
+    assert.equal(media.modelDetails?.["flux-1-dev"]?.ready, false);
+    assert.match(media.modelDetails?.["sensenova-u1.6"]?.description ?? "", /image-generation/);
+  });
 });

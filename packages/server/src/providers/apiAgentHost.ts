@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, mkdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
@@ -21,7 +21,7 @@ import {
 } from "@ancilla/daemon";
 import { isProtectedProjectPath } from "../assistant/brain-step.js";
 import { extractModelMetadataFromOpenAiPayload, isLocalOrTailscaleUrl } from "../companion/fleet.js";
-import { FileError, listFolder, readProjectFile, searchProjectFiles, writeProjectFile } from "../files.js";
+import { FileError, listFolder, readProjectFile, resolveInRoot, searchProjectFiles, writeProjectFile } from "../files.js";
 import {
   AnthropicProvider,
   extractInlineToolCalls,
@@ -59,8 +59,42 @@ const MAX_READ_CHARS = 20_000;
 const MAX_CMD_OUTPUT_CHARS = 24_000;
 const MAX_RAW_CMD_BUFFER_CHARS = 256_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_WRITE_BYTES = 20 * 1024 * 1024;
 const CMD_TIMEOUT_MS = 90_000;
+const VISUAL_TOOL_TIMEOUT_MS = 600_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+
+const VISUAL_MODEL_CAPABILITY_DEFAULTS: Record<string, readonly string[]> = {
+  "nemotron-image": ["image-generation"],
+  "nvidia/nemotron-labs-image-30b-a3b": ["image-generation"],
+  "sensenova-u1.6": ["image-generation", "image-editing"],
+  "sensenova/sensenova-u1.6-8b-mot": ["image-generation", "image-editing"],
+  "kandinsky-imagesr": ["image-upscaling"],
+  "kandinskylab/kandinsky-imagesr-2.0": ["image-upscaling"],
+  "flux-1-dev": ["image-generation"],
+  "black-forest-labs/flux.1-dev": ["image-generation"],
+};
+
+function inferVisualCapabilities(entry: { modelId?: string; capabilities?: readonly string[] }): string[] {
+  if (Array.isArray(entry.capabilities) && entry.capabilities.length > 0) {
+    return [...entry.capabilities];
+  }
+  const key = entry.modelId?.trim().toLowerCase() ?? "";
+  return key && VISUAL_MODEL_CAPABILITY_DEFAULTS[key] ? [...VISUAL_MODEL_CAPABILITY_DEFAULTS[key]!] : [];
+}
+
+function isVisualOnlyModelEntry(modelId: string, remoteModels: readonly Record<string, unknown>[] | null): boolean {
+  const norm = modelId.trim().toLowerCase();
+  const matched = remoteModels?.find((m) => String(m["modelId"] ?? "").trim().toLowerCase() === norm);
+  const rawCaps = Array.isArray(matched?.["capabilities"])
+    ? (matched["capabilities"] as unknown[]).filter((c): c is string => typeof c === "string")
+    : undefined;
+  const caps = inferVisualCapabilities({ modelId, ...(rawCaps ? { capabilities: rawCaps } : {}) });
+  if (caps.length === 0) return false;
+  const hasVisual = caps.some((c) => c === "image-generation" || c === "image-editing" || c === "image-upscaling");
+  const hasChat = caps.some((c) => c === "chat" || c === "text-generation");
+  return hasVisual && !hasChat;
+}
 
 const API_AGENT_TOOLS: ToolSpec[] = [
   {
@@ -163,6 +197,118 @@ const API_GENERAL_TOOLS: ToolSpec[] = API_AGENT_TOOLS.filter(
   (tool) => tool.name === "web_search" || tool.name === "web_fetch",
 );
 
+const VISUAL_GENERATE_TOOL: ToolSpec = {
+  name: "generate_image",
+  description:
+    "Generate a new image from a text prompt using an available visual model on the workstation (e.g. sensenova-u1.6, nemotron-image, flux-1-dev). Returns a Markdown image link to embed directly in your response.",
+  parameters: {
+    type: "object",
+    properties: {
+      prompt: { type: "string", description: "Detailed visual description of the image to generate." },
+      model: {
+        type: "string",
+        description: "Optional visual model id (defaults to the best ready generator such as sensenova-u1.6 or nemotron-image).",
+      },
+      size: { type: "string", description: "Optional dimensions such as 1024x1024, 1184x880, or 1248x832." },
+      seed: { type: "integer", description: "Optional integer seed for reproducibility." },
+      steps: { type: "integer", description: "Optional sampling steps (e.g. 28-50 for diffusion models)." },
+      output_path: { type: "string", description: "Optional relative workspace path to also save the generated PNG." },
+    },
+    required: ["prompt"],
+  },
+};
+
+const VISUAL_EDIT_TOOL: ToolSpec = {
+  name: "edit_image",
+  description:
+    "Edit or transform an existing image (either from a workspace image_path or an image attached to the user's message) according to a text prompt. Returns a Markdown image link to embed directly in your response.",
+  parameters: {
+    type: "object",
+    properties: {
+      prompt: { type: "string", description: "Editing instruction describing how to modify the source image." },
+      image_path: { type: "string", description: "Optional relative path to a source image in the workspace; defaults to the latest user-attached image." },
+      model: { type: "string", description: "Optional image-editing model id (defaults to sensenova-u1.6)." },
+      size: { type: "string", description: "Optional output resolution." },
+      seed: { type: "integer", description: "Optional integer seed." },
+      output_path: { type: "string", description: "Optional relative workspace path to also save the edited PNG." },
+    },
+    required: ["prompt"],
+  },
+};
+
+const VISUAL_UPSCALE_TOOL: ToolSpec = {
+  name: "upscale_image",
+  description:
+    "Enhance (1x) or super-resolve (2x / 4x) an image (from a workspace image_path or an image attached to the user's message) using Kandinsky-ImageSR-2.0. Returns a Markdown image link to embed directly in your response.",
+  parameters: {
+    type: "object",
+    properties: {
+      image_path: { type: "string", description: "Optional relative path to an input image in the workspace; defaults to the latest user-attached image." },
+      scale: { type: "integer", description: "Upscale factor: 1 (enhance), 2 (default 2x), or 4 (4x)." },
+      creativity: { type: "integer", description: "Detail creativity level from 0 to 8 (default 4)." },
+      model: { type: "string", description: "Optional upscaler model id (defaults to kandinsky-imagesr)." },
+      output_path: { type: "string", description: "Optional relative workspace path to also save the upscaled PNG." },
+    },
+  },
+};
+
+function selectVisualTools(
+  remoteModels: readonly Record<string, unknown>[] | null,
+  customModels?: readonly string[],
+): { tools: ToolSpec[]; defaults: { generate?: string; edit?: string; upscale?: string } } {
+  const candidates: Array<{ id: string; caps: string[]; ready: boolean }> = [];
+  if (remoteModels && remoteModels.length > 0) {
+    for (const entry of remoteModels) {
+      const id = typeof entry["modelId"] === "string" ? entry["modelId"].trim() : "";
+      if (!id) continue;
+      const rawCaps = Array.isArray(entry["capabilities"])
+        ? (entry["capabilities"] as unknown[]).filter((c): c is string => typeof c === "string")
+        : undefined;
+      const caps = inferVisualCapabilities({ modelId: id, ...(rawCaps ? { capabilities: rawCaps } : {}) });
+      if (caps.length === 0) continue;
+      const ready = entry["ready"] !== false;
+      candidates.push({ id, caps, ready });
+    }
+  }
+  for (const custom of customModels ?? []) {
+    const id = custom.trim();
+    if (!id || candidates.some((c) => c.id.toLowerCase() === id.toLowerCase())) continue;
+    const caps = inferVisualCapabilities({ modelId: id });
+    if (caps.length > 0) {
+      candidates.push({ id, caps, ready: true });
+    }
+  }
+
+  const pickPreferred = (cap: string, preferredOrder: readonly string[]): string | undefined => {
+    const matching = candidates.filter((c) => c.caps.includes(cap));
+    if (matching.length === 0) return undefined;
+    const readyPool = matching.filter((c) => c.ready);
+    const pool = readyPool.length > 0 ? readyPool : matching;
+    for (const pref of preferredOrder) {
+      const hit = pool.find((c) => c.id.toLowerCase() === pref);
+      if (hit) return hit.id;
+    }
+    return pool[0]?.id;
+  };
+
+  const genDefault = pickPreferred("image-generation", ["sensenova-u1.6", "nemotron-image", "flux-1-dev"]);
+  const editDefault = pickPreferred("image-editing", ["sensenova-u1.6"]);
+  const upscaleDefault = pickPreferred("image-upscaling", ["kandinsky-imagesr"]);
+
+  const tools: ToolSpec[] = [];
+  if (genDefault) tools.push(VISUAL_GENERATE_TOOL);
+  if (editDefault) tools.push(VISUAL_EDIT_TOOL);
+  if (upscaleDefault) tools.push(VISUAL_UPSCALE_TOOL);
+  return {
+    tools,
+    defaults: {
+      ...(genDefault ? { generate: genDefault } : {}),
+      ...(editDefault ? { edit: editDefault } : {}),
+      ...(upscaleDefault ? { upscale: upscaleDefault } : {}),
+    },
+  };
+}
+
 function parseToolArgs(raw: string): Record<string, unknown> {
   return repairToolCallArguments(raw).parsed ?? {};
 }
@@ -240,10 +386,16 @@ async function resolveSafeWritePath(root: string, requested: string): Promise<{ 
   return { realRoot, abs: cursor, rel: relative(realRoot, cursor).split(sep).join("/") };
 }
 
-async function atomicWriteWorkspaceFile(root: string, requested: string, content: string): Promise<{ path: string; size: number }> {
-  const bytes = Buffer.from(content, "utf8");
-  if (bytes.length > MAX_WRITE_BYTES) {
-    throw new FileError(413, "File exceeds 5 MB limit.");
+async function atomicWriteWorkspaceFile(
+  root: string,
+  requested: string,
+  content: string | Buffer,
+  maxBytes = MAX_WRITE_BYTES,
+): Promise<{ path: string; size: number }> {
+  const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+  if (bytes.length > maxBytes) {
+    const mb = Math.round(maxBytes / (1024 * 1024));
+    throw new FileError(413, `File exceeds ${mb} MB limit.`);
   }
   const { realRoot, abs, rel } = await resolveSafeWritePath(root, requested);
   const parent = dirname(abs);
@@ -318,6 +470,10 @@ export class ApiAgentHost implements AgentHost {
   private readonly runtime: CanonicalSessionRuntime;
   private readonly histories = new Map<string, ChatMessage[]>();
   private readonly resolvedContextModels = new Map<string, string>();
+  private readonly turnVisualContext = new Map<
+    string,
+    { chatImages: ChatImage[]; defaults: { generate?: string; edit?: string; upscale?: string }; hasWorkspace: boolean }
+  >();
   private cachedRemoteModels: { models: Record<string, unknown>[]; fetchedAtMs: number } | null = null;
   private remoteInFlight: Promise<Record<string, unknown>[] | null> | null = null;
   private closed = false;
@@ -787,6 +943,8 @@ export class ApiAgentHost implements AgentHost {
             providerId: "api",
             ...(contextLimit !== null ? { contextLimit, contextWindowTokens: contextLimit } : {}),
             ...(outputLimit !== null ? { outputLimit } : {}),
+            ...(metaDetail?.capabilities ? { capabilities: metaDetail.capabilities } : {}),
+            ...(metaDetail?.ready !== undefined ? { ready: metaDetail.ready } : {}),
           });
         }
         if (out.length > 0) {
@@ -1226,16 +1384,71 @@ export class ApiAgentHost implements AgentHost {
       ? this.config.projectForSession(session.sessionId)
       : session.workspaceRoot;
     const hasWorkspace = Boolean(resolvedWorkspace && resolvedWorkspace.trim() !== "");
-    const activeTools = hasWorkspace ? API_AGENT_TOOLS : API_GENERAL_TOOLS;
+    const remoteCatalog =
+      !this.config.brainFactory || Boolean(this.config.fetchImpl)
+        ? (this.cachedRemoteModels?.models ?? (await this.getRemoteModels()))
+        : null;
+    const isVisualOnly = isVisualOnlyModelEntry(modelId, remoteCatalog);
+    const visualSelection = isVisualOnly ? { tools: [], defaults: {} } : selectVisualTools(remoteCatalog, this.config.customModels);
+    const activeTools = isVisualOnly
+      ? []
+      : [...(hasWorkspace ? API_AGENT_TOOLS : API_GENERAL_TOOLS), ...visualSelection.tools];
     const knownTools = new Set(activeTools.map((t) => t.name));
-    const systemPrompt = hasWorkspace
-      ? [
-          `You are a coding agent working inside workspace "${resolvedWorkspace}".`,
-          "Inspect existing files with list_folder, search_files, and read_file before editing.",
-          "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
-          "Be concise, accurate, and never fabricate command output or file contents.",
-        ].join(" ")
-      : "You are a helpful, direct AI assistant. Answer clearly and concisely. Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs.";
+    const visualInstruction =
+      visualSelection.tools.length > 0
+        ? " You also have visual tools (generate_image, edit_image, upscale_image); when any returns a Markdown image link like ![...](/api/mesh/media/...), include that exact Markdown image link verbatim in your final response so the user sees the image inline."
+        : "";
+    const systemPrompt = isVisualOnly
+      ? "Follow the user's visual request directly."
+      : hasWorkspace
+        ? [
+            `You are a coding agent working inside workspace "${resolvedWorkspace}".`,
+            "Inspect existing files with list_folder, search_files, and read_file before editing.",
+            "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
+            "Be concise, accurate, and never fabricate command output or file contents.",
+          ].join(" ") + visualInstruction
+        : "You are a helpful, direct AI assistant. Answer clearly and concisely. Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs." +
+          visualInstruction;
+
+    this.turnVisualContext.set(turnId, {
+      chatImages,
+      defaults: visualSelection.defaults,
+      hasWorkspace,
+    });
+    try {
+      await this.runTurnLoop({
+        ctx,
+        session,
+        turnId,
+        signal,
+        modelId,
+        thinkingEnabled,
+        brain,
+        history,
+        activeTools,
+        knownTools,
+        systemPrompt,
+      });
+    } finally {
+      this.turnVisualContext.delete(turnId);
+    }
+  }
+
+  private async runTurnLoop(loopCtx: {
+    ctx: CanonicalTurnContext;
+    session: CanonicalSessionState;
+    turnId: string;
+    signal: AbortSignal;
+    modelId: string;
+    thinkingEnabled: boolean;
+    brain: BrainProvider;
+    history: ChatMessage[];
+    activeTools: readonly ToolSpec[];
+    knownTools: ReadonlySet<string>;
+    systemPrompt: string;
+  }): Promise<void> {
+    const { ctx, session, turnId, signal, modelId, thinkingEnabled, brain, activeTools, knownTools, systemPrompt } = loopCtx;
+    let { history } = loopCtx;
 
     const loopGuard = new ToolLoopGuard();
     let lastMeasuredPromptTokens = 0;
@@ -1530,7 +1743,11 @@ export class ApiAgentHost implements AgentHost {
       commandText: cmdText,
     });
 
-    const isMutating = call.name === "write_file" || call.name === "edit_file" || call.name === "shell";
+    const outputPath = typeof args["output_path"] === "string" ? args["output_path"].trim() : "";
+    const isVisualWrite =
+      (call.name === "generate_image" || call.name === "edit_image" || call.name === "upscale_image") &&
+      outputPath.length > 0;
+    const isMutating = call.name === "write_file" || call.name === "edit_file" || call.name === "shell" || isVisualWrite;
     if (isMutating) {
       if (session.approvalMode === "denyUnmatched") {
         const msg = "Denied by session approval mode (denyUnmatched).";
@@ -1555,7 +1772,7 @@ export class ApiAgentHost implements AgentHost {
           })
         : null;
       if (session.approvalMode !== "allowAll" || guardDecision?.requiresHumanApproval) {
-        const targetPath = typeof args["path"] === "string" ? args["path"] : "";
+        const targetPath = outputPath || (typeof args["path"] === "string" ? args["path"] : "");
         const decision = await this.runtime.requestApproval(session, turnId, {
           itemId,
           toolName: call.name,
@@ -1840,6 +2057,156 @@ export class ApiAgentHost implements AgentHost {
       return `URL: ${parsedUrl.toString()}\n\n${truncateToolOutput(stripped, limits.maxReadChars, "file")}`;
     }
 
+    if (name === "generate_image" || name === "edit_image" || name === "upscale_image") {
+      return this.executeVisualMediaTool(turnId, root, name, args, signal);
+    }
+
     throw new Error(`Unknown tool "${name}".`);
+  }
+
+  private async executeVisualMediaTool(
+    turnId: string,
+    root: string,
+    name: "generate_image" | "edit_image" | "upscale_image",
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const turnCtx = this.turnVisualContext.get(turnId);
+    const rawBase = this.config.baseUrl.replace(/\/+$/, "");
+    const v1Base = /\/v\d+[a-z0-9-]*$/i.test(rawBase) ? rawBase : `${rawBase}/v1`;
+    const apiKey = this.config.resolveApiKey();
+    const doFetch = this.config.fetchImpl ?? fetch;
+
+    const outputPath = typeof args["output_path"] === "string" ? args["output_path"].trim() : "";
+    if (outputPath && !turnCtx?.hasWorkspace) {
+      throw new Error("output_path is only available inside a workspace project.");
+    }
+
+    let endpoint: string;
+    let payload: Record<string, unknown>;
+
+    const resolveInputImageB64 = async (): Promise<string> => {
+      const requestedPath = typeof args["image_path"] === "string" ? args["image_path"].trim() : "";
+      if (requestedPath) {
+        if (!turnCtx?.hasWorkspace) {
+          throw new Error("image_path is only available inside a workspace project; attach an image to the message instead.");
+        }
+        const resolved = await resolveInRoot(root, requestedPath, root, { mustExist: true });
+        const bytes = await readFile(resolved.abs);
+        if (bytes.length === 0) {
+          throw new Error(`Image file '${resolved.rel}' is empty.`);
+        }
+        if (bytes.length > MAX_IMAGE_WRITE_BYTES) {
+          throw new Error(`Image file '${resolved.rel}' exceeds the 20 MB limit.`);
+        }
+        return bytes.toString("base64");
+      }
+      const attached = turnCtx?.chatImages;
+      if (attached && attached.length > 0) {
+        return attached[attached.length - 1]!.base64Data;
+      }
+      throw new Error("No input image available: provide image_path or attach an image to your message.");
+    };
+
+    const requestedModel = typeof args["model"] === "string" && args["model"].trim() ? args["model"].trim() : undefined;
+    if (name === "generate_image") {
+      const prompt = typeof args["prompt"] === "string" ? args["prompt"].trim() : "";
+      if (!prompt) throw new Error("prompt is required.");
+      const model = requestedModel ?? turnCtx?.defaults.generate ?? "sensenova-u1.6";
+      endpoint = `${v1Base}/images/generations`;
+      payload = {
+        model,
+        prompt,
+        ...(typeof args["size"] === "string" && args["size"].trim() ? { size: args["size"].trim() } : {}),
+        ...(typeof args["seed"] === "number" && Number.isFinite(args["seed"]) ? { seed: Math.trunc(args["seed"]) } : {}),
+        ...(typeof args["steps"] === "number" && Number.isFinite(args["steps"]) ? { steps: Math.trunc(args["steps"]) } : {}),
+        ...(outputPath ? { include_b64: true } : {}),
+      };
+    } else if (name === "edit_image") {
+      const prompt = typeof args["prompt"] === "string" ? args["prompt"].trim() : "";
+      if (!prompt) throw new Error("prompt is required.");
+      const imageB64 = await resolveInputImageB64();
+      const model = requestedModel ?? turnCtx?.defaults.edit ?? "sensenova-u1.6";
+      endpoint = `${v1Base}/images/edits`;
+      payload = {
+        model,
+        prompt,
+        image_b64: imageB64,
+        ...(typeof args["size"] === "string" && args["size"].trim() ? { size: args["size"].trim() } : {}),
+        ...(typeof args["seed"] === "number" && Number.isFinite(args["seed"]) ? { seed: Math.trunc(args["seed"]) } : {}),
+        ...(outputPath ? { include_b64: true } : {}),
+      };
+    } else {
+      const imageB64 = await resolveInputImageB64();
+      const model = requestedModel ?? turnCtx?.defaults.upscale ?? "kandinsky-imagesr";
+      const scaleRaw = typeof args["scale"] === "number" && Number.isFinite(args["scale"]) ? Math.trunc(args["scale"]) : 2;
+      const scale = scaleRaw === 1 || scaleRaw === 2 || scaleRaw === 4 ? scaleRaw : 2;
+      const creativityRaw =
+        typeof args["creativity"] === "number" && Number.isFinite(args["creativity"])
+          ? Math.max(0, Math.min(8, Math.trunc(args["creativity"])))
+          : 4;
+      endpoint = `${v1Base}/images/edits`;
+      payload = {
+        model,
+        image_b64: imageB64,
+        upscale_factor: scale,
+        creativity: creativityRaw,
+        ...(outputPath ? { include_b64: true } : {}),
+      };
+    }
+
+    const resp = await doFetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(VISUAL_TOOL_TIMEOUT_MS)]),
+    });
+    const rawText = await resp.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    if (!resp.ok) {
+      const detail =
+        (parsed?.["error"] && typeof (parsed["error"] as { message?: unknown }).message === "string"
+          ? (parsed["error"] as { message: string }).message
+          : null) ??
+        (typeof parsed?.["detail"] === "string" ? parsed["detail"] : null) ??
+        rawText.slice(0, 400);
+      throw new Error(`Visual endpoint HTTP ${resp.status}: ${detail}`);
+    }
+
+    const items = Array.isArray(parsed?.["data"]) ? (parsed["data"] as Record<string, unknown>[]) : [];
+    const first = items[0];
+    if (!first) {
+      throw new Error("Visual endpoint returned no image items.");
+    }
+    const imageUrl = typeof first["url"] === "string" ? first["url"].trim() : "";
+    const b64 = typeof first["b64_json"] === "string" ? first["b64_json"].trim() : "";
+    const width = typeof first["width"] === "number" ? first["width"] : undefined;
+    const height = typeof first["height"] === "number" ? first["height"] : undefined;
+    const usedModel = typeof first["model"] === "string" ? first["model"] : String(payload["model"]);
+    const elapsed = typeof first["elapsed_s"] === "number" ? first["elapsed_s"] : undefined;
+
+    let savedNote = "";
+    if (outputPath && b64) {
+      const saved = await atomicWriteWorkspaceFile(root, outputPath, Buffer.from(b64, "base64"), MAX_IMAGE_WRITE_BYTES);
+      savedNote = ` Saved to ${saved.path} (${saved.size} bytes).`;
+    }
+
+    const markdownSrc = imageUrl || (b64 ? `data:image/png;base64,${b64}` : "");
+    if (!markdownSrc) {
+      throw new Error("Visual endpoint returned neither URL nor base64 image data.");
+    }
+    const label = name === "upscale_image" ? "Upscaled image" : name === "edit_image" ? "Edited image" : "Generated image";
+    const metaParts = [usedModel];
+    if (width && height) metaParts.push(`${width}×${height}`);
+    if (elapsed !== undefined) metaParts.push(`${elapsed}s`);
+    return `![${label}](${markdownSrc})\n\n(${metaParts.join(" · ")})${savedNote}`;
   }
 }

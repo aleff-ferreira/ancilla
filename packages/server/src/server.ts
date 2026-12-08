@@ -212,7 +212,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.38.2";
+export const ANCILLA_VERSION = "0.39.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -5425,10 +5425,18 @@ export class AncillaServer {
       const listenAddr = this.server.address();
       const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
       const tunnel = this.companionTunnel.snapshot();
+      const remotePeerOrigins: string[] = [];
+      for (const acct of this.store.listProviderAccounts("api")) {
+        const base = acct.apiBaseUrl?.trim().replace(/\/+$/, "");
+        if (base && acct.id.startsWith("api-mesh-") && acct.id !== "api-mesh-local" && /\/api\/mesh\/v1$/i.test(base)) {
+          remotePeerOrigins.push(base.replace(/\/api\/mesh\/v1$/i, ""));
+        }
+      }
       return handleMeshRequest(req, res, path, {
         version: ANCILLA_VERSION,
         localPort,
         ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+        ...(remotePeerOrigins.length > 0 ? { remotePeerOrigins } : {}),
         backendConfig: () => readMeshBackendConfig(this.options.dataDir),
         verifier: this.tailscaleIdentity,
         cache: this.meshCache,

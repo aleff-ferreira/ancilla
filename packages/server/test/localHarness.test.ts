@@ -833,4 +833,225 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
     assert.equal(ctxEv?.["usedTokens"], 420);
     await host.close();
   });
+
+  it("gates visual-only models with tools=[] and exposes visual generation, edit, and upscale tools to chat models", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-visual-tools-"));
+    try {
+      const samplePng = Buffer.from("89504e470d0a1a0aSAMPLE", "utf8");
+      await writeFile(join(workDir, "input.png"), samplePng);
+
+      const postedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const seenToolNamesByCall: string[][] = [];
+
+      const fetchImpl = (async (url: unknown, init?: { method?: string; body?: unknown }) => {
+        const u = String(url);
+        if (u.endsWith("/v1/models")) {
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              data: [
+                { id: "medgemma", context_length: 16384 },
+                { id: "nemotron-image", capabilities: ["image-generation"], ready: true },
+                { id: "sensenova-u1.6", capabilities: ["image-generation", "image-editing"], ready: true },
+                { id: "kandinsky-imagesr", capabilities: ["image-upscaling"], ready: true },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.endsWith("/v1/images/generations") || u.endsWith("/v1/images/edits")) {
+          const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          postedRequests.push({ url: u, body: parsedBody });
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  url: "/api/mesh/media/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png",
+                  ...(parsedBody["include_b64"] ? { b64_json: samplePng.toString("base64") } : {}),
+                  width: 1024,
+                  height: 1024,
+                  model: String(parsedBody["model"] ?? "sensenova-u1.6"),
+                  elapsed_s: 1.5,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      // 1. Visual-only model selected in ModelPicker must receive empty tools=[]
+      let visualPromptCall = 0;
+      const visualOnlyHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8787/api/mesh/v1",
+        defaultModelId: "nemotron-image",
+        local: true,
+        resolveApiKey: () => null,
+        fetchImpl,
+        brainFactory: () => ({
+          id: "test:nemotron",
+          label: "nemotron-image",
+          capabilities: { tools: true, speculative: false, local: true },
+          async *stream(req) {
+            visualPromptCall += 1;
+            seenToolNamesByCall.push(req.tools.map((t) => t.name));
+            yield { type: "text", delta: "![Generated image](/api/mesh/media/11111111-1111-1111-1111-111111111111.png)" };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await visualOnlyHost.start("test");
+      const vEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      visualOnlyHost.connection.onNotification((n) => vEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const vs = (await visualOnlyHost.connection.command("session/start", { workspaceRoot: workDir, modelId: "nemotron-image" })) as {
+        session: { sessionId: string };
+      };
+      await visualOnlyHost.connection.command("turn/start", {
+        sessionId: vs.session.sessionId,
+        input: [{ type: "text", text: "A clean botanical illustration" }],
+      });
+      await waitFor(() => vEvs.some((e) => e.method === "turn/completed"), "visual-only turn completion");
+      assert.equal(visualPromptCall, 1);
+      assert.deepEqual(seenToolNamesByCall[0], []);
+      await visualOnlyHost.close();
+
+      // 2. Chat model alongside visual models gets generate_image, edit_image, upscale_image & can execute them
+      let chatCall = 0;
+      const chatHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8787/api/mesh/v1",
+        defaultModelId: "medgemma",
+        local: true,
+        resolveApiKey: () => null,
+        fetchImpl,
+        brainFactory: () => ({
+          id: "test:medgemma",
+          label: "medgemma",
+          capabilities: { tools: true, speculative: false, local: true },
+          async *stream(req) {
+            chatCall += 1;
+            seenToolNamesByCall.push(req.tools.map((t) => t.name));
+            if (chatCall === 1) {
+              yield {
+                type: "tool",
+                call: {
+                  id: "vg1",
+                  name: "generate_image",
+                  arguments: JSON.stringify({ prompt: "fluorescent microscope cell", size: "1024x1024" }),
+                },
+              };
+              yield {
+                type: "tool",
+                call: {
+                  id: "ve1",
+                  name: "edit_image",
+                  arguments: JSON.stringify({ prompt: "increase contrast", output_path: "out/edited.png" }),
+                },
+              };
+              yield {
+                type: "tool",
+                call: {
+                  id: "vu1",
+                  name: "upscale_image",
+                  arguments: JSON.stringify({ image_path: "input.png", scale: 2, creativity: 5, output_path: "out/upscaled.png" }),
+                },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (chatCall === 2) {
+              yield { type: "text", delta: "Done generating, editing, and upscaling." };
+              yield { type: "done", reason: "stop" };
+              return;
+            }
+            // Third turn tests denyUnmatched blocking output_path write
+            if (chatCall === 3) {
+              yield {
+                type: "tool",
+                call: {
+                  id: "vg_deny",
+                  name: "generate_image",
+                  arguments: JSON.stringify({ prompt: "should block file save", output_path: "out/blocked.png" }),
+                },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            yield { type: "text", delta: "Handled denied write." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await chatHost.start("test");
+      const cEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      chatHost.connection.onNotification((n) => cEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const cs = (await chatHost.connection.command("session/start", {
+        workspaceRoot: workDir,
+        modelId: "medgemma",
+        approvalMode: "allowAll",
+      })) as { session: { sessionId: string } };
+      await chatHost.connection.command("turn/start", {
+        sessionId: cs.session.sessionId,
+        input: [
+          { type: "text", text: "Generate, edit attached image, and upscale input.png." },
+          { type: "image", base64Data: samplePng.toString("base64"), mediaType: "image/png" },
+        ],
+      });
+      await waitFor(() => cEvs.some((e) => e.method === "turn/completed"), "chat visual tools turn completion");
+
+      const offered = seenToolNamesByCall[1] ?? [];
+      assert.ok(offered.includes("generate_image"));
+      assert.ok(offered.includes("edit_image"));
+      assert.ok(offered.includes("upscale_image"));
+
+      assert.equal(postedRequests.length, 3);
+      assert.match(postedRequests[0]!.url, /\/v1\/images\/generations$/);
+      assert.equal(postedRequests[0]!.body["model"], "sensenova-u1.6");
+      assert.match(postedRequests[1]!.url, /\/v1\/images\/edits$/);
+      assert.equal(postedRequests[1]!.body["image_b64"], samplePng.toString("base64"));
+      assert.equal(postedRequests[1]!.body["include_b64"], true);
+      assert.match(postedRequests[2]!.url, /\/v1\/images\/edits$/);
+      assert.equal(postedRequests[2]!.body["model"], "kandinsky-imagesr");
+      assert.equal(postedRequests[2]!.body["upscale_factor"], 2);
+      assert.equal(postedRequests[2]!.body["creativity"], 5);
+
+      const { readFile: fsReadFile, access: fsAccess } = await import("node:fs/promises");
+      assert.deepEqual(await fsReadFile(join(workDir, "out/edited.png")), samplePng);
+      assert.deepEqual(await fsReadFile(join(workDir, "out/upscaled.png")), samplePng);
+
+      const toolOutputs = cEvs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "toolCall")
+        .map((e) => String((e.params["item"] as Record<string, unknown>)["visibleOutput"]));
+      assert.ok(toolOutputs.some((s) => s.includes("![Generated image](/api/mesh/media/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png)")));
+      assert.ok(toolOutputs.some((s) => s.includes("Saved to out/edited.png")));
+      assert.ok(toolOutputs.some((s) => s.includes("Saved to out/upscaled.png")));
+
+      // Verify output_path requires write approval gating under denyUnmatched
+      cEvs.length = 0;
+      const csDeny = (await chatHost.connection.command("session/start", {
+        workspaceRoot: workDir,
+        modelId: "medgemma",
+        approvalMode: "denyUnmatched",
+      })) as { session: { sessionId: string } };
+      await chatHost.connection.command("turn/start", {
+        sessionId: csDeny.session.sessionId,
+        input: [{ type: "text", text: "Try saving without write approval." }],
+      });
+      await waitFor(() => cEvs.some((e) => e.method === "turn/completed"), "denyUnmatched output_path turn completion");
+      assert.equal(postedRequests.length, 3, "denied write must abort before calling image endpoint");
+      await assert.rejects(() => fsAccess(join(workDir, "out/blocked.png")));
+      const deniedToolOut = cEvs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "toolCall")
+        .map((e) => String((e.params["item"] as Record<string, unknown>)["visibleOutput"]));
+      assert.ok(deniedToolOut.some((s) => /Denied by session approval mode/.test(s)));
+
+      await chatHost.close();
+    } finally {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

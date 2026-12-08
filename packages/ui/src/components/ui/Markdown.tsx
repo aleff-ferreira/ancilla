@@ -16,7 +16,7 @@ import {
 import { looksLikeFilePath, type FileTarget } from "../../model/files.js";
 import { STREAM_SAMPLE_MS, streamRenderMode } from "../../model/streaming.js";
 import { useSampledText } from "../../app/sampled.js";
-import ReactMarkdown, { type Components, type Options } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { highlight } from "sugar-high";
 import { cn } from "./primitives.js";
@@ -248,12 +248,26 @@ function InlineCodeSnippet({ className, children }: { className?: string; childr
   return <code className={className}>{children}</code>;
 }
 
+const SAFE_DATA_IMAGE_URI = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+export function transformMarkdownUrl(url: string): string {
+  const trimmed = url.trim();
+  if (SAFE_DATA_IMAGE_URI.test(trimmed)) return trimmed;
+  return defaultUrlTransform(url);
+}
+
 function EmbeddedMarkdownImage({ src, alt }: { src?: string | Blob; alt?: string }) {
   const fileContext = useContext(FileLinksContext);
   const sourceString = typeof src === "string" ? src : undefined;
-  const finalImageUri = sourceString && fileContext?.imageUrl
-    ? (fileContext.imageUrl(sourceString) ?? sourceString)
-    : sourceString;
+  const bypassWorkspaceResolve =
+    sourceString !== undefined &&
+    (sourceString.startsWith("/api/mesh/media/") ||
+      sourceString.startsWith("/api/attachments/") ||
+      /^data:image\//i.test(sourceString));
+  const finalImageUri =
+    sourceString && !bypassWorkspaceResolve && fileContext?.imageUrl
+      ? (fileContext.imageUrl(sourceString) ?? sourceString)
+      : sourceString;
   return <img src={finalImageUri} alt={alt ?? ""} loading="lazy" className="max-w-full rounded-lg" />;
 }
 
@@ -398,6 +412,7 @@ export const Markdown = memo(function Markdown({
         remarkPlugins={MARKDOWN_REMARK_PLUGINS}
         rehypePlugins={activeRehypePipeline}
         remarkRehypeOptions={rehypeOptionsConfig}
+        urlTransform={transformMarkdownUrl}
         components={MARKDOWN_RENDERERS}
       >
         {streamBodyText}

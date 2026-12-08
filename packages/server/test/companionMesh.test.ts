@@ -624,4 +624,176 @@ describe("Ancilla Tailscale Mesh identity, OpenAI proxy, and URL recognition", (
       await srv.close();
     }
   });
+
+  it("routes /v1/images/* with fallback to media backend, enforces 32 MiB limit, and serves /api/mesh/media/* locally and across peers", async () => {
+    const mediaSeen: Array<{ path: string; auth: string | undefined; bytes: number }> = [];
+    const localPng = Buffer.from("89504e470d0a1a0aLOCAL_PNG", "utf8");
+    const peerPng = Buffer.from("89504e470d0a1a0aPEER_PNG", "utf8");
+
+    const mediaUpstream = http.createServer((req, res) => {
+      const url = req.url ?? "/";
+      if (url === "/v1/media/11111111-2222-3333-4444-555555555555.png") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(localPng);
+        return;
+      }
+      if (url.startsWith("/v1/media/")) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (d) => chunks.push(d as Buffer));
+      req.on("end", () => {
+        const bodyBuf = Buffer.concat(chunks);
+        mediaSeen.push({ path: url, auth: req.headers.authorization, bytes: bodyBuf.length });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ url: "/api/mesh/media/11111111-2222-3333-4444-555555555555.png" }] }));
+      });
+    });
+
+    const peerUpstream = http.createServer((req, res) => {
+      if (req.url === "/api/mesh/media/22222222-2222-3333-4444-555555555555.png") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(peerPng);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    const unslothDecoy = http.createServer((_req, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "wrong backend for images" } }));
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => mediaUpstream.listen(0, "127.0.0.1", () => r())),
+      new Promise<void>((r) => peerUpstream.listen(0, "127.0.0.1", () => r())),
+      new Promise<void>((r) => unslothDecoy.listen(0, "127.0.0.1", () => r())),
+    ]);
+    const mediaPort = (mediaUpstream.address() as { port: number }).port;
+    const peerPort = (peerUpstream.address() as { port: number }).port;
+    const unslothPort = (unslothDecoy.address() as { port: number }).port;
+
+    const cache = new MeshCache();
+    const catalog = await cache.getCatalog({
+      backendApiKeys: { unsloth: "unsloth_tok", media: "media_secret" },
+      probe: async (url) => {
+        if (url === "http://127.0.0.1:8888/v1/models") {
+          return { status: 200, body: JSON.stringify({ object: "list", data: [{ id: "qwen4" }] }) };
+        }
+        if (url === "http://127.0.0.1:8890/v1/models") {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              object: "list",
+              data: [
+                { id: "sensenova-u1.6", capabilities: ["image-generation", "image-editing"], ready: true },
+                { id: "kandinsky-imagesr", capabilities: ["image-upscaling"], ready: false },
+              ],
+            }),
+          };
+        }
+        return null;
+      },
+    });
+    const unslothSrv = catalog.orderedServers.find((s) => s.kind === "unsloth");
+    const mediaSrv = catalog.orderedServers.find((s) => s.kind === "media");
+    assert.ok(unslothSrv && mediaSrv);
+    // Keep unsloth first in orderedServers to verify /v1/images/* fallback still selects media backend.
+    unslothSrv.baseUrl = `http://127.0.0.1:${unslothPort}/v1`;
+    mediaSrv.baseUrl = `http://127.0.0.1:${mediaPort}/v1`;
+    catalog.routesByModel.get("qwen4")!.backendBaseUrl = `http://127.0.0.1:${unslothPort}/v1`;
+    catalog.routesByModel.get("sensenova-u1.6")!.backendBaseUrl = `http://127.0.0.1:${mediaPort}/v1`;
+    catalog.routesByModel.get("kandinsky-imagesr")!.backendBaseUrl = `http://127.0.0.1:${mediaPort}/v1`;
+
+    const meshServer = http.createServer((req, res) => {
+      const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      void handleMeshRequest(req, res, reqPath, {
+        version: "0.39.0",
+        localPort: 8787,
+        backendConfig: () => ({ backendApiKeys: { unsloth: "unsloth_tok", media: "media_secret" } }),
+        remotePeerOrigins: [`http://127.0.0.1:${peerPort}`],
+        cache,
+      });
+    });
+    await new Promise<void>((r) => meshServer.listen(0, "127.0.0.1", () => r()));
+    const meshPort = (meshServer.address() as { port: number }).port;
+
+    const reqJson = (method: string, path: string, body?: string) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        const req = http.request(
+          `http://127.0.0.1:${meshPort}${path}`,
+          {
+            method,
+            headers: body ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) } : undefined,
+          },
+          (r) => {
+            const chunks: Buffer[] = [];
+            r.on("data", (d) => chunks.push(d as Buffer));
+            r.on("end", () => resolve({ status: r.statusCode ?? 0, headers: r.headers, body: Buffer.concat(chunks) }));
+          },
+        );
+        req.on("error", reject);
+        if (body) req.end(body);
+        else req.end();
+      });
+
+    try {
+      const modelsRes = await reqJson("GET", "/api/mesh/v1/models");
+      assert.equal(modelsRes.status, 200);
+      const modelsParsed = JSON.parse(modelsRes.body.toString("utf8")) as {
+        data: Array<{ id: string; capabilities?: string[]; ready?: boolean }>;
+      };
+      const u16 = modelsParsed.data.find((m) => m.id === "sensenova-u1.6");
+      const ksr = modelsParsed.data.find((m) => m.id === "kandinsky-imagesr");
+      assert.deepEqual(u16?.capabilities, ["image-generation", "image-editing"]);
+      assert.equal(u16?.ready, true);
+      assert.deepEqual(ksr?.capabilities, ["image-upscaling"]);
+      assert.equal(ksr?.ready, false);
+
+      const genRes = await reqJson(
+        "POST",
+        "/api/mesh/v1/images/generations",
+        JSON.stringify({ model: "sensenova-u1.6", prompt: "neon owl" }),
+      );
+      assert.equal(genRes.status, 200);
+
+      // Large image edit payload (>1.2 MiB) for an unrouted model falls back to the media backend, not unsloth.
+      const largeB64 = "A".repeat(1_300_000);
+      const editRes = await reqJson(
+        "POST",
+        "/api/mesh/v1/images/edits",
+        JSON.stringify({ model: "unlisted-image-model", image_b64: largeB64, prompt: "brighten" }),
+      );
+      assert.equal(editRes.status, 200);
+      assert.equal(mediaSeen.length, 2);
+      assert.equal(mediaSeen[0]?.path, "/v1/images/generations");
+      assert.equal(mediaSeen[0]?.auth, "Bearer media_secret");
+      assert.equal(mediaSeen[1]?.path, "/v1/images/edits");
+      assert.ok((mediaSeen[1]?.bytes ?? 0) > 1_300_000);
+
+      const localMedia = await reqJson("GET", "/api/mesh/media/11111111-2222-3333-4444-555555555555.png");
+      assert.equal(localMedia.status, 200);
+      assert.equal(localMedia.headers["content-type"], "image/png");
+      assert.deepEqual(localMedia.body, localPng);
+
+      const peerMedia = await reqJson("GET", "/api/mesh/media/22222222-2222-3333-4444-555555555555.png");
+      assert.equal(peerMedia.status, 200);
+      assert.equal(peerMedia.headers["content-type"], "image/png");
+      assert.deepEqual(peerMedia.body, peerPng);
+
+      const invalidMedia = await reqJson("GET", "/api/mesh/media/..%2F..%2Fetc%2Fpasswd");
+      assert.equal(invalidMedia.status, 400);
+
+      const missingMedia = await reqJson("GET", "/api/mesh/media/33333333-2222-3333-4444-555555555555.png");
+      assert.equal(missingMedia.status, 404);
+    } finally {
+      meshServer.close();
+      mediaUpstream.close();
+      peerUpstream.close();
+      unslothDecoy.close();
+    }
+  });
 });

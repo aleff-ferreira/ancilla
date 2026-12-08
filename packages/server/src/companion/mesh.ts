@@ -4,13 +4,16 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { ReasoningEffort } from "@ancilla/daemon";
 import { isLoopbackBind } from "../admission.js";
 import {
   collectLocalHardware,
   discoverLocalModelServers,
+  isLocalOrTailscaleUrl,
   type FleetExecFn,
   type FleetHardwareSummary,
   type FleetHttpProbeFn,
+  type FleetModelDetails,
   type FleetModelServer,
   type FleetModelServerKind,
 } from "./fleet.js";
@@ -170,7 +173,7 @@ export interface MeshBackendConfig {
   backendApiKeys: Partial<Record<FleetModelServerKind, string>>;
 }
 
-const VALID_BACKEND_KINDS: readonly FleetModelServerKind[] = ["unsloth", "ollama", "lmstudio", "vllm", "openai"];
+const VALID_BACKEND_KINDS: readonly FleetModelServerKind[] = ["unsloth", "media", "ollama", "lmstudio", "vllm", "openai"];
 
 export function readMeshBackendConfig(dataDir: string): MeshBackendConfig {
   const keys: Partial<Record<FleetModelServerKind, string>> = {};
@@ -364,6 +367,13 @@ export interface MeshModelRoute {
   displayName?: string;
   description?: string;
   contextLength?: number;
+  capabilities?: string[];
+  ready?: boolean;
+  supportedReasoningEfforts?: ReasoningEffort[];
+  defaultReasoningEffort?: ReasoningEffort | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  modelFamily?: string;
 }
 
 export interface MeshInfoSnapshot {
@@ -376,7 +386,7 @@ export interface MeshInfoSnapshot {
   accountName?: string;
   hardware: FleetHardwareSummary;
   models: string[];
-  modelDetails?: Record<string, { displayName?: string; description?: string; contextLength?: number; aliasFor?: string }>;
+  modelDetails?: Record<string, FleetModelDetails>;
   backends: { kind: FleetModelServerKind; label: string; models: string[] }[];
   openaiBaseUrl?: string;
   updatedAt: number;
@@ -386,14 +396,16 @@ function backendPriority(kind: FleetModelServerKind): number {
   switch (kind) {
     case "unsloth":
       return 0;
-    case "lmstudio":
+    case "media":
       return 1;
-    case "ollama":
+    case "lmstudio":
       return 2;
-    case "vllm":
+    case "ollama":
       return 3;
-    default:
+    case "vllm":
       return 4;
+    default:
+      return 5;
   }
 }
 
@@ -421,6 +433,17 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
           ...(detail?.displayName ? { displayName: detail.displayName } : {}),
           ...(detail?.description ? { description: detail.description } : {}),
           ...(detail?.contextLength !== undefined ? { contextLength: detail.contextLength } : {}),
+          ...(detail?.capabilities ? { capabilities: detail.capabilities } : {}),
+          ...(detail?.ready !== undefined ? { ready: detail.ready } : {}),
+          ...(detail?.supportedReasoningEfforts !== undefined
+            ? { supportedReasoningEfforts: detail.supportedReasoningEfforts }
+            : {}),
+          ...(detail?.defaultReasoningEffort !== undefined
+            ? { defaultReasoningEffort: detail.defaultReasoningEffort }
+            : {}),
+          ...(detail?.supportsTools !== undefined ? { supportsTools: detail.supportsTools } : {}),
+          ...(detail?.isConversational !== undefined ? { isConversational: detail.isConversational } : {}),
+          ...(detail?.modelFamily !== undefined ? { modelFamily: detail.modelFamily } : {}),
         });
       }
     }
@@ -471,7 +494,7 @@ export async function buildMeshInfo(opts: {
     }
   }
 
-  const modelDetails: Record<string, { displayName?: string; description?: string; contextLength?: number; aliasFor?: string }> = {};
+  const modelDetails: Record<string, FleetModelDetails> = {};
   for (const srv of orderedServers) {
     if (!srv.modelDetails) continue;
     for (const [id, detail] of Object.entries(srv.modelDetails)) {
@@ -504,34 +527,134 @@ export async function buildMeshInfo(opts: {
   };
 }
 
-const MAX_MESH_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_MESH_BODY_BYTES = 32 * 1024 * 1024;
+const MESH_MEDIA_FILENAME_RE = /^[a-f0-9-]+\.(?:png|jpe?g|webp)$/i;
 const ALLOWED_PROXY_POST_PATHS = new Set([
   "/v1/chat/completions",
   "/v1/responses",
   "/v1/completions",
   "/v1/embeddings",
+  "/v1/images/generations",
+  "/v1/images/edits",
+  "/v1/chat/count_tokens",
+  "/v1/messages/count_tokens",
 ]);
+
+function fetchMeshMediaBuffer(
+  rawUrl: string,
+  extraHeaders?: Record<string, string>,
+  maxBytes = MAX_MESH_BODY_BYTES,
+): Promise<{ status: number; contentType: string; body: Buffer } | null> {
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const transport = parsed.protocol === "https:" ? https : parsed.protocol === "http:" ? http : null;
+    if (!transport) {
+      resolve(null);
+      return;
+    }
+    const agent = parsed.protocol === "https:" ? meshHttpsAgent : meshHttpAgent;
+    const req = transport.request(
+      parsed,
+      {
+        method: "GET",
+        agent,
+        timeout: 15_000,
+        headers: { accept: "image/*,*/*;q=0.8", ...(extraHeaders ?? {}) },
+      },
+      (res) => {
+        const status = res.statusCode ?? 502;
+        if (status !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        const rawType = typeof res.headers["content-type"] === "string" ? res.headers["content-type"].trim() : "";
+        const contentType = /^image\//i.test(rawType) ? rawType : "image/png";
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            res.destroy();
+            resolve(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => resolve({ status, contentType, body: Buffer.concat(chunks) }));
+        res.on("error", () => resolve(null));
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on("error", () => resolve(null));
+    req.end();
+  });
+}
+
+class PayloadTooLargeError extends Error {}
+class RequestAbortedError extends Error {}
 
 function readRawRequestBody(req: IncomingMessage, maxBytes = MAX_MESH_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"]);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      reject(new Error("Request body too large."));
+      reject(new PayloadTooLargeError("Request body too large."));
       return;
     }
     const chunks: Buffer[] = [];
     let total = 0;
-    req.on("data", (chunk: Buffer) => {
+    let settled = false;
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("close", onClose);
+    };
+    const onData = (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error("Request body too large."));
+        settled = true;
+        cleanup();
+        reject(new PayloadTooLargeError("Request body too large."));
         req.destroy();
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      if (settled) return;
+      if (!req.complete) {
+        settled = true;
+        cleanup();
+        reject(new RequestAbortedError("Client closed request before body completed."));
+      }
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
   });
 }
 
@@ -552,6 +675,7 @@ export async function handleMeshRequest(
     version: string;
     localPort?: number;
     currentRemoteUrl?: string;
+    remotePeerOrigins?: readonly string[];
     backendConfig: () => MeshBackendConfig;
     verifier?: TailscaleIdentityVerifier;
     exec?: FleetExecFn;
@@ -565,6 +689,52 @@ export async function handleMeshRequest(
   const method = (req.method ?? "GET").toUpperCase();
   const { backendApiKeys } = opts.backendConfig();
   const cache = opts.cache ?? (opts.probe || opts.exec ? new MeshCache() : defaultMeshCache);
+
+  if (method === "GET" && sub.startsWith("/media/")) {
+    const filename = sub.slice("/media/".length);
+    if (!MESH_MEDIA_FILENAME_RE.test(filename)) {
+      writeJsonResponse(res, 400, { error: { message: "Invalid media filename." } });
+      return true;
+    }
+
+    const { orderedServers } = await cache.getCatalog({
+      backendApiKeys,
+      probe: opts.probe,
+      timeoutMs: opts.timeoutMs,
+    });
+    const mediaServers = orderedServers.filter((srv) => srv.kind === "media");
+    for (const srv of mediaServers) {
+      const root = srv.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
+      const headers = backendApiKeys.media ? { authorization: `Bearer ${backendApiKeys.media}` } : undefined;
+      const fetched = await fetchMeshMediaBuffer(`${root}/v1/media/${filename}`, headers);
+      if (fetched) {
+        res.writeHead(200, {
+          "content-type": fetched.contentType,
+          "content-length": fetched.body.length,
+          "cache-control": "public, max-age=86400",
+        });
+        res.end(fetched.body);
+        return true;
+      }
+    }
+
+    const peerOrigins = (opts.remotePeerOrigins ?? []).filter((origin) => isLocalOrTailscaleUrl(origin));
+    for (const origin of peerOrigins) {
+      const fetched = await fetchMeshMediaBuffer(`${origin.replace(/\/+$/, "")}/api/mesh/media/${filename}`);
+      if (fetched) {
+        res.writeHead(200, {
+          "content-type": fetched.contentType,
+          "content-length": fetched.body.length,
+          "cache-control": "public, max-age=86400",
+        });
+        res.end(fetched.body);
+        return true;
+      }
+    }
+
+    writeJsonResponse(res, 404, { error: { message: "Media file not found." } });
+    return true;
+  }
 
   if (method === "GET" && sub === "/info") {
     const { info } = await cache.getInfo({
@@ -599,6 +769,17 @@ export async function handleMeshRequest(
           ...(route?.displayName ? { display_name: route.displayName } : {}),
           ...(route?.description ? { description: route.description } : {}),
           ...(route?.contextLength !== undefined ? { context_length: route.contextLength } : {}),
+          ...(route?.capabilities ? { capabilities: route.capabilities } : {}),
+          ...(route?.ready !== undefined ? { ready: route.ready } : {}),
+          ...(route?.supportedReasoningEfforts !== undefined
+            ? { supported_reasoning_efforts: route.supportedReasoningEfforts }
+            : {}),
+          ...(route?.defaultReasoningEffort !== undefined
+            ? { default_reasoning_effort: route.defaultReasoningEffort }
+            : {}),
+          ...(route?.supportsTools !== undefined ? { supports_tools: route.supportsTools } : {}),
+          ...(route?.isConversational !== undefined ? { is_conversational: route.isConversational } : {}),
+          ...(route?.modelFamily !== undefined ? { model_family: route.modelFamily } : {}),
         };
       }),
     });
@@ -609,10 +790,32 @@ export async function handleMeshRequest(
     let rawBody: Buffer;
     try {
       rawBody = await readRawRequestBody(req);
-    } catch {
-      writeJsonResponse(res, 413, { error: { message: "Request body exceeds maximum size." } });
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          writeJsonResponse(res, 413, { error: { message: "Request body exceeds maximum size." } });
+        }
+      } else if (err instanceof RequestAbortedError || res.destroyed || res.writableEnded) {
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } else if (!res.headersSent) {
+        writeJsonResponse(res, 400, { error: { message: "Failed to read request body." } });
+      }
       return true;
     }
+
+    if (res.destroyed || res.writableEnded) {
+      return true;
+    }
+
+    const abortController = new AbortController();
+    let clientAborted = false;
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        abortController.abort();
+      }
+    };
+    res.once("close", onResClose);
 
     let requestedModel: string | null = null;
     try {
@@ -624,19 +827,34 @@ export async function handleMeshRequest(
       requestedModel = null;
     }
 
-    const { orderedServers, routesByModel } = await cache.getCatalog({
-      backendApiKeys,
-      probe: opts.probe,
-      timeoutMs: opts.timeoutMs,
-      requestedModel,
-    });
+    let catalog: MeshCatalogResult;
+    try {
+      catalog = await cache.getCatalog({
+        backendApiKeys,
+        probe: opts.probe,
+        timeoutMs: opts.timeoutMs,
+        requestedModel,
+      });
+    } catch (err) {
+      res.removeListener("close", onResClose);
+      if (clientAborted || res.destroyed || res.writableEnded) return true;
+      throw err;
+    }
 
+    if (clientAborted || abortController.signal.aborted || res.destroyed || res.writableEnded) {
+      res.removeListener("close", onResClose);
+      return true;
+    }
+
+    const { orderedServers, routesByModel } = catalog;
     const route = requestedModel ? routesByModel.get(requestedModel) : undefined;
-    const fallbackServer = orderedServers[0];
+    const fallbackServer =
+      (sub.startsWith("/v1/images/") ? orderedServers.find((s) => s.kind === "media") : undefined) ?? orderedServers[0];
     const targetKind = route?.backendKind ?? fallbackServer?.kind;
     const targetBaseUrl = route?.backendBaseUrl ?? fallbackServer?.baseUrl?.replace(/\/+$/, "");
 
     if (!targetBaseUrl || !targetKind) {
+      res.removeListener("close", onResClose);
       writeJsonResponse(res, 503, {
         error: {
           message: "No local model server is currently reachable on this machine.",
@@ -652,6 +870,7 @@ export async function handleMeshRequest(
     try {
       upstreamUrl = new URL(`${targetBaseUrl.replace(/\/v1$/i, "")}/v1${suffix}`);
     } catch {
+      res.removeListener("close", onResClose);
       writeJsonResponse(res, 502, { error: { message: "Invalid upstream model server URL." } });
       return true;
     }
@@ -667,6 +886,45 @@ export async function handleMeshRequest(
     res.socket?.setNoDelay?.(true);
 
     await new Promise<void>((resolve) => {
+      let settled = false;
+      let pausedForDrain = false;
+      let upstreamResRef: IncomingMessage | null = null;
+      let upstreamReqRef: http.ClientRequest | null = null;
+
+      const onDrain = () => {
+        if (pausedForDrain) {
+          pausedForDrain = false;
+          upstreamResRef?.resume();
+        }
+      };
+      const onResError = () => {
+        clientAborted = true;
+        abortController.abort();
+      };
+      const onAbort = () => {
+        upstreamReqRef?.destroy();
+        upstreamResRef?.destroy();
+        settle();
+      };
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        res.removeListener("close", onResClose);
+        res.removeListener("drain", onDrain);
+        res.removeListener("error", onResError);
+        abortController.signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+
+      if (clientAborted || abortController.signal.aborted || res.destroyed || res.writableEnded) {
+        settle();
+        return;
+      }
+
+      res.on("drain", onDrain);
+      res.on("error", onResError);
+      abortController.signal.addEventListener("abort", onAbort, { once: true });
+
       const transport = upstreamUrl.protocol === "https:" ? https : http;
       const agent = upstreamUrl.protocol === "https:" ? meshHttpsAgent : meshHttpAgent;
       const upstreamReq = transport.request(
@@ -676,8 +934,15 @@ export async function handleMeshRequest(
           agent,
           headers: upstreamHeaders,
           timeout: 600_000,
+          signal: abortController.signal,
         },
         (upstreamRes) => {
+          upstreamResRef = upstreamRes;
+          if (clientAborted || abortController.signal.aborted || res.destroyed || res.writableEnded) {
+            upstreamRes.destroy();
+            settle();
+            return;
+          }
           const contentType = upstreamRes.headers["content-type"] ?? "application/json; charset=utf-8";
           res.writeHead(upstreamRes.statusCode ?? 502, {
             "content-type": contentType,
@@ -686,47 +951,57 @@ export async function handleMeshRequest(
           });
           res.flushHeaders?.();
           upstreamRes.on("data", (chunk: Buffer) => {
-            if (!res.writableEnded) res.write(chunk);
+            if (clientAborted || abortController.signal.aborted || res.destroyed || res.writableEnded) {
+              upstreamRes.destroy();
+              settle();
+              return;
+            }
+            const ok = res.write(chunk);
+            if (!ok && !pausedForDrain) {
+              pausedForDrain = true;
+              upstreamRes.pause();
+            }
           });
           upstreamRes.on("end", () => {
-            if (!res.writableEnded) res.end();
-            resolve();
+            if (!res.writableEnded && !res.destroyed) res.end();
+            settle();
           });
           upstreamRes.on("error", () => {
-            if (!res.writableEnded) res.end();
-            resolve();
+            if (!res.writableEnded && !res.destroyed) res.end();
+            settle();
+          });
+          upstreamRes.on("close", () => {
+            if (!res.writableEnded && !res.destroyed) res.end();
+            settle();
           });
         },
       );
+      upstreamReqRef = upstreamReq;
       upstreamReq.setNoDelay?.(true);
 
-      const onClientClose = () => {
-        upstreamReq.destroy();
-        resolve();
-      };
-      req.once("close", onClientClose);
-
       upstreamReq.on("timeout", () => {
-        req.removeListener("close", onClientClose);
         upstreamReq.destroy();
-        if (!res.headersSent) {
+        if (!clientAborted && !res.headersSent && !res.destroyed && !res.writableEnded) {
           writeJsonResponse(res, 504, { error: { message: "Upstream model server timed out." } });
-        } else if (!res.writableEnded) {
+        } else if (!res.writableEnded && !res.destroyed) {
           res.end();
         }
-        resolve();
+        settle();
       });
 
       upstreamReq.on("error", (err) => {
-        req.removeListener("close", onClientClose);
-        if (!res.headersSent) {
+        if (clientAborted || abortController.signal.aborted) {
+          settle();
+          return;
+        }
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
           writeJsonResponse(res, 502, {
             error: { message: `Upstream model server error: ${err instanceof Error ? err.message : String(err)}` },
           });
-        } else if (!res.writableEnded) {
+        } else if (!res.writableEnded && !res.destroyed) {
           res.end();
         }
-        resolve();
+        settle();
       });
 
       upstreamReq.end(rawBody);

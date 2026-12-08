@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.39.0
+
+### New
+
+- **Local & Tailscale mesh visual media support (`ancilla-media`).** Added a `"media"` backend kind (`packages/server/src/companion/fleet.ts`, `mesh.ts`, `cloud/policy.ts`, `server.ts`) auto-discovered on port `8890`, propagating `capabilities` and `ready` metadata across `/api/mesh/v1/models`, proxying `POST /api/mesh/v1/images/generations` and `/edits` with a `32 MiB` body limit, and serving generated assets across local and remote Tailscale peers via `GET /api/mesh/media/<filename>` with scoped device-token access.
+- **Image generation, editing, and upscaling tools for chat turns (`ApiAgentHost`) with inline Markdown rendering.** `ApiAgentHost` (`packages/server/src/providers/apiAgentHost.ts`) now exposes `generate_image`, `edit_image`, and `upscale_image` tools to chat/multimodal models (including write-approval-gated `output_path` workspace saves), gates visual-only models with empty `tools: []` when selected directly, and `Markdown.tsx` preserves `/api/mesh/media/`, `/api/attachments/`, and safe base64 `data:image/*` URIs via `defaultUrlTransform`.
+
+### Changed
+
+- **Automatic local machine mesh registration and UI contrast refinements.** `syncTailnetMeshProviders` auto-registers `api-mesh-local` for discovered self-machine models with thread selection support in Settings, alongside refined cyber-emerald Composer command deck styling and contrast hierarchy across `packages/ui`.
+
+### Fixed
+
+- **Hardened local-model agent harness and context compaction.** Improved `OpenAiCompatibleProvider` streaming usage/reasoning deltas, context-budgeted auto-compaction, stale tool output pruning, HTTP 400 overflow recovery, and per-model context limit resolution across local OpenAI-compatible servers (`packages/server/src/providers/localHarness.ts`, `apiAgentHost.ts`).
+
 ## 0.38.2
 
 ### Fixed

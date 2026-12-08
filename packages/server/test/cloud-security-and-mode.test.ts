@@ -698,4 +698,13 @@ describe("Ancilla Cloud hardened startup, workspace containment, and least-privi
       403,
     );
   });
+
+  it("allows scoped device-token access to mesh media reads and image generation/editing endpoints only", () => {
+    assert.equal(isDeviceTokenPathAllowed("GET", "/api/mesh/media/01234567-89ab-cdef-0123-456789abcdef.png"), true);
+    assert.equal(isDeviceTokenPathAllowed("POST", "/api/mesh/v1/images/generations"), true);
+    assert.equal(isDeviceTokenPathAllowed("POST", "/api/mesh/v1/images/edits"), true);
+    assert.equal(isDeviceTokenPathAllowed("DELETE", "/api/mesh/media/01234567-89ab-cdef-0123-456789abcdef.png"), false);
+    assert.equal(isDeviceTokenPathAllowed("GET", "/api/mesh/media/../etc/passwd"), false);
+    assert.equal(isDeviceTokenPathAllowed("GET", "/api/mesh/v1/images/generations"), false);
+  });
 });
