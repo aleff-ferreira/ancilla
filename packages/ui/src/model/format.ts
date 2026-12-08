@@ -223,6 +223,19 @@ function pickString(args: Record<string, unknown> | null, keys: string[]): strin
   }
   return null;
 }
+function pickPathSubject(args: Record<string, unknown> | null): string | null {
+  const single = pickString(args, PATH_KEYS) ?? pickString(args, ["directory", "dir"]);
+  if (single) {
+    return single;
+  }
+  const rawPaths = args?.["paths"];
+  if (Array.isArray(rawPaths)) {
+    const valid = rawPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim());
+    if (valid.length === 1) return valid[0]!;
+    if (valid.length > 1) return `${valid[0]} (+${valid.length - 1} more)`;
+  }
+  return null;
+}
 export type ToolKind =
   | "shell"
   | "read"
@@ -318,7 +331,7 @@ export function describeTool(item: MspItem): ToolDescription {
     case "edit":
     case "write":
     case "list":
-      return { kind: detectedKind, verb: selectedVerb, subject: pickString(parsedArguments, PATH_KEYS) ?? pickString(parsedArguments, ["directory", "dir"]), mono: true, note: explanatoryNote };
+      return { kind: detectedKind, verb: selectedVerb, subject: pickPathSubject(parsedArguments), mono: true, note: explanatoryNote };
     case "search": {
       const searchPattern = pickString(parsedArguments, PATTERN_KEYS);
       return { kind: detectedKind, verb: selectedVerb, subject: searchPattern, mono: true, note: pickString(parsedArguments, PATH_KEYS) ?? explanatoryNote };

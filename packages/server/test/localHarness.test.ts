@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, it } from "node:test";
@@ -9,13 +9,18 @@ import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
 import {
   clampRoundMaxTokens,
   computeHarnessBudget,
+  detectDeferredContinuation,
   estimateConversationTokens,
   findSafeCompactionSplit,
+  inspectRasterImageBytes,
+  isReadOnlyAgentTool,
   preparePrefixForSummarizer,
+  pruneStaleToolImages,
   pruneStaleToolResults,
   stripResidualThinkTags,
   ToolLoopGuard,
   truncateToolOutput,
+  WORKSPACE_IMAGES_PREFIX,
 } from "../src/providers/localHarness.js";
 import {
   CONTEXT_OVERFLOW_RE,
@@ -1050,6 +1055,447 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
       assert.ok(deniedToolOut.some((s) => /Denied by session approval mode/.test(s)));
 
       await chatHost.close();
+    } finally {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+function makePngBuffer(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write("IHDR", 12, "ascii");
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  buf[24] = 8;
+  buf[25] = 2;
+  return buf;
+}
+
+function makeJpegBuffer(width: number, height: number): Buffer {
+  return Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+}
+
+function makeGifBuffer(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(11);
+  buf.write("GIF89a", 0, "ascii");
+  buf.writeUInt16LE(width, 6);
+  buf.writeUInt16LE(height, 8);
+  buf[10] = 0x3b;
+  return buf;
+}
+
+function makeWebpVp8xBuffer(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(22, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8X", 12, "ascii");
+  buf.writeUInt32LE(10, 16);
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  buf[24] = wMinus1 & 0xff;
+  buf[25] = (wMinus1 >> 8) & 0xff;
+  buf[26] = (wMinus1 >> 16) & 0xff;
+  buf[27] = hMinus1 & 0xff;
+  buf[28] = (hMinus1 >> 8) & 0xff;
+  buf[29] = (hMinus1 >> 16) & 0xff;
+  return buf;
+}
+
+function makeWebpVp8lBuffer(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(25);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(17, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8L", 12, "ascii");
+  buf.writeUInt32LE(5, 16);
+  buf[20] = 0x2f;
+  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+  buf.writeUInt32LE(bits >>> 0, 21);
+  return buf;
+}
+
+function makeWebpVp8LossyBuffer(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(22, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8 ", 12, "ascii");
+  buf.writeUInt32LE(10, 16);
+  buf[23] = 0x9d;
+  buf[24] = 0x01;
+  buf[25] = 0x2a;
+  buf.writeUInt16LE(width & 0x3fff, 26);
+  buf.writeUInt16LE(height & 0x3fff, 28);
+  return buf;
+}
+
+describe("Deferred-narration continuation, raster sniffing, and workspace image viewing", () => {
+  it("detects deferred future-action narration without false positives on answers, questions, or blockers", () => {
+    const screenshotNarration = [
+      "I have identified the image directories. I will now analyze the images across the available series: serie-01 through serie-05 within the C:\\Users\\aleff\\Exames\\Rosalva\\2026-12-07\\TC-torax-JPEG folder.",
+      "",
+      "I will begin by inspecting the contents of serie-01.",
+    ].join("\n");
+    assert.equal(detectDeferredContinuation(screenshotNarration, { hasTools: true, executedAnyTools: true }).shouldContinue, true);
+    assert.equal(detectDeferredContinuation(screenshotNarration, { hasTools: false }).shouldContinue, false);
+
+    const positives = [
+      "Let me check `serie-01` and list the files inside.",
+      "Next, I will inspect the remaining axial slices in serie-02.",
+      "I'm going to read `packages/server/src/server.ts` now.",
+      "Now proceeding to analyze the remaining series.",
+      "Agora vou analisar as imagens da serie-01.",
+      "Ahora voy a inspeccionar los archivos del directorio.",
+      "Inspecting `serie-01`:",
+      "**Next**, I will begin by examining `config.json`.",
+    ];
+    for (const sample of positives) {
+      assert.equal(detectDeferredContinuation(sample, { hasTools: true }).shouldContinue, true, `expected continuation for: ${sample}`);
+    }
+
+    const negatives = [
+      "I inspected all 5 series and found no acute pulmonary embolism.",
+      "Would you like me to inspect `serie-02` next?",
+      "I found the configuration files in `src/`. Let me know if you want me to analyze them.",
+      "Here are the summary findings.\n\nIf you'd like, I can also inspect the other directories.",
+      "I am unable to access or view image files stored in local directories. You will need to provide them directly in the chat as attachments.",
+      "If tests fail, I will inspect the stderr logs.",
+      "Next, you can run `npm test` to verify your changes.",
+      "I would inspect `serie-01`, except that directory does not exist.",
+      "I will analyze the directories below.\n\nSummary:\n- `serie-01`: normal lungs\n\nDisclaimer: I am an AI, not a physician.",
+      "",
+    ];
+    for (const sample of negatives) {
+      assert.equal(detectDeferredContinuation(sample, { hasTools: true }).shouldContinue, false, `unexpected continuation for: ${sample}`);
+    }
+  });
+
+  it("inspects PNG, JPEG, GIF, and WebP headers accurately and rejects non-raster bytes", () => {
+    assert.deepEqual(inspectRasterImageBytes(makePngBuffer(128, 64)), { mediaType: "image/png", width: 128, height: 64 });
+    assert.deepEqual(inspectRasterImageBytes(makeJpegBuffer(320, 240)), { mediaType: "image/jpeg", width: 320, height: 240 });
+    assert.deepEqual(inspectRasterImageBytes(makeGifBuffer(48, 36)), { mediaType: "image/gif", width: 48, height: 36 });
+    assert.deepEqual(inspectRasterImageBytes(makeWebpVp8xBuffer(512, 256)), { mediaType: "image/webp", width: 512, height: 256 });
+    assert.deepEqual(inspectRasterImageBytes(makeWebpVp8lBuffer(100, 75)), { mediaType: "image/webp", width: 100, height: 75 });
+    assert.deepEqual(inspectRasterImageBytes(makeWebpVp8LossyBuffer(640, 480)), { mediaType: "image/webp", width: 640, height: 480 });
+    assert.equal(inspectRasterImageBytes(Buffer.from("plain text file content")), null);
+    assert.equal(inspectRasterImageBytes(Buffer.from("<svg></svg>")), null);
+  });
+
+  it("slides bounded window over workspace tool images while preserving genuine user-attached images", () => {
+    const sampleImg = { base64Data: "AAAA", mediaType: "image/png" };
+    const history: ChatMessage[] = [
+      { role: "user", content: "Compare user upload against workspace series.", images: [sampleImg] },
+      { role: "user", content: `${WORKSPACE_IMAGES_PREFIX} serie-01/1.jpg, serie-01/2.jpg]\nInspect.`, images: [sampleImg, sampleImg] },
+      { role: "user", content: `${WORKSPACE_IMAGES_PREFIX} serie-02/1.jpg, serie-02/2.jpg]\nInspect.`, images: [sampleImg, sampleImg] },
+      { role: "user", content: `${WORKSPACE_IMAGES_PREFIX} serie-03/1.jpg]\nInspect.`, images: [sampleImg] },
+    ];
+    const pruned = pruneStaleToolImages(history, { maxRecentBatches: 2, maxTotalImages: 3 });
+    type UserMsg = Extract<ChatMessage, { role: "user" }>;
+    const m0 = pruned.history[0] as UserMsg;
+    const m1 = pruned.history[1] as UserMsg;
+    const m2 = pruned.history[2] as UserMsg;
+    const m3 = pruned.history[3] as UserMsg;
+    assert.equal(pruned.prunedBatches, 1);
+    assert.equal(pruned.prunedImages, 2);
+    assert.equal(m0.images?.length, 1, "must keep user-attached image");
+    assert.equal(m1.images, undefined, "oldest tool image batch must be stripped");
+    assert.match(m1.content, /serie-01\/1\.jpg, serie-01\/2\.jpg/);
+    assert.equal(m2.images?.length, 2);
+    assert.equal(m3.images?.length, 1);
+
+    // Idempotent on re-run
+    const second = pruneStaleToolImages(pruned.history, { maxRecentBatches: 2, maxTotalImages: 3 });
+    assert.equal(second.prunedBatches, 0);
+  });
+
+  it("auto-continues deferred-narration pauses within one turn and bounds repeated stalls", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-auto-continue-"));
+    try {
+      await mkdir(join(workDir, "serie-01"), { recursive: true });
+      await writeFile(join(workDir, "serie-01", "slice.jpg"), makeJpegBuffer(256, 256));
+
+      // 1. Reproduce screenshot flow: list_folder -> deferred narration -> harness nudges -> list_folder("serie-01") -> read_image -> final answer
+      let step = 0;
+      const seenUserPrompts: string[] = [];
+      const host = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "medgemma",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:continue",
+          label: "medgemma",
+          capabilities: { tools: true, speculative: true, local: true },
+          async *stream(req) {
+            step += 1;
+            const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+            if (lastUser) seenUserPrompts.push(lastUser.content);
+            if (step === 1) {
+              yield { type: "tool", call: { id: "c1", name: "list_folder", arguments: JSON.stringify({ path: "." }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (step === 2) {
+              yield {
+                type: "text",
+                delta: "I have identified the image directories. I will now analyze serie-01. I will begin by inspecting the contents of serie-01.",
+              };
+              yield { type: "done", reason: "stop" };
+              return;
+            }
+            if (step === 3) {
+              yield { type: "tool", call: { id: "c2", name: "list_folder", arguments: JSON.stringify({ path: "serie-01" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (step === 4) {
+              yield { type: "tool", call: { id: "c3", name: "read_image", arguments: JSON.stringify({ path: "serie-01/slice.jpg" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            assert.equal(lastUser?.images?.length, 1);
+            assert.equal(lastUser?.images?.[0]?.mediaType, "image/jpeg");
+            yield { type: "text", delta: "Complete analysis: inspected serie-01/slice.jpg (256x256 JPEG)." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await host.start("test");
+      const evs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      host.connection.onNotification((n) => evs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const s = (await host.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+        session: { sessionId: string };
+      };
+      await host.connection.command("turn/start", {
+        sessionId: s.session.sessionId,
+        input: [{ type: "text", text: "Analyze the images in this workspace." }],
+      });
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "auto-continued turn completion");
+
+      assert.equal(step, 5);
+      const userItems = evs.filter(
+        (e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "userMessage",
+      );
+      assert.equal(userItems.length, 1, "internal continuation nudges must not emit duplicate userMessage items");
+      const finalMsg = evs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "agentMessage")
+        .at(-1);
+      assert.match(String((finalMsg?.params["item"] as Record<string, unknown>)["text"]), /Complete analysis/);
+      assert.ok(seenUserPrompts.some((p) => p.includes("Do not pause to announce future steps")));
+
+      // 2. Bounded consecutive nudges (max 2) and empty stop recovery
+      let stalledCalls = 0;
+      const stallHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "qwen4",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:stall",
+          label: "qwen4",
+          capabilities: { tools: true, speculative: true, local: true },
+          async *stream() {
+            stalledCalls += 1;
+            if (stalledCalls === 1) {
+              // Empty stop should trigger 1st nudge
+              yield { type: "done", reason: "stop" };
+              return;
+            }
+            yield { type: "text", delta: "I will now inspect the files next." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await stallHost.start("test");
+      const stallEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      stallHost.connection.onNotification((n) => stallEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const ss = (await stallHost.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+        session: { sessionId: string };
+      };
+      await stallHost.connection.command("turn/start", {
+        sessionId: ss.session.sessionId,
+        input: [{ type: "text", text: "Check files." }],
+      });
+      await waitFor(() => stallEvs.some((e) => e.method === "turn/completed"), "bounded nudge termination");
+      assert.equal(stalledCalls, 3, "1 initial empty + 2 consecutive nudges max");
+
+      await stallHost.close();
+      await host.close();
+    } finally {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("loads workspace images via read_image and read_file, prunes stale batches, and strips images on non-vision endpoints", async () => {
+    assert.equal(isReadOnlyAgentTool("read_image"), true);
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-read-image-"));
+    try {
+      await mkdir(join(workDir, "serie-01"), { recursive: true });
+      for (let i = 1; i <= 7; i += 1) {
+        await writeFile(join(workDir, "serie-01", `0${i}.jpg`), makeJpegBuffer(120 + i, 100));
+      }
+      await writeFile(join(workDir, "single.png"), makePngBuffer(64, 48));
+
+      let turnStep = 0;
+      const seenImageCountsPerRound: number[] = [];
+      const host = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "medgemma",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:vision",
+          label: "medgemma",
+          capabilities: { tools: true, speculative: false, local: true },
+          async *stream(req) {
+            turnStep += 1;
+            const totalImgs = req.messages.reduce((sum, m) => sum + (m.role === "user" && m.images ? m.images.length : 0), 0);
+            seenImageCountsPerRound.push(totalImgs);
+
+            if (turnStep === 1) {
+              // Batch of 7 paths -> caps at 6 + defers 07.jpg
+              yield {
+                type: "tool",
+                call: {
+                  id: "ri1",
+                  name: "read_image",
+                  arguments: JSON.stringify({
+                    paths: [
+                      "serie-01/01.jpg",
+                      "serie-01/02.jpg",
+                      "serie-01/03.jpg",
+                      "serie-01/04.jpg",
+                      "serie-01/05.jpg",
+                      "serie-01/06.jpg",
+                      "serie-01/07.jpg",
+                    ],
+                  }),
+                },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (turnStep === 2) {
+              // read_file on PNG auto-attaches + path traversal blocked cleanly
+              yield { type: "tool", call: { id: "rf1", name: "read_file", arguments: JSON.stringify({ path: "single.png" }) } };
+              yield { type: "tool", call: { id: "ri_bad", name: "read_image", arguments: JSON.stringify({ path: "../outside.png" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (turnStep === 3) {
+              // Load 5 more images in another batch so total batches = 3 (> maxRecentBatches 2)
+              yield {
+                type: "tool",
+                call: {
+                  id: "ri2",
+                  name: "read_image",
+                  arguments: JSON.stringify({ paths: ["serie-01/02.jpg", "serie-01/03.jpg", "serie-01/04.jpg", "serie-01/05.jpg", "serie-01/07.jpg"] }),
+                },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            yield { type: "text", delta: "All batches inspected successfully." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await host.start("test");
+      const evs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      host.connection.onNotification((n) => evs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+
+      // Run under denyUnmatched to verify read_image is read-only and needs no approval prompt
+      const s = (await host.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "denyUnmatched" })) as {
+        session: { sessionId: string };
+      };
+      await host.connection.command("turn/start", {
+        sessionId: s.session.sessionId,
+        input: [{ type: "text", text: "Inspect all local images." }],
+      });
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "workspace image inspection turn");
+
+      assert.equal(turnStep, 4);
+      assert.deepEqual(seenImageCountsPerRound, [0, 6, 7, 6]);
+      const toolCalls = evs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "toolCall")
+        .map((e) => e.params["item"] as Record<string, unknown>);
+      const readBatchCall = toolCalls.find((tc) => tc["tool"] === "read_image" && tc["status"] === "completed");
+      const readFileCall = toolCalls.find((tc) => tc["tool"] === "read_file");
+      const failedTraversalCall = toolCalls.find((tc) => tc["tool"] === "read_image" && tc["status"] === "failed");
+      assert.ok(readBatchCall);
+      assert.ok(readFileCall);
+      assert.ok(failedTraversalCall);
+      assert.match(String(readBatchCall["visibleOutput"]), /Loaded 6 images[\s\S]*121×100[\s\S]*Deferred 1 additional path\(s\)[\s\S]*serie-01\/07\.jpg/);
+      assert.match(String(readFileCall["visibleOutput"]), /Loaded image single\.png \(image\/png, 64×48/);
+      assert.match(String(failedTraversalCall["failureReason"]), /outside/i);
+
+      // Verify vision-unsupported HTTP error recovery strips tool images cleanly and retries once
+      let nvCalls = 0;
+      const nonVisionHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "text-only-model",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:text-only",
+          label: "text-only",
+          capabilities: { tools: true, speculative: true, local: true },
+          async *stream(req) {
+            nvCalls += 1;
+            const hasImgs = req.messages.some((m) => m.role === "user" && m.images && m.images.length > 0);
+            if (nvCalls === 1) {
+              yield { type: "tool", call: { id: "nv1", name: "read_image", arguments: JSON.stringify({ path: "single.png" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (hasImgs) {
+              yield {
+                type: "error",
+                message: "The model answered 400: image input is not supported - missing mmproj",
+                retryable: false,
+              };
+              return;
+            }
+            yield { type: "text", delta: "This model requires vision support to view local images." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await nonVisionHost.start("test");
+      const nvEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      nonVisionHost.connection.onNotification((n) => nvEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const nvs = (await nonVisionHost.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+        session: { sessionId: string };
+      };
+      await nonVisionHost.connection.command("turn/start", {
+        sessionId: nvs.session.sessionId,
+        input: [{ type: "text", text: "What is in single.png?" }],
+      });
+      await waitFor(() => nvEvs.some((e) => e.method === "turn/completed"), "non-vision fallback turn completion");
+      assert.equal(nvCalls, 3);
+      assert.equal(nvEvs.some((e) => e.method === "turn/completed" && (e.params["status"] ?? "completed") === "completed"), true);
+
+      await nonVisionHost.close();
+      await host.close();
     } finally {
       await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
@@ -40,16 +40,20 @@ import { CapabilityGuard } from "../security/capabilityGuard.js";
 import {
   clampRoundMaxTokens,
   computeHarnessBudget,
+  detectDeferredContinuation,
   estimateConversationTokens,
   estimateHistoryTokens,
   estimateMessageTokens,
   findSafeCompactionSplit,
+  inspectRasterImageBytes,
   isReadOnlyAgentTool,
   preparePrefixForSummarizer,
+  pruneStaleToolImages,
   pruneStaleToolResults,
   stripResidualThinkTags,
   ToolLoopGuard,
   truncateToolOutput,
+  WORKSPACE_IMAGES_PREFIX,
   type HarnessBudget,
 } from "./localHarness.js";
 
@@ -60,9 +64,31 @@ const MAX_CMD_OUTPUT_CHARS = 24_000;
 const MAX_RAW_CMD_BUFFER_CHARS = 256_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_WRITE_BYTES = 20 * 1024 * 1024;
+const MAX_READ_IMAGES_PER_CALL = 6;
+const MAX_READ_IMAGES_PER_ROUND = 6;
+const MAX_SINGLE_READ_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_ROUND_READ_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_CONSECUTIVE_CONTINUATION_NUDGES = 2;
+const MAX_TOTAL_CONTINUATION_NUDGES = 6;
 const CMD_TIMEOUT_MS = 90_000;
 const VISUAL_TOOL_TIMEOUT_MS = 600_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+const VISION_UNSUPPORTED_RE =
+  /(?:does\s+not\s+support|unsupported|cannot\s+(?:process|load|handle)|not\s+supported)[^.\n]{0,50}(?:image|vision|multimodal)|image_url[^.\n]{0,50}(?:not\s+supported|unsupported|invalid|only\s+supported)|mmproj|multimodal\s+projector|missing\s+projector/i;
+
+interface LoadedWorkspaceImage {
+  path: string;
+  mediaType: string;
+  width: number | null;
+  height: number | null;
+  sizeBytes: number;
+  image: ChatImage;
+}
+
+interface ExecutedToolOutcome {
+  output: string;
+  loadedImages?: LoadedWorkspaceImage[];
+}
 
 const VISUAL_MODEL_CAPABILITY_DEFAULTS: Record<string, readonly string[]> = {
   "nemotron-image": ["image-generation"],
@@ -110,7 +136,7 @@ const API_AGENT_TOOLS: ToolSpec[] = [
   {
     name: "read_file",
     description:
-      "Read UTF-8 text from a file inside the workspace. Use optional 1-based start_line/end_line for large files.",
+      "Read UTF-8 text from a file inside the workspace (use optional 1-based start_line/end_line for large text files). Supported raster images (PNG, JPEG, WebP, GIF) are loaded for visual inspection automatically.",
     parameters: {
       type: "object",
       properties: {
@@ -119,6 +145,22 @@ const API_AGENT_TOOLS: ToolSpec[] = [
         end_line: { type: "integer", description: "Optional 1-based ending line number (inclusive)." },
       },
       required: ["path"],
+    },
+  },
+  {
+    name: "read_image",
+    description:
+      "Load one or more raster image files (.png, .jpg, .jpeg, .webp, .gif) from inside the workspace so you can visually inspect their contents. Accepts either `path` or `paths` (up to 6 images per call). For folders with many images (such as multi-slice image series), inspect representative images in batches across calls.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative path to a single workspace image file." },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of up to 6 relative workspace image paths to inspect together in one call.",
+        },
+      },
     },
   },
   {
@@ -341,6 +383,63 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
     return clean === "::1" || clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe80:");
   }
   return false;
+}
+
+function normalizeWorkspaceCandidatePath(root: string, requested: string): string {
+  const raw = requested.trim();
+  if (process.platform !== "win32") return raw;
+  const normReq = raw.replace(/\\/g, "/");
+  const normRoot = root.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normRoot) return raw;
+  const lowerReq = normReq.toLowerCase();
+  const lowerRoot = normRoot.toLowerCase();
+  if (lowerReq === lowerRoot) return ".";
+  if (lowerReq.startsWith(`${lowerRoot}/`)) {
+    return normReq.slice(normRoot.length + 1) || ".";
+  }
+  return raw;
+}
+
+async function loadWorkspaceImageFile(root: string, requestedPath: string): Promise<LoadedWorkspaceImage> {
+  const candidate = normalizeWorkspaceCandidatePath(root, requestedPath);
+  if (!candidate.trim()) {
+    throw new Error("image path is required.");
+  }
+  const resolved = await resolveInRoot(root, candidate, root, { mustExist: true });
+  const info = await stat(resolved.abs);
+  if (!info.isFile()) {
+    throw new Error(`'${resolved.rel}' is not a regular file.`);
+  }
+  if (info.size === 0) {
+    throw new Error(`Image file '${resolved.rel}' is empty.`);
+  }
+  if (info.size > MAX_SINGLE_READ_IMAGE_BYTES) {
+    const mb = Math.round(MAX_SINGLE_READ_IMAGE_BYTES / (1024 * 1024));
+    throw new Error(`Image file '${resolved.rel}' exceeds the ${mb} MB per-image limit.`);
+  }
+  const bytes = await readFile(resolved.abs);
+  if (bytes.length === 0) {
+    throw new Error(`Image file '${resolved.rel}' is empty.`);
+  }
+  if (bytes.length > MAX_SINGLE_READ_IMAGE_BYTES) {
+    const mb = Math.round(MAX_SINGLE_READ_IMAGE_BYTES / (1024 * 1024));
+    throw new Error(`Image file '${resolved.rel}' exceeds the ${mb} MB per-image limit.`);
+  }
+  const inspected = inspectRasterImageBytes(bytes);
+  if (!inspected) {
+    throw new Error(`'${resolved.rel}' is not a supported raster image (PNG, JPEG, WebP, or GIF).`);
+  }
+  return {
+    path: resolved.rel,
+    mediaType: inspected.mediaType,
+    width: inspected.width,
+    height: inspected.height,
+    sizeBytes: bytes.length,
+    image: {
+      base64Data: bytes.toString("base64"),
+      mediaType: inspected.mediaType,
+    },
+  };
 }
 
 async function resolveSafeWritePath(root: string, requested: string): Promise<{ realRoot: string; abs: string; rel: string }> {
@@ -1167,14 +1266,35 @@ export class ApiAgentHost implements AgentHost {
     signal: AbortSignal;
   }): Promise<{ history: ChatMessage[]; effectiveTokens: number; compacted: boolean; pruned: boolean }> {
     let history = params.history;
-    let effectiveTokens = Math.max(
-      estimateConversationTokens(params.systemPrompt, params.activeTools, history),
-      params.measuredEstimate,
-    );
     let pruned = false;
     let compacted = false;
 
+    const slidingImgPrune = pruneStaleToolImages(history, {
+      maxRecentBatches: 2,
+      maxTotalImages: 10,
+      maxTotalBase64Chars: 16_000_000,
+    });
+    if (slidingImgPrune.prunedBatches > 0) {
+      history = slidingImgPrune.history;
+      this.histories.set(params.session.sessionId, history);
+      pruned = true;
+    }
+
+    let effectiveTokens = pruned
+      ? estimateConversationTokens(params.systemPrompt, params.activeTools, history)
+      : Math.max(estimateConversationTokens(params.systemPrompt, params.activeTools, history), params.measuredEstimate);
+
     if (effectiveTokens >= params.budget.pruneTriggerTokens) {
+      const tightImgPrune = pruneStaleToolImages(history, {
+        maxRecentBatches: 1,
+        maxTotalImages: 6,
+        maxTotalBase64Chars: 10_000_000,
+      });
+      if (tightImgPrune.prunedBatches > 0) {
+        history = tightImgPrune.history;
+        this.histories.set(params.session.sessionId, history);
+        pruned = true;
+      }
       const pruneRes = pruneStaleToolResults(history, {
         keepRecentToolMessages: params.budget.keepRecentToolMessages,
         minChars: params.budget.pruneMinToolChars,
@@ -1183,6 +1303,8 @@ export class ApiAgentHost implements AgentHost {
         history = pruneRes.history;
         this.histories.set(params.session.sessionId, history);
         pruned = true;
+      }
+      if (pruned) {
         effectiveTokens = estimateConversationTokens(params.systemPrompt, params.activeTools, history);
       }
     }
@@ -1217,6 +1339,7 @@ export class ApiAgentHost implements AgentHost {
     messages: ChatMessage[];
     tools: readonly ToolSpec[];
     knownTools: ReadonlySet<string>;
+    hasToolLoadedImages?: boolean;
     maxTokens: number;
     signal: AbortSignal;
     temperature?: number;
@@ -1230,6 +1353,7 @@ export class ApiAgentHost implements AgentHost {
     sawUsage: boolean;
     doneReason: "stop" | "tool" | "length";
     overflowError: string | null;
+    visionUnsupportedError: string | null;
   }> {
     let reasoningItemId: string | null = null;
     let msgItemId: string | null = null;
@@ -1299,6 +1423,25 @@ export class ApiAgentHost implements AgentHost {
             sawUsage,
             doneReason,
             overflowError: ev.message,
+            visionUnsupportedError: null,
+          };
+        }
+        if (
+          params.hasToolLoadedImages &&
+          (VISION_UNSUPPORTED_RE.test(ev.message) ||
+            (/image_url/i.test(ev.message) && /\b(?:unsupported|invalid|not\s+supported|cannot|only\s+supported)\b/i.test(ev.message)))
+        ) {
+          return {
+            assistantText,
+            toolCalls,
+            roundIn,
+            roundOut,
+            roundCached,
+            roundReasoning,
+            sawUsage,
+            doneReason,
+            overflowError: null,
+            visionUnsupportedError: ev.message,
           };
         }
         throw new Error(ev.message);
@@ -1343,6 +1486,7 @@ export class ApiAgentHost implements AgentHost {
       sawUsage,
       doneReason,
       overflowError: null,
+      visionUnsupportedError: null,
     };
   }
 
@@ -1402,13 +1546,19 @@ export class ApiAgentHost implements AgentHost {
       ? "Follow the user's visual request directly."
       : hasWorkspace
         ? [
-            `You are a coding agent working inside workspace "${resolvedWorkspace}".`,
-            "Inspect existing files with list_folder, search_files, and read_file before editing.",
+            `You are an autonomous coding and analysis agent working inside workspace "${resolvedWorkspace}".`,
+            "Inspect existing files with list_folder, search_files, read_file, and read_image (for up to 6 PNG/JPEG/WebP/GIF images per call) before answering or editing.",
+            "When viewing local workspace images, call read_image directly (never claim you cannot view local images or ask the user to upload attachments unless a non-vision model explicitly rejects image inputs).",
+            "Execute multi-step investigations and tasks autonomously to completion in a single turn: immediately invoke the next tool rather than stopping to narrate what you will inspect next, and only finish once the full requested analysis or task is complete (or a genuine blocker or clarifying question requires user input).",
             "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
             "Be concise, accurate, and never fabricate command output or file contents.",
           ].join(" ") + visualInstruction
-        : "You are a helpful, direct AI assistant. Answer clearly and concisely. Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs." +
-          visualInstruction;
+        : [
+            "You are a helpful, autonomous AI assistant.",
+            "Answer clearly, accurately, and concisely.",
+            "When tools are needed, execute multi-step investigations through completion in a single turn without stopping to announce future tool calls.",
+            "Use web_search or web_fetch only when live public web information is needed, and never fabricate facts or outputs.",
+          ].join(" ") + visualInstruction;
 
     this.turnVisualContext.set(turnId, {
       chatImages,
@@ -1456,6 +1606,8 @@ export class ApiAgentHost implements AgentHost {
     let unmeasuredAddedTokens = 0;
     let autoCompactionsThisTurn = 0;
     let lengthRecoveryUsed = false;
+    let consecutiveContinuationNudges = 0;
+    let totalContinuationNudges = 0;
     let executedAnyTools = false;
     let didFinishWithoutTools = false;
 
@@ -1491,10 +1643,15 @@ export class ApiAgentHost implements AgentHost {
       let effectiveTokens = preflight.effectiveTokens;
 
       let roundOutcome: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
-      for (let overflowAttempt = 0; overflowAttempt < 3; overflowAttempt += 1) {
+      let overflowAttempts = 0;
+      let visionStripUsed = false;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
         if (signal.aborted) return;
         windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
         budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+        const hasToolLoadedImages = history.some(
+          (m) => m.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Boolean(m.images && m.images.length > 0),
+        );
         const maxTokens = clampRoundMaxTokens(budget.maxOutputTokens, windowTokens, effectiveTokens);
 
         const attemptResult = await this.streamSingleModelRound({
@@ -1505,24 +1662,61 @@ export class ApiAgentHost implements AgentHost {
           messages: [{ role: "system", content: systemPrompt }, ...history],
           tools: activeTools,
           knownTools,
+          hasToolLoadedImages,
           maxTokens,
           signal,
         });
+        if (attemptResult.visionUnsupportedError && !visionStripUsed) {
+          visionStripUsed = true;
+          const stripped = pruneStaleToolImages(history, {
+            maxRecentBatches: 0,
+            maxTotalImages: 0,
+            maxTotalBase64Chars: 0,
+          });
+          history = stripped.history.map((m) =>
+            m.role === "user" && m.content.startsWith("[Previously inspected workspace image(s) omitted")
+              ? {
+                  role: "user",
+                  content:
+                    "[This model endpoint does not support visual image inputs. Inform the user clearly that a vision-capable model is required to inspect local images.]",
+                }
+              : m,
+          );
+          this.histories.set(session.sessionId, history);
+          lastMeasuredPromptTokens = 0;
+          lastMeasuredOutputTokens = 0;
+          unmeasuredAddedTokens = 0;
+          effectiveTokens = estimateConversationTokens(systemPrompt, activeTools, history);
+          continue;
+        }
+        if (attemptResult.visionUnsupportedError) {
+          throw new Error(attemptResult.visionUnsupportedError);
+        }
         if (!attemptResult.overflowError) {
           roundOutcome = attemptResult;
           break;
         }
-        if (overflowAttempt >= 2) {
+        if (overflowAttempts >= 2) {
           throw new Error(attemptResult.overflowError);
         }
+        const overflowIdx = overflowAttempts;
+        overflowAttempts += 1;
 
         const parsedLimit = parseContextLimitFromError(attemptResult.overflowError);
         if (parsedLimit && (!session.contextWindowTokens || parsedLimit < session.contextWindowTokens)) {
           session.contextWindowTokens = parsedLimit;
           windowTokens = parsedLimit;
         }
+        const emergencyImagePrune = pruneStaleToolImages(history, {
+          maxRecentBatches: overflowIdx === 0 ? 1 : 0,
+          maxTotalImages: overflowIdx === 0 ? 4 : 0,
+        });
+        if (emergencyImagePrune.prunedBatches > 0) {
+          history = emergencyImagePrune.history;
+          this.histories.set(session.sessionId, history);
+        }
         const emergencyPrune = pruneStaleToolResults(history, {
-          keepRecentToolMessages: overflowAttempt === 0 ? 1 : 0,
+          keepRecentToolMessages: overflowIdx === 0 ? 1 : 0,
           minChars: 300,
         });
         if (emergencyPrune.prunedCount > 0) {
@@ -1532,7 +1726,7 @@ export class ApiAgentHost implements AgentHost {
         const emergencyRes = await this.compactHistory(session, history, {
           trigger: "auto",
           turnId,
-          keepTail: overflowAttempt === 0 ? 2 : 0,
+          keepTail: overflowIdx === 0 ? 2 : 0,
           emergency: true,
           forMidTurnContinuation: true,
           systemPrompt,
@@ -1544,7 +1738,7 @@ export class ApiAgentHost implements AgentHost {
           history = emergencyRes.history;
           autoCompactionsThisTurn += 1;
           effectiveTokens = emergencyRes.tokensAfter;
-        } else if (overflowAttempt === 0) {
+        } else if (overflowIdx === 0) {
           const fullRes = await this.compactHistory(session, history, {
             trigger: "auto",
             turnId,
@@ -1583,6 +1777,7 @@ export class ApiAgentHost implements AgentHost {
       }
 
       let { assistantText, toolCalls } = roundOutcome;
+      let effectiveDoneReason = roundOutcome.doneReason;
       if (roundOutcome.sawUsage && roundOutcome.roundIn > 0) {
         lastMeasuredPromptTokens = roundOutcome.roundIn;
         lastMeasuredOutputTokens = roundOutcome.roundOut;
@@ -1591,7 +1786,7 @@ export class ApiAgentHost implements AgentHost {
         unmeasuredAddedTokens += estimateMessageTokens({ role: "assistant", content: assistantText, ...(toolCalls.length > 0 ? { toolCalls } : {}) });
       }
 
-      if (toolCalls.length === 0 && roundOutcome.doneReason === "length" && assistantText.trim() === "" && !lengthRecoveryUsed) {
+      if (toolCalls.length === 0 && effectiveDoneReason === "length" && assistantText.trim() === "" && !lengthRecoveryUsed) {
         lengthRecoveryUsed = true;
         const fastBrain = this.makeBrainFor(modelId, "none");
         const recoveryMaxTokens = clampRoundMaxTokens(Math.min(4096, budget.maxOutputTokens), windowTokens, effectiveTokens);
@@ -1616,6 +1811,7 @@ export class ApiAgentHost implements AgentHost {
         });
         assistantText = recovery.assistantText;
         toolCalls = recovery.toolCalls;
+        effectiveDoneReason = recovery.doneReason;
         if (recovery.sawUsage && recovery.roundIn > 0) {
           lastMeasuredPromptTokens = recovery.roundIn;
           lastMeasuredOutputTokens = recovery.roundOut;
@@ -1624,12 +1820,56 @@ export class ApiAgentHost implements AgentHost {
       }
 
       if (toolCalls.length === 0) {
-        if (assistantText.trim() !== "") {
+        const trimmedReply = assistantText.trim();
+        if (
+          trimmedReply === "" &&
+          effectiveDoneReason === "stop" &&
+          round < MAX_TOOL_ROUNDS - 1 &&
+          consecutiveContinuationNudges < MAX_CONSECUTIVE_CONTINUATION_NUDGES &&
+          totalContinuationNudges < MAX_TOTAL_CONTINUATION_NUDGES
+        ) {
+          consecutiveContinuationNudges += 1;
+          totalContinuationNudges += 1;
+          const nudgeMsg: ChatMessage = {
+            role: "user",
+            content:
+              "Your previous response contained no visible reply or tool call. Either invoke the next required tool now or provide your complete final answer directly.",
+          };
+          history.push(nudgeMsg);
+          unmeasuredAddedTokens += estimateMessageTokens(nudgeMsg);
+          continue;
+        }
+
+        if (
+          trimmedReply !== "" &&
+          effectiveDoneReason !== "length" &&
+          activeTools.length > 0 &&
+          round < MAX_TOOL_ROUNDS - 1 &&
+          consecutiveContinuationNudges < MAX_CONSECUTIVE_CONTINUATION_NUDGES &&
+          totalContinuationNudges < MAX_TOTAL_CONTINUATION_NUDGES &&
+          detectDeferredContinuation(trimmedReply, { hasTools: true, executedAnyTools }).shouldContinue
+        ) {
+          consecutiveContinuationNudges += 1;
+          totalContinuationNudges += 1;
+          const prevAssistantMsg: ChatMessage = { role: "assistant", content: assistantText };
+          const nudgeMsg: ChatMessage = {
+            role: "user",
+            content:
+              "Do not pause to announce future steps without calling a tool. Execute the next step immediately by invoking the appropriate tool(s) now (use read_image to inspect local image files, list_folder to browse folders, or read_file for text files). Continue autonomously until the entire requested task or analysis is finished, then provide one complete consolidated final response covering all findings.",
+          };
+          history.push(prevAssistantMsg, nudgeMsg);
+          unmeasuredAddedTokens += estimateMessageTokens(prevAssistantMsg) + estimateMessageTokens(nudgeMsg);
+          continue;
+        }
+
+        if (trimmedReply !== "") {
           history.push({ role: "assistant", content: assistantText });
           didFinishWithoutTools = true;
         }
         break;
       }
+
+      consecutiveContinuationNudges = 0;
 
       const normalizedCalls = toolCalls.map((call) => {
         const repaired = repairToolCallArguments(call.arguments);
@@ -1642,7 +1882,9 @@ export class ApiAgentHost implements AgentHost {
         maxReadChars: budget.maxReadChars,
         maxCmdOutputChars: budget.maxCmdOutputChars,
       };
-      const appendToolResult = (call: ToolCall, rawOutput: string): void => {
+      const roundCandidateImages: LoadedWorkspaceImage[] = [];
+      const appendToolResult = (call: ToolCall, outcome: ExecutedToolOutcome): void => {
+        const rawOutput = outcome.output;
         const isErr = rawOutput.startsWith("Error:");
         const warning = loopGuard.record(call.name, parseToolArgs(call.arguments), isErr);
         const finalContent = warning ? `${rawOutput}\n\n${warning}` : rawOutput;
@@ -1654,6 +1896,9 @@ export class ApiAgentHost implements AgentHost {
         };
         history.push(toolMsg);
         unmeasuredAddedTokens += estimateMessageTokens(toolMsg);
+        if (outcome.loadedImages && outcome.loadedImages.length > 0) {
+          roundCandidateImages.push(...outcome.loadedImages);
+        }
       };
 
       let idx = 0;
@@ -1666,16 +1911,47 @@ export class ApiAgentHost implements AgentHost {
             batch.push(normalizedCalls[idx]!);
             idx += 1;
           }
-          const outputs = await Promise.all(
+          const outcomes = await Promise.all(
             batch.map((c) => this.executeToolWithApproval(session, turnId, c, signal, toolLimits)),
           );
           for (let j = 0; j < batch.length; j += 1) {
-            appendToolResult(batch[j]!, outputs[j]!);
+            appendToolResult(batch[j]!, outcomes[j]!);
           }
         } else {
-          const output = await this.executeToolWithApproval(session, turnId, current, signal, toolLimits);
-          appendToolResult(current, output);
+          const outcome = await this.executeToolWithApproval(session, turnId, current, signal, toolLimits);
+          appendToolResult(current, outcome);
           idx += 1;
+        }
+      }
+
+      if (roundCandidateImages.length > 0) {
+        const roundLoadedImages: LoadedWorkspaceImage[] = [];
+        const skippedRoundPaths: string[] = [];
+        let roundBytes = 0;
+        for (const item of roundCandidateImages) {
+          if (
+            roundLoadedImages.length >= MAX_READ_IMAGES_PER_ROUND ||
+            (roundLoadedImages.length > 0 && roundBytes + item.sizeBytes > MAX_ROUND_READ_IMAGE_BYTES)
+          ) {
+            skippedRoundPaths.push(item.path);
+            continue;
+          }
+          roundLoadedImages.push(item);
+          roundBytes += item.sizeBytes;
+        }
+        if (roundLoadedImages.length > 0) {
+          const pathsList = roundLoadedImages.map((i) => i.path).join(", ");
+          const skippedNote =
+            skippedRoundPaths.length > 0
+              ? `\n(Omitted ${skippedRoundPaths.length} additional image(s) from this round to stay within the ${MAX_READ_IMAGES_PER_ROUND}-image / ${Math.round(MAX_ROUND_READ_IMAGE_BYTES / (1024 * 1024))} MB per-round budget: ${skippedRoundPaths.join(", ")}. Call read_image again to inspect them next.)`
+              : "";
+          const imageMsg: ChatMessage = {
+            role: "user",
+            content: `${WORKSPACE_IMAGES_PREFIX} ${pathsList}]\nInspect the attached image(s) and continue executing the user's request.${skippedNote}`,
+            images: roundLoadedImages.map((i) => i.image),
+          };
+          history.push(imageMsg);
+          unmeasuredAddedTokens += estimateMessageTokens(imageMsg);
         }
       }
     }
@@ -1734,7 +2010,7 @@ export class ApiAgentHost implements AgentHost {
       maxReadChars: MAX_READ_CHARS,
       maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
     },
-  ): Promise<string> {
+  ): Promise<ExecutedToolOutcome> {
     const args = parseToolArgs(call.arguments);
     const cmdText = call.name === "shell" && typeof args["command"] === "string" ? args["command"] : undefined;
     const itemId = this.runtime.startToolCall(session, turnId, {
@@ -1752,7 +2028,7 @@ export class ApiAgentHost implements AgentHost {
       if (session.approvalMode === "denyUnmatched") {
         const msg = "Denied by session approval mode (denyUnmatched).";
         this.runtime.completeToolCall(session, turnId, itemId, { status: "failed", output: msg, failureReason: msg });
-        return `Error: ${msg}`;
+        return { output: `Error: ${msg}` };
       }
       const hist = this.histories.get(session.sessionId) ?? [];
       const hasExternalTaint = hist.some(
@@ -1793,18 +2069,18 @@ export class ApiAgentHost implements AgentHost {
             output: reason,
             failureReason: reason,
           });
-          return `Error: ${reason}`;
+          return { output: `Error: ${reason}` };
         }
       }
     }
 
     try {
-      const output = await this.runToolBody(session, turnId, itemId, call.name, args, signal, limits);
+      const outcome = await this.runToolBody(session, turnId, itemId, call.name, args, signal, limits);
       this.runtime.completeToolCall(session, turnId, itemId, {
         status: "completed",
-        output,
+        output: outcome.output,
       });
-      return output;
+      return outcome;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.runtime.completeToolCall(session, turnId, itemId, {
@@ -1812,7 +2088,7 @@ export class ApiAgentHost implements AgentHost {
         output: msg,
         failureReason: msg,
       });
-      return `Error: ${msg}`;
+      return { output: `Error: ${msg}` };
     }
   }
 
@@ -1827,25 +2103,43 @@ export class ApiAgentHost implements AgentHost {
       maxReadChars: MAX_READ_CHARS,
       maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
     },
-  ): Promise<string> {
+  ): Promise<ExecutedToolOutcome> {
     const root = session.workspaceRoot || process.cwd();
 
     if (name === "list_folder") {
-      const requested = typeof args["path"] === "string" && args["path"].trim() !== "" ? args["path"] : ".";
+      const rawReq = typeof args["path"] === "string" && args["path"].trim() !== "" ? args["path"] : ".";
+      const requested = normalizeWorkspaceCandidatePath(root, rawReq);
       const listing = await listFolder(root, root, requested);
       const lines = listing.entries
         .slice(0, 200)
         .map((e) => `${e.kind === "dir" ? "[dir]" : "[file]"} ${e.path}${e.kind === "file" ? ` (${e.size} B)` : ""}`);
-      if (listing.entries.length > 200 || listing.truncated) lines.push("... (truncated)");
-      return lines.length > 0 ? lines.join("\n") : "(empty folder)";
+      if (listing.entries.length > 200 || listing.truncated) {
+        lines.push(`... (showing first 200 of ${listing.entries.length}${listing.truncated ? "+" : ""} entries)`);
+      }
+      return { output: lines.length > 0 ? lines.join("\n") : "(empty folder)" };
     }
 
     if (name === "read_file") {
-      const requested = typeof args["path"] === "string" ? args["path"] : "";
-      if (!requested.trim()) throw new Error("path is required.");
+      const rawReq = typeof args["path"] === "string" ? args["path"] : "";
+      if (!rawReq.trim()) throw new Error("path is required.");
+      const requested = normalizeWorkspaceCandidatePath(root, rawReq);
       const file = await readProjectFile(root, root, requested);
       if (file.content === undefined) {
-        return `[${file.kind}: ${file.path}, ${file.size} bytes — binary/media file]`;
+        if (file.kind === "image") {
+          try {
+            const loaded = await loadWorkspaceImageFile(root, file.path || requested);
+            const dims = loaded.width && loaded.height ? `, ${loaded.width}×${loaded.height}` : "";
+            const kb = Math.max(1, Math.round(loaded.sizeBytes / 1024));
+            return {
+              output: `Loaded image ${loaded.path} (${loaded.mediaType}${dims}, ${kb} KB). The image is attached in the following message for direct visual inspection. (Tip: use read_image with a paths array to inspect up to ${MAX_READ_IMAGES_PER_CALL} images in one call.)`,
+              loadedImages: [loaded],
+            };
+          } catch (imgErr) {
+            const detail = imgErr instanceof Error ? imgErr.message : String(imgErr);
+            return { output: `[${file.kind}: ${file.path}, ${file.size} bytes — ${detail}]` };
+          }
+        }
+        return { output: `[${file.kind}: ${file.path}, ${file.size} bytes — binary/media file]` };
       }
       const parseLineParam = (raw: unknown): number | null => {
         const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
@@ -1865,25 +2159,100 @@ export class ApiAgentHost implements AgentHost {
           "file",
           `narrow start_line/end_line range (total ${totalLines} lines)`,
         );
-        return `[${file.path} lines ${start}-${end} of ${totalLines}]\n${body}`;
+        return { output: `[${file.path} lines ${start}-${end} of ${totalLines}]\n${body}` };
       }
       if (file.content.length <= limits.maxReadChars) {
-        return file.content;
+        return { output: file.content };
       }
       const totalLines = file.content.split(/\r?\n/).length;
-      return truncateToolOutput(
-        file.content,
-        limits.maxReadChars,
-        "file",
-        `use read_file with start_line/end_line (${totalLines} lines total)`,
-      );
+      return {
+        output: truncateToolOutput(
+          file.content,
+          limits.maxReadChars,
+          "file",
+          `use read_file with start_line/end_line (${totalLines} lines total)`,
+        ),
+      };
+    }
+
+    if (name === "read_image") {
+      const candidatePaths: string[] = [];
+      const seenPaths = new Set<string>();
+      const pushCandidate = (raw: unknown): void => {
+        if (typeof raw !== "string") return;
+        const trimmed = raw.trim();
+        if (!trimmed || seenPaths.has(trimmed)) return;
+        seenPaths.add(trimmed);
+        candidatePaths.push(trimmed);
+      };
+      if (Array.isArray(args["paths"])) {
+        for (const entry of args["paths"]) {
+          pushCandidate(entry);
+        }
+      }
+      pushCandidate(args["path"]);
+      if (candidatePaths.length === 0) {
+        throw new Error("path or paths is required.");
+      }
+
+      const loadedImages: LoadedWorkspaceImage[] = [];
+      const summaryLines: string[] = [];
+      const errors: string[] = [];
+      const deferred: string[] = [];
+      let totalBytes = 0;
+
+      for (const reqPath of candidatePaths) {
+        if (loadedImages.length >= MAX_READ_IMAGES_PER_CALL) {
+          deferred.push(reqPath);
+          continue;
+        }
+        try {
+          const loaded = await loadWorkspaceImageFile(root, reqPath);
+          if (loadedImages.length > 0 && totalBytes + loaded.sizeBytes > MAX_ROUND_READ_IMAGE_BYTES) {
+            deferred.push(reqPath);
+            continue;
+          }
+          loadedImages.push(loaded);
+          totalBytes += loaded.sizeBytes;
+          const dims = loaded.width && loaded.height ? `, ${loaded.width}×${loaded.height}` : "";
+          const kb = Math.max(1, Math.round(loaded.sizeBytes / 1024));
+          summaryLines.push(`- ${loaded.path} (${loaded.mediaType}${dims}, ${kb} KB)`);
+        } catch (err) {
+          errors.push(`${reqPath}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (loadedImages.length === 0) {
+        if (errors.length > 0) {
+          throw new Error(errors.join("; "));
+        }
+        throw new Error("No valid workspace images could be loaded.");
+      }
+
+      const outParts = [
+        `Loaded ${loadedImages.length} image${loadedImages.length === 1 ? "" : "s"}:`,
+        ...summaryLines,
+        "The image(s) are attached in the following message for direct visual inspection.",
+      ];
+      if (deferred.length > 0) {
+        outParts.push(
+          `Deferred ${deferred.length} additional path(s) (max ${MAX_READ_IMAGES_PER_CALL} images / ${Math.round(MAX_ROUND_READ_IMAGE_BYTES / (1024 * 1024))} MB per call): ${deferred.join(", ")}. Call read_image again to inspect them next.`,
+        );
+      }
+      if (errors.length > 0) {
+        outParts.push(`Skipped ${errors.length} path(s): ${errors.join("; ")}`);
+      }
+      return {
+        output: outParts.join("\n"),
+        loadedImages,
+      };
     }
 
     if (name === "search_files") {
       const query = typeof args["query"] === "string" ? args["query"] : "";
       if (!query.trim()) throw new Error("query is required.");
       const matches = await searchProjectFiles(root, query, 50);
-      return matches.length > 0 ? matches.map((m) => m.path).join("\n") : "(no matching files)";
+      return { output: matches.length > 0 ? matches.map((m) => m.path).join("\n") : "(no matching files)" };
     }
 
     if (name === "write_file") {
@@ -1891,7 +2260,7 @@ export class ApiAgentHost implements AgentHost {
       const content = typeof args["content"] === "string" ? args["content"] : null;
       if (!requested.trim() || content === null) throw new Error("path and content are required.");
       const saved = await atomicWriteWorkspaceFile(root, requested, content);
-      return `Wrote ${saved.path} (${saved.size} bytes).`;
+      return { output: `Wrote ${saved.path} (${saved.size} bytes).` };
     }
 
     if (name === "edit_file") {
@@ -1920,7 +2289,7 @@ export class ApiAgentHost implements AgentHost {
         ? current.content.split(oldText).join(newText)
         : `${current.content.slice(0, firstIdx)}${newText}${current.content.slice(firstIdx + oldText.length)}`;
       const saved = await writeProjectFile(root, root, rel, updated, current.mtimeMs);
-      return `Edited ${saved.path} (${count} replacement${count === 1 ? "" : "s"}, ${saved.size} bytes).`;
+      return { output: `Edited ${saved.path} (${count} replacement${count === 1 ? "" : "s"}, ${saved.size} bytes).` };
     }
 
     if (name === "shell") {
@@ -1928,7 +2297,7 @@ export class ApiAgentHost implements AgentHost {
       if (!command) throw new Error("command is required.");
       const shellBin = process.platform === "win32" ? "powershell.exe" : "/bin/sh";
       const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
-      return new Promise<string>((resolveCmd, rejectCmd) => {
+      return new Promise<ExecutedToolOutcome>((resolveCmd, rejectCmd) => {
         const child = spawn(shellBin, shellArgs, {
           cwd: root,
           env: scrubbedWorkspaceEnv(),
@@ -1984,7 +2353,7 @@ export class ApiAgentHost implements AgentHost {
           const body = trimmed
             ? truncateToolOutput(trimmed, limits.maxCmdOutputChars, "command", "rerun targeted command if full output is needed")
             : "(no output)";
-          resolveCmd(`${header}\n${body}`);
+          resolveCmd({ output: `${header}\n${body}` });
         });
       });
     }
@@ -2021,7 +2390,7 @@ export class ApiAgentHost implements AgentHost {
         }
         if (results.length >= 10) break;
       }
-      return JSON.stringify({ query, results }, null, 2);
+      return { output: JSON.stringify({ query, results }, null, 2) };
     }
 
     if (name === "web_fetch") {
@@ -2054,11 +2423,11 @@ export class ApiAgentHost implements AgentHost {
         .replace(/<[^>]+>/g, " ")
         .replace(/\s+/g, " ")
         .trim();
-      return `URL: ${parsedUrl.toString()}\n\n${truncateToolOutput(stripped, limits.maxReadChars, "file")}`;
+      return { output: `URL: ${parsedUrl.toString()}\n\n${truncateToolOutput(stripped, limits.maxReadChars, "file")}` };
     }
 
     if (name === "generate_image" || name === "edit_image" || name === "upscale_image") {
-      return this.executeVisualMediaTool(turnId, root, name, args, signal);
+      return { output: await this.executeVisualMediaTool(turnId, root, name, args, signal) };
     }
 
     throw new Error(`Unknown tool "${name}".`);

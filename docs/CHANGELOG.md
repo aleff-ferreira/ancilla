@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.39.1
+
+### New
+
+- **Direct local workspace image inspection (`read_image` & `read_file`).** `ApiAgentHost` (`packages/server/src/providers/apiAgentHost.ts`) now exposes a read-only `read_image` tool supporting single `path` or multi-image `paths` batches (up to 6 PNG, JPEG, WebP, or GIF files per call / 12 MiB per round) with pure-TypeScript header/dimension sniffing (`inspectRasterImageBytes`), `resolveInRoot` path confinement, sliding-window payload pruning across multi-series inspections (`pruneStaleToolImages`), and graceful non-vision endpoint fallback. Calling `read_file` on a supported raster image automatically attaches it for visual inspection, and multi-path `read_image` calls display cleanly in the timeline (`packages/ui/src/model/format.ts`).
+
+### Fixed
+
+- **Autonomous multi-step continuation across API and local models.** Strengthened `ApiAgentHost` execution directives and added bounded deferred-narration and empty-stop auto-continuation (`detectDeferredContinuation` in `packages/server/src/providers/localHarness.ts`) so models execute multi-step investigations through completion in a single turn instead of stopping after announcing what they will inspect next, while still yielding cleanly on questions, confirmations, and blockers.
+
 ## 0.39.0
 
 ### New

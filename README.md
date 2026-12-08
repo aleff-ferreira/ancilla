@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.39.0:** Adds local and Tailscale mesh visual media routing (`/api/mesh/v1/images/*`, `/api/mesh/media/*`) with image generation/editing/upscaling tools and inline Markdown rendering, auto-registered local mesh models, refined Composer contrast, and a hardened local-model context-compaction harness. [Release notes](docs/CHANGELOG.md#0390).
+> **New in 0.39.1:** Adds direct local workspace image inspection (`read_image` batch tool and automatic image attachment in `read_file`) with sliding-window payload management, alongside autonomous multi-step continuation so models complete investigations end-to-end without pausing mid-task. [Release notes](docs/CHANGELOG.md#0391).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

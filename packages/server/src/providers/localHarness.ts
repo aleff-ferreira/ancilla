@@ -2,6 +2,158 @@ import type { ChatMessage, ToolSpec } from "../voice/brain.js";
 
 const CONSERVATIVE_CHARS_PER_TOKEN = 3.4;
 const PRUNED_TOOL_MARKER = "[Pruned older ";
+export const WORKSPACE_IMAGES_PREFIX = "[Workspace image(s) loaded for visual inspection:";
+const PRUNED_IMAGE_MARKER = "[Previously inspected workspace image(s) omitted to conserve context";
+
+export interface RasterImageInfo {
+  mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  width: number | null;
+  height: number | null;
+}
+
+/**
+ * Sniffs raster image format and pixel dimensions directly from file header bytes
+ * (pure TypeScript, zero native addons) for PNG, JPEG, WebP, and GIF images.
+ */
+export function inspectRasterImageBytes(bytes: Uint8Array): RasterImageInfo | null {
+  if (bytes.length < 8) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16..23
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    let width: number | null = null;
+    let height: number | null = null;
+    if (
+      bytes.length >= 24 &&
+      bytes[12] === 0x49 &&
+      bytes[13] === 0x48 &&
+      bytes[14] === 0x44 &&
+      bytes[15] === 0x52
+    ) {
+      const w = ((bytes[16]! << 24) | (bytes[17]! << 16) | (bytes[18]! << 8) | bytes[19]!) >>> 0;
+      const h = ((bytes[20]! << 24) | (bytes[21]! << 16) | (bytes[22]! << 8) | bytes[23]!) >>> 0;
+      if (w > 0 && h > 0) {
+        width = w;
+        height = h;
+      }
+    }
+    return { mediaType: "image/png", width, height };
+  }
+
+  // GIF: GIF87a / GIF89a, LE uint16 width/height at offsets 6..9
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    let width: number | null = null;
+    let height: number | null = null;
+    if (bytes.length >= 10) {
+      const w = bytes[6]! | (bytes[7]! << 8);
+      const h = bytes[8]! | (bytes[9]! << 8);
+      if (w > 0 && h > 0) {
+        width = w;
+        height = h;
+      }
+    }
+    return { mediaType: "image/gif", width, height };
+  }
+
+  // JPEG: FF D8 FF..., walk top-level marker segments for SOF frame header
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    let width: number | null = null;
+    let height: number | null = null;
+    let pos = 2;
+    while (pos + 1 < bytes.length) {
+      if (bytes[pos] !== 0xff) break;
+      while (pos < bytes.length && bytes[pos] === 0xff) pos += 1;
+      if (pos >= bytes.length) break;
+      const marker = bytes[pos]!;
+      pos += 1;
+      if (marker === 0x00) continue;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (pos + 1 >= bytes.length) break;
+      const segLen = (bytes[pos]! << 8) | bytes[pos + 1]!;
+      if (segLen < 2 || pos + segLen > bytes.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7 && pos + 6 < bytes.length) {
+        const h = (bytes[pos + 3]! << 8) | bytes[pos + 4]!;
+        const w = (bytes[pos + 5]! << 8) | bytes[pos + 6]!;
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
+        break;
+      }
+      pos += segLen;
+    }
+    return { mediaType: "image/jpeg", width, height };
+  }
+
+  // WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    let width: number | null = null;
+    let height: number | null = null;
+    if (bytes.length >= 30 && bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38) {
+      const variant = bytes[15];
+      if (variant === 0x58) {
+        // VP8X: 24-bit LE width-1 at 24..26, height-1 at 27..29
+        width = (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16)) + 1;
+        height = (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16)) + 1;
+      } else if (variant === 0x20 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+        // VP8 lossy keyframe
+        const w = (bytes[26]! | (bytes[27]! << 8)) & 0x3fff;
+        const h = (bytes[28]! | (bytes[29]! << 8)) & 0x3fff;
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
+      }
+    } else if (
+      bytes.length >= 25 &&
+      bytes[12] === 0x56 &&
+      bytes[13] === 0x50 &&
+      bytes[14] === 0x38 &&
+      bytes[15] === 0x4c &&
+      bytes[20] === 0x2f
+    ) {
+      // VP8L lossless
+      const bits = (bytes[21]! | (bytes[22]! << 8) | (bytes[23]! << 16) | (bytes[24]! << 24)) >>> 0;
+      width = (bits & 0x3fff) + 1;
+      height = ((bits >>> 14) & 0x3fff) + 1;
+    }
+    return { mediaType: "image/webp", width, height };
+  }
+
+  return null;
+}
 
 export interface HarnessBudget {
   windowTokens: number;
@@ -30,6 +182,7 @@ export function isReadOnlyAgentTool(name: string): boolean {
   return (
     name === "list_folder" ||
     name === "read_file" ||
+    name === "read_image" ||
     name === "search_files" ||
     name === "web_search" ||
     name === "web_fetch"
@@ -217,6 +370,89 @@ export function pruneStaleToolResults(
   };
 }
 
+function extractWorkspaceImagePathsLabel(content: string): string {
+  if (!content.startsWith(WORKSPACE_IMAGES_PREFIX)) return "";
+  const rest = content.slice(WORKSPACE_IMAGES_PREFIX.length);
+  const closeIdx = rest.indexOf("]");
+  const raw = closeIdx >= 0 ? rest.slice(0, closeIdx) : (rest.split("\n")[0] ?? "");
+  return raw.trim();
+}
+
+/**
+ * Slides a bounded window over synthetic workspace-image inspection messages so multi-series
+ * visual walkthroughs never accumulate unbounded vision tokens or overflow local context limits.
+ * Genuine user-attached chat images are left untouched.
+ */
+export function pruneStaleToolImages(
+  history: readonly ChatMessage[],
+  opts: { maxRecentBatches: number; maxTotalImages: number; maxTotalBase64Chars?: number },
+): { history: ChatMessage[]; prunedBatches: number; prunedImages: number; savedTokens: number } {
+  const imageBatchIndices: number[] = [];
+  for (let i = 0; i < history.length; i += 1) {
+    const m = history[i];
+    if (m?.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Array.isArray(m.images) && m.images.length > 0) {
+      imageBatchIndices.push(i);
+    }
+  }
+  if (imageBatchIndices.length === 0) {
+    return { history: history as ChatMessage[], prunedBatches: 0, prunedImages: 0, savedTokens: 0 };
+  }
+
+  const maxRecentBatches = Math.max(0, Math.trunc(opts.maxRecentBatches));
+  const maxTotalImages = Math.max(0, Math.trunc(opts.maxTotalImages));
+  const maxTotalBase64Chars = Math.max(0, Math.trunc(opts.maxTotalBase64Chars ?? 16_000_000));
+
+  let keptBatches = 0;
+  let keptImages = 0;
+  let keptBase64Chars = 0;
+  let prunedBatches = 0;
+  let prunedImages = 0;
+  let next: ChatMessage[] | null = null;
+
+  for (let k = imageBatchIndices.length - 1; k >= 0; k -= 1) {
+    const idx = imageBatchIndices[k]!;
+    const msg = history[idx];
+    if (!msg || msg.role !== "user" || !msg.images || msg.images.length === 0) continue;
+
+    const batchImageCount = msg.images.length;
+    let batchBase64Chars = 0;
+    for (const img of msg.images) {
+      batchBase64Chars += img.base64Data.length;
+    }
+
+    const forceStripAll = maxRecentBatches <= 0 || maxTotalImages <= 0 || maxTotalBase64Chars <= 0;
+    const preserveVeryLatest = keptBatches === 0 && !forceStripAll;
+    const fitsWindow =
+      !forceStripAll &&
+      keptBatches < maxRecentBatches &&
+      keptImages + batchImageCount <= maxTotalImages &&
+      keptBase64Chars + batchBase64Chars <= maxTotalBase64Chars;
+
+    if (preserveVeryLatest || fitsWindow) {
+      keptBatches += 1;
+      keptImages += batchImageCount;
+      keptBase64Chars += batchBase64Chars;
+      continue;
+    }
+
+    const pathsLabel = extractWorkspaceImagePathsLabel(msg.content);
+    const replacementText = pathsLabel
+      ? `${PRUNED_IMAGE_MARKER}: ${pathsLabel} — call read_image again if you need to re-inspect them.]`
+      : `${PRUNED_IMAGE_MARKER} — call read_image again if you need to re-inspect them.]`;
+    if (!next) next = [...history];
+    next[idx] = { role: "user", content: replacementText };
+    prunedBatches += 1;
+    prunedImages += batchImageCount;
+  }
+
+  return {
+    history: next ?? (history as ChatMessage[]),
+    prunedBatches,
+    prunedImages,
+    savedTokens: prunedImages * 1400,
+  };
+}
+
 function collectSafeSplitIndices(history: readonly ChatMessage[]): number[] {
   const safe: number[] = [];
   for (let idx = 1; idx <= history.length; idx += 1) {
@@ -300,7 +536,12 @@ export function preparePrefixForSummarizer(prefix: readonly ChatMessage[], maxTo
   const shrunk: ChatMessage[] = prefix.map((m) => {
     if (m.role === "user") {
       const cleaned = stripResidualThinkTags(m.content);
-      const imageNote = m.images && m.images.length > 0 ? `\n[User attached ${m.images.length} image(s)]` : "";
+      const imageNote =
+        m.images && m.images.length > 0
+          ? m.content.startsWith(WORKSPACE_IMAGES_PREFIX)
+            ? `\n[Loaded ${m.images.length} workspace image(s)]`
+            : `\n[User attached ${m.images.length} image(s)]`
+          : "";
       const body = `${truncateToolOutput(cleaned, perUserCap, "file", "excerpted for summary")}${imageNote}`.trim();
       return { role: "user", content: body || "[User turn]" };
     }
@@ -409,4 +650,120 @@ export class ToolLoopGuard {
     }
     return null;
   }
+}
+
+const DEFERRED_INVITATION_RE =
+  /(?:\blet\s+me\s+know\b|\bfeel\s+free\s+to\b|\bif\s+you(?:'d|\s+would|\s+want|\s+like|\s+prefer|\s+need)\b|\b(?:would|do)\s+you\s+(?:want|like|prefer)\b|\b(?:shall|should)\s+i\b|\bplease\s+(?:confirm|let\s+me\s+know|provide|share|upload|attach|specify|clarify|tell|send|select|choose)\b|\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:provide|share|upload|attach|clarify|confirm|send|specify)\b|\bonce\s+(?:you|the\s+\w+)\s+(?:upload|provide|attach|share|confirm|are\s+uploaded|are\s+provided)\b|\bme\s+avise\b|\bme\s+diga\b|\bse\s+(?:voc[êe]\s+)?(?:quiser|desejar|preferir|precisar)\b|\bgostaria\s+que\b|\bpode\s+(?:confirmar|enviar|anexar|informar)\b|\bpor\s+favor,?\s*(?:confirme|envie|anexe|informe)\b|\bsi\s+(?:deseas|quieres|prefieres)\b|\bav[íi]same\b|\bpuedes\s+(?:proporcionar|enviar|adjuntar|confirmar)\b)/i;
+
+const DEFERRED_INABILITY_RE =
+  /(?:\bi\s+(?:am|'m)\s+(?:unable|not\s+able)\s+to\b|\b(?:unable|not\s+able)\s+to\s+(?:access|view|open|read|inspect|complete|proceed|continue|run|execute)\b|\bi\s+(?:cannot|can't|do\s+not|don't|could\s+not|couldn't)\s+(?:access|view|open|read|inspect|see|diagnose|determine|verify|complete)\b|\b(?:do\s+not|don't)\s+have\s+access\s+to\b|\byou\s+(?:will|'ll)\s+need\s+to\s+(?:provide|upload|attach|share)\b|\bn[ãa]o\s+(?:consigo|posso|tenho\s+acesso)\b|\bno\s+(?:puedo|tengo\s+acceso)\b)/i;
+
+const CONDITIONAL_SENTENCE_RE =
+  /^(?:if|unless|when|once|should|provided|assuming|suppose|se|caso|cuando|si)\b/i;
+
+const HYPOTHETICAL_MODAL_RE = /\b(?:i\s+(?:would|could|might|can|should)|eu\s+(?:poderia|deveria)|yo\s+(?:podr[íi]a|deber[íi]a))\b/i;
+
+const EN_FUTURE_ACTION_RE =
+  /(?:^|[,;:]\s*)(?:(?:so|ok|okay|alright|now|next|then|first|finally|to\s+start|to\s+begin|meanwhile|firstly),?\s+)*(?:i\s+will|i'll|i\s+am\s+going\s+to|i'm\s+going\s+to)\s+(?:now\s+|first\s+|next\s+|immediately\s+|go\s+ahead\s+and\s+)?(?:(?:begin|start|proceed|continue|move\s+on)\s+(?:by|with|to)\s+)?(?:analyz\w*|analys\w*|inspect\w*|examin\w*|check\w*|read\w*|view\w*|open\w*|look(?:ing)?\s+(?:at|into|through|over)|list\w*|search\w*|find\w*|scan\w*|review\w*|explor\w*|investigat\w*|fetch\w*|query\w*|run\w*|execut\w*|test\w*|build\w*|compil\w*|verif\w*|edit\w*|modif\w*|updat\w*|writ\w*|creat\w*|fix\w*|patch\w*|refactor\w*|debug\w*|compar\w*|process\w*|evaluat\w*|assess\w*|summariz\w*|extract\w*|parse\w*)\b/i;
+
+const EN_SHORT_START_ACTION_RE =
+  /(?:^|[,;:]\s*)(?:(?:so|now|next|then|first),?\s+)*(?:i\s+will|i'll|i\s+am\s+going\s+to|i'm\s+going\s+to)\s+(?:now\s+|first\s+|next\s+)?(?:(?:begin|start)\s+(?:with|on)|(?:proceed|continue)\s+(?:with|to))\b/i;
+
+const EN_LET_ME_ACTION_RE =
+  /(?:^|[,;:]\s*)(?:(?:now|first|next|then|ok|alright|so),?\s+)*(?:let\s+me|let's)\s+(?:now\s+|first\s+|next\s+|quickly\s+|go\s+ahead\s+and\s+)?(?:(?:begin|start)\s+(?:by|with)\s+)?(?:analyz\w*|analys\w*|inspect\w*|examin\w*|check\w*|read\w*|view\w*|open\w*|look\s+(?:at|into|through)|list\w*|search\w*|find\w*|scan\w*|review\w*|explor\w*|investigat\w*|fetch\w*|query\w*|run\w*|execut\w*|test\w*|build\w*|verif\w*|edit\w*|updat\w*|fix\w*|debug\w*|compar\w*|process\w*|evaluat\w*|assess\w*|try\b)\b/i;
+
+const EN_TRANSITION_OPENER_RE =
+  /(?:^|[,;:]\s*)(?:now\s+)?(?:proceeding\s+(?:to|with)|moving\s+on\s+to|starting\s+(?:with|by)|beginning\s+(?:with|by)|continuing\s+(?:with|to)|next\s+up\s*:?)\s+(?:analyz\w*|analys\w*|inspect\w*|examin\w*|check\w*|read\w*|view\w*|open\w*|list\w*|search\w*|review\w*|run\w*|test\w*|the\s+next\b|serie[s]?\b|folder\b|director\w+|file[s]?\b|image[s]?\b|batch\b|step\b)/i;
+
+const PT_ES_FUTURE_ACTION_RE =
+  /(?:^|[,;:]\s*)(?:(?:agora|primeiro|em\s+seguida|a\s+seguir|ent[ãa]o|pr[óo]ximo\s+passo|ahora|luego|primero|a\s+continuaci[óo]n|despu[ée]s),?\s+)*(?:(?:eu\s+)?(?:vou|irei|come[çc]arei|iniciarei|deixe-me|vamos)|(?:voy\s+a|comenzar[ée]|empezar[ée]|proceder[ée]\s+a))\s+(?:(?:agora|primeiro|agora\s+mesmo|ahora)\s+)?(?:(?:a|por)\s+)?(?:(?:come[çc]ar|iniciar|empezar|comenzar)\s+(?:a|por)\s+)?(?:analisar\w*|inspecionar\w*|examinar\w*|verificar\w*|checar\w*|ler\b|visualizar\w*|abrir\w*|listar\w*|buscar\w*|procurar\w*|revisar\w*|explorar\w*|investigar\w*|executar\w*|rodar\w*|testar\w*|compilar\w*|editar\w*|atualizar\w*|corrigir\w*|comparar\w*|processar\w*|avaliar\w*|inspeccionar\w*|leer\b|ver\b|revisar\w*|probar\w*|ejecutar\w*)\b/i;
+
+const COLON_LEAD_IN_RE =
+  /(?:\bi\s+will\b|\bi'll\b|\blet\s+me\b|\blet's\b|\bnow\b|\bnext\b|\bfirst\b|\bproceeding\b|\bstarting\b|\bbeginning\b|\binspecting\b|\banalyzing\b|\banalysing\b|\bchecking\b|\breading\b|\bviewing\b|\bexamining\b|\blisting\b|\bverifying\b|\bagora\b|\bvou\b|\banalisando\b|\bverificando\b|\binspecionando\b)/i;
+
+function stripSentenceMarkdown(raw: string): string {
+  return raw
+    .replace(/^[-*•>\s]+/, "")
+    .replace(/[*_`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Detects when an assistant turn ends with plain narration promising an immediate next step
+ * (e.g. "I will now analyze... I will begin by inspecting serie-01.") without actually emitting
+ * a tool call or asking the user a question. Excludes questions, invitations, and explicit refusals.
+ */
+export function detectDeferredContinuation(
+  text: string,
+  opts: { hasTools: boolean; executedAnyTools?: boolean },
+): { shouldContinue: boolean; reason: string | null } {
+  if (!opts.hasTools) {
+    return { shouldContinue: false, reason: null };
+  }
+  const cleaned = stripResidualThinkTags(text).trim();
+  if (!cleaned) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  const paragraphs = cleaned
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  const lastPara = paragraphs[paragraphs.length - 1]!;
+  const cleanLastPara = stripSentenceMarkdown(lastPara);
+  if (!cleanLastPara) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  // 1. Genuine questions to the user must yield back to the user.
+  if (/[?？]["')\]*_`]*\s*$/.test(lastPara)) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  // 2. Polite invitations / confirmations asking the user for input or follow-up.
+  const trailingWindow = stripSentenceMarkdown(cleaned.slice(-450));
+  if (DEFERRED_INVITATION_RE.test(cleanLastPara) || DEFERRED_INVITATION_RE.test(trailingWindow)) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  // 3. Explicit inability, missing access, or blocker (don't loop when blocked).
+  if (DEFERRED_INABILITY_RE.test(cleanLastPara) || (cleaned.length <= 700 && DEFERRED_INABILITY_RE.test(stripSentenceMarkdown(cleaned)))) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  // Evaluate sentences in the trailing paragraph only, skipping conditionals/hypotheticals.
+  const rawSentences = lastPara.split(/(?<=[.!…])\s+|\n+/).map(stripSentenceMarkdown).filter(Boolean);
+  const candidateSentences = rawSentences.length > 0 ? rawSentences : [cleanLastPara];
+
+  for (const sentence of candidateSentences) {
+    if (CONDITIONAL_SENTENCE_RE.test(sentence) || HYPOTHETICAL_MODAL_RE.test(sentence)) {
+      continue;
+    }
+    if (
+      EN_FUTURE_ACTION_RE.test(sentence) ||
+      (cleanLastPara.length <= 280 && EN_SHORT_START_ACTION_RE.test(sentence)) ||
+      EN_LET_ME_ACTION_RE.test(sentence) ||
+      EN_TRANSITION_OPENER_RE.test(sentence) ||
+      PT_ES_FUTURE_ACTION_RE.test(sentence)
+    ) {
+      return { shouldContinue: true, reason: "deferred-narration" };
+    }
+  }
+
+  // 4. Short truncated/dangling colon lead-in (e.g. "Inspecting serie-01:")
+  if (
+    cleaned.length <= 400 &&
+    !CONDITIONAL_SENTENCE_RE.test(cleanLastPara) &&
+    /:["')\]*_`]*\s*$/.test(lastPara) &&
+    COLON_LEAD_IN_RE.test(cleanLastPara)
+  ) {
+    return { shouldContinue: true, reason: "deferred-narration" };
+  }
+
+  return { shouldContinue: false, reason: null };
 }

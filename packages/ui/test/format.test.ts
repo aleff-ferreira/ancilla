@@ -89,6 +89,14 @@ describe("tool execution descriptors and diff extraction", () => {
     assert.strictEqual(userPrompt.kind, "question");
     assert.strictEqual(userPrompt.subject, "Which theme to apply?");
     assert.strictEqual(describeTool(makeToolCall("read_file", { path: "src/server.ts" })).subject, "src/server.ts");
+    const singleReadImg = describeTool(makeToolCall("read_image", { path: "serie-01/001.jpg" }));
+    assert.strictEqual(singleReadImg.kind, "read");
+    assert.strictEqual(singleReadImg.verb, "Read");
+    assert.strictEqual(singleReadImg.subject, "serie-01/001.jpg");
+    const batchReadImg = describeTool(makeToolCall("read_image", { paths: ["serie-01/001.jpg", "serie-01/002.jpg", "serie-01/003.jpg"] }, "inProgress"));
+    assert.strictEqual(batchReadImg.kind, "read");
+    assert.strictEqual(batchReadImg.verb, "Reading");
+    assert.strictEqual(batchReadImg.subject, "serie-01/001.jpg (+2 more)");
     assert.strictEqual(describeTool(makeToolCall("str_replace_editor", { file_path: "config.json", old_string: "dev", new_string: "prod" })).verb, "Edited");
 
     const grepSearch = describeTool(makeToolCall("grep", { pattern: "FIXME", path: "packages" }));
