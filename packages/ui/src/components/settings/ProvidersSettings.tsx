@@ -935,11 +935,21 @@ export function ProvidersSettings() {
   async function useMachineForThreads(machine: DiscoveredFleetMachine) {
     const srv =
       machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable) ??
-      machine.modelServers.find((s) => s.reachable && !s.requiresAuth);
+      machine.modelServers.find((s) => s.reachable && (!s.requiresAuth || machine.isSelf));
     if (!srv || syncingFleet) return;
     setSyncingFleet(true);
     setFleetStatus(null);
     try {
+      if (machine.isSelf) {
+        if (controller.client?.syncCompanionFleet) {
+          const res = await controller.client.syncCompanionFleet();
+          setFleet(res.fleet);
+        }
+        await controller.loadProviders?.(false);
+        await controller.setThreadProvider("api", "api-mesh-local");
+        setFleetStatus(`New threads now use ${machine.hostname} (${srv.activeModel ?? srv.models[0] ?? "local mesh"}).`);
+        return;
+      }
       const slug =
         machine.hostname
           .toLowerCase()
@@ -1102,7 +1112,9 @@ export function ProvidersSettings() {
           </Row>
           {(fleet?.machines ?? []).map((machine) => {
             const meshServer = machine.modelServers.find((s) => s.kind === "ancilla-mesh" && s.reachable);
-            const openServer = meshServer ?? machine.modelServers.find((s) => s.reachable && !s.requiresAuth);
+            const openServer =
+              meshServer ??
+              machine.modelServers.find((s) => s.reachable && (!s.requiresAuth || machine.isSelf));
             const authOnlyServer = !openServer ? machine.modelServers.find((s) => s.reachable && s.requiresAuth) : undefined;
             const gpus = machine.hardware?.gpus ?? [];
             return (
@@ -1119,7 +1131,9 @@ export function ProvidersSettings() {
                       {machine.online ? "Online" : "Offline"}
                     </StatusPill>
                     {machine.isSelf ? <StatusPill tone="neutral">This machine</StatusPill> : null}
-                    {meshServer ? <StatusPill tone="ok">Auto-connected · No key needed</StatusPill> : null}
+                    {meshServer || (machine.isSelf && openServer && openServer.models.length > 0) ? (
+                      <StatusPill tone="ok">Auto-connected · No key needed</StatusPill>
+                    ) : null}
                   </span>
                 }
                 description={[
@@ -1128,7 +1142,7 @@ export function ProvidersSettings() {
                     ? gpus.map((g) => `${g.name} (${(g.memoryTotalMiB / 1024).toFixed(0)} GiB)`).join(" + ")
                     : null,
                   openServer && openServer.models.length > 0
-                    ? `Models: ${openServer.models.slice(0, 5).join(", ")}${openServer.models.length > 5 ? "…" : ""}`
+                    ? `Models: ${openServer.models.slice(0, 8).join(", ")}${openServer.models.length > 8 ? "…" : ""}`
                     : authOnlyServer
                       ? "Ancilla mesh not detected yet — update Ancilla on this machine or click Sync machines to retry"
                       : null,
@@ -1142,7 +1156,7 @@ export function ProvidersSettings() {
                       Share this machine
                     </Button>
                   ) : null}
-                  {!machine.isSelf && openServer ? (
+                  {openServer && openServer.models.length > 0 ? (
                     <Button
                       size="sm"
                       variant="primary"

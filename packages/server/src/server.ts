@@ -151,6 +151,7 @@ import {
   type FleetSnapshot,
 } from "./companion/fleet.js";
 import {
+  buildMeshModelCatalog,
   handleMeshRequest,
   isMeshPath,
   MeshCache,
@@ -1873,7 +1874,7 @@ export class AncillaServer {
           return {
             apiKind: account.apiKind ?? "openai",
             baseUrl,
-            apiKey: this.profilesFor().resolveApiKey(account),
+            apiKey: this.resolveAccountApiKey(account),
             defaultModelId: account.defaultModelId,
             label: account.name || "API",
             local: isLocalOrTailscaleUrl(baseUrl),
@@ -2804,6 +2805,35 @@ export class AncillaServer {
     return task;
   }
 
+  private localListeningPort(): number {
+    const addr = this.server.address();
+    return typeof addr === "object" && addr ? addr.port : this.options.port;
+  }
+
+  private isOwnLocalMeshUrl(rawUrl: string | null | undefined): boolean {
+    if (!rawUrl) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      const localPort = this.localListeningPort();
+      if (parsed.protocol !== "http:" || localPort <= 0) return false;
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      if (!isLoopbackBind(host)) return false;
+      const port = parsed.port ? Number(parsed.port) : 80;
+      return port === localPort && parsed.pathname.replace(/\/+$/, "") === "/api/mesh/v1";
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveAccountApiKey(account: ProviderAccountRecord | null): string | null {
+    const resolved = this.profilesFor().resolveApiKey(account);
+    if (resolved !== null) return resolved;
+    if (account?.providerId === "api" && this.options.token && this.isOwnLocalMeshUrl(account.apiBaseUrl)) {
+      return this.options.token;
+    }
+    return null;
+  }
+
   private async syncTailnetMeshProviders(
     precomputedFleet?: FleetSnapshot,
   ): Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }> {
@@ -2822,28 +2852,52 @@ export class AncillaServer {
       const allApiAccounts = this.store.listProviderAccounts("api");
 
       for (const machine of fleet.machines) {
-        if (machine.isSelf || !machine.online) continue;
-        const candidate =
-          machine.modelServers.find((srv) => srv.kind === "ancilla-mesh" && srv.reachable && srv.models.length > 0) ??
-          machine.modelServers.find((srv) => srv.reachable && !srv.requiresAuth && srv.models.length > 0);
-        if (!candidate) continue;
+        if (!machine.online) continue;
+        let id: string;
+        let apiBaseUrl: string;
+        let defaultModelId: string | null;
+        let customModels: string[];
+        let remoteMeshSlug: string | null = null;
+        let remoteMeshHostMatches: string[] = [];
 
-        const slug =
-          machine.hostname
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "-")
-            .replace(/^-|-$/g, "")
-            .slice(0, 40) || machine.id.slice(0, 12);
-        const id = `api-mesh-${slug}`;
+        if (machine.isSelf) {
+          const localCatalog = buildMeshModelCatalog(machine.modelServers);
+          const localPort = this.localListeningPort();
+          if (localCatalog.models.length === 0 || localPort <= 0) continue;
+          id = "api-mesh-local";
+          apiBaseUrl = `http://127.0.0.1:${localPort}/api/mesh/v1`;
+          defaultModelId = localCatalog.models[0] ?? null;
+          customModels = localCatalog.models.slice(1);
+        } else {
+          const candidate =
+            machine.modelServers.find((srv) => srv.kind === "ancilla-mesh" && srv.reachable && srv.models.length > 0) ??
+            machine.modelServers.find((srv) => srv.reachable && !srv.requiresAuth && srv.models.length > 0);
+          if (!candidate) continue;
+
+          const slug =
+            machine.hostname
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-|-$/g, "")
+              .slice(0, 40) || machine.id.slice(0, 12);
+          id = `api-mesh-${slug}`;
+          apiBaseUrl = candidate.baseUrl.replace(/\/+$/, "");
+          defaultModelId = candidate.activeModel ?? candidate.models[0] ?? null;
+          customModels = candidate.models.filter((model) => model !== defaultModelId);
+          if (candidate.kind === "ancilla-mesh") {
+            remoteMeshSlug = slug;
+            remoteMeshHostMatches = [machine.dnsName?.toLowerCase(), machine.tailscaleIp?.toLowerCase()].filter(
+              (v): v is string => Boolean(v),
+            );
+          }
+        }
+
         const gpus = machine.hardware?.gpus ?? [];
         let label = machine.hostname;
         if (gpus.length > 0) {
           const firstGpu = gpus[0]!.name.replace(/^NVIDIA GeForce /i, "");
           label = gpus.length > 1 ? `${machine.hostname} (${gpus.length}× ${firstGpu})` : `${machine.hostname} (${firstGpu})`;
         }
-        const apiBaseUrl = candidate.baseUrl.replace(/\/+$/, "");
-        const defaultModelId = candidate.activeModel ?? candidate.models[0] ?? null;
-        const customModels = candidate.models.filter((model) => model !== defaultModelId);
 
         const existing = this.store.getProviderAccount(id);
         const sameModels =
@@ -2876,16 +2930,12 @@ export class AncillaServer {
         }
 
         // Self-heal stale keyless direct-Unsloth (:8888) accounts pointing at this peer by migrating to the authenticated mesh account.
-        if (candidate.kind === "ancilla-mesh") {
-          const hostMatches = [machine.dnsName?.toLowerCase(), machine.tailscaleIp?.toLowerCase()].filter(
-            (v): v is string => Boolean(v),
-          );
+        if (remoteMeshSlug) {
           for (const acct of allApiAccounts) {
             if (acct.id === id || acct.secretKeyId) continue;
             const rawBase = acct.apiBaseUrl?.toLowerCase() ?? "";
-            const isLegacySlug = acct.id === `api-tailnet-${slug}-unsloth`;
-            const isPeerUnslothUrl =
-              hostMatches.some((h) => rawBase.includes(`${h}:8888`));
+            const isLegacySlug = acct.id === `api-tailnet-${remoteMeshSlug}-unsloth`;
+            const isPeerUnslothUrl = remoteMeshHostMatches.some((h) => rawBase.includes(`${h}:8888`));
             if (!isLegacySlug && !isPeerUnslothUrl) continue;
 
             const moved = this.store.migrateProviderAccountReferences(acct.id, id, "api");
@@ -11408,7 +11458,7 @@ export class AncillaServer {
           accountName: account.name,
           apiKind: account.apiKind ?? "openai",
           baseUrl: effectiveUrl,
-          resolveApiKey: () => isolator.resolveApiKey(account),
+          resolveApiKey: () => this.resolveAccountApiKey(account),
           defaultModelId: account.defaultModelId,
           customModels: account.customModels,
           journal: this.store.sessionJournal(),
@@ -11858,7 +11908,7 @@ export class AncillaServer {
   ): Promise<string | null> {
     const account = session.accountId ? this.store.getProviderAccount(session.accountId) : null;
     if (account?.providerId !== "api") return null;
-    const apiKey = this.profilesFor().resolveApiKey(account);
+    const apiKey = this.resolveAccountApiKey(account);
     const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
     const local = isLocalOrTailscaleUrl(baseUrl);
     if (!apiKey && !local) return null;

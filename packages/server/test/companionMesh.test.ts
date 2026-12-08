@@ -521,4 +521,107 @@ describe("Ancilla Tailscale Mesh identity, OpenAI proxy, and URL recognition", (
       await srv.close();
     }
   });
+
+  it("syncTailnetMeshProviders auto-registers api-mesh-local for self machine models and supplies local mesh auth", async () => {
+    const dataDir = await tempDir("ancilla-mesh-local-");
+    const srv = new AncillaServer({
+      port: 0,
+      dataDir,
+      token: "local-boot-token-secret",
+      platform: process.platform,
+      home: dataDir,
+      musePath: "muse",
+      hostFactory: () => ({
+        start: async () => ({ initializeResult: { serverInfo: { name: "muse", version: "1.4.0" } } }),
+        connection: new FakeConnection() as never,
+        close: async () => ({ code: 0, signal: null }),
+        onExit: () => undefined,
+      }),
+      opener: async () => undefined,
+    });
+    const addr = await srv.listen();
+    try {
+      const internal = srv as unknown as {
+        syncTailnetMeshProviders: (fleet?: unknown) => Promise<{ syncedAccounts: string[] }>;
+        resolveAccountApiKey: (account: Record<string, unknown> | null) => string | null;
+        store: { getProviderAccount: (id: string) => Record<string, unknown> | null };
+      };
+      const result = await internal.syncTailnetMeshProviders({
+        ok: true,
+        tailscaleConnected: true,
+        localHardware: {
+          hostname: "calderon-workstation",
+          platform: "linux",
+          arch: "x64",
+          cpuCount: 64,
+          totalMemoryMiB: 128000,
+          freeMemoryMiB: 110000,
+          gpus: [
+            { index: 0, name: "NVIDIA GeForce RTX 4090", memoryTotalMiB: 24564 },
+            { index: 1, name: "NVIDIA GeForce RTX 4090", memoryTotalMiB: 24564 },
+          ],
+        },
+        machines: [
+          {
+            id: "self",
+            hostname: "calderon-workstation",
+            os: "linux",
+            online: true,
+            isSelf: true,
+            hardware: {
+              hostname: "calderon-workstation",
+              platform: "linux",
+              arch: "x64",
+              cpuCount: 64,
+              totalMemoryMiB: 128000,
+              freeMemoryMiB: 110000,
+              gpus: [
+                { index: 0, name: "NVIDIA GeForce RTX 4090", memoryTotalMiB: 24564 },
+                { index: 1, name: "NVIDIA GeForce RTX 4090", memoryTotalMiB: 24564 },
+              ],
+            },
+            modelServers: [
+              {
+                kind: "unsloth",
+                label: "Unsloth Studio (local)",
+                baseUrl: "http://127.0.0.1:8888/v1",
+                reachable: true,
+                requiresAuth: true,
+                models: ["qwen4", "qwen4-uncensored", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"],
+              },
+            ],
+          },
+        ],
+        updatedAt: Date.now(),
+      });
+
+      assert.deepEqual(result.syncedAccounts, ["api-mesh-local"]);
+      const acct = internal.store.getProviderAccount("api-mesh-local");
+      assert.ok(acct);
+      assert.equal(acct.name, "calderon-workstation (2× RTX 4090)");
+      assert.equal(acct.apiBaseUrl, `http://127.0.0.1:${addr.port}/api/mesh/v1`);
+      assert.equal(acct.defaultModelId, "qwen4");
+      assert.deepEqual(acct.customModels, ["qwen4-uncensored", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]);
+
+      assert.equal(internal.resolveAccountApiKey(acct), "local-boot-token-secret");
+      assert.equal(
+        internal.resolveAccountApiKey({
+          id: "other-port",
+          providerId: "api",
+          apiBaseUrl: `http://127.0.0.1:${addr.port + 1}/api/mesh/v1`,
+        }),
+        null,
+      );
+      assert.equal(
+        internal.resolveAccountApiKey({
+          id: "external",
+          providerId: "api",
+          apiBaseUrl: "https://example.com/api/mesh/v1",
+        }),
+        null,
+      );
+    } finally {
+      await srv.close();
+    }
+  });
 });
