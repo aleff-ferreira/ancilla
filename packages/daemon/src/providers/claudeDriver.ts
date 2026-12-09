@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
-import type { ApprovalMode, CommandConnection } from "../sessions.js";
+import type { ApprovalMode, CommandConnection, ReasoningEffort } from "../sessions.js";
 import {
   CanonicalSessionRuntime,
   type CanonicalSessionState,
@@ -58,6 +58,71 @@ export interface ClaudeCliStreamHostOptions {
 
 const CLAUDE_CLI_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const CLAUDE_CATALOG_TTL_MS = 5 * 60_000;
+
+function upsertCliFlag(args: string[], flag: string, value: string | null): void {
+  const prefix = `${flag}=`;
+  for (let i = args.length - 1; i >= 0; i -= 1) {
+    const arg = args[i]!;
+    if (arg === flag) {
+      args.splice(i, i + 1 < args.length ? 2 : 1);
+    } else if (arg.startsWith(prefix)) {
+      args.splice(i, 1);
+    }
+  }
+  if (value !== null) {
+    args.push(flag, value);
+  }
+}
+
+function upsertClaudeSettings(args: string[], patch: Record<string, unknown>): void {
+  let existingRaw: string | null = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--settings" && i + 1 < args.length) {
+      existingRaw = args[i + 1]!;
+      break;
+    }
+    if (arg.startsWith("--settings=")) {
+      existingRaw = arg.slice("--settings=".length);
+      break;
+    }
+  }
+  if (existingRaw && existingRaw.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(existingRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        upsertCliFlag(args, "--settings", JSON.stringify({ ...(parsed as Record<string, unknown>), ...patch }));
+        return;
+      }
+    } catch {
+      /* fall through to appending JSON settings */
+    }
+  }
+  args.push("--settings", JSON.stringify(patch));
+}
+
+function resolveClaudeEffortState(effort: string | null | undefined): {
+  spawnedEffort: string | null;
+  cliEffort: string | null;
+  disableThinking: boolean;
+} {
+  if (effort === "none") {
+    return { spawnedEffort: "none", cliEffort: null, disableThinking: true };
+  }
+  if (!effort) {
+    return { spawnedEffort: null, cliEffort: null, disableThinking: false };
+  }
+  if (effort === "minimal") {
+    return { spawnedEffort: "low", cliEffort: "low", disableThinking: false };
+  }
+  if (effort === "ultra") {
+    return { spawnedEffort: "max", cliEffort: "max", disableThinking: false };
+  }
+  if (CLAUDE_CLI_EFFORTS.has(effort)) {
+    return { spawnedEffort: effort, cliEffort: effort, disableThinking: false };
+  }
+  return { spawnedEffort: null, cliEffort: null, disableThinking: false };
+}
 
 function normalizeClaudeToolName(name: string): string {
   switch (name) {
@@ -122,7 +187,7 @@ export class ClaudeCliStreamHost implements AgentHost {
       onListModels: () => this.handleListModels(),
       onSetModel: (session, modelId) => this.handleSetModel(session, modelId),
       onSetApprovalMode: (session, mode) => this.handleSetApprovalMode(session, mode),
-      onSetReasoningEffort: (session) => this.handleSetReasoningEffort(session),
+      onSetReasoningEffort: (session, effort) => this.handleSetReasoningEffort(session, effort),
       onCompactSession: (session) => this.handleCompactSession(session),
       onForkSession: (source, newSessionId) => this.handleForkSession(source, newSessionId),
     });
@@ -171,6 +236,12 @@ export class ClaudeCliStreamHost implements AgentHost {
       }
     }
     return { code: 0, signal: null };
+  }
+
+  forgetSession(sessionId: string): void {
+    this.pendingForkFrom.delete(sessionId);
+    this.recycleProcess(sessionId);
+    this.runtime.forgetSession(sessionId);
   }
 
   // ------------------------------------------------------------------ Live Model Discovery
@@ -396,16 +467,12 @@ export class ClaudeCliStreamHost implements AgentHost {
 
   // ------------------------------------------------------------------ Session Process Lifecycle
 
-  private ensureProcess(session: CanonicalSessionState, turnEffort?: string | null): SessionProcessState {
-    const desiredEffort =
-      turnEffort && CLAUDE_CLI_EFFORTS.has(turnEffort)
-        ? turnEffort
-        : session.reasoningEffort && CLAUDE_CLI_EFFORTS.has(session.reasoningEffort)
-          ? session.reasoningEffort
-          : null;
+  private ensureProcess(session: CanonicalSessionState, turnEffort?: ReasoningEffort | null): SessionProcessState {
+    const effectiveEffort = turnEffort !== undefined ? turnEffort : session.reasoningEffort;
+    const effortState = resolveClaudeEffortState(effectiveEffort);
     const existing = this.processes.get(session.sessionId);
     if (existing) {
-      if (!existing.activeTurn && existing.spawnedEffort !== desiredEffort) {
+      if (!existing.activeTurn && existing.spawnedEffort !== effortState.spawnedEffort) {
         this.recycleProcess(session.sessionId);
       } else {
         return existing;
@@ -421,13 +488,14 @@ export class ClaudeCliStreamHost implements AgentHost {
       args.push("--resume", session.externalSessionId);
     }
     if (session.modelId) {
-      args.push("--model", session.modelId);
+      upsertCliFlag(args, "--model", session.modelId);
     }
-    if (desiredEffort && !args.includes("--effort")) {
-      args.push("--effort", desiredEffort);
+    upsertCliFlag(args, "--effort", effortState.cliEffort);
+    if (effortState.disableThinking) {
+      upsertClaudeSettings(args, { alwaysThinkingEnabled: false });
     }
     if (session.approvalMode === "allowAll") {
-      args.push("--permission-mode", "bypassPermissions");
+      upsertCliFlag(args, "--permission-mode", "bypassPermissions");
     }
 
     const child = this.spawnFn({
@@ -440,7 +508,7 @@ export class ClaudeCliStreamHost implements AgentHost {
     const proc: SessionProcessState = {
       child,
       stdoutBuffer: "",
-      spawnedEffort: desiredEffort,
+      spawnedEffort: effortState.spawnedEffort,
       activeTurn: null,
     };
     this.processes.set(session.sessionId, proc);
@@ -610,12 +678,15 @@ export class ClaudeCliStreamHost implements AgentHost {
     this.recycleProcess(session.sessionId);
   }
 
-  private async handleSetReasoningEffort(session: CanonicalSessionState): Promise<void> {
+  private async handleSetReasoningEffort(session: CanonicalSessionState, effort: ReasoningEffort | null): Promise<void> {
     const proc = this.processes.get(session.sessionId);
     if (!proc || proc.activeTurn) {
       return;
     }
-    this.recycleProcess(session.sessionId);
+    const nextSpawned = resolveClaudeEffortState(effort).spawnedEffort;
+    if (proc.spawnedEffort !== nextSpawned) {
+      this.recycleProcess(session.sessionId);
+    }
   }
 
   private async handleCompactSession(session: CanonicalSessionState): Promise<unknown> {
@@ -708,8 +779,11 @@ export class ClaudeCliStreamHost implements AgentHost {
           const rawName = str(block?.["name"]) ?? "tool";
           const toolId = str(block?.["id"]) ?? randomUUID();
           const tool = normalizeClaudeToolName(rawName);
+          const isTainted = tool === "web_fetch" || tool === "web_search";
           const itemId = this.runtime.startToolCall(session, active.turnId, {
             tool,
+            tainted: isTainted,
+            ...(isTainted ? { taintTags: [tool] } : {}),
             extra: { callId: toolId, rawToolName: rawName },
           });
           active.blockItems.set(index, { kind: "tool", itemId, toolId, toolName: rawName, inputJson: "" });
@@ -773,10 +847,14 @@ export class ClaudeCliStreamHost implements AgentHost {
           if (toolId && !active.toolUseItems.has(toolId)) {
             const argsStr = block["input"] ? JSON.stringify(block["input"]) : undefined;
             const cmdText = str(asRecord(block["input"])?.["command"]) ?? undefined;
+            const tool = normalizeClaudeToolName(rawName);
+            const isTainted = tool === "web_fetch" || tool === "web_search";
             const itemId = this.runtime.startToolCall(session, active.turnId, {
-              tool: normalizeClaudeToolName(rawName),
+              tool,
               args: argsStr,
               commandText: cmdText,
+              tainted: isTainted,
+              ...(isTainted ? { taintTags: [tool] } : {}),
               extra: { callId: toolId },
             });
             active.toolUseItems.set(toolId, itemId);
@@ -939,10 +1017,14 @@ export class ClaudeCliStreamHost implements AgentHost {
     const commandText = str(input["command"]);
     const filePath = str(input["file_path"]) ?? str(input["path"]);
     const urlText = str(input["url"]);
+    const normalizedTool = normalizeClaudeToolName(toolName);
+    const isTaintedSource = normalizedTool === "web_fetch" || normalizedTool === "web_search";
+    const forcePrompt = isTaintedSource || this.runtime.hasTaintedToolCalls(session);
 
     const decision = await this.runtime.requestApproval(session, turnId, {
       toolName,
       rawArgs: JSON.stringify(input),
+      forcePrompt,
       subject: commandText
         ? { kind: "command", command: commandText, toolName }
         : filePath

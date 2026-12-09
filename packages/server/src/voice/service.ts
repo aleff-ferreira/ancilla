@@ -1077,7 +1077,13 @@ export class VoiceService {
         ...(standalone ? [] : priorHistory),
         { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${cleanText}` : cleanText, rawUserText: cleanText },
       ];
-      const tools = standalone ? [] : selectToolsForTurn(cleanText, host.tools(), [], { talker });
+      const tools = standalone
+        ? []
+        : selectToolsForTurn(cleanText, host.tools(), [], {
+            talker,
+            prefixCache: chosen.brain.capabilities.prefixCache === true,
+            hasHistory: priorHistory.length > 0,
+          });
       const rounds: ChatMessage[] = [];
       const abort = new AbortController();
       for (let round = 1; round <= 6; round += 1) {

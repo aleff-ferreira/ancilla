@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { assembleContext, characterLines, exactText, formatLine, profileLines, CLOSE_TAG, OPEN_TAG } from "../src/assistant/context.js";
+import { listUserModelBlocks, recordUserModelObservation } from "../src/assistant/graph.js";
 import { DEFAULT_CHARACTER, normalizeCharacter } from "../src/assistant/profile.js";
 import { asksAboutMemory, eligible, isDueSoon, isStale, rankMemories, visibleScopes, type Hit } from "../src/assistant/rank.js";
+import { MemoryStore } from "../src/assistant/store.js";
 import { identifiersOf } from "../src/assistant/text.js";
 import { GLOBAL, estimateTokens, type AssistantProfile, type MemoryItem, type RetrievalQuery } from "../src/assistant/types.js";
 
@@ -102,7 +104,7 @@ describe("what ranks first", () => {
     assert.ok(!isStale(item("fresh", "x", { revalidateAfterMs: 14 * DAY, lastConfirmedAt: NOW - DAY }), NOW));
     const a = item("a", "the staging server is at app-1.example.com");
     const b = item("b", "the staging server is at app-1.example.com ");
-    const ranked = rankMemories(query("staging server"), [hit(a, 1), hit(b, 0.9), hit(stale, 0)]);
+    const ranked = rankMemories(query("staging server"), [hit(a, 1), hit(b, 0.9), hit(stale, 0.5)]);
     assert.equal(ranked.filter((r) => r.item.id === "a" || r.item.id === "b").length, 1);
     assert.ok(ranked.find((r) => r.item.id === "stale")?.stale);
   });
@@ -255,5 +257,174 @@ describe("the character as stored", () => {
     assert.equal(c.showBond, false);
     assert.equal(c.setupAt, null);
     assert.deepEqual(normalizeCharacter(null), DEFAULT_CHARACTER);
+  });
+});
+
+describe("RRF fusion, MMR diversity, and contested memory preservation", () => {
+  it("produces deterministic tie-broken RRF fusion across lexical, meaning, and graph channels regardless of input order", () => {
+    const m1 = item("m1", "Deploy atlas service to eu-west-2 via docker");
+    const m2 = item("m2", "Atlas service uses PostgreSQL 16 in eu-west-2");
+    const m3 = item("m3", "Backup bucket is vault-9");
+    const q = query("deploy atlas service");
+
+    const hitsOrderA: Hit[] = [
+      { item: m1, lexical: 0.75, bm25Rank: 1 },
+      { item: m1, lexical: 0.65, by: "meaning" },
+      { item: m2, lexical: 0.75, bm25Rank: 2 },
+      { item: m2, lexical: 0.55, by: "graph", via: "atlas" },
+      { item: m3, lexical: 0.4, bm25Rank: 3 },
+    ];
+    const hitsOrderB: Hit[] = [...hitsOrderA].reverse();
+
+    const r1 = rankMemories(q, hitsOrderA);
+    const r2 = rankMemories(q, hitsOrderB);
+    assert.deepEqual(
+      r1.map((r) => r.item.id),
+      r2.map((r) => r.item.id),
+    );
+    assert.equal(r1[0]?.item.id, "m1");
+    assert.ok(r1[0]?.why.includes("text match"));
+    assert.ok(r1[0]?.why.includes("close in meaning"));
+    assert.ok(r1.find((r) => r.item.id === "m2")?.why.includes("linked via atlas"));
+  });
+
+  it("does not let lexical+overlap double-counting drown a top semantic RRF hit", () => {
+    const sem1 = item("sem1", "Credentials live inside OS keychain vault.");
+    const lex1 = item("lex1", "auth auth auth boilerplate log line");
+    const lex2 = item("lex2", "token token token unrelated noise");
+    const q = query("auth token storage", { limit: 2 });
+    const ranked = rankMemories(q, [
+      { item: sem1, lexical: 0.99, by: "meaning" },
+      { item: lex1, lexical: 0.9, bm25Rank: 1 },
+      { item: lex2, lexical: 0.85, bm25Rank: 2 },
+    ]);
+    assert.equal(ranked.length, 2);
+    assert.ok(ranked.some((r) => r.item.id === "sem1"));
+  });
+
+  it("prefers diverse results via MMR while preserving distinct contested items", () => {
+    const c1 = item("c1", "The production deploy branch name is main", { status: "contested" });
+    const c2 = item("c2", "The production deploy branch name is release", { status: "contested" });
+    const dup1 = item("d1", "Always run database migrations before deploy");
+    const dup2 = item("d2", "Always run database migrations before deploy!");
+    const diverse = item("v1", "The staging Kubernetes cluster runs in us-east-1");
+    const q = query("production deploy branch");
+
+    const ranked = rankMemories(q, [
+      { item: c1, lexical: 0.9, bm25Rank: 1 },
+      { item: c2, lexical: 0.9, bm25Rank: 2 },
+      { item: dup1, lexical: 0.8, bm25Rank: 3 },
+      { item: dup2, lexical: 0.75, bm25Rank: 4 },
+      { item: diverse, lexical: 0.7, bm25Rank: 5 },
+    ]);
+
+    const ids = ranked.map((r) => r.item.id);
+    assert.ok(ids.includes("c1") && ids.includes("c2"), "both differing contested items must be preserved");
+    assert.equal(ids.filter((id) => id === "d1" || id === "d2").length, 1, "near-duplicate active items are deduped");
+    assert.ok(ids.includes("v1"));
+  });
+
+  it("scales linearly without limit on 8,000 distinct items sharing an anchor while still deduping tail near-duplicates", () => {
+    const wordsA = ["amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "harbor", "ivory", "jasper"];
+    const wordsB = ["north", "south", "east", "west", "ridge", "valley", "meadow", "summit", "canyon", "island"];
+    const hits: Hit[] = Array.from({ length: 8_000 }, (_, i) => {
+      const w1 = wordsA[i % wordsA.length];
+      const w2 = wordsB[Math.floor(i / 10) % wordsB.length];
+      const w3 = `tag_${Math.floor(i / 100)}`;
+      const w4 = `uniq_${i}`;
+      return {
+        item: item(`m_${i}`, `common_anchor ${w1} ${w2} ${w3} ${w4} subsystem telemetry`),
+        lexical: 1 - i * 1e-6,
+        bm25Rank: i + 1,
+      };
+    });
+    // Add an exact duplicate and a near-duplicate well past MAX_MMR_POOL (120)
+    hits.push(
+      { item: item("tail_dup_exact", hits[500]!.item.text), lexical: 0.4, bm25Rank: 8001 },
+      { item: item("tail_dup_fuzzy", `${hits[600]!.item.text} extra`), lexical: 0.4, bm25Rank: 8002 },
+    );
+
+    const q = query("common_anchor", { limit: undefined });
+    const t0 = performance.now();
+    const ranked = rankMemories(q, hits);
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(elapsedMs < 1_000, `expected < 1000ms for 8,000 items with limit=undefined, took ${elapsedMs.toFixed(1)}ms`);
+    assert.equal(ranked.length, 8_000);
+    assert.equal(ranked.some((r) => r.item.id === "tail_dup_exact"), false);
+    assert.equal(ranked.some((r) => r.item.id === "tail_dup_fuzzy"), false);
+  });
+
+  it("enforces identifier word boundaries, zero-relevance boost floor, and empty-token exact-duplicate suppression", () => {
+    const exactId = item("exact_id", "check id field", { identifiers: ["id"] });
+    const substringFalsePositive = item("sub_id", "valid android grid avoid", { identifiers: ["id"] });
+    const zeroHit = item("zero_hit", "completely unrelated banana", {
+      scope: { kind: "project", key: "/work/atlas" },
+      kind: "fact",
+    });
+
+    const q = query("what is the id?");
+    const ranked = rankMemories(q, [
+      { item: substringFalsePositive, lexical: 0.2 },
+      { item: exactId, lexical: 0.2 },
+      { item: zeroHit, lexical: 0 },
+    ]);
+
+    const exactScore = ranked.find((r) => r.item.id === "exact_id")!.score;
+    const subScore = ranked.find((r) => r.item.id === "sub_id")!.score;
+    assert.ok(exactScore > subScore, "identifier 'id' must not substring-boost 'valid android grid'");
+    assert.equal(ranked.some((r) => r.item.id === "zero_hit"), false, "zero lexical+semantic non-alwaysOn notes stay at score 0");
+
+    // Empty-token-set notes (e.g. purely numeric / punctuation strings where tokens() is empty) still dedup via exactDuplicateKey in both pool and tail
+    const numericHits: Hit[] = [
+      { item: item("num_1", "123 456", { scope: GLOBAL }), lexical: 0.9, bm25Rank: 1 },
+      { item: item("num_2", "123   456", { scope: GLOBAL }), lexical: 0.85, bm25Rank: 2 },
+      ...Array.from({ length: 130 }, (_, i) => ({
+        item: item(`pad_${i}`, `distinct padding topic_${i} word_${i}`),
+        lexical: 0.8 - i * 0.001,
+        bm25Rank: i + 3,
+      })),
+      { item: item("num_tail_dup", "123 456", { scope: GLOBAL }), lexical: 0.2, bm25Rank: 200 },
+    ];
+    const deduped = rankMemories(query("123", { limit: undefined }), numericHits);
+    assert.equal(deduped.filter((r) => r.item.id.startsWith("num_")).length, 1);
+  });
+
+  it("excludes negative-polarity observations from UserModel positive session counts and latest text", () => {
+    const store = MemoryStore.open(":memory:", { now: () => NOW });
+    try {
+      recordUserModelObservation(store, {
+        blockKey: "coding_conventions",
+        sessionId: "s1",
+        claimKey: "tabs_vs_spaces",
+        claimText: "Prefers tabs",
+        polarity: 1,
+        observedAt: NOW,
+      });
+      // Two negative-polarity observations in separate sessions must not push sessionCount >= 2 or promote a negative text!
+      recordUserModelObservation(store, {
+        blockKey: "coding_conventions",
+        sessionId: "s2",
+        claimKey: "tabs_vs_spaces",
+        claimText: "Does NOT prefer tabs",
+        polarity: -1,
+        observedAt: NOW + 1_000,
+      });
+      const res = recordUserModelObservation(store, {
+        blockKey: "coding_conventions",
+        sessionId: "s3",
+        claimKey: "tabs_vs_spaces",
+        claimText: "Still negative",
+        polarity: -1,
+        observedAt: NOW + 2_000,
+      });
+      assert.equal(res.promoted, false);
+      assert.equal(res.sessionCount, 1);
+      const block = listUserModelBlocks(store).find((b) => b.blockKey === "coding_conventions");
+      assert.equal(block?.content, "");
+      assert.equal(block?.sessionCount, 1);
+    } finally {
+      store.close();
+    }
   });
 });

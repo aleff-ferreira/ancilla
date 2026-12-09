@@ -165,6 +165,28 @@ export function identifiersOf(text: string): string[] {
   return found.filter((id) => !found.some((other) => other !== id && other.length > id.length && other.includes(id)));
 }
 
+/** Boundary-aware identifier match: prevents short tokens like `id`, `go`, `db`, or `$4` from matching inside `width`, `goal`, `debug`, or `$40`. */
+export function matchesIdentifier(lowerText: string, identifier: string): boolean {
+  const needle = identifier.trim().toLowerCase();
+  if (!needle) return false;
+  let pos = 0;
+  while (pos <= lowerText.length - needle.length) {
+    const idx = lowerText.indexOf(needle, pos);
+    if (idx === -1) return false;
+    const before = idx > 0 ? lowerText[idx - 1]! : "";
+    const afterIdx = idx + needle.length;
+    const after = afterIdx < lowerText.length ? lowerText[afterIdx]! : "";
+    const beforeOk = !before || !/[a-z0-9_]/.test(before);
+    const afterOk = !after || !/[a-z0-9_]/.test(after);
+    const partialVersion = after === "." && /\d$/.test(needle) && /[0-9]/.test(lowerText[afterIdx + 1] ?? "");
+    if (beforeOk && afterOk && !partialVersion) {
+      return true;
+    }
+    pos = idx + 1;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------------------------- the past
 
 /** A question is about the past when it says so: "what was", "back then", "last month", "three weeks ago". */

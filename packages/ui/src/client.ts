@@ -5,11 +5,14 @@
 
 import type {
   AccountLoginProgress, AccountLoginResult, AccountView, AccountsHealth,
-  AncillaEvent, ApprovalMode, AttachmentView, CloudRootEntry, DirectoryListing,
+  AncillaEvent, ApprovalMode, AttachmentView, CloudRootEntry, CompactResult, DirectoryListing,
   EnvironmentStatus, FileContent, FileEntry, FileListing,
   GitHubRepoList, GoalAction, GoogleDriveFolderList, GoogleDriveSyncResult,
   IfBusy, LinuxSetupView, ModelCatalog,
   ModelOption, OutgoingAttachment, OutputRange, PlanUsageReport,
+  OrchestratorAgentSelection, OrchestratorCatalogSnapshot, OrchestratorConfigView,
+  OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
+  OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess,
   ProjectView, ProviderAccountView, ProviderId, ProviderLoginResult,
   ProvidersCatalogView, ReasoningEffort, ResearchConfig, ResearchExport,
   ResearchExportFormat, ResearchRunView, ResearchSettings, SandboxSettings,
@@ -17,7 +20,7 @@ import type {
   TaskAction, TitleSettings, TranscriptLoad, UserInputAnswer,
   WorkflowAction, YoloSettings,
 } from "./types.js";
-import { parseEfforts } from "./model/models.js";
+import { EFFORT_TIERS, parseEfforts } from "./model/models.js";
 import { listedPrice } from "./model/pricing.js";
 
 export class AncillaError extends Error {
@@ -52,7 +55,7 @@ export type EventHandler = (event: AncillaEvent) => void;
 
 export interface TurnOptions {
   readonly ifBusy?: IfBusy;
-  readonly reasoningEffort?: ReasoningEffort;
+  readonly reasoningEffort?: ReasoningEffort | null;
   readonly displayText?: string;
   readonly attachments?: OutgoingAttachment[];
 }
@@ -79,13 +82,106 @@ export interface DiscoveredHardwareSummary {
 
 export interface DiscoveredModelServer {
   id: string;
-  kind: "ancilla-mesh" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
+  kind: "ancilla-local" | "ancilla-mesh" | "unsloth" | "media" | "ollama" | "lmstudio" | "vllm" | "openai";
   label: string;
   baseUrl: string;
   reachable: boolean;
   models: string[];
   activeModel?: string;
   requiresAuth?: boolean;
+}
+
+export interface LocalRuntimeModelInfo {
+  id: string;
+  canonicalId: string;
+  aliasFor?: string;
+  displayName: string;
+  description: string;
+  backend: "llama.cpp" | "transformers";
+  quantization?: string;
+  sizeBytes: number;
+  contextLength: number;
+  isMoe: boolean;
+  hasVision: boolean;
+  hasMtp: boolean;
+  supportsTools: boolean;
+  isConversational: boolean;
+}
+
+export interface LocalRuntimeInstanceInfo {
+  instanceId: string;
+  modelId: string;
+  canonicalId: string;
+  aliases: string[];
+  backend: "llama.cpp" | "transformers";
+  port: number;
+  pid: number | null;
+  gpuIds: number[];
+  contextLength: number;
+  parallelSlots: number;
+  kvCacheType?: string;
+  estimatedVramMiB: number;
+  status: "starting" | "ready" | "stopping";
+  startedAt: number;
+  lastUsedAt: number;
+  activeRequests: number;
+}
+
+export interface LocalRuntimeStatusView {
+  enabled: boolean;
+  hfCacheDir: string;
+  hardware: DiscoveredHardwareSummary;
+  llamaBinary: {
+    available: boolean;
+    path: string | null;
+    source: string;
+    channel: "stable" | "latest" | "custom";
+    version?: string;
+    buildNumber?: number;
+    accelerator: string;
+    devices: { id: string; description: string; totalMiB?: number; freeMiB?: number }[];
+    error?: string;
+  };
+  pythonRuntime: {
+    available: boolean;
+    path: string | null;
+    source: string;
+    torchVersion?: string;
+    transformersVersion?: string;
+    cudaAvailable?: boolean;
+    supportsGemma4?: boolean;
+    error?: string;
+  };
+  config: {
+    enabled: boolean;
+    channel: "stable" | "latest" | "custom";
+    llamaServerPath?: string | null;
+    pythonPath?: string | null;
+    hfCacheDir?: string | null;
+    idleUnloadSeconds: number;
+    keepKvOnUnload: boolean;
+    cohostPolicy: "auto" | "prefer-speed" | "always-evict";
+  };
+  models: LocalRuntimeModelInfo[];
+  instances: LocalRuntimeInstanceInfo[];
+  updatedAt: number;
+}
+
+export interface LocalRuntimeUpdateCheckView {
+  ok: boolean;
+  channel: string;
+  currentVersion?: string;
+  currentBuild?: number;
+  pinnedTag: string;
+  latestTag?: string;
+  latestBuild?: number;
+  updateAvailable: boolean;
+  recommendedAssetName?: string;
+  recommendedAssetUrl?: string;
+  recommendedAssetSha256?: string;
+  releaseUrl?: string;
+  accelerator: string;
+  error?: string;
 }
 
 export interface DiscoveredFleetMachine {
@@ -240,7 +336,7 @@ export interface AncillaClient {
   setYoloSettings(deltaSettings: { enabled?: boolean }): Promise<YoloSettings>;
   setSessionModel(targetSessionId: string, chosenModelId: string): Promise<void>;
   setApprovalMode(targetSessionId: string, chosenMode: ApprovalMode): Promise<void>;
-  compact(targetSessionId: string): Promise<{ noop: boolean; reason: string | null }>;
+  compact(targetSessionId: string): Promise<CompactResult>;
   runShell(targetSessionId: string, shellCmd: string): Promise<void>;
   startResearch(
     targetSessionId: string,
@@ -255,13 +351,33 @@ export interface AncillaClient {
   readResearchExport(activeRunId: string, targetFormat: ResearchExportFormat): Promise<Uint8Array>;
   getResearchSettings(): Promise<ResearchSettings>;
   setResearchSettings(deltaSettings: { enabled?: boolean; config?: Partial<ResearchConfig> }): Promise<ResearchSettings>;
+  listOrchestratorModels?(refresh?: boolean): Promise<OrchestratorCatalogSnapshot>;
+  compileOrchestratorBlueprint?(payload: {
+    orchestrator: OrchestratorAgentSelection;
+    executors: OrchestratorAgentSelection[];
+    strategy?: OrchestratorStrategy;
+    verificationPolicy?: OrchestratorVerificationPolicy;
+    workspaceAccess?: OrchestratorWorkspaceAccess;
+    maxWaves?: number;
+    maxParallel?: number;
+    hasWorkspace?: boolean;
+  }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }>;
+  startOrchestratorRun?(
+    targetSessionId: string,
+    prompt: string,
+    config: Partial<OrchestratorConfigView> & Pick<OrchestratorConfigView, "orchestrator" | "executors">,
+    generatedCommandId: string,
+  ): Promise<OrchestratorRunView>;
+  stopOrchestratorRun?(runId: string, writeSynthesis: boolean): Promise<OrchestratorRunView>;
+  listOrchestratorRuns?(targetSessionId: string): Promise<OrchestratorRunView[]>;
+  getOrchestratorRun?(runId: string): Promise<OrchestratorRunView>;
   runShellProxy(targetSessionId: string, shellCmd: string): Promise<ShellRun>;
   forkSession(sourceSessionId: string): Promise<SessionSummary>;
   listSkills(workingDirectory: string, forSessionId?: string): Promise<SkillCatalog>;
   skillBody(workingDirectory: string, targetSkillId: string): Promise<string>;
   openFolder(workingDirectory: string, destination: "files" | "editor"): Promise<void>;
   openProjectFile(workingDirectory: string, relativePath: string): Promise<void>;
-  setReasoningEffort(targetSessionId: string, selectedEffort: ReasoningEffort): Promise<void>;
+  setReasoningEffort(targetSessionId: string, selectedEffort: ReasoningEffort | null): Promise<void>;
   goal(targetSessionId: string, goalVerb: GoalAction, targetObjective?: string): Promise<{ turnId: string | null }>;
   subagent(targetSessionId: string, subagentVerb: SubagentAction, subagentId: string, controlOpts?: { reason?: string; body?: string }): Promise<void>;
   task(targetSessionId: string, taskVerb: TaskAction, specificTaskId?: string): Promise<void>;
@@ -277,8 +393,10 @@ export interface AncillaClient {
   assistant<T>(httpVerb: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voice?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   companion?<T>(httpVerb: "GET" | "POST", apiRoute: string, requestPayload?: unknown): Promise<T>;
+  localRuntime?<T>(httpVerb: "GET" | "POST" | "PATCH", apiRoute: string, requestPayload?: unknown): Promise<T>;
   browser?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voiceSocketUrl?(): string | null;
+  prepareVoiceSocket?(): Promise<void> | void;
   browserSocketUrl?(): string | null;
   prepareBrowserSocket?(): Promise<void> | void;
   subscribe(callback: EventHandler): () => void;
@@ -380,11 +498,30 @@ export function parseModelList(rawPayload: unknown): ModelOption[] {
 
     const label = typeof r.displayLabel === "string" && r.displayLabel.length > 0 ? r.displayLabel : id;
     const desc = typeof r.description === "string" ? r.description : null;
-    const ctxLimit = typeof r.contextLimit === "number" ? r.contextLimit : null;
+    const ctxWindow = typeof r.contextWindowTokens === "number" ? r.contextWindowTokens : null;
+    const ctxLimit = typeof r.contextLimit === "number" ? r.contextLimit : ctxWindow;
     const outLimit = typeof r.outputLimit === "number" ? r.outputLimit : null;
     const pricing = parsePricingMetadata(r.cost) ?? listedPrice(id);
     const isContributor = /contributor/i.test(id) || /product improvement/i.test(desc ?? "");
     const supportedReasoning = parseEfforts(r.variants, r.reasoningEffortVariants, r.supportedReasoningEfforts);
+    const supportsTools = typeof r.supportsTools === "boolean" ? r.supportsTools : undefined;
+    const isConversational = typeof r.isConversational === "boolean" ? r.isConversational : undefined;
+    const modelFamily = typeof r.modelFamily === "string" && r.modelFamily.length > 0 ? r.modelFamily : undefined;
+    const rawDefaultEffort = r.defaultReasoningEffort;
+    const defaultReasoningEffort: ReasoningEffort | null | undefined =
+      rawDefaultEffort === null
+        ? null
+        : typeof rawDefaultEffort === "string" && EFFORT_TIERS.includes(rawDefaultEffort as ReasoningEffort)
+          ? (rawDefaultEffort as ReasoningEffort)
+          : undefined;
+    const hasEmptySupportedEfforts =
+      Array.isArray(r.supportedReasoningEfforts) && r.supportedReasoningEfforts.length === 0;
+    const supportsReasoning: boolean | undefined =
+      typeof r.supportsReasoning === "boolean"
+        ? r.supportsReasoning
+        : hasEmptySupportedEfforts && (isConversational === false || supportsTools === false || modelFamily === "cellgemma" || /cellgemma/i.test(id))
+          ? false
+          : undefined;
 
     catalogOptions.push({
       modelId: id,
@@ -393,10 +530,16 @@ export function parseModelList(rawPayload: unknown): ModelOption[] {
       isDefault: r.isDefault === true,
       isActive: r.isActive === true,
       contextLimit: ctxLimit,
+      ...(ctxWindow !== null ? { contextWindowTokens: ctxWindow } : {}),
       outputLimit: outLimit,
       cost: pricing,
       contributor: isContributor,
       efforts: supportedReasoning,
+      ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(supportsTools !== undefined ? { supportsTools } : {}),
+      ...(isConversational !== undefined ? { isConversational } : {}),
+      ...(modelFamily !== undefined ? { modelFamily } : {}),
+      ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
     });
   }
   return catalogOptions;

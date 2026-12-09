@@ -188,9 +188,12 @@ export function supersedeItemInGraph(store: MemoryStore, oldItemId: string, newI
 /** Purges all mentions, edges, and orphaned nodes for erased memory items so zero erased tokens remain on disk. */
 export function eraseItemsFromGraph(store: MemoryStore, itemIds: readonly string[]): void {
   if (!hasGraphSchema(store) || itemIds.length === 0) return;
-  const marks = itemIds.map(() => "?").join(",");
-  store.run(`DELETE FROM memory_edges WHERE source_item_id IN (${marks})`, [...itemIds]);
-  store.run(`DELETE FROM memory_mentions WHERE item_id IN (${marks})`, [...itemIds]);
+  for (let i = 0; i < itemIds.length; i += 400) {
+    const batch = itemIds.slice(i, i + 400);
+    const marks = batch.map(() => "?").join(",");
+    store.run(`DELETE FROM memory_edges WHERE source_item_id IN (${marks})`, batch);
+    store.run(`DELETE FROM memory_mentions WHERE item_id IN (${marks})`, batch);
+  }
   store.run(
     "DELETE FROM memory_nodes WHERE NOT EXISTS (SELECT 1 FROM memory_mentions m WHERE m.node_id = memory_nodes.id)",
     [],
@@ -295,30 +298,35 @@ export function graphExpandHits(
     query.asOf !== undefined ? [query.asOf, query.asOf] : query.history ? [] : [query.now];
 
   const rawEdges: Array<{ u: number; v: number; w: number }> = [];
+  const seenEdgeIds = new Set<string>();
   let frontier = [...nodeIndex.keys()];
 
   for (let hop = 0; hop < 2 && frontier.length > 0; hop++) {
     const fMarks = frontier.map(() => "?").join(",");
     const edgeRows = store.all(
-      `SELECT e.src_node_id, e.dst_node_id, e.weight, ns.label AS src_label, ns.node_kind AS src_kind, nd.label AS dst_label, nd.node_kind AS dst_kind
+      `SELECT e.id, e.src_node_id, e.dst_node_id, e.weight, ns.label AS src_label, ns.node_kind AS src_kind, nd.label AS dst_label, nd.node_kind AS dst_kind
        FROM memory_edges e
        JOIN memory_nodes ns ON ns.id = e.src_node_id
        JOIN memory_nodes nd ON nd.id = e.dst_node_id
        WHERE e.assistant_id = ? AND (e.src_node_id IN (${fMarks}) OR e.dst_node_id IN (${fMarks}))${temporalSql}
+       ORDER BY e.weight DESC, e.updated_at DESC
        LIMIT 64`,
       [ASSISTANT_ID, ...frontier, ...frontier, ...temporalParams],
     );
-    const nextFrontier: string[] = [];
+    const nextFrontier = new Set<string>();
     for (const er of edgeRows) {
+      const edgeId = String(er.id);
+      if (seenEdgeIds.has(edgeId)) continue;
+      seenEdgeIds.add(edgeId);
       const srcId = String(er.src_node_id);
       const dstId = String(er.dst_node_id);
-      if (!nodeIndex.has(srcId)) nextFrontier.push(srcId);
-      if (!nodeIndex.has(dstId)) nextFrontier.push(dstId);
+      if (!nodeIndex.has(srcId)) nextFrontier.add(srcId);
+      if (!nodeIndex.has(dstId)) nextFrontier.add(dstId);
       const u = ensureNode(srcId, String(er.src_label), String(er.src_kind));
       const v = ensureNode(dstId, String(er.dst_label), String(er.dst_kind));
       rawEdges.push({ u, v, w: Math.max(0.1, Number(er.weight ?? 1)) });
     }
-    frontier = nextFrontier.slice(0, 24);
+    frontier = [...nextFrontier].slice(0, 24);
   }
 
   const n = nodeLabels.length;
@@ -396,6 +404,7 @@ export function graphExpandHits(
     `SELECT m.node_id, i.* FROM memory_mentions m
      JOIN memory_items i ON i.id = m.item_id
      WHERE m.node_id IN (${topMarks}) AND +i.assistant_id = ? AND ${statusFilter}${itemScopeSql}
+     ORDER BY m.weight DESC, i.observed_at DESC, i.id ASC
      LIMIT 32`,
     [...rankedNodes.map((nd) => nd.id), ASSISTANT_ID, ...(opts.crossProject ? [] : allowedScopeKeys)],
   );
@@ -514,44 +523,52 @@ export function recomputeUserModelBlock(
 
   const byClaim = new Map<
     string,
-    { sessions: Set<string>; count: number; netPolarity: number; latestText: string; latestAt: number }
+    { posSessions: Set<string>; posCount: number; netPolarity: number; latestPositiveText: string; latestPositiveAt: number }
   >();
-  const allSessions = new Set<string>();
+  const positiveSessions = new Set<string>();
   for (const r of obsRows) {
     const ck = String(r.claim_key);
     const sid = String(r.session_id);
     const pol = Number(r.polarity ?? 1);
-    allSessions.add(sid);
-    const cur = byClaim.get(ck) ?? { sessions: new Set<string>(), count: 0, netPolarity: 0, latestText: "", latestAt: 0 };
-    cur.sessions.add(sid);
-    cur.count += 1;
+    const cur = byClaim.get(ck) ?? {
+      posSessions: new Set<string>(),
+      posCount: 0,
+      netPolarity: 0,
+      latestPositiveText: "",
+      latestPositiveAt: 0,
+    };
     cur.netPolarity += pol;
-    cur.latestText = String(r.claim_text);
-    cur.latestAt = Number(r.observed_at ?? 0);
+    if (pol > 0) {
+      positiveSessions.add(sid);
+      cur.posSessions.add(sid);
+      cur.posCount += 1;
+      cur.latestPositiveText = String(r.claim_text);
+      cur.latestPositiveAt = Number(r.observed_at ?? 0);
+    }
     byClaim.set(ck, cur);
   }
 
-  // Hysteresis gate (`T25`): only claims observed >= 2 times across >= 2 distinct sessions with positive net polarity enter the durable block!
+  // Hysteresis gate (`T25`): only claims observed >= 2 positive times across >= 2 distinct sessions with positive net polarity enter the durable block!
   const promotedClaims = [...byClaim.values()]
-    .filter((c) => c.count >= 2 && c.sessions.size >= 2 && c.netPolarity > 0)
-    .sort((a, b) => b.latestAt - a.latestAt)
-    .map((c) => c.latestText);
+    .filter((c) => c.posCount >= 2 && c.posSessions.size >= 2 && c.netPolarity > 0 && c.latestPositiveText.trim().length > 0)
+    .sort((a, b) => b.latestPositiveAt - a.latestPositiveAt)
+    .map((c) => c.latestPositiveText);
 
   let content = promotedClaims.join("; ");
   while (estimateTokens(content) > Math.floor(MAX_STORED_USER_MODEL_TOKENS / USER_MODEL_BLOCKS.length) && content.includes("; ")) {
     content = content.slice(0, content.lastIndexOf("; "));
   }
 
-  const confidence = promotedClaims.length > 0 ? Math.min(0.95, 0.6 + 0.1 * allSessions.size) : 0.5;
+  const confidence = promotedClaims.length > 0 ? Math.min(0.95, 0.6 + 0.1 * positiveSessions.size) : 0.5;
   const nextPinned = wasPinned && content.trim().length > 0 ? 1 : 0;
   store.run(
     "UPDATE user_model_blocks SET content = ?, pinned = ?, confidence = ?, observation_count = ?, session_count = ?, updated_at = ? WHERE block_key = ?",
-    [content, nextPinned, confidence, obsRows.length, allSessions.size, now, blockKey],
+    [content, nextPinned, confidence, obsRows.length, positiveSessions.size, now, blockKey],
   );
   store.recordSyncLog("user_model_block", blockKey, "upsert", now);
   return {
     promoted: promotedClaims.length > 0,
-    sessionCount: allSessions.size,
+    sessionCount: positiveSessions.size,
     observationCount: obsRows.length,
   };
 }

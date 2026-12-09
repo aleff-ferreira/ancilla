@@ -72,6 +72,8 @@ export function createRunState(input: ResearchInput, config: ResearchConfig, now
     abortReason: null,
     usage: { ...ZERO_USAGE },
     startedAt: iso(nowMs),
+    pausedMs: 0,
+    lastActiveAt: iso(nowMs),
     researchDeadlineAt: iso(nowMs + config.windowMaxMinutes * 60_000),
     nextAgentId: 1,
     eventSeq: 0,
@@ -135,6 +137,7 @@ function restoreState(saved: ResearchRunState): ResearchRunState {
   const state: ResearchRunState = JSON.parse(JSON.stringify(saved));
   state.eventSeq = typeof state.eventSeq === "number" ? state.eventSeq : 0;
   state.resumes = (typeof state.resumes === "number" && Number.isFinite(state.resumes) ? state.resumes : 0) + 1;
+  state.pausedMs = typeof state.pausedMs === "number" && Number.isFinite(state.pausedMs) && state.pausedMs >= 0 ? state.pausedMs : 0;
   state.usage = state.usage ?? { ...ZERO_USAGE };
   state.notes = state.notes ?? [];
   state.registry = state.registry ?? [];
@@ -264,7 +267,7 @@ async function write(ctx: RunContext, salvage: boolean): Promise<WriteResult> {
           reportChars: finalized.report.length,
           attempt,
         });
-        return { ok: true, report: finalized.report, citable: registry.length };
+        return { ok: true, report: finalized.report, citable: finalized.cited.length };
       }
       reason = `after citation cleanup: ${reason}`;
     }
@@ -380,6 +383,22 @@ export async function runResearch(
     return { status: "failed", report: null, state: resumeFrom, failure };
   }
   const state = resumeFrom ? restoreState(resumeFrom) : createRunState(input, config, deps.now());
+  if (resumeFrom) {
+    const anchor =
+      resumeFrom.lastActiveAt ??
+      resumeFrom.rounds.at(-1)?.endedAt ??
+      resumeFrom.rounds.at(-1)?.startedAt ??
+      resumeFrom.startedAt;
+    const anchorMs = Date.parse(anchor);
+    if (Number.isFinite(anchorMs)) {
+      state.pausedMs = (state.pausedMs ?? 0) + Math.max(0, deps.now() - anchorMs);
+    }
+    state.lastActiveAt = iso(deps.now());
+    const startedMs = Date.parse(state.startedAt);
+    if (Number.isFinite(startedMs)) {
+      state.researchDeadlineAt = iso(startedMs + (state.pausedMs ?? 0) + state.config.windowMaxMinutes * 60_000);
+    }
+  }
   const ctx = new RunContext(state, deps, input, signal);
   try {
     if (resumeFrom) {

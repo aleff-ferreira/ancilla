@@ -28,6 +28,7 @@ export function museExecArgs(prompt: string, modelId: string | null): string[] {
     "--max-model-steps",
     "1",
     ...(modelId ? ["--model", modelId] : []),
+    "--",
     prompt,
   ];
 }
@@ -89,12 +90,19 @@ function usageOf(value: unknown): TokenUsage | null {
   const inner = recordOf(record["usage"]) ?? record;
   const inputTokens = numberOf(inner["inputTokens"]) ?? numberOf(record["promptTokens"]) ?? numberOf(inner["input_tokens"]) ?? numberOf(inner["prompt_tokens"]);
   const outputTokens = numberOf(inner["outputTokens"]) ?? numberOf(inner["output_tokens"]) ?? numberOf(inner["completion_tokens"]);
-  if (inputTokens === null && outputTokens === null) {
+  const cached = numberOf(inner["cachedTokens"]) ?? numberOf(inner["cacheReadTokens"]) ?? numberOf(inner["cached_tokens"]) ?? 0;
+  const explicitTotal = numberOf(record["totalTokens"]) ?? numberOf(inner["totalTokens"]) ?? numberOf(inner["total_tokens"]);
+  const resolvedOutput =
+    outputTokens !== null
+      ? outputTokens
+      : explicitTotal !== null && inputTokens !== null
+        ? Math.max(0, explicitTotal - inputTokens)
+        : null;
+  if (inputTokens === null && resolvedOutput === null) {
     return null;
   }
-  const cached = numberOf(inner["cachedTokens"]) ?? numberOf(inner["cacheReadTokens"]) ?? numberOf(inner["cached_tokens"]) ?? 0;
-  const total = numberOf(record["totalTokens"]) ?? numberOf(inner["totalTokens"]) ?? numberOf(inner["total_tokens"]) ?? (inputTokens ?? 0) + (outputTokens ?? 0);
-  return { inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0, cachedInputTokens: cached, totalTokens: total };
+  const total = explicitTotal ?? (inputTokens ?? 0) + (resolvedOutput ?? 0);
+  return { inputTokens: inputTokens ?? 0, outputTokens: resolvedOutput ?? 0, cachedInputTokens: cached, totalTokens: total };
 }
 
 export interface ParsedExecOutput {

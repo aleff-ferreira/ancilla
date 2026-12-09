@@ -5,7 +5,14 @@
  * user can be told why a statement was not saved. It never returns the value itself.
  */
 
-const NOT_A_PASSWORD = new Set(["required", "stored", "set", "enabled", "disabled", "empty", "hashed", "salted", "encrypted", "rotated", "managed", "optional", "none", "unset", "missing", "expired", "valid", "invalid", "the", "a", "an", "in", "on", "not", "never", "always", "must", "should", "will", "is", "are", "to", "for", "of", "and", "or", "kept", "saved", "shared", "safe", "secret", "private", "long", "short", "strong", "weak"]);
+const NOT_A_PASSWORD = new Set([
+  "required", "stored", "set", "enabled", "disabled", "empty", "hashed", "salted", "encrypted", "rotated", "managed",
+  "optional", "none", "unset", "missing", "expired", "valid", "invalid", "the", "a", "an", "in", "on", "not", "never",
+  "always", "must", "should", "will", "is", "are", "to", "for", "of", "and", "or", "kept", "saved", "shared", "safe",
+  "secret", "private", "long", "short", "strong", "weak", "ok", "good", "fine", "bad", "wrong", "correct", "unknown",
+  "forgotten", "changed", "reset", "blank", "null", "nil", "true", "false", "public", "local", "ignored", "checked",
+  "revoked", "needed", "used", "passed", "sent", "out", "at", "from", "by", "with", "into", "under",
+]);
 
 interface Shape {
   kind: string;
@@ -29,11 +36,12 @@ const SHAPES: Shape[] = [
 ];
 
 /** "the password is hunter2", "password: hunter2", "senha = hunter2". */
-const PASSWORD_SAID = /\b(?:password|passwd|pwd|passphrase|senha)\b\s*(?:is|was|=|:|->)\s*["'`]?([^\s"'`,;]{4,})/i;
+const PASSWORD_SAID = /(?:^|[^A-Za-z0-9])(?:[a-z0-9]+_)?(?:password|passwd|pwd|passphrase|senha)(?![A-Za-z0-9])\s*(?:is|was|are|=|:|->)\s*["'`]?([^\s"'`,;]{3,})/i;
 /** "my password hunter2": no verb, so only a value that looks like a password counts. */
 const PASSWORD_BARE = /\b(?:password|passwd|pwd|passphrase|senha)\b\s+["'`]?([^\s"'`,;]{6,})/i;
 const PIN_SAID = /\b(?:pin|pin code)\b\s*(?:is|=|:)\s*(\d{4,8})\b/i;
-const KEY_WORDS = /\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?key|private[ _-]?key|ssh[ _-]?key|auth(?:orization)?[ _-]?token|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|secret|token|credentials?)\b\s*(?:is|was|=|:|->)\s*["'`]?([^\s"'`,;]{8,})/i;
+const KEY_WORDS = /(?:^|[^A-Za-z0-9])(?:api[ _-]?key|secret[ _-]?key|access[ _-]?key|private[ _-]?key|ssh[ _-]?key|auth(?:orization)?[ _-]?token|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|[a-z0-9]+_(?:token|secret|key)|secret|token|credentials?)(?![A-Za-z0-9])\s*(?:is|was|are|=|:|->)\s*["'`]?([^\s"'`,;]{3,})/i;
+const EXPLICIT_KEY_LABEL = /(?:api[ _-]?key|secret[ _-]?key|access[ _-]?key|private[ _-]?key|ssh[ _-]?key|auth(?:orization)?[ _-]?token|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|[a-z0-9]+_(?:token|secret|key))/i;
 
 function entropy(value: string): number {
   const counts = new Map<string, number>();
@@ -84,8 +92,8 @@ export function looksSecret(text: string): string | null {
   const said = PASSWORD_SAID.exec(text);
   if (said) {
     const value = (said[1] ?? "").replace(/[.!?]+$/, "");
-    // "the password is required" is a sentence about passwords; "the password is hunter2" is a password.
-    if (value.length >= 4 && !NOT_A_PASSWORD.has(value.toLowerCase()) && (/[0-9]|[^A-Za-z]/.test(value) || value.length >= 8)) return "password";
+    // "the password is required" is a sentence about passwords; "the password is hunter2" or "abc" is a password.
+    if (value.length >= 3 && !NOT_A_PASSWORD.has(value.toLowerCase())) return "password";
   }
   const bare = PASSWORD_BARE.exec(text);
   if (bare) {
@@ -94,7 +102,16 @@ export function looksSecret(text: string): string | null {
   }
   if (PIN_SAID.test(text)) return "pin";
   const key = KEY_WORDS.exec(text);
-  if (key && looksLikeKeyValue((key[1] ?? "").replace(/[.!?]+$/, ""))) return "secret key";
+  if (key) {
+    const value = (key[1] ?? "").replace(/[.!?]+$/, "");
+    if (
+      value.length >= 3 &&
+      !NOT_A_PASSWORD.has(value.toLowerCase()) &&
+      (looksLikeKeyValue(value) || /[0-9_\-+/=]/.test(value) || value.length >= 6 || EXPLICIT_KEY_LABEL.test(key[0]))
+    ) {
+      return "secret key";
+    }
+  }
 
   for (const m of text.matchAll(/\b(?:\d[ -]?){13,19}\b/g)) {
     const digits = m[0].replace(/[ -]/g, "");
@@ -177,12 +194,12 @@ export function redactSecrets(input: string): { text: string; redacted: string[]
   replaceAndNote(/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g, "bearer token", "Bearer [REDACTED]");
   replaceAndNote(/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+):[^\s@/]{3,}@([^\s/]+)/gi, "connection string", "$1:[REDACTED]@$2");
   text = text.replace(
-    /\b(password|passwd|pwd|passphrase|senha|api[ _-]?key|secret[ _-]?key|access[ _-]?token|client[ _-]?secret)\b(\s*(?:is|was|=|:|->)\s*["'`]?)([^\s"'`,;]{4,})/gi,
-    (whole, kw: string, sep: string, val: string) => {
+    /(^|[^A-Za-z0-9])([a-z0-9]+_(?:password|passwd|pwd|passphrase|token|secret|key)|password|passwd|pwd|passphrase|senha|api[ _-]?key|secret[ _-]?key|access[ _-]?token|auth[ _-]?token|refresh[ _-]?token|client[ _-]?secret)(?![A-Za-z0-9])(\s*(?:is|was|are|=|:|->)\s*["'`]?)([^\s"'`,;]{3,})/gi,
+    (whole, pre: string, kw: string, sep: string, val: string) => {
       const cleanVal = val.replace(/[.!?]+$/, "");
       if (NOT_A_PASSWORD.has(cleanVal.toLowerCase())) return whole;
       redacted.push("credential");
-      return `${kw}${sep}[REDACTED]`;
+      return `${pre}${kw}${sep}[REDACTED]`;
     },
   );
   return { text, redacted: [...new Set(redacted)] };

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { isStoreBusy } from "@ancilla/daemon";
+import { hasFindings, isStoreBusy } from "@ancilla/daemon";
 import type {
   AncillaStore,
   CheckpointOptions,
@@ -144,6 +144,8 @@ interface Job {
   lastSeq: number;
   /** Set when the engine has returned: from then on its outcome, not an abort, decides how the run ends. */
   engineDone: boolean;
+  /** Set synchronously once a terminal status has been written to SQLite for this run. */
+  outcomePersisted: boolean;
   /**
    * Set, synchronously, when a shutdown reaches an engine that is still going. From then on nothing the engine does
    * is stored (its checkpoints and events are dropped): its own way of winding down closes the round, records
@@ -528,6 +530,7 @@ export class ResearchJobManager {
       });
       if (job) {
         job.lastSeq = seq;
+        job.outcomePersisted = true;
       }
       return updated;
     });
@@ -553,6 +556,7 @@ export class ResearchJobManager {
       timer: null,
       lastSeq: this.options.store.lastResearchEventSeq(record.id),
       engineDone: false,
+      outcomePersisted: false,
       frozen: false,
       latestState: null,
       checkpointsAsked: 0,
@@ -589,8 +593,15 @@ export class ResearchJobManager {
     try {
       const tail = this.options.store.listResearchEvents(record.id, Math.max(0, lastSeq - 20), 20);
       const lastInterrupted = [...tail].reverse().find((ev) => ev.type === "run_interrupted");
+      const aliveUntil = typeof lastInterrupted?.payload["aliveUntil"] === "string" ? lastInterrupted.payload["aliveUntil"] : null;
+      if (aliveUntil && Number.isFinite(Date.parse(aliveUntil))) {
+        const prevMs = resumeFrom.lastActiveAt ? Date.parse(resumeFrom.lastActiveAt) : Number.NEGATIVE_INFINITY;
+        if (!Number.isFinite(prevMs) || Date.parse(aliveUntil) > prevMs) {
+          resumeFrom.lastActiveAt = aliveUntil;
+        }
+      }
       const stopReq = lastInterrupted?.payload["stopRequested"] as { writeReport?: boolean } | undefined;
-      if (stopReq?.writeReport === true && !resumeFrom.loopExit && resumeFrom.notes.length > 0) {
+      if (stopReq?.writeReport === true && !resumeFrom.loopExit && hasFindings(resumeFrom)) {
         resumeFrom.loopExit = { salvage: true, reason: "cancelled; report written from the findings collected so far" };
         resumeFrom.phase = "writing";
       }
@@ -617,6 +628,7 @@ export class ResearchJobManager {
       timer: null,
       lastSeq,
       engineDone: false,
+      outcomePersisted: false,
       frozen: false,
       latestState: resumeFrom,
       checkpointsAsked: 0,
@@ -705,7 +717,7 @@ export class ResearchJobManager {
         continue;
       }
       this.options.log?.(`research: run ${job.runId} did not finish within ${timeoutMs} ms of shutdown.`);
-      if (!job.engineDone) {
+      if (!job.outcomePersisted) {
         try {
           this.interruptRow(job.runId, "The server shut down while the run was in flight.", job);
         } catch (error) {
@@ -971,6 +983,7 @@ export class ResearchJobManager {
           refusedOutcome = true;
           await this.interruptJob(job, `The run's outcome could not be saved (${refused.message}).`);
         } else {
+          job.outcomePersisted = true;
           stored = true;
         }
       } else {
@@ -986,6 +999,7 @@ export class ResearchJobManager {
           status = "interrupted";
           await this.interruptJob(job, `How the run ended could not be saved (${refused.message}).`);
         } else {
+          job.outcomePersisted = true;
           // The engine emits its own terminal event; when it threw instead, the log still gets one.
           this.onEvent(job, {
             type: status === "cancelled" ? "run_cancelled" : "run_failed",

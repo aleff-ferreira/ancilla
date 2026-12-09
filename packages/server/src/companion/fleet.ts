@@ -64,7 +64,15 @@ export interface FleetHardwareSummary {
   gpus: FleetGpuInfo[];
 }
 
-export type FleetModelServerKind = "ancilla-mesh" | "unsloth" | "media" | "ollama" | "lmstudio" | "vllm" | "openai";
+export type FleetModelServerKind =
+  | "ancilla-local"
+  | "ancilla-mesh"
+  | "unsloth"
+  | "media"
+  | "ollama"
+  | "lmstudio"
+  | "vllm"
+  | "openai";
 
 export interface FleetModelDetails {
   displayName?: string;
@@ -347,17 +355,6 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         defaultReasoningEffort: null,
         modelFamily: "qwen",
       };
-    case "medgemma":
-    case "unsloth/medgemma-2-26b-a4b-it-gguf":
-    case "google/medgemma-2-26b-a4b-it":
-      return {
-        contextLength: 262144,
-        supportsTools: true,
-        isConversational: true,
-        supportedReasoningEfforts: ["none", "low", "medium", "high", "max"],
-        defaultReasoningEffort: null,
-        modelFamily: "gemma",
-      };
     case "qwen4":
     case "unsloth/qwen4-35b-a3b-gguf":
       return {
@@ -368,6 +365,17 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         defaultReasoningEffort: null,
         modelFamily: "qwen",
       };
+    case "medgemma":
+    case "unsloth/medgemma-2-26b-a4b-it-gguf":
+    case "google/medgemma-2-26b-a4b-it":
+      return {
+        contextLength: 262144,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["none", "low", "medium", "high", "max"],
+        defaultReasoningEffort: null,
+        modelFamily: "gemma4",
+      };
     default:
       return null;
   }
@@ -376,7 +384,6 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
 function formatContextLabel(tokens: number): string {
   return tokens >= 1_048_576 ? `${Math.round(tokens / 1_048_576)}M ctx` : `${Math.round(tokens / 1024)}K ctx`;
 }
-
 function inferKnownLocalModelProfile(rawId: string, aliasFor?: string): KnownLocalModelProfile | null {
   const direct = matchKnownLocalProfileKey(normalizeModelProfileKey(rawId));
   if (direct) return direct;
@@ -759,6 +766,7 @@ export async function discoverLocalModelServers(opts: {
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
+  localRuntimeServer?: FleetModelServer | null;
 } = {}): Promise<FleetModelServer[]> {
   const probe = opts.probe ?? defaultHttpProbe;
   const timeoutMs = Math.min(opts.timeoutMs ?? 600, 1200);
@@ -805,7 +813,11 @@ export async function discoverLocalModelServers(opts: {
     }),
   ]);
 
-  return checks.filter((server): server is FleetModelServer => server !== null);
+  const discovered = checks.filter((server): server is FleetModelServer => server !== null);
+  if (opts.localRuntimeServer && opts.localRuntimeServer.reachable && opts.localRuntimeServer.models.length > 0) {
+    return [opts.localRuntimeServer, ...discovered];
+  }
+  return discovered;
 }
 
 interface RawTailscaleNode {
@@ -1027,6 +1039,7 @@ export async function discoverTailnetFleet(opts: {
   timeoutMs?: number;
   remoteTimeoutMs?: number;
   preloadedServers?: FleetModelServer[];
+  localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetSnapshot> {
   const exec = opts.exec ?? defaultExec;
@@ -1039,7 +1052,12 @@ export async function discoverTailnetFleet(opts: {
     collectLocalHardware(exec),
     opts.preloadedServers
       ? Promise.resolve(opts.preloadedServers)
-      : discoverLocalModelServers({ probe, timeoutMs, backendApiKeys: opts.backendApiKeys }),
+      : discoverLocalModelServers({
+          probe,
+          timeoutMs,
+          backendApiKeys: opts.backendApiKeys,
+          localRuntimeServer: opts.localRuntimeServer,
+        }),
     bin
       ? exec(bin, ["status", "--json"], { timeout: 3000, windowsHide: true }).catch(() => null)
       : Promise.resolve(null),
@@ -1205,12 +1223,14 @@ export async function discoverProvidersSnapshot(opts: {
   exec?: FleetExecFn;
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
+  localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<LocalProviderDiscoverySnapshot> {
   const localServers = await discoverLocalModelServers({
     probe: opts.probe,
     timeoutMs: opts.timeoutMs,
     backendApiKeys: opts.backendApiKeys,
+    localRuntimeServer: opts.localRuntimeServer,
   });
   const fleet = await discoverTailnetFleet({ ...opts, preloadedServers: localServers });
   const tailnetMachines = fleet.machines.filter((m) => !m.isSelf && m.online && m.modelServers.length > 0);

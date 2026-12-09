@@ -291,6 +291,10 @@ export interface ResearchRunState {
   abortReason: string | null;
   usage: TokenUsage;
   startedAt: string;
+  /** Accumulated offline/interrupted downtime excluded from `elapsedMinutes()` and deadlines. */
+  pausedMs?: number;
+  /** Last active timestamp (`checkpoint` / start / resume) used to compute offline downtime on resume. */
+  lastActiveAt?: string;
   /** Research routes to writing once this instant plus one minute has passed (upstream's rule). */
   researchDeadlineAt: string;
   nextAgentId: number;

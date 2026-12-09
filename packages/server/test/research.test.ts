@@ -45,6 +45,8 @@ import {
   runView,
   uuidv7,
   workerApprovalAllowed,
+  BRIEF_JSON_SCHEMA,
+  SUPERVISOR_JSON_SCHEMA,
   type ResearchEngine,
   type WorkerClock,
   type WorkerUpdate,
@@ -512,7 +514,8 @@ describe("MuseExecModelClient", () => {
     await client(exec, { models: { supervisor: null, worker: null, writer: null } }).complete(request("draft"));
     assert.deepEqual(calls[3]?.args.slice(8, 10), ["--model", "m-thread"], "the thread's model stands in");
     await client(exec, { models: { supervisor: null, worker: null, writer: null }, fallbackModelId: null }).complete(request("draft"));
-    assert.equal(calls[4]?.args.length, 9, "no --model when nobody named one");
+    assert.equal(calls[4]?.args.length, 10, "no --model when nobody named one, with -- before prompt");
+    assert.equal(calls[4]?.args[8], "--");
   });
 
   it("uses the deltas when the terminal record is missing and reports no usage when none was printed", async () => {
@@ -1554,5 +1557,136 @@ describe("ResearchJobManager stops and bookkeeping", () => {
     const manager = new ResearchJobManager({ store, engine: completingEngine, createModelClient: () => ({ complete: async () => ({ text: "", usage: null, modelId: null }) }), createWorkerRunner: () => ({ run: async () => ({ status: "failed", findings: "", saved: [], observed: [], usage: null, error: "unused" }) }), broadcast: () => undefined, writeReport: async () => null });
     assert.equal(manager.markInterrupted(broken, "Stale.")?.status, "interrupted", "a stale row with an unusable state is still marked");
     assert.equal(store.listResearchEvents(run.id)[0]?.phase, null);
+  });
+});
+
+describe("research hardening: tool allowlists, SSRF approval guard, outputTokens fallback, directEndpoint control turns", () => {
+  it("restricts workerApprovalAllowed to exact search/fetch allowlists, GET/HEAD, and public URLs", () => {
+    assert.equal(workerApprovalAllowed("command", "web_search"), false);
+    assert.equal(workerApprovalAllowed("tool", "search_codebase"), false);
+    assert.equal(workerApprovalAllowed("tool", "http_post_internal"), false);
+    assert.equal(workerApprovalAllowed("tool", "web_search"), true);
+    assert.equal(workerApprovalAllowed("tool", "web_fetch", { url: "https://example.org/page", method: "GET" }), true);
+    assert.equal(workerApprovalAllowed("network", null, { url: "https://example.org/page", method: "HEAD" }), true);
+    assert.equal(workerApprovalAllowed("tool", "web_fetch", { url: "https://example.org/page", method: "POST" }), false);
+    assert.equal(workerApprovalAllowed("tool", "web_fetch", { url: "http://127.0.0.1:8080/admin" }), false);
+    assert.equal(workerApprovalAllowed("tool", "web_fetch", { url: "http://169.254.169.254/latest/meta-data" }), false);
+    assert.equal(workerApprovalAllowed("tool", "web_fetch", { url: "http://metadata.internal/token" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { host: "::1" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { host: "fe80::1" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { host: "fe80::1%eth0" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { host: "::ffff:7f00:1" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { url: "http://[::169.254.169.254]/latest" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { url: "http://[::127.0.0.1]/" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { url: "http://[64:ff9b::169.254.169.254]/" }), false);
+    assert.equal(workerApprovalAllowed("network", "web_fetch", { host: "2001:4860:4860::8888" }), true);
+  });
+
+  it("derives outputTokens fallback from total - input when parseExecOutput receives no explicit output field", () => {
+    const stdout = JSON.stringify({
+      payload_type: "run.terminal.completed",
+      payload: {
+        terminal: "completed",
+        text: "Done",
+        usage: { input_tokens: 120, total_tokens: 200 },
+      },
+    });
+    const parsed = parseExecOutput(stdout);
+    assert.equal(parsed.usage?.inputTokens, 120);
+    assert.equal(parsed.usage?.outputTokens, 80);
+    assert.equal(parsed.usage?.totalTokens, 200);
+  });
+
+  it("passes reasoningEffort='none' on control turns and uses directEndpoint with GBNF schema + enable_thinking=false for brief/supervisor", async () => {
+    const directRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const connection = new FakeConnection();
+    const manager = new SessionManager(connection);
+    const listeners = new Map<string, Set<(method: string, params: Record<string, unknown>) => void>>();
+    connection.onNotification(({ method, params }) => {
+      const rec = (params ?? {}) as Record<string, unknown>;
+      const sessionId = rec["sessionId"] as string | undefined;
+      if (!sessionId) return;
+      for (const h of listeners.get(sessionId) ?? []) h(method, rec);
+    });
+    let seq = 0;
+    connection.replies.set("session/start", () => ({ session: { sessionId: `ctl-d-${++seq}` } }));
+    answering(connection, "# Draft report");
+
+    const client = new MuseSessionModelClient({
+      host: {
+        startControlSession: async (modelId) => {
+          const session = await manager.startSession({ workspaceRoot: "/work/p", ...(modelId ? { modelId } : {}) });
+          return { sessionId: session.sessionId, manager };
+        },
+        subscribe: (sessionId, handler) => {
+          const set = listeners.get(sessionId) ?? new Set();
+          listeners.set(sessionId, set);
+          set.add(handler);
+          return () => {
+            set.delete(handler);
+          };
+        },
+      },
+      models: { supervisor: "m-sup", worker: "m-work", writer: "m-write" },
+      fallbackModelId: "m-sup",
+      directEndpoint: {
+        baseUrl: "http://127.0.0.1:8790/v1",
+        local: true,
+        fetchImpl: async (url, init) => {
+          const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          directRequests.push({ url: String(url), body: parsedBody });
+          const text = JSON.stringify(
+            directRequests.length === 1
+              ? { research_brief: "Brief", input_language: "English", target_language: "English" }
+              : { reflection: "ok", verdict: "RESEARCH_COMPLETE", delegations: [] },
+          );
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: text } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+    });
+
+    const ac = new AbortController();
+    const brief = await client.complete(modelRequest("brief", "scope", ac.signal));
+    const sup = await client.complete(modelRequest("supervisor", "decide", ac.signal));
+    const writer = await client.complete(modelRequest("writer", "write", ac.signal));
+
+    assert.equal(directRequests.length, 3, "directEndpoint serves brief/supervisor with schema and writer without");
+    assert.deepEqual((directRequests[0]?.body["response_format"] as { json_schema: { schema: unknown } })?.json_schema?.schema, BRIEF_JSON_SCHEMA);
+    assert.deepEqual((directRequests[1]?.body["response_format"] as { json_schema: { schema: unknown } })?.json_schema?.schema, SUPERVISOR_JSON_SCHEMA);
+    assert.equal("response_format" in (directRequests[2]?.body ?? {}), false);
+    assert.deepEqual(directRequests[0]?.body["chat_template_kwargs"], { enable_thinking: false });
+    assert.match(brief.text, /research_brief/);
+    assert.match(sup.text, /RESEARCH_COMPLETE/);
+
+    // Control-session path (without directEndpoint) passes reasoningEffort: "none"
+    const sessionClient = new MuseSessionModelClient({
+      host: {
+        startControlSession: async (modelId) => {
+          const session = await manager.startSession({ workspaceRoot: "/work/p", ...(modelId ? { modelId } : {}) });
+          return { sessionId: session.sessionId, manager };
+        },
+        subscribe: (sessionId, handler) => {
+          const set = listeners.get(sessionId) ?? new Set();
+          listeners.set(sessionId, set);
+          set.add(handler);
+          return () => {
+            set.delete(handler);
+          };
+        },
+      },
+      models: { supervisor: "m-sup", worker: "m-work", writer: "m-write" },
+      fallbackModelId: "m-sup",
+    });
+    const sessionWriter = await sessionClient.complete(modelRequest("writer", "write", ac.signal));
+    const turns = connection.of("turn/start");
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0]?.params?.["reasoningEffort"], "none");
+    assert.equal(sessionWriter.text, "# Draft report");
   });
 });

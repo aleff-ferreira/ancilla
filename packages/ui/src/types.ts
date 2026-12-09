@@ -36,6 +36,7 @@ export interface ProviderCapabilities {
   supportsOutputPaging: boolean;
   supportsImageAttachments: boolean;
   supportsNativeWebSearch: boolean;
+  supportsBackgroundTasks?: boolean;
   quotaSupport: ProviderQuotaSupport;
 }
 
@@ -475,6 +476,16 @@ export interface Goal {
   nextWork?: string;
 }
 
+export interface CompactResult {
+  ok?: boolean;
+  outcome?: "compacted" | "noop" | "failed";
+  status?: string;
+  noop: boolean;
+  reason: string | null;
+  tokensBefore?: number;
+  tokensAfter?: number;
+}
+
 export interface ModelOption {
   modelId: string;
   displayLabel: string;
@@ -482,6 +493,7 @@ export interface ModelOption {
   isDefault: boolean;
   isActive: boolean;
   contextLimit: number | null;
+  contextWindowTokens?: number | null;
   outputLimit: number | null;
   cost: {
     input: number;
@@ -491,6 +503,11 @@ export interface ModelOption {
   } | null;
   contributor: boolean;
   efforts?: ReasoningEffort[] | null;
+  defaultReasoningEffort?: ReasoningEffort | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  modelFamily?: string;
+  supportsReasoning?: boolean;
 }
 
 export interface ModelCatalogInfo {
@@ -877,6 +894,7 @@ export interface TranscriptLoad {
   attachments?: AttachmentView[];
   shellRuns?: ShellRun[];
   researchRuns?: ResearchRunView[];
+  orchestratorRuns?: OrchestratorRunView[];
   pending: { approvals: ApprovalRequest[]; userInputs: UserInputRequest[] };
   readOnly: boolean;
   readOnlyReason: string | null;
@@ -1606,6 +1624,8 @@ export interface DesktopEventView {
 export interface ServerHelloEvent {
   type: "hello";
   version: string;
+  instanceId?: string;
+  replayGap?: boolean;
 }
 
 export interface ServerMspEvent {
@@ -1636,6 +1656,313 @@ export interface ServerResearchRunEvent {
   type: "research-run";
   sessionId: string;
   run: ResearchRunView;
+}
+
+export type OrchestratorExecutorMode = "workspace-write" | "read-only" | "pure-inference" | "visual";
+export type OrchestratorStrategy = "adaptive" | "parallel-consensus" | "pipeline-verify" | "fast-delegate";
+export type OrchestratorVerificationPolicy = "auto" | "strict" | "off";
+export type OrchestratorWorkspaceAccess = "read-only" | "workspace-write" | "full";
+export type OrchestratorLocality = "local" | "cloud" | "tailnet";
+
+export interface OrchestratorAgentProfileView {
+  family: string;
+  tier: "frontier" | "balanced" | "fast" | "specialist" | "visual";
+  domains: string[];
+  contextWindowTokens: number | null;
+  supportsTools: boolean;
+  isConversational: boolean;
+  supportsReasoning: boolean;
+  supportedReasoningEfforts: ReasoningEffort[];
+  defaultReasoningEffort: ReasoningEffort | null;
+  hasVision: boolean;
+  visualCapabilities: ("image-generation" | "image-editing" | "image-upscaling")[];
+  canOrchestrate: boolean;
+  orchestratorWarning: string | null;
+  estimatedVramMiB: number | null;
+  residentGpus: number[];
+  isLocalWeight: boolean;
+  isMoe: boolean;
+  strengths: string[];
+  constraints: string[];
+  optimalPromptingStyle: string;
+  defaultRole: string;
+  defaultExecutionMode: OrchestratorExecutorMode;
+}
+
+export interface OrchestratorCatalogEntry {
+  refKey: string;
+  providerId: ProviderId;
+  providerDisplayName: string;
+  accountId: string | null;
+  accountLabel: string;
+  modelId: string;
+  canonicalId: string | null;
+  displayLabel: string;
+  description: string | null;
+  locality: OrchestratorLocality;
+  available: boolean;
+  unavailableReason: string | null;
+  isCanonicalDuplicate: boolean;
+  aliasFor: string | null;
+  profile: OrchestratorAgentProfileView;
+}
+
+export interface OrchestratorHardwareInfo {
+  gpuCount: number;
+  totalGpuVramMiB: number;
+  gpus: Array<{
+    index: number;
+    name: string;
+    memoryUsedMiB: number;
+    memoryTotalMiB: number;
+  }>;
+}
+
+export interface OrchestratorAgentSelection {
+  agentKey?: string;
+  providerId: ProviderId;
+  accountId: string | null;
+  modelId: string;
+  role?: string | null;
+  executionMode?: OrchestratorExecutorMode | null;
+  reasoningEffort?: ReasoningEffort | null;
+}
+
+export interface OrchestratorPreset {
+  id: string;
+  name: string;
+  tagline: string;
+  strategy: OrchestratorStrategy;
+  verificationPolicy: OrchestratorVerificationPolicy;
+  orchestrator: OrchestratorAgentSelection;
+  executors: OrchestratorAgentSelection[];
+  tags: string[];
+}
+
+export interface OrchestratorCatalogSnapshot {
+  models: OrchestratorCatalogEntry[];
+  presets: OrchestratorPreset[];
+  hardware: OrchestratorHardwareInfo;
+  updatedAt: number;
+}
+
+export interface OrchestratorConfigView {
+  orchestrator: OrchestratorAgentSelection;
+  executors: OrchestratorAgentSelection[];
+  strategy: OrchestratorStrategy;
+  verificationPolicy: OrchestratorVerificationPolicy;
+  workspaceAccess: OrchestratorWorkspaceAccess;
+  maxWaves: number;
+  maxParallel: number;
+  executorTimeoutMs: number;
+  orchestratorTimeoutMs: number;
+}
+
+export interface OrchestratorCompiledLeadView {
+  refKey: string;
+  providerId: ProviderId;
+  providerDisplayName: string;
+  accountId: string | null;
+  accountLabel: string;
+  modelId: string;
+  canonicalId: string | null;
+  displayLabel: string;
+  locality: OrchestratorLocality;
+  reasoningEffort: ReasoningEffort | null;
+  profile: OrchestratorAgentProfileView;
+}
+
+export interface OrchestratorCompiledExecutorView {
+  agentKey: string;
+  callsign: string;
+  refKey: string;
+  providerId: ProviderId;
+  providerDisplayName: string;
+  accountId: string | null;
+  accountLabel: string;
+  modelId: string;
+  canonicalId: string | null;
+  displayLabel: string;
+  locality: OrchestratorLocality;
+  role: string;
+  executionMode: OrchestratorExecutorMode;
+  reasoningEffort: ReasoningEffort | null;
+  profile: OrchestratorAgentProfileView;
+  gpuGroupKey: string | null;
+  canRunInParallelWithLead: boolean;
+  verifierCandidates: string[];
+}
+
+export interface OrchestratorSynergyView {
+  id: string;
+  kind: string;
+  title: string;
+  summary: string;
+  agents: string[];
+  directive: string;
+}
+
+export interface OrchestratorTeamBlueprint {
+  version: 1;
+  topologyId: string;
+  topologyName: string;
+  topologySummary: string;
+  orchestrator: OrchestratorCompiledLeadView;
+  executors: OrchestratorCompiledExecutorView[];
+  families: string[];
+  distinctFamilyCount: number;
+  synergies: OrchestratorSynergyView[];
+  warnings: string[];
+  gpuSchedule: {
+    totalGpuVramMiB: number;
+    gpuCount: number;
+    cohostGroups: Array<{
+      groupId: string;
+      canonicalModelId: string;
+      agentKeys: string[];
+      estimatedVramMiB: number;
+      canCohostWithAll: boolean;
+    }>;
+    localBatchingActive: boolean;
+    estimatedPeakLocalVramMiB: number;
+  };
+  capabilities: {
+    hasTools: boolean;
+    hasVision: boolean;
+    hasVisualGen: boolean;
+    hasDomainSpecialists: boolean;
+    hasCrossFamilyVerification: boolean;
+    maxContextTokens: number | null;
+  };
+  compiledSystemBriefing: string;
+}
+
+export type OrchestratorRunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type OrchestratorRunPhase =
+  | "initializing"
+  | "planning"
+  | "executing"
+  | "verifying"
+  | "synthesizing"
+  | "done";
+
+export type OrchestratorDispatchStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "cancelled";
+
+export interface OrchestratorCertaintyView {
+  tokenCount: number;
+  meanLogprob: number;
+  perplexity: number;
+  meanEntropyNats: number;
+  meanMargin: number;
+  lowConfidenceTokens: number;
+  lowConfidenceRatio: number;
+  shouldVerify: boolean;
+  reasons: string[];
+}
+
+export interface OrchestratorArtifactView {
+  artifactId: string;
+  wave: number;
+  dispatchId: string;
+  agentKey: string;
+  callsign: string;
+  modelId: string;
+  displayLabel: string;
+  providerId: ProviderId;
+  role: string;
+  mode: OrchestratorExecutorMode;
+  taskTitle: string;
+  summary: string;
+  content: string;
+  keyFindings: string[];
+  filesModified: string[];
+  mediaMarkdown: string[];
+  uncertainties: string[];
+  confidence: "high" | "medium" | "low" | null;
+  certainty?: OrchestratorCertaintyView | null;
+  verdict: "verified" | "issues-found" | "contradicted" | null;
+  verifiedArtifactId: string | null;
+  createdAt: string;
+}
+
+export interface OrchestratorDispatchView {
+  dispatchId: string;
+  wave: number;
+  agentKey: string;
+  callsign: string;
+  modelId: string;
+  displayLabel: string;
+  providerId: ProviderId;
+  accountId: string | null;
+  role: string;
+  mode: OrchestratorExecutorMode;
+  taskTitle: string;
+  instructions: string;
+  dependsOnArtifacts: string[];
+  verifyArtifactId: string | null;
+  expectedOutput: string | null;
+  status: OrchestratorDispatchStatus;
+  activity: string | null;
+  preview: string | null;
+  toolCalls: number;
+  startedAt: string | null;
+  endedAt: string | null;
+  durationMs: number | null;
+  usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number; totalTokens: number } | null;
+  artifactId: string | null;
+  error: string | null;
+}
+
+export interface OrchestratorWaveView {
+  wave: number;
+  kind: "dispatch" | "verify";
+  goal: string;
+  orchestratorThought: string;
+  startedAt: string;
+  endedAt: string | null;
+  dispatches: OrchestratorDispatchView[];
+}
+
+export interface OrchestratorRunView {
+  runId: string;
+  sessionId: string;
+  status: OrchestratorRunStatus;
+  phase: OrchestratorRunPhase;
+  prompt: string;
+  wave: number;
+  maxWaves: number;
+  blueprint: OrchestratorTeamBlueprint;
+  config: OrchestratorConfigView;
+  waves: OrchestratorWaveView[];
+  blackboard: OrchestratorArtifactView[];
+  synergiesTriggered: string[];
+  synthesis: string | null;
+  synthesisPath: string | null;
+  failure: string | null;
+  usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number; totalTokens: number };
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+export interface ServerOrchestratorRunEvent {
+  type: "orchestrator-run";
+  sessionId: string;
+  run: OrchestratorRunView;
 }
 
 export interface ServerPlanUsageEvent {
@@ -1671,6 +1998,7 @@ export interface ServerProvidersChangedEvent {
 export interface ServerConnectionEvent {
   type: "connection";
   state: "open" | "lost";
+  reason?: "unauthorized";
 }
 
 export type AncillaEvent =
@@ -1682,6 +2010,7 @@ export type AncillaEvent =
   | ServerSessionsChangedEvent
   | ServerShellRunEvent
   | ServerResearchRunEvent
+  | ServerOrchestratorRunEvent
   | ServerPlanUsageEvent
   | ServerProviderUsageEvent
   | ServerLoginCompletedEvent

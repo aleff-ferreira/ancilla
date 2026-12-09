@@ -9,8 +9,11 @@ import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
 import {
   clampRoundMaxTokens,
   computeHarnessBudget,
+  computeTokenCertainty,
   detectDeferredContinuation,
   estimateConversationTokens,
+  estimateHistoryTokens,
+  evaluateCertaintyGate,
   findSafeCompactionSplit,
   inferModelContextWindowTokens,
   inspectRasterImageBytes,
@@ -412,7 +415,7 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
               object: "list",
               data: [
                 { id: "qwen4-long", context_length: 131072 },
-                { id: "cellgemma", context_length: 8192 },
+                { id: "local-8k", context_length: 8192 },
               ],
             }),
             { status: 200, headers: { "content-type": "application/json" } },
@@ -521,7 +524,7 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
       const sessionId = started.session.sessionId;
 
       // Switch to 8192-window model before turn and verify immediate metadata update.
-      await host.connection.command("session/setModel", { sessionId, model: "cellgemma" });
+      await host.connection.command("session/setModel", { sessionId, model: "local-8k" });
       await host.connection.command("turn/start", {
         sessionId,
         input: [{ type: "text", text: "Evaluate big-a, big-b, big-c and summarize." }],
@@ -570,7 +573,7 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
         accountName: "calderon-workstation",
         apiKind: "openai",
         baseUrl: "http://127.0.0.1:8787/api/mesh/v1",
-        defaultModelId: "cellgemma",
+        defaultModelId: "local-8k",
         local: true,
         journal,
         resolveApiKey: () => null,
@@ -1804,5 +1807,346 @@ describe("Deferred-narration continuation, raster sniffing, and workspace image 
     assert.equal(oaiModels.models.find((m) => m.modelId === "gpt-4.1")?.contextLimit, 1_000_000);
     assert.equal(oaiModels.models.find((m) => m.modelId === "gpt-5")?.contextLimit, 400_000);
     await openaiCloudHost.close();
+  });
+});
+
+describe("Hardened local harness compaction budget, loop guard, and token certainty gating", () => {
+
+  it("enforces tiny maxTokens=256 in preparePrefixForSummarizer with images, preserves single tool-only history in non-emergency findSafeCompactionSplit, and triggers coarse ToolLoopGuard on shell flag-prefixed commands", () => {
+    // 1. Tiny maxTokens=256 with image attachments strictly stays <= 256 tokens
+    const imgPrefix: ChatMessage[] = [
+      {
+        role: "user",
+        content: `Analyze these diagrams ${"detail ".repeat(120)}`,
+        images: [{ mediaType: "image/png", base64Data: "A".repeat(4096) }],
+      },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "tc1", name: "read_file", arguments: '{"path":"a.ts"}' }],
+      },
+      { role: "tool", toolCallId: "tc1", name: "read_file", content: "line\n".repeat(400) },
+      { role: "assistant", content: `Explanation ${"word ".repeat(200)}` },
+    ];
+    const prepped = preparePrefixForSummarizer(imgPrefix, 256);
+    assert.ok(prepped.length >= 1);
+    assert.ok(estimateHistoryTokens(prepped) <= 256, `expected <= 256 tokens, got ${estimateHistoryTokens(prepped)}`);
+    assert.equal(prepped.every((m) => !("images" in m && m.images && m.images.length > 0)), true);
+
+    // 2. Single tool-only message in non-emergency findSafeCompactionSplit returns null; emergency returns split
+    const singleTool: ChatMessage[] = [{ role: "tool", toolCallId: "t1", name: "shell", content: "output" }];
+    assert.equal(findSafeCompactionSplit(singleTool, 2, false), null);
+    const emergencySplit = findSafeCompactionSplit(singleTool, 2, true);
+    assert.equal(emergencySplit?.prefix.length, 1);
+    assert.equal(emergencySplit?.tail.length, 0);
+
+    // 3. ToolLoopGuard catches shell flag-prefixed variations (git -C /dir status) on the 3rd failure
+    const guard = new ToolLoopGuard();
+    assert.equal(guard.record("shell", { command: "git -C /repo-a status" }, true), null);
+    assert.equal(guard.record("shell", { command: "git -C /repo-b status" }, true), null);
+    const warn = guard.record("shell", { command: "git -C /repo-c status" }, true);
+    assert.match(warn ?? "", /Loop warning: shell failed 3 times on the same target/);
+  });
+
+  it("evaluates mathematical token certainty & uncertainty gating cleanly without false positives", () => {
+    // Tight monotonic tail-entropy lower bound: diffuse tail (p1..p4 = 0.10..0.05, tail=0.70)
+    // must report HIGHER entropy than concentrated 4-way split (p1..p4 = 0.25..0.15, tail=0.20).
+    const concentrated = computeTokenCertainty(
+      Array.from({ length: 20 }, (_, i) => ({
+        token: `c${i}`,
+        logprob: Math.log(0.25),
+        topLogprobs: [
+          { token: "a", logprob: Math.log(0.25) },
+          { token: "b", logprob: Math.log(0.22) },
+          { token: "c", logprob: Math.log(0.18) },
+          { token: "d", logprob: Math.log(0.15) },
+        ],
+      })),
+    )!;
+    const diffuse = computeTokenCertainty(
+      Array.from({ length: 20 }, (_, i) => ({
+        token: `d${i}`,
+        logprob: Math.log(0.1),
+        topLogprobs: [
+          { token: "a", logprob: Math.log(0.1) },
+          { token: "b", logprob: Math.log(0.08) },
+          { token: "c", logprob: Math.log(0.07) },
+          { token: "d", logprob: Math.log(0.05) },
+        ],
+      })),
+    )!;
+    assert.ok(diffuse.meanEntropyNats > concentrated.meanEntropyNats, "diffuse tail must produce strictly higher entropy");
+    assert.ok(diffuse.meanEntropyNats > 2.5, `expected diffuse entropy > 2.5 nats, got ${diffuse.meanEntropyNats}`);
+
+    // 1. Null / empty / terse replies (< minTokens floor) never trigger verification.
+    assert.equal(evaluateCertaintyGate(null).shouldVerify, false);
+    assert.equal(
+      evaluateCertaintyGate({
+        tokenCount: 6,
+        meanLogprob: -2.4,
+        perplexity: 11,
+        meanEntropyNats: 2.5,
+        meanMargin: 0.1,
+        lowConfidenceTokens: 6,
+      }).shouldVerify,
+      false,
+    );
+
+    // 2. High-certainty reply passes through untouched.
+    const confident = evaluateCertaintyGate({
+      tokenCount: 32,
+      meanLogprob: -0.08,
+      perplexity: 1.08,
+      meanEntropyNats: 0.28,
+      meanMargin: 3.1,
+      lowConfidenceTokens: 0,
+    });
+    assert.equal(confident.shouldVerify, false);
+    assert.deepEqual(confident.reasons, []);
+
+    // 3. Normal moderately varied prose passes through untouched.
+    const moderate = evaluateCertaintyGate({
+      tokenCount: 40,
+      meanLogprob: -0.45,
+      perplexity: 1.57,
+      meanEntropyNats: 1.05,
+      meanMargin: 0.92,
+      lowConfidenceTokens: 4,
+    });
+    assert.equal(moderate.shouldVerify, false);
+
+    // 4. High-entropy + narrow-margin reply triggers verification with diagnostic reasons.
+    const uncertain = evaluateCertaintyGate(concentrated);
+    assert.equal(uncertain.shouldVerify, true);
+    assert.ok(uncertain.reasons.some((r) => /mean entropy/.test(r)));
+    assert.ok(uncertain.reasons.some((r) => /margin/.test(r)));
+
+    // 5. Chosen-only logprobs (no top_logprobs -> entropy=0, margin=0): confident passes, high low-conf triggers.
+    assert.equal(
+      evaluateCertaintyGate({
+        tokenCount: 24,
+        meanLogprob: -0.2,
+        perplexity: 1.22,
+        meanEntropyNats: 0,
+        meanMargin: 0,
+        lowConfidenceTokens: 1,
+      }).shouldVerify,
+      false,
+    );
+    const chosenOnlyUncertain = evaluateCertaintyGate({
+      tokenCount: 24,
+      meanLogprob: -1.8,
+      perplexity: 6.05,
+      meanEntropyNats: 0,
+      meanMargin: 0,
+      lowConfidenceTokens: 10,
+    });
+    assert.equal(chosenOnlyUncertain.shouldVerify, true);
+    assert.ok(chosenOnlyUncertain.reasons.some((r) => /low-confidence tokens/.test(r)));
+
+    // 6. Single-candidate top_logprobs (k=1) must NOT fabricate narrowMargin=true (0.00 <= 0.65).
+    const singleTopK = computeTokenCertainty(
+      Array.from({ length: 20 }, (_, i) => ({
+        token: `s${i}`,
+        logprob: Math.log(0.25),
+        topLogprobs: [{ token: `s${i}`, logprob: Math.log(0.25) }],
+      })),
+    )!;
+    assert.equal(singleTopK.hasEntropy, true);
+    assert.equal(singleTopK.hasMargin, false);
+    const singleGate = evaluateCertaintyGate(singleTopK);
+    assert.equal(singleGate.shouldVerify, false, "k=1 top_logprobs with no rank-2 candidate must not fabricate narrow margin");
+    assert.equal(singleGate.reasons.some((r) => /margin/.test(r)), false);
+
+    // 7. Duplicate token entries in top_logprobs must deduplicate instead of collapsing margin to 0.
+    const dupTopK = computeTokenCertainty(
+      Array.from({ length: 20 }, (_, i) => ({
+        token: `ok${i}`,
+        logprob: -0.05,
+        topLogprobs: [
+          { token: `ok${i}`, logprob: -0.05 },
+          { token: `ok${i}`, logprob: -0.05 },
+          { token: `alt${i}`, logprob: -3.5 },
+        ],
+      })),
+    )!;
+    assert.ok(dupTopK.meanMargin > 3.0, `expected deduplicated margin > 3.0, got ${dupTopK.meanMargin}`);
+    assert.equal(evaluateCertaintyGate(dupTopK).shouldVerify, false);
+
+    // 8. Non-finite metric fields degrade safely without returning NaN.
+    const nanGate = evaluateCertaintyGate({
+      tokenCount: 20,
+      meanLogprob: -1,
+      perplexity: 2.7,
+      meanEntropyNats: Number.NaN,
+      meanMargin: Number.NaN,
+      lowConfidenceTokens: Number.NaN,
+    });
+    assert.equal(nanGate.shouldVerify, false);
+    assert.equal(Number.isFinite(nanGate.lowConfidenceRatio), true);
+    assert.equal(nanGate.lowConfidenceRatio, 0);
+  });
+
+  it("triggers a single bounded self-verification pass in ApiAgentHost on high-entropy local replies and skips confident, effort=none, or high-pressure turns", async () => {
+    const makeTokens = (mode: "confident" | "uncertain", count = 24) =>
+      Array.from({ length: count }, (_, i) =>
+        mode === "confident"
+          ? {
+              token: `ok${i}`,
+              logprob: -0.05,
+              top_logprobs: [
+                { token: `ok${i}`, logprob: -0.05 },
+                { token: `alt${i}`, logprob: -3.4 },
+              ],
+            }
+          : {
+              token: `guess${i}`,
+              logprob: -1.9,
+              top_logprobs: [
+                { token: `guess${i}`, logprob: -1.9 },
+                { token: `alt1_${i}`, logprob: -2.05 },
+                { token: `alt2_${i}`, logprob: -2.2 },
+                { token: `alt3_${i}`, logprob: -2.4 },
+              ],
+            },
+      );
+
+    let mode: "confident" | "uncertain" = "uncertain";
+    let thoughtMode: "confident" | "uncertain" | null = null;
+    let promptTokensReport = 120;
+    let isConversational = true;
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    const fetchImpl = (async (url: unknown, init?: { body?: unknown }) => {
+      const u = String(url);
+      if (u.endsWith("/v1/models")) {
+        return new Response(
+          JSON.stringify({
+            object: "list",
+            data: [{ id: "qwen4-local", context_length: 8192, is_conversational: isConversational }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seenBodies.push(body);
+      const roundIdx = seenBodies.length;
+      const content = roundIdx === 1 ? "Initial uncertain answer." : "Verified and corrected answer.";
+      const chunks: object[] = [];
+      if (thoughtMode) {
+        chunks.push({
+          choices: [
+            {
+              index: 0,
+              delta: { reasoning_content: "Let me explore several competing hypotheses..." },
+              logprobs: { content: makeTokens(thoughtMode, 48) },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+      chunks.push(
+        {
+          choices: [
+            {
+              index: 0,
+              delta: { content },
+              logprobs: { content: makeTokens(mode, 24) },
+              finish_reason: null,
+            },
+          ],
+        },
+        {
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: promptTokensReport, completion_tokens: 24 },
+        },
+      );
+      return sseResponse(chunks);
+    }) as unknown as typeof fetch;
+
+    const host = new ApiAgentHost({
+      accountName: "local",
+      apiKind: "openai",
+      baseUrl: "http://127.0.0.1:8787/api/mesh/v1",
+      defaultModelId: "qwen4-local",
+      local: true,
+      resolveApiKey: () => null,
+      fetchImpl,
+    });
+    await host.start("test");
+    const evs: Array<{ method: string; params: Record<string, unknown> }> = [];
+    host.connection.onNotification((n) => evs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+
+    const runTurn = async (opts: {
+      effort?: "none" | "medium";
+      nextMode: "confident" | "uncertain";
+      nextThoughtMode?: "confident" | "uncertain" | null;
+      promptTokens?: number;
+      conversational?: boolean;
+    }) => {
+      seenBodies.length = 0;
+      evs.length = 0;
+      mode = opts.nextMode;
+      thoughtMode = opts.nextThoughtMode ?? null;
+      promptTokensReport = opts.promptTokens ?? 120;
+      isConversational = opts.conversational ?? true;
+      host.clearModelCache();
+      const started = (await host.connection.command("session/start", { workspaceRoot: "", modelId: "qwen4-local" })) as {
+        session: { sessionId: string };
+      };
+      const sid = started.session.sessionId;
+      if (opts.effort) {
+        await host.connection.command("session/setReasoningEffort", { sessionId: sid, reasoningEffort: opts.effort });
+      }
+      await host.connection.command("turn/start", {
+        sessionId: sid,
+        input: [{ type: "text", text: "Compute the exact constant." }],
+      });
+      await waitFor(() => evs.some((e) => e.method === "turn/completed" && e.params["sessionId"] === sid), "certainty gate turn");
+      return { sid, bodies: [...seenBodies] };
+    };
+
+    try {
+      // 1. High-entropy reply triggers EXACTLY 1 self-verification pass (2 rounds total, even though round 2 is also uncertain!)
+      //    and reuses the exact same pinned id_slot + cache_prompt: true for near-zero prefill cost.
+      const r1 = await runTurn({ nextMode: "uncertain", effort: "medium" });
+      assert.equal(r1.bodies.length, 2, "high-entropy reply must trigger exactly 1 bounded verification pass");
+      assert.equal(r1.bodies[0]?.["logprobs"], true);
+      assert.equal(r1.bodies[0]?.["top_logprobs"], 4);
+      assert.equal(r1.bodies[1]?.["id_slot"], r1.bodies[0]?.["id_slot"], "verification pass must reuse pinned KV slot");
+      assert.equal(r1.bodies[1]?.["cache_prompt"], true, "verification pass must keep prompt cache enabled");
+      const verifyMsgs = r1.bodies[1]?.["messages"] as Array<{ role: string; content: string }>;
+      assert.match(verifyMsgs[verifyMsgs.length - 1]?.content ?? "", /Self-verification check: elevated token uncertainty/);
+      assert.equal(host.getLastCertaintyGate(r1.sid)?.shouldVerify, true);
+
+      // 2. High-certainty reply passes straight through in 1 round.
+      const r2 = await runTurn({ nextMode: "confident", effort: "medium" });
+      assert.equal(r2.bodies.length, 1, "confident reply must not trigger extra verification round");
+      assert.equal(host.getLastCertaintyGate(r2.sid)?.shouldVerify, false);
+
+      // 3. effort === "none" skips self-verification even on high-entropy reply.
+      const r3 = await runTurn({ nextMode: "uncertain", effort: "none" });
+      assert.equal(r3.bodies.length, 1, "effort=none must skip uncertainty verification");
+
+      // 4. High context pressure skips self-verification (8192 window -> pruneTriggerTokens ~ 5120).
+      const r4 = await runTurn({ nextMode: "uncertain", effort: "medium", promptTokens: 6000 });
+      assert.equal(r4.bodies.length, 1, "high context pressure must skip uncertainty verification");
+
+      // 5. Non-conversational specialist model skips self-verification.
+      const r5 = await runTurn({ nextMode: "uncertain", effort: "medium", conversational: false });
+      assert.equal(r5.bodies.length, 1, "non-conversational model must skip uncertainty verification");
+
+      // 6. Exploratory high-entropy <think> tokens followed by a confident visible answer must NOT false-trigger.
+      const r6 = await runTurn({ nextThoughtMode: "uncertain", nextMode: "confident", effort: "medium" });
+      assert.equal(r6.bodies.length, 1, "uncertain <think> must not false-trigger verification on a confident final reply");
+      assert.equal(host.getLastCertaintyGate(r6.sid)?.shouldVerify, false);
+
+      // 7. Confident <think> tokens followed by an uncertain visible answer MUST still trigger verification.
+      const r7 = await runTurn({ nextThoughtMode: "confident", nextMode: "uncertain", effort: "medium" });
+      assert.equal(r7.bodies.length, 2, "confident <think> must not mask an uncertain final reply");
+      assert.equal(host.getLastCertaintyGate(r7.sid)?.shouldVerify, true);
+    } finally {
+      await host.close();
+    }
   });
 });

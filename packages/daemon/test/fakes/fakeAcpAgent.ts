@@ -5,6 +5,7 @@ export interface FakeAcpAgentOptions {
   requirePermissionForPrompt?: string;
   useConfigOptionsForModels?: boolean;
   onSetConfigOption?: (params: Record<string, unknown>) => void;
+  onPrompt?: (params: Record<string, unknown>) => void;
 }
 
 export function createFakeAcpSpawn(options: FakeAcpAgentOptions = {}): SpawnStdioFn {
@@ -129,6 +130,7 @@ export function createFakeAcpSpawn(options: FakeAcpAgentOptions = {}): SpawnStdi
           }
 
           case "session/prompt": {
+            options.onPrompt?.(params);
             const sessionId = String(params["sessionId"]);
             const blocks = Array.isArray(params["prompt"]) ? params["prompt"] : [];
             const promptText = blocks

@@ -1,4 +1,6 @@
-import { ArrowClockwiseIcon, ArrowUpIcon, ArrowsClockwiseIcon, ArrowsInIcon, BinocularsIcon, BrainIcon, CaretDownIcon, CpuIcon, FolderIcon, GitBranchIcon, LightningIcon, LockIcon, PencilSimpleLineIcon, QuestionIcon, ShieldChevronIcon, ShieldIcon, ShieldWarningIcon, SignInIcon, SquareIcon, TerminalWindowIcon, UserIcon } from "../ui/icons.js";
+import { ArrowClockwiseIcon, ArrowUpIcon, ArrowsClockwiseIcon, ArrowsInIcon, BinocularsIcon, BrainIcon, CaretDownIcon, CpuIcon, FolderIcon, GitBranchIcon, LightningIcon, LockIcon, PencilSimpleLineIcon, QuestionIcon, ShieldChevronIcon, ShieldIcon, ShieldWarningIcon, SignInIcon, SquareIcon, TerminalWindowIcon, TreeStructureIcon, UserIcon } from "../ui/icons.js";
+import { OrchestratorBar } from "../orchestrator/OrchestratorBar.js";
+import { orchestratorLive } from "../../model/orchestrator.js";
 import { forwardRef, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 import { AttachButton, AttachmentTray, readFiles, restoreFiles, toOutgoing, toPreview, type PendingFile } from "./attachments.js";
 import { CostMeter } from "./CostPanel.js";
@@ -22,6 +24,28 @@ import { PixelFlow } from "../ui/PixelFlow.js";
 import { ContextMeter } from "./ContextPanel.js";
 import { SlashMenu, slashOptionId, type SlashMenuState } from "./SlashMenu.js";
 import { SwapIcon } from "../ui/sourced.js";
+
+export function isImeComposingKeyEvent(evt: {
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+  keyCode?: number;
+  key?: string;
+}): boolean {
+  return Boolean(
+    evt.nativeEvent?.isComposing ||
+    evt.nativeEvent?.keyCode === 229 ||
+    evt.keyCode === 229 ||
+    evt.key === "Process",
+  );
+}
+
+export function shouldEscapeStopTurn(opts: {
+  key: string;
+  running: boolean;
+  sessionId: string | null;
+  menuOpen: boolean;
+}): boolean {
+  return opts.key === "Escape" && !opts.menuOpen && opts.running && Boolean(opts.sessionId);
+}
 
 const useClientLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -222,7 +246,7 @@ function ShellExecutionNotice({ targetCwd }: { targetCwd: string | null }) {
   return ( <div className="flex items-center gap-1.5 px-4 pt-2.5 text-xs text-muted">
       <TerminalWindowIcon size={13} className="shrink-0" />
       <span className="truncate">
-        Ancilla runs this{folderLabel}; the output stays here until you send it to Muse
+        Ancilla runs this{folderLabel}; the output stays here until you send it to the assistant
       </span>
     </div>
   );
@@ -265,6 +289,7 @@ function ComposerActionTrigger({
   isStopping,
   canStopTurn,
   isResearchActive,
+  isOrchestratorActive,
   isShellCommand,
   hasPendingInput,
   isDisabled,
@@ -275,6 +300,7 @@ function ComposerActionTrigger({
   isStopping: boolean;
   canStopTurn: boolean;
   isResearchActive: boolean;
+  isOrchestratorActive: boolean;
   isShellCommand: boolean;
   hasPendingInput: boolean;
   isDisabled: boolean;
@@ -283,18 +309,29 @@ function ComposerActionTrigger({
 }) {
   const actionLabel = canStopTurn
     ? "Stop the turn"
-    : isResearchActive
-      ? "Start the research"
-      : isShellCommand
-        ? "Run command"
-        : hasPendingInput
-          ? "Queue message"
-          : "Send message";
+    : isOrchestratorActive
+      ? "Launch orchestrated ensemble"
+      : isResearchActive
+        ? "Start the research"
+        : isShellCommand
+          ? "Run command"
+          : hasPendingInput
+            ? "Queue message"
+            : "Send message";
 
   const tipShortcut = canStopTurn ? "Esc" : "Enter";
-  const iconState = isExecuting || isStopping ? "busy" : canStopTurn ? "stop" : isResearchActive ? "research" : "send";
+  const iconState =
+    isExecuting || isStopping
+      ? "busy"
+      : canStopTurn
+        ? "stop"
+        : isOrchestratorActive
+          ? "orchestrate"
+          : isResearchActive
+            ? "research"
+            : "send";
 
-  return ( <Tip label={canStopTurn ? "Stop the turn" : isResearchActive ? "Start the research" : isShellCommand ? "Run command" : hasPendingInput ? "Queue message" : "Send"} shortcut={[tipShortcut]}>
+  return ( <Tip label={canStopTurn ? "Stop the turn" : isOrchestratorActive ? "Launch orchestrated ensemble" : isResearchActive ? "Start the research" : isShellCommand ? "Run command" : hasPendingInput ? "Queue message" : "Send"} shortcut={[tipShortcut]}>
       <button
         type="button"
         aria-label={actionLabel}
@@ -307,10 +344,12 @@ function ComposerActionTrigger({
           "ml-1 inline-flex size-[34px] shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color,box-shadow] duration-150 active:scale-95",
           canStopTurn
             ? "bg-inverse text-inverse-fg shadow-sm"
-            : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle",
+            : isOrchestratorActive
+              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklch,var(--cyber)_62%,transparent)] disabled:bg-active disabled:from-active disabled:to-active disabled:text-subtle"
+              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle",
         )}>
         <SwapIcon value={iconState}>
-          {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
+          {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isOrchestratorActive ? <TreeStructureIcon size={15} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
         </SwapIcon></button>
     </Tip>
   );
@@ -340,7 +379,9 @@ export function Composer(props: ComposerProps) {
   const showHaltButton = props.running && Boolean(props.sessionId) && !textNonEmpty;
   const isCommandPrefix = !props.readOnly && /^!\s*\S/.test(composerText);
   const isResearchEnabled = useApp((st) => st.researchMode);
+  const isOrchestratorEnabled = useApp((st) => st.orchestratorMode);
   const isResearchTurn = isResearchEnabled && !props.readOnly && !isCommandPrefix && !composerText.startsWith("/");
+  const isOrchestratorTurn = isOrchestratorEnabled && !props.readOnly && !isCommandPrefix && !composerText.startsWith("/");
 
   useEffect(() => {
     if (pendingHandoff) {
@@ -362,6 +403,10 @@ export function Composer(props: ComposerProps) {
     dedupeTracker.current = { payloadText, payloadFiles };
     return true;
   };
+
+  useEffect(() => {
+    dedupeTracker.current = null;
+  }, [sessionDraftKey]);
 
   const handleIncomingFiles = (incoming: Iterable<File>) => {
     if (props.readOnly) return;
@@ -392,7 +437,11 @@ export function Composer(props: ComposerProps) {
     [projectSkills?.skills, props.sessionId],
   );
 
-  const { scope: activeScope } = useModelsScope(props.sessionId, props.cwd);
+  const { scope: activeScope, providerId: activeProviderId } = useModelsScope(props.sessionId, props.cwd);
+  const activeProviderLabel = useApp((st) => {
+    if (activeProviderId === "muse") return "Muse";
+    return st.providers?.find((p) => p.id === activeProviderId)?.displayName ?? providerBadgeName(activeProviderId);
+  });
   const catalogSource = useModelSource();
   const isModelSlash = isSlashActive && /^\/models?\s/i.test(composerText);
 
@@ -443,40 +492,54 @@ export function Composer(props: ComposerProps) {
 
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
 
-    if (isResearchTurn) {
-      setComposerText("");
-      const storeSnap = controller.store.get();
-      const overrides = popoverOverrides(storeSnap.researchTyped, storeSnap.researchSettings?.config ?? null);
-      const initiated = await controller.research(outgoingText, overrides, props.sessionId);
-      if (!initiated) {
-        dedupeTracker.current = null;
-        setComposerText(outgoingText);
+    try {
+      if (isOrchestratorTurn) {
+        setComposerText("");
+        const initiated = await controller.orchestrate(outgoingText, props.sessionId);
+        if (!initiated) {
+          setComposerText(outgoingText);
+        }
+        return;
       }
-      return;
-    }
 
-    setComposerText("");
-    setStagedFiles([]);
-    const files = { attachments: outgoingAttachments.map(toOutgoing), previews: outgoingAttachments.map(toPreview) };
-    const dispatched = general
-      ? await controller.sendInGeneral(outgoingText, files)
-      : await controller.send(outgoingText, { ...files, steer: isSteering });
+      if (isResearchTurn) {
+        setComposerText("");
+        const storeSnap = controller.store.get();
+        const overrides = popoverOverrides(storeSnap.researchTyped, storeSnap.researchSettings?.config ?? null);
+        const initiated = await controller.research(outgoingText, overrides, props.sessionId);
+        if (!initiated) {
+          setComposerText(outgoingText);
+        }
+        return;
+      }
 
-    if (!dispatched) {
+      setComposerText("");
+      setStagedFiles([]);
+      const files = { attachments: outgoingAttachments.map(toOutgoing), previews: outgoingAttachments.map(toPreview) };
+      const dispatched = general
+        ? await controller.sendInGeneral(outgoingText, files)
+        : await controller.send(outgoingText, { ...files, steer: isSteering });
+
+      if (!dispatched) {
+        setComposerText(outgoingText);
+        setStagedFiles(outgoingAttachments);
+      }
+    } finally {
       dedupeTracker.current = null;
-      setComposerText(outgoingText);
-      setStagedFiles(outgoingAttachments);
     }
   };
 
   const executeImmediateCommand = async (commandString: string, isRawMode: boolean) => {
     if (props.readOnly || isStarting) return;
     if (!verifyFreshSubmission(commandString, null)) return;
-    setComposerText("");
-    const result = await controller.send(commandString, { raw: isRawMode });
-    if (!result) {
+    try {
+      setComposerText("");
+      const result = await controller.send(commandString, { raw: isRawMode });
+      if (!result) {
+        setComposerText(commandString);
+      }
+    } finally {
       dedupeTracker.current = null;
-      setComposerText(commandString);
     }
   };
 
@@ -507,7 +570,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const handleKeyEvents = (evt: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (evt.nativeEvent.isComposing) return;
+    if (isImeComposingKeyEvent(evt)) return;
     const currentMenu = computeActiveMenu(evt.currentTarget.selectionStart);
 
     if (currentMenu) {
@@ -523,6 +586,7 @@ export function Composer(props: ComposerProps) {
 
       if (evt.key === "Escape") {
         evt.preventDefault();
+        evt.stopPropagation();
         setDismissedWord(matchedCommandWord);
         return;
       }
@@ -557,14 +621,16 @@ export function Composer(props: ComposerProps) {
       evt.preventDefault();
       if (evt.repeat) return;
       void handleSendDispatch(props.running && (evt.metaKey || evt.ctrlKey));
-    } else if (evt.key === "Escape" && props.running && !textNonEmpty && props.sessionId) {
+    } else if (shouldEscapeStopTurn({ key: evt.key, running: props.running, sessionId: props.sessionId, menuOpen: false })) {
       evt.preventDefault();
-      void controller.stop(props.sessionId);
+      evt.stopPropagation();
+      void controller.stop(props.sessionId as string);
     }
   };
 
   const computedPlaceholder = (() => {
-    if (props.readOnly) return "Read-only while another Muse session has this thread open";
+    if (props.readOnly) return "Read-only while another session has this thread open";
+    if (isOrchestratorEnabled) return "Define the mission for your orchestrated ensemble… Enter launches multi-model orchestration";
     if (isResearchEnabled) return "What should the workers find out? Enter starts the research";
     if (props.running) return `Queue a follow-up, or press ${MOD}+Enter to add it to this turn`;
     if (!props.cwd) return props.sessionId ? "Reply in General" : "Ask a question or start a conversation";
@@ -578,6 +644,7 @@ export function Composer(props: ComposerProps) {
 
   return ( <div
       data-running={props.running ? "true" : undefined}
+      data-orchestrator={isOrchestratorEnabled ? "true" : undefined}
       className={cn(
         "composer-surface @container relative min-w-0 max-w-full bg-raised/95 transition-shadow duration-200 ease-out",
         props.readOnly && "opacity-75",
@@ -618,8 +685,10 @@ export function Composer(props: ComposerProps) {
       ) : null}
 
       <label htmlFor={elementId} className="sr-only">
-        Message Muse
+        Message {activeProviderLabel}
       </label>
+
+      {isOrchestratorEnabled ? <OrchestratorBar /> : null}
 
       {isCommandPrefix ? <ShellExecutionNotice targetCwd={props.cwd} /> : null}
 
@@ -658,6 +727,7 @@ export function Composer(props: ComposerProps) {
           <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
           <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
           <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
+          <OrchestratorTrigger sessionId={props.sessionId} disabled={props.readOnly} />
           <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
           <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
           <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
@@ -671,7 +741,7 @@ export function Composer(props: ComposerProps) {
             isHalting={isStoppingCurrent}
             onHalt={() => void controller.stop(props.sessionId as string)} />
 
-          {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isCommandPrefix && !composerText.startsWith("/") && (
+          {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isOrchestratorTurn && !isCommandPrefix && !composerText.startsWith("/") && (
             <button type="button" className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
               disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
               onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
@@ -681,6 +751,7 @@ export function Composer(props: ComposerProps) {
             isStopping={isStoppingCurrent}
             canStopTurn={showHaltButton}
             isResearchActive={isResearchTurn}
+            isOrchestratorActive={isOrchestratorTurn}
             isShellCommand={isCommandPrefix}
             hasPendingInput={props.running}
             isDisabled={actionButtonDisabled}
@@ -1253,7 +1324,7 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
           label={
             isModeArmed
               ? "Research mode is on: type the question and press Enter"
-              : "Research mode: type a question, and Send has Muse workers research it into a cited report"
+              : "Research mode: type a question, and Send has research workers investigate it into a cited report"
           }
           shortcut={[MOD, "Shift", "R"]}>
           {triggerSplitGroup}
@@ -1320,6 +1391,93 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
   );
 }
 
+/** Split trigger for Multi-Model Orchestrator mode (toggle arming + open Studio). */
+function OrchestratorTrigger(props: { sessionId: string | null; disabled: boolean }) {
+  const controller = useController();
+  const isModeArmed = useApp((st) => st.orchestratorMode);
+  const executorCount = useApp((st) => st.orchestratorDraft?.executors.length ?? 0);
+  const isThreadOrchestratorRunning = useApp((st) =>
+    props.sessionId ? ((st.threads[props.sessionId]?.orchestratorRuns ?? []).some(orchestratorLive)) : false,
+  );
+
+  const disabledReason = isThreadOrchestratorRunning
+    ? "An orchestrated ensemble run is already active in this thread"
+    : null;
+  const controlDisabled = props.disabled || disabledReason !== null;
+
+  const modeButtonLabel = disabledReason
+    ? `Orchestrator: ${disabledReason}`
+    : isModeArmed
+      ? "Orchestrator mode on: Send launches multi-model ensemble"
+      : "Orchestrator mode";
+
+  const triggerSplitGroup = (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border transition-[background-color,border-color,box-shadow] duration-150",
+        isModeArmed
+          ? "border-cyber/65 bg-cyber-soft shadow-[0_0_14px_-4px_color-mix(in_oklch,var(--cyber)_55%,transparent)]"
+          : "border-transparent hover:border-line/70",
+      )}
+    >
+      <button
+        type="button"
+        aria-pressed={isModeArmed}
+        aria-label={modeButtonLabel}
+        disabled={controlDisabled}
+        onClick={() => controller.setOrchestratorMode(!isModeArmed)}
+        className={cn(
+          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-l-lg px-2 text-xs font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50",
+          isModeArmed ? "text-cyber-text" : "text-muted hover:bg-hover hover:text-fg",
+        )}
+      >
+        <TreeStructureIcon size={13} className="shrink-0" />
+        <span>Orchestrate</span>
+        {isModeArmed && executorCount > 0 ? (
+          <span className="rounded-full bg-cyber/20 px-1.5 py-px font-mono text-[10px] font-semibold tabular-nums text-cyber-text">
+            1+{executorCount}
+          </span>
+        ) : null}
+      </button>
+      <button
+        type="button"
+        aria-label="Configure orchestrator ensemble"
+        disabled={controlDisabled}
+        onClick={() => controller.setOrchestratorStudioOpen(true)}
+        className={cn(
+          "inline-flex h-7 shrink-0 items-center rounded-r-lg pr-1.5 pl-0.5 transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50",
+          isModeArmed ? "text-cyber-text hover:bg-cyber/15" : "text-muted hover:bg-hover hover:text-fg",
+        )}
+      >
+        <CaretDownIcon size={11} className="shrink-0 opacity-65" />
+      </button>
+    </span>
+  );
+
+  if (disabledReason) {
+    return (
+      <Tip label={disabledReason}>
+        <span tabIndex={0} className="inline-flex rounded-lg">
+          {triggerSplitGroup}
+        </span>
+      </Tip>
+    );
+  }
+
+  return (
+    <Tip
+      label={
+        isModeArmed
+          ? "Orchestrator mode is active — Enter dispatches your Lead + Executor ensemble. Click the chevron to edit the team."
+          : "Orchestrator mode: pick any model as Lead and other models as Executors for emergent multi-model synergy"
+      }
+      shortcut={[MOD, "Shift", "G"]}
+    >
+      {triggerSplitGroup}
+    </Tip>
+  );
+}
+
 const buildReasoningLevel = (value: ReasoningEffort, label: string, description: string) => ({ value, label, description });
 
 export const LEVELS: { value: ReasoningEffort; label: string; description: string }[] = [
@@ -1360,7 +1518,9 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
   const [restingLevel, setRestingLevel] = useState<ReasoningEffort>(RESTING_EFFORT_DEFAULT);
   const currentEffort = useApp((st) => st.prefs.effort);
 
-  if (activeCapabilities && !activeCapabilities.supportsReasoningEffort) return null;
+  if ((activeCapabilities && !activeCapabilities.supportsReasoningEffort) || activeModelOption?.supportsReasoning === false) {
+    return null;
+  }
 
   const { levels, auto, shown, position } = effortView(activeModelOption, currentEffort, LEVELS, restingLevel);
   const topLimit = Math.max(levels.length - 1, 1);
@@ -1395,7 +1555,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
             </Tip>
           </div>
 
-          <div className="py-2">
+          <div className={cn("py-2", auto && "opacity-60")}>
             <Slider.Root
               min={0}
               max={topLimit}
@@ -1408,7 +1568,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
               }}
               className="relative flex h-5 w-full touch-none select-none items-center">
               <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken">
-                <Slider.Range className="absolute h-full rounded-full bg-accent" />
+                <Slider.Range className={cn("absolute h-full rounded-full", auto ? "bg-subtle" : "bg-accent")} />
               </Slider.Track>
               <Slider.Thumb
                 aria-label="Reasoning effort"
@@ -1422,8 +1582,14 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
           </div>
 
           <div className="rounded-lg bg-sunken p-2">
-            <div className="font-medium text-fg">{levels[position]?.label}</div>
-            <div className="text-2xs text-muted">{levels[position]?.description}</div>
+            <div className="font-medium text-fg">
+              {auto ? `Auto (Let ${providerName} decide)` : levels[position]?.label}
+            </div>
+            <div className="text-2xs text-muted">
+              {auto
+                ? `Lets ${providerName} pick the reasoning depth per turn. Drag the slider to choose a fixed level (or Off).`
+                : levels[position]?.description}
+            </div>
           </div>
 
           {explanationNote ? <p className="mt-1 text-xs text-subtle">{explanationNote}</p> : null}
@@ -1442,7 +1608,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
 const buildApprovalMode = (value: ApprovalMode, label: string, description: string, icon: ReactNode) => ({ value, label, description, icon });
 
 export const MODES: { value: ApprovalMode; label: string; description: string; icon: ReactNode }[] = [
-  buildApprovalMode("onRequest", "Ask first", "Muse asks before anything that needs approval.", <ShieldIcon size={14} />),
+  buildApprovalMode("onRequest", "Ask first", "Asks before anything that needs approval.", <ShieldIcon size={14} />),
   buildApprovalMode("promptUnmatched", "Ask for unlisted", "Commands your rules allow just run; anything else asks.", <ShieldChevronIcon size={14} />),
   buildApprovalMode("denyUnmatched", "Deny unlisted", "Commands your rules allow just run; anything else is refused.", <LockIcon size={14} />),
   buildApprovalMode("allowAll", "Full access", "Every tool runs without asking. Only for sandboxes.", <ShieldWarningIcon size={14} />),
@@ -1494,7 +1660,7 @@ function BypassApprovalsModal({
       open={isOpen}
       onOpenChange={onOpenChange}
       title="Answer approvals for you?"
-      description="Every approval Muse raises, in any thread, is allowed once without showing you the command first. Muse asks about the commands it could not resolve, so these are the ones nothing else has checked. This lasts until you close Ancilla.">
+      description="Every approval raised in any thread is allowed once without showing you the command first. The provider asks about commands it could not resolve, so these are the ones nothing else has checked. This lasts until you close Ancilla.">
       <div className="mt-6 flex justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>
           Keep asking

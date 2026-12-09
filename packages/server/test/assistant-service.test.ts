@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { dailyInterruptCount } from "../src/assistant/coi.js";
+import { commitCompanionTurns, pullCompanionSync, type CompanionSyncDeps } from "../src/assistant/companionSync.js";
+import { createProEvent } from "../src/assistant/innerThoughts.js";
 import { handleAssistant, isAssistantPath, type AssistantReply } from "../src/assistant/routes.js";
 import { AssistantService, hasIdentity, type AssistantEvent } from "../src/assistant/service.js";
+import { SleepWorker } from "../src/assistant/sleepWorker.js";
 import { MemoryStore } from "../src/assistant/store.js";
 
 const T0 = Date.UTC(2026, 9, 1, 12, 0, 0);
@@ -300,5 +304,207 @@ describe("the assistant's routes", () => {
     assert.ok((used.context?.tokens ?? 0) > 0);
     const log = (await call(r, "GET", "/api/assistant/activity?limit=5")).body as { activity: { action: string }[] };
     assert.ok(log.activity.length > 0);
+  });
+});
+
+describe("SleepWorker, COI, proactive interrupt events, and companion sync hardening", () => {
+  it("starts sleepWorker timer in memory-only mode and enforces stageIntervalMs idle cooldown", async () => {
+    const r = rig();
+    r.service.start();
+    try {
+      assert.equal(Boolean((r.service as unknown as { timer: unknown }).timer), true, "start() must schedule periodic timer even in memory-only mode");
+    } finally {
+      r.service.close();
+    }
+
+    let now = T0;
+    const store = MemoryStore.open(":memory:", { now: () => now });
+    store.saveProfile({ enabled: true });
+    try {
+      const worker = new SleepWorker(store, {
+        now: () => now,
+        policy: { enabled: true, idleDelayMs: 0, stageIntervalMs: 300_000, consolidateIntervalMs: 300_000 },
+      });
+      let stageRuns = 0;
+      worker.registerStage({
+        name: "counter",
+        run: () => {
+          stageRuns += 1;
+          return { changedMemory: false };
+        },
+      });
+
+      const first = await worker.runPass();
+      assert.ok(first.stagesRun.includes("counter"));
+      assert.equal(stageRuns, 1);
+
+      // 15s later without user activity -> stage cooldown holds (no spin!)
+      now += 15_000;
+      const second = await worker.runPass();
+      assert.equal(second.stagesRun.includes("counter"), false);
+      assert.equal(stageRuns, 1);
+
+      // After stageIntervalMs elapses -> stage runs again
+      now += 300_000;
+      const third = await worker.runPass();
+      assert.ok(third.stagesRun.includes("counter"));
+      assert.equal(stageRuns, 2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects NaN/non-finite token spends and corrupt COI interrupt counts", async () => {
+    const store = MemoryStore.open(":memory:", { now: () => T0 });
+    store.saveProfile({ enabled: true });
+    try {
+      store.write(() => {
+        store.run(
+          "INSERT INTO assistant_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          [`interrupts:${new Date(T0).toISOString().slice(0, 10)}`, "not-a-number"],
+        );
+      });
+      assert.equal(dailyInterruptCount(store, T0), 0);
+
+      const worker = new SleepWorker(store, { now: () => T0 });
+      worker.registerStage({
+        name: "spend_probe",
+        run: (ctx) => {
+          assert.equal(ctx.spendTokens(Number.NaN, 10), false);
+          assert.equal(ctx.spendTokens(10, Number.POSITIVE_INFINITY), false);
+          assert.equal(ctx.spendTokens(-5, 0), false);
+          assert.equal(ctx.spendTokens(25, 10), true);
+        },
+      });
+      await worker.runPass({ force: true });
+      const usage = worker.dailyUsage();
+      assert.equal(usage.inputTokens, 25);
+      assert.equal(usage.outputTokens, 10);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("processes queued ingest/scene/user_model/skill tasks and emits interrupt events with kind='interrupt' briefings", async () => {
+    const r = rig();
+    r.service.sleepWorker.enqueue("ingest", { source: "test", text: "Queued ingest test fact" });
+    r.service.sleepWorker.enqueue("user_model", {
+      blockKey: "coding_conventions",
+      sessionId: "s_q1",
+      claimKey: "prefer_strict",
+      claimText: "Uses strict mode",
+      polarity: 1,
+    });
+    r.service.sleepWorker.enqueue("scene", {});
+    r.service.sleepWorker.enqueue("skill", {
+      scope: { kind: "global", key: "" },
+      name: "Run tests",
+      triggerPattern: "run unit tests",
+      steps: [{ title: "Run tests", stepKind: "provider_turn", effect: "read", dependsOn: [] }],
+    });
+
+    // Seed high-utility upcoming pro_event + low-COI focus signal so proactive_pulse routes through "interrupt"
+    const ev = createProEvent(
+      r.store,
+      {
+        title: "Submit weekly report",
+        detail: "Due in 1 hour",
+        dueAt: T0 + 3_600_000,
+        utility: 0.95,
+      },
+      T0,
+    );
+    assert.ok(ev);
+    r.service.updateFocus({ idleSeconds: 180, isFullscreen: false, inCallOrDnd: false, appCategory: "general" });
+
+    await r.service.sleepWorker.runPass({ force: true });
+
+    const remainingQueue = r.store.all("SELECT kind, status FROM consolidation_queue") as Array<{ kind: string; status: string }>;
+    assert.equal(remainingQueue.length, 0, `expected all queued items to finish and drain cleanly, got ${JSON.stringify(remainingQueue)}`);
+    const obs = r.store.get("SELECT claim_text FROM user_model_observations WHERE session_id = 's_q1'");
+    assert.equal(obs?.claim_text, "Uses strict mode");
+    const skill = r.store.get("SELECT name FROM procedural_skills WHERE name = 'Run tests'");
+    assert.equal(skill?.name, "Run tests");
+
+    const interruptEvent = r.events.find((e) => Boolean(e.interrupt));
+    assert.ok(interruptEvent, "proactive_pulse interrupt decision must emit AssistantEvent.interrupt");
+    const briefing = r.store.get("SELECT kind, title, status FROM pulse_briefings WHERE pro_event_id = ?", [ev.id]);
+    assert.equal(briefing?.kind, "interrupt");
+    assert.equal(briefing?.status, "unread");
+  });
+
+  it("companionSync preserves pull cursor on commit, flags sessionEvents hasMore, and chunks >400 memory IDs", () => {
+    const r = rig();
+    r.store.write(() => {
+      r.store.run(
+        "INSERT INTO paired_devices (device_id, name, platform, token_hash, created_at, last_seen_at, sync_cursor) VALUES ('dev_1', 'Pixel', 'android', 'hash_1', ?, ?, 5)",
+        [T0, T0],
+      );
+    });
+    // Advance companion_seq via >400 memory updates so pullCompanionSync also exercises chunked IN (...)
+    for (let i = 0; i < 420; i += 1) {
+      r.clock.t = T0 + i;
+      r.store.remember({ text: `chunk test fact number ${i} about module_${i}` });
+    }
+
+    let updateCursorCalls = 0;
+    let touchLastSeenCalls = 0;
+    const fakeCompanionStore = {
+      hasDevice: (_store: MemoryStore, id: string) => id === "dev_1",
+      touchLastSeen: () => {
+        touchLastSeenCalls += 1;
+      },
+      updateSyncCursor: () => {
+        updateCursorCalls += 1;
+      },
+    } as unknown as CompanionSyncDeps["companionStore"];
+
+    const events = Array.from({ length: 12 }, (_, i) => ({
+      rowid: 100 + i,
+      sessionId: "sess_1",
+      seq: i + 1,
+      method: "session/update",
+      params: { n: i },
+      at: new Date(T0).toISOString(),
+    }));
+    const fakeDaemonStore = {
+      listFolders: () => [],
+      listDeletedSessionIds: () => [],
+      listSessions: () => [],
+      listSessionEventsAfter: (_afterRowId: number, limit: number) => events.slice(0, limit),
+    } as unknown as CompanionSyncDeps["daemonStore"];
+
+    const deps: CompanionSyncDeps = {
+      assistant: r.service,
+      daemonStore: fakeDaemonStore,
+      companionStore: fakeCompanionStore,
+      authorizations: null,
+      sessionSummary: (s) => ({ id: s.id }),
+      sessionApprovals: () => [],
+      offsetMinutes: () => 0,
+      emit: () => undefined,
+      notifySessionsChange: () => undefined,
+    };
+
+    const committed = commitCompanionTurns(deps, "dev_1", [
+      {
+        clientTurnId: "ct_1",
+        conversationId: "conv_1",
+        parentServerSeq: 5,
+        originAt: T0 + 5_000,
+        userText: "Hello companion",
+        assistantText: "Hi there",
+        interrupted: false,
+      },
+    ]);
+    assert.equal(committed.ok, true);
+    assert.equal(touchLastSeenCalls, 1);
+    assert.equal(updateCursorCalls, 0, "commitCompanionTurns must not advance device pull sync_cursor to global headSeq");
+
+    // Pull with limit=10 -> 12 session_events causes hasMore=true and returns exactly 10 sessionEvents; >400 memory IDs chunk without SQL error!
+    const pulled = pullCompanionSync(deps, { sinceSeq: 1, sessionCursor: 0, limit: 10, deviceId: "dev_1" });
+    assert.equal(pulled.hasMore, true);
+    assert.equal(pulled.sessionEvents.length, 10);
+    assert.ok(pulled.memoryItems.length > 400);
   });
 });

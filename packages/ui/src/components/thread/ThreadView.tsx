@@ -342,6 +342,7 @@ function ThreadHeaderMenu({
   const { sessionId, cwd } = session;
   const isTurnBusy = running || busy;
   const supportsFork = session.capabilities?.supportsFork !== false;
+  const supportsCompact = session.capabilities?.supportsCompact !== false;
 
   return (
     <Menu>
@@ -366,9 +367,11 @@ function ThreadHeaderMenu({
           </MenuItem>
         ) : null}
         <ThreadMoveSubmenu session={session} disabled={isTurnBusy} />
-        <MenuItem icon={<ArrowsInIcon size={14} />} onSelect={() => void ctrl.compact(sessionId)} disabled={isReadOnly}>
-          Compact context
-        </MenuItem>
+        {supportsCompact ? (
+          <MenuItem icon={<ArrowsInIcon size={14} />} onSelect={() => void ctrl.compact(sessionId)} disabled={isReadOnly}>
+            Compact context
+          </MenuItem>
+        ) : null}
         <MenuSeparator />
         {cwd ? (
           <>

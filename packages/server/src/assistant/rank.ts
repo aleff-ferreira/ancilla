@@ -1,5 +1,5 @@
 import type { MemoryItem, MemoryKind, RetrievedMemory, RetrievalQuery, Scope } from "./types.js";
-import { containment, tokenSet } from "./text.js";
+import { containment, matchesIdentifier, tokenSet } from "./text.js";
 
 /**
  * Chooses which memories matter to a question. The store produces the text hits (FTS5, BM25) and the always-on
@@ -128,33 +128,189 @@ export interface Hit {
   item: MemoryItem;
   /** 0 to 1, normalised over this query's text hits; 0 for an item that is here for another reason. */
   lexical: number;
+  /** 1-based ordinal rank from BM25/FTS ordering when produced by `textSearch`. */
+  bm25Rank?: number;
   /** Set when what found it was not words but nearness in meaning or an associative graph walk. */
   by?: "meaning" | "graph";
   /** Entity or scene label when reached via `by === "graph"`. */
   via?: string;
 }
 
+const RRF_K = 60;
+const MMR_LAMBDA = 0.7;
+const DUPLICATE_SIM_THRESHOLD = 0.85;
+const MAX_MMR_POOL = 120;
+
+interface FusedCandidate {
+  item: MemoryItem;
+  lexStrength: number;
+  bm25Rank: number | null;
+  semStrength: number;
+  graphStrength: number;
+  graphVia: string | null;
+  overlap: number;
+  lexRank: number | null;
+  semRank: number | null;
+  graphRank: number | null;
+  ovlRank: number | null;
+}
+
+function rrfNorm(rank: number | null): number {
+  return rank === null ? 0 : (RRF_K + 1) / (RRF_K + rank);
+}
+
+function assignCompetitionRanks<T>(
+  items: T[],
+  compare: (a: T, b: T) => number,
+  setRank: (item: T, rank: number) => void,
+): void {
+  if (items.length === 0) return;
+  items.sort(compare);
+  let currentRank = 1;
+  setRank(items[0]!, currentRank);
+  for (let i = 1; i < items.length; i += 1) {
+    if (compare(items[i - 1]!, items[i]!) !== 0) {
+      currentRank = i + 1;
+    }
+    setRank(items[i]!, currentRank);
+  }
+}
+
+function tokenSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let both = 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const w of small) {
+    if (large.has(w)) both += 1;
+  }
+  return both / Math.max(a.size, b.size);
+}
+
+function isNearDuplicate(candidate: RetrievedMemory, candSet: Set<string>, kept: RetrievedMemory, keptSet: Set<string>): boolean {
+  if (kept.item.kind !== candidate.item.kind || kept.item.status !== candidate.item.status) {
+    return false;
+  }
+  // Never drop differing contested items so contradictory memories surface together for resolution.
+  if (
+    candidate.item.status === "contested" &&
+    kept.item.text.trim().toLowerCase() !== candidate.item.text.trim().toLowerCase()
+  ) {
+    return false;
+  }
+  if (candSet.size === 0 && keptSet.size === 0) {
+    return exactDuplicateKey(candidate.item) === exactDuplicateKey(kept.item);
+  }
+  return tokenSimilarity(candSet, keptSet) >= DUPLICATE_SIM_THRESHOLD;
+}
+
 export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): RetrievedMemory[] {
   const q = tokenSet(query.text);
   const lower = query.text.toLowerCase();
-  const out: RetrievedMemory[] = [];
+  const byId = new Map<string, FusedCandidate>();
+
   for (const hit of hits) {
     const { item } = hit;
     if (!eligible(item, query)) continue;
+    let entry = byId.get(item.id);
+    if (!entry) {
+      entry = {
+        item,
+        lexStrength: 0,
+        bm25Rank: null,
+        semStrength: 0,
+        graphStrength: 0,
+        graphVia: null,
+        overlap: containment(q, itemTokenSet(item)),
+        lexRank: null,
+        semRank: null,
+        graphRank: null,
+        ovlRank: null,
+      };
+      byId.set(item.id, entry);
+    }
+    if (hit.by === "meaning") {
+      if (hit.lexical > entry.semStrength) entry.semStrength = hit.lexical;
+    } else if (hit.by === "graph") {
+      if (hit.lexical > entry.graphStrength) {
+        entry.graphStrength = hit.lexical;
+        entry.graphVia = hit.via ?? "graph";
+      }
+    } else {
+      if (hit.lexical > entry.lexStrength) entry.lexStrength = hit.lexical;
+      if (typeof hit.bm25Rank === "number" && Number.isFinite(hit.bm25Rank) && hit.bm25Rank > 0) {
+        entry.bm25Rank = entry.bm25Rank === null ? hit.bm25Rank : Math.min(entry.bm25Rank, hit.bm25Rank);
+      }
+    }
+  }
+
+  const candidates = [...byId.values()];
+  if (candidates.length === 0) return [];
+
+  assignCompetitionRanks(
+    candidates.filter((c) => c.lexStrength > 0),
+    (a, b) => {
+      if (a.bm25Rank !== null && b.bm25Rank !== null && a.bm25Rank !== b.bm25Rank) {
+        return a.bm25Rank - b.bm25Rank;
+      }
+      if (a.bm25Rank !== null && b.bm25Rank === null) return -1;
+      if (a.bm25Rank === null && b.bm25Rank !== null) return 1;
+      const diff = b.lexStrength - a.lexStrength;
+      return Math.abs(diff) <= 1e-12 ? 0 : diff > 0 ? 1 : -1;
+    },
+    (c, rank) => {
+      c.lexRank = rank;
+    },
+  );
+  assignCompetitionRanks(
+    candidates.filter((c) => c.semStrength > 0),
+    (a, b) => {
+      const diff = b.semStrength - a.semStrength;
+      return Math.abs(diff) <= 1e-12 ? 0 : diff > 0 ? 1 : -1;
+    },
+    (c, rank) => {
+      c.semRank = rank;
+    },
+  );
+  assignCompetitionRanks(
+    candidates.filter((c) => c.graphStrength > 0),
+    (a, b) => {
+      const diff = b.graphStrength - a.graphStrength;
+      return Math.abs(diff) <= 1e-12 ? 0 : diff > 0 ? 1 : -1;
+    },
+    (c, rank) => {
+      c.graphRank = rank;
+    },
+  );
+  assignCompetitionRanks(
+    candidates.filter((c) => c.overlap > 0),
+    (a, b) => {
+      const diff = b.overlap - a.overlap;
+      return Math.abs(diff) <= 1e-12 ? 0 : diff > 0 ? 1 : -1;
+    },
+    (c, rank) => {
+      c.ovlRank = rank;
+    },
+  );
+
+  const out: RetrievedMemory[] = [];
+  for (const c of candidates) {
+    const { item } = c;
     const why: string[] = [];
-    let score = 0;
-    if (hit.lexical > 0) {
-      score += 0.55 * hit.lexical;
-      if (hit.by === "meaning") why.push("close in meaning");
-      else if (hit.by === "graph") why.push(`linked via ${hit.via ?? "graph"}`);
-      else why.push("text match");
+    const hasPrimaryChannel = c.lexRank !== null || c.semRank !== null || c.graphRank !== null;
+    let score =
+      0.55 * rrfNorm(c.lexRank) +
+      0.55 * rrfNorm(c.semRank) +
+      0.48 * rrfNorm(c.graphRank) +
+      (hasPrimaryChannel ? 0.005 : 0.2) * rrfNorm(c.ovlRank);
+
+    if (c.lexStrength > 0) why.push("text match");
+    if (c.semStrength > 0) why.push("close in meaning");
+    if (c.graphStrength > 0) why.push(`linked via ${c.graphVia ?? "graph"}`);
+    if (c.overlap > 0 && c.lexStrength === 0 && c.semStrength === 0 && c.graphStrength === 0) {
+      why.push("words in common");
     }
-    const overlap = containment(q, itemTokenSet(item));
-    if (overlap > 0) {
-      score += 0.2 * overlap;
-      if (hit.lexical === 0) why.push("words in common");
-    }
-    const exactIds = item.identifiers.length > 0 ? item.identifiers.filter((id) => lower.includes(id.toLowerCase())) : [];
+
+    const exactIds = item.identifiers.length > 0 ? item.identifiers.filter((id) => matchesIdentifier(lower, id)) : [];
     if (exactIds.length > 0) {
       score += 0.35;
       why.push(`identifier ${exactIds[0]}`);
@@ -163,16 +319,22 @@ export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): Retri
       score += 0.4;
       why.push("pinned");
     }
-    if (isDueSoon(item, query.now)) {
+    const dueSoon = isDueSoon(item, query.now);
+    if (dueSoon) {
       score += 0.35;
       why.push("due soon");
     }
     if (item.kind === "constraint") why.push("standing rule");
-    score += SCOPE_BOOST[item.scope.kind] + KIND_BOOST[item.kind];
+    const alwaysOn = item.pinned || item.kind === "constraint" || item.kind === "working" || dueSoon;
+    if (score > 0 || alwaysOn) {
+      score += SCOPE_BOOST[item.scope.kind] + KIND_BOOST[item.kind];
+    }
+
     const half = HALF_LIFE_DAYS[item.kind];
     const age = Math.max(0, ((query.asOf ?? query.now) - item.observedAt) / DAY);
     const decay = half === Infinity ? 1 : Math.max(0.3, Math.pow(0.5, age / half));
     score *= decay * (0.6 + 0.4 * item.confidence);
+
     if (item.basis === "inferred") {
       score *= 0.6;
       why.push("tentative");
@@ -187,34 +349,149 @@ export function rankMemories(query: RetrievalQuery, hits: readonly Hit[]): Retri
     if (item.status === "superseded") why.push("history");
     if (score > 0) out.push({ item, score, why, stale });
   }
-  out.sort((a, b) => b.score - a.score || b.item.observedAt - a.item.observedAt);
-  return diversify(out, query.limit);
+
+  out.sort((a, b) => b.score - a.score || b.item.observedAt - a.item.observedAt || a.item.id.localeCompare(b.item.id));
+  return diversifyMmr(out, query.limit);
 }
 
-/** Drops a memory that says what a better one already says, so a block is not spent twice on one thing. */
-function diversify(sorted: RetrievedMemory[], limit?: number): RetrievedMemory[] {
+function exactDuplicateKey(item: MemoryItem): string {
+  return `${item.kind}\0${item.status}\0${item.text.trim().toLowerCase()}`;
+}
+
+/** Maximal Marginal Relevance selection (`lambda = 0.7`) with near-duplicate suppression (`>= 0.85`). */
+function diversifyMmr(sorted: RetrievedMemory[], limit?: number): RetrievedMemory[] {
   const maxKeep = limit !== undefined && limit > 0 ? limit : Infinity;
+  if (sorted.length <= 1) return sorted.slice(0, maxKeep);
+
+  const poolLimit = Math.min(
+    sorted.length,
+    maxKeep === Infinity ? MAX_MMR_POOL : Math.min(Math.max(maxKeep * 3, MAX_MMR_POOL), MAX_MMR_POOL * 2),
+  );
+  const pool = sorted.slice(0, poolLimit).map((m) => ({ m, set: itemTokenSet(m.item), dropped: false }));
+  const maxScore = Math.max(sorted[0]!.score, 1e-9);
+
   const kept: RetrievedMemory[] = [];
-  const sets: Set<string>[] = [];
-  for (const m of sorted) {
-    if (kept.length >= maxKeep) break;
-    const t = itemTokenSet(m.item);
-    let repeats = false;
-    for (let i = 0; i < kept.length; i += 1) {
-      const k = kept[i] as RetrievedMemory;
-      if (k.item.kind !== m.item.kind || k.item.status !== m.item.status) continue;
-      const other = sets[i] as Set<string>;
-      let both = 0;
-      for (const w of t) if (other.has(w)) both += 1;
-      if (t.size > 0 && both / Math.max(t.size, other.size) >= 0.85) {
-        repeats = true;
-        break;
+  const keptSets: Set<string>[] = [];
+
+  const first = pool[0]!;
+  kept.push(first.m);
+  keptSets.push(first.set);
+  first.dropped = true;
+
+  let remainingCount = pool.length - 1;
+  while (kept.length < maxKeep && remainingCount > 0) {
+    let bestIdx = -1;
+    let bestMmr = -Infinity;
+
+    for (let i = 0; i < pool.length; i += 1) {
+      const cand = pool[i]!;
+      if (cand.dropped) continue;
+
+      let duplicate = false;
+      let maxSim = 0;
+      for (let j = 0; j < kept.length; j += 1) {
+        const k = kept[j]!;
+        const kSet = keptSets[j]!;
+        if (isNearDuplicate(cand.m, cand.set, k, kSet)) {
+          duplicate = true;
+          break;
+        }
+        const sim = tokenSimilarity(cand.set, kSet);
+        if (sim > maxSim) maxSim = sim;
+      }
+      if (duplicate) {
+        cand.dropped = true;
+        remainingCount -= 1;
+        continue;
+      }
+
+      const mmr = MMR_LAMBDA * (cand.m.score / maxScore) - (1 - MMR_LAMBDA) * maxSim;
+      if (bestIdx === -1 || mmr > bestMmr + 1e-12) {
+        bestIdx = i;
+        bestMmr = mmr;
       }
     }
-    if (!repeats) {
-      kept.push(m);
-      sets.push(t);
+
+    if (bestIdx === -1) break;
+    const chosen = pool[bestIdx]!;
+    chosen.dropped = true;
+    remainingCount -= 1;
+    kept.push(chosen.m);
+    keptSets.push(chosen.set);
+  }
+
+  if (kept.length < maxKeep && poolLimit < sorted.length) {
+    // Index kept items by exact normalized text and rarest-token posting lists for O(N) tail deduplication.
+    const seenExact = new Set<string>();
+    const inverted = new Map<string, number[]>();
+    const indexKept = (idx: number, item: MemoryItem, set: Set<string>): void => {
+      seenExact.add(exactDuplicateKey(item));
+      if (set.size === 0) return;
+      for (const token of set) {
+        let list = inverted.get(token);
+        if (!list) {
+          list = [];
+          inverted.set(token, list);
+        }
+        list.push(idx);
+      }
+    };
+    for (let j = 0; j < kept.length; j += 1) {
+      indexKept(j, kept[j]!.item, keptSets[j]!);
+    }
+
+    for (let i = poolLimit; i < sorted.length && kept.length < maxKeep; i += 1) {
+      const cand = sorted[i]!;
+      const candSet = itemTokenSet(cand.item);
+      let duplicate = false;
+
+      if (seenExact.has(exactDuplicateKey(cand.item))) {
+        duplicate = true;
+      } else if (candSet.size > 0) {
+        // By pigeonhole, any item with >= 0.85 similarity must share at least one of the k rarest tokens.
+        const reqOverlap = Math.ceil(DUPLICATE_SIM_THRESHOLD * candSet.size - 1e-12);
+        const probeCount = Math.max(1, candSet.size - reqOverlap + 1);
+        const tokensByFreq = [...candSet]
+          .map((token) => ({ token, list: inverted.get(token) }))
+          .sort((a, b) => (a.list?.length ?? 0) - (b.list?.length ?? 0));
+
+        if (probeCount === 1) {
+          const list = tokensByFreq[0]?.list;
+          if (list) {
+            for (let p = 0; p < list.length; p += 1) {
+              const j = list[p]!;
+              if (isNearDuplicate(cand, candSet, kept[j]!, keptSets[j]!)) {
+                duplicate = true;
+                break;
+              }
+            }
+          }
+        } else {
+          const checked = new Set<number>();
+          for (let t = 0; t < probeCount && !duplicate; t += 1) {
+            const list = tokensByFreq[t]?.list;
+            if (!list) continue;
+            for (let p = 0; p < list.length; p += 1) {
+              const j = list[p]!;
+              if (checked.has(j)) continue;
+              checked.add(j);
+              if (isNearDuplicate(cand, candSet, kept[j]!, keptSets[j]!)) {
+                duplicate = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (!duplicate) {
+        const newIdx = kept.length;
+        kept.push(cand);
+        keptSets.push(candSet);
+        indexKept(newIdx, cand.item, candSet);
+      }
     }
   }
+
   return kept;
 }

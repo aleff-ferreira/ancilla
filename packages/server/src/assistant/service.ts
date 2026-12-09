@@ -2,8 +2,10 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { FileSecretStore } from "../connectors/secrets.js";
 import { DEFAULT_EMBEDDING_SETTINGS, embedderFor, EmbeddingRejected, keyIsSet, readEmbeddingSettings, writeEmbeddingSettings, type Embedder, type EmbeddingSettings } from "./embed.js";
+import type { DagAdapterHandlers } from "./dag.js";
 import { Executive, type BrowseRunnerPort, type ConnectorRunnerPort, type ExecutiveHost, type FallbackReadRunner, type FallbackWriteRunner, type RecoverySummary } from "./executive.js";
-import { computeCostOfInterruption, routeProactiveFinding, type DesktopFocusSignal } from "./coi.js";
+import { computeCostOfInterruption, createPulseBriefing, routeProactiveFinding, type DesktopFocusSignal } from "./coi.js";
+import { recordMemScene, recordUserModelObservation } from "./graph.js";
 import { withMeaningVectors, type MeaningOptions } from "./meaning.js";
 import { createProEvent, distillProceduralSkill, listUpcomingProEvents, reconcileProEventsFromText } from "./innerThoughts.js";
 import { EventIngestor } from "./ingest.js";
@@ -16,7 +18,7 @@ import { DEFAULT_PROFILE } from "./profile.js";
 import { startAutonomous } from "./suggest.js";
 import { parseTaskSpec, TaskStore } from "./tasks.js";
 import { waitingTasks, type WaitingTask } from "./waiting.js";
-import type { AssembledContext, AssistantProfile, Goal, MemoryKind, MemoryStatus } from "./types.js";
+import { GLOBAL, type AssembledContext, type AssistantProfile, type Goal, type MemoryKind, type MemoryStatus, type Scope } from "./types.js";
 
 /**
  * What the rest of Ancilla talks to. It owns the memory store, decides what each turn gets, and turns a change of
@@ -48,6 +50,8 @@ export interface AssistantEvent {
   declined?: { reason: string }[];
   /** A task changed. */
   taskId?: string;
+  /** High-value proactive finding cleared for immediate interruption by COI. */
+  interrupt?: { id: string | null; proEventId: string; title: string; body: string; coi: number; netValue: number };
 }
 
 export interface TurnInput {
@@ -99,6 +103,8 @@ export interface AssistantDeps {
   fallbackWrite?: FallbackWriteRunner;
   /** True when global user pre-authorization (such as YOLO mode) permits project writes. */
   isPreAuthorized?: () => boolean;
+  /** Optional multi-resource DAG step adapters (`connector_*`, `browser_*`, `deep_research`, `verify_command`). */
+  dagHandlers?: DagAdapterHandlers;
   /** How often the executive looks for work, in milliseconds. */
   tickMs?: number;
   /** The data folder, where the meaning-search settings are kept; without it they last only as long as the process. */
@@ -315,26 +321,117 @@ export class AssistantService {
         let routed = 0;
         for (const ev of due.slice(0, 6)) {
           if (ctx.signal.aborted) break;
-          routeProactiveFinding(
-            this.store,
-            {
-              title: ev.title,
-              body: ev.detail || ev.title,
-              utility: ev.utility,
-              scope: ev.scope,
-              proEventId: ev.id,
-              sourceItemIds: ev.sourceItemId ? [ev.sourceItemId] : [],
-            },
-            this.currentFocus,
-            ctx.now,
-          );
+          const candidate = {
+            title: ev.title,
+            body: ev.detail || ev.title,
+            utility: ev.utility,
+            scope: ev.scope,
+            proEventId: ev.id,
+            sourceItemIds: ev.sourceItemId ? [ev.sourceItemId] : [],
+          };
+          const decision = routeProactiveFinding(this.store, candidate, this.currentFocus, ctx.now);
           this.store.write(() => {
             this.store.run("UPDATE pro_events SET surfaced_at = ?, updated_at = ? WHERE id = ?", [ctx.now, ctx.now, ev.id]);
           });
+          if (decision.channel === "suppress") continue;
+          if (decision.channel === "interrupt") {
+            const interruptId = createPulseBriefing(this.store, candidate, decision.coi, ctx.now, "interrupt");
+            this.announce({
+              reason: "memory",
+              interrupt: {
+                id: interruptId,
+                proEventId: ev.id,
+                title: candidate.title,
+                body: candidate.body,
+                coi: decision.coi,
+                netValue: decision.netValue,
+              },
+            });
+          }
           routed += 1;
         }
         return { changedMemory: routed > 0, processed: routed };
       },
+    });
+    this.sleepWorker.registerQueueHandler("ingest", (item, ctx) => {
+      const rawLimit = Number(item.payload["limit"] ?? 50);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+      const res = this.eventIngestor.ingestPending(limit, ctx.signal);
+      if (res.capturedMemories > 0 || res.scenesCreated > 0) {
+        this.announce({ reason: "memory" });
+      }
+    });
+    this.sleepWorker.registerQueueHandler("scene", (item, ctx) => {
+      const rawScope = item.payload["scope"] as Partial<Scope> | undefined;
+      const scope: Scope =
+        rawScope && (rawScope.kind === "global" || rawScope.kind === "account" || rawScope.kind === "project" || rawScope.kind === "thread")
+          ? { kind: rawScope.kind, key: typeof rawScope.key === "string" ? rawScope.key : "" }
+          : GLOBAL;
+      const title = typeof item.payload["title"] === "string" ? item.payload["title"].trim() : "";
+      const summary = typeof item.payload["summary"] === "string" ? item.payload["summary"].trim() : title;
+      if (!title && !summary) return;
+      const startedAt = typeof item.payload["startedAt"] === "number" ? item.payload["startedAt"] : ctx.now;
+      const endedAt = typeof item.payload["endedAt"] === "number" ? item.payload["endedAt"] : ctx.now;
+      const itemIds = Array.isArray(item.payload["itemIds"]) ? item.payload["itemIds"].filter((v): v is string => typeof v === "string") : [];
+      const eventIds = Array.isArray(item.payload["eventIds"]) ? item.payload["eventIds"].filter((v): v is string => typeof v === "string") : [];
+      const id = recordMemScene(this.store, { scope, title: title || summary.slice(0, 80), summary: summary || title, startedAt, endedAt, itemIds, eventIds });
+      if (id) this.announce({ reason: "memory" });
+    });
+    this.sleepWorker.registerQueueHandler("user_model", (item, ctx) => {
+      const blockKey = typeof item.payload["blockKey"] === "string" ? item.payload["blockKey"] : "workflow_preferences";
+      const claimKey = typeof item.payload["claimKey"] === "string" ? item.payload["claimKey"].trim() : "";
+      const claimText = typeof item.payload["claimText"] === "string" ? item.payload["claimText"].trim() : "";
+      if (!claimKey || !claimText) return;
+      const sessionId = typeof item.payload["sessionId"] === "string" ? item.payload["sessionId"] : "sleep";
+      const polarity = item.payload["polarity"] === -1 ? -1 : 1;
+      const res = recordUserModelObservation(this.store, {
+        blockKey,
+        sessionId,
+        claimKey,
+        claimText,
+        polarity,
+        sourceItemId: typeof item.payload["sourceItemId"] === "string" ? item.payload["sourceItemId"] : null,
+        sourceEventId: typeof item.payload["sourceEventId"] === "string" ? item.payload["sourceEventId"] : null,
+        observedAt: typeof item.payload["observedAt"] === "number" ? item.payload["observedAt"] : ctx.now,
+      });
+      if (res.promoted) this.announce({ reason: "memory" });
+    });
+    this.sleepWorker.registerQueueHandler("skill", (item, ctx) => {
+      const taskId = typeof item.payload["taskId"] === "string" ? item.payload["taskId"] : null;
+      if (taskId) {
+        const t = this.tasks.get(taskId);
+        if (!t || t.status !== "completed") return;
+        const steps = this.tasks.steps(taskId);
+        if (steps.length === 0) return;
+        const skill = distillProceduralSkill(
+          this.store,
+          {
+            scope: t.project ? { kind: "project", key: t.project } : GLOBAL,
+            name: t.title.slice(0, 120),
+            triggerPattern: t.goal.slice(0, 160),
+            steps: steps.map((s) => ({ title: s.title, stepKind: s.stepKind, prompt: s.prompt, verifier: s.verifier })),
+            sourceTaskId: taskId,
+          },
+          ctx.now,
+        );
+        if (skill) this.announce({ reason: "memory" });
+        return;
+      }
+      const name = typeof item.payload["name"] === "string" ? item.payload["name"].trim() : "";
+      const triggerPattern = typeof item.payload["triggerPattern"] === "string" ? item.payload["triggerPattern"].trim() : "";
+      const rawSteps = Array.isArray(item.payload["steps"]) ? item.payload["steps"] : [];
+      const steps = rawSteps.filter(
+        (s): s is { title: string; stepKind?: string; prompt?: string | null; verifier?: unknown } =>
+          typeof s === "object" && s !== null && typeof (s as { title?: unknown }).title === "string",
+      );
+      if (!name || !triggerPattern || steps.length === 0) return;
+      const rawScope = item.payload["scope"] as Partial<Scope> | undefined;
+      const scope: Scope =
+        rawScope && (rawScope.kind === "global" || rawScope.kind === "account" || rawScope.kind === "project" || rawScope.kind === "thread")
+          ? { kind: rawScope.kind, key: typeof rawScope.key === "string" ? rawScope.key : "" }
+          : GLOBAL;
+      const skill = distillProceduralSkill(this.store, { scope, name, triggerPattern, steps }, ctx.now);
+      if (skill) this.announce({ reason: "memory" });
     });
     this.tasks = new TaskStore(store, () => this.now());
     this.executive = deps.host
@@ -348,6 +445,7 @@ export class AssistantService {
           ...(deps.fallbackRead ? { fallbackRead: deps.fallbackRead } : {}),
           ...(deps.fallbackWrite ? { fallbackWrite: deps.fallbackWrite } : {}),
           ...(deps.isPreAuthorized ? { isPreAuthorized: deps.isPreAuthorized } : {}),
+          ...(deps.dagHandlers ? { dagHandlers: deps.dagHandlers } : {}),
         })
       : null;
   }
@@ -359,6 +457,15 @@ export class AssistantService {
   async start(): Promise<RecoverySummary | null> {
     // Notes written while the server was off, or before meaning search was set up, get their vectors now.
     this.kickIndex(1000);
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        void this.sleepWorker.tick();
+        if (this.executive) {
+          void this.executive.tick().catch((error) => this.deps.log(`assistant: a tick failed: ${error instanceof Error ? error.message : String(error)}`));
+        }
+      }, this.deps.tickMs ?? 15_000);
+      this.timer.unref?.();
+    }
     const executive = this.executive;
     if (!executive) return null;
     let summary: RecoverySummary | null = null;
@@ -366,13 +473,6 @@ export class AssistantService {
       summary = await executive.recover();
     } catch (error) {
       this.deps.log(`assistant: recovering tasks after a restart failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (!this.timer) {
-      this.timer = setInterval(() => {
-        void this.sleepWorker.tick();
-        void executive.tick().catch((error) => this.deps.log(`assistant: a tick failed: ${error instanceof Error ? error.message : String(error)}`));
-      }, this.deps.tickMs ?? 15_000);
-      this.timer.unref?.();
     }
     return summary;
   }

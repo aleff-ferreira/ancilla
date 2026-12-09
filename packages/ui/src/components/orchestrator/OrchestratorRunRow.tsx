@@ -1,0 +1,552 @@
+import { useMemo, useState } from "react";
+import { useApp, useController, useNow } from "../../app/context.js";
+import { durationText } from "../../model/crew.js";
+import { formatTokens } from "../../model/format.js";
+import { providerBadgeName } from "../../model/models.js";
+import {
+  ORCHESTRATOR_PHASE_LABEL,
+  ORCHESTRATOR_STATUS_LABEL,
+  orchestratorLive,
+} from "../../model/orchestrator.js";
+import type {
+  OrchestratorArtifactView,
+  OrchestratorDispatchView,
+  OrchestratorRunView,
+  OrchestratorWaveView,
+} from "../../types.js";
+import {
+  BrainIcon,
+  CaretDownIcon,
+  CaretRightIcon,
+  CheckCircleIcon,
+  CircleDashedIcon,
+  ClockIcon,
+  CpuIcon,
+  FileTextIcon,
+  ShieldCheckIcon,
+  StopCircleIcon,
+  TreeStructureIcon,
+  WarningCircleIcon,
+  WrenchIcon,
+} from "./orchestratorIcons.js";
+import { CopyButton, Markdown } from "../ui/Markdown.js";
+import { Menu, MenuContent, MenuItem, MenuTrigger } from "../ui/overlays.js";
+import { Button, Spinner, cn } from "../ui/primitives.js";
+
+const FOLD_SYNTHESIS_LINES = 26;
+
+function DispatchStatusGlyph({ status }: { status: OrchestratorDispatchView["status"] }) {
+  switch (status) {
+    case "running":
+      return <Spinner size={12} className="shrink-0 text-cyber" />;
+    case "completed":
+      return <CheckCircleIcon size={14} className="shrink-0 text-ok" />;
+    case "failed":
+      return <WarningCircleIcon size={14} className="shrink-0 text-danger" />;
+    case "timed_out":
+      return <ClockIcon size={14} className="shrink-0 text-danger" />;
+    case "cancelled":
+      return <StopCircleIcon size={14} className="shrink-0 text-subtle" />;
+    default:
+      return <CircleDashedIcon size={14} className="shrink-0 text-subtle" />;
+  }
+}
+
+function ArtifactInspector({
+  dispatch,
+  artifact,
+}: {
+  dispatch: OrchestratorDispatchView;
+  artifact: OrchestratorArtifactView | null;
+}) {
+  return (
+    <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded bg-cyber-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-cyber-text">
+            {artifact?.artifactId ?? dispatch.dispatchId}
+          </span>
+          <span className="font-semibold text-fg">{dispatch.callsign}</span>
+          <span className="text-muted">({dispatch.displayLabel})</span>
+          {artifact?.verdict ? (
+            <span
+              className={cn(
+                "rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
+                artifact.verdict === "verified"
+                  ? "bg-ok-soft text-ok-text"
+                  : artifact.verdict === "contradicted"
+                    ? "bg-danger-soft text-danger-text"
+                    : "bg-warn-soft text-warn-text",
+              )}
+            >
+              Verdict: {artifact.verdict}
+            </span>
+          ) : null}
+          {artifact?.confidence ? (
+            <span
+              className={cn(
+                "rounded-md px-1.5 py-0.5 font-mono text-[10px]",
+                artifact.confidence === "low" ? "bg-warn-soft text-warn-text" : "bg-active text-muted",
+              )}
+            >
+              Confidence: {artifact.confidence}
+            </span>
+          ) : null}
+          {artifact?.certainty ? (
+            <span
+              className={cn(
+                "shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                artifact.certainty.shouldVerify ? "bg-warn-soft text-warn-text" : "bg-ok-soft/75 text-ok-text",
+              )}
+              title={
+                (artifact.certainty.reasons ?? []).length > 0
+                  ? artifact.certainty.reasons.join(" · ")
+                  : `Mean entropy ${Number.isFinite(artifact.certainty.meanEntropyNats) ? artifact.certainty.meanEntropyNats.toFixed(2) : "—"} nats · margin ${Number.isFinite(artifact.certainty.meanMargin) ? artifact.certainty.meanMargin.toFixed(2) : "—"}`
+              }
+            >
+              {artifact.certainty.shouldVerify
+                ? `Low certainty · H=${Number.isFinite(artifact.certainty.meanEntropyNats) ? artifact.certainty.meanEntropyNats.toFixed(2) : "—"}`
+                : `Certain · H=${Number.isFinite(artifact.certainty.meanEntropyNats) ? artifact.certainty.meanEntropyNats.toFixed(2) : "—"}`}
+            </span>
+          ) : null}
+        </div>
+        {artifact?.content ? <CopyButton text={artifact.content} label="Copy artifact" /> : null}
+      </div>
+
+      <div className="flex flex-col gap-1">
+        <span className="font-mono text-[10px] font-semibold tracking-wider text-subtle uppercase">
+          Delegated Instructions
+        </span>
+        <p className="leading-relaxed whitespace-pre-wrap text-muted">{dispatch.instructions}</p>
+      </div>
+
+      {artifact?.filesModified.length ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-[10px] font-semibold tracking-wider text-subtle uppercase">
+            Files Modified:
+          </span>
+          {artifact.filesModified.map((f) => (
+            <code key={f} className="rounded bg-raised px-1.5 py-0.5 font-mono text-[11px] text-brand-text">
+              {f}
+            </code>
+          ))}
+        </div>
+      ) : null}
+
+      {dispatch.error ? (
+        <div className="rounded-lg border border-danger/35 bg-danger-soft p-2.5 text-danger-text">
+          {dispatch.error}
+        </div>
+      ) : artifact ? (
+        <div className="flex flex-col gap-1.5">
+          <span className="font-mono text-[10px] font-semibold tracking-wider text-subtle uppercase">
+            Executor Output
+          </span>
+          <div className="max-h-[360px] overflow-y-auto rounded-lg border border-line/60 bg-raised/85 p-3">
+            <Markdown text={artifact.content} />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function WaveSection({
+  wave,
+  artifactsById,
+  selectedDispatchId,
+  onSelectDispatch,
+}: {
+  wave: OrchestratorWaveView;
+  artifactsById: ReadonlyMap<string, OrchestratorArtifactView>;
+  selectedDispatchId: string | null;
+  onSelectDispatch: (dispatchId: string) => void;
+}) {
+  const selectedDispatch = wave.dispatches.find((d) => d.dispatchId === selectedDispatchId) ?? null;
+
+  return (
+    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span
+          className={cn(
+            "inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
+            wave.kind === "verify"
+              ? "bg-brand-soft text-brand-text"
+              : "bg-cyber-soft text-cyber-text",
+          )}
+        >
+          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : "Execute"}
+        </span>
+        <span className="text-xs font-semibold text-fg">{wave.goal}</span>
+      </div>
+
+      {wave.orchestratorThought ? (
+        <p className="text-xs leading-relaxed text-muted">{wave.orchestratorThought}</p>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+        {wave.dispatches.map((d) => {
+          const artifact = d.artifactId ? artifactsById.get(d.artifactId) ?? null : null;
+          const isSelected = selectedDispatchId === d.dispatchId;
+          const shortMode =
+            d.mode === "workspace-write" ? "Write" : d.mode === "pure-inference" ? "Pure" : d.mode === "visual" ? "Visual" : "Read";
+
+          return (
+            <button
+              key={d.dispatchId}
+              type="button"
+              onClick={() => onSelectDispatch(d.dispatchId)}
+              data-dispatch-status={d.status}
+              className={cn(
+                "orchestrator-node group flex flex-col gap-2 rounded-xl border p-3 text-left transition-[border-color,background-color,box-shadow] duration-150",
+                isSelected
+                  ? "border-cyber bg-raised shadow-[var(--shadow-soft)]"
+                  : d.status === "running"
+                    ? "border-cyber/55 bg-raised/90"
+                    : d.status === "failed" || d.status === "timed_out"
+                      ? "border-danger/40 bg-danger-soft/35"
+                      : "border-line/75 bg-raised/70 hover:border-line-strong hover:bg-raised",
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <DispatchStatusGlyph status={d.status} />
+                  <span className="truncate font-mono text-[11px] font-semibold text-fg">
+                    {d.callsign}
+                  </span>
+                  <span className="truncate text-2xs text-subtle">
+                    {d.displayLabel}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle">
+                    {providerBadgeName(d.providerId)}
+                  </span>
+                  <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-muted">
+                    {shortMode}
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-xs font-medium text-fg/95 [overflow-wrap:anywhere]">{d.taskTitle}</div>
+
+              {(d.activity || d.preview || d.error) ? (
+                <p
+                  className={cn(
+                    "line-clamp-2 text-2xs leading-relaxed",
+                    d.error ? "text-danger-text" : "text-muted",
+                  )}
+                >
+                  {d.error ?? d.preview ?? d.activity}
+                </p>
+              ) : null}
+
+              <div className="mt-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 font-mono text-[10.5px] text-subtle tabular-nums">
+                {d.artifactId ? (
+                  <span className="font-semibold text-brand-text">{d.artifactId}</span>
+                ) : null}
+                {artifact?.verdict ? (
+                  <span
+                    className={cn(
+                      "font-semibold uppercase",
+                      artifact.verdict === "verified" ? "text-ok-text" : "text-warn-text",
+                    )}
+                  >
+                    {artifact.verdict}
+                  </span>
+                ) : null}
+                {artifact?.certainty?.shouldVerify ? (
+                  <span
+                    className="shrink-0 whitespace-nowrap rounded bg-warn-soft px-1 py-px font-semibold text-warn-text"
+                    title={(artifact.certainty.reasons ?? []).join(" · ") || "Elevated token entropy flagged for cross-family audit"}
+                  >
+                    Low certainty
+                  </span>
+                ) : null}
+                {d.toolCalls > 0 ? (
+                  <span className="inline-flex items-center gap-1">
+                    <WrenchIcon size={10} />
+                    {d.toolCalls}
+                  </span>
+                ) : null}
+                {d.durationMs !== null ? <span>{durationText(d.durationMs)}</span> : null}
+                {d.usage && d.usage.totalTokens > 0 ? <span>{formatTokens(d.usage.totalTokens)} tok</span> : null}
+                {d.dependsOnArtifacts.length > 0 ? (
+                  <span className="text-cyber-text">← {d.dependsOnArtifacts.join(",")}</span>
+                ) : null}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {selectedDispatch ? (
+        <ArtifactInspector
+          dispatch={selectedDispatch}
+          artifact={selectedDispatch.artifactId ? artifactsById.get(selectedDispatch.artifactId) ?? null : null}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Live Neural DAG Orchestration card rendered chronologically inside the thread transcript.
+ */
+export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId: string; latest: boolean }) {
+  const { run, sessionId } = props;
+  const controller = useController();
+  const live = orchestratorLive(run);
+  const stopping = useApp((s) => Boolean(s.orchestratorStopping[run.runId]));
+  const now = useNow(1000, live);
+
+  const [selectedDispatchId, setSelectedDispatchId] = useState<string | null>(null);
+  const [wavesCollapsed, setWavesCollapsed] = useState(false);
+  const [synthesisExpanded, setSynthesisExpanded] = useState(props.latest);
+
+  const artifactsById = useMemo(() => {
+    const map = new Map<string, OrchestratorArtifactView>();
+    for (const a of run.blackboard) map.set(a.artifactId, a);
+    return map;
+  }, [run.blackboard]);
+
+  const elapsedMs = useMemo(() => {
+    const start = run.startedAt ? Date.parse(run.startedAt) : Date.parse(run.createdAt);
+    if (!Number.isFinite(start)) return null;
+    const end = run.endedAt ? Date.parse(run.endedAt) : live ? now : start;
+    return Math.max(0, end - start);
+  }, [run.startedAt, run.createdAt, run.endedAt, live, now]);
+
+  const synthesisLines = run.synthesis ? run.synthesis.split("\n").length : 0;
+  const synthesisIsLong = synthesisLines > FOLD_SYNTHESIS_LINES;
+
+  const toggleSelect = (dispatchId: string) => {
+    setSelectedDispatchId((prev) => (prev === dispatchId ? null : dispatchId));
+  };
+
+  return (
+    <section
+      className="orchestrator-card enter-up flex flex-col gap-4 rounded-2xl border border-line/85 bg-raised/90 p-5 shadow-card backdrop-blur-md"
+      data-orchestrator-status={run.status}
+      data-live={live ? "true" : undefined}
+      aria-label={`Orchestrator run: ${run.prompt}`}
+    >
+      {/* Top Telemetry Strip */}
+      <header className="flex flex-wrap items-center gap-2.5 border-b border-line/65 pb-3">
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.1em] text-brand-text uppercase">
+          {live ? (
+            <Spinner size={12} className="text-brand-text" />
+          ) : (
+            <TreeStructureIcon size={14} className="text-brand-text" />
+          )}
+          Orchestrator
+        </span>
+
+        <span className="rounded-md border border-cyber/30 bg-cyber-soft/75 px-2 py-0.5 font-mono text-[10.5px] font-medium text-fg/90">
+          {run.blueprint.topologyName}
+        </span>
+
+        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted">
+          <BrainIcon size={11} className="text-brand-text" />
+          Lead: <strong className="font-medium text-fg">{run.blueprint.orchestrator.displayLabel}</strong>
+        </span>
+
+        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted">
+          <CpuIcon size={11} className="text-cyber" />
+          {run.blueprint.executors.length} executor{run.blueprint.executors.length === 1 ? "" : "s"}
+        </span>
+
+        <span className="min-w-0 flex-1" />
+
+        <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+          <span
+            className={cn(
+              "font-medium",
+              run.status === "failed"
+                ? "text-danger-text"
+                : live
+                  ? "text-cyber-text"
+                  : run.status === "completed"
+                    ? "text-ok-text"
+                    : "text-muted",
+            )}
+          >
+            {stopping ? "Stopping…" : live ? ORCHESTRATOR_PHASE_LABEL[run.phase] : ORCHESTRATOR_STATUS_LABEL[run.status]}
+          </span>
+          {run.wave > 0 ? (
+            <span className="text-subtle">
+              · W{run.wave}/{run.maxWaves}
+            </span>
+          ) : null}
+          {elapsedMs !== null ? <span className="text-subtle">· {durationText(elapsedMs)}</span> : null}
+          {run.usage.totalTokens > 0 ? (
+            <span className="text-subtle">· {formatTokens(run.usage.totalTokens)} tok</span>
+          ) : null}
+        </div>
+
+        {live ? (
+          <Menu>
+            <MenuTrigger asChild>
+              <Button size="sm" variant="ghost" disabled={stopping} className="h-7 gap-1 px-2 text-xs text-danger-text hover:bg-danger-soft">
+                <StopCircleIcon size={13} />
+                <span>Stop</span>
+                <CaretDownIcon size={10} />
+              </Button>
+            </MenuTrigger>
+            <MenuContent align="end" side="bottom" className="w-[260px]">
+              <MenuItem onSelect={() => void controller.stopOrchestratorRun(run.runId, true)}>
+                Stop &amp; synthesize completed findings
+              </MenuItem>
+              <MenuItem tone="danger" onSelect={() => void controller.stopOrchestratorRun(run.runId, false)}>
+                Stop immediately (no synthesis)
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        ) : null}
+      </header>
+
+      {/* Mission Prompt */}
+      <p className="text-md leading-relaxed font-medium text-fg [overflow-wrap:anywhere]">{run.prompt}</p>
+
+      {/* Triggered Emergent Synergy Badges */}
+      {run.synergiesTriggered.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {run.synergiesTriggered.map((tag) => (
+            <span
+              key={tag}
+              className="inline-flex items-center gap-1 rounded-full border border-brand-line/35 bg-brand-soft/55 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-brand-text"
+            >
+              <ShieldCheckIcon size={11} />
+              {tag}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Live / Recorded Multi-Wave DAG */}
+      {run.waves.length > 0 ? (
+        <div className="flex flex-col gap-2.5">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setWavesCollapsed((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted transition-colors hover:text-fg"
+            >
+              {wavesCollapsed ? <CaretRightIcon size={12} /> : <CaretDownIcon size={12} />}
+              <span>
+                Execution DAG ({run.waves.length} wave{run.waves.length === 1 ? "" : "s"} · {run.blackboard.length} Blackboard artifact{run.blackboard.length === 1 ? "" : "s"})
+              </span>
+            </button>
+            <span className="text-2xs text-subtle">Click any agent node to inspect its artifact</span>
+          </div>
+
+          {!wavesCollapsed ? (
+            <div className="flex flex-col gap-3">
+              {run.waves.map((wave) => (
+                <WaveSection
+                  key={wave.wave}
+                  wave={wave}
+                  artifactsById={artifactsById}
+                  selectedDispatchId={selectedDispatchId}
+                  onSelectDispatch={toggleSelect}
+                />
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : live ? (
+        <div className="flex items-center gap-2 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted">
+          <Spinner size={12} className="text-brand-text" />
+          <span>
+            {run.blueprint.orchestrator.displayLabel} is analyzing your mission against the compiled {run.blueprint.executors.length}-agent Synergy Blueprint…
+          </span>
+        </div>
+      ) : null}
+
+      {/* Failure / Partial Warning */}
+      {run.failure ? (
+        <div
+          className={cn(
+            "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs",
+            run.status === "failed"
+              ? "border-danger/35 bg-danger-soft text-danger-text"
+              : "border-warn-line/50 bg-warn-soft/70 text-warn-text",
+          )}
+        >
+          <WarningCircleIcon size={14} className="mt-0.5 shrink-0" />
+          <span>{run.failure}</span>
+        </div>
+      ) : null}
+
+      {/* Final Emergent Synthesis */}
+      {run.synthesis ? (
+        <div className="flex flex-col gap-2.5 border-t border-line/70 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.09em] text-brand-text uppercase">
+              <ShieldCheckIcon size={13} />
+              Emergent Synthesis · {run.blueprint.orchestrator.displayLabel}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {run.synthesisPath ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void controller.openFile(sessionId, run.synthesisPath!)}
+                >
+                  <FileTextIcon size={12} />
+                  Open file
+                </Button>
+              ) : null}
+              <CopyButton text={run.synthesis} label="Copy synthesis" />
+            </div>
+          </div>
+
+          <div className={cn("relative", synthesisIsLong && !synthesisExpanded && "max-h-[420px] overflow-hidden")}>
+            <Markdown text={run.synthesis} footnotePrefix={`orch-${run.runId}-`} />
+            {synthesisIsLong && !synthesisExpanded ? (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-raised to-transparent"
+              />
+            ) : null}
+          </div>
+
+          {synthesisIsLong ? (
+            <div>
+              <button
+                type="button"
+                onClick={() => setSynthesisExpanded((v) => !v)}
+                className="rounded-lg px-2 py-1 text-xs font-medium text-brand-text transition-colors hover:bg-brand-soft/60"
+              >
+                {synthesisExpanded ? "Show less" : `Read full synthesis (${synthesisLines} lines)`}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Post-Run Quick Actions */}
+      {!live ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line/50 pt-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              controller.setOrchestratorMode(true);
+              controller.prefillComposer(sessionId, run.prompt);
+            }}
+          >
+            Edit &amp; re-orchestrate
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => controller.setOrchestratorStudioOpen(true)}
+          >
+            Tune ensemble
+          </Button>
+        </div>
+      ) : null}
+    </section>
+  );
+}

@@ -59,6 +59,14 @@ function stepSinkKind(kind: DagStepKind, allowAllTurn: boolean): MutatingSinkKin
   }
 }
 
+export class DagHandlerUnavailableError extends Error {
+  readonly nonRetryable = true;
+  constructor(stepKind: DagStepKind) {
+    super(`DAG handler for '${stepKind}' is not configured.`);
+    this.name = "DagHandlerUnavailableError";
+  }
+}
+
 export class DagExecutor {
   private readonly guard = new CapabilityGuard();
 
@@ -106,7 +114,7 @@ export class DagExecutor {
       const upstreamOutputs: Record<number, Record<string, unknown>> = {};
       for (const depIdx of node.dependsOn) {
         const dep = nodes[depIdx]!;
-        if (dep.status !== "done") {
+        if (dep.status !== "done" && dep.status !== "skipped") {
           return {
             status: "failed",
             nodes,
@@ -115,8 +123,10 @@ export class DagExecutor {
             reason: `Upstream dependency step ${depIdx} (${dep.title}) is ${dep.status}.`,
           };
         }
-        upstreamTaints.push(...dep.taintTags);
-        if (dep.outputJson) upstreamOutputs[depIdx] = dep.outputJson;
+        if (dep.status === "done") {
+          upstreamTaints.push(...dep.taintTags);
+          if (dep.outputJson) upstreamOutputs[depIdx] = dep.outputJson;
+        }
       }
       node.taintTags = normalizeTaintTags(upstreamTaints);
 
@@ -173,43 +183,43 @@ export class DagExecutor {
       const maxAttempts = Math.max(1, 1 + Math.max(0, node.maxRetries));
       let lastErrorMsg = "";
       let succeeded = false;
+      let nonRetryable = false;
 
       while (node.attempts < maxAttempts && !succeeded) {
         node.attempts += 1;
         try {
           if (node.stepKind === "connector_read") {
             const connector = String(node.capabilitySpec?.["connector"] ?? "connector");
-            const raw = handlers.connectorRead
-              ? await handlers.connectorRead(connector, node.prompt ?? node.title, node.capabilitySpec ?? {})
-              : { summary: "" };
+            if (!handlers.connectorRead) throw new DagHandlerUnavailableError("connector_read");
+            const raw = await handlers.connectorRead(connector, node.prompt ?? node.title, node.capabilitySpec ?? {});
             const quarantined = sanitizeQuarantinedOutput(raw, connector, node.outputSchema as { allowedKeys?: string[] } | null);
             node.outputJson = quarantined.data;
             node.taintTags = normalizeTaintTags([...node.taintTags, ...quarantined.taintTags]);
           } else if (node.stepKind === "browser_extract") {
             const url = String(node.capabilitySpec?.["url"] ?? "");
-            const raw = handlers.browserExtract ? await handlers.browserExtract(url, node.prompt ?? node.title) : { summary: "" };
+            if (!handlers.browserExtract) throw new DagHandlerUnavailableError("browser_extract");
+            const raw = await handlers.browserExtract(url, node.prompt ?? node.title);
             const quarantined = sanitizeQuarantinedOutput(raw, "web", node.outputSchema as { allowedKeys?: string[] } | null);
             node.outputJson = quarantined.data;
             node.taintTags = normalizeTaintTags([...node.taintTags, ...quarantined.taintTags]);
           } else if (node.stepKind === "connector_write") {
             const connector = String(node.capabilitySpec?.["connector"] ?? "connector");
+            if (!handlers.connectorWrite) throw new DagHandlerUnavailableError("connector_write");
             const args = { ...(node.capabilitySpec ?? {}), upstreamOutputs };
-            node.outputJson = handlers.connectorWrite
-              ? await handlers.connectorWrite(connector, args, verifiedApprovalHash)
-              : { ok: true };
+            node.outputJson = await handlers.connectorWrite(connector, args, verifiedApprovalHash);
           } else if (node.stepKind === "browser_act") {
             const url = String(node.capabilitySpec?.["url"] ?? "");
+            if (!handlers.browserAct) throw new DagHandlerUnavailableError("browser_act");
             const action = { ...(node.capabilitySpec ?? {}), upstreamOutputs };
-            node.outputJson = handlers.browserAct ? await handlers.browserAct(url, action, verifiedApprovalHash) : { ok: true };
+            node.outputJson = await handlers.browserAct(url, action, verifiedApprovalHash);
           } else if (node.stepKind === "deep_research") {
+            if (!handlers.deepResearch) throw new DagHandlerUnavailableError("deep_research");
             const resumeId = typeof node.capabilitySpec?.["resumeRunId"] === "string" ? node.capabilitySpec["resumeRunId"] : null;
-            node.outputJson = handlers.deepResearch
-              ? await handlers.deepResearch(node.prompt ?? node.title, resumeId)
-              : { summary: "" };
+            node.outputJson = await handlers.deepResearch(node.prompt ?? node.title, resumeId);
           } else if (node.stepKind === "verify_command") {
             const { program, args } = validateVerifyCommandSpec(node.capabilitySpec);
             if (!handlers.verifyCommand) {
-              throw new Error("verify_command handler is not configured");
+              throw new DagHandlerUnavailableError("verify_command");
             }
             const checkRes = await handlers.verifyCommand(program, args);
             node.outputJson = { exitCode: checkRes.exitCode, output: checkRes.output.slice(0, 2_000) };
@@ -227,11 +237,15 @@ export class DagExecutor {
           opts.onCheckpoint?.(nodes);
         } catch (err) {
           lastErrorMsg = err instanceof Error ? err.message : String(err);
+          if (err instanceof DagHandlerUnavailableError) {
+            nonRetryable = true;
+            break;
+          }
         }
       }
 
       if (!succeeded) {
-        if (node.fallbackOnFail && node.effect === "read") {
+        if (!nonRetryable && node.fallbackOnFail && node.effect === "read") {
           node.outputJson = { summary: node.fallbackOnFail, fallbackUsed: true, error: lastErrorMsg };
           node.status = "done";
           node.error = null;

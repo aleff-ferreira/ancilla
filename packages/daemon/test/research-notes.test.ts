@@ -127,4 +127,13 @@ describe("prompt budgets", () => {
     assert.match(prompt, /<CURATED SOURCE FULL TEXT>\n\(Source excerpts were left out/);
     assert.match(prompt, /<SOURCE REGISTRY>\n\[A1-S1\] Source 1 \(https:\/\/example.org\/1\)\n {4}Relevance: reason 1/);
   });
+
+  it("preserves the worker's Sources saved footer when compacting over-budget notes", () => {
+    const footer = "\n\nSources saved by this worker:\n[A1-S1] Key Source (https://example.org/key) - opened - primary evidence";
+    const bigNote = `## Worker A1\n\n${"a".repeat(5_000)}${footer}`;
+    const otherNote = `## Worker A2\n\n${"b".repeat(5_000)}`;
+    const compacted = compactNotes([bigNote, otherNote], 6_500, 400);
+    assert.ok(compacted[0]!.includes("…[compacted]"));
+    assert.ok(compacted[0]!.endsWith(footer), "Sources saved footer must survive compaction");
+  });
 });

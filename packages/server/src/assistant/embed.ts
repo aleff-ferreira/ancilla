@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { ValidationError } from "./profile.js";
 
@@ -48,6 +50,194 @@ export interface EmbeddingSettings {
 export const DEFAULT_EMBEDDING_SETTINGS: Omit<EmbeddingSettings, "baseUrl" | "model"> = { queryPrefix: "", apiKeyEnv: null, minCosine: 0.65, standoutCosine: 0.5, standoutLead: 0.15, most: 2 };
 
 export const EMBEDDING_FILE = "embeddings.json";
+
+/** Explicit allowlist of environment variable names permitted for embedding provider auth headers. */
+export const ALLOWED_EMBEDDING_API_KEY_ENVS: ReadonlySet<string> = new Set([
+  "OPENAI_API_KEY",
+  "EMBEDDING_API_KEY",
+  "EMBEDDINGS_API_KEY",
+  "ANCILLA_EMBEDDING_API_KEY",
+  "ANCILLA_UNSLOTH_API_KEY",
+  "VOYAGE_API_KEY",
+  "COHERE_API_KEY",
+  "JINA_API_KEY",
+  "MISTRAL_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "TOGETHER_API_KEY",
+  "FIREWORKS_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "HUGGINGFACE_API_KEY",
+  "HF_TOKEN",
+  "OLLAMA_API_KEY",
+]);
+
+const INTERNAL_HOST_SUFFIXES = [".local", ".internal", ".arpa", ".ts.net"];
+
+export function isExplicitLoopbackHostname(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, "").trim().toLowerCase().replace(/\.$/, "");
+  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  if (isIP(ip) !== 6) return null;
+  const dbl = ip.indexOf("::");
+  const leftRaw = dbl === -1 ? ip : ip.slice(0, dbl);
+  const rightRaw = dbl === -1 ? "" : ip.slice(dbl + 2);
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1 || isIP(tok) !== 4) return null;
+        const octets = tok.split(".").map(Number);
+        out.push(((octets[0]! << 8) | octets[1]!) >>> 0, ((octets[2]! << 8) | octets[3]!) >>> 0);
+      } else {
+        const val = parseInt(tok, 16);
+        if (!Number.isFinite(val) || val < 0 || val > 0xffff) return null;
+        out.push(val);
+      }
+    }
+    return out;
+  };
+  const left = parsePart(leftRaw);
+  const right = parsePart(rightRaw);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if ((dbl === -1 && missing !== 0) || (dbl !== -1 && missing < 0)) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function parseMappedIpv4(ip: string): string | null {
+  const clean = ip.split("%")[0]!.trim().toLowerCase();
+  const groups = parseIpv6Hextets(clean);
+  if (!groups) return null;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
+  const isMapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+  const isCompat = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && !(g6 === 0 && (g7 === 0 || g7 === 1));
+  const isTranslated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+  if (!isMapped && !isCompat && !isTranslated) return null;
+  return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+}
+
+function isLoopbackIp(ip: string): boolean {
+  const clean = ip.split("%")[0]!.trim().toLowerCase();
+  if (clean === "::1" || clean === "0:0:0:0:0:0:0:1") return true;
+  if (isIP(clean) === 4) {
+    const first = Number(clean.split(".")[0]);
+    return first === 127;
+  }
+  return false;
+}
+
+export function isForbiddenEmbeddingIp(rawIp: string, opts: { allowLoopback?: boolean } = {}): boolean {
+  const ip = rawIp.split("%")[0]!.trim().toLowerCase();
+  if (!ip) return true;
+  const mappedV4 = parseMappedIpv4(ip);
+  if (mappedV4) {
+    // Never permit IPv4-mapped IPv6 bypasses like ::ffff:127.0.0.1 even if allowLoopback is requested.
+    return isForbiddenEmbeddingIp(mappedV4, { allowLoopback: false });
+  }
+  if (isIP(ip) === 4) {
+    const parts = ip.split(".").map(Number);
+    const [a = 0, b = 0, c = 0] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 127) return opts.allowLoopback !== true; // 127.0.0.0/8
+    if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+  const groups = parseIpv6Hextets(ip);
+  if (groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0) return true; // ::
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return opts.allowLoopback !== true; // ::1
+    }
+    if ((g0 & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    if ((g0 & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+    if ((g0 & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+    if (g0 === 0x0064 && g1 === 0xff9b && (g2 === 0 || g2 === 1)) return true; // NAT64
+    return false;
+  }
+  return true;
+}
+
+function parseBaseUrlSyntax(baseUrl: string): { url: URL; host: string; explicitLoopback: boolean } {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new ValidationError("baseUrl", "baseUrl must be an http or https address");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ValidationError("baseUrl", "baseUrl must be an http or https address");
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new ValidationError("baseUrl", "baseUrl must not include credentials, query parameters, or fragments");
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "").trim().toLowerCase();
+  if (!host) throw new ValidationError("baseUrl", "baseUrl must include a host");
+  const normalizedHost = host.replace(/\.$/, "");
+  if (INTERNAL_HOST_SUFFIXES.some((sfx) => normalizedHost === sfx.slice(1) || normalizedHost.endsWith(sfx))) {
+    throw new ValidationError("baseUrl", "baseUrl must not target an internal or local discovery domain");
+  }
+  const explicitLoopback = isExplicitLoopbackHostname(host);
+  if (isIP(host) !== 0 && isForbiddenEmbeddingIp(host, { allowLoopback: explicitLoopback })) {
+    throw new ValidationError("baseUrl", "baseUrl must not target a private, link-local, or restricted IP address");
+  }
+  return { url, host, explicitLoopback };
+}
+
+export async function validateEmbeddingTargetUrl(
+  rawUrl: string,
+  opts?: { lookup?: typeof dnsLookup },
+): Promise<URL> {
+  const { url, host, explicitLoopback } = parseBaseUrlSyntax(rawUrl.trim());
+  if (isIP(host) !== 0) return url;
+  const doLookup = opts?.lookup ?? dnsLookup;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await doLookup(host, { all: true });
+  } catch {
+    throw new ValidationError("baseUrl", "embedding host could not be resolved");
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new ValidationError("baseUrl", "embedding host could not be resolved");
+  }
+  for (const rec of records) {
+    if (explicitLoopback) {
+      if (!isLoopbackIp(rec.address)) {
+        throw new ValidationError("baseUrl", "localhost embedding target must resolve only to loopback addresses");
+      }
+    } else if (isForbiddenEmbeddingIp(rec.address, { allowLoopback: false })) {
+      throw new ValidationError("baseUrl", "embedding host resolves to a private, link-local, or restricted network address");
+    }
+  }
+  return url;
+}
+
+export function resolveAllowedEmbeddingApiKey(
+  apiKeyEnv: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+  storedKey?: string | null,
+): string | null {
+  if (typeof storedKey === "string" && storedKey.length > 0) return storedKey;
+  if (!apiKeyEnv || !ALLOWED_EMBEDDING_API_KEY_ENVS.has(apiKeyEnv)) return null;
+  const val = env[apiKeyEnv];
+  return typeof val === "string" && val.length > 0 ? val : null;
+}
 
 /** The server refused a request as wrong (a 4xx): retrying the same text will not help, unlike a server that is down. */
 export class EmbeddingRejected extends Error {
@@ -108,13 +298,17 @@ export function dequantizeInt8(b: Uint8Array, scale: number): Float32Array {
 }
 
 export function dotInt8(query: Float32Array, b: Uint8Array, scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 0;
+  if (query.length === 0 || b.byteLength === 0 || query.length !== b.byteLength) return 0;
   const signed = new Int8Array(b.buffer, b.byteOffset, b.byteLength);
-  const n = Math.min(query.length, signed.length);
   let acc = 0;
-  for (let i = 0; i < n; i++) {
-    acc += (query[i] ?? 0) * (signed[i] ?? 0);
+  for (let i = 0; i < query.length; i++) {
+    const q = query[i] ?? 0;
+    if (!Number.isFinite(q)) return 0;
+    acc += q * (signed[i] ?? 0);
   }
-  return acc * scale;
+  const out = acc * scale;
+  return Number.isFinite(out) ? out : 0;
 }
 
 /** A short name for an address that does not carry anything that was in it (a password in the URL, a key in the query). */
@@ -126,6 +320,7 @@ export interface OpenAiEmbedderOptions {
   settings: EmbeddingSettings;
   apiKey?: string | null;
   fetchImpl?: typeof fetch;
+  lookup?: typeof dnsLookup;
   /** How long one request may take. */
   timeoutMs?: number;
 }
@@ -139,14 +334,19 @@ export class OpenAiEmbedder implements Embedder {
 
   private async request(inputs: readonly string[], signal?: AbortSignal): Promise<Float32Array[]> {
     const { settings, apiKey } = this.options;
+    await validateEmbeddingTargetUrl(settings.baseUrl, this.options.lookup ? { lookup: this.options.lookup } : undefined);
     const doFetch = this.options.fetchImpl ?? fetch;
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 20_000);
     const response = await doFetch(`${settings.baseUrl.replace(/\/+$/, "")}/embeddings`, {
       method: "POST",
       headers: { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
       body: JSON.stringify({ model: settings.model, input: inputs }),
+      redirect: "manual",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error("the embedding server returned an unexpected redirect");
+    }
     if (response.status >= 400 && response.status < 500) throw new EmbeddingRejected(response.status);
     if (!response.ok) throw new Error(`the embedding server answered ${response.status}`);
     const body = (await response.json()) as { data?: Array<{ embedding?: number[]; index?: number }> };
@@ -189,9 +389,17 @@ export function parseEmbeddingSettings(raw: unknown): EmbeddingSettings {
   };
   const baseUrl = text("baseUrl", 300, true).trim();
   if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) throw new ValidationError("baseUrl", "baseUrl must be an http or https address");
+  parseBaseUrlSyntax(baseUrl);
   const model = text("model", 200, true).trim();
   const apiKeyEnv = text("apiKeyEnv", 100, false).trim();
-  if (apiKeyEnv !== "" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) throw new ValidationError("apiKeyEnv", "apiKeyEnv must be the name of an environment variable");
+  if (apiKeyEnv !== "") {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
+      throw new ValidationError("apiKeyEnv", "apiKeyEnv must be the name of an environment variable");
+    }
+    if (!ALLOWED_EMBEDDING_API_KEY_ENVS.has(apiKeyEnv)) {
+      throw new ValidationError("apiKeyEnv", "apiKeyEnv must be an allowlisted embedding API key environment variable");
+    }
+  }
   const minCosine = raw["minCosine"] === undefined ? DEFAULT_EMBEDDING_SETTINGS.minCosine : raw["minCosine"];
   if (typeof minCosine !== "number" || !Number.isFinite(minCosine) || minCosine < 0.3 || minCosine > 0.95) throw new ValidationError("minCosine", "minCosine must be a number from 0.3 to 0.95");
   const standoutCosine = raw["standoutCosine"] === undefined ? DEFAULT_EMBEDDING_SETTINGS.standoutCosine : raw["standoutCosine"];
@@ -241,14 +449,14 @@ export function embedderFor(
   fetchImpl?: typeof fetch,
   storedKey?: string | null,
 ): OpenAiEmbedder {
-  const key = storedKey || (settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null);
+  const key = resolveAllowedEmbeddingApiKey(settings.apiKeyEnv, env, storedKey);
   return new OpenAiEmbedder({ settings, apiKey: key, ...(fetchImpl ? { fetchImpl } : {}) });
 }
 
 /** Whether a saved secret or the variable that should hold the key is set, without saying what it holds. */
 export function keyIsSet(settings: EmbeddingSettings, env: NodeJS.ProcessEnv = process.env, storedKey?: string | null): boolean {
   if (typeof storedKey === "string" && storedKey.length > 0) return true;
-  return settings.apiKeyEnv !== null && (env[settings.apiKeyEnv] ?? "") !== "";
+  return resolveAllowedEmbeddingApiKey(settings.apiKeyEnv, env, null) !== null;
 }
 
 export type EmbeddingTest = { ok: true; dimensions: number; ms: number } | { ok: false; error: string };
@@ -259,14 +467,19 @@ export async function testEmbedding(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl?: typeof fetch,
   storedKey?: string | null,
+  lookup?: typeof dnsLookup,
 ): Promise<EmbeddingTest> {
   const started = Date.now();
   try {
+    if (settings.apiKeyEnv !== null && !ALLOWED_EMBEDDING_API_KEY_ENVS.has(settings.apiKeyEnv)) {
+      return { ok: false, error: "apiKeyEnv is not an allowlisted embedding API key environment variable" };
+    }
     const embedder = new OpenAiEmbedder({
       settings,
-      apiKey: storedKey || (settings.apiKeyEnv ? (env[settings.apiKeyEnv] ?? null) : null),
+      apiKey: resolveAllowedEmbeddingApiKey(settings.apiKeyEnv, env, storedKey),
       timeoutMs: 8000,
       ...(fetchImpl ? { fetchImpl } : {}),
+      ...(lookup ? { lookup } : {}),
     });
     const [vector] = await embedder.embed(["a short sentence to try the model on"]);
     if (!vector || vector.length === 0) return { ok: false, error: "the server answered, but with no vector" };

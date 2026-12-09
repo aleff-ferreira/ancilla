@@ -292,4 +292,77 @@ describe("Companion Tailscale fleet discovery and local hardware telemetry", () 
     assert.equal(media.modelDetails?.["flux-1-dev"]?.ready, false);
     assert.match(media.modelDetails?.["sensenova-u1.6"]?.description ?? "", /image-generation/);
   });
+
+  it("exposes accurate profiles for all 7 local Unsloth models including cellgemma 16384 without overriding explicit fields or non-target models", () => {
+    const raw = JSON.stringify({
+      object: "list",
+      data: [
+        { id: "unsloth/Qwen4-35B-A3B-GGUF" },
+        { id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF" },
+        { id: "google/cellgemma-e4b", display_name: "cellgemma-e4b" },
+        { id: "qwen4", alias_for: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" },
+        { id: "qwen4-long", alias_for: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" },
+        { id: "qwen4-uncensored", alias_for: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M" },
+        { id: "cellgemma", alias_for: "google/cellgemma-e4b" },
+        { id: "gemma-3-27b" },
+        { id: "qwen4-35b", context_length: 32768 },
+      ],
+    });
+    const parsed = extractModelMetadataFromOpenAiPayload(raw);
+
+    assert.equal(parsed.modelDetails["cellgemma"]?.contextLength, 16384);
+    assert.equal(parsed.modelDetails["cellgemma"]?.supportsTools, false);
+    assert.equal(parsed.modelDetails["cellgemma"]?.isConversational, false);
+    assert.deepEqual(parsed.modelDetails["cellgemma"]?.supportedReasoningEfforts, []);
+    assert.equal(parsed.modelDetails["cellgemma"]?.defaultReasoningEffort, null);
+    assert.equal(parsed.modelDetails["cellgemma"]?.modelFamily, "cellgemma");
+    assert.match(parsed.modelDetails["cellgemma"]?.description ?? "", /16K ctx/);
+
+    assert.equal(parsed.modelDetails["google/cellgemma-e4b"]?.contextLength, 16384);
+    assert.equal(parsed.modelDetails["google/cellgemma-e4b"]?.supportsTools, false);
+    assert.equal(parsed.modelDetails["google/cellgemma-e4b"]?.isConversational, false);
+
+    assert.equal(parsed.modelDetails["qwen4"]?.contextLength, 65536);
+    assert.deepEqual(parsed.modelDetails["qwen4"]?.supportedReasoningEfforts, ["none", "low", "medium", "high", "xhigh"]);
+    assert.equal(parsed.modelDetails["qwen4"]?.defaultReasoningEffort, null);
+    assert.equal(parsed.modelDetails["qwen4"]?.supportsTools, true);
+    assert.equal(parsed.modelDetails["qwen4"]?.isConversational, true);
+    assert.equal(parsed.modelDetails["qwen4"]?.modelFamily, "qwen");
+
+    assert.equal(parsed.modelDetails["unsloth/Qwen4-35B-A3B-GGUF"]?.contextLength, 65536);
+    assert.equal(parsed.modelDetails["qwen4-long"]?.contextLength, 131072);
+
+    assert.equal(parsed.modelDetails["qwen4-uncensored"]?.contextLength, 65536);
+    assert.deepEqual(parsed.modelDetails["qwen4-uncensored"]?.supportedReasoningEfforts, ["low", "high", "xhigh"]);
+    assert.equal(parsed.modelDetails["AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]?.contextLength, 65536);
+    assert.deepEqual(parsed.modelDetails["AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]?.supportedReasoningEfforts, ["low", "high", "xhigh"]);
+
+    // Non-target models must not be overwritten with cellgemma/qwen4 profiles.
+    assert.equal(parsed.modelDetails["gemma-3-27b"], undefined);
+    assert.equal(parsed.modelDetails["qwen4-35b"]?.contextLength, 32768);
+    assert.equal(parsed.modelDetails["qwen4-35b"]?.modelFamily, undefined);
+
+    // Explicit values on /v1/models must always win over inferred defaults.
+    const explicit = extractModelMetadataFromOpenAiPayload(
+      JSON.stringify({
+        data: [
+          {
+            id: "cellgemma",
+            context_length: 8192,
+            supports_tools: true,
+            is_conversational: true,
+            supported_reasoning_efforts: ["low"],
+            default_reasoning_effort: "low",
+            model_family: "custom-gemma",
+          },
+        ],
+      }),
+    );
+    assert.equal(explicit.modelDetails["cellgemma"]?.contextLength, 8192);
+    assert.equal(explicit.modelDetails["cellgemma"]?.supportsTools, true);
+    assert.equal(explicit.modelDetails["cellgemma"]?.isConversational, true);
+    assert.deepEqual(explicit.modelDetails["cellgemma"]?.supportedReasoningEfforts, ["low"]);
+    assert.equal(explicit.modelDetails["cellgemma"]?.defaultReasoningEffort, "low");
+    assert.equal(explicit.modelDetails["cellgemma"]?.modelFamily, "custom-gemma");
+  });
 });

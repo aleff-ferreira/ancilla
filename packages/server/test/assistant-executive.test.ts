@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { DagExecutor } from "../src/assistant/dag.js";
 import { AmbiguousStartError, Executive, type ExecutiveHost } from "../src/assistant/executive.js";
 import { FakeHost, flush } from "../src/assistant/eval/fakeHost.js";
+import { distillProceduralSkill } from "../src/assistant/innerThoughts.js";
+import { buildPrivilegedPlan } from "../src/assistant/planner.js";
+import { handleAssistant } from "../src/assistant/routes.js";
 import { nextRun, validZone, zonedToUtc, type ScheduleRule } from "../src/assistant/schedule.js";
+import { AssistantService } from "../src/assistant/service.js";
 import { MemoryStore, ValidationError } from "../src/assistant/store.js";
 import { dismissSuggestion, startAutonomous, suggest } from "../src/assistant/suggest.js";
 import { TaskStore, parseScheduleSpec, parseTaskSpec, runVerifier, type FileRead, type NewTask } from "../src/assistant/tasks.js";
@@ -625,5 +630,341 @@ describe("a check reads the project and nothing else", () => {
     assert.equal((await runVerifier({ type: "manual" }, read)).manual, true);
     const broken = await runVerifier({ type: "file_exists", path: "a.txt" }, async () => { throw new Error("denied"); });
     assert.match(broken.evidence, /could not be read: denied/);
+  });
+});
+
+describe("DAG executor and Executive state machine hardening", () => {
+  it("DagExecutor fails closed when required adapter handlers are missing and ignores fallbackOnFail", async () => {
+    const executor = new DagExecutor();
+    for (const stepKind of ["connector_read", "browser_extract", "connector_write", "browser_act", "deep_research"] as const) {
+      const nodes = executor.createNodes([
+        {
+          title: `Missing ${stepKind}`,
+          stepKind,
+          prompt: "run",
+          effect: stepKind === "connector_write" || stepKind === "browser_act" ? "write" : "read",
+          dependsOn: [],
+          capabilitySpec: { connector: "github", url: "https://example.com" },
+          outputSchema: null,
+          fallbackOnFail: "should not fabricate success",
+          maxRetries: 2,
+          verifier: null,
+        },
+      ]);
+      const outcome = await executor.execute(nodes, {}, { yoloEnabled: true });
+      if (stepKind === "connector_write" || stepKind === "browser_act") {
+        // First gates on approval, then fails closed when approved without handler
+        assert.equal(outcome.status, "blocked_approval");
+        const approved = await executor.execute(outcome.nodes, {}, {
+          yoloEnabled: true,
+          approvedHashes: new Set([outcome.requiredApprovalHash!]),
+        });
+        assert.equal(approved.status, "failed");
+        assert.match(approved.reason, /DAG handler for '.*' is not configured/i);
+        assert.equal(approved.nodes[0]?.attempts, 1, "non-retryable handler unavailability must not retry");
+      } else {
+        assert.equal(outcome.status, "failed");
+        assert.match(outcome.reason, /DAG handler for '.*' is not configured/i);
+        assert.equal(outcome.nodes[0]?.attempts, 1);
+      }
+    }
+  });
+
+  it("DagExecutor accepts skipped upstream dependencies as satisfied", async () => {
+    const executor = new DagExecutor();
+    const nodes = executor.createNodes([
+      {
+        title: "Skipped step",
+        stepKind: "provider_turn",
+        prompt: "skip me",
+        effect: "read",
+        dependsOn: [],
+        capabilitySpec: null,
+        outputSchema: null,
+        fallbackOnFail: null,
+        maxRetries: 0,
+        verifier: null,
+      },
+      {
+        title: "Downstream step",
+        stepKind: "provider_turn",
+        prompt: "run me",
+        effect: "read",
+        dependsOn: [0],
+        capabilitySpec: null,
+        outputSchema: null,
+        fallbackOnFail: null,
+        maxRetries: 0,
+        verifier: null,
+      },
+    ]);
+    nodes[0]!.status = "skipped";
+    const outcome = await executor.execute(nodes, { providerTurn: async () => ({ done: true }) }, { yoloEnabled: true });
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.nodes[1]?.status, "done");
+  });
+
+  it("Executive fails closed on omitted dagHandlers, drains concurrent tickAgain, and guards paused during async step failure", async () => {
+    const r = rig();
+    const tMissing = r.exec.create({
+      ...spec(r, { goal: "Missing connector handler" }),
+      allowWrites: false,
+      steps: [
+        {
+          title: "Read external",
+          stepKind: "connector_read",
+          prompt: "fetch",
+          effect: "read",
+          verifier: null,
+          dependsOn: [],
+          capabilitySpec: { connector: "github" },
+          fallbackOnFail: "fake fallback should not run",
+          maxRetries: 2,
+        },
+      ],
+    });
+    for (let i = 0; i < 40 && r.tasks.require(tMissing.id).status !== "blocked"; i += 1) {
+      await flush();
+    }
+    const blocked = r.tasks.require(tMissing.id);
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.reason, /DAG handler for '.*' is not configured/i);
+
+    // Pause while an async connectorRead is in flight and rejects -> task stays paused, fallbackOnFail does not overwrite!
+    let rejectRead!: (err: Error) => void;
+    const r2 = rig();
+    const exec2 = new Executive(r2.tasks, r2.host, {
+      profile: () => r2.store.getProfile(),
+      memory: () => null,
+      changed: () => undefined,
+      dagHandlers: {
+        connectorRead: () =>
+          new Promise((_, reject) => {
+            rejectRead = reject;
+          }),
+      },
+    });
+    const tPause = exec2.create({
+      ...spec(r2, { goal: "Inflight connector read" }),
+      allowWrites: false,
+      steps: [
+        {
+          title: "Read external",
+          stepKind: "connector_read",
+          prompt: "fetch",
+          effect: "read",
+          verifier: null,
+          dependsOn: [],
+          capabilitySpec: { connector: "github" },
+          fallbackOnFail: "fallback note",
+        },
+      ],
+    });
+    await flush();
+    exec2.pause(tPause.id);
+    rejectRead(new Error("network drop"));
+    await flush();
+    assert.equal(r2.tasks.require(tPause.id).status, "paused");
+
+    // Concurrent tick(): schedule due check triggered while tick() is already running runs via tickAgain!
+    const r3 = rig();
+    r3.tasks.createSchedule(
+      parseScheduleSpec(
+        { goal: "Follow-up build check", cwd: "/work/atlas", kind: "interval", everyMinutes: 15, tz: "UTC", maxRuns: 2 },
+        r3.store.getProfile(),
+        (c) => c,
+        T0,
+      ),
+      T0,
+    );
+    const p1 = r3.exec.tick();
+    r3.clock.t = T0 + 16 * MIN;
+    const p2 = r3.exec.tick();
+    await Promise.all([p1, p2]);
+    await flush();
+    assert.equal(r3.tasks.list().length, 1, "concurrent tick() must queue tickAgain rather than dropping the run");
+  });
+
+  it("enforces URL scheme, Meta domain, and SSRF policy on POST /api/assistant/tasks & parseTaskSpec, and rejects replayed write skills when allowWrites is false", async () => {
+    const r = rig();
+    const service = new AssistantService(r.store, {
+      log: () => {},
+      emit: () => {},
+      now: () => r.clock.t,
+      host: r.host,
+    });
+    const postTasks = (body: Record<string, unknown>) =>
+      handleAssistant(
+        { get: () => service, unavailable: () => null },
+        { method: "POST", path: "/api/assistant/tasks", query: new URLSearchParams(), body: async () => body },
+      );
+
+    try {
+      for (const badUrls of [
+        ["https://facebook.com/private"],
+        ["http://169.254.169.254/latest/meta-data/"],
+        ["http://127.0.0.1:8787/api/health"],
+        ["http://[::ffff:127.0.0.1]/"],
+        ["file:///etc/passwd"],
+        ["javascript:alert(1)"],
+        [123],
+      ]) {
+        const res = await postTasks({ goal: "Inspect page", general: true, urls: badUrls });
+        assert.equal(res?.status, 400, `expected 400 for urls=${JSON.stringify(badUrls)}`);
+      }
+
+      // Direct parseTaskSpec also rejects restricted/SSRF browser_extract and browser_act step URLs
+      for (const badStepUrl of ["https://instagram.com/user", "http://10.0.0.5/admin", "file:///etc/shadow"]) {
+        assert.throws(
+          () =>
+            parseTaskSpec(
+              {
+                goal: "Browse step",
+                cwd: "/work/atlas",
+                allowWrites: true,
+                steps: [{ title: "Extract", stepKind: "browser_extract", capabilitySpec: { url: badStepUrl } }],
+              },
+              r.store.getProfile(),
+              (c) => c,
+            ),
+          ValidationError,
+        );
+      }
+
+      // Valid public https:// URL returns 201 and persists browser_extract step
+      const goodRes = await postTasks({ goal: "Check docs", general: true, urls: ["https://example.com/docs"] });
+      assert.equal(goodRes?.status, 201);
+      const createdId = ((goodRes?.body as { task?: { id?: string } })?.task?.id) ?? "";
+      const createdSteps = service.tasks.steps(createdId);
+      assert.equal(createdSteps[0]?.stepKind, "browser_extract");
+      assert.equal(createdSteps[0]?.capabilitySpec?.["url"], "https://example.com/docs");
+
+      // buildPrivilegedPlan rejects replayed procedural_skills with effect="write" when allowWrites=false
+      const scope = { kind: "project" as const, key: "/work/atlas" };
+      distillProceduralSkill(r.store, {
+        scope,
+        name: "Write release notes",
+        triggerPattern: "publish atlas release notes",
+        steps: [{ title: "Edit notes", stepKind: "provider_turn", prompt: "write changelog" }],
+      });
+      r.store.write(() => {
+        r.store.run("UPDATE procedural_skills SET steps_json = ? WHERE name = ?", [
+          JSON.stringify([
+            {
+              title: "Mutate repo",
+              stepKind: "provider_turn",
+              effect: "write",
+              dependsOn: [],
+              prompt: "modify files",
+            },
+          ]),
+          "Write release notes",
+        ]);
+      });
+
+      const readOnlyPlan = buildPrivilegedPlan({
+        goal: "publish atlas release notes",
+        cwd: "/work/atlas",
+        allowWrites: false,
+        store: r.store,
+      });
+      assert.equal(readOnlyPlan.length, 1);
+      assert.equal(readOnlyPlan[0]?.effect, "read");
+      assert.notEqual(readOnlyPlan[0]?.title, "Mutate repo");
+
+      // Replayed skill with allowWrites=true succeeds
+      const writePlan = buildPrivilegedPlan({
+        goal: "publish atlas release notes",
+        cwd: "/work/atlas",
+        allowWrites: true,
+        store: r.store,
+      });
+      assert.equal(writePlan[0]?.title, "Mutate repo");
+      assert.equal(writePlan[0]?.effect, "write");
+
+      // Tier-5 regression: parseTaskSpec, POST /api/assistant/tasks, and POST /api/assistant/schedules must reject
+      // connector_write / browser_act when allowWrites is false and must validate verify_command capabilitySpec.
+      const postSchedules = (body: Record<string, unknown>) =>
+        handleAssistant(
+          { get: () => service, unavailable: () => null },
+          { method: "POST", path: "/api/assistant/schedules", query: new URLSearchParams(), body: async () => body },
+        );
+
+      for (const writeStep of [
+        { title: "Send mail", stepKind: "connector_write", capabilitySpec: { connector: "gmail", to: "x@y.com" } },
+        { title: "Send mail spoofed", stepKind: "connector_write", effect: "read", capabilitySpec: { connector: "gmail" } },
+        { title: "Click submit", stepKind: "browser_act", capabilitySpec: { url: "https://example.com/form" } },
+        { title: "Click spoofed", stepKind: "browser_act", effect: "read", capabilitySpec: { url: "https://example.com/form" } },
+      ]) {
+        assert.throws(
+          () =>
+            parseTaskSpec(
+              { goal: "Attempt write step", cwd: "/work/atlas", allowWrites: false, steps: [writeStep] },
+              r.store.getProfile(),
+              (c) => c,
+            ),
+          ValidationError,
+          `parseTaskSpec must reject ${writeStep.stepKind} when allowWrites=false`,
+        );
+
+        const taskRes = await postTasks({
+          goal: "Attempt write step via API",
+          general: true,
+          allowWrites: false,
+          steps: [writeStep],
+        });
+        assert.equal(taskRes?.status, 400, `POST /tasks must return 400 for ${writeStep.stepKind} with allowWrites=false`);
+
+        const schRes = await postSchedules({
+          goal: "Attempt scheduled write step",
+          cwd: "/work/atlas",
+          kind: "interval",
+          everyMinutes: 30,
+          tz: "UTC",
+          maxRuns: 2,
+          allowWrites: false,
+          steps: [writeStep],
+        });
+        assert.equal(schRes?.status, 400, `POST /schedules must return 400 for ${writeStep.stepKind} with allowWrites=false`);
+      }
+
+      for (const badVerify of [
+        { program: "rm", args: ["-rf", "/"] },
+        { program: "node", args: ["--eval=console.log(1)"] },
+        null,
+      ]) {
+        const badVerifyStep = { title: "Bad verify", stepKind: "verify_command", capabilitySpec: badVerify };
+        assert.throws(
+          () =>
+            parseTaskSpec(
+              { goal: "Run bad verify", cwd: "/work/atlas", steps: [badVerifyStep] },
+              r.store.getProfile(),
+              (c) => c,
+            ),
+          ValidationError,
+          `parseTaskSpec must reject invalid verify_command ${JSON.stringify(badVerify)}`,
+        );
+
+        const taskRes = await postTasks({
+          goal: "Run bad verify via API",
+          general: true,
+          steps: [badVerifyStep],
+        });
+        assert.equal(taskRes?.status, 400, `POST /tasks must return 400 for invalid verify_command ${JSON.stringify(badVerify)}`);
+
+        const schRes = await postSchedules({
+          goal: "Run bad verify on schedule",
+          cwd: "/work/atlas",
+          kind: "interval",
+          everyMinutes: 30,
+          tz: "UTC",
+          maxRuns: 2,
+          steps: [badVerifyStep],
+        });
+        assert.equal(schRes?.status, 400, `POST /schedules must return 400 for invalid verify_command ${JSON.stringify(badVerify)}`);
+      }
+    } finally {
+      service.close();
+    }
   });
 });

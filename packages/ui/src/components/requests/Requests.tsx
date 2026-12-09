@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useId, type FormEvent, type ReactNode } from "react";
 import { useApp, useController, useOptionalController } from "../../app/context.js";
 import { describeApproval, formatFullDate } from "../../model/format.js";
+import { providerBadgeName } from "../../model/models.js";
 import { stepSegs, type Glyph } from "../../model/runCard.js";
 import type { TaskPlanView } from "../../model/taskPlan.js";
 import type { LocalEcho } from "../../model/fold.js";
@@ -183,7 +184,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
           })}
 
           {choiceList.length === 0 && (
-            <p className="text-xs text-muted">No choices were offered. Decide in the Muse terminal.</p>
+            <p className="text-xs text-muted">No choices were offered. Decide in the {actorName} terminal.</p>
           )}
 
           {!isThreadArmed && primaryApprovedChoice && (
@@ -344,6 +345,11 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
   const ctrl = useController();
   const req = props.request;
   const isInputBusy = useApp((st) => Boolean(st.busy[`input:${req.userInputId}`]));
+  const questionActorName = useApp((st) => {
+    const pid = st.sessions[req.sessionId]?.providerId;
+    if (!pid || pid === "muse") return "Muse";
+    return st.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
+  });
   const questionSeries = req.questions ?? [];
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
   const [chosenSelections, setChosenSelections] = useState<UserSelectionsMap>({});
@@ -436,14 +442,19 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
   const isCurAnswered = verifyQuestionAnswered(curQuestion, chosenSelections, freeTextValues);
 
   return (
-    <section aria-label="Muse has a question" data-request-id={req.userInputId} className={REQUEST_CARD_BASE_CLASS}>
+    <section
+      aria-label={`${questionActorName} has a question`}
+      data-request-panel=""
+      data-request-id={req.userInputId}
+      className={REQUEST_CARD_BASE_CLASS}
+    >
       <header className="flex items-start gap-3 px-4 pt-3.5">
         <div className="mt-px flex size-7 shrink-0 items-center justify-center rounded-lg bg-warn-soft text-warn-text">
           <ChatCircleDotsIcon size={15} />
         </div>
         <article key={curQuestion.id} className="enter-up flex-1 min-w-0">
           <p className="text-2xs font-medium text-subtle">
-            {curQuestion.header || "Muse has a question"}
+            {curQuestion.header || `${questionActorName} has a question`}
           </p>
           <h3
             id={`q-${req.userInputId}-${curQuestion.id}`}
@@ -745,9 +756,9 @@ export function ReadOnlyNotice(props: { reason: string | null; onRetry: () => vo
     <aside className="flex items-start gap-3 rounded-2xl bg-sunken px-4 py-3 shadow-[0_0_0_1px_var(--border)]">
       <LockIcon size={15} className="mt-0.5 shrink-0 text-subtle" />
       <article className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-fg">Open in another Muse session</p>
+        <p className="text-sm font-medium text-fg">Open in another session</p>
         <div className="mt-0.5 text-xs text-muted">
-          Another host, usually the Muse terminal, holds this thread. Close it there, then take over here.
+          Another host holds this thread. Close it there, then take over here.
         </div>
       </article>
       <Button size="sm" loading={props.busy} onClick={props.onRetry}>Take over</Button>

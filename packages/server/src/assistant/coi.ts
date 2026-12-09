@@ -68,7 +68,8 @@ export function computeCostOfInterruption(signal: DesktopFocusSignal): number {
 
 export function dailyInterruptCount(store: MemoryStore, now = store.now()): number {
   const raw = store.getMeta(`interrupts:${dayKey(now)}`);
-  return Math.max(0, Number(raw ?? 0));
+  const parsed = Number(raw ?? 0);
+  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
 }
 
 function incrementDailyInterrupts(store: MemoryStore, now = store.now()): void {
@@ -87,6 +88,7 @@ export function createPulseBriefing(
   candidate: ProactiveCandidate,
   coi: number,
   now = store.now(),
+  kind: "pulse" | "interrupt" = "pulse",
 ): string | null {
   if (store.schema().version < 9) return null;
   const id = briefingId();
@@ -94,11 +96,12 @@ export function createPulseBriefing(
   const sourceItemIds = [...(candidate.sourceItemIds ?? [])];
   store.write(() => {
     store.run(
-      "INSERT INTO pulse_briefings (id, scope_kind, scope_key, kind, title, body, coi_at_creation, status, pro_event_id, scene_id, source_item_ids, created_at, read_at) VALUES (?, ?, ?, 'pulse', ?, ?, ?, 'unread', ?, ?, ?, ?, NULL)",
+      "INSERT INTO pulse_briefings (id, scope_kind, scope_key, kind, title, body, coi_at_creation, status, pro_event_id, scene_id, source_item_ids, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, ?, ?, NULL)",
       [
         id,
         scope.kind,
         scope.key,
+        kind,
         candidate.title.slice(0, 160),
         candidate.body.slice(0, 1200),
         coi,

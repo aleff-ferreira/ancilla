@@ -37,7 +37,7 @@ export const DEFAULT_RESEARCH_CONFIG: ResearchConfig = {
   windowMinMinutes: 3,
   windowMaxMinutes: 10,
   maxRounds: 12,
-  maxParallel: 3,
+  maxParallel: 2,
   workerMaxToolCalls: 25,
   workerMaxSearches: 3,
   workerMaxReads: 10,

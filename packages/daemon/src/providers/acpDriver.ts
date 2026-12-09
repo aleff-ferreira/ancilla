@@ -1,15 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
-import type { ApprovalMode, CommandConnection } from "../sessions.js";
+import { REASONING_EFFORTS, type ApprovalMode, type CommandConnection, type ReasoningEffort } from "../sessions.js";
 import {
   CanonicalSessionRuntime,
   type CanonicalSessionState,
   type CanonicalTurnContext,
 } from "./canonicalRuntime.js";
 import { StdioJsonRpcPeer, type StdioJsonRpcPeerOptions } from "./jsonRpcStdio.js";
+import {
+  projectWorkingMemoryPacket,
+  renderWorkingMemoryPacket,
+  type WorkingPacketMessage,
+} from "./workingMemory.js";
 import {
   ACP_CAPABILITIES,
   type AgentHost,
@@ -50,14 +55,77 @@ function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function confinePath(workspaceRoot: string, targetPath: string): string {
+const SENSITIVE_TERMINAL_ENV_RE =
+  /(?:^ANCILLA_|_API_KEY$|_API_TOKEN$|_SECRET$|_SECRET_ACCESS_KEY$|_SESSION_TOKEN$|_AUTH_TOKEN$|_ACCESS_TOKEN$|_REFRESH_TOKEN$|_PRIVATE_KEY$|_PASSWORD$|^GH_TOKEN$|^GITHUB_TOKEN$|^COPILOT_GITHUB_TOKEN$|^HF_TOKEN$|^NPM_TOKEN$)/i;
+
+function scrubbedTerminalEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_TERMINAL_ENV_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+async function confinePath(
+  workspaceRoot: string,
+  targetPath: string,
+  options: { allowMissingLeaf?: boolean } = {},
+): Promise<string> {
   const root = resolve(workspaceRoot);
   const resolved = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
   const rel = relative(root, resolved);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`Path "${targetPath}" is outside workspace "${root}".`);
   }
-  return resolved;
+
+  const realRoot = await realpath(root).catch(() => root);
+  const realRootPrefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+
+  const segments = rel ? rel.split(sep).filter((s) => s.length > 0 && s !== ".") : [];
+  let cursor = root;
+  for (const segment of segments) {
+    cursor = resolve(cursor, segment);
+    const info = await lstat(cursor).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink()) {
+      const targetReal = await realpath(cursor).catch(() => null);
+      if (!targetReal || (targetReal !== realRoot && !targetReal.startsWith(realRootPrefix))) {
+        throw new Error(`Path "${targetPath}" resolves outside workspace "${realRoot}".`);
+      }
+    }
+  }
+
+  if (!options.allowMissingLeaf) {
+    const realTarget = await realpath(resolved);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) {
+      throw new Error(`Path "${targetPath}" resolves outside workspace "${realRoot}".`);
+    }
+    return realTarget;
+  }
+
+  let probe = resolved;
+  const missingTail: string[] = [];
+  while (true) {
+    const info = await lstat(probe).catch(() => null);
+    if (info) {
+      const realAncestor = await realpath(probe);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRootPrefix)) {
+        throw new Error(`Path "${targetPath}" resolves outside workspace "${realRoot}".`);
+      }
+      return missingTail.length > 0 ? join(realAncestor, ...missingTail) : realAncestor;
+    }
+    if (probe === root) {
+      return resolved;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) {
+      throw new Error(`Path "${targetPath}" is outside workspace "${realRoot}".`);
+    }
+    missingTail.unshift(basename(probe));
+    probe = parent;
+  }
 }
 
 export interface AcpAgentHostOptions extends StdioJsonRpcPeerOptions {
@@ -78,6 +146,8 @@ export class AcpAgentHost implements AgentHost {
   private agentLoadSessionSupported = false;
   private readonly discoveredModels = new Map<string, Record<string, unknown>>();
   private modelConfigOptionId: string | null = null;
+  private thoughtLevelConfigOptionId: string | null = null;
+  private discoveredEfforts: string[] = [];
   private modelProbeInFlight: Promise<void> | null = null;
   private readonly activeTurns = new Map<string, ActiveAcpTurn>();
   private readonly terminals = new Map<string, ManagedTerminal>();
@@ -100,6 +170,7 @@ export class AcpAgentHost implements AgentHost {
       onListModels: (session) => this.handleListModels(session),
       onSetModel: (session, modelId) => this.handleSetModel(session, modelId),
       onSetApprovalMode: (session, mode) => this.handleSetApprovalMode(session, mode),
+      onSetReasoningEffort: (session, effort) => this.handleSetReasoningEffort(session, effort),
       onForkSession: (source) => this.handleForkSession(source),
     });
 
@@ -174,6 +245,25 @@ export class AcpAgentHost implements AgentHost {
     return this.peer.close();
   }
 
+  forgetSession(sessionId: string): void {
+    const existing = this.runtime.getSession(sessionId);
+    if (existing?.externalSessionId) {
+      this.activeTurns.delete(existing.externalSessionId);
+    }
+    this.needsHistorySeed.delete(sessionId);
+    for (const [termId, term] of this.terminals) {
+      if (term.sessionId === sessionId) {
+        this.terminals.delete(termId);
+        try {
+          term.child.kill("SIGTERM");
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.runtime.forgetSession(sessionId);
+  }
+
   // ------------------------------------------------------------------ Session & Turn Hooks
 
   private async handleStartSession(opts: {
@@ -225,7 +315,7 @@ export class AcpAgentHost implements AgentHost {
         approvalMode: session.approvalMode,
         modelId: session.modelId,
       });
-      if (session.turnCount > 0 && created.externalSessionId) {
+      if ((session.turnCount > 0 || session.items.size > 0) && created.externalSessionId) {
         this.needsHistorySeed.add(session.sessionId);
       }
       return created;
@@ -245,7 +335,9 @@ export class AcpAgentHost implements AgentHost {
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
     const { session, turnId, prompt, images } = ctx;
+    let newlyStarted = false;
     if (!session.externalSessionId) {
+      const hasPriorContext = session.turnCount > 0 || session.items.size > 0;
       const started = await this.handleStartSession({
         sessionId: session.sessionId,
         workspaceRoot: session.workspaceRoot,
@@ -253,10 +345,17 @@ export class AcpAgentHost implements AgentHost {
         modelId: session.modelId,
       });
       session.externalSessionId = started.externalSessionId ?? null;
+      newlyStarted = true;
+      if (hasPriorContext && session.externalSessionId) {
+        this.needsHistorySeed.add(session.sessionId);
+      }
     }
     const extId = session.externalSessionId;
     if (!extId) {
       throw new Error("ACP agent did not return a sessionId.");
+    }
+    if (newlyStarted && ctx.reasoningEffort !== null) {
+      await this.handleSetReasoningEffort(session, ctx.reasoningEffort);
     }
 
     let effectivePrompt = prompt;
@@ -389,6 +488,36 @@ export class AcpAgentHost implements AgentHost {
     await this.peer.request("session/set_mode", { sessionId: session.externalSessionId, modeId }).catch(() => undefined);
   }
 
+  private async handleSetReasoningEffort(session: CanonicalSessionState, effort: ReasoningEffort | null): Promise<void> {
+    if (!session.externalSessionId || !this.thoughtLevelConfigOptionId) {
+      return;
+    }
+    let value: string | null = null;
+    if (effort === null) {
+      if (this.discoveredEfforts.includes("auto")) value = "auto";
+      else if (this.discoveredEfforts.includes("default")) value = "default";
+      else return;
+    } else if (this.discoveredEfforts.length === 0 || this.discoveredEfforts.includes(effort)) {
+      value = effort;
+    } else {
+      const allowed = REASONING_EFFORTS.filter((level) => this.discoveredEfforts.includes(level));
+      if (allowed.length > 0) {
+        const rank = REASONING_EFFORTS.indexOf(effort);
+        value = allowed.findLast((level) => REASONING_EFFORTS.indexOf(level) <= rank) ?? allowed[0] ?? null;
+      } else {
+        value = effort;
+      }
+    }
+    if (!value) return;
+    await this.peer
+      .request("session/set_config_option", {
+        sessionId: session.externalSessionId,
+        configId: this.thoughtLevelConfigOptionId,
+        value,
+      })
+      .catch(() => undefined);
+  }
+
   // ------------------------------------------------------------------ Incoming ACP Notifications & Requests
 
   private handleNotification(method: string, rawParams: unknown): void {
@@ -460,9 +589,12 @@ export class AcpAgentHost implements AgentHost {
 
         let itemId = active.toolItems.get(callId);
         if (!itemId) {
+          const isTainted = toolKind === "fetch" || toolKind === "search";
           itemId = this.runtime.startToolCall(session, active.turnId, {
             tool: toolKind === "search" ? "web_search" : toolKind === "fetch" ? "web_fetch" : title,
             args: argsStr,
+            tainted: isTainted,
+            ...(isTainted ? { taintTags: [toolKind] } : {}),
             extra: { callId, acpKind: toolKind },
           });
           active.toolItems.set(callId, itemId);
@@ -518,9 +650,11 @@ export class AcpAgentHost implements AgentHost {
         const commandText = str(asRecord(rawInput)?.["command"]);
 
         const turnId = session.activeTurnId ?? "turn";
+        const isTaintedSource = toolKind === "fetch" || toolKind === "search";
         const decision = await this.runtime.requestApproval(session, turnId, {
           toolName: title,
           rawArgs: rawInput ? JSON.stringify(rawInput) : "",
+          forcePrompt: isTaintedSource || this.runtime.hasTaintedToolCalls(session),
           subject: commandText
             ? { kind: "command", command: commandText, toolName: title }
             : firstPath || toolKind === "edit" || toolKind === "delete"
@@ -553,7 +687,7 @@ export class AcpAgentHost implements AgentHost {
         const root = session?.workspaceRoot ?? this.target.cwd;
         const path = str(params["path"]);
         if (!path) throw new Error("path is required.");
-        const safe = confinePath(root, path);
+        const safe = await confinePath(root, path);
         const text = await readFile(safe, "utf8");
         const line = typeof params["line"] === "number" ? Math.max(1, params["line"]) : null;
         const limit = typeof params["limit"] === "number" ? Math.max(1, params["limit"]) : null;
@@ -573,10 +707,11 @@ export class AcpAgentHost implements AgentHost {
         const path = str(params["path"]);
         const content = typeof params["content"] === "string" ? params["content"] : "";
         if (!path) throw new Error("path is required.");
-        const safe = confinePath(root, path);
+        const safe = await confinePath(root, path, { allowMissingLeaf: true });
         if (session) {
           const decision = await this.runtime.requestApproval(session, session.activeTurnId ?? "turn", {
             toolName: "fs/write_text_file",
+            forcePrompt: this.runtime.hasTaintedToolCalls(session),
             subject: { kind: "fileWrite", path: safe, toolName: "Write file" },
           });
           if (!decision.allow) {
@@ -596,12 +731,13 @@ export class AcpAgentHost implements AgentHost {
         if (!command) throw new Error("command is required.");
         const args = Array.isArray(params["args"]) ? params["args"].map(String) : [];
         const cwdParam = str(params["cwd"]);
-        const cwd = cwdParam ? confinePath(root, cwdParam) : root;
+        const cwd = cwdParam ? await confinePath(root, cwdParam) : await confinePath(root, ".");
         const fullCmd = [command, ...args].join(" ").trim();
         if (session) {
           const decision = await this.runtime.requestApproval(session, session.activeTurnId ?? "turn", {
             toolName: "terminal/create",
             rawArgs: fullCmd,
+            forcePrompt: this.runtime.hasTaintedToolCalls(session),
             subject: { kind: "command", command: fullCmd, toolName: "Terminal command" },
           });
           if (!decision.allow) {
@@ -609,7 +745,7 @@ export class AcpAgentHost implements AgentHost {
           }
         }
         const terminalId = `term_${randomUUID()}`;
-        const child = spawn(command, args, { cwd, windowsHide: true });
+        const child = spawn(command, args, { cwd, env: scrubbedTerminalEnv(), windowsHide: true });
         let resolveExit!: (val: { exitCode: number | null; signal: string | null }) => void;
         const exited = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
           resolveExit = r;
@@ -627,8 +763,14 @@ export class AcpAgentHost implements AgentHost {
         const append = (chunk: Buffer) => {
           const text = chunk.toString("utf8");
           if (managed.output.length < MAX_TERMINAL_BUFFER) {
-            managed.output = (managed.output + text).slice(0, MAX_TERMINAL_BUFFER);
-          } else {
+            const combined = managed.output + text;
+            if (combined.length > MAX_TERMINAL_BUFFER) {
+              managed.truncated = true;
+              managed.output = combined.slice(0, MAX_TERMINAL_BUFFER);
+            } else {
+              managed.output = combined;
+            }
+          } else if (text.length > 0) {
             managed.truncated = true;
           }
         };
@@ -717,6 +859,7 @@ export class AcpAgentHost implements AgentHost {
       if (!opt) continue;
       const cat = str(opt["category"]) ?? str(opt["id"]);
       if (cat === "thought_level" || cat === "reasoning_effort") {
+        this.thoughtLevelConfigOptionId = str(opt["id"]) ?? cat;
         const optsList = Array.isArray(opt["options"]) ? opt["options"] : [];
         for (const entry of optsList) {
           const item = asRecord(entry);
@@ -726,6 +869,9 @@ export class AcpAgentHost implements AgentHost {
           }
         }
       }
+    }
+    if (discoveredEfforts.length > 0) {
+      this.discoveredEfforts = discoveredEfforts;
     }
 
     const modelsBlock = asRecord(reply["models"]);
@@ -836,16 +982,54 @@ export class AcpAgentHost implements AgentHost {
   }
 
   private buildHistoryRecap(session: CanonicalSessionState): string | null {
+    const packetMessages: WorkingPacketMessage[] = [];
     const lines: string[] = [];
     for (const item of session.items.values()) {
       if (item["kind"] === "userMessage" && typeof item["text"] === "string") {
+        packetMessages.push({ role: "user", text: item["text"] });
         lines.push(`User: ${item["text"]}`);
       } else if (item["kind"] === "agentMessage" && typeof item["text"] === "string") {
+        packetMessages.push({ role: "assistant", text: item["text"] });
         lines.push(`Assistant: ${item["text"]}`);
+      } else if (item["kind"] === "toolCall") {
+        const out =
+          typeof item["visibleOutput"] === "string" && item["visibleOutput"].length > 0
+            ? item["visibleOutput"]
+            : typeof item["output"] === "string"
+              ? item["output"]
+              : typeof item["failureReason"] === "string"
+                ? item["failureReason"]
+                : "";
+        if (out) {
+          packetMessages.push({ role: "tool", text: out });
+        }
+      } else if (item["kind"] === "error") {
+        const rawErr =
+          typeof item["message"] === "string" && item["message"].trim().length > 0
+            ? item["message"].trim()
+            : typeof item["text"] === "string" && item["text"].trim().length > 0
+              ? item["text"].trim()
+              : "";
+        if (rawErr) {
+          const tagged = /^error\b/i.test(rawErr) ? rawErr : `Error: ${rawErr}`;
+          packetMessages.push({ role: "tool", text: tagged });
+          lines.push(`Error: ${rawErr}`);
+        }
       }
     }
-    if (lines.length === 0) return null;
+    if (packetMessages.length === 0) return null;
+    const packet = projectWorkingMemoryPacket({
+      sessionId: session.sessionId,
+      project: session.workspaceRoot,
+      providerId: this.providerId,
+      reason: "provider_switch",
+      messages: packetMessages,
+      taintTags: session.taintedToolCallIds.size > 0 ? ["tainted_session"] : [],
+    });
+    const renderedPacket = renderWorkingMemoryPacket(packet);
     const recent = lines.slice(-12).join("\n\n");
-    return `[Prior conversation context]\n${recent}\n[End of prior context]`;
+    return recent
+      ? `${renderedPacket}\n\n[Prior conversation context]\n${recent}\n[End of prior context]`
+      : renderedPacket;
   }
 }

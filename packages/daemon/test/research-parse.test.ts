@@ -122,4 +122,18 @@ describe("parseFindings leniency", () => {
       );
     }
   });
+
+  it("parses JSON findings containing escaped or nested triple-backtick code fences", () => {
+    const payload = JSON.stringify({
+      findings: "Example snippet:\n```ts\nconst ok = true;\n```\nEnd.",
+      saved: [{ url: "https://example.org/code", title: "Code", reason: "shows ``` fence", excerpt: null }],
+    });
+    const wrapped = `Worker summary:\n\`\`\`json\n${payload}\n\`\`\`\n`;
+    const parsed = parseFindings(wrapped);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.match(parsed.value.findings, /const ok = true;/);
+      assert.equal(parsed.value.saved[0]?.url, "https://example.org/code");
+    }
+  });
 });

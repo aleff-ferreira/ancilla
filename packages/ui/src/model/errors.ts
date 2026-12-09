@@ -2,7 +2,7 @@
  * Diagnosis and remediation strategies for stuck thread error states.
  */
 
-export type StuckKind = "image" | "reasoning";
+export type StuckKind = "image" | "reasoning" | "context";
 export type StuckRemedy = "compact" | "fresh" | "none";
 
 export interface StuckThread {
@@ -22,6 +22,9 @@ interface StuckDiagnosticRule {
   readonly description: string;
 }
 
+const CONTEXT_OVERFLOW_RE =
+  /exceeds?\s+the\s+(?:available\s+)?context\s+(?:size|length|window)|exceed_context_size|maximum\s+context\s+(?:length|window|tokens)|context[_\s-]length[_\s-]?exceeded|max_model_len|\bn_ctx(?:_seq)?\b|prompt\s+is\s+too\s+long|exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens|too\s+many\s+(?:input\s+)?tokens|input\s+(?:length|tokens?)[^.\n]{0,40}exceed|requested\s+\d[\d,]*\s+tokens\s+(?:in\s+the\s+messages|exceed)/i;
+
 const DIAGNOSTIC_RULES: readonly StuckDiagnosticRule[] = [
   {
     kind: "image",
@@ -36,6 +39,13 @@ const DIAGNOSTIC_RULES: readonly StuckDiagnosticRule[] = [
     pattern: /provider-private history is incompatible|reasoning replay .* has no provider attribution/i,
     description:
       "Opaque reasoning state saved by a previous provider cannot be replayed after switching routes, and compaction preserves recent turns intact. Start a new thread so turns run without legacy reasoning blocks.",
+  },
+  {
+    kind: "context",
+    remedy: "compact",
+    pattern: CONTEXT_OVERFLOW_RE,
+    description:
+      "This conversation has reached the active model's context window limit. Compact earlier turns to free up space, or start a fresh thread.",
   },
 ];
 

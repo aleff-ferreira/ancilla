@@ -10,6 +10,7 @@ import { ArchivedThreadsModal } from "../components/sidebar/ArchivedThreadsModal
 import { WhatsNew } from "../components/app/WhatsNew.js";
 import { BootError, BootScreen, NewThread, Onboarding, Welcome } from "../components/home/Home.js";
 import { CommandPalette } from "../components/palette/CommandPalette.js";
+import { OrchestratorStudioModal } from "../components/orchestrator/OrchestratorStudioModal.js";
 import { isTyping } from "../components/requests/Requests.js";
 import { ActivityDrawerHost } from "../components/crew/ActivityDrawer.js";
 import { DeviceLoginModal } from "../components/settings/MuseSignIn.js";
@@ -102,6 +103,7 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
           <ProviderLoginModal />
           <ActivityDrawerHost />
           <CommandPalette />
+          <OrchestratorStudioModal />
           <AddProjectDialog />
           <ArchivedThreadsModal />
           <WhatsNew />
@@ -222,6 +224,9 @@ function GlobalShortcuts(): null {
           } else if (primaryMod && evt.shiftKey && !evt.altKey && lowerKey === "r") {
             evt.preventDefault();
             ctrl.toggleResearchMode();
+          } else if (primaryMod && evt.shiftKey && !evt.altKey && lowerKey === "g") {
+            evt.preventDefault();
+            ctrl.toggleOrchestratorMode();
           } else if ((evt.altKey && !primaryMod && evt.code === "Space") || (primaryMod && evt.shiftKey && evt.code === "Space")) {
             evt.preventDefault();
             const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (c: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
@@ -403,7 +408,7 @@ function Main(): ReactElement | null {
     case "thread":
       return <ThreadView key={route.sessionId} sessionId={route.sessionId} />;
     case "new":
-      return <NewThread cwd={route.cwd} key="page-new-thread" />;
+      return <NewThread cwd={route.cwd} key={`page-new-thread:${route.cwd ?? ""}`} />;
     default:
       return showWelcome ? <Welcome key="page-welcome" /> : <NewThread cwd={null} key="page-general-thread" />;
   }

@@ -12,7 +12,7 @@
  */
 import PDFDocument from "pdfkit";
 import type { Blockquote, Code, Heading, List, PhrasingContent, Root, RootContent, Table } from "mdast";
-import { type ReportMeta, type ReportSource, type SplitReport, headingOf, plainText, splitReport, subtitleOf } from "./markdown.js";
+import { type ReportMeta, type ReportSource, type SplitReport, headingOf, plainText, safeHttpUrl, splitReport, subtitleOf } from "./markdown.js";
 
 const FONT = { regular: "Helvetica", bold: "Helvetica-Bold", italic: "Helvetica-Oblique", boldItalic: "Helvetica-BoldOblique", mono: "Courier" } as const;
 const COLOR = { text: "#1f2328", muted: "#59636e", link: "#0969da", rule: "#d1d9e0", codeBg: "#f3f4f6" } as const;
@@ -163,9 +163,10 @@ class PdfBuilder {
           into.push({ ...style, text: "\n", link: null, goTo: null, sup: false });
           break;
         case "link": {
+          const safe = safeHttpUrl(node.url);
           const inner = this.runs(node.children, style, []);
           for (const run of inner) {
-            into.push({ ...run, link: node.url });
+            into.push({ ...run, link: safe });
           }
           break;
         }
@@ -404,12 +405,13 @@ class PdfBuilder {
       this.doc.text(`${source.number}.`, this.left, y, { width: labelWidth, lineBreak: false, destination: destinationOf(source.number) });
       this.doc.y = y;
       const frame = this.frame(labelWidth);
-      const title: Run = { ...PLAIN, text: source.title, link: source.url, goTo: null, sup: false };
+      const safe = safeHttpUrl(source.url);
+      const title: Run = { ...PLAIN, text: source.title, link: safe, goTo: null, sup: false };
       this.writeRuns([title], frame, BODY_SIZE, 1);
-      if (source.url) {
+      if (safe) {
         this.doc.x = frame.x;
         this.doc.font(FONT.regular).fontSize(8.5).fillColor(COLOR.muted);
-        this.doc.text(toWinAnsi(source.url), { width: frame.width, link: source.url, lineGap: 1, paragraphGap: 5 });
+        this.doc.text(toWinAnsi(safe), { width: frame.width, link: safe, lineGap: 1, paragraphGap: 5 });
         this.doc.fillColor(COLOR.text);
       }
     }

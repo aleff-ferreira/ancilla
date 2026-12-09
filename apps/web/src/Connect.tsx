@@ -43,7 +43,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
       const verificationResponse = await fetch(authEndpoint, {
         method: "POST" as const,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: trimmedSecret }),
+        body: JSON.stringify({ token: trimmedSecret, hmacSession: true }),
         credentials: "include" as const,
       });
       // Check for authentication rejection

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   AcpAgentHost,
@@ -15,6 +18,7 @@ import {
 import { createFakeAcpSpawn } from "./fakes/fakeAcpAgent.js";
 import { createFakeClaudeSpawn } from "./fakes/fakeClaudeStream.js";
 import { createFakeCodexSpawn } from "./fakes/fakeCodexAppServer.js";
+import { createFakeStdioHarness } from "./fakes/fakeStdioProc.js";
 
 function waitForNotification(
   notifications: MspNotification[],
@@ -158,7 +162,156 @@ describe("ACP driver conformance (Gemini / Copilot / Custom ACP)", () => {
     await manager.setSessionModel(started.sessionId, "claude-opus-4.6");
     assert.ok(configCalls.some((c) => c["configId"] === "model_choice" && c["value"] === "claude-opus-4.6"));
 
+    await manager.setReasoningEffort(started.sessionId, "high");
+    assert.ok(configCalls.some((c) => c["configId"] === "thought_level" && c["value"] === "high"));
+
     await host.close();
+  });
+
+  it("blocks symlink escapes in confinePath and scrubs ANCILLA_* / credential env vars in terminal/create", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ancilla-acp-sec-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "ancilla-acp-sec-out-"));
+    const prevAncillaTok = process.env["ANCILLA_SERVER_TOKEN"];
+    const prevMcpTok = process.env["ANCILLA_ASSISTANT_MCP_TOKEN"];
+    const prevApiKey = process.env["OPENAI_API_KEY"];
+    const prevApiToken = process.env["CLOUDFLARE_API_TOKEN"];
+    process.env["ANCILLA_SERVER_TOKEN"] = "secret-server-token";
+    process.env["ANCILLA_ASSISTANT_MCP_TOKEN"] = "secret-mcp-token";
+    process.env["OPENAI_API_KEY"] = "sk-secret-openai-key";
+    process.env["CLOUDFLARE_API_TOKEN"] = "cf-secret-api-token";
+
+    try {
+      mkdirSync(join(root, "sub"), { recursive: true });
+      writeFileSync(join(root, "inside.txt"), "safe-content");
+      writeFileSync(join(root, "..notes.txt"), "double-dot-filename");
+      writeFileSync(join(outside, "secret.txt"), "outside-secret");
+      symlinkSync(outside, join(root, "escape-dir"), "dir");
+      symlinkSync(join(outside, "secret.txt"), join(root, "escape-file.txt"), "file");
+
+      let agentSend!: (msg: unknown) => void;
+      const clientResponses = new Map<number, Record<string, unknown>>();
+      const spawnFn = () => {
+        let onData!: (chunk: Buffer) => void;
+        const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+        const emit = (ev: string, ...args: unknown[]) => {
+          for (const h of handlers.get(ev) ?? []) h(...args);
+        };
+        agentSend = (msg: unknown) => {
+          onData(Buffer.from(`${JSON.stringify(msg)}\n`, "utf8"));
+        };
+        const proc = {
+          stdin: {
+            write(chunk: string) {
+              for (const line of chunk.split("\n")) {
+                if (!line.trim()) continue;
+                const msg = JSON.parse(line) as Record<string, unknown>;
+                if (msg["method"] === "initialize") {
+                  agentSend({
+                    jsonrpc: "2.0",
+                    id: msg["id"],
+                    result: { protocolVersion: 1, agentInfo: { name: "sec-acp", version: "1" }, agentCapabilities: {} },
+                  });
+                } else if (msg["method"] === "session/new") {
+                  agentSend({ jsonrpc: "2.0", id: msg["id"], result: { sessionId: "acp_sec_1" } });
+                } else if ("id" in msg && typeof msg["id"] === "number" && ("result" in msg || "error" in msg)) {
+                  clientResponses.set(msg["id"], msg);
+                }
+              }
+              return true;
+            },
+            end() {},
+          },
+          stdout: {
+            on(ev: string, cb: (chunk: Buffer) => void) {
+              if (ev === "data") onData = cb;
+            },
+          },
+          stderr: { on() {} },
+          on(ev: string, cb: (...args: unknown[]) => void) {
+            const list = handlers.get(ev) ?? [];
+            list.push(cb);
+            handlers.set(ev, list);
+          },
+          kill() {
+            emit("exit", 0, null);
+          },
+        };
+        return proc as unknown as ReturnType<ReturnType<typeof createFakeAcpSpawn>>;
+      };
+
+      const host = new AcpAgentHost({ command: "gemini", args: ["--acp"], cwd: root }, { providerId: "gemini", spawnFn });
+      await host.start("0.27.3");
+      const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+      const started = await manager.startSession({ workspaceRoot: root, approvalMode: "allowAll" });
+      assert.ok(started.sessionId);
+
+      const askAgent = async (id: number, method: string, params: Record<string, unknown>) => {
+        agentSend({ jsonrpc: "2.0", id, method, params });
+        const deadline = Date.now() + 2000;
+        while (!clientResponses.has(id) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return clientResponses.get(id)!;
+      };
+
+      const readSafe = await askAgent(101, "fs/read_text_file", { sessionId: "acp_sec_1", path: "inside.txt" });
+      assert.equal((readSafe["result"] as { content: string }).content, "safe-content");
+
+      const readDoubleDot = await askAgent(108, "fs/read_text_file", { sessionId: "acp_sec_1", path: "..notes.txt" });
+      assert.equal((readDoubleDot["result"] as { content: string }).content, "double-dot-filename");
+
+      const readParentTraversal = await askAgent(109, "fs/read_text_file", {
+        sessionId: "acp_sec_1",
+        path: "../outside.txt",
+      });
+      assert.ok(readParentTraversal["error"], "parent directory traversal must still be rejected");
+
+      const readEscape = await askAgent(102, "fs/read_text_file", { sessionId: "acp_sec_1", path: "escape-file.txt" });
+      assert.ok(readEscape["error"], "symlink read escape must be rejected");
+
+      const writeEscape = await askAgent(103, "fs/write_text_file", {
+        sessionId: "acp_sec_1",
+        path: "escape-dir/new-pwn.txt",
+        content: "bad",
+      });
+      assert.ok(writeEscape["error"], "new file inside symlinked dir must be rejected");
+      assert.throws(() => readFileSync(join(outside, "new-pwn.txt"), "utf8"));
+
+      const termEscape = await askAgent(104, "terminal/create", {
+        sessionId: "acp_sec_1",
+        command: process.execPath,
+        args: ["-e", "console.log('ok')"],
+        cwd: "escape-dir",
+      });
+      assert.ok(termEscape["error"], "terminal/create symlink cwd escape must be rejected");
+
+      const termOk = await askAgent(105, "terminal/create", {
+        sessionId: "acp_sec_1",
+        command: process.execPath,
+        args: [
+          "-e",
+          "console.log(JSON.stringify({ a: process.env.ANCILLA_SERVER_TOKEN ?? null, m: process.env.ANCILLA_ASSISTANT_MCP_TOKEN ?? null, k: process.env.OPENAI_API_KEY ?? null, t: process.env.CLOUDFLARE_API_TOKEN ?? null }))",
+        ],
+      });
+      const termId = (termOk["result"] as { terminalId: string }).terminalId;
+      await askAgent(106, "terminal/wait_for_exit", { terminalId: termId });
+      const outRes = await askAgent(107, "terminal/output", { terminalId: termId });
+      const parsedEnv = JSON.parse((outRes["result"] as { output: string }).output.trim()) as Record<string, unknown>;
+      assert.deepEqual(parsedEnv, { a: null, m: null, k: null, t: null });
+
+      await host.close();
+    } finally {
+      if (prevAncillaTok === undefined) delete process.env["ANCILLA_SERVER_TOKEN"];
+      else process.env["ANCILLA_SERVER_TOKEN"] = prevAncillaTok;
+      if (prevMcpTok === undefined) delete process.env["ANCILLA_ASSISTANT_MCP_TOKEN"];
+      else process.env["ANCILLA_ASSISTANT_MCP_TOKEN"] = prevMcpTok;
+      if (prevApiKey === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = prevApiKey;
+      if (prevApiToken === undefined) delete process.env["CLOUDFLARE_API_TOKEN"];
+      else process.env["CLOUDFLARE_API_TOKEN"] = prevApiToken;
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 
@@ -380,6 +533,88 @@ describe("OpenAI Codex app-server driver conformance", () => {
       await host.close();
     }
   });
+
+  it("computes linear per-step delta durationMs across multi-step thread/tokenUsage/updated notifications", async () => {
+    const baseSpawn = createFakeCodexSpawn();
+    let sendUsage!: (threadId: string, inTok: number, outTok: number) => void;
+    let completeTurn!: (threadId: string, turnId: string) => void;
+
+    const host = new CodexAppServerHost(
+      { command: "codex", args: ["app-server", "--listen", "stdio://"], cwd: "/tmp" },
+      {
+        spawnFn: (opts) => {
+          const proc = baseSpawn(opts);
+          const origWrite = proc.stdin.write.bind(proc.stdin);
+          const listeners: Array<(buf: Buffer) => void> = [];
+          const origOn = proc.stdout.on.bind(proc.stdout);
+          proc.stdout.on = ((ev: string, cb: (buf: Buffer) => void) => {
+            if (ev === "data") listeners.push(cb);
+            return origOn(ev, cb);
+          }) as typeof proc.stdout.on;
+          const emit = (obj: unknown) => {
+            const buf = Buffer.from(`${JSON.stringify(obj)}\n`, "utf8");
+            for (const l of listeners) l(buf);
+          };
+          sendUsage = (threadId: string, inputTokens: number, outputTokens: number) => {
+            emit({
+              jsonrpc: "2.0",
+              method: "thread/tokenUsage/updated",
+              params: { threadId, tokenUsage: { last: { inputTokens, outputTokens } } },
+            });
+          };
+          completeTurn = (threadId: string, turnId: string) => {
+            emit({
+              jsonrpc: "2.0",
+              method: "turn/completed",
+              params: { threadId, turn: { id: turnId, status: "completed" } },
+            });
+          };
+          proc.stdin.write = ((chunk: string | Uint8Array) => {
+            const s = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+            const msg = JSON.parse(s.trim()) as Record<string, unknown>;
+            if (msg["method"] === "turn/start") {
+              const p = msg["params"] as Record<string, unknown>;
+              const threadId = String(p["threadId"]);
+              const turnId = "codex_multi_turn";
+              emit({ jsonrpc: "2.0", id: msg["id"], result: { turn: { id: turnId, status: "inProgress" } } });
+              void (async () => {
+                await new Promise((r) => setTimeout(r, 25));
+                sendUsage(threadId, 10, 5);
+                await new Promise((r) => setTimeout(r, 25));
+                sendUsage(threadId, 12, 6);
+                await new Promise((r) => setTimeout(r, 25));
+                sendUsage(threadId, 14, 7);
+                completeTurn(threadId, turnId);
+              })();
+              return true;
+            }
+            return origWrite(chunk);
+          }) as typeof proc.stdin.write;
+          return proc;
+        },
+      },
+    );
+
+    await host.start("0.27.3");
+    const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+    const events: MspNotification[] = [];
+    manager.onNotification((n) => events.push(n));
+
+    const started = await manager.startSession({ workspaceRoot: "/tmp" });
+    const t0 = Date.now();
+    await manager.sendTurn(started.sessionId, "multi step");
+    await waitForNotification(events, (n) => n.method === "turn/completed");
+    const elapsed = Date.now() - t0;
+
+    const usageEvents = events.filter((n) => n.method === "session/tokenUsage");
+    assert.equal(usageEvents.length, 3);
+    const durations = usageEvents.map((e) => Number((e.params as Record<string, unknown>)["durationMs"] ?? 0));
+    const sumDurations = durations.reduce((a, b) => a + b, 0);
+    assert.ok(sumDurations <= elapsed + 20, `sumDurations=${sumDurations} should not accumulate quadratically past elapsed=${elapsed}`);
+    assert.ok(durations.every((d) => d >= 15), `each step delta (${durations.join(",")}) should reflect its own interval`);
+
+    await host.close();
+  });
 });
 
 describe("Anthropic Claude stream-json driver conformance", () => {
@@ -508,6 +743,80 @@ describe("Anthropic Claude stream-json driver conformance", () => {
 
     await host.close();
   });
+
+  it("handles none via --settings alwaysThinkingEnabled=false, null without --effort, live args upsert, and skips unnecessary idle recycles", async () => {
+    const spawnedArgs: string[][] = [];
+    const baseSpawn = createFakeClaudeSpawn();
+
+    const host = new ClaudeCliStreamHost(
+      {
+        command: "claude",
+        args: ["-p", "--effort=high", "--model", "old-model", "--settings", '{"theme":"dark"}'],
+        cwd: "/tmp",
+      },
+      {
+        spawnFn: (opts) => {
+          spawnedArgs.push([...opts.args]);
+          return baseSpawn(opts);
+        },
+      },
+    );
+
+    await host.start("0.28.0");
+    const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+    const notifications: MspNotification[] = [];
+    manager.onNotification((n) => notifications.push(n));
+
+    const started = await manager.startSession({ workspaceRoot: "/tmp", modelId: "claude-sonnet-4-6" });
+
+    // 1) "none" effort removes pre-existing --effort=high, upserts --model, and merges alwaysThinkingEnabled:false into --settings
+    await manager.setReasoningEffort(started.sessionId, "none");
+    await manager.sendTurn(started.sessionId, "turn with none");
+    await waitForNotification(notifications, (n) => n.method === "turn/completed");
+
+    assert.equal(spawnedArgs.length, 1);
+    const args1 = spawnedArgs[0]!;
+    assert.equal(args1.some((a) => a === "--effort" || a.startsWith("--effort=")), false);
+    assert.deepEqual(args1.filter((a) => a === "--model"), ["--model"]);
+    assert.equal(args1[args1.indexOf("--model") + 1], "claude-sonnet-4-6");
+    const settingsIdx = args1.indexOf("--settings");
+    assert.ok(settingsIdx >= 0);
+    assert.deepEqual(JSON.parse(args1[settingsIdx + 1]!), { theme: "dark", alwaysThinkingEnabled: false });
+
+    // 2) Setting effort to "none" again when already spawned with "none" must NOT recycle the idle process
+    await manager.setReasoningEffort(started.sessionId, "none");
+    await manager.sendTurn(started.sessionId, "second none turn");
+    await waitForNotification(
+      notifications,
+      (n) => n.method === "turn/completed" && notifications.filter((x) => x.method === "turn/completed").length >= 2,
+    );
+    assert.equal(spawnedArgs.length, 1);
+
+    // 3) Resetting to null (Auto) recycles and omits both --effort and alwaysThinkingEnabled:false
+    await manager.setReasoningEffort(started.sessionId, null);
+    await manager.sendTurn(started.sessionId, "auto turn");
+    await waitForNotification(
+      notifications,
+      (n) => n.method === "turn/completed" && notifications.filter((x) => x.method === "turn/completed").length >= 3,
+    );
+    assert.equal(spawnedArgs.length, 2);
+    const args2 = spawnedArgs[1]!;
+    assert.equal(args2.some((a) => a === "--effort" || a.startsWith("--effort=")), false);
+    assert.equal(args2.includes("alwaysThinkingEnabled"), false);
+
+    // 4) Switching to "medium" recycles and passes --effort medium
+    await manager.setReasoningEffort(started.sessionId, "medium");
+    await manager.sendTurn(started.sessionId, "medium turn");
+    await waitForNotification(
+      notifications,
+      (n) => n.method === "turn/completed" && notifications.filter((x) => x.method === "turn/completed").length >= 4,
+    );
+    assert.equal(spawnedArgs.length, 3);
+    const args3 = spawnedArgs[2]!;
+    assert.equal(args3[args3.indexOf("--effort") + 1], "medium");
+
+    await host.close();
+  });
 });
 
 describe("AncillaStore provider accounts & runtime planning", () => {
@@ -577,5 +886,300 @@ describe("AncillaStore provider accounts & runtime planning", () => {
     assert.equal(probe.version, "0.9.1");
 
     store.close();
+  });
+
+  it("preserves assistant-reported errors and kind=error items across >12 items on switch to AcpAgentHost", async () => {
+    const store = new AncillaStore(":memory:");
+    const journal = store.sessionJournal();
+    const sid = "sess_acp_error_handoff";
+    const now = new Date().toISOString();
+
+    journal.append(sid, "session/started", {
+      sessionId: sid,
+      session: {
+        sessionId: sid,
+        providerId: "api",
+        workspaceRoot: "/tmp",
+        modelId: "qwen4",
+        approvalMode: { mode: "allowAll" },
+        turnCount: 8,
+        createdAt: now,
+        updatedAt: now,
+      },
+    }, now);
+    journal.append(sid, "item/completed", {
+      sessionId: sid,
+      item: { itemId: "u1", kind: "userMessage", text: "Check config loading." },
+    }, now);
+    journal.append(sid, "item/completed", {
+      sessionId: sid,
+      item: { itemId: "a1", kind: "agentMessage", text: "Error: ENOENT missing config.json in app.js." },
+    }, now);
+    journal.append(sid, "item/completed", {
+      sessionId: sid,
+      item: { itemId: "e1", kind: "error", message: "ERR_CONFIG_MISSING in bootstrap.ts:14:2" },
+    }, now);
+    journal.append(sid, "turn/completed", { sessionId: sid, turnId: "t1", terminal: "completed" }, now);
+    for (let i = 2; i <= 8; i += 1) {
+      journal.append(sid, "item/completed", {
+        sessionId: sid,
+        item: { itemId: `u${i}`, kind: "userMessage", text: `Routine turn ${i} question.` },
+      }, now);
+      journal.append(sid, "item/completed", {
+        sessionId: sid,
+        item: { itemId: `a${i}`, kind: "agentMessage", text: `Routine turn ${i} answer.` },
+      }, now);
+      journal.append(sid, "turn/completed", { sessionId: sid, turnId: `t${i}`, terminal: "completed" }, now);
+    }
+    journal.append(sid, "session/providerChanged", {
+      sessionId: sid,
+      providerId: "acp-custom",
+      accountId: null,
+      modelId: null,
+    }, now);
+
+    const seenPrompts: string[] = [];
+    const acpHost = new AcpAgentHost(
+      { command: "fake-acp", args: ["--acp"], cwd: "/tmp" },
+      {
+        providerId: "acp-custom",
+        journal,
+        spawnFn: createFakeAcpSpawn({
+          onPrompt: (params) => {
+            const blocks = Array.isArray(params["prompt"]) ? params["prompt"] : [];
+            const txt = blocks
+              .map((b) => (typeof b === "object" && b !== null ? String((b as Record<string, unknown>)["text"] ?? "") : ""))
+              .join("\n");
+            seenPrompts.push(txt);
+          },
+        }),
+      },
+    );
+    await acpHost.start("0.38.2");
+    const manager = new SessionManager(acpHost.connection, {
+      providerId: acpHost.providerId,
+      capabilities: acpHost.capabilities,
+    });
+    const notifications: MspNotification[] = [];
+    manager.onNotification((n) => notifications.push(n));
+
+    await manager.resumeSession(sid, true);
+    await manager.sendTurn(sid, "Continue debugging");
+    await waitForNotification(
+      notifications,
+      (n) => n.method === "turn/completed" && (n.params as Record<string, unknown>)?.["sessionId"] === sid,
+    );
+
+    assert.equal(seenPrompts.length, 1);
+    assert.match(seenPrompts[0]!, /ENOENT missing config\.json/);
+    assert.match(seenPrompts[0]!, /ERR_CONFIG_MISSING in bootstrap\.ts:14:2/);
+
+    await acpHost.close();
+    store.close();
+  });
+
+  it("enforces confinePath on chained/internal dangling symlinks, handles terminal/kill, release & MAX_TERMINAL_BUFFER truncation, and propagates tainted_session in buildHistoryRecap", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "ancilla-acp-adv-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "ancilla-acp-adv-out-"));
+    try {
+      mkdirSync(join(workDir, "sub"), { recursive: true });
+      // Chained multi-hop dangling symlink escaping workspace
+      symlinkSync(join("..", "..", outsideDir.split("/").pop()!, "escaped.txt"), join(workDir, "sub", "hop2.txt"));
+      symlinkSync(join("sub", "hop2.txt"), join(workDir, "hop1.txt"));
+      // Internal dangling symlink staying inside workspace
+      symlinkSync(join("sub", "created-inside.txt"), join(workDir, "internal-dangling.txt"));
+
+      const clientResults: Record<string, unknown> = {};
+      const acpHost = new AcpAgentHost(
+        { command: "fake-acp", args: ["--acp"], cwd: workDir },
+        {
+          providerId: "acp-custom",
+          spawnFn: () => {
+            const harness = createFakeStdioHarness();
+            let reqId = 500;
+            const pending = new Map<number, (frame: Record<string, unknown>) => void>();
+            const callClient = (method: string, params: Record<string, unknown>) =>
+              new Promise<Record<string, unknown>>((resolve) => {
+                const id = ++reqId;
+                pending.set(id, resolve);
+                harness.sendLine({ jsonrpc: "2.0", id, method, params });
+              });
+
+            harness.onClientLine((line) => {
+              const msg = JSON.parse(line) as Record<string, unknown>;
+              if (typeof msg["id"] === "number" && ("result" in msg || "error" in msg) && !msg["method"]) {
+                const resFn = pending.get(msg["id"]);
+                if (resFn) {
+                  pending.delete(msg["id"]);
+                  resFn(msg);
+                }
+                return;
+              }
+              const id = msg["id"];
+              const params = (msg["params"] as Record<string, unknown>) ?? {};
+              void (async () => {
+                if (msg["method"] === "initialize") {
+                  harness.sendLine({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { protocolVersion: 1, agentInfo: { name: "fake-acp", version: "1.0.0" }, agentCapabilities: { loadSession: true } },
+                  });
+                } else if (msg["method"] === "session/new") {
+                  harness.sendLine({ jsonrpc: "2.0", id, result: { sessionId: "acp_adv_1" } });
+                } else if (msg["method"] === "session/prompt") {
+                  const sid = String(params["sessionId"]);
+                  // 1) Chained dangling escape via fs/write_text_file must fail confinement
+                  clientResults["escapeWrite"] = await callClient("fs/write_text_file", {
+                    sessionId: sid,
+                    path: "hop1.txt",
+                    content: "evil",
+                  });
+                  // 2) Internal dangling symlink also fails closed in confinePath, while a regular missing leaf inside workspace succeeds
+                  clientResults["danglingInternalWrite"] = await callClient("fs/write_text_file", {
+                    sessionId: sid,
+                    path: "internal-dangling.txt",
+                    content: "blocked-dangling",
+                  });
+                  clientResults["internalWrite"] = await callClient("fs/write_text_file", {
+                    sessionId: sid,
+                    path: "sub/created-inside.txt",
+                    content: "safe-inside",
+                  });
+                  // 3) Terminal truncation (> 256 KiB) + release
+                  const bigTerm = await callClient("terminal/create", {
+                    sessionId: sid,
+                    command: process.execPath,
+                    args: ["-e", "process.stdout.write('A'.repeat(270000))"],
+                  });
+                  const bigId = String((bigTerm["result"] as Record<string, unknown>)?.["terminalId"]);
+                  await callClient("terminal/wait_for_exit", { terminalId: bigId });
+                  clientResults["bigOut"] = await callClient("terminal/output", { terminalId: bigId });
+                  clientResults["released"] = await callClient("terminal/release", { terminalId: bigId });
+                  clientResults["afterRelease"] = await callClient("terminal/output", { terminalId: bigId });
+
+                  // 4) Long-running terminal killed via terminal/kill
+                  const killTerm = await callClient("terminal/create", {
+                    sessionId: sid,
+                    command: process.execPath,
+                    args: ["-e", "setInterval(() => {}, 1000)"],
+                  });
+                  const killId = String((killTerm["result"] as Record<string, unknown>)?.["terminalId"]);
+                  clientResults["killed"] = await callClient("terminal/kill", { terminalId: killId });
+                  clientResults["killedWait"] = await callClient("terminal/wait_for_exit", { terminalId: killId });
+                  await callClient("terminal/release", { terminalId: killId });
+
+                  harness.sendLine({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+                }
+              })();
+            });
+            return harness.proc;
+          },
+        },
+      );
+
+      await acpHost.start("0.38.2");
+      const manager = new SessionManager(acpHost.connection, {
+        providerId: acpHost.providerId,
+        capabilities: acpHost.capabilities,
+      });
+      const notifications: MspNotification[] = [];
+      manager.onNotification((n) => notifications.push(n));
+
+      const { session } = (await acpHost.connection.command("session/start", {
+        workspaceRoot: workDir,
+        approvalMode: "allowAll",
+      })) as { session: { sessionId: string } };
+      await acpHost.connection.command("turn/start", {
+        sessionId: session.sessionId,
+        input: [{ type: "text", text: "Test ACP fs & terminal edges" }],
+      });
+      await waitForNotification(
+        notifications,
+        (n) => n.method === "turn/completed" && (n.params as Record<string, unknown>)?.["sessionId"] === session.sessionId,
+        5000,
+      );
+
+      const escErr = (clientResults["escapeWrite"] as Record<string, unknown>)?.["error"] as { message?: string } | undefined;
+      assert.match(escErr?.message ?? "", /outside workspace/);
+      const dangErr = (clientResults["danglingInternalWrite"] as Record<string, unknown>)?.["error"] as { message?: string } | undefined;
+      assert.match(dangErr?.message ?? "", /outside workspace/);
+      assert.equal("error" in (clientResults["internalWrite"] as Record<string, unknown>), false);
+      assert.equal(readFileSync(join(workDir, "sub", "created-inside.txt"), "utf8"), "safe-inside");
+
+      const bigOutRes = (clientResults["bigOut"] as Record<string, unknown>)?.["result"] as { output?: string; truncated?: boolean };
+      assert.equal(bigOutRes.truncated, true);
+      assert.equal(bigOutRes.output?.length, 256 * 1024);
+      const afterReleaseErr = (clientResults["afterRelease"] as Record<string, unknown>)?.["error"] as { message?: string } | undefined;
+      assert.match(afterReleaseErr?.message ?? "", /Unknown terminalId/);
+
+      const killedWaitRes = (clientResults["killedWait"] as Record<string, unknown>)?.["result"] as { signal?: string | null };
+      assert.equal(killedWaitRes.signal, "SIGTERM");
+
+      await acpHost.close();
+
+      // 5) buildHistoryRecap propagates tainted_session tag & error items across provider switch
+      const store = new AncillaStore(":memory:");
+      const journal = store.sessionJournal();
+      const sidTaint = "sess_acp_tainted_switch";
+      const now = new Date().toISOString();
+      journal.append(sidTaint, "session/started", {
+        sessionId: sidTaint,
+        session: {
+          sessionId: sidTaint,
+          providerId: "api",
+          workspaceRoot: workDir,
+          modelId: "qwen4",
+          approvalMode: { mode: "allowAll" },
+          turnCount: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+      }, now);
+      journal.append(sidTaint, "item/completed", {
+        sessionId: sidTaint,
+        item: { itemId: "u1", kind: "userMessage", text: "Fetch docs" },
+      }, now);
+      journal.append(sidTaint, "item/completed", {
+        sessionId: sidTaint,
+        item: { itemId: "tc_web", kind: "toolCall", toolName: "web_fetch", tainted: true, taintTags: ["external:web"], visibleOutput: "Fetched page" },
+      }, now);
+      journal.append(sidTaint, "item/completed", {
+        sessionId: sidTaint,
+        item: { itemId: "err_1", kind: "error", message: "Upstream parse failed" },
+      }, now);
+      journal.append(sidTaint, "turn/completed", { sessionId: sidTaint, turnId: "t1", terminal: "completed" }, now);
+      journal.append(sidTaint, "session/providerChanged", { sessionId: sidTaint, providerId: "acp-custom", accountId: null, modelId: null }, now);
+
+      const seenPrompts: string[] = [];
+      const taintHost = new AcpAgentHost(
+        { command: "fake-acp", args: ["--acp"], cwd: workDir },
+        {
+          providerId: "acp-custom",
+          journal,
+          spawnFn: createFakeAcpSpawn({
+            onPrompt: (p) => {
+              const blocks = Array.isArray(p["prompt"]) ? p["prompt"] : [];
+              seenPrompts.push(blocks.map((b) => String((b as Record<string, unknown>)?.["text"] ?? "")).join("\n"));
+            },
+          }),
+        },
+      );
+      await taintHost.start("0.38.2");
+      const tNotifs: MspNotification[] = [];
+      taintHost.connection.onNotification((n) => tNotifs.push(n));
+      const tMgr = new SessionManager(taintHost.connection, { providerId: taintHost.providerId, capabilities: taintHost.capabilities });
+      await tMgr.resumeSession(sidTaint, true);
+      await tMgr.sendTurn(sidTaint, "Proceed");
+      await waitForNotification(tNotifs, (n) => n.method === "turn/completed");
+      assert.equal(seenPrompts.length, 1);
+      assert.match(seenPrompts[0]!, /tainted_session/);
+      assert.match(seenPrompts[0]!, /Upstream parse failed/);
+
+      await taintHost.close();
+      store.close();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });

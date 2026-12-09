@@ -69,6 +69,7 @@ describe("supervisor loop exits", () => {
     const clock = new FakeClock();
     const model = new FakeModel({ supervisor: [decision("RESEARCH_COMPLETE", [], "VERDICT: READY_TO_CONCLUDE")] });
     const run = loop(testConfig({ windowMinMinutes: 3 }), model, new FakeWorker(), clock);
+    run.state.registry.push({ code: "A0-S1", url: "https://seed.org", title: "Seed", agentId: 0, round: 0, verified: true });
     const exit = await runSupervisorLoop(run.ctx);
     assert.deepEqual(exit, { kind: "write", reason: "research complete", salvage: false });
     assert.equal(run.state.rounds.length, 2);
@@ -84,6 +85,7 @@ describe("supervisor loop exits", () => {
     const config = testConfig({ windowMinMinutes: 3 });
     const harness = makeHarness(model, new FakeWorker(), clock);
     const state = researchingState(config, clock.now - 3.5 * 60_000);
+    state.registry.push({ code: "A0-S1", url: "https://seed.org", title: "Seed", agentId: 0, round: 0, verified: true });
     const ctx = new RunContext(state, harness.deps, INPUT, new AbortController().signal);
     const exit = await runSupervisorLoop(ctx);
     assert.equal(exit.kind === "write" && exit.reason, "research complete");
@@ -120,6 +122,7 @@ describe("supervisor loop exits", () => {
     const clock = new FakeClock();
     const model = new FakeModel({ supervisor: [decision("CONTINUE_RESEARCH", [])] });
     const run = loop(testConfig(), model, new FakeWorker(), clock);
+    run.state.registry.push({ code: "A0-S1", url: "https://seed.org", title: "Seed", agentId: 0, round: 0, verified: true });
     const exit = await runSupervisorLoop(run.ctx);
     assert.equal(exit.kind === "write" && exit.reason, "no delegations in two consecutive rounds");
     assert.equal(model.counts.supervisor, 2);
@@ -323,5 +326,16 @@ describe("mapWithLimit", () => {
     });
     assert.deepEqual(out, [10, 20, 30, 40, 50]);
     assert.equal(peak, 2);
+  });
+});
+
+describe("empty supervisor exit guard", () => {
+  it("aborts rather than returning write when RESEARCH_COMPLETE or empty delegations happen with zero findings", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel({ supervisor: [decision("RESEARCH_COMPLETE", [])] });
+    const run = loop(testConfig(), model, new FakeWorker(verifiedWorkerScript()), clock);
+    const exit = await runSupervisorLoop(run.ctx);
+    assert.equal(exit.kind, "aborted");
+    assert.match(exit.reason, /no findings/i);
   });
 });

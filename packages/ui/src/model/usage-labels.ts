@@ -378,7 +378,8 @@ export function segmentBarLabel(used: number, window: number | null): string {
 }
 
 /** The line under the Breakdown: who counted the total, then what the split is. An estimated total is Ancilla's. */
-export function breakdownNote(pressure: string): string {
-  const total = pressure === ESTIMATED_PRESSURE ? "The total is estimated from the last model call." : "Muse reports the total.";
+export function breakdownNote(pressure: string, providerName?: string): string {
+  const actor = providerName ?? "Muse";
+  const total = pressure === ESTIMATED_PRESSURE ? "The total is estimated from the last model call." : `${actor} reports the total.`;
   return `${total} The split marked ≈ is estimated from this thread's text.`;
 }

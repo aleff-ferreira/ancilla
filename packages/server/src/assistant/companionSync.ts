@@ -190,7 +190,7 @@ export function pullCompanionSync(
   const store = deps.assistant.store;
   const sinceSeq = Math.max(0, Math.floor(params.sinceSeq));
   const sessionCursor = Math.max(0, Math.floor(params.sessionCursor));
-  const limit = Math.max(1, Math.min(2000, Math.floor(params.limit ?? 500)));
+  const limit = Math.max(1, Math.min(1999, Math.floor(params.limit ?? 500)));
 
   const headSeq = Number(store.getMeta("companion_seq") ?? 0);
   const rawUtterances = store.all(
@@ -204,8 +204,8 @@ export function pullCompanionSync(
      LIMIT ?`,
     [sinceSeq, limit + 1],
   );
-  const hasMore = rawUtterances.length > limit;
-  const pageUtterances = hasMore ? rawUtterances.slice(0, limit) : rawUtterances;
+  const hasMoreUtterances = rawUtterances.length > limit;
+  const pageUtterances = hasMoreUtterances ? rawUtterances.slice(0, limit) : rawUtterances;
 
   const utterances: UtteranceSyncRecord[] = pageUtterances.map((r) => {
     const isDeleted = r.deleted_at !== null && r.deleted_at !== undefined;
@@ -230,7 +230,7 @@ export function pullCompanionSync(
   });
 
   const lastUttSeq = utterances.length > 0 ? utterances[utterances.length - 1]!.serverSeq : sinceSeq;
-  const pageServerSeq = hasMore ? Math.max(sinceSeq, lastUttSeq) : Math.max(sinceSeq, headSeq);
+  const pageServerSeq = hasMoreUtterances ? Math.max(sinceSeq, lastUttSeq) : Math.max(sinceSeq, headSeq);
 
   const memoryItems: MemoryItemDelta[] =
     sinceSeq === 0
@@ -243,8 +243,16 @@ export function pullCompanionSync(
             )
             .map((r) => String(r.entity_id));
           if (ids.length === 0) return [];
-          const marks = ids.map(() => "?").join(",");
-          return store.all(`SELECT * FROM memory_items WHERE id IN (${marks}) ORDER BY updated_at ASC`, ids).map(toMemoryDelta);
+          const deltas: MemoryItemDelta[] = [];
+          for (let i = 0; i < ids.length; i += 400) {
+            const batch = ids.slice(i, i + 400);
+            const marks = batch.map(() => "?").join(",");
+            for (const row of store.all(`SELECT * FROM memory_items WHERE id IN (${marks})`, batch)) {
+              deltas.push(toMemoryDelta(row));
+            }
+          }
+          deltas.sort((a, b) => a.updatedAt - b.updatedAt || a.id.localeCompare(b.id));
+          return deltas;
         })();
 
   const tombstoneKey = store.getMeta("companion_tombstone_key") || null;
@@ -312,7 +320,10 @@ export function pullCompanionSync(
         .map((s) => deps.sessionSummary(s, p.cwd)),
     );
 
-  const sessionEvents = deps.daemonStore.listSessionEventsAfter(sessionCursor, limit);
+  const rawSessionEvents = deps.daemonStore.listSessionEventsAfter(sessionCursor, limit + 1);
+  const hasMoreSessions = rawSessionEvents.length > limit;
+  const sessionEvents = hasMoreSessions ? rawSessionEvents.slice(0, limit) : rawSessionEvents;
+  const hasMore = hasMoreUtterances || hasMoreSessions;
   const deletedSessions = deps.daemonStore.listDeletedSessionIds();
   const nextSessionCursor = sessionEvents.length > 0 ? sessionEvents[sessionEvents.length - 1]!.rowid : sessionCursor;
 
@@ -597,7 +608,7 @@ export function commitCompanionTurns(
 
     const headSeq = Number(store.getMeta("companion_seq") ?? 0);
     if (sideEffects.length > 0) {
-      deps.companionStore.updateSyncCursor(store, deviceId, headSeq);
+      deps.companionStore.touchLastSeen(store, deviceId);
     }
     return headSeq;
   });

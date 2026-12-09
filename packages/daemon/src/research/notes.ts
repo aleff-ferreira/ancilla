@@ -54,11 +54,24 @@ function blockLength(notes: string[]): number {
  * are replaced by their first `keep` characters plus a mark, one at a time, until the block fits or every note is
  * compacted. Never mutates the state's notes.
  */
+const SOURCES_FOOTER_MARKER = "\n\nSources saved by this worker:\n";
+
 export function compactNotes(notes: string[], budget: number = NOTES_BLOCK_CHAR_BUDGET, keep: number = NOTE_COMPACT_KEEP_CHARS): string[] {
   const out = [...notes];
   let length = blockLength(out);
   for (let i = 0; i < out.length && length > budget; i++) {
     const note = out[i] as string;
+    const footerIdx = note.indexOf(SOURCES_FOOTER_MARKER);
+    if (footerIdx >= 0) {
+      const head = note.slice(0, footerIdx);
+      const footer = note.slice(footerIdx);
+      if (head.length <= keep + NOTE_COMPACTED_MARK.length) continue;
+      const compacted = `${head.slice(0, keep)}${NOTE_COMPACTED_MARK}${footer}`;
+      if (compacted.length >= note.length) continue;
+      length -= note.length - compacted.length;
+      out[i] = compacted;
+      continue;
+    }
     if (note.length <= keep + NOTE_COMPACTED_MARK.length) continue;
     const compacted = `${note.slice(0, keep)}${NOTE_COMPACTED_MARK}`;
     length -= note.length - compacted.length;

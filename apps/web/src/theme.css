@@ -34,7 +34,9 @@
   --brand-soft: color-mix(in oklch, var(--brand) 10%, transparent);
   --brand-line: color-mix(in oklch, var(--brand) 34%, transparent);
   --cyber: oklch(0.54 0.135 204);
+  --cyber-text: oklch(0.42 0.125 204);
   --cyber-soft: color-mix(in oklch, var(--cyber) 10%, transparent);
+  --cyber-line: color-mix(in oklch, var(--cyber) 34%, transparent);
   --selection-bg: var(--brand-soft);
   --selection-line: var(--brand);
   --focus-ring: var(--brand-text);
@@ -123,7 +125,9 @@
   --brand-soft: color-mix(in oklch, var(--brand) 12%, transparent);
   --brand-line: color-mix(in oklch, var(--brand) 38%, transparent);
   --cyber: oklch(0.76 0.135 200);
+  --cyber-text: oklch(0.83 0.12 198);
   --cyber-soft: color-mix(in oklch, var(--cyber) 12%, transparent);
+  --cyber-line: color-mix(in oklch, var(--cyber) 38%, transparent);
   --accent: oklch(0.58 0.18 257);
   --accent-hover: oklch(0.63 0.17 257);
   --accent-fg: oklch(0.99 0 0);
@@ -194,7 +198,9 @@
   --color-brand-soft: var(--brand-soft);
   --color-brand-line: var(--brand-line);
   --color-cyber: var(--cyber);
+  --color-cyber-text: var(--cyber-text);
   --color-cyber-soft: var(--cyber-soft);
+  --color-cyber-line: var(--cyber-line);
   --color-selection: var(--selection-bg);
   --color-selection-line: var(--selection-line);
   --color-focus: var(--focus-ring);
@@ -429,6 +435,89 @@
     opacity: 0.85;
     pointer-events: none;
     animation: ancilla-scan-bar 2.1s linear infinite;
+  }
+
+  /* Orchestrator Mode: crisp cyber-emerald & cyan ensemble accents with clean breathing room. */
+  .composer-surface[data-orchestrator="true"] {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.1),
+      0 0 0 1px color-mix(in oklch, var(--cyber) 48%, var(--border-strong)),
+      0 6px 20px -8px oklch(0 0 0 / 0.24),
+      0 0 32px -12px color-mix(in oklch, var(--cyber) 32%, transparent);
+  }
+  .composer-surface[data-orchestrator="true"]:focus-within {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.12),
+      0 0 0 1px color-mix(in oklch, var(--cyber) 76%, var(--brand)),
+      0 0 0 4px color-mix(in oklch, var(--cyber) 14%, transparent),
+      0 20px 44px -14px oklch(0 0 0 / 0.36),
+      0 0 36px -8px color-mix(in oklch, var(--cyber) 34%, transparent);
+  }
+  .orchestrator-bar {
+    border-top-left-radius: 20px;
+    border-top-right-radius: 20px;
+    background:
+      linear-gradient(
+        90deg,
+        color-mix(in oklch, var(--cyber) 8%, var(--bg-sunken)) 0%,
+        color-mix(in oklch, var(--brand) 5%, var(--bg-raised)) 55%,
+        color-mix(in oklch, var(--cyber) 6%, var(--bg-sunken)) 100%
+      );
+  }
+  .orchestrator-card {
+    position: relative;
+    overflow: hidden;
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.08),
+      0 0 0 1px color-mix(in oklch, var(--cyber) 26%, var(--border)),
+      0 6px 24px -12px oklch(0 0 0 / 0.22);
+  }
+  :root[data-theme="dark"] .orchestrator-card {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.07),
+      0 0 0 1px color-mix(in oklch, var(--cyber) 30%, var(--border-strong)),
+      0 14px 36px -14px oklch(0 0 0 / 0.56),
+      0 0 40px -22px color-mix(in oklch, var(--cyber) 36%, transparent);
+  }
+  .orchestrator-card[data-live="true"]::before {
+    content: "";
+    position: absolute;
+    inset-inline: 20px;
+    top: 0;
+    height: 2px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, transparent 0%, var(--brand) 30%, var(--cyber) 70%, transparent 100%);
+    background-size: 200% 100%;
+    opacity: 0.9;
+    pointer-events: none;
+    animation: ancilla-scan-bar 2.2s linear infinite;
+  }
+  .orchestrator-node {
+    transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out), background-color 180ms var(--ease-out);
+  }
+  .orchestrator-node[data-dispatch-status="running"] {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.08),
+      0 0 22px -10px color-mix(in oklch, var(--cyber) 48%, transparent);
+  }
+  .orchestrator-studio {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.09),
+      0 0 0 1px color-mix(in oklch, var(--cyber) 32%, var(--border-strong)),
+      0 28px 70px -18px oklch(0 0 0 / 0.55),
+      0 0 60px -24px color-mix(in oklch, var(--cyber) 32%, transparent);
+  }
+  .orchestrator-topology-stage {
+    background-color: color-mix(in oklch, var(--bg-sunken) 88%, var(--bg-raised));
+    background-image:
+      radial-gradient(62% 72% at 50% 16%, color-mix(in oklch, var(--cyber) 12%, transparent) 0%, transparent 72%),
+      radial-gradient(48% 54% at 86% 88%, color-mix(in oklch, var(--brand) 9%, transparent) 0%, transparent 70%),
+      radial-gradient(color-mix(in oklch, var(--cyber) 18%, transparent) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 20px 20px;
+  }
+  .orchestrator-pulse-dot {
+    box-shadow: 0 0 10px color-mix(in oklch, var(--cyber) 75%, transparent);
+    animation: ancilla-beacon 2.2s var(--ease-in-out) infinite;
   }
 
   /* Running indicator: a quarter ring that turns. Reduced motion keeps the ring, drops the turn. */
@@ -4598,6 +4687,8 @@
   .spin-ring,
   .attention-pulse,
   .telemetry-dot,
+  .orchestrator-pulse-dot,
+  .orchestrator-card[data-live="true"]::before,
   .composer-surface[data-running="true"]::after,
   .sheet-in,
   /* The exit rule carries an attribute, so it outranks a bare .sheet-in here. */

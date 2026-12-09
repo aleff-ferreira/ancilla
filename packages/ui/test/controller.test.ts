@@ -67,7 +67,7 @@ export class MockAncillaRpcClient implements AncillaClient {
   public discovered: (string | undefined)[] = [];
   public startCalls: Array<{ cwd: string; approvalMode?: string; modelId?: string; accountId: string | null }> = [];
   public transcriptOptions: Array<{ refresh?: boolean } | undefined> = [];
-  public turnEfforts: Array<string | undefined> = [];
+  public turnEfforts: Array<string | null | undefined> = [];
   public decided: Array<{ approvalId: string; choiceId: string }> = [];
   public models: ModelOption[] = [];
   public modelSource: string | null = "providerCatalog";
@@ -170,7 +170,7 @@ export class MockAncillaRpcClient implements AncillaClient {
     return this.transcript();
   }
   async updateSession(_targetSessionId?: string, _delta?: any): Promise<any> { return SESSION; }
-  async sendTurn(sessionId: string, text: string, options?: { ifBusy?: string; displayText?: string; reasoningEffort?: string; attachments?: { name: string; mediaType: string; base64: string }[] }) {
+  async sendTurn(sessionId: string, text: string, options?: { ifBusy?: string; displayText?: string; reasoningEffort?: string | null; attachments?: { name: string; mediaType: string; base64: string }[] }) {
     this.turnEfforts.push(options?.reasoningEffort);
     this.sent.push({ sessionId, text, ifBusy: options?.ifBusy, displayText: options?.displayText, attachments: options?.attachments });
     return this.sendResult();
@@ -319,7 +319,7 @@ export class MockAncillaRpcClient implements AncillaClient {
     this.exportReads.push({ runId, format });
     return new TextEncoder().encode(`report.${format}`);
   }
-  async setReasoningEffort(sessionId: string, effort: string) { this.efforts.push(`${sessionId}:${effort}`); }
+  async setReasoningEffort(sessionId: string, effort: string | null) { this.efforts.push(`${sessionId}:${effort}`); }
   async goal(sessionId: string, action: string, objective?: string): Promise<{ turnId: string | null }> {
     if (this.goalError) throw this.goalError;
     const goalTag = ["goal", sessionId, action, ...(objective ? [objective] : [])].join(":");

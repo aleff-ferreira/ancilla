@@ -77,10 +77,15 @@ export function isDeviceTokenPathAllowed(method: string, path: string): boolean 
   if (path === COMPANION_PREFIX || path.startsWith(`${COMPANION_PREFIX}/`)) return true;
   if (path === `${MESH_PREFIX}/info` && m === "GET") return true;
   if (path === `${MESH_PREFIX}/v1/models` && m === "GET") return true;
+  if (path === `${MESH_PREFIX}/v1/props` && m === "GET") return true;
+  if (path === `${MESH_PREFIX}/v1/slots` && m === "GET") return true;
   if (m === "GET" && MESH_MEDIA_PATH.test(path)) return true;
   if (
     m === "POST" &&
     (path === `${MESH_PREFIX}/v1/chat/completions` ||
+      path === `${MESH_PREFIX}/v1/chat/count_tokens` ||
+      path === `${MESH_PREFIX}/v1/messages/count_tokens` ||
+      path === `${MESH_PREFIX}/v1/tokenize` ||
       path === `${MESH_PREFIX}/v1/responses` ||
       path === `${MESH_PREFIX}/v1/completions` ||
       path === `${MESH_PREFIX}/v1/embeddings` ||

@@ -4,12 +4,21 @@ import type {
   CloudRootEntry, DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
   AttachmentView, GitHubRepoList, GoalAction, GoogleDriveFolderList, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
   ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, ProjectView,
-  ProviderAccountView, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
+  ProviderAccountView, ProviderCapabilities, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
   ResearchRunView, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
   UserInputRequest, ViewEvent, WorkflowAction,
+  OrchestratorAgentSelection, OrchestratorCatalogEntry, OrchestratorPreset, OrchestratorRunView,
 } from "../types.js";
+import {
+  orchestratorLive,
+  orchestratorThreadTitle,
+  reconcileOrchestratorRuns,
+  resolveInitialOrchestratorDraft,
+  savePersistedOrchestratorDraft,
+  type OrchestratorDraftState,
+} from "./orchestrator.js";
 import { digestLine, nextDigestAt, routeDesktop } from "./desktop.js";
-import { basename, describeTool, modelDisplayName } from "./format.js";
+import { basename, describeTool, formatTokens, modelDisplayName } from "./format.js";
 import { canStopAgent, pendingKey, researchRunIdOf, turnIdOf, runLive, crewBusy, crewView, type AgentVM } from "./crew.js";
 import { fileKey, fileTarget, type LineRange } from "./files.js";
 import { goalPrompt } from "./goal.js";
@@ -152,7 +161,7 @@ export function hashToRoute(hash: string): Route {
 
 export const blankThread = (): ThreadState => ({
   load: "idle", error: null, readOnly: false, readOnlyReason: null, truncated: false, fold: emptyFold(),
-  attachments: [], shellRuns: [], researchRuns: [], stalled: false,
+  attachments: [], shellRuns: [], researchRuns: [], orchestratorRuns: [], stalled: false,
 });
 
 let localSeq = 0;
@@ -431,6 +440,7 @@ export class AncillaController {
   private readonly modelSwitchRevs = new Map<string, number>();
   private accountsSettled: boolean = false;
   private readonly unservedNotes = new Set<string>();
+  private sseInstanceId: string | null = null;
 
   private updates: UpdateManager | null = null;
   private notifications: NotificationManager | null = null;
@@ -1675,6 +1685,10 @@ if (rev === this.yoloSettingsRev) {
         activeHeldThread?.researchRuns ?? [],
         transcriptData.researchRuns ?? [],
       );
+      const mergedOrchestratorRuns = reconcileOrchestratorRuns(
+        activeHeldThread?.orchestratorRuns ?? [],
+        transcriptData.orchestratorRuns ?? [],
+      );
 
       this.update((st) => ({
         ...st,
@@ -1693,6 +1707,7 @@ if (rev === this.yoloSettingsRev) {
             ),
             shellRuns: unionById(activeHeldThread?.shellRuns ?? [], transcriptData.shellRuns ?? []),
             researchRuns: mergedResearchRuns,
+            orchestratorRuns: mergedOrchestratorRuns,
             stalled: isStalledVerdict,
             ...(historySyncConfig ? { historySync: historySyncConfig } : {}),
           },
@@ -1821,19 +1836,33 @@ if (rev === this.yoloSettingsRev) {
    */
   private healResearchAfterLost(skip: string | null): void {
     for (const [sessionId, thread] of Object.entries(this.state.threads)) {
-      if (sessionId === skip || !this.listed(sessionId) || !thread.researchRuns.some((run) => researchLive(run) || run.status === "interrupted")) {
+      if (sessionId === skip || !this.listed(sessionId)) {
         continue;
       }
-      void Promise.resolve()
-        .then(() => this.client.listResearch(sessionId))
-        .then(
-          (runs) => {
-            if (!this.disposed) {
-              this.applyResearchRuns(sessionId, Array.isArray(runs) ? runs : []);
-            }
-          },
-          () => undefined,
-        );
+      if (thread.researchRuns.some((run) => researchLive(run) || run.status === "interrupted")) {
+        void Promise.resolve()
+          .then(() => this.client.listResearch(sessionId))
+          .then(
+            (runs) => {
+              if (!this.disposed) {
+                this.applyResearchRuns(sessionId, Array.isArray(runs) ? runs : []);
+              }
+            },
+            () => undefined,
+          );
+      }
+      if ((thread.orchestratorRuns ?? []).some((run) => orchestratorLive(run) || run.status === "interrupted") && this.client.listOrchestratorRuns) {
+        void Promise.resolve()
+          .then(() => this.client.listOrchestratorRuns!(sessionId))
+          .then(
+            (runs) => {
+              if (!this.disposed) {
+                this.applyOrchestratorRuns(sessionId, Array.isArray(runs) ? runs : []);
+              }
+            },
+            () => undefined,
+          );
+      }
     }
   }
 
@@ -1889,8 +1918,15 @@ if (rev === this.yoloSettingsRev) {
     switch (event.type) {
       case "hello": {
         const connectionPreviouslyDropped = this.state.connection === "lost";
-        this.update((st) => ({ ...st, connection: "open" }));
-        if (connectionPreviouslyDropped && this.state.boot === "ready") {
+        const nextInstanceId = typeof event.instanceId === "string" && event.instanceId.length > 0 ? event.instanceId : null;
+        const instanceChanged =
+          nextInstanceId !== null && this.sseInstanceId !== null && nextInstanceId !== this.sseInstanceId;
+        if (nextInstanceId !== null) {
+          this.sseInstanceId = nextInstanceId;
+        }
+        const shouldResync = connectionPreviouslyDropped || instanceChanged || event.replayGap === true;
+        this.update((st) => ({ ...st, connection: "open", connectionReason: null }));
+        if (shouldResync && this.state.boot === "ready") {
           this.resyncAfterLost();
           void this.loadAssistantGlance();
           // Whatever the Sentinel found while the stream was down is news now.
@@ -1900,7 +1936,16 @@ if (rev === this.yoloSettingsRev) {
       }
       case "connection": {
         const nextConnStatus = event.state === "open" ? "open" : "lost";
-        this.update((st) => ({ ...st, connection: nextConnStatus }));
+        const nextReason = nextConnStatus === "open" ? null : (event.reason ?? null);
+        const wasUnauthorized = this.state.connectionReason === "unauthorized";
+        this.update((st) => ({ ...st, connection: nextConnStatus, connectionReason: nextReason }));
+        if (nextReason === "unauthorized" && !wasUnauthorized) {
+          this.toast(
+            "error",
+            "Authentication required",
+            "Your session token was rejected or expired. Sign in again to reconnect.",
+          );
+        }
         break;
       }
       case "msp": {
@@ -2026,6 +2071,10 @@ if (rev === this.yoloSettingsRev) {
         this.applyResearchRuns(event.sessionId, [event.run]);
         break;
       }
+      case "orchestrator-run": {
+        this.applyOrchestratorRuns(event.sessionId, [event.run]);
+        break;
+      }
       case "assistant": {
         this.assistantChanged(event);
         break;
@@ -2042,6 +2091,9 @@ if (rev === this.yoloSettingsRev) {
         void this.loadProviders(false).then(() => {
           if (this.disposed) return;
           const st = this.state;
+          if (st.orchestratorMode || st.orchestratorStudioOpen || st.orchestratorCatalog !== null) {
+            void this.loadOrchestratorCatalog(true);
+          }
           if (st.env && !st.env.museFound && !st.sessionsLoaded) {
             const hasAlt = (st.providers ?? []).some((p) => {
               if (p.id === "muse") return false;
@@ -2253,6 +2305,11 @@ if (rev === this.yoloSettingsRev) {
   /** Completes any auth-cookie handshake needed before opening a browser WebSocket. */
   prepareBrowserSocket(): Promise<void> | void {
     return this.client.prepareBrowserSocket?.();
+  }
+
+  /** Completes any auth-cookie handshake needed before opening a voice WebSocket. */
+  prepareVoiceSocket(): Promise<void> | void {
+    return this.client.prepareVoiceSocket?.();
   }
 
   voiceSocketUrl(): string | null {
@@ -2739,6 +2796,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
             attachments: [],
             shellRuns: [],
             researchRuns: [],
+            orchestratorRuns: [],
             stalled: false,
           },
         },
@@ -2799,7 +2857,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
     if (!threadState) return false;
 
     if (threadState.readOnly) {
-      this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another Muse session has it open."); return false;
+      this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another session has it open."); return false;
     }
 
     const deduplicationKey = this.sendKey(sessionId, text, options);
@@ -2825,9 +2883,11 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
     this.patchFold(sessionId, (f) => addEcho(f, initialEcho));
 
     try {
+      const providerId = this.sessionProviderId(sessionId);
+      const resolvedEffort = this.turnEffort(sessionId);
       const turnAck = await this.client.sendTurn(sessionId, text, {
         ifBusy: isRunningTurn ? (options.steer ? "steer" : "queue") : undefined,
-        reasoningEffort: this.turnEffort(sessionId) ?? undefined,
+        reasoningEffort: providerId !== "muse" ? resolvedEffort : (resolvedEffort ?? undefined),
         displayText: options.displayText ?? (options.attachments?.length ? text : undefined),
         attachments: options.attachments,
       });
@@ -2981,7 +3041,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
       verdict === "notSent"
         ? "It never showed up in the thread, so nothing ran."
         : detail === "held"
-          ? "It was sent while a turn was running, so Muse may still be holding it in its queue, where Ancilla cannot see it. Check the thread and its queue before sending it again."
+          ? "It was sent while a turn was running, so it may still be queued. Check the thread before sending it again."
           : `Ancilla could not read the thread to check it (${detail}). Look there before sending it again.`;
     const tone = verdict === "notSent" ? "error" : "info";
     if (loadDraft(sessionId).trim() === "") {
@@ -3460,12 +3520,35 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
     return { id, row: this.modelRow(id, modelsKey(scope)) };
   }
 
+  private sessionProviderId(sessionId: string): ProviderId {
+    return this.state.sessions[sessionId]?.providerId ?? "muse";
+  }
+
+  private sessionProviderLabel(sessionId?: string | null): string {
+    const providerId = sessionId ? this.sessionProviderId(sessionId) : "muse";
+    if (providerId === "muse") return "Muse";
+    return this.state.providers?.find((p) => p.id === providerId)?.displayName ?? providerBadgeName(providerId);
+  }
+
+  private sessionCapabilities(sessionId: string): ProviderCapabilities | null {
+    const sess = this.state.sessions[sessionId];
+    if (sess?.capabilities) return sess.capabilities;
+    const pid = sess?.providerId;
+    if (pid && pid !== "muse") {
+      return this.state.providers?.find((p) => p.id === pid)?.capabilities ?? null;
+    }
+    return null;
+  }
+
   /**
    * The level a turn on a model runs at for the level wished for: the wish itself when the model has it, else the
    * nearest it does. The wish is never rewritten, so another model gets it back; when the two differ the user hears
    * so once for each model and wish.
    */
   private effortOn(modelId: string | null, row: ModelOption | undefined, wish: ReasoningEffort | null): ReasoningEffort | null {
+    if (row?.supportsReasoning === false) {
+      return null;
+    }
     const level = effectiveEffort(wish, row);
     if (wish !== null && level !== null && level !== wish && modelId) {
       const note = `effort:${modelId}:${wish}`;
@@ -3778,9 +3861,14 @@ if (currentRev === this.sandboxSettingsRev) {
     const currentRoute = this.state.route;
     const activeThread = currentRoute.kind === "thread" ? this.state.threads[currentRoute.sessionId] : undefined;
     const { id: modelIdentifier, row: modelDescriptor } = this.composerModel();
+    if (modelDescriptor?.supportsReasoning === false) {
+      return;
+    }
     const resolvedLevel = this.effortOn(modelIdentifier, modelDescriptor, effort);
 
-    if (resolvedLevel === null || currentRoute.kind !== "thread" || !activeThread || activeThread.readOnly) return;
+    if (currentRoute.kind !== "thread" || !activeThread || activeThread.readOnly) return;
+    const providerId = this.sessionProviderId(currentRoute.sessionId);
+    if (resolvedLevel === null && providerId === "muse") return;
 
     void this.client.setReasoningEffort(currentRoute.sessionId, resolvedLevel).catch((err: unknown) => {
       const fKind = errorKind(err);
@@ -4022,7 +4110,7 @@ if (rev === this.projectDefaultRev) {
     if (!currentSess) {
       return;
     }
-    if (this.mayBeBusy(sessionId, currentThread) || currentThread?.researchRuns.some(researchLive)) {
+    if (this.mayBeBusy(sessionId, currentThread) || currentThread?.researchRuns.some(researchLive) || (currentThread?.orchestratorRuns ?? []).some(orchestratorLive)) {
       this.toast("error", "Could not switch provider", "Stop the running turn before switching providers or accounts.");
       return;
     }
@@ -4604,8 +4692,11 @@ if (persisted) {
     const existing = this.state.sessions[sessionId];
     if (!existing) return;
 
-    if (this.state.threads[sessionId]?.researchRuns.some(researchLive)) {
-      this.toast("error", "Could not archive the thread", "A research run is in progress on this thread. Stop it, or wait for it to finish, then archive the thread."); return;
+    const researchBusy = this.state.threads[sessionId]?.researchRuns.some(researchLive) ?? false;
+    const orchestratorBusy = (this.state.threads[sessionId]?.orchestratorRuns ?? []).some(orchestratorLive);
+    if (researchBusy || orchestratorBusy) {
+      const kindLabel = researchBusy ? "A research run" : "An orchestrated run";
+      this.toast("error", "Could not archive the thread", `${kindLabel} is in progress on this thread. Stop it, or wait for it to finish, then archive the thread.`); return;
     }
 
     this.update((st) => {
@@ -4637,8 +4728,11 @@ this.toast("info", "Thread archived", existing.title, {
     const currentRecord = this.state.sessions[sessionId];
     if (!currentRecord || currentRecord.settled === settled) return;
 
-    if (settled && this.state.threads[sessionId]?.researchRuns.some(researchLive)) {
-      this.toast("error", "Could not settle the thread", "A research run is in progress on this thread. Stop it, or wait for it to finish, then settle the thread."); return;
+    const researchBusy = this.state.threads[sessionId]?.researchRuns.some(researchLive) ?? false;
+    const orchestratorBusy = (this.state.threads[sessionId]?.orchestratorRuns ?? []).some(orchestratorLive);
+    if (settled && (researchBusy || orchestratorBusy)) {
+      const kindLabel = researchBusy ? "A research run" : "An orchestrated run";
+      this.toast("error", "Could not settle the thread", `${kindLabel} is in progress on this thread. Stop it, or wait for it to finish, then settle the thread.`); return;
     }
 
     const isoTimestamp = new Date(this.platform.now()).toISOString();
@@ -4734,7 +4828,7 @@ if (updated) {
       return true;
     }
     const existingThread = this.state.threads[sessionId];
-    if (this.mayBeBusy(sessionId, existingThread) || existingThread?.researchRuns.some(researchLive)) {
+    if (this.mayBeBusy(sessionId, existingThread) || existingThread?.researchRuns.some(researchLive) || (existingThread?.orchestratorRuns ?? []).some(orchestratorLive)) {
       this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
       return false;
     }
@@ -4777,7 +4871,8 @@ if (updated) {
         folderSet.has(s.cwd) &&
         s.settled &&
         !this.mayBeBusy(s.sessionId, this.state.threads[s.sessionId]) &&
-        !this.state.threads[s.sessionId]?.researchRuns.some(researchLive),
+        !this.state.threads[s.sessionId]?.researchRuns.some(researchLive) &&
+        !(this.state.threads[s.sessionId]?.orchestratorRuns ?? []).some(orchestratorLive),
     );
     if (settledSessions.length === 0 && !this.client.archiveSettledSessions) {
       return 0;
@@ -4858,7 +4953,7 @@ if (updated) {
       const targetSess = this.state.sessions[input.moveSessionId];
       const targetThread = this.state.threads[input.moveSessionId];
       if (!targetSess) return false;
-      if (this.mayBeBusy(input.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive)) {
+      if (this.mayBeBusy(input.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive) || (targetThread?.orchestratorRuns ?? []).some(orchestratorLive)) {
         this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
         return false;
       }
@@ -4959,7 +5054,7 @@ if (updated) {
       const targetSess = this.state.sessions[options.moveSessionId];
       const targetThread = this.state.threads[options.moveSessionId];
       if (!targetSess) return false;
-      if (this.mayBeBusy(options.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive)) {
+      if (this.mayBeBusy(options.moveSessionId, targetThread) || targetThread?.researchRuns.some(researchLive) || (targetThread?.orchestratorRuns ?? []).some(orchestratorLive)) {
         this.toast("error", "Could not move the thread", "Stop the running turn before moving this thread to another folder.");
         return false;
       }
@@ -5082,7 +5177,7 @@ await this.refresh();
 
     try { await this.client.hideProject(cwd);
       
-this.toast("info", `Removed ${targetProject.displayName} from the sidebar`, "Its Muse threads are untouched.", {
+this.toast("info", `Removed ${targetProject.displayName} from the sidebar`, "Its threads are untouched.", {
         label: "Undo",
         run: () => void this.addProject(cwd),
       });
@@ -5128,7 +5223,7 @@ this.toast("info", `Removed ${targetProject.displayName} from the sidebar`, "Its
       await this.refresh();
 
       if (addedData.warning) {
-        this.toast("info", "Folder added", `Muse could not list its threads yet: ${addedData.warning}`);
+        this.toast("info", "Folder added", `Could not list its threads yet: ${addedData.warning}`);
       }
       return true;
     } catch (err) {
@@ -5208,7 +5303,7 @@ this.toast("info", `Removed ${targetProject.displayName} from the sidebar`, "Its
       this.toast(
         "info",
         "Folder path updated",
-        outcome.warning ? `Muse could not list its threads yet: ${outcome.warning}` : outcome.newCwd,
+        outcome.warning ? `Could not list its threads yet: ${outcome.warning}` : outcome.newCwd,
       );
       return true;
     } catch (err) {
@@ -5451,7 +5546,7 @@ this.addShellRun(sessionId, shellResult);
       this.toast("info", "Type the question to research");
       return false;    }    const thread = this.state.threads[sessionId];
     if (thread?.readOnly) {
-      this.toast("info", "This thread is read-only here", thread.readOnlyReason ?? "Another Muse session has it open.");
+      this.toast("info", "This thread is read-only here", thread.readOnlyReason ?? "Another session has it open.");
       return false;    }    if (this.state.researchSettings?.enabled === false) {
       this.toast("info", "Deep research is off", "Switch it on in Settings to start a run.");
       return false;    }    if (thread?.researchRuns.some(researchLive)) {
@@ -5581,8 +5676,13 @@ this.addShellRun(sessionId, shellResult);
     if (on && !this.researchTriggerEnabled()) {
       return;
     }
-    if (this.state.researchMode !== on) {
-      this.update((s) => ({ ...s, researchMode: on, picker: on ? s.picker : s.picker === "research" ? null : s.picker }));
+    if (this.state.researchMode !== on || (on && this.state.orchestratorMode)) {
+      this.update((s) => ({
+        ...s,
+        researchMode: on,
+        orchestratorMode: on ? false : s.orchestratorMode,
+        picker: on ? s.picker : s.picker === "research" ? null : s.picker,
+      }));
     }
   }
 
@@ -5651,6 +5751,347 @@ this.addShellRun(sessionId, shellResult);
         return s;
       }
       return { ...s, threads: { ...s.threads, [sessionId]: { ...thread, researchRuns } }, researchStopping };
+    });
+  }
+
+  // ---------------------------------------------------------------- Orchestrator Mode
+
+  private orchestratorBlueprintSeq = 0;
+  private orchestratorCatalogFlight: Promise<void> | null = null;
+
+  orchestratorTriggerEnabled(): boolean {
+    const s = this.state;
+    if (!s.sessionsLoaded || s.busy["start"]) return false;
+    if (!this.client.startOrchestratorRun || !this.client.listOrchestratorModels) return false;
+    const route = s.route;
+    if (route.kind === "thread") {
+      const thread = s.threads[route.sessionId];
+      return Boolean(s.sessions[route.sessionId]) && !thread?.readOnly && !(thread?.orchestratorRuns ?? []).some(orchestratorLive);
+    }
+    return route.kind === "home" || route.kind === "new";
+  }
+
+  toggleOrchestratorMode(): void {
+    this.setOrchestratorMode(!this.state.orchestratorMode);
+  }
+
+  setOrchestratorMode(on: boolean): void {
+    if (on && !this.orchestratorTriggerEnabled()) {
+      return;
+    }
+    this.update((s) => ({
+      ...s,
+      orchestratorMode: on,
+      researchMode: on ? false : s.researchMode,
+      picker: on ? (s.picker === "research" ? null : s.picker) : s.picker === "orchestrator" ? null : s.picker,
+    }));
+    if (on) {
+      void this.loadOrchestratorCatalog(false);
+    }
+  }
+
+  setOrchestratorStudioOpen(open: boolean): void {
+    this.update((s) => ({
+      ...s,
+      orchestratorStudioOpen: open,
+      ...(open ? { orchestratorMode: true, researchMode: false } : {}),
+    }));
+    if (open) {
+      void this.loadOrchestratorCatalog(false);
+    }
+  }
+
+  private currentHasWorkspace(): boolean {
+    const route = this.state.route;
+    if (route.kind === "thread") {
+      const sess = this.state.sessions[route.sessionId];
+      return Boolean(sess && sess.scope !== "general" && sess.cwd);
+    }
+    if (route.kind === "new") {
+      return Boolean(route.cwd);
+    }
+    return false;
+  }
+
+  async loadOrchestratorCatalog(force = false): Promise<void> {
+    if (!this.client.listOrchestratorModels) return;
+    if (!force && this.state.orchestratorCatalog && Date.now() - this.state.orchestratorCatalog.updatedAt < 20_000) {
+      if (!this.state.orchestratorBlueprint && this.state.orchestratorDraft.orchestrator) {
+        await this.refreshOrchestratorBlueprint();
+      }
+      return;
+    }
+    if (this.orchestratorCatalogFlight) {
+      await this.orchestratorCatalogFlight;
+      if (!force) return;
+    }
+    let flight!: Promise<void>;
+    flight = (async () => {
+      this.update((s) => ({ ...s, orchestratorCatalogLoading: true, orchestratorCatalogError: null }));
+      try {
+        const catalog = await this.client.listOrchestratorModels!(force);
+        const nextDraft = resolveInitialOrchestratorDraft(catalog, this.state.orchestratorDraft);
+        if (nextDraft !== this.state.orchestratorDraft) {
+          savePersistedOrchestratorDraft(nextDraft);
+        }
+        this.update((s) => ({
+          ...s,
+          orchestratorCatalog: catalog,
+          orchestratorCatalogLoading: false,
+          orchestratorCatalogError: null,
+          orchestratorDraft: nextDraft,
+        }));
+        if (nextDraft.orchestrator) {
+          await this.refreshOrchestratorBlueprint();
+        }
+      } catch (error) {
+        this.update((s) => ({
+          ...s,
+          orchestratorCatalogLoading: false,
+          orchestratorCatalogError: errorMessage(error),
+        }));
+      } finally {
+        if (this.orchestratorCatalogFlight === flight) {
+          this.orchestratorCatalogFlight = null;
+        }
+      }
+    })();
+    this.orchestratorCatalogFlight = flight;
+    await flight;
+  }
+
+  private commitOrchestratorDraft(next: OrchestratorDraftState): void {
+    savePersistedOrchestratorDraft(next);
+    this.update((s) => ({ ...s, orchestratorDraft: next }));
+    void this.refreshOrchestratorBlueprint();
+  }
+
+  setOrchestratorLead(entry: OrchestratorCatalogEntry): void {
+    if (!entry.profile.canOrchestrate) {
+      this.toast("info", `${entry.displayLabel} is a visual-only model`, "Add it as an Executor so a text lead can orchestrate it.");
+      return;
+    }
+    const cur = this.state.orchestratorDraft;
+    this.commitOrchestratorDraft({
+      ...cur,
+      orchestrator: {
+        providerId: entry.providerId,
+        accountId: entry.accountId,
+        modelId: entry.modelId,
+        reasoningEffort: entry.profile.defaultReasoningEffort ?? null,
+      },
+    });
+  }
+
+  addOrchestratorExecutor(entry: OrchestratorCatalogEntry): void {
+    const cur = this.state.orchestratorDraft;
+    if (cur.executors.length >= 8) {
+      this.toast("info", "Maximum 8 executors per ensemble");
+      return;
+    }
+    const nextExecs: OrchestratorAgentSelection[] = [
+      ...cur.executors,
+      {
+        agentKey: `exec_${cur.executors.length + 1}`,
+        providerId: entry.providerId,
+        accountId: entry.accountId,
+        modelId: entry.modelId,
+        role: null,
+        executionMode: entry.profile.defaultExecutionMode,
+        reasoningEffort: entry.profile.defaultReasoningEffort ?? null,
+      },
+    ];
+    this.commitOrchestratorDraft({ ...cur, executors: nextExecs });
+  }
+
+  removeOrchestratorExecutor(index: number): void {
+    const cur = this.state.orchestratorDraft;
+    if (index < 0 || index >= cur.executors.length) return;
+    const remaining = cur.executors
+      .filter((_, i) => i !== index)
+      .map((ex, i) => ({ ...ex, agentKey: `exec_${i + 1}` }));
+    this.commitOrchestratorDraft({ ...cur, executors: remaining });
+  }
+
+  updateOrchestratorExecutor(index: number, patch: Partial<OrchestratorAgentSelection>): void {
+    const cur = this.state.orchestratorDraft;
+    const existing = cur.executors[index];
+    if (!existing) return;
+    const nextExecs = cur.executors.map((ex, i) => (i === index ? { ...ex, ...patch } : ex));
+    this.commitOrchestratorDraft({ ...cur, executors: nextExecs });
+  }
+
+  applyOrchestratorPreset(preset: OrchestratorPreset): void {
+    const cur = this.state.orchestratorDraft;
+    this.commitOrchestratorDraft({
+      ...cur,
+      orchestrator: { ...preset.orchestrator },
+      executors: preset.executors.map((ex, idx) => ({ ...ex, agentKey: `exec_${idx + 1}` })),
+      strategy: preset.strategy,
+      verificationPolicy: preset.verificationPolicy,
+    });
+  }
+
+  updateOrchestratorOptions(
+    patch: Partial<Pick<OrchestratorDraftState, "strategy" | "verificationPolicy" | "workspaceAccess" | "maxWaves" | "maxParallel">>,
+  ): void {
+    const cur = this.state.orchestratorDraft;
+    this.commitOrchestratorDraft({ ...cur, ...patch });
+  }
+
+  async refreshOrchestratorBlueprint(): Promise<void> {
+    if (!this.client.compileOrchestratorBlueprint) return;
+    const draft = this.state.orchestratorDraft;
+    if (!draft.orchestrator) {
+      this.update((s) => ({ ...s, orchestratorBlueprint: null, orchestratorBlueprintLoading: false }));
+      return;
+    }
+    const seq = ++this.orchestratorBlueprintSeq;
+    this.update((s) => ({ ...s, orchestratorBlueprintLoading: true }));
+    try {
+      const res = await this.client.compileOrchestratorBlueprint({
+        orchestrator: draft.orchestrator,
+        executors: draft.executors,
+        strategy: draft.strategy,
+        verificationPolicy: draft.verificationPolicy,
+        workspaceAccess: draft.workspaceAccess,
+        maxWaves: draft.maxWaves,
+        maxParallel: draft.maxParallel,
+        hasWorkspace: this.currentHasWorkspace(),
+      });
+      if (seq === this.orchestratorBlueprintSeq) {
+        this.update((s) => ({ ...s, orchestratorBlueprint: res.blueprint, orchestratorBlueprintLoading: false }));
+      }
+    } catch {
+      if (seq === this.orchestratorBlueprintSeq) {
+        this.update((s) => ({ ...s, orchestratorBlueprintLoading: false }));
+      }
+    }
+  }
+
+  orchestrate(prompt: string, bound: string | null = null): Promise<boolean> {
+    const route = this.state.route;
+    const sessionId = bound ?? (route.kind === "thread" ? route.sessionId : null);
+    if (sessionId) {
+      return this.startOrchestratorRun(sessionId, prompt);
+    }
+    const target = this.newThreadTarget();
+    if (target === null) {
+      return Promise.resolve(false);
+    }
+    return this.startThread(target, prompt, async (fresh) => {
+      const started = await this.startOrchestratorRun(fresh, prompt);
+      if (started) {
+        void this.rename(fresh, orchestratorThreadTitle(prompt));
+      }
+      return started;
+    });
+  }
+
+  async startOrchestratorRun(sessionId: string, prompt: string): Promise<boolean> {
+    if (!this.client.startOrchestratorRun) {
+      this.toast("error", "Orchestrator Mode is unavailable on this server");
+      return false;
+    }
+    const trimmed = prompt.trim();
+    if (!trimmed) {
+      this.toast("info", "Describe the mission for your orchestrated ensemble");
+      return false;
+    }
+    const thread = this.state.threads[sessionId];
+    if (thread?.readOnly) {
+      this.toast("info", "This thread is read-only here", thread.readOnlyReason ?? "Another session has it open.");
+      return false;
+    }
+    if ((thread?.orchestratorRuns ?? []).some(orchestratorLive)) {
+      this.toast("info", "An orchestration run is already active in this thread", "Wait for it to finish or stop it first.");
+      return false;
+    }
+    if (!this.state.orchestratorDraft.orchestrator || this.state.orchestratorDraft.executors.length === 0) {
+      await this.loadOrchestratorCatalog(false);
+    }
+    const draft = this.state.orchestratorDraft;
+    if (!draft.orchestrator || draft.executors.length === 0) {
+      this.setOrchestratorStudioOpen(true);
+      this.toast("info", "Configure your Orchestrator Lead and at least one Executor");
+      return false;
+    }
+
+    const key = `orchestrator:${sessionId}`;
+    if (this.state.busy[key]) return false;
+    const commandId = mintCommandId(this.platform.now());
+    this.setBusy(key, true);
+    try {
+      const run = await this.client.startOrchestratorRun(
+        sessionId,
+        trimmed,
+        {
+          orchestrator: draft.orchestrator,
+          executors: draft.executors,
+          strategy: draft.strategy,
+          verificationPolicy: draft.verificationPolicy,
+          workspaceAccess: draft.workspaceAccess,
+          maxWaves: draft.maxWaves,
+          maxParallel: draft.maxParallel,
+        },
+        commandId,
+      );
+      this.applyOrchestratorRuns(sessionId, [run]);
+      return true;
+    } catch (error) {
+      this.toast("error", "Could not start Orchestrator run", errorMessage(error));
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  async stopOrchestratorRun(runId: string, writeSynthesis = true): Promise<boolean> {
+    if (!this.client.stopOrchestratorRun) return false;
+    const key = `orchestrator-stop:${runId}`;
+    if (this.state.busy[key]) return false;
+    this.setBusy(key, true);
+    this.update((s) => ({ ...s, orchestratorStopping: { ...s.orchestratorStopping, [runId]: true } }));
+    try {
+      const run = await this.client.stopOrchestratorRun(runId, writeSynthesis);
+      this.applyOrchestratorRuns(run.sessionId, [run]);
+      return true;
+    } catch (error) {
+      this.update((s) => {
+        const next = { ...s.orchestratorStopping };
+        delete next[runId];
+        return { ...s, orchestratorStopping: next };
+      });
+      this.toast("error", "Could not stop orchestration run", errorMessage(error));
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  private applyOrchestratorRuns(sessionId: string, incoming: readonly OrchestratorRunView[], replacing?: string): void {
+    this.update((s) => {
+      const thread = s.threads[sessionId];
+      if (!thread) return s;
+      const prevRuns = thread.orchestratorRuns ?? [];
+      const orchestratorRuns = reconcileOrchestratorRuns(prevRuns, incoming, replacing);
+      let orchestratorStopping = s.orchestratorStopping;
+      for (const run of orchestratorRuns) {
+        if (!orchestratorLive(run) && orchestratorStopping[run.runId]) {
+          if (orchestratorStopping === s.orchestratorStopping) {
+            orchestratorStopping = { ...orchestratorStopping };
+          }
+          delete orchestratorStopping[run.runId];
+        }
+      }
+      if (orchestratorRuns === prevRuns && orchestratorStopping === s.orchestratorStopping) {
+        return s;
+      }
+      return {
+        ...s,
+        threads: { ...s.threads, [sessionId]: { ...thread, orchestratorRuns } },
+        orchestratorStopping,
+      };
     });
   }  /** Hands a command's output to Muse as the next prompt, since Muse never saw it run. */
 
@@ -5937,26 +6378,54 @@ this.upsertSession(forkedSession);
         "error",
         "Could not fork the thread",
         errorKind(forkErr) === "forkBoundaryInvalid"
-          ? "Muse could not find a point in this thread to fork it at."
+          ? "Could not find a point in this thread to fork it at."
           : errorMessage(forkErr),
       ); return false;
     } finally { this.setBusy(forkKey, false); }
   }
 
   async compact(sessionId: string): Promise<boolean> {
-    try { const result = await this.client.compact(sessionId);
-      
-if (result.noop) {
-        const reason = result.reason === "no_compactable_history"
+    const caps = this.sessionCapabilities(sessionId);
+    if (caps && caps.supportsCompact === false) {
+      this.toast(
+        "info",
+        "Compaction is not supported",
+        `${this.sessionProviderLabel(sessionId)} does not support session compaction.`,
+      );
+      return false;
+    }
+    try {
+      const result = await this.client.compact(sessionId);
+      const outcome = result.outcome ?? (result.ok === false ? "failed" : result.noop ? "noop" : "compacted");
+      if (outcome === "failed" || result.ok === false) {
+        this.toast("error", "Could not compact the context", result.reason ?? undefined);
+        return false;
+      }
+      if (outcome === "noop" || result.noop) {
+        const rawReason = result.reason === "no_compactable_history"
           ? "There is no earlier history to summarize."
           : result.reason;
+        const formattedReason = rawReason
+          ? rawReason.includes(" ")
+            ? rawReason
+            : `${rawReason.charAt(0).toUpperCase()}${rawReason.slice(1).replace(/_/g, " ")}`
+          : undefined;
+        this.toast("info", "Nothing to compact yet", formattedReason);
+        return false;
+      }
+      if (typeof result.tokensBefore === "number" && typeof result.tokensAfter === "number") {
+        const detail = result.tokensBefore > result.tokensAfter
+          ? `Reduced context from ${formatTokens(result.tokensBefore)} to ${formatTokens(result.tokensAfter)} tokens.`
+          : `Context compacted (${formatTokens(result.tokensAfter)} tokens).`;
+        this.toast("success", "Context compacted", detail);
+      } else {
         this.toast(
           "info",
-          "Nothing to compact yet",
-          reason ? `${reason.charAt(0).toUpperCase()}${reason.slice(1).replace(/_/g, " ")}` : undefined,
-        ); return false;
+          "Compacting context",
+          `${this.sessionProviderLabel(sessionId)} will summarize earlier turns to free up the context window.`,
+        );
       }
-      this.toast("info", "Compacting context", "Muse will summarize earlier turns to free up the context window."); return true;
+      return true;
     } catch (compactErr) {
       this.toast("error", "Could not compact the context", errorMessage(compactErr)); return false;
     }
@@ -6385,12 +6854,30 @@ return true;
     const key = fileKey(cwd, path);
     this.update((st) => {
       const drafts = { ...st.fileDrafts };
+      const conflicts = { ...(st.fileConflicts ?? {}) };
       if (content === null) {
         delete drafts[key];
+        delete conflicts[key];
       } else {
         drafts[key] = { content, baseMtimeMs: drafts[key]?.baseMtimeMs ?? baseMtimeMs };
       }
-      return { ...st, fileDrafts: drafts };
+      return { ...st, fileDrafts: drafts, fileConflicts: conflicts };
+    });
+  }
+
+  reloadFile(cwd: string, path: string): void {
+    const key = fileKey(cwd, path);
+    this.update((st) => {
+      const drafts = { ...st.fileDrafts };
+      const conflicts = { ...(st.fileConflicts ?? {}) };
+      delete drafts[key];
+      delete conflicts[key];
+      return {
+        ...st,
+        fileDrafts: drafts,
+        fileConflicts: conflicts,
+        fileVersions: { ...st.fileVersions, [key]: (st.fileVersions[key] ?? 0) + 1 },
+      };
     });
   }
 
@@ -6403,6 +6890,8 @@ return true;
       
 this.update((st) => {
         const drafts = { ...st.fileDrafts };
+        const conflicts = { ...(st.fileConflicts ?? {}) };
+        delete conflicts[key];
         if (drafts[key]?.content === draft.content) {
           delete drafts[key];
         } else if (drafts[key]) {
@@ -6411,12 +6900,17 @@ this.update((st) => {
         return {
           ...st,
           fileDrafts: drafts,
+          fileConflicts: conflicts,
           fileVersions: { ...st.fileVersions, [key]: (st.fileVersions[key] ?? 0) + 1 },
         };
       });
       return written.mtimeMs;
     } catch (err) {
       if (errorKind(err) === "fileChanged") {
+        this.update((st) => ({
+          ...st,
+          fileConflicts: { ...(st.fileConflicts ?? {}), [key]: true },
+        }));
         this.toast(
           "error",
           "This file changed on disk",

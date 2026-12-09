@@ -1,0 +1,2023 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+  AncillaStore,
+  buildBlackboardArtifact,
+  buildOrchestratorWavePrompt,
+  buildSmartPresets,
+  compileTeamBlueprint,
+  inferAgentCapabilityProfile,
+  makeModelRefKey,
+  normalizeOrchestratorConfig,
+  parseWaveDecision,
+  runOrchestratorEngine,
+  type ExecutorRunRequest,
+  type OrchestratorCatalogEntry,
+  type OrchestratorControlRequest,
+  type OrchestratorHardwareInfo,
+  type OrchestratorRunView,
+} from "../src/index.js";
+
+const HARDWARE_2X4090: OrchestratorHardwareInfo = {
+  gpuCount: 2,
+  totalGpuVramMiB: 49_128,
+  gpus: [
+    { index: 0, name: "NVIDIA GeForce RTX 4090", memoryUsedMiB: 1024, memoryTotalMiB: 24_564 },
+    { index: 1, name: "NVIDIA GeForce RTX 4090", memoryUsedMiB: 1024, memoryTotalMiB: 24_564 },
+  ],
+};
+
+function makeCatalogEntry(input: {
+  providerId: OrchestratorCatalogEntry["providerId"];
+  providerDisplayName: string;
+  accountId?: string | null;
+  accountLabel?: string;
+  modelId: string;
+  canonicalId?: string | null;
+  displayLabel?: string;
+  description?: string | null;
+  locality?: OrchestratorCatalogEntry["locality"];
+  contextLimit?: number | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  hasVision?: boolean;
+  capabilities?: string[];
+  estimatedVramMiB?: number | null;
+  residentGpus?: number[];
+  isMoe?: boolean;
+}): OrchestratorCatalogEntry {
+  const accountId = input.accountId ?? null;
+  const locality = input.locality ?? (input.providerId === "api" ? "local" : "cloud");
+  const profile = inferAgentCapabilityProfile({
+    providerId: input.providerId,
+    modelId: input.modelId,
+    displayLabel: input.displayLabel ?? input.modelId,
+    description: input.description ?? null,
+    contextLimit: input.contextLimit ?? null,
+    supportsTools: input.supportsTools,
+    isConversational: input.isConversational,
+    hasVision: input.hasVision,
+    capabilities: input.capabilities,
+    estimatedVramMiB: input.estimatedVramMiB ?? null,
+    residentGpus: input.residentGpus ?? [],
+    isMoe: input.isMoe,
+    locality,
+  });
+  return {
+    refKey: makeModelRefKey(input.providerId, accountId, input.modelId),
+    providerId: input.providerId,
+    providerDisplayName: input.providerDisplayName,
+    accountId,
+    accountLabel: input.accountLabel ?? input.providerDisplayName,
+    modelId: input.modelId,
+    canonicalId: input.canonicalId ?? input.modelId,
+    displayLabel: input.displayLabel ?? input.modelId,
+    description: input.description ?? null,
+    locality,
+    available: true,
+    unavailableReason: null,
+    isCanonicalDuplicate: false,
+    aliasFor: null,
+    profile,
+  };
+}
+
+function buildWorkstationCatalog(): OrchestratorCatalogEntry[] {
+  return [
+    makeCatalogEntry({
+      providerId: "muse",
+      providerDisplayName: "Muse",
+      modelId: "muse-wonder-1.0",
+      displayLabel: "Wonder 1.0",
+      contextLimit: 1_000_000,
+      supportsTools: true,
+      hasVision: true,
+      locality: "cloud",
+    }),
+    makeCatalogEntry({
+      providerId: "codex",
+      providerDisplayName: "Codex",
+      modelId: "gpt-6.2-astra",
+      displayLabel: "GPT-6.2 Astra",
+      contextLimit: 400_000,
+      supportsTools: true,
+      hasVision: true,
+      locality: "cloud",
+    }),
+    makeCatalogEntry({
+      providerId: "api",
+      providerDisplayName: "Local GPU",
+      accountId: "api-mesh-local",
+      accountLabel: "Workstation 2× RTX 4090",
+      modelId: "qwen4",
+      displayLabel: "Qwen 4",
+      contextLimit: 262_144,
+      supportsTools: true,
+      isConversational: true,
+      estimatedVramMiB: 19_500,
+      residentGpus: [0],
+      isMoe: true,
+      locality: "local",
+    }),
+    makeCatalogEntry({
+      providerId: "api",
+      providerDisplayName: "Local GPU",
+      accountId: "api-mesh-local",
+      accountLabel: "Workstation 2× RTX 4090",
+      modelId: "medgemma",
+      displayLabel: "MedGemma",
+      contextLimit: 131_072,
+      supportsTools: true,
+      isConversational: true,
+      hasVision: true,
+      estimatedVramMiB: 17_500,
+      residentGpus: [1],
+      locality: "local",
+    }),
+    makeCatalogEntry({
+      providerId: "api",
+      providerDisplayName: "Local GPU",
+      accountId: "api-mesh-local",
+      accountLabel: "Workstation 2× RTX 4090",
+      modelId: "cellgemma",
+      displayLabel: "CellGemma",
+      contextLimit: 16_384,
+      supportsTools: false,
+      isConversational: false,
+      estimatedVramMiB: 20_500,
+      locality: "local",
+    }),
+    makeCatalogEntry({
+      providerId: "api",
+      providerDisplayName: "Local GPU",
+      accountId: "api-mesh-local",
+      accountLabel: "Workstation 2× RTX 4090",
+      modelId: "flux-1-dev",
+      displayLabel: "FLUX.1-dev",
+      capabilities: ["image-generation"],
+      estimatedVramMiB: 22_000,
+      locality: "local",
+    }),
+  ];
+}
+
+describe("orchestrator capability profiling & team synergy compiler", () => {
+  it("profiles frontier, specialist non-tool, biomedical, and visual models accurately", () => {
+    const catalog = buildWorkstationCatalog();
+    const byId = new Map(catalog.map((c) => [c.modelId, c.profile]));
+
+    const wonder = byId.get("muse-wonder-1.0")!;
+    assert.equal(wonder.family, "muse");
+    assert.equal(wonder.tier, "frontier");
+    assert.equal(wonder.canOrchestrate, true);
+    assert.equal(wonder.supportsTools, true);
+
+    const astra = byId.get("gpt-6.2-astra")!;
+    assert.equal(astra.family, "gpt");
+    assert.equal(astra.tier, "frontier");
+    assert.equal(astra.canOrchestrate, true);
+
+    const cell = byId.get("cellgemma")!;
+    assert.equal(cell.family, "cellgemma");
+    assert.equal(cell.supportsTools, false);
+    assert.equal(cell.isConversational, false);
+    assert.equal(cell.defaultExecutionMode, "pure-inference");
+    assert.ok(cell.domains.some((d) => /bio|genom|cell/i.test(d)));
+    assert.ok(cell.constraints.length > 0);
+
+    const flux = byId.get("flux-1-dev")!;
+    assert.equal(flux.tier, "visual");
+    assert.equal(flux.canOrchestrate, false);
+    assert.equal(flux.defaultExecutionMode, "visual");
+    assert.ok(flux.visualCapabilities.includes("image-generation"));
+  });
+
+  it("compiles emergent synergies, hard-clamps non-tool modes, and populates compiledSystemBriefing", () => {
+    const catalog = buildWorkstationCatalog();
+    const blueprint = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "workspace-write" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        // User attempts to give cellgemma workspace-write, compiler MUST clamp to pure-inference
+        { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "workspace-write" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: "adaptive",
+      workspaceAccess: "workspace-write",
+    });
+
+    assert.equal(blueprint.executors.length, 3);
+    assert.ok(blueprint.distinctFamilyCount >= 3);
+
+    const cellExec = blueprint.executors.find((e) => e.modelId === "cellgemma")!;
+    assert.equal(cellExec.executionMode, "pure-inference", "non-tool model must be clamped to pure-inference");
+
+    const kinds = new Set(blueprint.synergies.map((s) => s.kind));
+    assert.ok(kinds.has("cross-family-verification"), "detects cross-family verification");
+    assert.ok(kinds.has("tool-bridged-specialist"), "detects tool-bridged specialist amplification");
+    assert.ok(kinds.has("hybrid-cloud-local"), "detects hybrid cloud + local parallelism");
+    assert.ok(kinds.has("context-funnel"), "detects 1M -> 16K context funnel");
+
+    // Compiled system briefing must explicitly encode every executor's key, callsign, model, and synergy
+    for (const ex of blueprint.executors) {
+      assert.ok(blueprint.compiledSystemBriefing.includes(ex.agentKey), `briefing mentions ${ex.agentKey}`);
+      assert.ok(blueprint.compiledSystemBriefing.includes(ex.callsign), `briefing mentions ${ex.callsign}`);
+      assert.ok(blueprint.compiledSystemBriefing.includes(ex.modelId), `briefing mentions ${ex.modelId}`);
+    }
+    assert.ok(blueprint.compiledSystemBriefing.includes("Cross-Family Adversarial Verification"));
+    assert.ok(blueprint.compiledSystemBriefing.includes("Tool-Bridged"));
+  });
+
+  it("differentiates duplicate executor selections into adversarial dual roles with unique keys & callsigns", () => {
+    const catalog = buildWorkstationCatalog();
+    const blueprint = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+
+    assert.equal(blueprint.executors.length, 2);
+    assert.notEqual(blueprint.executors[0]!.agentKey, blueprint.executors[1]!.agentKey);
+    assert.notEqual(blueprint.executors[0]!.callsign, blueprint.executors[1]!.callsign);
+    assert.notEqual(blueprint.executors[0]!.role, blueprint.executors[1]!.role);
+    assert.ok(blueprint.synergies.some((s) => s.kind === "adversarial-dual-role"));
+  });
+
+  it("detects local GPU co-hosting vs sequential VRAM batching accurately", () => {
+    const catalog = buildWorkstationCatalog();
+    // 2 local models (19.5 GiB + 17.5 GiB = 37 GiB) fit inside 2×4090 (49.1 GiB - headroom)
+    const cohost = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+    assert.equal(cohost.gpuSchedule.localBatchingActive, false);
+
+    // 3 heavy local models (19.5 + 17.5 + 20.5 = 57.5 GiB > 49.1 GiB) require VRAM batching
+    const batched = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+    assert.equal(batched.gpuSchedule.localBatchingActive, true);
+  });
+
+  it("generates smart 1-click presets strictly from available catalog entries", () => {
+    const catalog = buildWorkstationCatalog();
+    const presets = buildSmartPresets(catalog);
+    assert.ok(presets.length >= 2, "should build multiple presets for rich workstation catalog");
+    const validKeys = new Set(catalog.map((c) => c.refKey));
+    for (const preset of presets) {
+      assert.ok(
+        validKeys.has(makeModelRefKey(preset.orchestrator.providerId, preset.orchestrator.accountId, preset.orchestrator.modelId)),
+        `preset ${preset.id} orchestrator exists in catalog`,
+      );
+      assert.ok(preset.executors.length >= 1);
+      for (const ex of preset.executors) {
+        assert.ok(
+          validKeys.has(makeModelRefKey(ex.providerId, ex.accountId, ex.modelId)),
+          `preset ${preset.id} executor ${ex.modelId} exists in catalog`,
+        );
+      }
+    }
+  });
+});
+
+describe("orchestrator wave parser & blackboard artifact extraction", () => {
+  it("parses fenced JSON, strips think blocks, fuzzy-resolves callsigns, and clamps illegal modes", () => {
+    const catalog = buildWorkstationCatalog();
+    const blueprint = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+
+    const cellCallsign = blueprint.executors[1]!.callsign;
+    const raw = [
+      "<think>Plan wave 1 carefully.</think>",
+      "Here is the wave decision:",
+      "```json",
+      JSON.stringify({
+        thought: "Scout extracts markers, specialist analyzes.",
+        action: "dispatch",
+        waveGoal: "Extract and classify",
+        dispatches: [
+          {
+            agentKey: "qwen4",
+            taskTitle: "Inspect dataset",
+            instructions: "Read markers.csv",
+            mode: "workspace-write",
+            dependsOnArtifacts: ["art-missing"],
+          },
+          {
+            agentKey: cellCallsign,
+            taskTitle: "Classify cell clusters",
+            instructions: "Classify CD3D+ T cells",
+            mode: "workspace-write",
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+
+    const parsed = parseWaveDecision(raw, {
+      executors: blueprint.executors,
+      knownArtifactIds: new Set(["art-1"]),
+      workspaceAccess: "read-only",
+    });
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.value.dispatches.length, 2);
+    // workspaceAccess is read-only -> qwen4 clamped from workspace-write to read-only
+    assert.equal(parsed.value.dispatches[0]!.agentKey, blueprint.executors[0]!.agentKey);
+    assert.equal(parsed.value.dispatches[0]!.mode, "read-only");
+    assert.deepEqual(parsed.value.dispatches[0]!.dependsOnArtifacts, [], "unknown artifact IDs stripped");
+    // cellgemma has supportsTools:false -> clamped to pure-inference
+    assert.equal(parsed.value.dispatches[1]!.agentKey, blueprint.executors[1]!.agentKey);
+    assert.equal(parsed.value.dispatches[1]!.mode, "pure-inference");
+  });
+
+  it("extracts structured blackboard metadata from executor output", () => {
+    const catalog = buildWorkstationCatalog();
+    const blueprint = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [{ providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" }],
+      catalog,
+    });
+
+    const artifact = buildBlackboardArtifact({
+      artifactId: "art-w1-1",
+      wave: 1,
+      dispatchId: "d-1",
+      executor: blueprint.executors[0]!,
+      mode: "read-only",
+      taskTitle: "Audit auth middleware",
+      rawText: [
+        "### Summary",
+        "Found missing nonce validation in HMAC verification.",
+        "### Key Findings",
+        "- `verifyToken` accepts expired timestamps when skew is negative",
+        "- Replay cache has unbounded growth",
+        "### Uncertainties",
+        "- Need to confirm clock drift tolerance on edge proxies",
+        "### Confidence",
+        "high",
+        "### Verdict",
+        "issues-found",
+      ].join("\n"),
+      verifyArtifactId: "art-w0-1",
+      extraFilesModified: ["src/auth.ts"],
+      createdAt: new Date().toISOString(),
+    });
+
+    assert.equal(artifact.confidence, "high");
+    assert.equal(artifact.verdict, "issues-found");
+    assert.equal(artifact.verifiedArtifactId, "art-w0-1");
+    assert.ok(artifact.keyFindings.length >= 2);
+    assert.ok(artifact.filesModified.includes("src/auth.ts"));
+    assert.ok(artifact.uncertainties.length >= 1);
+  });
+});
+
+describe("runOrchestratorEngine execution, synergy enforcement & edge cases", () => {
+  it("runs multi-wave blackboard handoff and enforces strict cross-family verification", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "workspace-write" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "strict",
+        workspaceAccess: "workspace-write",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    const planCalls: OrchestratorControlRequest[] = [];
+    const execCalls: ExecutorRunRequest[] = [];
+    let planCount = 0;
+    let tick = 1_700_000_000_000;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-strict-1",
+        sessionId: "sess-1",
+        prompt: "Refactor token verifier and verify no regressions",
+        config,
+        blueprint,
+        workspaceSnapshot: "src/auth.ts",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date(tick).toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => (tick += 100),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          planCalls.push(req);
+          if (req.kind === "plan") {
+            planCount += 1;
+            if (planCount === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Delegate implementation to Astra first.",
+                  action: "dispatch",
+                  waveGoal: "Implement fix",
+                  dispatches: [
+                    {
+                      agentKey: blueprint.executors[0]!.agentKey,
+                      taskTitle: "Patch auth.ts",
+                      instructions: "Fix negative skew bug in src/auth.ts",
+                      mode: "workspace-write",
+                    },
+                  ],
+                }),
+                usage: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, totalTokens: 150 },
+              };
+            }
+            // Try to jump straight to synthesize without verification — strict gate must intercept!
+            return {
+              text: JSON.stringify({
+                thought: "Looks good, ready to synthesize.",
+                action: "synthesize",
+                waveGoal: "Done",
+                dispatches: [],
+                synthesisGuidance: "Summarize patch.",
+              }),
+              usage: { inputTokens: 100, outputTokens: 30, cachedInputTokens: 0, totalTokens: 130 },
+            };
+          }
+          return {
+            text: "## Final Verified Synthesis\n\nPatched `src/auth.ts` and verified independently across families.",
+            usage: { inputTokens: 200, outputTokens: 80, cachedInputTokens: 0, totalTokens: 280 },
+          };
+        },
+        runExecutor: async (req) => {
+          execCalls.push(req);
+          if (req.wave >= 2) {
+            return {
+              status: "completed",
+              text: "### Summary\nVerified diff cleanly.\n### Verdict\nverified\n### Confidence\nhigh",
+              usage: { inputTokens: 80, outputTokens: 40, cachedInputTokens: 0, totalTokens: 120 },
+              toolCalls: 2,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: "### Summary\nPatched negative skew check in src/auth.ts.\n### Confidence\nhigh",
+            usage: { inputTokens: 90, outputTokens: 60, cachedInputTokens: 0, totalTokens: 150 },
+            toolCalls: 3,
+            error: null,
+            filesModified: ["src/auth.ts"],
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(execCalls.length, 2, "must run implementation wave + auto-inserted strict verification wave");
+    assert.equal(execCalls[0]!.executor.modelId, "gpt-6.2-astra");
+    assert.equal(execCalls[1]!.executor.modelId, "qwen4", "cross-family verifier must be chosen over same agent");
+    assert.equal(outcome.view.waves[1]?.kind, "verify", "Wave 2 must be a verification wave");
+    assert.ok(execCalls[1]!.prompt.includes("Patched negative skew check"), "Blackboard artifact must be hydrated into Wave 2 prompt");
+    assert.ok(outcome.synthesis?.includes("Final Verified Synthesis"));
+    assert.equal(outcome.view.blackboard.length, 2);
+  });
+
+  it("serializes workspace-write dispatches via mutex while allowing read-only peers concurrently", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "workspace-write" },
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "workspace-write" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        verificationPolicy: "off",
+        workspaceAccess: "workspace-write",
+        maxWaves: 1,
+        maxParallel: 4,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+
+    let activeWriters = 0;
+    let maxConcurrentWriters = 0;
+    let readRanDuringWrite = false;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-mutex-1",
+        sessionId: "sess-1",
+        prompt: "Parallel writes + read",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Run all three in wave 1.",
+                action: "dispatch",
+                waveGoal: "Test concurrency",
+                dispatches: blueprint.executors.map((e) => ({
+                  agentKey: e.agentKey,
+                  taskTitle: e.role,
+                  instructions: "Do work",
+                  mode: e.executionMode,
+                })),
+              }),
+              usage: null,
+            };
+          }
+          return { text: "Synthesized.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.mode === "workspace-write") {
+            activeWriters += 1;
+            maxConcurrentWriters = Math.max(maxConcurrentWriters, activeWriters);
+            await new Promise((r) => setTimeout(r, 35));
+            activeWriters -= 1;
+          } else {
+            await new Promise((r) => setTimeout(r, 10));
+            if (activeWriters > 0) readRanDuringWrite = true;
+          }
+          return { status: "completed", text: `Done ${req.executor.agentKey}`, usage: null, toolCalls: 1, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(maxConcurrentWriters, 1, "workspace-write dispatches must NEVER overlap");
+    assert.equal(readRanDuringWrite, true, "read-only executor must not be blocked by write mutex");
+  });
+
+  it("batches local GPU models sequentially when VRAM exceeds hardware while running cloud concurrently", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
+        ],
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 1,
+        maxParallel: 4,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+    assert.equal(blueprint.gpuSchedule.localBatchingActive, true);
+
+    let activeLocal = 0;
+    let maxConcurrentLocal = 0;
+    let cloudOverlappedLocal = false;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-gpu-batch-1",
+        sessionId: "sess-1",
+        prompt: "Batch local weights",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Run cloud + 3 local models.",
+                action: "dispatch",
+                waveGoal: "VRAM-aware wave",
+                dispatches: blueprint.executors.map((e) => ({
+                  agentKey: e.agentKey,
+                  taskTitle: e.role,
+                  instructions: "Analyze",
+                  mode: e.executionMode,
+                })),
+              }),
+              usage: null,
+            };
+          }
+          return { text: "Combined.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.executor.profile.isLocalWeight) {
+            activeLocal += 1;
+            maxConcurrentLocal = Math.max(maxConcurrentLocal, activeLocal);
+            await new Promise((r) => setTimeout(r, 25));
+            activeLocal -= 1;
+          } else {
+            await new Promise((r) => setTimeout(r, 10));
+            if (activeLocal > 0) cloudOverlappedLocal = true;
+          }
+          return { status: "completed", text: `Done ${req.executor.modelId}`, usage: null, toolCalls: 0, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(maxConcurrentLocal, 1, "local weights exceeding VRAM must execute sequentially by model group");
+    assert.equal(cloudOverlappedLocal, true, "cloud executor must run concurrently with local GPU queue");
+  });
+
+  it("falls back to parallel specialist fan-out when Wave 1 planner emits invalid JSON twice", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 1,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+
+    const ranModels: string[] = [];
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-fallback-1",
+        sessionId: "sess-1",
+        prompt: "Compare caching strategies",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return { text: "Sorry, not valid JSON at all!", usage: null };
+          }
+          return { text: "## Salvaged Synthesis\nBoth executors ran cleanly.", usage: null };
+        },
+        runExecutor: async (req) => {
+          ranModels.push(req.executor.modelId);
+          return { status: "completed", text: `Analysis from ${req.executor.modelId}`, usage: null, toolCalls: 0, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(ranModels.length, 2, "fallback wave must fan out across tool-capable executors");
+    assert.ok(outcome.synthesis?.includes("Salvaged Synthesis"));
+  });
+
+  it("salvages collected blackboard artifacts into partial synthesis when stopped mid-run", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [{ providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" }],
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      workspaceAccess: "read-only",
+    });
+
+    const ac = new AbortController();
+    let salvagePlanCalls = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-stop-salvage",
+        sessionId: "sess-1",
+        prompt: "Deep analysis",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            salvagePlanCalls += 1;
+            if (salvagePlanCalls === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Wave 1",
+                  action: "dispatch",
+                  waveGoal: "Gather evidence",
+                  dispatches: [{ agentKey: blueprint.executors[0]!.agentKey, taskTitle: "Gather", instructions: "Inspect" }],
+                }),
+                usage: null,
+              };
+            }
+            ac.abort();
+            throw new Error("aborted");
+          }
+          return { text: "## Partial Salvage Synthesis\nPreserved Wave 1 findings.", usage: null };
+        },
+        runExecutor: async () => ({
+          status: "completed",
+          text: "Wave 1 concrete finding",
+          usage: null,
+          toolCalls: 1,
+          error: null,
+        }),
+      },
+      ac.signal,
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.synthesis?.includes("Partial Salvage Synthesis"));
+  });
+
+  it("enforces per-executor mode ceilings, strips <think> from synthesis, cancels queued VRAM groups, and respects hard stop during synthesis", async () => {
+    const catalog = buildWorkstationCatalog();
+
+    // 1. Duplicate agentKeys deduplicated & local visual model included in GPU VRAM schedule
+    const cfg = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_2", providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "pure-inference" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "flux-1-dev", executionMode: "visual" },
+        ],
+        workspaceAccess: "workspace-write",
+        verificationPolicy: "off",
+        maxWaves: 1,
+      },
+      true,
+    );
+    assert.equal(new Set(cfg.executors.map((e) => e.agentKey)).size, 3, "agentKeys must be unique");
+
+    const bp = compileTeamBlueprint({
+      orchestrator: cfg.orchestrator,
+      executors: cfg.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "workspace-write",
+    });
+    assert.equal(bp.gpuSchedule.cohostGroups.length, 3, "local visual model must be tracked in GPU cohost groups");
+    assert.equal(bp.gpuSchedule.localBatchingActive, true, "19.5 + 17.5 + 22 = 59 GiB > 47 GiB headroom requires batching");
+
+    // 2. Per-executor mode ceiling: Lead asks for workspace-write on a read-only executor and pure-inference executor
+    const parsed = parseWaveDecision(
+      JSON.stringify({
+        thought: "Try escalating executor privileges.",
+        action: "dispatch",
+        waveGoal: "Privilege check",
+        dispatches: [
+          { agentKey: bp.executors[0]!.agentKey, taskTitle: "Scan", instructions: "Read files", mode: "workspace-write" },
+          { agentKey: bp.executors[1]!.agentKey, taskTitle: "Analyze", instructions: "Analyze text", mode: "read-only" },
+        ],
+      }),
+      {
+        executors: bp.executors,
+        knownArtifactIds: new Set(),
+        workspaceAccess: "workspace-write",
+      },
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.value.dispatches[0]!.mode, "read-only", "read-only executor cannot be escalated to workspace-write");
+    assert.equal(parsed.value.dispatches[1]!.mode, "pure-inference", "pure-inference executor cannot be escalated to read-only");
+
+    // 3. Think tags stripped from final synthesis
+    const thinkOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-think-strip",
+        sessionId: "sess-1",
+        prompt: "Summarize",
+        config: { ...cfg, executors: [cfg.executors[0]!] },
+        blueprint: compileTeamBlueprint({ orchestrator: cfg.orchestrator, executors: [cfg.executors[0]!], catalog }),
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Run scout",
+                action: "dispatch",
+                waveGoal: "Scout",
+                dispatches: [{ agentKey: cfg.executors[0]!.agentKey, taskTitle: "Scout", instructions: "Check" }],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "<think>Private chain of thought</think>\n\n## Clean Synthesis\nVisible answer.", usage: null };
+        },
+        runExecutor: async () => ({ status: "completed", text: "Finding A", usage: null, toolCalls: 0, error: null }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(thinkOutcome.status, "completed");
+    assert.ok(thinkOutcome.synthesis?.includes("Clean Synthesis"));
+    assert.ok(!thinkOutcome.synthesis?.includes("<think>"), "synthesis must not leak <think> tags");
+
+    // 4. Hard stop during synthesis must settle as cancelled (no fallback synthesis!)
+    const softAc = new AbortController();
+    const hardAc = new AbortController();
+    const hardInput = {
+      runId: "run-hard-stop-synth",
+      sessionId: "sess-1",
+      prompt: "Hard stop test",
+      config: { ...cfg, executors: [cfg.executors[0]!] },
+      blueprint: compileTeamBlueprint({ orchestrator: cfg.orchestrator, executors: [cfg.executors[0]!], catalog }),
+      workspaceSnapshot: null,
+      threadContext: null,
+      hasWorkspace: true,
+      createdAt: new Date().toISOString(),
+      stopWritesSynthesis: true,
+    };
+    const hardOutcome = await runOrchestratorEngine(
+      hardInput,
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Wave 1",
+                action: "dispatch",
+                waveGoal: "Run",
+                dispatches: [{ agentKey: cfg.executors[0]!.agentKey, taskTitle: "Work", instructions: "Do" }],
+              }),
+              usage: null,
+            };
+          }
+          // Trigger hard stop while synthesis is running
+          hardInput.stopWritesSynthesis = false;
+          hardAc.abort();
+          throw new Error("aborted during synthesis");
+        },
+        runExecutor: async () => ({ status: "completed", text: "Artifact data", usage: null, toolCalls: 0, error: null }),
+      },
+      softAc.signal,
+      hardAc.signal,
+    );
+    assert.equal(hardOutcome.status, "cancelled");
+    assert.equal(hardOutcome.synthesis, null);
+
+    // 5. Aborting mid-VRAM batching marks remaining queued local groups as cancelled (not stuck queued)
+    const batchAc = new AbortController();
+    const batchOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-batch-cancel",
+        sessionId: "sess-1",
+        prompt: "Batch cancel",
+        config: cfg,
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async () => ({
+          text: JSON.stringify({
+            thought: "Run two local models",
+            action: "dispatch",
+            waveGoal: "Local batch",
+            dispatches: [
+              { agentKey: bp.executors[0]!.agentKey, taskTitle: "G1", instructions: "First" },
+              { agentKey: bp.executors[1]!.agentKey, taskTitle: "G2", instructions: "Second" },
+            ],
+          }),
+          usage: null,
+        }),
+        runExecutor: async () => {
+          batchAc.abort();
+          return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled" };
+        },
+      },
+      batchAc.signal,
+    );
+    assert.equal(batchOutcome.status, "cancelled");
+    const dispatches = batchOutcome.view.waves[0]?.dispatches ?? [];
+    assert.equal(dispatches.length, 2);
+    assert.equal(dispatches[1]?.status, "cancelled", "remaining local group must be marked cancelled, not left queued");
+    assert.ok(dispatches[1]?.endedAt, "cancelled queued dispatch must have endedAt");
+  });
+
+  it("triggers certainty-gated cross-family audit under auto policy when logprobs flag uncertainty, while passing confident output without redundant verification", async () => {
+    const catalog = buildWorkstationCatalog();
+    const baseConfig = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: baseConfig.orchestrator,
+      executors: baseConfig.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: baseConfig.strategy,
+      workspaceAccess: baseConfig.workspaceAccess,
+    });
+
+    // (a) High-entropy uncertain local artifact (A1) + confident peer artifact (A2):
+    //     Engine MUST override A1.confidence -> "low", prioritize A1 over A2 for cross-family audit under policy="auto",
+    //     select qwen4 (different family) as verifier, and record "Certainty-Gated Cross-Model Audit" in synergiesTriggered.
+    const uncertainExecCalls: ExecutorRunRequest[] = [];
+    let uncertainPlanCount = 0;
+    const uncertainOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-uncertain",
+        sessionId: "sess-1",
+        prompt: "Annotate rare single-cell cluster markers",
+        config: baseConfig,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            uncertainPlanCount += 1;
+            if (uncertainPlanCount === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Run CellGemma and Qwen4 in parallel.",
+                  action: "dispatch",
+                  waveGoal: "Initial specialist annotation",
+                  dispatches: [
+                    {
+                      agentKey: blueprint.executors[0]!.agentKey,
+                      taskTitle: "Annotate cluster",
+                      instructions: "Annotate marker cluster",
+                      mode: "pure-inference",
+                    },
+                    {
+                      agentKey: blueprint.executors[1]!.agentKey,
+                      taskTitle: "Cross-check notes",
+                      instructions: "Summarize baseline markers",
+                      mode: "read-only",
+                    },
+                  ],
+                }),
+                usage: null,
+              };
+            }
+            // Planner tries to synthesize immediately — certainty gate must intercept under policy="auto"!
+            return {
+              text: JSON.stringify({
+                thought: "Looks sufficient, synthesize now.",
+                action: "synthesize",
+                waveGoal: "Done",
+                dispatches: [],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Certainty-Audited Synthesis\nReconciled uncertain CellGemma draft with Qwen4 audit.", usage: null };
+        },
+        runExecutor: async (req) => {
+          uncertainExecCalls.push(req);
+          if (req.wave === 1 && req.executor.modelId === "cellgemma") {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Likely rare NK-T hybrid population\n### Confidence\nhigh",
+              usage: null,
+              toolCalls: 0,
+              error: null,
+              certainty: {
+                tokenCount: 24,
+                meanLogprob: -1.72,
+                perplexity: 5.58,
+                meanEntropyNats: 1.68,
+                meanMargin: 0.14,
+                lowConfidenceTokens: 14,
+                lowConfidenceRatio: 14 / 24,
+                shouldVerify: true,
+                reasons: ["mean entropy 1.68 nats >= 1.35", "top-1/top-2 margin 0.14 <= 0.65"],
+              },
+            };
+          }
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Baseline markers confirmed\n### Confidence\nhigh",
+              usage: null,
+              toolCalls: 1,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: "### Summary\nAudited A1 and refined cell subtype assignment.\n### Verdict\nissues-found\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 1,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(uncertainOutcome.status, "completed");
+    const cellArt = uncertainOutcome.view.blackboard.find((a) => a.modelId === "cellgemma");
+    assert.ok(cellArt, "cellgemma artifact must exist");
+    assert.equal(cellArt.confidence, "low", "certainty.shouldVerify must override optimistic text confidence to low");
+    assert.equal(cellArt.certainty?.shouldVerify, true);
+    assert.equal(uncertainOutcome.view.waves.length, 2, "must auto-insert Wave 2 certainty-gated verification");
+    assert.equal(uncertainOutcome.view.waves[1]?.kind, "verify");
+    assert.equal(uncertainOutcome.view.waves[1]?.dispatches[0]?.verifyArtifactId, cellArt.artifactId, "must prioritize uncertain A1 over later confident A2");
+    assert.equal(uncertainOutcome.view.waves[1]?.dispatches[0]?.modelId, "qwen4", "must pick different model family as auditor");
+    const auditCall = uncertainExecCalls.find((c) => c.wave === 2);
+    assert.ok(auditCall?.prompt.includes("1.68 nats"), "verifier prompt must receive native token certainty diagnostics");
+    assert.ok(
+      uncertainOutcome.view.synergiesTriggered.includes("Certainty-Gated Cross-Model Audit"),
+      `synergiesTriggered should include Certainty-Gated Cross-Model Audit, got: ${uncertainOutcome.view.synergiesTriggered.join(", ")}`,
+    );
+
+    // (b) Confident local output (certainty.shouldVerify === false) under policy="auto":
+    //     Must pass straight to synthesis without triggering redundant verification!
+    const confidentExecCalls: ExecutorRunRequest[] = [];
+    let confidentPlanCount = 0;
+    const confidentOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-confident",
+        sessionId: "sess-1",
+        prompt: "Annotate canonical CD8+ T cells",
+        config: baseConfig,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            confidentPlanCount += 1;
+            if (confidentPlanCount === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Run CellGemma on clear marker set.",
+                  action: "dispatch",
+                  waveGoal: "Direct classification",
+                  dispatches: [
+                    {
+                      agentKey: blueprint.executors[0]!.agentKey,
+                      taskTitle: "Annotate cluster",
+                      instructions: "Annotate CD3D/CD8A/NKG7 cluster",
+                      mode: "pure-inference",
+                    },
+                  ],
+                }),
+                usage: null,
+              };
+            }
+            return {
+              text: JSON.stringify({
+                thought: "Confident output ready.",
+                action: "synthesize",
+                waveGoal: "Synthesize",
+                dispatches: [],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Confident Synthesis\nCD8+ cytotoxic T cells.", usage: null };
+        },
+        runExecutor: async (req) => {
+          confidentExecCalls.push(req);
+          return {
+            status: "completed",
+            text: "### Key Findings\n- CD8+ cytotoxic T cells\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 0,
+            error: null,
+            certainty: {
+              tokenCount: 24,
+              meanLogprob: -0.04,
+              perplexity: 1.04,
+              meanEntropyNats: 0.12,
+              meanMargin: 3.4,
+              lowConfidenceTokens: 0,
+              lowConfidenceRatio: 0,
+              shouldVerify: false,
+              reasons: [],
+            },
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(confidentOutcome.status, "completed");
+    assert.equal(confidentExecCalls.length, 1, "confident local output must NOT trigger redundant verification under auto policy");
+    assert.equal(confidentOutcome.view.waves.length, 1);
+    assert.equal(confidentOutcome.view.blackboard[0]?.confidence, "high");
+    assert.equal(confidentOutcome.view.blackboard[0]?.certainty?.shouldVerify, false);
+    assert.equal(confidentOutcome.view.synergiesTriggered.includes("Certainty-Gated Cross-Model Audit"), false);
+
+    // (c) Failed certainty-gated verifier must NOT cause an infinite verification retry loop on subsequent waves.
+    let failVerifyPlans = 0;
+    let verifyExecCount = 0;
+    const failedVerifyOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-verify-fail-no-loop",
+        sessionId: "sess-1",
+        prompt: "Test non-looping failed audit",
+        config: { ...baseConfig, maxWaves: 4 },
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            failVerifyPlans += 1;
+            if (failVerifyPlans === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Run cellgemma",
+                  action: "dispatch",
+                  waveGoal: "Draft",
+                  dispatches: [{ agentKey: blueprint.executors[0]!.agentKey, taskTitle: "Draft", instructions: "Draft" }],
+                }),
+                usage: null,
+              };
+            }
+            return {
+              text: JSON.stringify({
+                thought: "Synthesize",
+                action: "synthesize",
+                waveGoal: "Done",
+                dispatches: [],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Partial Synthesis", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "Uncertain draft",
+              usage: null,
+              toolCalls: 0,
+              error: null,
+              certainty: {
+                tokenCount: 20,
+                meanLogprob: -1.8,
+                perplexity: 6.05,
+                meanEntropyNats: 1.75,
+                meanMargin: 0.1,
+                lowConfidenceTokens: 15,
+                lowConfidenceRatio: 0.75,
+                shouldVerify: true,
+                reasons: ["mean entropy 1.75 nats >= 1.35"],
+              },
+            };
+          }
+          verifyExecCount += 1;
+          return { status: "failed", text: "", usage: null, toolCalls: 0, error: "Verifier offline" };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(verifyExecCount, 1, "failed certainty-gated audit must be attempted at most once per artifact");
+    assert.equal(failedVerifyOutcome.status, "partial");
+
+    // (d) Under verificationPolicy="off", uncertain local artifact still records confidence="low" & certainty
+    //     without overriding the user's explicit policy="off".
+    let offPlanCalls = 0;
+    let offExecCalls = 0;
+    const offOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-policy-off",
+        sessionId: "sess-1",
+        prompt: "Policy off check",
+        config: { ...baseConfig, verificationPolicy: "off" },
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            offPlanCalls += 1;
+            if (offPlanCalls === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Run cellgemma",
+                  action: "dispatch",
+                  waveGoal: "Draft",
+                  dispatches: [{ agentKey: blueprint.executors[0]!.agentKey, taskTitle: "Draft", instructions: "Draft" }],
+                }),
+                usage: null,
+              };
+            }
+            return {
+              text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [] }),
+              usage: null,
+            };
+          }
+          return { text: "## Synthesis", usage: null };
+        },
+        runExecutor: async () => {
+          offExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Uncertain draft\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 0,
+            error: null,
+            certainty: {
+              tokenCount: 20,
+              meanLogprob: -1.8,
+              perplexity: 6.05,
+              meanEntropyNats: 1.75,
+              meanMargin: 0.1,
+              lowConfidenceTokens: 15,
+              lowConfidenceRatio: 0.75,
+              shouldVerify: true,
+              reasons: ["mean entropy 1.75 nats >= 1.35"],
+            },
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(offOutcome.status, "completed");
+    assert.equal(offExecCalls, 1, "verificationPolicy=off must not force a verification wave");
+    assert.equal(offOutcome.view.blackboard[0]?.confidence, "low");
+    assert.equal(offOutcome.view.synergiesTriggered.includes("Certainty-Gated Cross-Model Audit"), false);
+  });
+
+  it("audits multiple uncertain artifacts in one parallel wave, ranks frontier verifiers first, alerts Lead proactively, and never emits Certainty-Gated Cross-Model Audit on self-audit", async () => {
+    const catalog = buildWorkstationCatalog();
+    const multiCfg = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "pure-inference" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 2,
+        maxParallel: 4,
+      },
+      true,
+    );
+    const multiBp = compileTeamBlueprint({
+      orchestrator: multiCfg.orchestrator,
+      executors: multiCfg.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: multiCfg.strategy,
+      workspaceAccess: multiCfg.workspaceAccess,
+    });
+
+    const wave2Prompts: string[] = [];
+    let planIdx = 0;
+    const multiOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-multi",
+        sessionId: "sess-1",
+        prompt: "Parallel genomics + clinical hypothesis check",
+        config: multiCfg,
+        blueprint: multiBp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            planIdx += 1;
+            if (planIdx === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Run both biomedical models in Wave 1.",
+                  action: "dispatch",
+                  waveGoal: "Biomedical drafts",
+                  dispatches: [
+                    { agentKey: multiBp.executors[0]!.agentKey, taskTitle: "Cell draft", instructions: "Analyze cells", mode: "pure-inference" },
+                    { agentKey: multiBp.executors[1]!.agentKey, taskTitle: "Clinical draft", instructions: "Analyze clinic", mode: "pure-inference" },
+                  ],
+                }),
+                usage: null,
+              };
+            }
+            wave2Prompts.push(req.prompt);
+            return {
+              text: JSON.stringify({ thought: "Ready", action: "synthesize", waveGoal: "Done", dispatches: [] }),
+              usage: null,
+            };
+          }
+          return { text: "## Multi-Audited Synthesis", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1 && req.executor.modelId === "cellgemma") {
+            return {
+              status: "completed",
+              text: "Uncertain cell draft",
+              usage: null,
+              toolCalls: 0,
+              error: null,
+              certainty: {
+                tokenCount: 24,
+                meanLogprob: -1.85,
+                perplexity: 6.36,
+                meanEntropyNats: 1.92,
+                meanMargin: 0.1,
+                lowConfidenceTokens: 16,
+                lowConfidenceRatio: 16 / 24,
+                shouldVerify: true,
+                reasons: ["mean entropy 1.92 nats >= 1.35"],
+              },
+            };
+          }
+          if (req.wave === 1 && req.executor.modelId === "medgemma") {
+            return {
+              status: "completed",
+              text: "Uncertain clinical draft",
+              usage: null,
+              toolCalls: 0,
+              error: null,
+              certainty: {
+                tokenCount: 24,
+                meanLogprob: -1.62,
+                perplexity: 5.05,
+                meanEntropyNats: 1.55,
+                meanMargin: 0.22,
+                lowConfidenceTokens: 12,
+                lowConfidenceRatio: 0.5,
+                shouldVerify: true,
+                reasons: ["mean entropy 1.55 nats >= 1.35"],
+              },
+            };
+          }
+          return {
+            status: "completed",
+            text: "### Verdict\nverified\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 1,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(multiOutcome.status, "completed");
+    assert.ok(wave2Prompts[0]?.includes("Native Token Certainty Alert"), "Wave 2 prompt must proactively alert Lead to uncertain artifacts");
+    assert.equal(multiOutcome.view.waves.length, 2);
+    const verifyDispatches = multiOutcome.view.waves[1]?.dispatches ?? [];
+    assert.equal(verifyDispatches.length, 2, "both uncertain Wave 1 artifacts must be audited in parallel within Wave 2");
+    // Highest entropy artifact (cellgemma, H=1.92) must be audited first by the highest-ranked frontier verification model (gpt-6.2-astra)
+    assert.equal(verifyDispatches[0]?.modelId, "gpt-6.2-astra", "frontier verification-domain executor must outrank earlier array entries");
+    assert.equal(verifyDispatches[1]?.modelId, "qwen4", "second uncertain artifact spreads to distinct unused cross-family verifier");
+    assert.ok(multiOutcome.view.synergiesTriggered.includes("Certainty-Gated Cross-Model Audit"));
+
+    // Same-model self-audit must NOT falsely claim "Certainty-Gated Cross-Model Audit"
+    const selfCfg = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [{ providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" }],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const selfBp = compileTeamBlueprint({ orchestrator: selfCfg.orchestrator, executors: selfCfg.executors, catalog });
+    let selfPlan = 0;
+    const selfOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-cert-self-audit",
+        sessionId: "sess-1",
+        prompt: "Self-audit check",
+        config: selfCfg,
+        blueprint: selfBp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            selfPlan += 1;
+            if (selfPlan === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Draft",
+                  action: "dispatch",
+                  waveGoal: "Draft",
+                  dispatches: [{ agentKey: selfBp.executors[0]!.agentKey, taskTitle: "Draft", instructions: "Draft" }],
+                }),
+                usage: null,
+              };
+            }
+            if (selfPlan === 2) {
+              return {
+                text: JSON.stringify({
+                  thought: "Self-check A1",
+                  action: "verify",
+                  waveGoal: "Self-check",
+                  dispatches: [
+                    {
+                      agentKey: selfBp.executors[0]!.agentKey,
+                      taskTitle: "Self-verify A1",
+                      instructions: "Recheck A1",
+                      verifyArtifactId: "A1",
+                    },
+                  ],
+                }),
+                usage: null,
+              };
+            }
+            return {
+              text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [] }),
+              usage: null,
+            };
+          }
+          return { text: "## Done", usage: null };
+        },
+        runExecutor: async (req) =>
+          req.wave === 1
+            ? {
+                status: "completed",
+                text: "Uncertain draft",
+                usage: null,
+                toolCalls: 0,
+                error: null,
+                certainty: {
+                  tokenCount: 20,
+                  meanLogprob: -1.8,
+                  perplexity: 6.05,
+                  meanEntropyNats: 1.8,
+                  meanMargin: 0.1,
+                  lowConfidenceTokens: 14,
+                  lowConfidenceRatio: 0.7,
+                  shouldVerify: true,
+                  reasons: ["mean entropy 1.80 nats >= 1.35"],
+                },
+              }
+            : { status: "completed", text: "### Verdict\nverified", usage: null, toolCalls: 0, error: null },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(selfOutcome.status, "completed");
+    assert.equal(
+      selfOutcome.view.synergiesTriggered.includes("Certainty-Gated Cross-Model Audit"),
+      false,
+      "same-model self-audit must NOT falsely emit Certainty-Gated Cross-Model Audit",
+    );
+  });
+
+  it("rejects Wave-1 verify/synthesize on empty Blackboard, rejects blind verify, and accepts valid targeted verify", () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 3,
+      },
+      false,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+
+    // Empty Blackboard must instruct dispatch-only and reject verify/synthesize
+    const wave1Prompt = buildOrchestratorWavePrompt({
+      blueprint,
+      config,
+      objective: "Analyze ATF3 perturbation",
+      waveNumber: 1,
+      maxWaves: 3,
+      waves: [],
+      blackboard: [],
+      workspaceSnapshot: null,
+      threadContext: null,
+      hasVerified: false,
+    });
+    assert.match(wave1Prompt, /action MUST be `"dispatch"`/i);
+    assert.doesNotMatch(wave1Prompt, /"dependsOnArtifacts": \["A1"\]/);
+
+    const emptyVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Verify phantom outputs",
+        action: "verify",
+        waveGoal: "Phantom verification",
+        dispatches: [
+          {
+            agentKey: "exec_1",
+            taskTitle: "Audit phantom",
+            instructions: "Audit outputs",
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only" },
+    );
+    assert.equal(emptyVerify.ok, false);
+    if (!emptyVerify.ok) {
+      assert.match(emptyVerify.reason, /Blackboard is empty/i);
+    }
+
+    const emptySynth = parseWaveDecision(
+      JSON.stringify({
+        thought: "Synthesize early",
+        action: "synthesize",
+        waveGoal: "Early synthesis",
+        dispatches: [],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only" },
+    );
+    assert.equal(emptySynth.ok, false);
+
+    // Non-empty Blackboard: blind verify without verifyArtifactId/dependsOnArtifacts must reject
+    const blindVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Verify nothing in particular",
+        action: "verify",
+        waveGoal: "Blind verification",
+        dispatches: [
+          {
+            agentKey: "exec_1",
+            taskTitle: "Audit blindly",
+            instructions: "Review claims",
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(["A1"]), workspaceAccess: "read-only" },
+    );
+    assert.equal(blindVerify.ok, false);
+    if (!blindVerify.ok) {
+      assert.match(blindVerify.reason, /verifyArtifactId/i);
+    }
+
+    // Valid targeted verify targeting A1 succeeds
+    const validVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Audit A1 cross-family",
+        action: "verify",
+        waveGoal: "Verify A1",
+        dispatches: [
+          {
+            agentKey: "exec_1",
+            taskTitle: "Verify A1",
+            instructions: "Audit A1 claims carefully",
+            verifyArtifactId: "A1",
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(["A1"]), workspaceAccess: "read-only" },
+    );
+    assert.equal(validVerify.ok, true);
+    if (validVerify.ok) {
+      assert.equal(validVerify.value.action, "verify");
+      assert.equal(validVerify.value.dispatches[0]?.verifyArtifactId, "A1");
+      assert.deepEqual(validVerify.value.dispatches[0]?.dependsOnArtifacts, ["A1"]);
+    }
+  });
+
+  it("enforces visual pipeline ordering in Wave 1 planning, fallback, and strategy directives", async () => {
+    const visualCatalog = [
+      ...buildWorkstationCatalog(),
+      makeCatalogEntry({
+        providerId: "api",
+        providerDisplayName: "Visual Media",
+        accountId: "api-mesh-local",
+        accountLabel: "Workstation Visual Studio",
+        modelId: "sensenova-u1.6",
+        displayLabel: "SenseNova U1.6 8B-MoT",
+        capabilities: ["image-generation", "image-editing"],
+        locality: "local",
+      }),
+      makeCatalogEntry({
+        providerId: "api",
+        providerDisplayName: "Visual Media",
+        accountId: "api-mesh-local",
+        accountLabel: "Workstation Visual Studio",
+        modelId: "kandinsky-imagesr",
+        displayLabel: "Kandinsky ImageSR 2.0",
+        capabilities: ["image-upscaling"],
+        locality: "local",
+      }),
+    ];
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "sensenova-u1.6", executionMode: "visual" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "kandinsky-imagesr", executionMode: "visual" },
+        ],
+        strategy: "pipeline-verify",
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 2,
+      },
+      false,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: visualCatalog,
+      hardware: HARDWARE_2X4090,
+      strategy: "pipeline-verify",
+      workspaceAccess: "read-only",
+    });
+
+    const wave1Prompt = buildOrchestratorWavePrompt({
+      blueprint,
+      config,
+      objective: "Generate and upscale a laboratory icon",
+      waveNumber: 1,
+      maxWaves: 2,
+      waves: [],
+      blackboard: [],
+      workspaceSnapshot: null,
+      threadContext: null,
+      hasVerified: false,
+    });
+    assert.match(wave1Prompt, /Visual pipeline order:.*"exec_1"/);
+
+    const a1Visual = buildBlackboardArtifact({
+      artifactId: "A1",
+      wave: 1,
+      dispatchId: "d1",
+      executor: blueprint.executors[0]!,
+      mode: "visual",
+      taskTitle: "Generate icon",
+      rawText: "![Icon](/api/mesh/media/concept.png)\n\nConfidence: high",
+      verifyArtifactId: null,
+      extraMediaMarkdown: ["![Icon](/api/mesh/media/concept.png)"],
+      createdAt: new Date().toISOString(),
+    });
+    const wave2Prompt = buildOrchestratorWavePrompt({
+      blueprint,
+      config,
+      objective: "Generate and upscale a laboratory icon",
+      waveNumber: 2,
+      maxWaves: 2,
+      waves: [],
+      blackboard: [a1Visual],
+      workspaceSnapshot: null,
+      threadContext: null,
+      hasVerified: false,
+    });
+    assert.doesNotMatch(wave2Prompt, /action:\s*"verify"/i, "pipeline-verify with verificationPolicy=off must not prompt verify");
+
+    const upscalerFirst = parseWaveDecision(
+      JSON.stringify({
+        thought: "Skip straight to upscaler",
+        action: "dispatch",
+        waveGoal: "Upscale icon",
+        dispatches: [
+          {
+            agentKey: "exec_2",
+            taskTitle: "Upscale",
+            instructions: "Enhance the upstream concept image 2x",
+            mode: "visual",
+            dependsOnArtifacts: [],
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only" },
+    );
+    assert.equal(upscalerFirst.ok, false);
+    if (!upscalerFirst.ok) {
+      assert.match(upscalerFirst.reason, /exec_1.*SENSENOVA/i);
+    }
+
+    const upscalerChained = parseWaveDecision(
+      JSON.stringify({
+        thought: "Upscale A1",
+        action: "dispatch",
+        waveGoal: "Upscale A1",
+        dispatches: [
+          {
+            agentKey: "exec_2",
+            taskTitle: "Upscale",
+            instructions: "Perform 2x super-resolution on A1",
+            mode: "visual",
+            dependsOnArtifacts: ["A1"],
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(["A1"]), workspaceAccess: "read-only" },
+    );
+    assert.equal(upscalerChained.ok, true);
+
+    const upscalerWorkspaceFile = parseWaveDecision(
+      JSON.stringify({
+        thought: "Upscale local png",
+        action: "dispatch",
+        waveGoal: "Upscale png",
+        dispatches: [
+          {
+            agentKey: "exec_2",
+            taskTitle: "Upscale",
+            instructions: "Upscale assets/icon.png 2x",
+            mode: "visual",
+            dependsOnArtifacts: [],
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only" },
+    );
+    assert.equal(upscalerWorkspaceFile.ok, true);
+
+    const dispatchedInWave1: string[] = [];
+    const fallbackOutcome = await runOrchestratorEngine(
+      {
+        runId: "vis-fallback-1",
+        sessionId: "sess-vis-1",
+        prompt: "Create emerald lab icon",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: false,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return { text: "not valid json", usage: null };
+          }
+          return { text: "Done", usage: null };
+        },
+        runExecutor: async (req) => {
+          dispatchedInWave1.push(req.executor.modelId);
+          return {
+            status: "completed",
+            text: "![Icon](/api/mesh/media/concept.png)\n\nConfidence: high",
+            mediaMarkdown: ["![Icon](/api/mesh/media/concept.png)"],
+            usage: null,
+            toolCalls: 1,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.deepEqual(dispatchedInWave1, ["sensenova-u1.6"], "Wave 1 fallback must exclude pure upscaler when generator exists");
+    assert.equal(fallbackOutcome.view.waves[0]?.dispatches.length, 1);
+  });
+});
+
+describe("AncillaStore orchestrator_runs persistence & cascade", () => {
+  it("persists, queries, updates, lists running runs, and cascades on deleteSession", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ancilla-orch-store-"));
+    const store = new AncillaStore(join(dir, "ancilla.db"));
+    try {
+      const now = new Date().toISOString();
+      const proj = store.upsertProject("/tmp/proj");
+      store.recordSession({
+        id: "s-orch-1",
+        projectId: proj.id,
+        origin: "ancilla",
+      });
+
+      const catalog = buildWorkstationCatalog();
+      const config = normalizeOrchestratorConfig(
+        {
+          orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+          executors: [{ providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" }],
+        },
+        true,
+      );
+      const blueprint = compileTeamBlueprint({
+        orchestrator: config.orchestrator,
+        executors: config.executors,
+        catalog,
+      });
+
+      const view: OrchestratorRunView = {
+        runId: "orch-run-1",
+        sessionId: "s-orch-1",
+        status: "running",
+        phase: "planning",
+        prompt: "Build feature X",
+        wave: 1,
+        maxWaves: 4,
+        blueprint,
+        config,
+        waves: [],
+        blackboard: [],
+        synergiesTriggered: [],
+        synthesis: null,
+        synthesisPath: null,
+        failure: null,
+        usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+        createdAt: now,
+        startedAt: now,
+        endedAt: null,
+      };
+
+      store.createOrchestratorRun({
+        id: view.runId,
+        commandId: "cmd-1",
+        sessionId: view.sessionId,
+        prompt: view.prompt,
+        config,
+        blueprint,
+        state: view,
+        createdAt: now,
+      });
+
+      assert.equal(store.getOrchestratorRun("orch-run-1")?.prompt, "Build feature X");
+      assert.equal(store.getOrchestratorRunByCommand("cmd-1")?.id, "orch-run-1");
+      assert.equal(store.listOrchestratorRuns("s-orch-1").length, 1);
+      assert.equal(store.listRunningOrchestratorRuns().length, 1);
+
+      store.updateOrchestratorRun("orch-run-1", {
+        status: "completed",
+        synthesis: "Done!",
+        endedAt: now,
+        state: { ...view, status: "completed", phase: "done", synthesis: "Done!", endedAt: now },
+      });
+      assert.equal(store.getOrchestratorRun("orch-run-1")?.status, "completed");
+      assert.equal(store.listRunningOrchestratorRuns().length, 0);
+
+      // Cascade delete when thread is deleted
+      store.deleteSession("s-orch-1");
+      assert.equal(store.getOrchestratorRun("orch-run-1"), null);
+      assert.equal(store.listOrchestratorRuns("s-orch-1").length, 0);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -305,9 +305,17 @@ describe("capture", () => {
     const out = r.say("My password is hunter2x9");
     assert.equal(out.durable, false);
     assert.deepEqual(out.changes, [{ type: "suppressed", reason: "secret: password", text: "" }]);
+    const shortKey = r.say("Remember that the api key is alpha1234", T0 + 2 * MIN);
+    assert.equal(shortKey.durable, false);
+    assert.deepEqual(shortKey.changes, [{ type: "suppressed", reason: "secret: secret key", text: "" }]);
+    const shortPass = r.say("Remember that the password is abc", T0 + 3 * MIN);
+    assert.equal(shortPass.durable, false);
+    assert.deepEqual(shortPass.changes, [{ type: "suppressed", reason: "secret: password", text: "" }]);
     assert.equal(r.store.stats().items.active, 0);
     assert.ok(!JSON.stringify(r.store.activity(50)).includes("hunter2"));
+    assert.ok(!JSON.stringify(r.store.activity(50)).includes("alpha1234"));
     assert.throws(() => r.store.remember({ text: "the api key is sk-ant-abcdefghijklmnop1234" }), ValidationError);
+    assert.throws(() => r.store.remember({ text: "the api key is alpha1234" }), ValidationError);
     assert.throws(() => r.store.remember({ text: "my card is 4242 4242 4242 4242" }), ValidationError);
   });
 
@@ -903,5 +911,267 @@ describe("activity", () => {
     const log = r.store.activity(20);
     assert.deepEqual(log.slice(0, 3).map((e) => `${e.action}:${e.actor}`), ["forget:user", "pin:user", "create:capture"]);
     assert.ok(!JSON.stringify(log).includes("quokka"));
+  });
+});
+
+describe("consolidation merge and working-note TTL expiry safety", () => {
+  it("reparents referencing rows on merge, indexes promoted pending keepers, and preserves shared sources/tombstones", () => {
+    const r = rig();
+    const sharedSourceId = "src_shared_1";
+    raw(r.store).db.exec(`
+      INSERT INTO memory_sources (id, kind, session_id, item_ref, turn_id, excerpt, observed_at, trust, digest, created_at)
+      VALUES ('${sharedSourceId}', 'user_message', 's1', 'i1', 't1', 'Important shared deployment note', ${T0}, 'user', 'src_d1', ${T0});
+    `);
+
+    const keeper = r.store.remember({ text: "Deploy Atlas with BlueGreen releases", kind: "fact", scope: GLOBAL });
+    const dupId = "mem_dup_merge_1";
+    raw(r.store).db.exec(`
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT
+        '${dupId}', assistant_id, kind, scope_kind, scope_key, 'pending', slot, 0, text, digest, identifiers, basis, 0.4,
+        observed_at + 1000, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, 1, created_at + 1000, updated_at + 1000
+      FROM memory_items WHERE id = '${keeper.id}';
+      INSERT INTO memory_revisions (item_id, rev, text, basis, confidence, observed_at, valid_from, valid_to, due_at, revalidate_after_ms, source_ids, actor, reason, created_at)
+      VALUES ('${dupId}', 1, 'Deploy Atlas with BlueGreen releases', 'explicit', 0.4, ${T0}, ${T0}, NULL, NULL, NULL, '[]', 'test', 'dup', ${T0});
+      INSERT INTO memory_evidence (item_id, source_id, rev)
+      VALUES ('${keeper.id}', '${sharedSourceId}', 1), ('${dupId}', '${sharedSourceId}', 1);
+      INSERT INTO memory_vectors (item_id, model, dim, vec)
+      VALUES ('${dupId}', 'test-embedder', 2, X'0000803f00000000');
+      INSERT INTO memory_links (from_id, to_id, kind)
+      VALUES ('${dupId}', '${keeper.id}', 'supports');
+    `);
+
+    // Add a working note sharing the same source and an episodic_events row; expire it after 14 days
+    const work = r.store.remember({ text: "ephemeral debug flag foo=1", kind: "working", scope: GLOBAL, validTo: T0 });
+    raw(r.store).db.exec(`
+      INSERT INTO memory_evidence (item_id, source_id, rev) VALUES ('${work.id}', '${sharedSourceId}', 1);
+      INSERT INTO episodic_events (id, stream, source_key, session_id, scope_kind, scope_key, actor, kind, summary, identifiers, occurred_at, created_at)
+      VALUES ('ep_keep_1', 'conv', 'sk_ep_1', 's1', 'global', '', 'user', 'turn', 'Verified deploy checklist', '[]', ${T0}, ${T0});
+    `);
+
+    const report = r.store.consolidate(T0 + 15 * DAY);
+    assert.ok(report.merged >= 1, "duplicate should be merged");
+    assert.ok(report.expired >= 1, "15-day working note should expire");
+
+    // No tombstones should ever be created for merge or expiry!
+    assert.equal(raw(r.store).all("SELECT fingerprint FROM memory_tombstones").length, 0);
+
+    // Shared memory_sources excerpt must NOT be redacted to [erased]
+    const srcRow = raw(r.store).get("SELECT excerpt FROM memory_sources WHERE id = ?", [sharedSourceId]);
+    assert.equal(srcRow?.excerpt, "Important shared deployment note");
+
+    // Referencing rows reparented from dupId to keeper.id (redundant duplicate revisions cleaned)
+    assert.equal(raw(r.store).all("SELECT item_id FROM memory_revisions WHERE item_id = ?", [dupId]).length, 0);
+    assert.equal(raw(r.store).get("SELECT item_id FROM memory_vectors WHERE model = 'test-embedder'")?.item_id, keeper.id);
+    assert.equal(raw(r.store).all("SELECT item_id FROM memory_evidence WHERE source_id = ?", [sharedSourceId]).every((row) => row.item_id === keeper.id), true);
+
+    // Expired working note deleted, episodic_events preserved intact
+    assert.equal(r.store.getItem(work.id)?.status, "deleted");
+    assert.equal(r.store.getItem(dupId)?.status, "deleted");
+    assert.equal(r.store.getItem(keeper.id)?.status, "active");
+    assert.ok(raw(r.store).get("SELECT id FROM episodic_events WHERE id = 'ep_keep_1'"));
+  });
+
+  it("indexes a pending keeper promoted to active during consolidation into graph mentions", () => {
+    const r = rig();
+    const pendingKeeperId = "mem_pending_keeper_1";
+    const dupId = "mem_pending_dup_1";
+    raw(r.store).db.exec(`
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      ) VALUES
+      ('${pendingKeeperId}', 'default', 'fact', 'global', '', 'pending', NULL, 0, 'Service Meridian uses eu-central-1', 'digest_meridian_1', '[]', 'explicit', 0.9, ${T0 - 1000}, ${T0 - 1000}, NULL, NULL, NULL, NULL, ${T0 - 1000}, NULL, 1, ${T0 - 1000}, ${T0 - 1000}),
+      ('${dupId}', 'default', 'fact', 'global', '', 'pending', NULL, 0, 'Service Meridian uses eu-central-1', 'digest_meridian_1', '[]', 'explicit', 0.3, ${T0}, ${T0}, NULL, NULL, NULL, NULL, ${T0}, NULL, 1, ${T0}, ${T0});
+    `);
+
+    const report = r.store.consolidate(T0 + MIN);
+    assert.equal(report.merged, 1);
+    assert.equal(r.store.getItem(pendingKeeperId)?.status, "active");
+    const mentions = raw(r.store).all("SELECT node_id FROM memory_mentions WHERE item_id = ?", [pendingKeeperId]);
+    assert.ok(mentions.length > 0, "promoted pending keeper must be indexed in graph mentions");
+  });
+
+  it("consolidates duplicate pending items cleanly on a v7 schema without memory_mentions", () => {
+    const r = rig();
+    const db = raw(r.store).db;
+    assert.equal(rollbackTo(db, 7), 7);
+
+    const pendingKeeperId = "mem_v7_keeper_1";
+    const dupId = "mem_v7_dup_1";
+    db.exec(`
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      ) VALUES
+      ('${pendingKeeperId}', 'default', 'fact', 'global', '', 'pending', NULL, 0, 'Service Meridian uses eu-central-1', 'digest_v7_1', '[]', 'explicit', 0.9, ${T0 - 1000}, ${T0 - 1000}, NULL, NULL, NULL, NULL, ${T0 - 1000}, NULL, 1, ${T0 - 1000}, ${T0 - 1000}),
+      ('${dupId}', 'default', 'fact', 'global', '', 'pending', NULL, 0, 'Service Meridian uses eu-central-1', 'digest_v7_1', '[]', 'explicit', 0.3, ${T0}, ${T0}, NULL, NULL, NULL, NULL, ${T0}, NULL, 1, ${T0}, ${T0});
+    `);
+
+    const report = r.store.consolidate(T0 + MIN);
+    assert.equal(report.merged, 1);
+    assert.equal(r.store.getItem(pendingKeeperId)?.status, "active");
+    assert.equal(r.store.getItem(dupId)?.status, "deleted");
+  });
+
+  it("promotes contested keepers on active/explicit merge, cleans contests links on active keepers, settles contested working expiry, and chunks >400 items", () => {
+    const r = rig();
+    const db = raw(r.store).db;
+
+    // 1) Contested keeper + active/explicit duplicate -> keeper promoted to active, contests link removed
+    const contestedKeeper = r.store.remember({ text: "Primary cache uses Redis cluster", kind: "fact", scope: GLOBAL });
+    const rivalA = r.store.remember({ text: "Primary cache uses Memcached", kind: "fact", scope: GLOBAL });
+    const activeDupId = "mem_dup_active_1";
+    db.exec(`
+      UPDATE memory_items SET status = 'contested', basis = 'inferred' WHERE id = '${contestedKeeper.id}';
+      UPDATE memory_items SET status = 'contested' WHERE id = '${rivalA.id}';
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${contestedKeeper.id}', '${rivalA.id}', 'contests');
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT
+        '${activeDupId}', assistant_id, kind, scope_kind, scope_key, 'active', slot, 0, text, digest, identifiers, 'explicit', 0.9,
+        observed_at + 1000, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at + 1000, NULL, 1, created_at + 1000, updated_at + 1000
+      FROM memory_items WHERE id = '${contestedKeeper.id}';
+    `);
+
+    // 2) Active keeper + contested duplicate with contests link -> keeper stays active and contests link is cleaned up
+    const activeKeeper = r.store.remember({ text: "Default shell is bash", kind: "fact", scope: GLOBAL });
+    const rivalB = r.store.remember({ text: "Default shell is zsh", kind: "fact", scope: GLOBAL });
+    const contestedDupId = "mem_dup_contested_1";
+    db.exec(`
+      UPDATE memory_items SET status = 'contested' WHERE id = '${rivalB.id}';
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT
+        '${contestedDupId}', assistant_id, kind, scope_kind, scope_key, 'contested', slot, 0, text, digest, identifiers, 'inferred', 0.5,
+        observed_at + 1000, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at + 1000, NULL, 1, created_at + 1000, updated_at + 1000
+      FROM memory_items WHERE id = '${activeKeeper.id}';
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${contestedDupId}', '${rivalB.id}', 'contests');
+    `);
+
+    // 3) Expiring contested working item settles its sole contested partner back to active
+    const workContested = r.store.remember({ text: "Temp deploy target is blue", kind: "working", scope: GLOBAL, validTo: T0 });
+    const workRival = r.store.remember({ text: "Temp deploy target is green", kind: "fact", scope: GLOBAL });
+    db.exec(`
+      UPDATE memory_items SET status = 'contested' WHERE id IN ('${workContested.id}', '${workRival.id}');
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${workContested.id}', '${workRival.id}', 'contests');
+    `);
+
+    // 4) >400 duplicates + >400 expired working items exercise chunkIds(..., 400) batching
+    const bulkKeeper = r.store.remember({ text: "Bulk invariant memory", kind: "fact", scope: GLOBAL });
+    db.exec("BEGIN");
+    const insertDup = db.prepare(`
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT ?, assistant_id, kind, scope_kind, scope_key, 'active', slot, 0, text, digest, identifiers, 'inferred', 0.5,
+        observed_at + ?, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, NULL, 1, created_at + ?, updated_at + ?
+      FROM memory_items WHERE id = ?
+    `);
+    const insertWork = db.prepare(`
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      ) VALUES (?, 'default', 'working', 'global', '', 'active', NULL, 0, ?, ?, '[]', 'inferred', 0.5, ?, ?, ?, NULL, NULL, NULL, ?, NULL, 1, ?, ?)
+    `);
+    for (let i = 1; i <= 420; i += 1) {
+      insertDup.run(`mem_bulk_dup_${i}`, i, i, i, bulkKeeper.id);
+      insertWork.run(`mem_bulk_work_${i}`, `ephemeral note ${i}`, `digest_work_${i}`, T0, T0, T0, T0, T0, T0);
+    }
+    db.exec("COMMIT");
+
+    const report = r.store.consolidate(T0 + 15 * DAY);
+    assert.equal(report.merged, 422);
+    assert.equal(report.expired, 421);
+
+    assert.equal(r.store.getItem(contestedKeeper.id)?.status, "active");
+    assert.equal(r.store.getItem(contestedKeeper.id)?.basis, "explicit");
+    assert.equal(r.store.getItem(activeDupId)?.status, "deleted");
+    assert.equal(
+      raw(r.store).all("SELECT 1 FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [contestedKeeper.id, contestedKeeper.id]).length,
+      0,
+    );
+
+    assert.equal(r.store.getItem(activeKeeper.id)?.status, "active");
+    assert.equal(r.store.getItem(contestedDupId)?.status, "deleted");
+    assert.equal(
+      raw(r.store).all("SELECT 1 FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [activeKeeper.id, activeKeeper.id]).length,
+      0,
+    );
+
+    assert.equal(r.store.getItem(workContested.id)?.status, "deleted");
+    assert.equal(r.store.getItem(workRival.id)?.status, "active");
+    assert.equal(r.store.getItem(rivalA.id)?.status, "active");
+    assert.equal(r.store.getItem(rivalB.id)?.status, "active");
+    assert.equal(r.store.getItem("mem_bulk_dup_420")?.status, "deleted");
+    assert.equal(r.store.getItem("mem_bulk_work_420")?.status, "deleted");
+  });
+
+  it("settles contested partners to active on mergeDuplicateItems when no open contests links remain, and keeps them contested when another link remains", () => {
+    const r = rig();
+    const db = raw(r.store).db;
+
+    // Case 1: active keeper + contested duplicate linked via contests to partnerSolo (no other contests links)
+    const keeper = r.store.remember({ text: "Default runtime is Node 22", kind: "fact", scope: GLOBAL });
+    const dupSolo = "mem_dup_solo_1";
+    const partnerSolo = r.store.remember({ text: "Alternate runtime uses Deno 2", kind: "fact", scope: GLOBAL });
+    db.exec(`
+      UPDATE memory_items SET status = 'contested' WHERE id = '${partnerSolo.id}';
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT
+        '${dupSolo}', assistant_id, kind, scope_kind, scope_key, 'contested', slot, 0, text, digest, identifiers, 'inferred', 0.5,
+        observed_at + 1000, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at + 1000, NULL, 1, created_at + 1000, updated_at + 1000
+      FROM memory_items WHERE id = '${keeper.id}';
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${dupSolo}', '${partnerSolo.id}', 'contests');
+    `);
+
+    // Case 2: active keeper2 + contested duplicate linked to partnerBusy, which STILL contests anotherRival
+    const keeper2 = r.store.remember({ text: "Primary queue uses SQLite", kind: "fact", scope: GLOBAL });
+    const dupBusy = "mem_dup_busy_1";
+    const partnerBusy = r.store.remember({ text: "Secondary queue uses DuckDB", kind: "fact", scope: GLOBAL });
+    const anotherRival = r.store.remember({ text: "Tertiary queue uses Postgres", kind: "fact", scope: GLOBAL });
+    db.exec(`
+      UPDATE memory_items SET status = 'contested' WHERE id IN ('${partnerBusy.id}', '${anotherRival.id}');
+      INSERT INTO memory_items (
+        id, assistant_id, kind, scope_kind, scope_key, status, slot, pinned, text, digest, identifiers, basis, confidence,
+        observed_at, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at, superseded_by, rev, created_at, updated_at
+      )
+      SELECT
+        '${dupBusy}', assistant_id, kind, scope_kind, scope_key, 'contested', slot, 0, text, digest, identifiers, 'inferred', 0.5,
+        observed_at + 1000, valid_from, valid_to, due_at, commitment, revalidate_after_ms, last_confirmed_at + 1000, NULL, 1, created_at + 1000, updated_at + 1000
+      FROM memory_items WHERE id = '${keeper2.id}';
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${dupBusy}', '${partnerBusy.id}', 'contests');
+      INSERT INTO memory_links (from_id, to_id, kind) VALUES ('${partnerBusy.id}', '${anotherRival.id}', 'contests');
+    `);
+
+    const report = r.store.consolidate(T0 + DAY);
+    assert.equal(report.merged, 2);
+
+    assert.equal(r.store.getItem(keeper.id)?.status, "active");
+    assert.equal(r.store.getItem(dupSolo)?.status, "deleted");
+    assert.equal(r.store.getItem(partnerSolo.id)?.status, "active");
+    assert.equal(
+      raw(r.store).all("SELECT 1 FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [partnerSolo.id, partnerSolo.id]).length,
+      0,
+    );
+
+    assert.equal(r.store.getItem(keeper2.id)?.status, "active");
+    assert.equal(r.store.getItem(dupBusy)?.status, "deleted");
+    assert.equal(r.store.getItem(partnerBusy.id)?.status, "contested", "partner with another open contests link must remain contested");
+    assert.equal(
+      raw(r.store).all("SELECT 1 FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [partnerBusy.id, partnerBusy.id]).length,
+      1,
+    );
   });
 });

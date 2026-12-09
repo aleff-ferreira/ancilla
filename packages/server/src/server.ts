@@ -18,6 +18,7 @@ import {
   isGoalAction,
   isIfBusy,
   isReasoningEffort,
+  isReasoningEffortOrNull,
   isStoreBusy,
   isSubagentAction,
   isWorkflowChildAction,
@@ -75,9 +76,27 @@ import {
   type ProviderBinaryProbe,
   type ProviderCapabilities,
   type ProviderId,
+  DEFAULT_ORCHESTRATOR_LIMITS,
+  ZERO_USAGE,
+  compileTeamBlueprint,
+  normalizeOrchestratorConfig,
+  type OrchestratorAgentSelection,
+  type OrchestratorCatalogSnapshot,
+  type OrchestratorConfig,
+  type OrchestratorRunRecord,
+  type OrchestratorRunView,
 } from "@ancilla/daemon";
 
-import { ApiAgentHost } from "./providers/apiAgentHost.js";
+import {
+  MultiProviderOrchestratorRunner,
+  OrchestratorJobManager,
+  buildOrchestratorCatalog,
+  directEndpointFromAccount,
+  type OrchestratorThreadContext,
+  type ProviderSummaryEntry,
+} from "./orchestrator/index.js";
+
+import { ApiAgentHost, extractKnownModelMeta } from "./providers/apiAgentHost.js";
 import { extractLoginFailureMessage, parseProviderLoginOutput } from "./providers/loginParser.js";
 import {
   META_MUSE_CODE_MODEL_IDS,
@@ -147,6 +166,7 @@ import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
 import {
   discoverProvidersSnapshot,
   discoverTailnetFleet,
+  extractModelMetadataFromOpenAiPayload,
   isLocalOrTailscaleUrl,
   type FleetSnapshot,
 } from "./companion/fleet.js";
@@ -162,6 +182,8 @@ import { handleCompanion, isCompanionPath, type CompanionAuthContext, type Compa
 import { CompanionDeviceStore } from "./companion/store.js";
 import { CompanionTlsStore } from "./companion/tls.js";
 import { CompanionTunnelAdapter, type TunnelMode } from "./companion/tunnel.js";
+import { LocalRuntimeManager } from "./runtime/manager.js";
+import { handleLocalRuntimeRoute, isLocalRuntimePath } from "./runtime/routes.js";
 import { handleVoice, isVoicePath } from "./voice/routes.js";
 import type { HarnessMessage, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
 import type { MuseBrainHost } from "./voice/muse-brain.js";
@@ -174,8 +196,11 @@ import { VoiceSocketServer, VOICE_SOCKET_PATH } from "./voice/ws.js";
 import { BrowserSocketServer, BROWSER_SOCKET_PATH } from "./browser/ws.js";
 import { BrowserWatchServer, BROWSER_WATCH_PATH } from "./browser/watch.js";
 import { BrowseRunner } from "./browser/runner.js";
-import { BrowseSites, hostKind, isRestrictedAssistantUrl } from "./browser/sites.js";
+import { BrowseAgent } from "./browser/agent.js";
+import { BrowseSites, hostKind, isRestrictedAssistantUrl, originOf } from "./browser/sites.js";
+import { ServiceSurface, type SurfaceGate } from "./browser/surface.js";
 import { AuditLog } from "./connectors/audit.js";
+import { ConnectorAgent } from "./connectors/agent.js";
 import { makeOpener } from "./connectors/connection.js";
 import { ConnectorRegistry } from "./connectors/registry.js";
 import { handleConnectors, isConnectorPath } from "./connectors/routes.js";
@@ -189,8 +214,11 @@ import { SentinelHost } from "./sentinel/host.js";
 import { isSentinelPath } from "./sentinel/routes.js";
 import { SentinelService } from "./sentinel/service.js";
 import { runBrainReadStep, runBrainWriteStep } from "./assistant/brain-step.js";
+import type { DagAdapterHandlers } from "./assistant/dag.js";
 import { AmbiguousStartError, type ExecutiveHost, type FallbackReadRunner, type FallbackWriteRunner } from "./assistant/executive.js";
+import { validateVerifyCommandSpec } from "./assistant/planner.js";
 import { ASSISTANT_DB_FILE, AssistantService } from "./assistant/service.js";
+import { runVerifyExec } from "./assistant/tasks.js";
 import {
   createProfileManager,
   createProfilesManager,
@@ -236,6 +264,7 @@ export interface HostHandle {
   connection: CommandConnection;
   close(): Promise<unknown>;
   onExit?(listener: (exitInfo: HostExit) => void): void;
+  forgetSession?(sessionId: string): void;
   readonly recentStderr?: string;
   readonly capabilities?: ProviderCapabilities;
 }
@@ -340,6 +369,7 @@ export interface ServerOptions {
   allowNonLoopbackCloud?: boolean;
   workspaceRoots?: string[];
   backupDir?: string;
+  localRuntime?: LocalRuntimeManager | null;
 }
 
 interface StartToken {
@@ -1011,6 +1041,7 @@ export class AncillaServer {
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
   private readonly tailscaleIdentity = new TailscaleIdentityVerifier();
+  private readonly localRuntime: LocalRuntimeManager | null;
   private readonly meshCache = new MeshCache();
   private meshSyncTimer: NodeJS.Timeout | null = null;
   private fleetCache: { at: number; value: FleetSnapshot } | null = null;
@@ -1066,8 +1097,13 @@ export class AncillaServer {
   private readonly quotaAccountGenerations = new Map<string, number>();
   private planUsageReadRevision = 0;
   private readonly planUsageByAccount = new Map<string, SubscriptionUsage>();
-  private readonly effortApplied = new Map<string, ReasoningEffort>();
+  private readonly effortApplied = new Map<string, ReasoningEffort | null>();
   private readonly approvalModeApplied = new Map<string, ApprovalMode>();
+  private readonly researchControlSessions = new Set<string>();
+  private readonly orchestratorControlSessions = new Set<string>();
+  private orchestratorCatalogCache: { snapshot: OrchestratorCatalogSnapshot; at: number } | null = null;
+  private readonly sseReplayMeta: { id: number; bytes: number }[] = [];
+  private sseReplayBytes = 0;
   private lastHostError: string | null = null;
   private readonly notifyStats = new Map<string, SessionNotifyStats>();
   private protocolErrors = 0;
@@ -1138,6 +1174,7 @@ export class AncillaServer {
       | "allowNonLoopbackCloud"
       | "workspaceRoots"
       | "backupDir"
+      | "localRuntime"
     >
   > &
     Pick<
@@ -1185,6 +1222,7 @@ export class AncillaServer {
   >();
   private readonly loginStartGenerations = new Map<string, number>();
   private researchJobs!: ResearchJobManager;
+  private orchestratorJobs!: OrchestratorJobManager;
   private assistant: AssistantService | null = null;
   private assistantUnavailable: string | null = null;
   private assistantFailedAt = 0;
@@ -1377,6 +1415,15 @@ export class AncillaServer {
         if (nextHost) this.dynamicTrustedHosts.add(nextHost);
       },
     });
+    this.localRuntime =
+      serverOpts.localRuntime !== undefined
+        ? serverOpts.localRuntime
+        : !this.options.cloudMode && this.options.dataDir !== ":memory:"
+          ? new LocalRuntimeManager({
+              dataDir: this.options.dataDir,
+              log: (line) => this.log(line),
+            })
+          : null;
 
     this.server = createServer((req, res) => {
       void this.route(req, res).catch((err) => this.fail(res, 500, String(err)));
@@ -1476,6 +1523,84 @@ export class AncillaServer {
     return this.sentinelHost;
   }
 
+  private resolveActiveResidentLocalModel(): {
+    modelId: string;
+    baseUrl: string;
+    apiKey: string | null;
+    contextWindowTokens: number | null;
+  } | null {
+    try {
+      // 1. Prefer an actually resident conversational model in the built-in local runtime
+      // so background helpers (read/write steps, thread titling) reuse warm VRAM without
+      // triggering a cold reload or picking non-conversational specialist models like cellgemma.
+      if (this.localRuntime?.enabled) {
+        const readyConversational = this.localRuntime
+          .listInstances()
+          .filter((inst) => {
+            if (inst.status !== "ready") return false;
+            const cat = this.localRuntime?.resolveCatalogModel(inst.modelId);
+            if (cat?.isConversational === false) return false;
+            if (extractKnownModelMeta(inst.modelId)?.isConversational === false) return false;
+            return true;
+          })
+          .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+        const warm = readyConversational[0];
+        if (warm) {
+          const localMeshAcct = this.store.getProviderAccount("api-mesh-local");
+          const listenAddr = this.server.address();
+          const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+          const baseUrl = localMeshAcct?.apiBaseUrl || `http://127.0.0.1:${localPort}/api/mesh/v1`;
+          return {
+            modelId: warm.modelId,
+            baseUrl,
+            apiKey: localMeshAcct ? this.resolveAccountApiKey(localMeshAcct) : null,
+            contextWindowTokens: warm.contextLength,
+          };
+        }
+      }
+
+      const candidates: Array<{ session: SessionRecord; active: boolean }> = [];
+      for (const proj of this.store.listProjects({ includeHidden: true })) {
+        for (const sess of this.store.listSessionsByProject(proj.id, { includeArchived: true })) {
+          if (sess.providerId !== "api" || !sess.modelId) continue;
+          if (
+            extractKnownModelMeta(sess.modelId)?.isConversational === false ||
+            this.localRuntime?.resolveCatalogModel(sess.modelId)?.isConversational === false
+          ) {
+            continue;
+          }
+          const isActive = this.live.get(sess.id)?.activeTurnId !== null;
+          candidates.push({ session: sess, active: isActive });
+        }
+      }
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => {
+        if (a.active !== b.active) return a.active ? -1 : 1;
+        return b.session.activityAt.localeCompare(a.session.activityAt);
+      });
+      for (const { session } of candidates) {
+        const account = session.accountId ? this.store.getProviderAccount(session.accountId) : null;
+        if (!account || account.providerId !== "api") continue;
+        const baseUrl = account.apiBaseUrl ?? "";
+        if (!baseUrl || !isLocalOrTailscaleUrl(baseUrl)) continue;
+        const modelId = session.modelId!;
+        const win =
+          extractModelMetadataFromOpenAiPayload(JSON.stringify({ object: "list", data: [{ id: modelId }] })).modelDetails[
+            modelId
+          ]?.contextLength ?? null;
+        return {
+          modelId,
+          baseUrl,
+          apiKey: this.resolveAccountApiKey(account),
+          contextWindowTokens: win,
+        };
+      }
+    } catch {
+      /* store may be closed */
+    }
+    return null;
+  }
+
   /** Runs read-only project steps on the configured non-Muse assistant model when Muse CLI is not reachable. */
   private fallbackReadFor(): FallbackReadRunner {
     return {
@@ -1496,7 +1621,32 @@ export class AncillaServer {
         if (chosen.problem) return { ok: false, error: chosen.problem };
         const norm = normalizeCwd(cwd);
         const root = await this.workspaceRootFor(norm);
-        return runBrainReadStep({ brain: chosen.brain, root, displayRoot: norm, prompt, signal });
+        const resident = this.resolveActiveResidentLocalModel();
+        return runBrainReadStep({
+          brain: chosen.brain,
+          root,
+          displayRoot: norm,
+          prompt,
+          signal,
+          ...(resident
+            ? {
+                residentModelId: resident.modelId,
+                resolveResidentModelId: () => this.resolveActiveResidentLocalModel()?.modelId ?? null,
+                switchToResidentBrain: (modelId) => {
+                  const cur = this.resolveActiveResidentLocalModel();
+                  if (!cur) return null;
+                  return new OpenAiCompatibleProvider({
+                    baseUrl: cur.baseUrl,
+                    model: modelId,
+                    apiKey: cur.apiKey,
+                    local: true,
+                    enableThinking: false,
+                  });
+                },
+                ...(resident.contextWindowTokens ? { contextWindowTokens: resident.contextWindowTokens } : {}),
+              }
+            : {}),
+        });
       },
     };
   }
@@ -1521,7 +1671,32 @@ export class AncillaServer {
         if (chosen.problem) return { ok: false, error: chosen.problem, changedFiles: [] };
         const norm = normalizeCwd(cwd);
         const root = await this.workspaceRootFor(norm);
-        return runBrainWriteStep({ brain: chosen.brain, root, displayRoot: norm, prompt, signal });
+        const resident = this.resolveActiveResidentLocalModel();
+        return runBrainWriteStep({
+          brain: chosen.brain,
+          root,
+          displayRoot: norm,
+          prompt,
+          signal,
+          ...(resident
+            ? {
+                residentModelId: resident.modelId,
+                resolveResidentModelId: () => this.resolveActiveResidentLocalModel()?.modelId ?? null,
+                switchToResidentBrain: (modelId) => {
+                  const cur = this.resolveActiveResidentLocalModel();
+                  if (!cur) return null;
+                  return new OpenAiCompatibleProvider({
+                    baseUrl: cur.baseUrl,
+                    model: modelId,
+                    apiKey: cur.apiKey,
+                    local: true,
+                    enableThinking: false,
+                  });
+                },
+                ...(resident.contextWindowTokens ? { contextWindowTokens: resident.contextWindowTokens } : {}),
+              }
+            : {}),
+        });
       },
     };
   }
@@ -1768,7 +1943,7 @@ export class AncillaServer {
         if (yolo()) {
           await this.applyApprovalMode(managed.manager, sessionId, "allowAll").catch(() => undefined);
         }
-        if (reasoningEffort && isReasoningEffort(reasoningEffort)) {
+        if (reasoningEffort !== undefined && isReasoningEffortOrNull(reasoningEffort)) {
           await this.applyEffort(managed.manager, sessionId, reasoningEffort).catch(() => undefined);
         }
         this.wake(sessionId);
@@ -1778,7 +1953,7 @@ export class AncillaServer {
         try {
           ack = await managed.manager.sendTurn(sessionId, text, {
             displayText,
-            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...(reasoningEffort !== undefined && isReasoningEffortOrNull(reasoningEffort) ? { reasoningEffort } : {}),
           });
         } catch (error) {
           const info = errorInfo(error);
@@ -2074,6 +2249,21 @@ export class AncillaServer {
       globalWorkerCap: this.researchMaxWorkers,
       // `muse exec` while the prompt fits the command line for Muse threads, or a turn in the run's control session for non-Muse providers and oversized prompts.
       createModelClient: (run, thread) => {
+        const account = thread.accountId ? this.store.getProviderAccount(thread.accountId) : null;
+        const directEndpoint =
+          (thread.providerId === "api" || account?.providerId === "api") &&
+          account &&
+          (account.apiKind ?? "openai") === "openai"
+            ? (() => {
+                const rawBase = (account.apiBaseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+                const v1Base = /\/v\d+[a-z0-9-]*$/i.test(rawBase) ? rawBase : `${rawBase}/v1`;
+                return {
+                  baseUrl: v1Base,
+                  apiKey: this.resolveAccountApiKey(account),
+                  local: isLocalOrTailscaleUrl(rawBase),
+                };
+              })()
+            : null;
         const sessionClient = new MuseSessionModelClient({
           host: {
             startControlSession: (modelId, giveUp) => this.startResearchSession(thread, "Research control", modelId, giveUp),
@@ -2083,6 +2273,7 @@ export class AncillaServer {
           models: run.config.models,
           fallbackModelId: thread.modelId,
           startupMs: () => this.researchStartupMs(),
+          ...(directEndpoint ? { directEndpoint } : {}),
         });
         if (thread.providerId && thread.providerId !== "muse") {
           return sessionClient;
@@ -2117,6 +2308,57 @@ export class AncillaServer {
       writeReport: (thread, run, report, state) => this.writeResearchReport(thread, run, report, state),
       log: (message) => this.log(message),
     });
+    this.orchestratorJobs = new OrchestratorJobManager({
+      store: this.store,
+      createRunner: (_record, thread) =>
+        new MultiProviderOrchestratorRunner({
+          startSession: (spec) => this.startOrchestratorSession(thread, spec),
+          cleanupSession: (sid, control) => {
+            if (control) this.orchestratorControlSessions.delete(sid);
+          },
+          subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
+          getDirectOpenAiEndpoint: (providerId, accountId) => {
+            if (this.providerHostFactory) return null;
+            if (providerId !== "api" || !accountId) return null;
+            const account = this.store.getProviderAccount(accountId);
+            return directEndpointFromAccount(account, this.resolveAccountApiKey(account));
+          },
+          resolveAccount: (accountId) => (accountId ? this.store.getProviderAccount(accountId) : null),
+          readWorkspaceImageBase64: async (relativePath) => {
+            if (!thread.hasWorkspace || !thread.cwd) return null;
+            if (!relativePath || relativePath.includes("..") || relativePath.includes("\\") || !/\.(?:png|jpe?g|webp|bmp)$/i.test(relativePath)) {
+              return null;
+            }
+            const root = await this.localRootFor(thread.cwd);
+            const { abs } = await resolveInRoot(root, relativePath, thread.cwd, { mustExist: true });
+            const st = await stat(abs);
+            if (!st.isFile() || st.size === 0 || st.size > 20 * 1024 * 1024) return null;
+            const bytes = await readFile(abs);
+            if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) return null;
+            return bytes.toString("base64");
+          },
+          localServerBaseUrl: () => {
+            const addr = this.server.address();
+            const port = typeof addr === "object" && addr ? addr.port : this.options.port;
+            if (!port) return null;
+            const rawAddr = typeof addr === "object" && addr ? addr.address : this.options.host;
+            const host =
+              rawAddr === "::1"
+                ? "[::1]"
+                : !rawAddr || rawAddr === "0.0.0.0" || rawAddr === "::"
+                  ? "127.0.0.1"
+                  : rawAddr.includes(":")
+                    ? `[${rawAddr}]`
+                    : rawAddr;
+            return `http://${host}:${port}`;
+          },
+          localServerAuthToken: () => this.options.token ?? null,
+          log: (message) => this.log(message),
+        }),
+      broadcast: (run) => this.emit("ancilla", { type: "orchestrator-run", sessionId: run.sessionId, run }),
+      writeSynthesis: (thread, record, synthesis) => this.writeOrchestratorSynthesis(thread, record, synthesis),
+      log: (message) => this.log(message),
+    });
   }
 
   /**
@@ -2126,6 +2368,169 @@ export class AncillaServer {
    * reported where the user looks (its page) and logged, and every turn goes on without notes. A failed open is not
    * tried again for a while, so a locked or damaged file is not hit on every message.
    */
+  private dagHandlersFor(): DagAdapterHandlers {
+    const makeSurfaceGate = (allowSites: boolean): SurfaceGate => ({
+      request: async (targetUrl) => {
+        const origin = originOf(targetUrl);
+        if (!origin) return false;
+        if (this.browseGate().isAllowedNow(origin)) return true;
+        return allowSites && !isRestrictedAssistantUrl(targetUrl);
+      },
+      settled: async () => undefined,
+      confirm: async () => allowSites,
+      endApproval: () => undefined,
+    });
+    return {
+      connectorRead: async (connector, prompt, spec) => {
+        const { registry } = this.connectorsFor();
+        const ready = registry.ready(connector);
+        if (!ready.ok) {
+          throw new Error(ready.reason ?? `Connector '${connector}' is not ready.`);
+        }
+        const chosen = this.voiceFor().browseBrain();
+        if (chosen.problem) throw new Error(chosen.problem);
+        const session = await registry.open(connector, { task: null, trigger: "person", goal: prompt });
+        try {
+          const outcome = await new ConnectorAgent(chosen.brain, session).run(prompt, {
+            signal: AbortSignal.timeout(120_000),
+            task: null,
+            log: (line) => this.log(line),
+          });
+          if (!outcome.ok) {
+            throw new Error(outcome.reason || `Connector read failed on '${connector}'.`);
+          }
+          return { answer: outcome.answer, tools: outcome.tools, connector, spec };
+        } finally {
+          await session.close().catch(() => undefined);
+        }
+      },
+      connectorWrite: async (connector, args, approvalHash) => {
+        const { registry } = this.connectorsFor();
+        const ready = registry.ready(connector);
+        if (!ready.ok) {
+          throw new Error(ready.reason ?? `Connector '${connector}' is not ready.`);
+        }
+        const chosen = this.voiceFor().browseBrain();
+        if (chosen.problem) throw new Error(chosen.problem);
+        const goal =
+          typeof args["prompt"] === "string" && args["prompt"].trim()
+            ? args["prompt"].trim()
+            : `Execute approved action on ${connector}: ${JSON.stringify(args).slice(0, 400)}`;
+        const session = await registry.open(connector, { task: null, trigger: "person", goal });
+        try {
+          const outcome = await new ConnectorAgent(chosen.brain, session).run(goal, {
+            signal: AbortSignal.timeout(120_000),
+            task: null,
+            log: (line) => this.log(line),
+          });
+          if (!outcome.ok) {
+            throw new Error(outcome.reason || `Connector write failed on '${connector}'.`);
+          }
+          return { ok: true, approvalHash, answer: outcome.answer, tools: outcome.tools };
+        } finally {
+          await session.close().catch(() => undefined);
+        }
+      },
+      browserExtract: async (url, prompt) => {
+        const chosen = this.voiceFor().browseBrain();
+        if (chosen.problem) throw new Error(chosen.problem);
+        const browser = this.browserFor();
+        const status = await browser.status();
+        if (!status.available) {
+          throw new Error(status.reason ?? "No browser is available.");
+        }
+        const surface = new ServiceSurface(browser, makeSurfaceGate(false));
+        try {
+          const goal = url ? `Open ${url} and extract: ${prompt}` : prompt;
+          const outcome = await new BrowseAgent(chosen.brain, surface).run(goal, null, {
+            signal: AbortSignal.timeout(120_000),
+            log: (line) => this.log(line),
+          });
+          if (!outcome.ok) {
+            throw new Error(outcome.reason || "Browser extraction failed.");
+          }
+          return { answer: outcome.answer, pages: outcome.pages };
+        } finally {
+          await surface.close().catch(() => undefined);
+        }
+      },
+      browserAct: async (url, action, approvalHash) => {
+        const chosen = this.voiceFor().browseBrain();
+        if (chosen.problem) throw new Error(chosen.problem);
+        const browser = this.browserFor();
+        const status = await browser.status();
+        if (!status.available) {
+          throw new Error(status.reason ?? "No browser is available.");
+        }
+        const surface = new ServiceSurface(browser, makeSurfaceGate(true));
+        try {
+          const goal =
+            typeof action["prompt"] === "string" && action["prompt"].trim()
+              ? action["prompt"].trim()
+              : `Perform approved action on ${url || "page"}: ${JSON.stringify(action).slice(0, 400)}`;
+          const outcome = await new BrowseAgent(chosen.brain, surface).run(goal, null, {
+            signal: AbortSignal.timeout(120_000),
+            log: (line) => this.log(line),
+          });
+          if (!outcome.ok) {
+            throw new Error(outcome.reason || "Browser action failed.");
+          }
+          return { ok: true, approvalHash, answer: outcome.answer, pages: outcome.pages };
+        } finally {
+          await surface.close().catch(() => undefined);
+        }
+      },
+      verifyCommand: async (program, args) => {
+        const valid = validateVerifyCommandSpec({ program, args });
+        const projects = this.store.listProjects();
+        const rawCwd = projects[0]?.cwd;
+        const cwd = rawCwd ? await this.workspaceRootFor(normalizeCwd(rawCwd)).catch(() => process.cwd()) : process.cwd();
+        return runVerifyExec(valid.program, valid.args, cwd);
+      },
+      deepResearch: async (question, resumeRunId) => {
+        if (resumeRunId) {
+          const existingRun = this.store.getResearchRun(resumeRunId);
+          if (!existingRun) {
+            throw new Error(`Unknown research run '${resumeRunId}'.`);
+          }
+          const thread = this.researchThreadFor(existingRun.sessionId);
+          if (!thread) {
+            throw new Error(`Session '${existingRun.sessionId}' for research run '${resumeRunId}' no longer exists.`);
+          }
+          const resumed = this.researchJobs.resume(existingRun, thread);
+          return { runId: resumed.runId, status: resumed.status, reportPath: resumed.reportPath };
+        }
+        let targetSession: SessionRecord | null = null;
+        for (const proj of this.store.listProjects()) {
+          const sessions = this.store.listSessionsByProject(proj.id);
+          if (sessions.length > 0) {
+            targetSession = sessions[0]!;
+            break;
+          }
+        }
+        if (!targetSession) {
+          throw new Error("No active project session available for deep_research DAG step.");
+        }
+        const thread = this.researchThreadFor(targetSession.id);
+        if (!thread) {
+          throw new Error("Unable to resolve thread for deep_research DAG step.");
+        }
+        const settings = this.store.getResearchSettings();
+        const config = resolveResearchConfig(null, settings.config);
+        const record = this.store.createResearchRun({
+          id: uuidv7(),
+          sessionId: targetSession.id,
+          commandId: `dag_${uuidv7()}`,
+          question,
+          config,
+          createdAt: nowIso(),
+        });
+        const started = this.researchJobs.start(record, thread);
+        return { runId: started.runId, status: started.status, reportPath: started.reportPath };
+      },
+    };
+  }
+
   private assistantFor(create: boolean): AssistantService | null {
     if (this.assistant) {
       return this.assistant;
@@ -2163,6 +2568,7 @@ export class AncillaServer {
         connector: this.connectorRunnerFor(),
         fallbackRead: this.fallbackReadFor(),
         fallbackWrite: this.fallbackWriteFor(),
+        dagHandlers: this.dagHandlersFor(),
         isPreAuthorized: () => {
           try {
             return this.store.getYoloSettings().enabled;
@@ -2585,6 +2991,11 @@ export class AncillaServer {
     } catch (error) {
       this.log(`the research sweep at boot failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    try {
+      this.orchestratorJobs.sweepInterruptedOnBoot();
+    } catch (error) {
+      this.log(`the orchestrator sweep at boot failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     await this.sweepTurnsAtBoot(signal);
     // Only now may the assistant open: the sweep above marked the turns the last process left running as unknown, which
     // is what its tasks are reconciled against. One that was never switched on has no file, and nothing opens.
@@ -2652,6 +3063,7 @@ export class AncillaServer {
           localPort: warmPort,
           ...(warmTunnel.remoteUrl ? { currentRemoteUrl: warmTunnel.remoteUrl } : {}),
           backendApiKeys: readMeshBackendConfig(this.options.dataDir).backendApiKeys,
+          ...(this.localRuntime ? { localRuntime: this.localRuntime } : {}),
           verifier: this.tailscaleIdentity,
         })
         .catch(() => undefined);
@@ -2789,11 +3201,15 @@ export class AncillaServer {
     const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     const tunnel = this.companionTunnel.snapshot();
     const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
-    const task = discoverTailnetFleet({
-      localPort,
-      ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
-      backendApiKeys,
-    })
+    const task = Promise.resolve(this.localRuntime ? this.localRuntime.asFleetModelServer() : null)
+      .then((localRuntimeServer) =>
+        discoverTailnetFleet({
+          localPort,
+          ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+          backendApiKeys,
+          localRuntimeServer,
+        }),
+      )
       .then((snapshot) => {
         this.fleetCache = { at: Date.now(), value: snapshot };
         return snapshot;
@@ -2952,6 +3368,7 @@ export class AncillaServer {
         this.notifySessionsChange();
       }
       if (changed) {
+        this.orchestratorCatalogCache = null;
         this.emit("ancilla", { type: "providers-changed" });
       }
       return { fleet, syncedAccounts };
@@ -3127,6 +3544,7 @@ export class AncillaServer {
     // Research jobs go first: their workers still need the hosts to take the interrupts. A server refused by the
     // folder's lock never opened them, nor the store.
     await this.researchJobs?.close();
+    await this.orchestratorJobs?.close();
     this.sse.close();
     this.mdnsAdvertiser?.close();
     this.mdnsAdvertiser = null;
@@ -3142,6 +3560,7 @@ export class AncillaServer {
       this.titleWorker ? settledWithin(this.titleWorker, this.hostWaits.startsMs) : undefined,
       stopPendingCaptures(this.pendingCaptures, { graceMs: this.hostWaits.shellsMs }),
       this.launchManager ? this.launchManager.stopAll({ graceMs: this.hostWaits.shellsMs }) : undefined,
+      this.localRuntime ? this.localRuntime.close().catch(() => undefined) : undefined,
     ]);
     this.launchManager = null;
     this.authorizationHub?.clear();
@@ -3220,7 +3639,7 @@ export class AncillaServer {
    * does not (see `SseBroadcaster`), and a research run's own sessions, which no client has any use for.
    */
   private emit(eventType: string, eventPayload: unknown): void {
-    if (this.sse.size === 0) {
+    if (this.closed || this.storeClosed) {
       return;
     }
     if (this.isResearchFrame(eventType, eventPayload)) {
@@ -3241,6 +3660,15 @@ export class AncillaServer {
       const errDetail = serializationErr instanceof Error ? serializationErr.message : String(serializationErr);
       this.log(`event stream: could not serialise a ${eventType} event: ${errDetail}`);
       return;
+    }
+    const frameBytes = Buffer.byteLength(serializedMessage);
+    if (frameBytes <= 512 * 1024) {
+      this.sseReplayMeta.push({ id: eventId, bytes: frameBytes });
+      this.sseReplayBytes += frameBytes;
+      while (this.sseReplayMeta.length > 256 || (this.sseReplayMeta.length > 1 && this.sseReplayBytes > 512 * 1024)) {
+        const old = this.sseReplayMeta.shift()!;
+        this.sseReplayBytes -= old.bytes;
+      }
     }
     this.sse.publish(serializedMessage, eventId);
   }
@@ -3275,7 +3703,7 @@ export class AncillaServer {
         this.rememberResearchMiss(targetSessionId);
         return false;
       }
-      isResearchWorker = sessionRow.origin === "research-worker";
+      isResearchWorker = sessionRow.origin === "research-worker" || sessionRow.origin === "orchestrator-worker";
     } catch {
       return false;
     }
@@ -3410,7 +3838,7 @@ export class AncillaServer {
     outgoingRes.setHeader("access-control-allow-origin", requestOrigin);
     outgoingRes.setHeader("vary", "Origin");
     outgoingRes.setHeader("access-control-allow-credentials", "true");
-    outgoingRes.setHeader("access-control-allow-headers", "authorization, content-type, range");
+    outgoingRes.setHeader("access-control-allow-headers", "authorization, content-type, range, last-event-id");
     outgoingRes.setHeader("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     return (true);
   }
@@ -3798,7 +4226,17 @@ export class AncillaServer {
       if (isCrossOrigin || isHttpsTransport) {
         cookieDirectives.push("Secure");
       }
-      res.setHeader("set-cookie", cookieDirectives.join("; "));
+      if (useHmacSession) {
+        const clearAttrs = `Path=/; HttpOnly; Max-Age=0; ${
+          isCrossOrigin ? "SameSite=None; Secure" : isHttpsTransport ? "SameSite=Lax; Secure" : "SameSite=Lax"
+        }`;
+        res.setHeader("set-cookie", [
+          cookieDirectives.join("; "),
+          `${AncillaServer.AUTH_COOKIE}=; ${clearAttrs}`,
+        ]);
+      } else {
+        res.setHeader("set-cookie", cookieDirectives.join("; "));
+      }
       this.json(res, 200, { ok: true, required: true as const, sessionCookie: useHmacSession });
       return (true);
     }
@@ -4797,6 +5235,10 @@ export class AncillaServer {
           throw new HttpError(409, "Stop the running turn before deleting this thread.");
         }
         this.live.delete(targetSessionId);
+        const deletedHostKey = this.sessionHosts.get(targetSessionId);
+        if (deletedHostKey) {
+          this.hosts.get(deletedHostKey)?.handle.forgetSession?.(targetSessionId);
+        }
         this.sessionHosts.delete(targetSessionId);
         this.sessionListeners.delete(targetSessionId);
         this.modelTrials.delete(targetSessionId);
@@ -4923,6 +5365,14 @@ export class AncillaServer {
                   sessionId: targetSessionId,
                   workspaceRoot: localWorkspace,
                 });
+                if (providerChanged) {
+                  this.store.appendSessionEvent(targetSessionId, "session/providerChanged", {
+                    sessionId: targetSessionId,
+                    providerId: targetProv,
+                    accountId: targetAcct,
+                    ...(resolvedNextModel === null ? { modelId: null } : {}),
+                  });
+                }
                 if (resolvedNextModel) {
                   this.store.appendSessionEvent(targetSessionId, "session/modelChanged", {
                     sessionId: targetSessionId,
@@ -5004,7 +5454,25 @@ export class AncillaServer {
         }
 
         if (routeAction === "compact") {
-          const compactionResult = await this.holdingHost(() => activeManager.compactSession(targetSessionId));
+          const rawResult = await this.holdingHost(() => activeManager.compactSession(targetSessionId));
+          const rec = asRecord(rawResult);
+          const outcome =
+            typeof rec?.["outcome"] === "string"
+              ? rec["outcome"]
+              : typeof rec?.["status"] === "string"
+                ? rec["status"]
+                : rec?.["ok"] === false
+                  ? "failed"
+                  : "compacted";
+          const compactionResult = rec
+            ? {
+                ...rec,
+                ok: typeof rec["ok"] === "boolean" ? rec["ok"] : outcome !== "failed",
+                outcome,
+                status: typeof rec["status"] === "string" ? rec["status"] : outcome,
+                reason: typeof rec["reason"] === "string" ? rec["reason"] : null,
+              }
+            : rawResult;
           this.json(res, 200, { result: compactionResult });
           return (true);
         }
@@ -5030,7 +5498,7 @@ export class AncillaServer {
 
         if (routeAction === "effort") {
           const chosenEffort = actionPayload["reasoningEffort"];
-          if (!isReasoningEffort(chosenEffort)) {
+          if (!isReasoningEffortOrNull(chosenEffort)) {
             const effortErr = "Unknown reasoningEffort.";
             throw new HttpError(400, effortErr);
           }
@@ -5418,6 +5886,28 @@ export class AncillaServer {
         return true;
       }
     }
+    if (isLocalRuntimePath(path)) {
+      if (this.options.cloudMode || !this.localRuntime) {
+        throw new HttpError(403, "Built-in local inference runtime is unavailable in this mode.");
+      }
+      const reply = await handleLocalRuntimeRoute(
+        this.localRuntime,
+        { method, path, query: url.searchParams, body: () => this.readBody(req) },
+        {
+          isServerAuthorized: this.isServerAuthorized(req, opts),
+          onCatalogChanged: async () => {
+            this.meshCache.invalidate();
+            this.fleetCache = null;
+            this.orchestratorCatalogCache = null;
+            await this.syncTailnetMeshProviders().catch(() => undefined);
+          },
+        },
+      );
+      if (reply) {
+        this.json(res, reply.status, reply.body);
+        return true;
+      }
+    }
     if (isMeshPath(path)) {
       if (this.options.cloudMode) {
         throw new HttpError(403, "Mesh endpoints are disabled in cloud mode.");
@@ -5438,12 +5928,18 @@ export class AncillaServer {
         ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
         ...(remotePeerOrigins.length > 0 ? { remotePeerOrigins } : {}),
         backendConfig: () => readMeshBackendConfig(this.options.dataDir),
+        ...(this.localRuntime ? { localRuntime: this.localRuntime } : {}),
         verifier: this.tailscaleIdentity,
         cache: this.meshCache,
       });
     }
     if (path === "/api/research" || path.startsWith("/api/research/") || path === "/api/research-settings") {
       if (await this.routeResearch(method, path, url, req, res)) {
+        return true;
+      }
+    }
+    if (path === "/api/orchestrator" || path.startsWith("/api/orchestrator/")) {
+      if (await this.routeOrchestrator(method, path, url, req, res)) {
         return true;
       }
     }
@@ -5563,6 +6059,7 @@ export class AncillaServer {
       const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
       const tunnel = this.companionTunnel.snapshot();
       const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
+      const localRuntimeServer = this.localRuntime ? await this.localRuntime.asFleetModelServer() : null;
       this.json(
         res,
         200,
@@ -5570,6 +6067,7 @@ export class AncillaServer {
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
           backendApiKeys,
+          localRuntimeServer,
         }),
       );
       return true;
@@ -5949,7 +6447,7 @@ export class AncillaServer {
       }
 
       const effortSetting = turnRequestBody["reasoningEffort"];
-      if (effortSetting !== undefined && effortSetting !== null && !isReasoningEffort(effortSetting)) {
+      if (effortSetting !== undefined && !isReasoningEffortOrNull(effortSetting)) {
         const unknownEffortErr = "Unknown reasoningEffort.";
         throw new HttpError(400, unknownEffortErr);
       }
@@ -5957,7 +6455,7 @@ export class AncillaServer {
       const hostSessionHandle = await this.hostForSession(targetSessionId);
       const sessionManagerInstance = hostSessionHandle.manager;
 
-      if (typeof effortSetting === "string") {
+      if (effortSetting !== undefined) {
         await this.applyEffort(sessionManagerInstance, targetSessionId, effortSetting);
       }
 
@@ -5989,7 +6487,7 @@ export class AncillaServer {
       const turnOptions = {
         displayText: str(turnRequestBody["displayText"]) ?? (turnMemoryData?.prefix ? messageText : undefined),
         ifBusy: typeof busyPolicy === "string" ? busyPolicy : undefined,
-        reasoningEffort: typeof effortSetting === "string" ? effortSetting : undefined,
+        reasoningEffort: effortSetting !== undefined ? effortSetting : undefined,
         images: attachmentPayload.images,
       };
       let turnAck: Awaited<ReturnType<SessionManager["sendTurn"]>>;
@@ -6352,9 +6850,14 @@ export class AncillaServer {
     const parsedCursor = rawCursor !== undefined && /^\d+$/.test(rawCursor.trim()) ? Number.parseInt(rawCursor.trim(), 10) : undefined;
     const auth = req ? this.authenticateBearer(req) : null;
     const deviceId = auth?.kind === "device" ? auth.deviceId : null;
+    const replayGap =
+      parsedCursor !== undefined &&
+      (parsedCursor > this.nextSseEventId ||
+        (parsedCursor > 0 &&
+          (this.sseReplayMeta.length === 0 || parsedCursor + 1 < this.sseReplayMeta[0]!.id)));
     this.sse.add(
       outgoingRes,
-      `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION })}\n\n`,
+      `event: ancilla\ndata: ${JSON.stringify({ type: "hello", version: ANCILLA_VERSION, instanceId: this.instanceId, replayGap })}\n\n`,
       parsedCursor,
       deviceId,
     );
@@ -6386,10 +6889,20 @@ export class AncillaServer {
         const useHmacSession = this.options.hmacSessionCookies === true;
         const cookieName = useHmacSession ? AncillaServer.AUTH_SESSION_COOKIE : AncillaServer.AUTH_COOKIE;
         const cookieValue = useHmacSession ? this.issueSessionCookie(604800) : activeToken;
-        outgoingRes.setHeader(
-          "set-cookie",
-          `${cookieName}=${encodeURIComponent(cookieValue)}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax`,
-        );
+        const isHttpsTransport =
+          headerText(incomingReq, "x-forwarded-proto")?.toLowerCase().split(",")[0]?.trim() === "https";
+        const secureAttr = isHttpsTransport ? "; Secure" : "";
+        if (useHmacSession) {
+          outgoingRes.setHeader("set-cookie", [
+            `${cookieName}=${encodeURIComponent(cookieValue)}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax${secureAttr}`,
+            `${AncillaServer.AUTH_COOKIE}=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax${secureAttr}`,
+          ]);
+        } else {
+          outgoingRes.setHeader(
+            "set-cookie",
+            `${cookieName}=${encodeURIComponent(cookieValue)}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax${secureAttr}`,
+          );
+        }
       }
       outgoingRes.writeHead(200, {
         "content-type": MIME[extname(actualFilePath)] ?? "application/octet-stream",
@@ -6512,7 +7025,7 @@ export class AncillaServer {
    * `running`, which a stale one does for good.
    */
   private hasLiveResearch(sessionId: string): boolean {
-    return this.researchJobs.hasLiveRun(sessionId);
+    return this.researchJobs.hasLiveRun(sessionId) || this.orchestratorJobs.hasLiveRun(sessionId);
   }
 
   /**
@@ -6524,6 +7037,7 @@ export class AncillaServer {
     return (
       [...this.live.keys()].some((sessionId) => this.isBusy(sessionId)) ||
       this.store.listRunningResearchRuns().some((run) => this.researchJobs.isActive(run.id)) ||
+      this.orchestratorJobs.counts().live > 0 ||
       this.starting.size > 0 ||
       this.hostWork > 0
     );
@@ -7001,6 +7515,11 @@ export class AncillaServer {
       const oldHostKey = this.sessionHosts.get(sess.id);
       if (oldHostKey) {
         detachedHostKeys.add(oldHostKey);
+        this.hosts.get(oldHostKey)?.handle.forgetSession?.(sess.id);
+      } else {
+        for (const host of this.hosts.values()) {
+          host.handle.forgetSession?.(sess.id);
+        }
       }
       this.sessionHosts.delete(sess.id);
       this.effortApplied.delete(sess.id);
@@ -8241,6 +8760,7 @@ export class AncillaServer {
       attachments: this.store.listAttachments(sessionId).map((item) => this.attachmentView(item)),
       shellRuns: this.store.listShellRuns(sessionId),
       researchRuns: this.researchViews(sessionId),
+      orchestratorRuns: this.orchestratorViews(sessionId),
       pending: { approvals: activeApprovals, userInputs: activeUserInputs },
       pendingComplete: pendingRequests !== null && isStatusIdentified && !hasBeenSuperseded,
       historyUnavailable: isProjectionMissing || (noneReasonString !== null && eventLog.length === 0) || isHistoryUnavailable,
@@ -8754,6 +9274,9 @@ export class AncillaServer {
       accountId: thread.accountId,
     });
     this.store.updateSession(started.sessionId, { archived: true });
+    if (title === "Research control") {
+      this.researchControlSessions.add(started.sessionId);
+    }
     this.rememberResearchOrigin(started.sessionId, true);
     this.sessionHosts.set(started.sessionId, host.key);
     this.liveFor(started.sessionId);
@@ -8785,7 +9308,8 @@ export class AncillaServer {
    * are decided by the runner and never wait on the user, and its messages never earn a title.
    */
   private isResearchSession(sessionId: string): boolean {
-    return this.store.getSession(sessionId)?.origin === "research-worker";
+    const origin = this.store.getSession(sessionId)?.origin;
+    return origin === "research-worker" || origin === "orchestrator-worker";
   }
 
   /** The thread a run belongs to, as the adapters need it. */
@@ -8872,6 +9396,9 @@ export class AncillaServer {
       const thread = this.researchThreadFor(sessionId);
       if (!thread) {
         throw new HttpError(404, "Unknown session.");
+      }
+      if (this.orchestratorJobs.hasLiveRun(sessionId)) {
+        throw new HttpError(409, "This thread already has an orchestration run in progress.");
       }
       for (const run of this.store.listResearchRuns(sessionId)) {
         if (run.status !== "queued" && run.status !== "running") {
@@ -9019,6 +9546,460 @@ export class AncillaServer {
       await serveExportFile(req, res, abs, format, `${questionSlug(run.question)}.${format}`);
       return true;
     }
+    return false;
+  }
+
+  private orchestratorViews(sessionId: string): OrchestratorRunView[] {
+    return this.store.listOrchestratorRuns(sessionId).map((run) => this.orchestratorJobs.view(run));
+  }
+
+  private async getOrchestratorCatalog(refresh = false): Promise<OrchestratorCatalogSnapshot> {
+    const now = Date.now();
+    if (!refresh && this.orchestratorCatalogCache && now - this.orchestratorCatalogCache.at < 20_000) {
+      return this.orchestratorCatalogCache.snapshot;
+    }
+    const snapshot = await buildOrchestratorCatalog(
+      {
+        listProviders: async (force) => {
+          const view = await this.listProvidersView(force);
+          const providers = Array.isArray(view["providers"]) ? (view["providers"] as ProviderSummaryEntry[]) : [];
+          return { providers };
+        },
+        resolveModelsForScope: (providerId, accountId, force) =>
+          this.resolveLiveModelCatalog(providerId, accountId, force),
+        localRuntime: this.localRuntime,
+      },
+      { refresh },
+    );
+    this.orchestratorCatalogCache = { snapshot, at: Date.now() };
+    return snapshot;
+  }
+
+  private async buildOrchestratorWorkspaceSnapshot(cwd: string): Promise<string | null> {
+    if (!cwd || !cwd.trim()) return null;
+    try {
+      const localRoot = await this.localRootFor(cwd);
+      const parts: string[] = [`Workspace path: ${cwd}`];
+      try {
+        const listing = await listFolder(localRoot, localRoot, ".");
+        const entries = listing.entries.slice(0, 36).map((e) => (e.kind === "dir" ? `${e.path}/` : e.path));
+        if (entries.length > 0) {
+          parts.push(`Top-level entries: ${entries.join(", ")}${listing.entries.length > 36 ? ", ..." : ""}`);
+        }
+      } catch {
+        // Ignore unreadable folder
+      }
+      for (const manifest of ["package.json", "pyproject.toml", "Cargo.toml"]) {
+        try {
+          const file = await readProjectFile(localRoot, localRoot, manifest);
+          if (file.content) {
+            parts.push(`${manifest}:\n${file.content.slice(0, 500)}`);
+            break;
+          }
+        } catch {
+          // Ignore absent manifest
+        }
+      }
+      return parts.join("\n").slice(0, 1800);
+    } catch {
+      return null;
+    }
+  }
+
+  private async buildOrchestratorThreadContext(sessionId: string): Promise<OrchestratorThreadContext | null> {
+    const found = this.store.findSession(sessionId);
+    if (!found) return null;
+    const isGeneral = Boolean(found.session.generalWorkspace) || !found.cwd;
+    const hasWorkspace = !isGeneral && Boolean(found.cwd);
+    const workspaceSnapshot = hasWorkspace ? await this.buildOrchestratorWorkspaceSnapshot(found.cwd) : null;
+
+    const contextParts: string[] = [];
+
+    // Include recent conversation turns from the thread so follow-up orchestrations have conversational continuity.
+    try {
+      const events = this.store.listSessionEvents(sessionId);
+      const chatTurns: string[] = [];
+      for (const ev of events) {
+        if (ev.method !== "item/completed") continue;
+        const item = asRecord(ev.params["item"]);
+        if (!item) continue;
+        const kind = item["kind"];
+        if (kind === "userMessage" || kind === "agentMessage") {
+          const text = typeof item["text"] === "string" ? item["text"].trim() : "";
+          if (!text) continue;
+          const speaker = kind === "userMessage" ? "User" : "Assistant";
+          chatTurns.push(`${speaker}: ${text.slice(0, 420)}`);
+        }
+      }
+      if (chatTurns.length > 0) {
+        contextParts.push(`Recent thread messages:\n${chatTurns.slice(-6).join("\n")}`);
+      }
+    } catch {
+      // Ignore malformed session event logs
+    }
+
+    const priorRuns = this.store.listOrchestratorRuns(sessionId);
+    const lastCompleted = [...priorRuns].reverse().find((r) => r.synthesis && r.synthesis.trim());
+    if (lastCompleted) {
+      contextParts.push(
+        `Prior orchestration mission: "${lastCompleted.prompt.slice(0, 200)}"\nPrior synthesis excerpt:\n${lastCompleted.synthesis!.slice(0, 1200)}`,
+      );
+    }
+    const threadContext = contextParts.length > 0 ? contextParts.join("\n\n").slice(0, 2600) : null;
+
+    return {
+      sessionId,
+      cwd: found.cwd,
+      hasWorkspace,
+      workspaceSnapshot,
+      threadContext,
+    };
+  }
+
+  private async startOrchestratorSession(
+    thread: OrchestratorThreadContext,
+    spec: {
+      providerId: ProviderId;
+      accountId: string | null;
+      modelId: string;
+      title: string;
+      control: boolean;
+      giveUp?: AbortSignal;
+    },
+  ): Promise<TurnSession> {
+    if (this.closed) {
+      throw new Error("Ancilla is shutting down.");
+    }
+    const providerId = this.normalizeProviderId(spec.providerId);
+    const hostPosture: HostPosture = providerId === "muse" && spec.control ? "voice" : "coding";
+    const key = this.hostKey(thread.cwd, spec.accountId, providerId, hostPosture);
+    await this.waitForStartSlot(key, spec.giveUp);
+    if (this.closed) {
+      throw new Error("Ancilla is shutting down.");
+    }
+    if (spec.giveUp?.aborted) {
+      throw new Error("Orchestrator stopped waiting for session start.");
+    }
+    let abandoned = false;
+    const onGiveUp = (): void => {
+      if (!abandoned && spec.giveUp && gaveUpOnTimeout(spec.giveUp)) {
+        abandoned = true;
+        this.abandonedStarts.set(key, (this.abandonedStarts.get(key) ?? 0) + 1);
+      }
+    };
+    spec.giveUp?.addEventListener("abort", onGiveUp, { once: true });
+    let host: ManagedHost;
+    let started: { sessionId: string; raw?: unknown };
+    try {
+      host = await this.hostFor(thread.cwd, spec.accountId, providerId, hostPosture);
+      if (this.closed) {
+        throw new Error("Ancilla is shutting down.");
+      }
+      if (spec.giveUp?.aborted) {
+        throw new Error("Orchestrator stopped waiting for session start.");
+      }
+      const workspaceRoot =
+        providerId === "muse"
+          ? this.hostPathFor(thread.cwd)
+          : providerId === "api"
+            ? await this.localRootFor(thread.cwd)
+            : this.cliHostPathFor(thread.cwd, providerId);
+      started = await host.manager.startSession({
+        workspaceRoot,
+        ...(spec.modelId ? { modelId: spec.modelId } : {}),
+      });
+    } finally {
+      spec.giveUp?.removeEventListener("abort", onGiveUp);
+      if (abandoned) {
+        const left = (this.abandonedStarts.get(key) ?? 1) - 1;
+        if (left > 0) {
+          this.abandonedStarts.set(key, left);
+        } else {
+          this.abandonedStarts.delete(key);
+        }
+        this.wakeStartWaiters();
+      }
+    }
+    if (this.closed) {
+      throw new Error("Ancilla is shutting down.");
+    }
+    const parent = this.store.getSession(thread.sessionId);
+    const projectId = parent?.projectId ?? this.store.upsertProject(thread.cwd).id;
+    const raw = asRecord(asRecord(started.raw)?.["session"]);
+    this.store.recordSession({
+      id: started.sessionId,
+      projectId,
+      generalWorkspace: parent?.generalWorkspace,
+      title: spec.title,
+      titleSource: "auto",
+      origin: "orchestrator-worker",
+      modelId: raw ? str(raw["modelId"]) : spec.modelId,
+      chosenModelId: spec.modelId,
+      createdAt: normalizeIso(raw?.["createdAt"]),
+      sandboxDisabled: providerId === "muse" ? host.target.args.includes("--disable-sandbox") : null,
+      providerId,
+      accountId: spec.accountId,
+      ...(hostPosture === "voice" ? { hostPosture: "voice" as const } : {}),
+    });
+    this.store.updateSession(started.sessionId, { archived: true });
+    if (spec.control) {
+      this.orchestratorControlSessions.add(started.sessionId);
+    }
+    this.rememberResearchOrigin(started.sessionId, true);
+    this.sessionHosts.set(started.sessionId, host.key);
+    this.liveFor(started.sessionId);
+    return { sessionId: started.sessionId, manager: host.manager };
+  }
+
+  private async writeOrchestratorSynthesis(
+    thread: OrchestratorThreadContext,
+    record: OrchestratorRunRecord,
+    synthesis: string,
+  ): Promise<string | null> {
+    if (!thread.hasWorkspace || !thread.cwd) return null;
+    const dirSegments = [".ancilla", "orchestrator", record.id];
+    const directory = await ownedProjectDir(await this.workspaceRootFor(thread.cwd), dirSegments);
+    await assertWritableFile(directory, "synthesis.md");
+    await writeFile(join(directory, "synthesis.md"), synthesis, "utf8");
+    return [...dirSegments, "synthesis.md"].join("/");
+  }
+
+  private parseOrchestratorSelection(raw: unknown, fieldName: string): OrchestratorAgentSelection {
+    const rec = asRecord(raw);
+    if (!rec) {
+      throw new HttpError(400, `${fieldName} must be an object.`);
+    }
+    const providerRaw = str(rec["providerId"]);
+    if (!providerRaw || !isProviderId(providerRaw)) {
+      throw new HttpError(400, `${fieldName}.providerId must be a valid providerId.`);
+    }
+    const modelId = str(rec["modelId"])?.trim();
+    if (!modelId || modelId.length > 240) {
+      throw new HttpError(400, `${fieldName}.modelId is required.`);
+    }
+    const accountId = rec["accountId"] === null || rec["accountId"] === undefined ? null : str(rec["accountId"]);
+    const role = typeof rec["role"] === "string" && rec["role"].trim() ? rec["role"].trim().slice(0, 120) : null;
+    const rawMode = rec["executionMode"];
+    const executionMode =
+      rawMode === "workspace-write" || rawMode === "read-only" || rawMode === "pure-inference" || rawMode === "visual"
+        ? rawMode
+        : null;
+    const rawEffort = rec["reasoningEffort"];
+    const reasoningEffort = isReasoningEffort(rawEffort) ? rawEffort : null;
+    const agentKey = typeof rec["agentKey"] === "string" && rec["agentKey"].trim() ? rec["agentKey"].trim().slice(0, 40) : undefined;
+    return {
+      ...(agentKey ? { agentKey } : {}),
+      providerId: providerRaw,
+      accountId,
+      modelId,
+      role,
+      executionMode,
+      reasoningEffort,
+    };
+  }
+
+  private async routeOrchestrator(
+    method: string,
+    path: string,
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<boolean> {
+    if (method === "GET" && path === "/api/orchestrator/models") {
+      const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+      const catalog = await this.getOrchestratorCatalog(refresh);
+      this.json(res, 200, catalog);
+      return true;
+    }
+
+    if (method === "POST" && path === "/api/orchestrator/blueprint") {
+      const body = await this.readBody(req);
+      const orchestrator = this.parseOrchestratorSelection(body["orchestrator"], "orchestrator");
+      const rawExecutors = Array.isArray(body["executors"]) ? body["executors"] : [];
+      const executors = rawExecutors
+        .slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors)
+        .map((item, idx) => this.parseOrchestratorSelection(item, `executors[${idx}]`));
+      const catalog = await this.getOrchestratorCatalog(false);
+      const hasWorkspace = body["hasWorkspace"] !== false;
+      const normalized = normalizeOrchestratorConfig(
+        {
+          orchestrator,
+          executors,
+          strategy: body["strategy"] as OrchestratorConfig["strategy"],
+          verificationPolicy: body["verificationPolicy"] as OrchestratorConfig["verificationPolicy"],
+          workspaceAccess: body["workspaceAccess"] as OrchestratorConfig["workspaceAccess"],
+          maxWaves: typeof body["maxWaves"] === "number" ? body["maxWaves"] : undefined,
+          maxParallel: typeof body["maxParallel"] === "number" ? body["maxParallel"] : undefined,
+        },
+        hasWorkspace,
+      );
+      const blueprint = compileTeamBlueprint({
+        orchestrator: normalized.orchestrator,
+        executors: normalized.executors,
+        catalog: catalog.models,
+        hardware: catalog.hardware,
+        strategy: normalized.strategy,
+        workspaceAccess: normalized.workspaceAccess,
+      });
+      this.json(res, 200, { blueprint, config: normalized });
+      return true;
+    }
+
+    if (method === "GET" && path === "/api/orchestrator/runs") {
+      const sessionId = url.searchParams.get("sessionId");
+      if (!sessionId) {
+        throw new HttpError(400, "sessionId is required.");
+      }
+      this.json(res, 200, { runs: this.orchestratorViews(sessionId) });
+      return true;
+    }
+
+    if (method === "POST" && path === "/api/orchestrator/runs") {
+      const body = await this.readBody(req);
+      const commandId = str(body["commandId"])?.trim();
+      const sessionId = str(body["sessionId"])?.trim();
+      const prompt = str(body["prompt"])?.trim();
+      if (!commandId) throw new HttpError(400, "commandId is required.");
+      if (!sessionId) throw new HttpError(400, "sessionId is required.");
+
+      const existing = this.store.getOrchestratorRunByCommand(commandId);
+      if (existing) {
+        if (existing.sessionId !== sessionId) {
+          throw new HttpError(409, `commandId ${commandId} already belongs to another thread.`);
+        }
+        this.json(res, 200, { run: this.orchestratorJobs.view(existing) });
+        return true;
+      }
+
+      if (!prompt) throw new HttpError(400, "prompt is required.");
+      if (prompt.length > DEFAULT_ORCHESTRATOR_LIMITS.maxPromptChars) {
+        throw new HttpError(400, `Prompt exceeds maximum length of ${DEFAULT_ORCHESTRATOR_LIMITS.maxPromptChars} characters.`);
+      }
+
+      const rawConfig = asRecord(body["config"]) ?? body;
+      const orchestrator = this.parseOrchestratorSelection(rawConfig["orchestrator"], "orchestrator");
+      const rawExecutors = Array.isArray(rawConfig["executors"]) ? rawConfig["executors"] : [];
+      if (rawExecutors.length === 0) {
+        throw new HttpError(400, "At least one executor model must be selected.");
+      }
+      const executors = rawExecutors
+        .slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors)
+        .map((item, idx) => this.parseOrchestratorSelection(item, `executors[${idx}]`));
+
+      const thread = await this.buildOrchestratorThreadContext(sessionId);
+      if (!thread) {
+        throw new HttpError(404, "Unknown session.");
+      }
+
+      if (this.researchJobs.hasLiveRun(sessionId)) {
+        throw new HttpError(409, "This thread already has a Deep Research run in progress.");
+      }
+      for (const prior of this.store.listOrchestratorRuns(sessionId)) {
+        if (prior.status !== "queued" && prior.status !== "running") continue;
+        if (this.orchestratorJobs.isActive(prior.id)) {
+          throw new HttpError(409, "This thread already has an orchestration run in progress.");
+        }
+        this.orchestratorJobs.markInterrupted(prior, "Previous orchestration run was found without an active job.");
+      }
+
+      const catalog = await this.getOrchestratorCatalog(false);
+      const config = normalizeOrchestratorConfig(
+        {
+          orchestrator,
+          executors,
+          strategy: rawConfig["strategy"] as OrchestratorConfig["strategy"],
+          verificationPolicy: rawConfig["verificationPolicy"] as OrchestratorConfig["verificationPolicy"],
+          workspaceAccess: rawConfig["workspaceAccess"] as OrchestratorConfig["workspaceAccess"],
+          maxWaves: typeof rawConfig["maxWaves"] === "number" ? rawConfig["maxWaves"] : undefined,
+          maxParallel: typeof rawConfig["maxParallel"] === "number" ? rawConfig["maxParallel"] : undefined,
+          executorTimeoutMs: typeof rawConfig["executorTimeoutMs"] === "number" ? rawConfig["executorTimeoutMs"] : undefined,
+          orchestratorTimeoutMs: typeof rawConfig["orchestratorTimeoutMs"] === "number" ? rawConfig["orchestratorTimeoutMs"] : undefined,
+        },
+        thread.hasWorkspace,
+      );
+
+      const blueprint = compileTeamBlueprint({
+        orchestrator: config.orchestrator,
+        executors: config.executors,
+        catalog: catalog.models,
+        hardware: catalog.hardware,
+        strategy: config.strategy,
+        workspaceAccess: config.workspaceAccess,
+      });
+
+      if (!blueprint.orchestrator.profile.canOrchestrate) {
+        throw new HttpError(400, blueprint.orchestrator.profile.orchestratorWarning ?? "Selected lead model cannot orchestrate text waves.");
+      }
+
+      const runId = uuidv7();
+      const createdAt = nowIso();
+      const initialView: OrchestratorRunView = {
+        runId,
+        sessionId,
+        status: "queued",
+        phase: "initializing",
+        prompt,
+        wave: 0,
+        maxWaves: config.maxWaves,
+        blueprint,
+        config,
+        waves: [],
+        blackboard: [],
+        synergiesTriggered: [],
+        synthesis: null,
+        synthesisPath: null,
+        failure: null,
+        usage: { ...ZERO_USAGE },
+        createdAt,
+        startedAt: null,
+        endedAt: null,
+      };
+
+      const record = this.store.createOrchestratorRun({
+        id: runId,
+        sessionId,
+        commandId,
+        prompt,
+        config,
+        blueprint,
+        state: initialView,
+        createdAt,
+      });
+      this.store.updateSession(sessionId, { activityAt: createdAt });
+      const run = this.orchestratorJobs.start(record, thread);
+      this.json(res, 200, { run });
+      return true;
+    }
+
+    const runMatch = path.match(/^\/api\/orchestrator\/runs\/([^/]+)(?:\/(stop))?$/);
+    if (!runMatch) return false;
+
+    const runId = this.segment(runMatch[1] as string);
+    const action = runMatch[2];
+    const record = this.store.getOrchestratorRun(runId);
+    if (!record) {
+      throw new HttpError(404, "Unknown orchestration run.");
+    }
+
+    if (method === "GET" && !action) {
+      this.json(res, 200, { run: this.orchestratorJobs.view(record) });
+      return true;
+    }
+
+    if (method === "POST" && action === "stop") {
+      const body = await this.readBody(req);
+      const writeSynthesis = body["writeSynthesis"] !== false;
+      if (!this.orchestratorJobs.stop(runId, writeSynthesis) && !this.orchestratorJobs.isActive(runId)) {
+        const stale = this.store.getOrchestratorRun(runId);
+        if (stale && (stale.status === "queued" || stale.status === "running")) {
+          this.orchestratorJobs.markInterrupted(stale, "Orchestration run was stopped while recorded without an active job.");
+        }
+      }
+      const updated = this.store.getOrchestratorRun(runId) ?? record;
+      this.json(res, 200, { run: this.orchestratorJobs.view(updated) });
+      return true;
+    }
+
     return false;
   }
 
@@ -10073,7 +11054,7 @@ export class AncillaServer {
 
       case "session/reasoningEffortChanged": {
         const updatedEffort = payload["reasoningEffort"];
-        if (isReasoningEffort(updatedEffort)) {
+        if (isReasoningEffortOrNull(updatedEffort)) {
           this.effortApplied.set(sessionIdentifier, updatedEffort);
         }
         break;
@@ -10604,7 +11585,7 @@ export class AncillaServer {
   private async applyEffort(
     sessionMgr: SessionManager,
     targetSessionId: string,
-    targetEffort: ReasoningEffort,
+    targetEffort: ReasoningEffort | null,
   ): Promise<void> {
     if (this.effortApplied.get(targetSessionId) === targetEffort) {
       return;
@@ -11368,20 +12349,34 @@ export class AncillaServer {
     for (const seed of descriptor.fallbackModels) {
       seen.add(seed.modelId);
       const active = seed.modelId === defaultId;
+      const knownMeta = extractKnownModelMeta(seed.modelId);
+      const rawEfforts = seed.supportedReasoningEfforts ?? knownMeta?.supportedReasoningEfforts;
+      const supportedEfforts = rawEfforts ? [...rawEfforts] : [];
+      const contextWindowTokens = seed.contextWindowTokens ?? knownMeta?.contextLength ?? null;
+      const defaultReasoningEffort =
+        seed.defaultReasoningEffort !== undefined
+          ? seed.defaultReasoningEffort
+          : (knownMeta?.defaultReasoningEffort ?? null);
+      const supportsTools = seed.supportsTools !== undefined ? seed.supportsTools : knownMeta?.supportsTools;
+      const isConversational = seed.isConversational !== undefined ? seed.isConversational : knownMeta?.isConversational;
+      const modelFamily = seed.modelFamily !== undefined ? seed.modelFamily : knownMeta?.modelFamily;
       models.push({
         modelId: seed.modelId,
         displayLabel: seed.displayLabel,
-        description: seed.description ?? null,
+        description: seed.description ?? knownMeta?.description ?? null,
         providerId,
         profileId: accountId,
         isActive: active,
         isDefault: active,
-        contextLimit: seed.contextWindowTokens ?? null,
-        contextWindowTokens: seed.contextWindowTokens ?? null,
-        variants: seed.supportedReasoningEfforts ? [...seed.supportedReasoningEfforts] : null,
-        reasoningEffortVariants: seed.supportedReasoningEfforts ? [...seed.supportedReasoningEfforts] : null,
-        supportedReasoningEfforts: seed.supportedReasoningEfforts ? [...seed.supportedReasoningEfforts] : [],
-        defaultReasoningEffort: seed.defaultReasoningEffort ?? null,
+        contextLimit: contextWindowTokens,
+        contextWindowTokens,
+        variants: rawEfforts ? [...rawEfforts] : null,
+        reasoningEffortVariants: rawEfforts ? [...rawEfforts] : null,
+        supportedReasoningEfforts: supportedEfforts,
+        defaultReasoningEffort,
+        ...(supportsTools !== undefined ? { supportsTools } : {}),
+        ...(isConversational !== undefined ? { isConversational } : {}),
+        ...(modelFamily !== undefined ? { modelFamily } : {}),
       });
     }
     if (account) {
@@ -11389,19 +12384,27 @@ export class AncillaServer {
         if (seen.has(customId)) continue;
         seen.add(customId);
         const active = customId === defaultId;
+        const knownMeta = extractKnownModelMeta(customId);
+        const rawEfforts = knownMeta?.supportedReasoningEfforts;
+        const supportedEfforts = rawEfforts ? [...rawEfforts] : [];
+        const contextWindowTokens = knownMeta?.contextLength ?? null;
         models.push({
           modelId: customId,
-          displayLabel: customId,
-          description: null,
+          displayLabel: knownMeta?.displayName ?? customId,
+          description: knownMeta?.description ?? null,
           providerId,
           profileId: accountId,
           isActive: active,
           isDefault: active,
-          contextLimit: null,
-          contextWindowTokens: null,
-          reasoningEffortVariants: null,
-          supportedReasoningEfforts: [],
-          defaultReasoningEffort: null,
+          contextLimit: contextWindowTokens,
+          contextWindowTokens,
+          variants: rawEfforts ? [...rawEfforts] : null,
+          reasoningEffortVariants: rawEfforts ? [...rawEfforts] : null,
+          supportedReasoningEfforts: supportedEfforts,
+          defaultReasoningEffort: knownMeta?.defaultReasoningEffort ?? null,
+          ...(knownMeta?.supportsTools !== undefined ? { supportsTools: knownMeta.supportsTools } : {}),
+          ...(knownMeta?.isConversational !== undefined ? { isConversational: knownMeta.isConversational } : {}),
+          ...(knownMeta?.modelFamily !== undefined ? { modelFamily: knownMeta.modelFamily } : {}),
         });
       }
     }
@@ -11470,6 +12473,7 @@ export class AncillaServer {
           defaultModelId: account.defaultModelId,
           customModels: account.customModels,
           journal: this.store.sessionJournal(),
+          isControlSession: (id) => this.researchControlSessions.has(id) || this.orchestratorControlSessions.has(id),
           projectForSession: id => this.assistantScope(id).project ?? "",
           workingMemoryCompactor: (sess, prefix, project) =>
             this.assistantFor(false)?.workingMemory.compactChatHistory({
@@ -11920,14 +12924,29 @@ export class AncillaServer {
     const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
     const local = isLocalOrTailscaleUrl(baseUrl);
     if (!apiKey && !local) return null;
-    const model = modelOverride ?? session.modelId ?? account.defaultModelId ?? "gpt-5.3-codex";
     const kind = account.apiKind ?? "openai";
+    const resident = local ? this.resolveActiveResidentLocalModel() : null;
+    const model =
+      (local && resident?.modelId) ||
+      modelOverride ||
+      session.modelId ||
+      account.defaultModelId ||
+      "gpt-5.3-codex";
+    // Skip LLM auto-titling for non-conversational specialist models (e.g. CellGemma gene-expression models).
+    if (
+      extractKnownModelMeta(model)?.isConversational === false ||
+      this.localRuntime?.resolveCatalogModel(model)?.isConversational === false
+    ) {
+      return null;
+    }
+    const effectiveBase = local && resident?.baseUrl ? resident.baseUrl : baseUrl;
+    const effectiveKey = local && resident ? resident.apiKey : apiKey;
     const brain =
       kind === "anthropic"
-        ? new AnthropicProvider({ baseUrl, model, apiKey, local, defaultMaxTokens: 128 })
+        ? new AnthropicProvider({ baseUrl: effectiveBase, model, apiKey: effectiveKey, local, enableThinking: false, defaultMaxTokens: 128 })
         : kind === "google"
-          ? new GoogleGenAiProvider({ baseUrl, model, apiKey, local })
-          : new OpenAiCompatibleProvider({ baseUrl, model, apiKey, local });
+          ? new GoogleGenAiProvider({ baseUrl: effectiveBase, model, apiKey: effectiveKey, local, enableThinking: false })
+          : new OpenAiCompatibleProvider({ baseUrl: effectiveBase, model, apiKey: effectiveKey, local, enableThinking: false });
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 12_000);
     timeout.unref?.();
@@ -11939,6 +12958,7 @@ export class AncillaServer {
           { role: "user", content: buildThreadTitlePrompt(firstText) },
         ],
         tools: [],
+        enableThinking: false,
         maxTokens: 128,
         signal: abort.signal,
       })) {

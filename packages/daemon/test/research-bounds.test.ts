@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { RunContext } from "../src/research/context.js";
 import { runSupervisorLoop } from "../src/research/supervisor.js";
 import {
+  DEFAULT_RESEARCH_CONFIG,
   ROUNDS_BLOCK_CHAR_BUDGET,
   ROUNDS_RECENT_IN_FULL,
   ROUND_FULL_CHAR_CAP,
@@ -285,5 +286,9 @@ describe("the Previous Rounds block and surrogate pairs", () => {
       assert.ok(block.length <= budget, `budget ${budget}: block is ${block.length} chars`);
       assert.ok(!LONE_SURROGATE.test(block), `budget ${budget}: a half pair was left at the cut`);
     }
+  });
+
+  it("defaults maxParallel to 2 in DEFAULT_RESEARCH_CONFIG", () => {
+    assert.equal(DEFAULT_RESEARCH_CONFIG.maxParallel, 2);
   });
 });

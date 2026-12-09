@@ -1,0 +1,458 @@
+import type {
+  OrchestratorAgentSelection,
+  OrchestratorCatalogEntry,
+  OrchestratorCatalogSnapshot,
+  OrchestratorExecutorMode,
+  OrchestratorRunPhase,
+  OrchestratorRunStatus,
+  OrchestratorRunView,
+  OrchestratorStrategy,
+  OrchestratorVerificationPolicy,
+  OrchestratorWorkspaceAccess,
+  ProviderId,
+} from "../types.js";
+
+export interface OrchestratorDraftState {
+  readonly orchestrator: OrchestratorAgentSelection | null;
+  readonly executors: OrchestratorAgentSelection[];
+  readonly strategy: OrchestratorStrategy;
+  readonly verificationPolicy: OrchestratorVerificationPolicy;
+  readonly workspaceAccess: OrchestratorWorkspaceAccess;
+  readonly maxWaves: number;
+  readonly maxParallel: number;
+}
+
+export const ORCHESTRATOR_DRAFT_STORAGE_KEY = "ancilla:orchestrator-draft:v1";
+
+export function defaultOrchestratorDraft(): OrchestratorDraftState {
+  return {
+    orchestrator: null,
+    executors: [],
+    strategy: "adaptive",
+    verificationPolicy: "auto",
+    workspaceAccess: "workspace-write",
+    maxWaves: 4,
+    maxParallel: 4,
+  };
+}
+
+export function selectionRefKey(sel: Pick<OrchestratorAgentSelection, "providerId" | "accountId" | "modelId">): string {
+  return `${sel.providerId}::${sel.accountId ?? ""}::${sel.modelId}`;
+}
+
+export function orchestratorLive(run: Pick<OrchestratorRunView, "status">): boolean {
+  return run.status === "queued" || run.status === "running";
+}
+
+export function orchestratorEnded(run: Pick<OrchestratorRunView, "status">): boolean {
+  return !orchestratorLive(run);
+}
+
+export const ORCHESTRATOR_STATUS_LABEL: Readonly<Record<OrchestratorRunStatus, string>> = {
+  queued: "Queued",
+  running: "Orchestrating",
+  completed: "Synthesized",
+  partial: "Partial synthesis",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Interrupted",
+};
+
+export const ORCHESTRATOR_PHASE_LABEL: Readonly<Record<OrchestratorRunPhase, string>> = {
+  initializing: "Compiling team blueprint",
+  planning: "Lead planning next wave",
+  executing: "Executors running wave",
+  verifying: "Cross-model verification",
+  synthesizing: "Lead synthesizing emergent answer",
+  done: "Complete",
+};
+
+export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
+  value: OrchestratorStrategy;
+  label: string;
+  short: string;
+  description: string;
+}> = [
+  {
+    value: "adaptive",
+    label: "Adaptive DAG",
+    short: "Adaptive",
+    description: "Lead dynamically chooses parallel waves, specialist handoffs, verification, and convergence.",
+  },
+  {
+    value: "parallel-consensus",
+    label: "Parallel + Consensus",
+    short: "Consensus",
+    description: "Fans out across diverse models simultaneously, then reconciles disagreements via critique.",
+  },
+  {
+    value: "pipeline-verify",
+    label: "Pipeline + Verify",
+    short: "Pipeline",
+    description: "Stages specialist handoffs sequentially with cross-family verification before synthesis.",
+  },
+  {
+    value: "fast-delegate",
+    label: "Fast Delegate",
+    short: "Fast",
+    description: "Single decisive parallel wave followed immediately by lead synthesis for lower latency.",
+  },
+];
+
+export const ORCHESTRATOR_VERIFICATION_OPTIONS: ReadonlyArray<{
+  value: OrchestratorVerificationPolicy;
+  label: string;
+  description: string;
+}> = [
+  { value: "auto", label: "Auto Cross-Check", description: "Lead triggers cross-family audits on high-stakes findings or edits." },
+  { value: "strict", label: "Strict Verify", description: "Always runs an independent cross-model verification pass before finalizing." },
+  { value: "off", label: "Off", description: "Skip dedicated verification waves for fastest turnaround." },
+];
+
+export const ORCHESTRATOR_ACCESS_OPTIONS: ReadonlyArray<{
+  value: OrchestratorWorkspaceAccess;
+  label: string;
+  description: string;
+}> = [
+  { value: "workspace-write", label: "Workspace Edits", description: "Tool-capable executors can read, edit project files, and run project tests." },
+  { value: "read-only", label: "Read-Only", description: "Executors inspect files and analyze only; no writes or mutating commands." },
+  { value: "full", label: "Full Access", description: "Unrestricted tool approval inside the workspace sandbox." },
+];
+
+export const EXECUTOR_MODE_OPTIONS: ReadonlyArray<{
+  value: OrchestratorExecutorMode;
+  label: string;
+  short: string;
+}> = [
+  { value: "workspace-write", label: "Workspace Write", short: "Write" },
+  { value: "read-only", label: "Read-Only Tools", short: "Read" },
+  { value: "pure-inference", label: "Pure Inference", short: "Pure" },
+  { value: "visual", label: "Visual Pipeline", short: "Visual" },
+];
+
+export type CatalogFilterCategory = "all" | "cloud" | "local" | "coding" | "specialists" | "visual";
+
+export function filterOrchestratorCatalog(
+  models: readonly OrchestratorCatalogEntry[],
+  opts: { query: string; category: CatalogFilterCategory; includeCanonicalDuplicates?: boolean },
+): OrchestratorCatalogEntry[] {
+  const q = opts.query.trim().toLowerCase();
+  return models.filter((m) => {
+    if (!opts.includeCanonicalDuplicates && m.isCanonicalDuplicate && !q) {
+      return false;
+    }
+    switch (opts.category) {
+      case "cloud":
+        if (m.locality !== "cloud") return false;
+        break;
+      case "local":
+        if (m.locality !== "local" && m.locality !== "tailnet") return false;
+        break;
+      case "coding":
+        if (!m.profile.domains.includes("coding") && !m.profile.domains.includes("architecture")) return false;
+        break;
+      case "specialists":
+        if (
+          m.profile.tier !== "specialist" &&
+          !m.profile.domains.includes("biomedical") &&
+          !m.profile.domains.includes("single-cell-biology") &&
+          !m.profile.domains.includes("uncensored-analysis")
+        ) {
+          return false;
+        }
+        break;
+      case "visual":
+        if (m.profile.tier !== "visual" && m.profile.visualCapabilities.length === 0) return false;
+        break;
+      default:
+        break;
+    }
+    if (!q) return true;
+    const hay = [
+      m.displayLabel,
+      m.modelId,
+      m.accountLabel,
+      m.providerDisplayName,
+      m.description ?? "",
+      m.profile.family,
+      m.profile.defaultRole,
+      ...m.profile.domains,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export interface CatalogAccountGroup {
+  groupKey: string;
+  providerId: ProviderId;
+  providerDisplayName: string;
+  accountId: string | null;
+  accountLabel: string;
+  locality: "local" | "cloud" | "tailnet";
+  models: OrchestratorCatalogEntry[];
+}
+
+export function groupCatalogByAccount(models: readonly OrchestratorCatalogEntry[]): CatalogAccountGroup[] {
+  const groups = new Map<string, CatalogAccountGroup>();
+  for (const m of models) {
+    const key = `${m.providerId}::${m.accountId ?? ""}`;
+    let grp = groups.get(key);
+    if (!grp) {
+      grp = {
+        groupKey: key,
+        providerId: m.providerId,
+        providerDisplayName: m.providerDisplayName,
+        accountId: m.accountId,
+        accountLabel: m.accountLabel,
+        locality: m.locality,
+        models: [],
+      };
+      groups.set(key, grp);
+    }
+    grp.models.push(m);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Ensures the draft has a valid Orchestrator Lead + at least one Executor from the available
+ * catalog whenever the user enters Orchestrator Mode for the first time (zero typing required).
+ */
+export function resolveInitialOrchestratorDraft(
+  catalog: OrchestratorCatalogSnapshot,
+  current: OrchestratorDraftState,
+): OrchestratorDraftState {
+  const readyMap = new Map<string, OrchestratorCatalogEntry>();
+  for (const m of catalog.models) {
+    if (m.available) readyMap.set(m.refKey, m);
+  }
+
+  const currentLeadValid =
+    current.orchestrator !== null &&
+    readyMap.has(selectionRefKey(current.orchestrator)) &&
+    readyMap.get(selectionRefKey(current.orchestrator))!.profile.canOrchestrate;
+
+  const validCurrentExecs = current.executors.filter((e) => readyMap.has(selectionRefKey(e)));
+
+  if (currentLeadValid && validCurrentExecs.length > 0) {
+    return validCurrentExecs.length === current.executors.length ? current : { ...current, executors: validCurrentExecs };
+  }
+
+  // Prefer the #1 smart preset generated from this user's actual models!
+  const firstPreset = catalog.presets[0];
+  if (firstPreset && !currentLeadValid && validCurrentExecs.length === 0) {
+    return {
+      ...current,
+      orchestrator: { ...firstPreset.orchestrator },
+      executors: firstPreset.executors.map((e, idx) => ({ ...e, agentKey: `exec_${idx + 1}` })),
+      strategy: firstPreset.strategy,
+      verificationPolicy: firstPreset.verificationPolicy,
+    };
+  }
+
+  const readyPrimary = catalog.models.filter((m) => m.available && !m.isCanonicalDuplicate);
+  const leadEntry = currentLeadValid
+    ? readyMap.get(selectionRefKey(current.orchestrator!))!
+    : readyPrimary.find((m) => m.profile.canOrchestrate && m.profile.tier === "frontier") ??
+      readyPrimary.find((m) => m.profile.canOrchestrate) ??
+      null;
+
+  if (!leadEntry) return current;
+
+  const executors =
+    validCurrentExecs.length > 0
+      ? validCurrentExecs
+      : (() => {
+          const others = readyPrimary.filter((m) => m.refKey !== leadEntry.refKey);
+          const diffFamily = others.find((m) => m.profile.family !== leadEntry.profile.family && m.profile.tier !== "visual");
+          const picks = diffFamily ? [diffFamily] : others.slice(0, 1);
+          if (picks.length === 0) picks.push(leadEntry);
+          return picks.map((p, idx) => ({
+            agentKey: `exec_${idx + 1}`,
+            providerId: p.providerId,
+            accountId: p.accountId,
+            modelId: p.modelId,
+            executionMode: p.profile.defaultExecutionMode,
+          }));
+        })();
+
+  return {
+    ...current,
+    orchestrator: currentLeadValid
+      ? current.orchestrator
+      : {
+          providerId: leadEntry.providerId,
+          accountId: leadEntry.accountId,
+          modelId: leadEntry.modelId,
+        },
+    executors,
+  };
+}
+
+const PHASE_ORDER: Readonly<Record<OrchestratorRunPhase, number>> = {
+  initializing: 0,
+  planning: 1,
+  executing: 2,
+  verifying: 3,
+  synthesizing: 4,
+  done: 5,
+};
+
+function dispatchProgressScore(run: OrchestratorRunView): number {
+  let score = 0;
+  for (const w of run.waves) {
+    for (const d of w.dispatches) {
+      if (d.status === "completed" || d.status === "failed" || d.status === "timed_out" || d.status === "cancelled") {
+        score += 3;
+      } else if (d.status === "running") {
+        score += 1;
+      }
+      score += d.toolCalls;
+    }
+  }
+  return score;
+}
+
+/**
+ * Returns true when `candidate` is strictly behind `current` along monotonic run progress
+ * (e.g., an HTTP POST response returning `queued / initializing` after SSE already delivered `running / planning`).
+ */
+function isStaleRunSnapshot(current: OrchestratorRunView, candidate: OrchestratorRunView): boolean {
+  if (orchestratorEnded(current) && orchestratorLive(candidate)) return true;
+  if (orchestratorLive(current) && orchestratorEnded(candidate)) return false;
+  if (orchestratorEnded(current) && orchestratorEnded(candidate)) {
+    // Prefer whichever terminal snapshot already carries synthesisPath or synthesis.
+    if (current.synthesisPath && !candidate.synthesisPath) return true;
+    if (current.synthesis && !candidate.synthesis) return true;
+    return false;
+  }
+  // Both snapshots are live (`queued` or `running`): compare monotonic progression tuple.
+  const curStatusRank = current.status === "running" ? 1 : 0;
+  const nextStatusRank = candidate.status === "running" ? 1 : 0;
+  if (nextStatusRank !== curStatusRank) return nextStatusRank < curStatusRank;
+  if (candidate.wave !== current.wave) return candidate.wave < current.wave;
+  if (candidate.waves.length !== current.waves.length) return candidate.waves.length < current.waves.length;
+  if (candidate.blackboard.length !== current.blackboard.length) return candidate.blackboard.length < current.blackboard.length;
+  const curPhase = PHASE_ORDER[current.phase] ?? 0;
+  const nextPhase = PHASE_ORDER[candidate.phase] ?? 0;
+  if (nextPhase !== curPhase) return nextPhase < curPhase;
+  const curDispatches = dispatchProgressScore(current);
+  const nextDispatches = dispatchProgressScore(candidate);
+  if (nextDispatches !== curDispatches) return nextDispatches < curDispatches;
+  return false;
+}
+
+export function reconcileOrchestratorRuns(
+  existing: readonly OrchestratorRunView[],
+  incoming: readonly OrchestratorRunView[],
+  replacing?: string,
+): OrchestratorRunView[] {
+  let changed = false;
+  const byId = new Map<string, OrchestratorRunView>();
+  for (const run of existing) {
+    if (replacing && run.runId === replacing) {
+      changed = true;
+      continue;
+    }
+    byId.set(run.runId, run);
+  }
+  for (const next of incoming) {
+    const prev = byId.get(next.runId);
+    if (!prev) {
+      byId.set(next.runId, next);
+      changed = true;
+      continue;
+    }
+    // Never let a stale queued/earlier snapshot overwrite a more progressed or finished one.
+    if (isStaleRunSnapshot(prev, next)) {
+      continue;
+    }
+    byId.set(next.runId, next);
+    changed = true;
+  }
+  if (!changed) return existing as OrchestratorRunView[];
+  return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.runId.localeCompare(b.runId)));
+}
+
+export function orchestratorThreadTitle(prompt: string): string {
+  const clean = prompt.replace(/\s+/g, " ").trim();
+  if (!clean) return "Orchestrated Mission";
+  return clean.length > 64 ? `${clean.slice(0, 61).trimEnd()}…` : clean;
+}
+
+export function loadPersistedOrchestratorDraft(): OrchestratorDraftState {
+  if (typeof window === "undefined") return defaultOrchestratorDraft();
+  try {
+    const raw = window.localStorage.getItem(ORCHESTRATOR_DRAFT_STORAGE_KEY);
+    if (!raw) return defaultOrchestratorDraft();
+    const parsed = JSON.parse(raw) as Partial<OrchestratorDraftState>;
+    const base = defaultOrchestratorDraft();
+    return {
+      orchestrator:
+        parsed.orchestrator && typeof parsed.orchestrator.modelId === "string" && typeof parsed.orchestrator.providerId === "string"
+          ? {
+              providerId: parsed.orchestrator.providerId,
+              accountId: parsed.orchestrator.accountId ?? null,
+              modelId: parsed.orchestrator.modelId,
+              reasoningEffort: parsed.orchestrator.reasoningEffort ?? null,
+            }
+          : null,
+      executors: Array.isArray(parsed.executors)
+        ? parsed.executors
+            .filter(
+              (e): e is OrchestratorAgentSelection =>
+                Boolean(e && typeof e === "object" && typeof e.modelId === "string" && typeof e.providerId === "string"),
+            )
+            .slice(0, 8)
+            .map((e, idx) => ({
+              agentKey: e.agentKey || `exec_${idx + 1}`,
+              providerId: e.providerId,
+              accountId: e.accountId ?? null,
+              modelId: e.modelId,
+              role: e.role ?? null,
+              executionMode: e.executionMode ?? null,
+              reasoningEffort: e.reasoningEffort ?? null,
+            }))
+        : [],
+      strategy:
+        parsed.strategy === "parallel-consensus" || parsed.strategy === "pipeline-verify" || parsed.strategy === "fast-delegate"
+          ? parsed.strategy
+          : base.strategy,
+      verificationPolicy:
+        parsed.verificationPolicy === "strict" || parsed.verificationPolicy === "off"
+          ? parsed.verificationPolicy
+          : base.verificationPolicy,
+      workspaceAccess:
+        parsed.workspaceAccess === "read-only" || parsed.workspaceAccess === "full"
+          ? parsed.workspaceAccess
+          : base.workspaceAccess,
+      maxWaves:
+        typeof parsed.maxWaves === "number" && Number.isFinite(parsed.maxWaves)
+          ? Math.max(1, Math.min(6, Math.trunc(parsed.maxWaves)))
+          : base.maxWaves,
+      maxParallel:
+        typeof parsed.maxParallel === "number" && Number.isFinite(parsed.maxParallel)
+          ? Math.max(1, Math.min(8, Math.trunc(parsed.maxParallel)))
+          : base.maxParallel,
+    };
+  } catch {
+    return defaultOrchestratorDraft();
+  }
+}
+
+export function savePersistedOrchestratorDraft(draft: OrchestratorDraftState): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(ORCHESTRATOR_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+  } catch {
+    // Ignore quota or storage restriction errors.
+  }
+}
+
+export function formatContextCompact(tokens: number | null | undefined): string {
+  if (!tokens || !Number.isFinite(tokens) || tokens <= 0) return "";
+  if (tokens >= 900_000) return `${(tokens / 1_000_000).toFixed(tokens >= 1_000_000 ? 0 : 1)}M`;
+  return `${Math.round(tokens / 1024)}K`;
+}

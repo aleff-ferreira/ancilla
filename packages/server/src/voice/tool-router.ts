@@ -42,10 +42,19 @@ export const PINNED_USE_CONNECTOR_SPEC: ToolSpec = {
  * so connecting or toggling accounts never invalidates llama.cpp / vLLM prompt prefix caches.
  */
 export function prefixStableTalkerTools(allTools: readonly ToolSpec[]): ToolSpec[] {
-  const base = talkerTools(allTools).map((t) => (t.name === "use_connector" ? PINNED_USE_CONNECTOR_SPEC : t));
-  if (!base.some((t) => t.name === "use_connector") && base.some((t) => t.name === "delegate_task")) {
+  const kept = talkerTools(allTools);
+  const hasUseConnector = kept.some((t) => t.name === "use_connector");
+  const hasDelegate = kept.some((t) => t.name === "delegate_task");
+  const canonicalRank = (name: string): number => {
+    const idx = TALKER_TOOL_NAMES.indexOf(name);
+    return idx >= 0 ? idx : TALKER_TOOL_NAMES.length;
+  };
+  const base = kept
+    .filter((t) => t.name !== "use_connector")
+    .sort((a, b) => canonicalRank(a.name) - canonicalRank(b.name));
+  if (hasUseConnector || hasDelegate) {
     const browseIdx = base.findIndex((t) => t.name === "browse");
-    const insertAt = browseIdx >= 0 ? browseIdx + 1 : 2;
+    const insertAt = browseIdx >= 0 ? browseIdx + 1 : Math.min(2, base.length);
     base.splice(insertAt, 0, PINNED_USE_CONNECTOR_SPEC);
   }
   return base;
@@ -63,10 +72,11 @@ export function selectToolsForTurn(
   text: string,
   allTools: readonly ToolSpec[],
   recentTools: readonly string[] = [],
-  options: { talker?: boolean } = {},
+  options: { talker?: boolean; prefixCache?: boolean; hasHistory?: boolean } = {},
 ): ToolSpec[] {
   if (allTools.length === 0) return [];
   if (options.talker) return talkerTools(allTools);
+  if (options.prefixCache || options.hasHistory) return [...allTools];
   if (recentTools.length > 0) return [...allTools];
   const trimmed = text.trim();
   if (trimmed === "") return [...allTools];

@@ -65,23 +65,29 @@ async function say(brain: BrainProvider, text = "hello", tools: ToolSpec[] = [])
 const tool = (name: string): ToolSpec => ({ name, description: name, parameters: { type: "object" } });
 
 describe("what a call sends to a model on this computer", () => {
-  it("tells it not to think first, and tells a hosted model nothing it does not know", async () => {
+  it("tells it not to think first when enableThinking is false, omits kwargs on null/undefined, and tells a hosted model nothing it does not know", async () => {
     forgetToolModes();
     const server = await fakeModelServer();
-    const local = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen3.5-4b", local: true });
+    const local = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen3.5-4b", local: true, enableThinking: false });
     assert.equal(await say(local), "Hi");
     assert.deepEqual(server.seen[0]?.body["chat_template_kwargs"], { enable_thinking: false });
     assert.equal(local.capabilities.prefixCache, true, "a server of this computer keeps what it has read of a prompt");
+    const autoNull = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen4", local: true, enableThinking: null });
+    await say(autoNull);
+    assert.equal("chat_template_kwargs" in (server.seen[1]?.body ?? {}), false);
+    const autoUndef = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen4", local: true });
+    await say(autoUndef);
+    assert.equal("chat_template_kwargs" in (server.seen[2]?.body ?? {}), false);
     const hosted = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "gpt-x", apiKey: "k", local: false });
     await say(hosted);
-    assert.equal("chat_template_kwargs" in (server.seen[1]?.body ?? {}), false);
+    assert.equal("chat_template_kwargs" in (server.seen[3]?.body ?? {}), false);
     assert.equal(hosted.capabilities.prefixCache, undefined);
   });
 
   it("stops sending it to a server that turns it down, and remembers that, without losing the answer", async () => {
     forgetToolModes();
     const server = await fakeModelServer({ rejectKwargs: true });
-    const provider = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "strict", local: true });
+    const provider = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "strict", local: true, enableThinking: false });
     assert.equal(await say(provider), "Hi", "the turn goes through on the second try");
     assert.deepEqual(server.seen.map((s) => "chat_template_kwargs" in s.body), [true, false]);
     assert.equal(await say(provider), "Hi");
@@ -91,7 +97,7 @@ describe("what a call sends to a model on this computer", () => {
   it("makes it read the system text and the tools once, as one word with one token to answer, and no other model", async () => {
     forgetToolModes();
     const server = await fakeModelServer();
-    const local = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen3.5-4b", local: true });
+    const local = new OpenAiCompatibleProvider({ baseUrl: server.url, model: "qwen3.5-4b", local: true, enableThinking: false });
     await primeBrain(local, () => ({ system: "You are Vesper.", tools: [tool("delegate_task"), tool("recall")] }));
     assert.equal(server.seen.length, 1);
     const body = server.seen[0]?.body ?? {};

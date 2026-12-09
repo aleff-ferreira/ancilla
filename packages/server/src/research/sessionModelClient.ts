@@ -1,4 +1,4 @@
-import { ResearchFailure, type ModelClient, type ModelRequest, type ModelResponse, type ResearchModelIds } from "@ancilla/daemon";
+import { ResearchFailure, type ModelClient, type ModelRequest, type ModelResponse, type ModelRole, type ResearchModelIds, type TokenUsage } from "@ancilla/daemon";
 import { maxExecPromptChars, modelIdForRole } from "./execModelClient.js";
 import { DEFAULT_RESEARCH_STARTUP_MS, describeMs, raceStartup } from "./startup.js";
 import { failureKindOf, kindOfTurnError, planApproval, runTurn, type SessionNotificationHandler, type TurnClock, type TurnSession } from "./turn.js";
@@ -30,6 +30,48 @@ export interface ControlSessionHost {
   log?(message: string): void;
 }
 
+export const BRIEF_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["research_brief"],
+  properties: {
+    research_brief: { type: "string" },
+    input_language: { type: ["string", "null"] },
+    target_language: { type: ["string", "null"] },
+  },
+} as const;
+
+export const SUPERVISOR_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "delegations"],
+  properties: {
+    reflection: { type: "string" },
+    verdict: { type: "string", enum: ["CONTINUE_RESEARCH", "RESEARCH_COMPLETE"] },
+    delegations: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["topic"],
+        properties: {
+          topic: { type: "string" },
+          discovery: { type: "boolean" },
+          max_reads: { type: ["integer", "null"] },
+        },
+      },
+    },
+  },
+} as const;
+
+export interface DirectControlEndpoint {
+  baseUrl: string;
+  apiKey?: string | null;
+  local?: boolean;
+  fetchImpl?: typeof fetch;
+  headers?: Record<string, string>;
+}
+
 export interface MuseSessionModelClientOptions {
   host: ControlSessionHost;
   /** Per-role model ids from the run's config; a null falls back to `fallbackModelId`, then to Muse's default. */
@@ -40,6 +82,8 @@ export interface MuseSessionModelClientOptions {
   cancelGraceMs?: number;
   /** How long a session start may take, in milliseconds or as a function read at each call; two minutes unless given. */
   startupMs?: number | (() => number);
+  /** Optional tool-less OpenAI-compatible endpoint for control completions (`brief`/`supervisor` GBNF JSON schema + `enable_thinking: false`). */
+  directEndpoint?: DirectControlEndpoint | null;
 }
 
 /** Rejects with `cancelled` when `signal` fires while `started()` is still false; settles with `call` otherwise. */
@@ -104,9 +148,101 @@ export class MuseSessionModelClient implements ModelClient {
     return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_RESEARCH_STARTUP_MS;
   }
 
+  private schemaForRole(role: ModelRole): Record<string, unknown> | null {
+    if (role === "brief") return BRIEF_JSON_SCHEMA as unknown as Record<string, unknown>;
+    if (role === "supervisor") return SUPERVISOR_JSON_SCHEMA as unknown as Record<string, unknown>;
+    return null;
+  }
+
+  private async directComplete(
+    endpoint: DirectControlEndpoint,
+    request: ModelRequest,
+    modelId: string | null,
+  ): Promise<ModelResponse> {
+    const doFetch = endpoint.fetchImpl ?? fetch;
+    const timeout = AbortSignal.timeout(request.timeoutMs);
+    const signal = AbortSignal.any([request.signal, timeout]);
+    const schema = this.schemaForRole(request.role);
+    const body: Record<string, unknown> = {
+      ...(modelId ? { model: modelId } : {}),
+      messages: [{ role: "user", content: `${request.prompt}\n\n${CONTROL_TURN_INSTRUCTION}` }],
+      max_tokens: request.maxOutputTokens,
+      ...(schema
+        ? {
+            response_format: {
+              type: "json_schema",
+              json_schema: { name: `research_${request.role}`, strict: true, schema },
+            },
+          }
+        : {}),
+      ...(endpoint.local !== false ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    };
+    let response: Response;
+    try {
+      response = await doFetch(`${endpoint.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
+          ...(endpoint.headers ?? {}),
+        },
+        body: JSON.stringify(body),
+        redirect: "manual",
+        signal,
+      });
+    } catch (error) {
+      if (request.signal.aborted) {
+        throw new ResearchFailure("cancelled", "The run was stopped during the control call.");
+      }
+      if (timeout.aborted) {
+        throw new ResearchFailure("timeout", "The direct control endpoint did not answer in time.");
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new ResearchFailure(failureKindOf(message) === "other" ? "unavailable" : failureKindOf(message), message);
+    }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      if (response.status === 401 || response.status === 403) {
+        throw new ResearchFailure("auth", `control endpoint refused (${response.status}): ${detail.slice(0, 200)}`);
+      }
+      if (response.status === 429) {
+        throw new ResearchFailure("rate_limited", `control endpoint rate-limited (${response.status}): ${detail.slice(0, 200)}`);
+      }
+      if (response.status === 402) {
+        throw new ResearchFailure("quota", `control endpoint quota (${response.status}): ${detail.slice(0, 200)}`);
+      }
+      const kind = failureKindOf(`${response.status} ${detail}`);
+      throw new ResearchFailure(kind === "other" ? "unavailable" : kind, `control endpoint answered ${response.status}: ${detail.slice(0, 200)}`);
+    }
+    const payload = (await response.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string | null } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+    };
+    const content = payload.choices?.[0]?.message?.content ?? "";
+    if (!content.trim()) {
+      throw new ResearchFailure("invalid_output", "the direct control endpoint gave no answer.");
+    }
+    let usage: TokenUsage | null = null;
+    if (payload.usage && (typeof payload.usage.prompt_tokens === "number" || typeof payload.usage.completion_tokens === "number")) {
+      const inputTokens = payload.usage.prompt_tokens ?? 0;
+      const outputTokens = payload.usage.completion_tokens ?? 0;
+      usage = {
+        inputTokens,
+        outputTokens,
+        cachedInputTokens: payload.usage.prompt_tokens_details?.cached_tokens ?? 0,
+        totalTokens: payload.usage.total_tokens ?? inputTokens + outputTokens,
+      };
+    }
+    return { text: content, usage, modelId: payload.model ?? modelId };
+  }
+
   private async turn(request: ModelRequest, modelId: string | null): Promise<ModelResponse> {
     if (request.signal.aborted) {
       throw new ResearchFailure("cancelled", "The run was stopped before the model call started.");
+    }
+    if (this.options.directEndpoint) {
+      return this.directComplete(this.options.directEndpoint, request, modelId);
     }
     const log = (message: string): void => this.options.host.log?.(message);
     const allowance = this.startupMs();
@@ -138,6 +274,7 @@ export class MuseSessionModelClient implements ModelClient {
       ...(this.options.cancelGraceMs !== undefined ? { cancelGraceMs: this.options.cancelGraceMs } : {}),
       label: `control (${request.role})`,
       kind: "control",
+      reasoningEffort: "none",
       log,
       onNotification: (method, params, control) => {
         switch (method) {
