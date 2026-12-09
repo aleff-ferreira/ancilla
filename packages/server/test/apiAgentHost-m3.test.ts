@@ -391,8 +391,8 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: 80,
-        killEscalationMs: 50,
+        shellTimeoutMs: process.platform === "win32" ? 2000 : 800,
+        killEscalationMs: 200,
         resolveApiKey: () => null,
         brainFactory: () => ({
           id: "test:shell-loop",
@@ -403,32 +403,32 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
             if (last?.role === "tool") seenToolMsgs.push(last.content);
             step += 1;
             if (step === 1) {
-              yield { type: "tool", call: { id: "s1", name: "shell", arguments: JSON.stringify({ command: "false --flag1" }) } };
+              yield { type: "tool", call: { id: "s1", name: "shell", arguments: JSON.stringify({ command: "exit 1 # --flag1" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 2) {
-              yield { type: "tool", call: { id: "s2", name: "shell", arguments: JSON.stringify({ command: "false --flag2" }) } };
+              yield { type: "tool", call: { id: "s2", name: "shell", arguments: JSON.stringify({ command: "exit 1 # --flag2" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 3) {
-              yield { type: "tool", call: { id: "s3", name: "shell", arguments: JSON.stringify({ command: "false --flag3" }) } };
+              yield { type: "tool", call: { id: "s3", name: "shell", arguments: JSON.stringify({ command: "exit 1 # --flag3" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 4) {
-              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 2 # --a" }) } };
+              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --a" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 5) {
-              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 2 # --b" }) } };
+              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --b" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 6) {
-              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 2 # --c" }) } };
+              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --c" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
@@ -447,7 +447,7 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Run failing shell commands." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "shell loop turn completion", 8000);
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "shell loop turn completion", 25000);
 
       assert.equal(seenToolMsgs.length, 6);
       assert.match(seenToolMsgs[0]!, /^\[exit 1\]/);
@@ -696,8 +696,8 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: 250,
-        killEscalationMs: 100,
+        shellTimeoutMs: process.platform === "win32" ? 2500 : 1200,
+        killEscalationMs: 250,
         lookupImpl,
         fetchImpl,
         resolveApiKey: () => null,
@@ -712,9 +712,13 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
             round += 1;
             if (round === 1) {
               // 1. Env scrub + benign "external:" text must NOT trigger CaMeL forcePrompt
+              const echoCmd =
+                process.platform === "win32"
+                  ? 'Write-Output "external:$env:ANCILLA_ASSISTANT_MCP_TOKEN"'
+                  : "echo external:$ANCILLA_ASSISTANT_MCP_TOKEN";
               yield {
                 type: "tool",
-                call: { id: "s1", name: "shell", arguments: JSON.stringify({ command: "echo external:$ANCILLA_ASSISTANT_MCP_TOKEN" }) },
+                call: { id: "s1", name: "shell", arguments: JSON.stringify({ command: echoCmd }) },
               };
               yield { type: "done", reason: "tool" };
               return;
@@ -731,12 +735,14 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
             }
             if (round === 3) {
               // 3. Mutating shell AFTER web_fetch taint MUST forcePrompt even in allowAll mode + PGID kill test
+              const sleepCmd =
+                process.platform === "win32" ? "Start-Sleep -Seconds 30" : `sleep 30 & echo $! > "${pidFile}"; wait`;
               yield {
                 type: "tool",
                 call: {
                   id: "s2",
                   name: "shell",
-                  arguments: JSON.stringify({ command: `sleep 30 & echo $! > "${pidFile}"; wait` }),
+                  arguments: JSON.stringify({ command: sleepCmd }),
                 },
               };
               yield { type: "done", reason: "tool" };
@@ -769,7 +775,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Test security." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "security turn completion", 8000);
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "security turn completion", 20000);
 
       // Round 1: ANCILLA_ASSISTANT_MCP_TOKEN was scrubbed and did NOT trigger approval
       assert.ok(toolOutputs.some((t) => t.includes("external:") && !t.includes("top-secret-token")));
@@ -783,10 +789,12 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
 
       // Round 3: Background sleep child in PGID was killed on timeout
       assert.ok(toolOutputs.some((t) => t.startsWith("[timed out]")));
-      const spawnedPid = Number((await readFile(pidFile, "utf8")).trim());
-      assert.ok(Number.isFinite(spawnedPid) && spawnedPid > 0);
-      await new Promise((r) => setTimeout(r, 150));
-      assert.throws(() => process.kill(spawnedPid, 0));
+      if (process.platform !== "win32") {
+        const spawnedPid = Number((await readFile(pidFile, "utf8")).trim());
+        assert.ok(Number.isFinite(spawnedPid) && spawnedPid > 0);
+        await new Promise((r) => setTimeout(r, 150));
+        assert.throws(() => process.kill(spawnedPid, 0));
+      }
 
       await host.close();
     } finally {

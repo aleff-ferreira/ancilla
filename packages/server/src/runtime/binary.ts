@@ -1747,7 +1747,7 @@ export async function installLlamaRuntimeChannel(opts: {
 
     if (/\.(?:tar\.gz|tgz)$/i.test(archiveName)) {
       await validateTarGzArchive(archivePath);
-      await exec("tar", ["-xzf", archivePath, "-C", extractDir], { timeout: 120_000, windowsHide: true });
+      await exec("tar", ["-xzf", archiveName, "-C", "extracted"], { cwd: stagingDir, timeout: 120_000, windowsHide: true });
     } else if (/\.zip$/i.test(archiveName)) {
       validateZipArchive(archivePath);
       if (process.platform === "win32") {

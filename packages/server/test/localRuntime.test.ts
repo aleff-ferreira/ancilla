@@ -900,9 +900,10 @@ describe("Review regression tests: releases, channel install, placement races, q
     const tmpRoot = await makeTempDir("ancilla-chan-install-");
     const srcPkg = join(tmpRoot, "pkg", "build-bin");
     await mkdir(srcPkg, { recursive: true });
-    await writeFile(join(srcPkg, "llama-server"), "#!/bin/sh\necho 'version: 1.1.0 (build 13097)'\n", { mode: 0o755 });
+    const binName = process.platform === "win32" ? "llama-server.exe" : "llama-server";
+    await writeFile(join(srcPkg, binName), "#!/bin/sh\necho 'version: 1.1.0 (build 13097)'\n", { mode: 0o755 });
     const tarball = join(tmpRoot, "llama-b13097-bin-ubuntu-x64.tar.gz");
-    execFileSync("tar", ["-czf", tarball, "-C", join(tmpRoot, "pkg"), "build-bin"]);
+    execFileSync("tar", ["-czf", "llama-b13097-bin-ubuntu-x64.tar.gz", "-C", "pkg", "build-bin"], { cwd: tmpRoot });
     const rawTar = await readFile(tarball);
     const realSha = createHash("sha256").update(rawTar).digest("hex");
 
@@ -1705,16 +1706,17 @@ describe("Runtime download host allowlist & pre-extraction archive security", ()
     }
 
     // Legitimate tar.gz with versioned sibling .so symlink passes pre-validation, extracts cleanly, and passes realpathSync containment.
+    const binName = process.platform === "win32" ? "llama-server.exe" : "llama-server";
     const validTarBuf = buildSyntheticTarGz([
       { name: "build-bin/", type: "5", mode: 0o755 },
-      { name: "build-bin/llama-server", type: "0", mode: 0o755, content: "#!/bin/sh\necho ok\n" },
+      { name: `build-bin/${binName}`, type: "0", mode: 0o755, content: "#!/bin/sh\necho ok\n" },
       { name: "build-bin/libllama.so.0", type: "0", mode: 0o644, content: "ELF-STUB" },
       { name: "build-bin/libllama.so", type: "2", linkname: "libllama.so.0" },
     ]);
     const validTarPath = join(tmpRoot, "valid.tar.gz");
     await writeFile(validTarPath, validTarBuf);
     const tarEntries = await validateTarGzArchive(validTarPath);
-    assert.ok(tarEntries.includes("build-bin/llama-server"));
+    assert.ok(tarEntries.includes(`build-bin/${binName}`));
     assert.ok(tarEntries.includes("build-bin/libllama.so"));
 
     const validSha = createHash("sha256").update(validTarBuf).digest("hex");

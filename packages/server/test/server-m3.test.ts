@@ -131,8 +131,10 @@ describe("M3 server.ts: SSE replay, CORS, cookie hygiene, tri-state effort, comp
       });
     });
 
+    let serverToClose: Awaited<ReturnType<typeof start>>["server"] | undefined;
     try {
       const { base, server } = await start(connection, { dataDir });
+      serverToClose = server;
       await send(base, "/api/sessions", { cwd: workDir });
 
       // 1. /effort accepts null
@@ -206,6 +208,7 @@ describe("M3 server.ts: SSE replay, CORS, cookie hygiene, tri-state effort, comp
       assert.equal(cg?.["defaultReasoningEffort"], null);
       assert.equal(cg?.["modelFamily"], "cellgemma");
     } finally {
+      await serverToClose?.close();
       mockLocalApi.closeAllConnections?.();
       await new Promise<void>((r) => mockLocalApi.close(() => r()));
       await rm(workDir, { recursive: true, force: true });
@@ -323,7 +326,7 @@ describe("M3 server.ts: SSE replay, CORS, cookie hygiene, tri-state effort, comp
       return proc as never;
     };
 
-    let serverRef!: Awaited<ReturnType<typeof start>>["server"];
+    let serverRef: Awaited<ReturnType<typeof start>>["server"] | undefined;
     try {
       const connection = new FakeConnection();
       const started = await start(connection, {
@@ -406,6 +409,7 @@ describe("M3 server.ts: SSE replay, CORS, cookie hygiene, tri-state effort, comp
       assert.equal((await send(base, "/api/turns", { sessionId: sB, text: "B_TURN2_PROMPT" })).status, 200);
       await waitTurnDone(sB, 2);
     } finally {
+      await serverRef?.close();
       mockOpenAi.closeAllConnections?.();
       await new Promise<void>((r) => mockOpenAi.close(() => r()));
       await rm(workDir, { recursive: true, force: true });
