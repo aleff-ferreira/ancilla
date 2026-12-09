@@ -97,6 +97,13 @@ describe("tool execution descriptors and diff extraction", () => {
     assert.strictEqual(batchReadImg.kind, "read");
     assert.strictEqual(batchReadImg.verb, "Reading");
     assert.strictEqual(batchReadImg.subject, "serie-01/001.jpg (+2 more)");
+    const dirReadImg = describeTool(makeToolCall("read_image", { directory: "serie-01", offset: 0, limit: 16 }));
+    assert.strictEqual(dirReadImg.kind, "read");
+    assert.strictEqual(dirReadImg.verb, "Read");
+    assert.strictEqual(dirReadImg.subject, "serie-01");
+    const folderReadImg = describeTool(makeToolCall("read_image", { folder: "serie-02" }, "inProgress"));
+    assert.strictEqual(folderReadImg.verb, "Reading");
+    assert.strictEqual(folderReadImg.subject, "serie-02");
     assert.strictEqual(describeTool(makeToolCall("str_replace_editor", { file_path: "config.json", old_string: "dev", new_string: "prod" })).verb, "Edited");
 
     const grepSearch = describeTool(makeToolCall("grep", { pattern: "FIXME", path: "packages" }));

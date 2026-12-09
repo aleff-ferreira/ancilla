@@ -45,6 +45,7 @@ import {
   estimateHistoryTokens,
   estimateMessageTokens,
   findSafeCompactionSplit,
+  inferModelContextWindowTokens,
   inspectRasterImageBytes,
   isReadOnlyAgentTool,
   preparePrefixForSummarizer,
@@ -57,22 +58,22 @@ import {
   type HarnessBudget,
 } from "./localHarness.js";
 
-const MAX_TOOL_ROUNDS = 40;
-const MAX_COMPACTIONS_PER_TURN = 3;
-const MAX_READ_CHARS = 20_000;
-const MAX_CMD_OUTPUT_CHARS = 24_000;
-const MAX_RAW_CMD_BUFFER_CHARS = 256_000;
+const MAX_TOOL_ROUNDS = 120;
+const MAX_COMPACTIONS_PER_TURN = 6;
+const MAX_READ_CHARS = 32_000;
+const MAX_CMD_OUTPUT_CHARS = 32_000;
+const MAX_RAW_CMD_BUFFER_CHARS = 512_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_WRITE_BYTES = 20 * 1024 * 1024;
-const MAX_READ_IMAGES_PER_CALL = 6;
-const MAX_READ_IMAGES_PER_ROUND = 6;
-const MAX_SINGLE_READ_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_ROUND_READ_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_SINGLE_READ_IMAGE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_BATCH_READ_IMAGE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_READ_IMAGES_PER_CALL = 16;
 const MAX_CONSECUTIVE_CONTINUATION_NUDGES = 2;
-const MAX_TOTAL_CONTINUATION_NUDGES = 6;
+const MAX_TOTAL_CONTINUATION_NUDGES = 16;
 const CMD_TIMEOUT_MS = 90_000;
 const VISUAL_TOOL_TIMEOUT_MS = 600_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+const SUPPORTED_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const VISION_UNSUPPORTED_RE =
   /(?:does\s+not\s+support|unsupported|cannot\s+(?:process|load|handle)|not\s+supported)[^.\n]{0,50}(?:image|vision|multimodal)|image_url[^.\n]{0,50}(?:not\s+supported|unsupported|invalid|only\s+supported)|mmproj|multimodal\s+projector|missing\s+projector/i;
 
@@ -122,120 +123,148 @@ function isVisualOnlyModelEntry(modelId: string, remoteModels: readonly Record<s
   return hasVisual && !hasChat;
 }
 
-const API_AGENT_TOOLS: ToolSpec[] = [
-  {
-    name: "list_folder",
-    description: "List files and folders inside a directory relative to the workspace root (use '.' for root).",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative directory path inside the workspace." },
-      },
-    },
-  },
-  {
-    name: "read_file",
-    description:
-      "Read UTF-8 text from a file inside the workspace (use optional 1-based start_line/end_line for large text files). Supported raster images (PNG, JPEG, WebP, GIF) are loaded for visual inspection automatically.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative file path inside the workspace." },
-        start_line: { type: "integer", description: "Optional 1-based starting line number (inclusive)." },
-        end_line: { type: "integer", description: "Optional 1-based ending line number (inclusive)." },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "read_image",
-    description:
-      "Load one or more raster image files (.png, .jpg, .jpeg, .webp, .gif) from inside the workspace so you can visually inspect their contents. Accepts either `path` or `paths` (up to 6 images per call). For folders with many images (such as multi-slice image series), inspect representative images in batches across calls.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative path to a single workspace image file." },
-        paths: {
-          type: "array",
-          items: { type: "string" },
-          description: "Array of up to 6 relative workspace image paths to inspect together in one call.",
+function buildApiAgentTools(maxImagesPerCall = DEFAULT_READ_IMAGES_PER_CALL): ToolSpec[] {
+  const imageCap = Math.max(1, Math.trunc(maxImagesPerCall));
+  return [
+    {
+      name: "list_folder",
+      description:
+        "List files and folders inside a directory relative to the workspace root (use '.' for root). Supports pagination via offset and limit for large folders.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative directory path inside the workspace." },
+          offset: { type: "integer", description: "Optional 0-based entry offset for pagination (default 0)." },
+          limit: { type: "integer", description: "Optional maximum entries to return per page (default 1000, max 2000)." },
         },
       },
     },
-  },
-  {
-    name: "search_files",
-    description: "Search for files in the workspace whose paths match all words in the query.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Search keywords matched against file paths." },
+    {
+      name: "read_file",
+      description:
+        "Read UTF-8 text from a file inside the workspace (use optional 1-based start_line/end_line for large text files). Supported raster images (PNG, JPEG, WebP, GIF) are loaded for visual inspection automatically.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative file path inside the workspace." },
+          start_line: { type: "integer", description: "Optional 1-based starting line number (inclusive)." },
+          end_line: { type: "integer", description: "Optional 1-based ending line number (inclusive)." },
+        },
+        required: ["path"],
       },
-      required: ["query"],
     },
-  },
-  {
-    name: "write_file",
-    description: "Create or overwrite a UTF-8 text file inside the workspace.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative file path inside the workspace." },
-        content: { type: "string", description: "Complete UTF-8 file text." },
+    {
+      name: "read_image",
+      description:
+        `Load one or more raster image files (.png, .jpg, .jpeg, .webp, .gif) from inside the workspace so you can visually inspect their contents. Accepts \`path\`, \`paths\` (up to ${imageCap} images per call), or \`directory\`/\`folder\` with optional \`offset\`, \`limit\`, and \`sample_every\` pagination to inspect large folders and multi-slice series sequentially.`,
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative path to a single workspace image file." },
+          paths: {
+            type: "array",
+            items: { type: "string" },
+            description: `Array of up to ${imageCap} relative workspace image paths to inspect together in one call.`,
+          },
+          directory: {
+            type: "string",
+            description:
+              "Relative workspace directory containing images to load in natural filename order (supports offset, limit, and sample_every pagination).",
+          },
+          folder: {
+            type: "string",
+            description: "Alias for directory.",
+          },
+          offset: {
+            type: "integer",
+            description: "0-based starting index into the directory's sorted image files (default 0).",
+          },
+          limit: {
+            type: "integer",
+            description: `Maximum images to load from the directory in this call (default and max ${imageCap}).`,
+          },
+          sample_every: {
+            type: "integer",
+            description: "Optional stride when reading a directory (e.g. 2 inspects every 2nd slice; default 1).",
+          },
+        },
       },
-      required: ["path", "content"],
     },
-  },
-  {
-    name: "edit_file",
-    description: "Replace an exact substring inside an existing UTF-8 file in the workspace.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative file path inside the workspace." },
-        old_text: { type: "string", description: "Exact existing text to replace." },
-        new_text: { type: "string", description: "Replacement text." },
-        replace_all: { type: "boolean", description: "Replace all occurrences when true." },
+    {
+      name: "search_files",
+      description: "Search for files in the workspace whose paths match all words in the query.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search keywords matched against file paths." },
+          limit: { type: "integer", description: "Optional maximum number of matching paths to return (default 200, max 500)." },
+        },
+        required: ["query"],
       },
-      required: ["path", "old_text", "new_text"],
     },
-  },
-  {
-    name: "shell",
-    description: "Run a shell command inside the workspace root (for builds, tests, git status, or diagnostics).",
-    parameters: {
-      type: "object",
-      properties: {
-        command: { type: "string", description: "Shell command to execute in the workspace root." },
+    {
+      name: "write_file",
+      description: "Create or overwrite a UTF-8 text file inside the workspace.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative file path inside the workspace." },
+          content: { type: "string", description: "Complete UTF-8 file text." },
+        },
+        required: ["path", "content"],
       },
-      required: ["command"],
     },
-  },
-  {
-    name: "web_search",
-    description: "Search the public web for a query and return matching titles and URLs.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Search query string." },
+    {
+      name: "edit_file",
+      description: "Replace an exact substring inside an existing UTF-8 file in the workspace.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative file path inside the workspace." },
+          old_text: { type: "string", description: "Exact existing text to replace." },
+          new_text: { type: "string", description: "Replacement text." },
+          replace_all: { type: "boolean", description: "Replace all occurrences when true." },
+        },
+        required: ["path", "old_text", "new_text"],
       },
-      required: ["query"],
     },
-  },
-  {
-    name: "web_fetch",
-    description: "Fetch a public HTTPS/HTTP web page and extract readable text.",
-    parameters: {
-      type: "object",
-      properties: {
-        url: { type: "string", description: "Public http:// or https:// URL." },
+    {
+      name: "shell",
+      description: "Run a shell command inside the workspace root (for builds, tests, git status, or diagnostics).",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command to execute in the workspace root." },
+        },
+        required: ["command"],
       },
-      required: ["url"],
     },
-  },
-];
+    {
+      name: "web_search",
+      description: "Search the public web for a query and return matching titles and URLs.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query string." },
+        },
+        required: ["query"],
+      },
+    },
+    {
+      name: "web_fetch",
+      description: "Fetch a public HTTPS/HTTP web page and extract readable text.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "Public http:// or https:// URL." },
+        },
+        required: ["url"],
+      },
+    },
+  ];
+}
 
-const API_GENERAL_TOOLS: ToolSpec[] = API_AGENT_TOOLS.filter(
+const API_GENERAL_TOOLS: ToolSpec[] = buildApiAgentTools().filter(
   (tool) => tool.name === "web_search" || tool.name === "web_fetch",
 );
 
@@ -597,7 +626,7 @@ export class ApiAgentHost implements AgentHost {
         };
       },
       onSetModel: async (session, modelId) => {
-        await this.resolveContextWindowTokens(session, modelId);
+        await this.resolveContextWindowTokens(session, modelId, { commitInferred: !this.config.local });
         this.runtime.emitContextUsage(session, session.lastUsedTokens);
       },
       onRunTurn: (ctx) => this.handleRunTurn(ctx),
@@ -608,14 +637,20 @@ export class ApiAgentHost implements AgentHost {
     });
   }
 
-  private async resolveContextWindowTokens(session: CanonicalSessionState, modelId: string): Promise<number> {
+  private async resolveContextWindowTokens(
+    session: CanonicalSessionState,
+    modelId: string,
+    options?: { commitInferred?: boolean },
+  ): Promise<number> {
     const previousResolvedModel = this.resolvedContextModels.get(session.sessionId);
     const modelChanged = previousResolvedModel !== undefined && previousResolvedModel !== modelId;
     if (!modelChanged && session.contextWindowTokens !== null && session.contextWindowTokens > 0) {
       return session.contextWindowTokens;
     }
+    const inferredLimit = inferModelContextWindowTokens(modelId);
     if (this.config.brainFactory && !this.config.fetchImpl) {
-      return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      const preserved = !modelChanged ? session.contextWindowTokens : null;
+      return preserved ?? inferredLimit ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
     }
     const models = await this.getRemoteModels();
     if (!models) {
@@ -623,7 +658,10 @@ export class ApiAgentHost implements AgentHost {
         session.contextWindowTokens = null;
         this.resolvedContextModels.set(session.sessionId, modelId);
       }
-      return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      if (options?.commitInferred && session.contextWindowTokens == null && inferredLimit !== null) {
+        session.contextWindowTokens = inferredLimit;
+      }
+      return session.contextWindowTokens ?? inferredLimit ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
     }
     const stripVariant = (id: string): string => {
       if (/^[A-Za-z]:[\\/]/.test(id)) return id;
@@ -645,8 +683,11 @@ export class ApiAgentHost implements AgentHost {
     } else if (modelChanged) {
       session.contextWindowTokens = null;
     }
+    if (options?.commitInferred && session.contextWindowTokens == null && inferredLimit !== null) {
+      session.contextWindowTokens = inferredLimit;
+    }
     this.resolvedContextModels.set(session.sessionId, modelId);
-    return session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+    return session.contextWindowTokens ?? inferredLimit ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
   }
 
   get connection(): CommandConnection {
@@ -938,11 +979,15 @@ export class ApiAgentHost implements AgentHost {
           const m = asRec(item);
           const id = strVal(m?.["id"]);
           if (!m || !id) continue;
+          const contextLimit = numVal(m["input_token_limit"]) ?? inferModelContextWindowTokens(id);
+          const outputLimit = numVal(m["max_tokens"]) ?? numVal(m["output_token_limit"]);
           out.push({
             modelId: id,
             displayLabel: strVal(m["display_name"]) ?? id,
-            description: "",
+            description: strVal(m["description"]) ?? "",
             providerId: "api",
+            ...(contextLimit !== null ? { contextLimit, contextWindowTokens: contextLimit } : {}),
+            ...(outputLimit !== null ? { outputLimit } : {}),
           });
         }
         if (out.length > 0) {
@@ -1032,7 +1077,7 @@ export class ApiAgentHost implements AgentHost {
             numVal(m["n_ctx"]) ??
             numVal(loadSettings?.["max_seq_length"]) ??
             metaDetail?.contextLength ??
-            null;
+            (!local ? inferModelContextWindowTokens(id) : null);
           const outputLimit =
             numVal(topProvider?.["max_completion_tokens"]) ?? numVal(m["max_output_tokens"]);
           out.push({
@@ -1270,9 +1315,9 @@ export class ApiAgentHost implements AgentHost {
     let compacted = false;
 
     const slidingImgPrune = pruneStaleToolImages(history, {
-      maxRecentBatches: 2,
-      maxTotalImages: 10,
-      maxTotalBase64Chars: 16_000_000,
+      maxRecentBatches: params.budget.maxActiveToolImageBatches,
+      maxTotalImages: params.budget.maxActiveToolImages,
+      maxTotalBase64Chars: params.budget.maxActiveToolBase64Chars,
     });
     if (slidingImgPrune.prunedBatches > 0) {
       history = slidingImgPrune.history;
@@ -1286,9 +1331,9 @@ export class ApiAgentHost implements AgentHost {
 
     if (effectiveTokens >= params.budget.pruneTriggerTokens) {
       const tightImgPrune = pruneStaleToolImages(history, {
-        maxRecentBatches: 1,
-        maxTotalImages: 6,
-        maxTotalBase64Chars: 10_000_000,
+        maxRecentBatches: Math.max(1, Math.floor(params.budget.maxActiveToolImageBatches / 2)),
+        maxTotalImages: Math.max(4, Math.floor(params.budget.maxActiveToolImages / 2)),
+        maxTotalBase64Chars: Math.max(10_000_000, Math.floor(params.budget.maxActiveToolBase64Chars / 2)),
       });
       if (tightImgPrune.prunedBatches > 0) {
         history = tightImgPrune.history;
@@ -1504,7 +1549,13 @@ export class ApiAgentHost implements AgentHost {
     const modelId = session.modelId ?? this.config.defaultModelId ?? defaultModelForKind(this.config.apiKind, this.config.baseUrl);
     const thinkingEnabled = Boolean(ctx.reasoningEffort && ctx.reasoningEffort !== "none");
     const brain = this.makeBrainFor(modelId, ctx.reasoningEffort);
-    await this.resolveContextWindowTokens(session, modelId);
+    const resolvedWindowTokens = await this.resolveContextWindowTokens(session, modelId, {
+      commitInferred: !this.config.local,
+    });
+    const turnBudget = computeHarnessBudget(resolvedWindowTokens, {
+      thinkingEnabled,
+      effort: ctx.reasoningEffort,
+    });
 
     const existingHistory = this.histories.get(session.sessionId);
     let history: ChatMessage[];
@@ -1528,6 +1579,7 @@ export class ApiAgentHost implements AgentHost {
       ? this.config.projectForSession(session.sessionId)
       : session.workspaceRoot;
     const hasWorkspace = Boolean(resolvedWorkspace && resolvedWorkspace.trim() !== "");
+    const yoloMode = session.approvalMode === "allowAll";
     const remoteCatalog =
       !this.config.brainFactory || Boolean(this.config.fetchImpl)
         ? (this.cachedRemoteModels?.models ?? (await this.getRemoteModels()))
@@ -1536,23 +1588,29 @@ export class ApiAgentHost implements AgentHost {
     const visualSelection = isVisualOnly ? { tools: [], defaults: {} } : selectVisualTools(remoteCatalog, this.config.customModels);
     const activeTools = isVisualOnly
       ? []
-      : [...(hasWorkspace ? API_AGENT_TOOLS : API_GENERAL_TOOLS), ...visualSelection.tools];
+      : [...(hasWorkspace ? buildApiAgentTools(turnBudget.maxImagesPerCall) : API_GENERAL_TOOLS), ...visualSelection.tools];
     const knownTools = new Set(activeTools.map((t) => t.name));
     const visualInstruction =
       visualSelection.tools.length > 0
         ? " You also have visual tools (generate_image, edit_image, upscale_image); when any returns a Markdown image link like ![...](/api/mesh/media/...), include that exact Markdown image link verbatim in your final response so the user sees the image inline."
         : "";
+    const yoloInstruction = yoloMode
+      ? " YOLO auto-approval mode is active: you already have full permission to explore all accessible project subdirectories and complete multi-step reads or analyses without asking the user for confirmation to continue."
+      : "";
     const systemPrompt = isVisualOnly
       ? "Follow the user's visual request directly."
       : hasWorkspace
         ? [
             `You are an autonomous coding and analysis agent working inside workspace "${resolvedWorkspace}".`,
-            "Inspect existing files with list_folder, search_files, read_file, and read_image (for up to 6 PNG/JPEG/WebP/GIF images per call) before answering or editing.",
+            `Explore the accessible workspace directory thoroughly with list_folder, search_files, read_file, and read_image (for up to ${turnBudget.maxImagesPerCall} PNG/JPEG/WebP/GIF images per call via \`paths\` or \`directory\`+\`offset\`+\`limit\`) before answering or editing.`,
             "When viewing local workspace images, call read_image directly (never claim you cannot view local images or ask the user to upload attachments unless a non-vision model explicitly rejects image inputs).",
-            "Execute multi-step investigations and tasks autonomously to completion in a single turn: immediately invoke the next tool rather than stopping to narrate what you will inspect next, and only finish once the full requested analysis or task is complete (or a genuine blocker or clarifying question requires user input).",
+            "Execute multi-step investigations and tasks autonomously to completion in a single turn: immediately invoke the next tool rather than stopping to narrate what you will inspect next or ask whether to proceed with remaining batches/slices, never let a trailing disclaimer interrupt incomplete work, and only finish once the full requested analysis or task is complete (or a genuine blocker requires user input).",
+            yoloInstruction.trim(),
             "Use edit_file or write_file for targeted changes, shell to run builds/tests when needed, and web_fetch for public URLs.",
             "Be concise, accurate, and never fabricate command output or file contents.",
-          ].join(" ") + visualInstruction
+          ]
+            .filter(Boolean)
+            .join(" ") + visualInstruction
         : [
             "You are a helpful, autonomous AI assistant.",
             "Answer clearly, accurately, and concisely.",
@@ -1611,10 +1669,13 @@ export class ApiAgentHost implements AgentHost {
     let executedAnyTools = false;
     let didFinishWithoutTools = false;
 
+    const getEffectiveWindowTokens = (): number =>
+      session.contextWindowTokens ?? inferModelContextWindowTokens(modelId) ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       if (signal.aborted) return;
 
-      let windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      let windowTokens = getEffectiveWindowTokens();
       let budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
 
       const measuredEstimate =
@@ -1647,7 +1708,7 @@ export class ApiAgentHost implements AgentHost {
       let visionStripUsed = false;
       for (let attempt = 0; attempt < 4; attempt += 1) {
         if (signal.aborted) return;
-        windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+        windowTokens = getEffectiveWindowTokens();
         budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
         const hasToolLoadedImages = history.some(
           (m) => m.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Boolean(m.images && m.images.length > 0),
@@ -1770,7 +1831,7 @@ export class ApiAgentHost implements AgentHost {
 
       if (round === 0 && session.contextWindowTokens == null && (!this.config.brainFactory || Boolean(this.config.fetchImpl))) {
         this.clearModelCache();
-        await this.resolveContextWindowTokens(session, modelId);
+        await this.resolveContextWindowTokens(session, modelId, { commitInferred: true });
         if (session.contextWindowTokens !== null) {
           this.runtime.emitContextUsage(session, session.lastUsedTokens);
         }
@@ -1840,22 +1901,30 @@ export class ApiAgentHost implements AgentHost {
           continue;
         }
 
+        const continuation =
+          trimmedReply !== "" && effectiveDoneReason !== "length" && activeTools.length > 0
+            ? detectDeferredContinuation(trimmedReply, {
+                hasTools: true,
+                executedAnyTools,
+                yoloMode: session.approvalMode === "allowAll",
+              })
+            : { shouldContinue: false, reason: null };
         if (
-          trimmedReply !== "" &&
-          effectiveDoneReason !== "length" &&
-          activeTools.length > 0 &&
           round < MAX_TOOL_ROUNDS - 1 &&
           consecutiveContinuationNudges < MAX_CONSECUTIVE_CONTINUATION_NUDGES &&
           totalContinuationNudges < MAX_TOTAL_CONTINUATION_NUDGES &&
-          detectDeferredContinuation(trimmedReply, { hasTools: true, executedAnyTools }).shouldContinue
+          continuation.shouldContinue
         ) {
           consecutiveContinuationNudges += 1;
           totalContinuationNudges += 1;
           const prevAssistantMsg: ChatMessage = { role: "assistant", content: assistantText };
+          const nudgeContent =
+            continuation.reason === "yolo-permission-pause"
+              ? "YOLO auto-approval mode is enabled: you already have full permission to explore all accessible subdirectories and process remaining batches without asking the user. Invoke the next tool(s) immediately now (use read_image with `paths` or `directory`/`offset`/`limit`, list_folder, search_files, or read_file) and continue until the entire task or series is complete."
+              : "Do not pause to announce future steps without calling a tool. Execute the next step immediately by invoking the appropriate tool(s) now (use read_image to inspect local image files, list_folder to browse folders, or read_file for text files). Continue autonomously until the entire requested task or analysis is finished, then provide one complete consolidated final response covering all findings.";
           const nudgeMsg: ChatMessage = {
             role: "user",
-            content:
-              "Do not pause to announce future steps without calling a tool. Execute the next step immediately by invoking the appropriate tool(s) now (use read_image to inspect local image files, list_folder to browse folders, or read_file for text files). Continue autonomously until the entire requested task or analysis is finished, then provide one complete consolidated final response covering all findings.",
+            content: nudgeContent,
           };
           history.push(prevAssistantMsg, nudgeMsg);
           unmeasuredAddedTokens += estimateMessageTokens(prevAssistantMsg) + estimateMessageTokens(nudgeMsg);
@@ -1881,6 +1950,8 @@ export class ApiAgentHost implements AgentHost {
       const toolLimits = {
         maxReadChars: budget.maxReadChars,
         maxCmdOutputChars: budget.maxCmdOutputChars,
+        maxImagesPerCall: budget.maxImagesPerCall,
+        maxBatchImageBytes: budget.maxBatchImageBytes,
       };
       const roundCandidateImages: LoadedWorkspaceImage[] = [];
       const appendToolResult = (call: ToolCall, outcome: ExecutedToolOutcome): void => {
@@ -1930,8 +2001,8 @@ export class ApiAgentHost implements AgentHost {
         let roundBytes = 0;
         for (const item of roundCandidateImages) {
           if (
-            roundLoadedImages.length >= MAX_READ_IMAGES_PER_ROUND ||
-            (roundLoadedImages.length > 0 && roundBytes + item.sizeBytes > MAX_ROUND_READ_IMAGE_BYTES)
+            roundLoadedImages.length >= budget.maxImagesPerCall ||
+            (roundLoadedImages.length > 0 && roundBytes + item.sizeBytes > budget.maxBatchImageBytes)
           ) {
             skippedRoundPaths.push(item.path);
             continue;
@@ -1943,7 +2014,7 @@ export class ApiAgentHost implements AgentHost {
           const pathsList = roundLoadedImages.map((i) => i.path).join(", ");
           const skippedNote =
             skippedRoundPaths.length > 0
-              ? `\n(Omitted ${skippedRoundPaths.length} additional image(s) from this round to stay within the ${MAX_READ_IMAGES_PER_ROUND}-image / ${Math.round(MAX_ROUND_READ_IMAGE_BYTES / (1024 * 1024))} MB per-round budget: ${skippedRoundPaths.join(", ")}. Call read_image again to inspect them next.)`
+              ? `\n(Omitted ${skippedRoundPaths.length} additional image(s) from this round to stay within the ${budget.maxImagesPerCall}-image / ${Math.round(budget.maxBatchImageBytes / (1024 * 1024))} MB per-round budget: ${skippedRoundPaths.join(", ")}. Call read_image again to inspect them next.)`
               : "";
           const imageMsg: ChatMessage = {
             role: "user",
@@ -1957,7 +2028,7 @@ export class ApiAgentHost implements AgentHost {
     }
 
     if (!didFinishWithoutTools && executedAnyTools && !signal.aborted) {
-      const windowTokens = session.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+      const windowTokens = getEffectiveWindowTokens();
       const budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
       const measuredEstimate =
         lastMeasuredPromptTokens > 0 ? lastMeasuredPromptTokens + lastMeasuredOutputTokens + unmeasuredAddedTokens : 0;
@@ -2006,9 +2077,16 @@ export class ApiAgentHost implements AgentHost {
     turnId: string,
     call: ToolCall,
     signal: AbortSignal,
-    limits: { maxReadChars: number; maxCmdOutputChars: number } = {
+    limits: {
+      maxReadChars: number;
+      maxCmdOutputChars: number;
+      maxImagesPerCall?: number;
+      maxBatchImageBytes?: number;
+    } = {
       maxReadChars: MAX_READ_CHARS,
       maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
+      maxImagesPerCall: DEFAULT_READ_IMAGES_PER_CALL,
+      maxBatchImageBytes: DEFAULT_BATCH_READ_IMAGE_BYTES,
     },
   ): Promise<ExecutedToolOutcome> {
     const args = parseToolArgs(call.arguments);
@@ -2099,24 +2177,47 @@ export class ApiAgentHost implements AgentHost {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
-    limits: { maxReadChars: number; maxCmdOutputChars: number } = {
+    limits: {
+      maxReadChars: number;
+      maxCmdOutputChars: number;
+      maxImagesPerCall?: number;
+      maxBatchImageBytes?: number;
+    } = {
       maxReadChars: MAX_READ_CHARS,
       maxCmdOutputChars: MAX_CMD_OUTPUT_CHARS,
+      maxImagesPerCall: DEFAULT_READ_IMAGES_PER_CALL,
+      maxBatchImageBytes: DEFAULT_BATCH_READ_IMAGE_BYTES,
     },
   ): Promise<ExecutedToolOutcome> {
     const root = session.workspaceRoot || process.cwd();
+    const maxImagesPerCall = Math.max(1, limits.maxImagesPerCall ?? DEFAULT_READ_IMAGES_PER_CALL);
+    const maxBatchImageBytes = Math.max(MAX_SINGLE_READ_IMAGE_BYTES, limits.maxBatchImageBytes ?? DEFAULT_BATCH_READ_IMAGE_BYTES);
+    const parseIntParam = (raw: unknown, min: number): number | null => {
+      const n =
+        typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+      return Number.isFinite(n) && n >= min ? Math.trunc(n) : null;
+    };
 
     if (name === "list_folder") {
       const rawReq = typeof args["path"] === "string" && args["path"].trim() !== "" ? args["path"] : ".";
       const requested = normalizeWorkspaceCandidatePath(root, rawReq);
       const listing = await listFolder(root, root, requested);
-      const lines = listing.entries
-        .slice(0, 200)
-        .map((e) => `${e.kind === "dir" ? "[dir]" : "[file]"} ${e.path}${e.kind === "file" ? ` (${e.size} B)` : ""}`);
-      if (listing.entries.length > 200 || listing.truncated) {
-        lines.push(`... (showing first 200 of ${listing.entries.length}${listing.truncated ? "+" : ""} entries)`);
+      const offset = parseIntParam(args["offset"], 0) ?? 0;
+      const limit = Math.min(2000, parseIntParam(args["limit"], 1) ?? 1000);
+      const page = listing.entries.slice(offset, offset + limit);
+      const lines = page.map(
+        (e) => `${e.kind === "dir" ? "[dir]" : "[file]"} ${e.path}${e.kind === "file" ? ` (${e.size} B)` : ""}`,
+      );
+      if (listing.entries.length === 0) {
+        return { output: "(empty folder)" };
       }
-      return { output: lines.length > 0 ? lines.join("\n") : "(empty folder)" };
+      const startNum = page.length > 0 ? offset + 1 : 0;
+      const endNum = offset + page.length;
+      if (endNum < listing.entries.length || offset > 0 || listing.truncated) {
+        const nextHint = endNum < listing.entries.length ? `; pass offset: ${endNum} for more` : "";
+        lines.push(`... (showing entries ${startNum}-${endNum} of ${listing.entries.length}${listing.truncated ? "+" : ""}${nextHint})`);
+      }
+      return { output: lines.join("\n") };
     }
 
     if (name === "read_file") {
@@ -2131,7 +2232,7 @@ export class ApiAgentHost implements AgentHost {
             const dims = loaded.width && loaded.height ? `, ${loaded.width}×${loaded.height}` : "";
             const kb = Math.max(1, Math.round(loaded.sizeBytes / 1024));
             return {
-              output: `Loaded image ${loaded.path} (${loaded.mediaType}${dims}, ${kb} KB). The image is attached in the following message for direct visual inspection. (Tip: use read_image with a paths array to inspect up to ${MAX_READ_IMAGES_PER_CALL} images in one call.)`,
+              output: `Loaded image ${loaded.path} (${loaded.mediaType}${dims}, ${kb} KB). The image is attached in the following message for direct visual inspection. (Tip: use read_image with \`paths\` or \`directory\` to inspect up to ${maxImagesPerCall} images in one call.)`,
               loadedImages: [loaded],
             };
           } catch (imgErr) {
@@ -2141,12 +2242,8 @@ export class ApiAgentHost implements AgentHost {
         }
         return { output: `[${file.kind}: ${file.path}, ${file.size} bytes — binary/media file]` };
       }
-      const parseLineParam = (raw: unknown): number | null => {
-        const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
-        return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : null;
-      };
-      const startLine = parseLineParam(args["start_line"]);
-      const endLine = parseLineParam(args["end_line"]);
+      const startLine = parseIntParam(args["start_line"], 1);
+      const endLine = parseIntParam(args["end_line"], 1);
       if (startLine !== null || endLine !== null) {
         const lines = file.content.split(/\r?\n/);
         const totalLines = lines.length;
@@ -2176,14 +2273,14 @@ export class ApiAgentHost implements AgentHost {
     }
 
     if (name === "read_image") {
-      const candidatePaths: string[] = [];
+      const candidateItems: Array<{ path: string; dirIndex: number | null }> = [];
       const seenPaths = new Set<string>();
-      const pushCandidate = (raw: unknown): void => {
+      const pushCandidate = (raw: unknown, dirIndex: number | null = null): void => {
         if (typeof raw !== "string") return;
         const trimmed = raw.trim();
         if (!trimmed || seenPaths.has(trimmed)) return;
         seenPaths.add(trimmed);
-        candidatePaths.push(trimmed);
+        candidateItems.push({ path: trimmed, dirIndex });
       };
       if (Array.isArray(args["paths"])) {
         for (const entry of args["paths"]) {
@@ -2191,25 +2288,85 @@ export class ApiAgentHost implements AgentHost {
         }
       }
       pushCandidate(args["path"]);
-      if (candidatePaths.length === 0) {
-        throw new Error("path or paths is required.");
+
+      const rawDir =
+        typeof args["directory"] === "string" && args["directory"].trim() !== ""
+          ? args["directory"]
+          : typeof args["folder"] === "string" && args["folder"].trim() !== ""
+            ? args["folder"]
+            : "";
+      let dirMeta: {
+        label: string;
+        totalImages: number;
+        startOffset: number;
+        sampleEvery: number;
+        nextCursor: number;
+        selectedCount: number;
+      } | null = null;
+      if (rawDir) {
+        const dirReq = normalizeWorkspaceCandidatePath(root, rawDir);
+        const listing = await listFolder(root, root, dirReq);
+        const imageEntries = listing.entries.filter(
+          (e) => e.kind === "file" && SUPPORTED_RASTER_IMAGE_EXT_RE.test(e.name),
+        );
+        const dirLabel = listing.path || ".";
+        if (imageEntries.length === 0) {
+          const hasSubdirs = listing.entries.some((e) => e.kind === "dir");
+          const hint = hasSubdirs ? " (subdirectories present — call read_image on a subdirectory or list_folder first)" : "";
+          throw new Error(`No supported image files (.png, .jpg, .jpeg, .webp, .gif) found in '${dirLabel}'${hint}.`);
+        }
+        const offset = parseIntParam(args["offset"], 0) ?? 0;
+        if (offset >= imageEntries.length) {
+          return {
+            output: `No remaining image files in ${dirLabel} at offset ${offset} (${imageEntries.length} total image(s)).`,
+          };
+        }
+        const sampleEvery = parseIntParam(args["sample_every"], 1) ?? 1;
+        const reqLimit = Math.min(maxImagesPerCall, parseIntParam(args["limit"], 1) ?? maxImagesPerCall);
+        let cursor = offset;
+        let selectedCount = 0;
+        while (cursor < imageEntries.length && selectedCount < reqLimit) {
+          pushCandidate(imageEntries[cursor]!.path, cursor);
+          selectedCount += 1;
+          cursor += sampleEvery;
+        }
+        dirMeta = {
+          label: dirLabel,
+          totalImages: imageEntries.length,
+          startOffset: offset,
+          sampleEvery,
+          nextCursor: cursor,
+          selectedCount,
+        };
+      }
+
+      if (candidateItems.length === 0) {
+        throw new Error("path, paths, or directory is required.");
       }
 
       const loadedImages: LoadedWorkspaceImage[] = [];
       const summaryLines: string[] = [];
       const errors: string[] = [];
       const deferred: string[] = [];
+      let firstDeferredDirIdx: number | null = null;
       let totalBytes = 0;
 
-      for (const reqPath of candidatePaths) {
-        if (loadedImages.length >= MAX_READ_IMAGES_PER_CALL) {
-          deferred.push(reqPath);
+      for (const item of candidateItems) {
+        if (loadedImages.length >= maxImagesPerCall) {
+          deferred.push(item.path);
+          if (item.dirIndex !== null && firstDeferredDirIdx === null) {
+            firstDeferredDirIdx = item.dirIndex;
+          }
           continue;
         }
         try {
-          const loaded = await loadWorkspaceImageFile(root, reqPath);
-          if (loadedImages.length > 0 && totalBytes + loaded.sizeBytes > MAX_ROUND_READ_IMAGE_BYTES) {
-            deferred.push(reqPath);
+          const loaded = await loadWorkspaceImageFile(root, item.path);
+          if (loadedImages.length > 0 && totalBytes + loaded.sizeBytes > maxBatchImageBytes) {
+            deferred.push(item.path);
+            if (item.dirIndex !== null) {
+              firstDeferredDirIdx = item.dirIndex;
+              break;
+            }
             continue;
           }
           loadedImages.push(loaded);
@@ -2218,7 +2375,7 @@ export class ApiAgentHost implements AgentHost {
           const kb = Math.max(1, Math.round(loaded.sizeBytes / 1024));
           summaryLines.push(`- ${loaded.path} (${loaded.mediaType}${dims}, ${kb} KB)`);
         } catch (err) {
-          errors.push(`${reqPath}: ${err instanceof Error ? err.message : String(err)}`);
+          errors.push(`${item.path}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
@@ -2229,14 +2386,26 @@ export class ApiAgentHost implements AgentHost {
         throw new Error("No valid workspace images could be loaded.");
       }
 
+      const header = dirMeta
+        ? `Loaded ${loadedImages.length} image${loadedImages.length === 1 ? "" : "s"} from ${dirMeta.label} (offset ${dirMeta.startOffset}, ${dirMeta.totalImages} total matching images${dirMeta.sampleEvery > 1 ? `, sample_every=${dirMeta.sampleEvery}` : ""}):`
+        : `Loaded ${loadedImages.length} image${loadedImages.length === 1 ? "" : "s"}:`;
       const outParts = [
-        `Loaded ${loadedImages.length} image${loadedImages.length === 1 ? "" : "s"}:`,
+        header,
         ...summaryLines,
         "The image(s) are attached in the following message for direct visual inspection.",
       ];
-      if (deferred.length > 0) {
+      if (dirMeta) {
+        const resumeCursor = firstDeferredDirIdx ?? dirMeta.nextCursor;
+        if (resumeCursor < dirMeta.totalImages) {
+          const remaining = dirMeta.totalImages - resumeCursor;
+          const strideArg = dirMeta.sampleEvery > 1 ? ` and sample_every=${dirMeta.sampleEvery}` : "";
+          outParts.push(
+            `Remaining ${remaining} image index position(s) in ${dirMeta.label}; call read_image with directory="${dirMeta.label}", offset=${resumeCursor}${strideArg} to inspect next.`,
+          );
+        }
+      } else if (deferred.length > 0) {
         outParts.push(
-          `Deferred ${deferred.length} additional path(s) (max ${MAX_READ_IMAGES_PER_CALL} images / ${Math.round(MAX_ROUND_READ_IMAGE_BYTES / (1024 * 1024))} MB per call): ${deferred.join(", ")}. Call read_image again to inspect them next.`,
+          `Deferred ${deferred.length} additional path(s) (max ${maxImagesPerCall} images / ${Math.round(maxBatchImageBytes / (1024 * 1024))} MB per call): ${deferred.join(", ")}. Call read_image again to inspect them next.`,
         );
       }
       if (errors.length > 0) {
@@ -2251,7 +2420,8 @@ export class ApiAgentHost implements AgentHost {
     if (name === "search_files") {
       const query = typeof args["query"] === "string" ? args["query"] : "";
       if (!query.trim()) throw new Error("query is required.");
-      const matches = await searchProjectFiles(root, query, 50);
+      const limit = Math.min(500, parseIntParam(args["limit"], 1) ?? 200);
+      const matches = await searchProjectFiles(root, query, limit);
       return { output: matches.length > 0 ? matches.map((m) => m.path).join("\n") : "(no matching files)" };
     }
 

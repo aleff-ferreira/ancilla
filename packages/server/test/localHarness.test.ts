@@ -12,6 +12,7 @@ import {
   detectDeferredContinuation,
   estimateConversationTokens,
   findSafeCompactionSplit,
+  inferModelContextWindowTokens,
   inspectRasterImageBytes,
   isReadOnlyAgentTool,
   preparePrefixForSummarizer,
@@ -290,6 +291,35 @@ describe("Local harness context budgeting, observation masking, splitting, and l
     const b128 = computeHarnessBudget(131_072, { thinkingEnabled: true, effort: "max" });
     assert.equal(b128.maxOutputTokens, 12_288);
     assert.equal(b128.keepRecentToolMessages, 4);
+    assert.equal(b128.maxImagesPerCall, 24);
+    assert.equal(b128.maxActiveToolImages, 48);
+
+    const b256 = computeHarnessBudget(262_144, { thinkingEnabled: true, effort: "max" });
+    assert.equal(b256.maxOutputTokens, 24_576);
+    assert.equal(b256.keepRecentToolMessages, 8);
+    assert.equal(b256.maxReadChars, 128_000);
+    assert.equal(b256.maxImagesPerCall, 32);
+    assert.equal(b256.maxActiveToolImages, 80);
+    assert.equal(b256.maxActiveToolImageBatches, 8);
+    assert.equal(b256.maxBatchImageBytes, 48 * 1024 * 1024);
+
+    const b1m = computeHarnessBudget(1_048_576, { thinkingEnabled: true, effort: "high" });
+    assert.equal(b1m.maxImagesPerCall, 48);
+    assert.equal(b1m.maxActiveToolImages, 128);
+
+    assert.equal(inferModelContextWindowTokens("gemini-2.5-pro"), 1_000_000);
+    assert.equal(inferModelContextWindowTokens("gpt-4.1"), 1_000_000);
+    assert.equal(inferModelContextWindowTokens("gpt-5"), 400_000);
+    assert.equal(inferModelContextWindowTokens("o3"), 400_000);
+    assert.equal(inferModelContextWindowTokens("claude-sonnet-4-20250514"), 200_000);
+    assert.equal(inferModelContextWindowTokens("medgemma"), 262_144);
+    assert.equal(inferModelContextWindowTokens("unsloth/medgemma-2-26b-a4b-it-gguf:UD-Q8_K_XL"), 262_144);
+    assert.equal(inferModelContextWindowTokens("qwen4-long"), 262_144);
+    assert.equal(inferModelContextWindowTokens("kimi-k2.5"), 262_144);
+    assert.equal(inferModelContextWindowTokens("gemma-4-26b-a4b"), 262_144);
+    assert.equal(inferModelContextWindowTokens("cellgemma"), 131_072);
+    assert.equal(inferModelContextWindowTokens("unknown-custom-model"), null);
+
     assert.equal(computeContextPressure(96_000, 100_000), "blocked");
     assert.equal(computeContextPressure(80_000, 100_000), "warning");
     assert.equal(computeContextPressure(50_000, 100_000), "normal");
@@ -1179,6 +1209,44 @@ describe("Deferred-narration continuation, raster sniffing, and workspace image 
     for (const sample of negatives) {
       assert.equal(detectDeferredContinuation(sample, { hasTools: true }).shouldContinue, false, `unexpected continuation for: ${sample}`);
     }
+
+    // Case 1 from screenshot: deferred narration followed by trailing medical/AI disclaimer
+    const disclaimerWrapped = [
+      "I will now proceed to inspect subsequent slices from `serie-01` to further characterize the mass.",
+      "",
+      "**Note:** I am an AI and cannot provide a medical diagnosis. A definitive diagnosis requires evaluation by a qualified radiologist and correlation with clinical data.",
+    ].join("\n");
+    assert.equal(detectDeferredContinuation(disclaimerWrapped, { hasTools: true, executedAnyTools: true }).shouldContinue, true);
+    const singleNewlineDisclaimer =
+      "I will now proceed to inspect subsequent slices from `serie-01`.\n**Note:** I am an AI and cannot provide a medical diagnosis.";
+    assert.equal(detectDeferredContinuation(singleNewlineDisclaimer, { hasTools: true }).shouldContinue, true);
+
+    // Case 2 from screenshot: permission pause in YOLO mode overrides confirmation gating, but yields in non-YOLO mode or on choice prompts
+    const yoloPermissionPause = [
+      "Yes, I can access all the images in the specified directories.",
+      "",
+      "I can continue the analysis by reading the images from `serie-01` through `serie-05` in batches. Would you like me to proceed with examining more slices to further characterize the mass and the surrounding anatomy?",
+    ].join("\n");
+    assert.deepEqual(detectDeferredContinuation(yoloPermissionPause, { hasTools: true, yoloMode: false }), {
+      shouldContinue: false,
+      reason: null,
+    });
+    assert.deepEqual(detectDeferredContinuation(yoloPermissionPause, { hasTools: true, yoloMode: true }), {
+      shouldContinue: true,
+      reason: "yolo-permission-pause",
+    });
+
+    for (const choicePrompt of [
+      "Which series would you like me to inspect first?",
+      "What format should I save the report in?",
+      "I am unable to access that file because permission was denied.",
+    ]) {
+      assert.equal(
+        detectDeferredContinuation(choicePrompt, { hasTools: true, yoloMode: true }).shouldContinue,
+        false,
+        `expected no YOLO auto-continue for: ${choicePrompt}`,
+      );
+    }
   });
 
   it("inspects PNG, JPEG, GIF, and WebP headers accurately and rejects non-raster bytes", () => {
@@ -1421,10 +1489,13 @@ describe("Deferred-narration continuation, raster sniffing, and workspace image 
       const evs: Array<{ method: string; params: Record<string, unknown> }> = [];
       host.connection.onNotification((n) => evs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
 
-      // Run under denyUnmatched to verify read_image is read-only and needs no approval prompt
+      // Run under denyUnmatched to verify read_image is read-only and needs no approval prompt,
+      // and pin a 16K context window so the small-window 6-image batch cap & 2-batch pruning are exercised.
       const s = (await host.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "denyUnmatched" })) as {
         session: { sessionId: string };
       };
+      const runtime = (host as unknown as { runtime: { getSession: (id: string) => { contextWindowTokens: number | null } } }).runtime;
+      runtime.getSession(s.session.sessionId).contextWindowTokens = 16_384;
       await host.connection.command("turn/start", {
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Inspect all local images." }],
@@ -1499,5 +1570,239 @@ describe("Deferred-narration continuation, raster sniffing, and workspace image 
     } finally {
       await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
+  });
+
+  it("scales read_image batches to 256K context, paginates directories/folders, and auto-continues YOLO permission pauses", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-fullspec-yolo-"));
+    try {
+      await mkdir(join(workDir, "serie-01"), { recursive: true });
+      await mkdir(join(workDir, "many-files"), { recursive: true });
+      await mkdir(join(workDir, "big-series"), { recursive: true });
+      for (let i = 1; i <= 16; i += 1) {
+        const tag = String(i).padStart(2, "0");
+        await writeFile(join(workDir, "serie-01", `${tag}.png`), makePngBuffer(100 + i, 80));
+      }
+      for (let i = 1; i <= 205; i += 1) {
+        await writeFile(join(workDir, "many-files", `f-${String(i).padStart(3, "0")}.txt`), `row ${i}\n`);
+      }
+      // Two 9 MiB PNGs in big-series exceed small-window 16 MiB batch byte budget together,
+      // forcing contiguous pagination at offset=1 without losing slice 02.png.
+      const bigPngHeader = makePngBuffer(64, 64);
+      const padded9Mb = Buffer.concat([bigPngHeader, Buffer.alloc(9 * 1024 * 1024 - bigPngHeader.length)]);
+      await writeFile(join(workDir, "big-series", "01.png"), padded9Mb);
+      await writeFile(join(workDir, "big-series", "02.png"), padded9Mb);
+
+      let step = 0;
+      const seenPromptsAndTools: Array<{ imgs: number; sys: string; readImgDesc: string; nudged: string | null }> = [];
+      const host = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "medgemma",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:medgemma-256k",
+          label: "medgemma",
+          capabilities: { tools: true, speculative: true, local: true },
+          async *stream(req) {
+            step += 1;
+            const totalImgs = req.messages.reduce((sum, m) => sum + (m.role === "user" && m.images ? m.images.length : 0), 0);
+            const sysMsg = req.messages.find((m) => m.role === "system")?.content ?? "";
+            const readImgTool = req.tools.find((t) => t.name === "read_image");
+            const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+            seenPromptsAndTools.push({
+              imgs: totalImgs,
+              sys: sysMsg,
+              readImgDesc: readImgTool?.description ?? "",
+              nudged: lastUser.includes("YOLO auto-approval") ? lastUser : null,
+            });
+            if (step === 1) {
+              yield { type: "tool", call: { id: "lf1", name: "list_folder", arguments: JSON.stringify({ path: "many-files" }) } };
+              yield { type: "tool", call: { id: "lf2", name: "list_folder", arguments: JSON.stringify({ path: "many-files", offset: 200, limit: 10 }) } };
+              yield { type: "tool", call: { id: "dir1", name: "read_image", arguments: JSON.stringify({ directory: "serie-01" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            if (step === 2) {
+              yield {
+                type: "text",
+                delta: "I can continue the analysis in batches. Would you like me to proceed with examining more slices?",
+              };
+              yield { type: "done", reason: "stop" };
+              return;
+            }
+            if (step === 3) {
+              yield {
+                type: "tool",
+                call: { id: "dir2", name: "read_image", arguments: JSON.stringify({ folder: "serie-01", offset: 0, limit: 6, sample_every: 2 }) },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            yield { type: "text", delta: "Completed full exploration across all series without artificial 6-image limits." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await host.start("test");
+      const evs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      host.connection.onNotification((n) => evs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+
+      const s = (await host.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+        session: { sessionId: string };
+      };
+      await host.connection.command("turn/start", {
+        sessionId: s.session.sessionId,
+        input: [{ type: "text", text: "Explore all folders and inspect every image." }],
+      });
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "256K YOLO multi-image turn");
+
+      assert.equal(step, 4);
+      assert.match(seenPromptsAndTools[0]?.readImgDesc ?? "", /up to 32 images per call/);
+      assert.match(seenPromptsAndTools[0]?.sys ?? "", /YOLO auto-approval mode is active/);
+      assert.ok(!seenPromptsAndTools[0]?.sys.includes("up to 6"));
+      // Step 2 attached all 16 images in a single call! Step 3 stalled with permission pause -> Step 3 saw YOLO nudge.
+      assert.equal(seenPromptsAndTools[1]?.imgs, 16);
+      assert.ok(seenPromptsAndTools[2]?.nudged, "expected YOLO continuation nudge after permission pause");
+      assert.equal(seenPromptsAndTools[3]?.imgs, 22);
+
+      const toolCalls = evs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "toolCall")
+        .map((e) => e.params["item"] as Record<string, unknown>);
+      const lfAll = toolCalls.find((tc) => tc["itemId"] && String(tc["visibleOutput"]).includes("f-205.txt"));
+      assert.ok(lfAll, "list_folder returns all 205 entries when limit default is 1000");
+      const lfPage = toolCalls.find((tc) => String(tc["visibleOutput"]).includes("entries 201-205 of 205"));
+      assert.ok(lfPage, "list_folder paginates cleanly with offset/limit");
+      const dirCall1 = toolCalls.find((tc) => tc["tool"] === "read_image" && String(tc["visibleOutput"]).includes("Loaded 16 images from serie-01"));
+      assert.ok(dirCall1, "read_image({ directory }) loads all 16 images in one batch at 256K");
+      const dirCall2 = toolCalls.find((tc) => tc["tool"] === "read_image" && String(tc["visibleOutput"]).includes("sample_every=2"));
+      assert.ok(dirCall2);
+      assert.match(String(dirCall2["visibleOutput"]), /directory="serie-01", offset=12 and sample_every=2/);
+
+      // Under approvalMode: "ask", permission pause yields back to the user without YOLO nudge
+      let askCalls = 0;
+      const askHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "medgemma",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:ask",
+          label: "medgemma",
+          capabilities: { tools: true, speculative: false, local: true },
+          async *stream() {
+            askCalls += 1;
+            yield { type: "text", delta: "Would you like me to proceed with examining more slices?" };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await askHost.start("test");
+      const askEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      askHost.connection.onNotification((n) => askEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const sAsk = (await askHost.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "ask" })) as {
+        session: { sessionId: string };
+      };
+      await askHost.connection.command("turn/start", {
+        sessionId: sAsk.session.sessionId,
+        input: [{ type: "text", text: "Inspect." }],
+      });
+      await waitFor(() => askEvs.some((e) => e.method === "turn/completed"), "non-YOLO permission pause yields");
+      assert.equal(askCalls, 1);
+
+      // Byte-budget break test: on 16K window (maxBatchImageBytes=16 MiB), two 9 MiB PNGs stop contiguously at offset=1
+      let byteStep = 0;
+      const byteHost = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:8888/v1",
+        defaultModelId: "small-vision",
+        local: true,
+        resolveApiKey: () => null,
+        brainFactory: () => ({
+          id: "test:byte",
+          label: "small",
+          capabilities: { tools: true, speculative: false, local: true },
+          async *stream() {
+            byteStep += 1;
+            if (byteStep === 1) {
+              yield { type: "tool", call: { id: "bd1", name: "read_image", arguments: JSON.stringify({ directory: "big-series" }) } };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            yield { type: "text", delta: "Byte budget paginated cleanly." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+      await byteHost.start("test");
+      const byteEvs: Array<{ method: string; params: Record<string, unknown> }> = [];
+      byteHost.connection.onNotification((n) => byteEvs.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+      const sByte = (await byteHost.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+        session: { sessionId: string };
+      };
+      const byteRuntime = (byteHost as unknown as { runtime: { getSession: (id: string) => { contextWindowTokens: number | null } } }).runtime;
+      byteRuntime.getSession(sByte.session.sessionId).contextWindowTokens = 16_384;
+      await byteHost.connection.command("turn/start", {
+        sessionId: sByte.session.sessionId,
+        input: [{ type: "text", text: "Inspect big-series." }],
+      });
+      await waitFor(() => byteEvs.some((e) => e.method === "turn/completed"), "byte budget pagination completion");
+      const byteTool = byteEvs
+        .filter((e) => e.method === "item/completed" && (e.params["item"] as Record<string, unknown>)["kind"] === "toolCall")
+        .map((e) => e.params["item"] as Record<string, unknown>)
+        .find((tc) => tc["tool"] === "read_image");
+      assert.match(String(byteTool?.["visibleOutput"]), /Loaded 1 image from big-series[\s\S]*offset=1/);
+
+      await byteHost.close();
+      await askHost.close();
+      await host.close();
+    } finally {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("populates specification context windows for cloud Anthropic and OpenAI models omitting context_length", async () => {
+    const anthropicHost = new ApiAgentHost({
+      accountName: "anthropic",
+      apiKind: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      defaultModelId: "claude-sonnet-4-20250514",
+      resolveApiKey: () => "sk-ant-test",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ data: [{ id: "claude-sonnet-4-20250514", display_name: "Claude Sonnet 4" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await anthropicHost.start("test");
+    const antModels = (await anthropicHost.connection.command("model/list", {})) as {
+      models: Array<{ modelId: string; contextLimit?: number }>;
+    };
+    assert.equal(antModels.models[0]?.contextLimit, 200_000);
+    await anthropicHost.close();
+
+    const openaiCloudHost = new ApiAgentHost({
+      accountName: "openai",
+      apiKind: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      defaultModelId: "gpt-4.1",
+      resolveApiKey: () => "sk-openai-test",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ data: [{ id: "gpt-4.1" }, { id: "gpt-5" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    await openaiCloudHost.start("test");
+    const oaiModels = (await openaiCloudHost.connection.command("model/list", {})) as {
+      models: Array<{ modelId: string; contextLimit?: number }>;
+    };
+    assert.equal(oaiModels.models.find((m) => m.modelId === "gpt-4.1")?.contextLimit, 1_000_000);
+    assert.equal(oaiModels.models.find((m) => m.modelId === "gpt-5")?.contextLimit, 400_000);
+    await openaiCloudHost.close();
   });
 });

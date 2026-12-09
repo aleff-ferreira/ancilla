@@ -35,8 +35,8 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.39.1**
-    Adds direct local workspace image inspection (`read_image` batch tool and automatic image attachment in `read_file`) with sliding-window payload management and non-vision fallback, plus autonomous multi-step continuation across API and local models so turns complete end-to-end without pausing mid-task.
+    **New in 0.39.2**
+    Scales workspace image batches, file reads, output budgets, and context windows up to each model's full specification (`256K`–`1M` tokens, up to `32`–`48` images per call), adds paginated `read_image` directory inspection and `list_folder` browsing across large folders, and enables autonomous YOLO completion past trailing disclaimers and batch confirmation pauses.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

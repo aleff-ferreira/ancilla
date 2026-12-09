@@ -164,6 +164,33 @@ export interface HarnessBudget {
   maxCmdOutputChars: number;
   keepRecentToolMessages: number;
   pruneMinToolChars: number;
+  maxImagesPerCall: number;
+  maxActiveToolImages: number;
+  maxActiveToolImageBatches: number;
+  maxBatchImageBytes: number;
+  maxActiveToolBase64Chars: number;
+}
+
+/**
+ * Resolves known specification context windows when a server omits explicit context metadata
+ * (e.g. cloud OpenAI/Anthropic model lists or unannotated endpoints).
+ */
+export function inferModelContextWindowTokens(modelId: string): number | null {
+  const trimmed = modelId.trim();
+  if (!trimmed || /^[A-Za-z]:[\\/]/.test(trimmed)) return null;
+  const slashIdx = trimmed.lastIndexOf("/");
+  let bare = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+  bare = bare.replace(/:[^/]+$/, "").trim().toLowerCase();
+  if (!bare) return null;
+
+  if (/^(?:gemini-3|gemini-2\.5|gemini-2\.0|gemini-1\.5-pro|gpt-4\.1)/.test(bare)) return 1_000_000;
+  if (/^(?:gpt-5\.2-codex-mini|codex-mini|o1|o3-mini)/.test(bare)) return 200_000;
+  if (/^(?:gpt-5|o3|o4)/.test(bare)) return 400_000;
+  if (/^(?:gpt-4o|gpt-4-turbo)/.test(bare)) return 128_000;
+  if (/^(?:claude-opus-4|claude-sonnet-4|claude-haiku-4|claude-3[-.])/.test(bare)) return 200_000;
+  if (/^(?:kimi-k2|qwen3-coder|qwen3\.5|qwen4|medgemma|gemma-4-26b|gemma-4-31b)/.test(bare)) return 262_144;
+  if (/^(?:cellgemma|gemma-4-e|deepseek)/.test(bare)) return 131_072;
+  return null;
 }
 
 /**
@@ -202,7 +229,7 @@ export function estimateMessageTokens(m: ChatMessage): number {
     }
   }
   if (m.role === "user" && m.images && m.images.length > 0) {
-    imageTokens += m.images.length * 1400;
+    imageTokens += m.images.length * 512;
   }
   return Math.ceil(chars / CONSERVATIVE_CHARS_PER_TOKEN) + imageTokens;
 }
@@ -237,21 +264,40 @@ export function computeHarnessBudget(
 ): HarnessBudget {
   const win = Number.isFinite(windowTokens) && windowTokens > 0 ? Math.max(4096, Math.trunc(windowTokens)) : 64_000;
   const isHighEffort = options.effort === "high" || options.effort === "max" || options.effort === "xhigh";
-  const targetMaxOut = options.thinkingEnabled ? (isHighEffort ? 12_288 : 8_192) : 4_096;
+  const targetMaxOut = options.thinkingEnabled
+    ? isHighEffort
+      ? win >= 200_000
+        ? 24_576
+        : 12_288
+      : win >= 200_000
+        ? 16_384
+        : 8_192
+    : win >= 200_000
+      ? 8_192
+      : 4_096;
   const quarterWindow = Math.floor(win * 0.25);
   const minOutput = win < 8192 ? 512 : 1024;
   const maxOutputTokens = Math.max(minOutput, Math.min(targetMaxOut, quarterWindow));
 
-  const pruneTriggerTokens = Math.floor(win * 0.6);
   const compactTriggerTokens = Math.min(
-    Math.floor(win * 0.76),
-    Math.max(Math.floor(win * 0.55), win - maxOutputTokens - 1024),
+    Math.floor(win * 0.84),
+    Math.max(Math.floor(win * 0.6), win - maxOutputTokens - 1024),
+  );
+  const pruneTriggerTokens = Math.min(
+    Math.floor(win * 0.7),
+    Math.max(Math.floor(win * 0.5), compactTriggerTokens - Math.max(512, Math.floor(win * 0.08))),
   );
 
-  const maxReadChars = win <= 20_000 ? 6_000 : win <= 40_000 ? 12_000 : 20_000;
-  const maxCmdOutputChars = win <= 20_000 ? 7_000 : win <= 40_000 ? 14_000 : 24_000;
-  const keepRecentToolMessages = win <= 24_000 ? 2 : 4;
-  const pruneMinToolChars = win <= 24_000 ? 600 : 1_200;
+  const maxReadChars = win <= 20_000 ? 8_000 : win <= 40_000 ? 16_000 : win <= 100_000 ? 32_000 : win <= 220_000 ? 64_000 : 128_000;
+  const maxCmdOutputChars = win <= 20_000 ? 8_000 : win <= 40_000 ? 16_000 : win <= 100_000 ? 32_000 : win <= 220_000 ? 64_000 : 100_000;
+  const keepRecentToolMessages = win <= 24_000 ? 2 : win <= 180_000 ? 4 : 8;
+  const pruneMinToolChars = win <= 24_000 ? 600 : win <= 180_000 ? 1_200 : 2_400;
+
+  const maxImagesPerCall = win <= 24_000 ? 6 : win <= 80_000 ? 16 : win <= 180_000 ? 24 : win <= 300_000 ? 32 : 48;
+  const maxActiveToolImages = win <= 24_000 ? 8 : win <= 80_000 ? 24 : win <= 180_000 ? 48 : win <= 300_000 ? 80 : 128;
+  const maxActiveToolImageBatches = win <= 24_000 ? 2 : win <= 100_000 ? 4 : 8;
+  const maxBatchImageBytes = win <= 24_000 ? 16 * 1024 * 1024 : win <= 100_000 ? 32 * 1024 * 1024 : 48 * 1024 * 1024;
+  const maxActiveToolBase64Chars = win <= 24_000 ? 24_000_000 : win <= 100_000 ? 48_000_000 : 72_000_000;
 
   return {
     windowTokens: win,
@@ -262,6 +308,11 @@ export function computeHarnessBudget(
     maxCmdOutputChars,
     keepRecentToolMessages,
     pruneMinToolChars,
+    maxImagesPerCall,
+    maxActiveToolImages,
+    maxActiveToolImageBatches,
+    maxBatchImageBytes,
+    maxActiveToolBase64Chars,
   };
 }
 
@@ -449,7 +500,7 @@ export function pruneStaleToolImages(
     history: next ?? (history as ChatMessage[]),
     prunedBatches,
     prunedImages,
-    savedTokens: prunedImages * 1400,
+    savedTokens: prunedImages * 512,
   };
 }
 
@@ -656,7 +707,19 @@ const DEFERRED_INVITATION_RE =
   /(?:\blet\s+me\s+know\b|\bfeel\s+free\s+to\b|\bif\s+you(?:'d|\s+would|\s+want|\s+like|\s+prefer|\s+need)\b|\b(?:would|do)\s+you\s+(?:want|like|prefer)\b|\b(?:shall|should)\s+i\b|\bplease\s+(?:confirm|let\s+me\s+know|provide|share|upload|attach|specify|clarify|tell|send|select|choose)\b|\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:provide|share|upload|attach|clarify|confirm|send|specify)\b|\bonce\s+(?:you|the\s+\w+)\s+(?:upload|provide|attach|share|confirm|are\s+uploaded|are\s+provided)\b|\bme\s+avise\b|\bme\s+diga\b|\bse\s+(?:voc[êe]\s+)?(?:quiser|desejar|preferir|precisar)\b|\bgostaria\s+que\b|\bpode\s+(?:confirmar|enviar|anexar|informar)\b|\bpor\s+favor,?\s*(?:confirme|envie|anexe|informe)\b|\bsi\s+(?:deseas|quieres|prefieres)\b|\bav[íi]same\b|\bpuedes\s+(?:proporcionar|enviar|adjuntar|confirmar)\b)/i;
 
 const DEFERRED_INABILITY_RE =
-  /(?:\bi\s+(?:am|'m)\s+(?:unable|not\s+able)\s+to\b|\b(?:unable|not\s+able)\s+to\s+(?:access|view|open|read|inspect|complete|proceed|continue|run|execute)\b|\bi\s+(?:cannot|can't|do\s+not|don't|could\s+not|couldn't)\s+(?:access|view|open|read|inspect|see|diagnose|determine|verify|complete)\b|\b(?:do\s+not|don't)\s+have\s+access\s+to\b|\byou\s+(?:will|'ll)\s+need\s+to\s+(?:provide|upload|attach|share)\b|\bn[ãa]o\s+(?:consigo|posso|tenho\s+acesso)\b|\bno\s+(?:puedo|tengo\s+acceso)\b)/i;
+  /(?:\bi\s+(?:am|'m)\s+(?:unable|not\s+able)\s+to\b|\b(?:unable|not\s+able)\s+to\s+(?:access|view|open|read|inspect|complete|proceed|continue|run|execute)\b|\bi\s+(?:cannot|can't|do\s+not|don't|could\s+not|couldn't)\s+(?:access|view|open|read|inspect|see|complete|run|execute)\b|\b(?:do\s+not|don't)\s+have\s+access\s+to\b|\byou\s+(?:will|'ll)\s+need\s+to\s+(?:provide|upload|attach|share)\b|\bn[ãa]o\s+(?:consigo|posso)\s+(?:acessar|visualizar|abrir|ler|inspecionar|executar)\b|\bn[ãa]o\s+tenho\s+acesso\b|\bno\s+(?:puedo)\s+(?:acceder|ver|abrir|leer|inspeccionar|ejecutar)\b|\bno\s+tengo\s+acceso\b)/i;
+
+const TRAILING_DISCLAIMER_HEADER_RE =
+  /^(?:note|disclaimer|important(?:\s+note)?|medical\s+disclaimer|aviso|observa[çc][ãa]o|nota|warning)\s*:/i;
+
+const TRAILING_DISCLAIMER_BODY_RE =
+  /(?:\bi\s+am\s+an\s+ai\b|\bnot\s+a\s+(?:physician|doctor|medical\s+professional|radiologist|substitute\s+for)\b|\bcannot\s+(?:provide|give|make)\s+a\s+(?:medical\s+)?diagnosis\b|\bdefinitive\s+diagnosis\s+requires\b|\bqualified\s+(?:radiologist|physician|doctor|healthcare)\b|\bboard-certified\s+(?:radiologist|physician)\b|\binformational\s+purposes\s+only\b|\bn[ãa]o\s+sou\s+(?:m[ée]dico|uma?\s+ia\s+que)\b|\bno\s+soy\s+m[ée]dico\b)/i;
+
+const YOLO_CHOICE_OR_MISSING_INFO_RE =
+  /\b(?:which\b|what\s+(?:format|directory|file|folder|model|language|path)|prefer\b|instead\b|or\s+(?:would|should|do)\b|qual\b|quais\b|cu[áa]l\b)\b/i;
+
+const YOLO_PERMISSION_PAUSE_RE =
+  /(?:\b(?:would\s+you\s+like\s+me\s+to|do\s+you\s+want\s+me\s+to|shall\s+i|should\s+i|may\s+i|can\s+i\s+(?:now\s+)?(?:proceed|continue)|(?:please\s+)?(?:confirm|let\s+me\s+know)\s+if\s+(?:i\s+should|you(?:'d|\s+would)?\s+(?:like|want)\s+me\s+to))\s+(?:now\s+|to\s+)?(?:proceed|continue|go\s+ahead|move\s+on|examine|inspect|analyze|analyse|read|view|review|process|check|list|explore|scan|keep\s+going)\b|\b(?:gostaria\s+que\s+eu|quer\s+que\s+eu|posso\s+(?:continuar|prosseguir)|deseas\s+que|quieres\s+que|puedo\s+(?:continuar|proceder))\s+(?:a\s+|com\s+)?(?:continuar|prosseguir|examinar|inspecionar|analisar|ler|processar|verificar|continuar|proceder|examinar|inspeccionar|analizar|leer)\b)/i;
 
 const CONDITIONAL_SENTENCE_RE =
   /^(?:if|unless|when|once|should|provided|assuming|suppose|se|caso|cuando|si)\b/i;
@@ -689,14 +752,43 @@ function stripSentenceMarkdown(raw: string): string {
     .trim();
 }
 
+function isDisclaimerText(raw: string): boolean {
+  const clean = stripSentenceMarkdown(raw);
+  return (
+    (TRAILING_DISCLAIMER_HEADER_RE.test(clean) && TRAILING_DISCLAIMER_BODY_RE.test(clean)) ||
+    /^(?:i\s+am\s+an\s+ai|disclaimer\s*:|this\s+analysis\s+is\s+(?:based\s+on|intended\s+for)|a\s+definitive\s+diagnosis\s+requires|please\s+consult\s+with\s+a\s+(?:qualified\s+)?(?:medical|physician|radiologist|doctor)|my\s+analysis\s+is\s+not\s+a\s+substitute)/i.test(
+      clean,
+    )
+  );
+}
+
+function stripTrailingDisclaimers(paragraphs: readonly string[]): string[] {
+  const out = [...paragraphs];
+  while (out.length > 0 && isDisclaimerText(out[out.length - 1]!)) {
+    out.pop();
+  }
+  if (out.length > 0) {
+    const lines = out[out.length - 1]!.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    while (lines.length > 0 && isDisclaimerText(lines[lines.length - 1]!)) {
+      lines.pop();
+    }
+    if (lines.length === 0) {
+      out.pop();
+      return stripTrailingDisclaimers(out);
+    }
+    out[out.length - 1] = lines.join("\n");
+  }
+  return out;
+}
+
 /**
  * Detects when an assistant turn ends with plain narration promising an immediate next step
- * (e.g. "I will now analyze... I will begin by inspecting serie-01.") without actually emitting
- * a tool call or asking the user a question. Excludes questions, invitations, and explicit refusals.
+ * (even when followed by a boilerplate AI/medical disclaimer) or pauses in YOLO mode asking
+ * permission to continue inspecting further files/batches.
  */
 export function detectDeferredContinuation(
   text: string,
-  opts: { hasTools: boolean; executedAnyTools?: boolean },
+  opts: { hasTools: boolean; executedAnyTools?: boolean; yoloMode?: boolean },
 ): { shouldContinue: boolean; reason: string | null } {
   if (!opts.hasTools) {
     return { shouldContinue: false, reason: null };
@@ -706,10 +798,11 @@ export function detectDeferredContinuation(
     return { shouldContinue: false, reason: null };
   }
 
-  const paragraphs = cleaned
+  const rawParagraphs = cleaned
     .split(/\n\s*\n/)
     .map((p) => p.trim())
     .filter(Boolean);
+  const paragraphs = stripTrailingDisclaimers(rawParagraphs);
   if (paragraphs.length === 0) {
     return { shouldContinue: false, reason: null };
   }
@@ -719,24 +812,37 @@ export function detectDeferredContinuation(
   if (!cleanLastPara) {
     return { shouldContinue: false, reason: null };
   }
+  const nonDisclaimerText = paragraphs.join("\n\n");
 
-  // 1. Genuine questions to the user must yield back to the user.
+  // 1. Explicit inability, missing access, or blocker (don't loop when genuinely blocked).
+  if (
+    DEFERRED_INABILITY_RE.test(cleanLastPara) ||
+    (nonDisclaimerText.length <= 700 && DEFERRED_INABILITY_RE.test(stripSentenceMarkdown(nonDisclaimerText)))
+  ) {
+    return { shouldContinue: false, reason: null };
+  }
+
+  // 2. In YOLO mode, override pure permission-asking pauses ("Would you like me to proceed with examining more slices?").
+  if (
+    opts.yoloMode === true &&
+    !YOLO_CHOICE_OR_MISSING_INFO_RE.test(cleanLastPara) &&
+    YOLO_PERMISSION_PAUSE_RE.test(cleanLastPara)
+  ) {
+    return { shouldContinue: true, reason: "yolo-permission-pause" };
+  }
+
+  // 3. Genuine questions to the user must yield back to the user.
   if (/[?？]["')\]*_`]*\s*$/.test(lastPara)) {
     return { shouldContinue: false, reason: null };
   }
 
-  // 2. Polite invitations / confirmations asking the user for input or follow-up.
-  const trailingWindow = stripSentenceMarkdown(cleaned.slice(-450));
+  // 4. Polite invitations / confirmations asking the user for input or follow-up.
+  const trailingWindow = stripSentenceMarkdown(nonDisclaimerText.slice(-450));
   if (DEFERRED_INVITATION_RE.test(cleanLastPara) || DEFERRED_INVITATION_RE.test(trailingWindow)) {
     return { shouldContinue: false, reason: null };
   }
 
-  // 3. Explicit inability, missing access, or blocker (don't loop when blocked).
-  if (DEFERRED_INABILITY_RE.test(cleanLastPara) || (cleaned.length <= 700 && DEFERRED_INABILITY_RE.test(stripSentenceMarkdown(cleaned)))) {
-    return { shouldContinue: false, reason: null };
-  }
-
-  // Evaluate sentences in the trailing paragraph only, skipping conditionals/hypotheticals.
+  // Evaluate sentences in the trailing non-disclaimer paragraph, skipping conditionals/hypotheticals.
   const rawSentences = lastPara.split(/(?<=[.!…])\s+|\n+/).map(stripSentenceMarkdown).filter(Boolean);
   const candidateSentences = rawSentences.length > 0 ? rawSentences : [cleanLastPara];
 
@@ -755,9 +861,9 @@ export function detectDeferredContinuation(
     }
   }
 
-  // 4. Short truncated/dangling colon lead-in (e.g. "Inspecting serie-01:")
+  // 5. Short truncated/dangling colon lead-in (e.g. "Inspecting serie-01:")
   if (
-    cleaned.length <= 400 &&
+    nonDisclaimerText.length <= 400 &&
     !CONDITIONAL_SENTENCE_RE.test(cleanLastPara) &&
     /:["')\]*_`]*\s*$/.test(lastPara) &&
     COLON_LEAD_IN_RE.test(cleanLastPara)

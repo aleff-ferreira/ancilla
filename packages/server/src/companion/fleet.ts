@@ -347,6 +347,17 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         defaultReasoningEffort: null,
         modelFamily: "qwen",
       };
+    case "medgemma":
+    case "unsloth/medgemma-2-26b-a4b-it-gguf":
+    case "google/medgemma-2-26b-a4b-it":
+      return {
+        contextLength: 262144,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["none", "low", "medium", "high", "max"],
+        defaultReasoningEffort: null,
+        modelFamily: "gemma",
+      };
     case "qwen4":
     case "unsloth/qwen4-35b-a3b-gguf":
       return {
@@ -360,6 +371,10 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
     default:
       return null;
   }
+}
+
+function formatContextLabel(tokens: number): string {
+  return tokens >= 1_048_576 ? `${Math.round(tokens / 1_048_576)}M ctx` : `${Math.round(tokens / 1024)}K ctx`;
 }
 
 function inferKnownLocalModelProfile(rawId: string, aliasFor?: string): KnownLocalModelProfile | null {
@@ -480,7 +495,7 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     const descriptionParts: string[] = [];
     if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
     else if (quant) descriptionParts.push(quant);
-    if (contextLength) descriptionParts.push(`${Math.round(contextLength / 1024)}K ctx`);
+    if (contextLength) descriptionParts.push(formatContextLabel(contextLength));
     if (descriptionParts.length === 0 && rawDescription) {
       descriptionParts.push(rawDescription);
     }
@@ -525,7 +540,7 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     let changed = false;
     if (opts.includeContext && target.contextLength === undefined && source.contextLength !== undefined) {
       target.contextLength = source.contextLength;
-      descriptionParts.push(`${Math.round(source.contextLength / 1024)}K ctx`);
+      descriptionParts.push(formatContextLabel(source.contextLength));
       target.description = descriptionParts.join(" · ");
       changed = true;
     }
@@ -592,7 +607,7 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
       if (ctxPool.length > 0) {
         const minCtx = Math.min(...ctxPool);
         next.contextLength = minCtx;
-        entry.descriptionParts.push(`${Math.round(minCtx / 1024)}K ctx`);
+        entry.descriptionParts.push(formatContextLabel(minCtx));
         next.description = entry.descriptionParts.join(" · ");
         changed = true;
       }
@@ -615,7 +630,7 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     let changed = false;
     if (next.contextLength === undefined) {
       next.contextLength = profile.contextLength;
-      entry.descriptionParts.push(`${Math.round(profile.contextLength / 1024)}K ctx`);
+      entry.descriptionParts.push(formatContextLabel(profile.contextLength));
       next.description = entry.descriptionParts.join(" · ");
       changed = true;
     }

@@ -224,7 +224,7 @@ function pickString(args: Record<string, unknown> | null, keys: string[]): strin
   return null;
 }
 function pickPathSubject(args: Record<string, unknown> | null): string | null {
-  const single = pickString(args, PATH_KEYS) ?? pickString(args, ["directory", "dir"]);
+  const single = pickString(args, PATH_KEYS) ?? pickString(args, ["directory", "dir", "folder"]);
   if (single) {
     return single;
   }

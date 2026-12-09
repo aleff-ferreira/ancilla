@@ -527,7 +527,7 @@ export async function buildMeshInfo(opts: {
   };
 }
 
-const MAX_MESH_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_MESH_BODY_BYTES = 96 * 1024 * 1024;
 const MESH_MEDIA_FILENAME_RE = /^[a-f0-9-]+\.(?:png|jpe?g|webp)$/i;
 const ALLOWED_PROXY_POST_PATHS = new Set([
   "/v1/chat/completions",

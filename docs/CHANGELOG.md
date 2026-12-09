@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.39.2
+
+### New
+
+- **Full-specification context scaling across local and cloud models (`inferModelContextWindowTokens` & `computeHarnessBudget`).** Added specification context-window inference (`packages/server/src/providers/localHarness.ts`, `apiAgentHost.ts`) for OpenAI, Anthropic, Google Gemini, Kimi, Qwen, DeepSeek, MedGemma, CellGemma, and Gemma 4 models when endpoints omit `context_length`, added a `256K` (`262144`) local profile for `medgemma` and `M ctx` formatting for 1M+ windows in `packages/server/src/companion/fleet.ts`, raised the Tailscale mesh proxy body limit (`MAX_MESH_BODY_BYTES`) to `96 MiB` (`packages/server/src/companion/mesh.ts`), and scaled `HarnessBudget` image batch caps, active image memory, file read/command limits, and thinking output budgets up to `32`–`48` images per batch (`48 MiB` per round), `128K` file reads, and `24,576` output tokens for `256K`–`1M` models.
+- **Directory-aware workspace exploration and paginated `read_image`, `list_folder`, and `search_files`.** `ApiAgentHost` now supports `read_image` `directory`/`folder` traversal with natural slice ordering and `offset`/`limit`/`sample_every` contiguous pagination (including byte-budget resume hints), expands `list_folder` with `offset`/`limit` pagination (default `1000`, max `2000`), raises `search_files` default results to `200` (max `500`), raises per-turn tool rounds to `120` (and single-image limit to `16 MiB`), and formats `directory`/`folder` arguments cleanly in the timeline (`packages/ui/src/model/format.ts`).
+
+### Fixed
+
+- **YOLO autonomous execution and trailing-disclaimer continuation (`detectDeferredContinuation`).** Trailing AI/medical disclaimers across paragraph or single-newline boundaries no longer mask deferred-action narrations, and when YOLO auto-approval (`allowAll`) is active, permission-asking pauses between file/image batches automatically continue until the full investigation completes while still yielding on clarifying choices, missing information, and genuine access blockers.
+
 ## 0.39.1
 
 ### New
