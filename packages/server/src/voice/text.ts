@@ -1,4 +1,5 @@
 import { matchTrilingualStop } from "./interrupt.js";
+import { collapseSpelledLetters } from "./normalize.js";
 
 /**
  * The words of a voice call: what is worth saying aloud, how a streaming reply is cut into sentences a speech engine can
@@ -23,6 +24,7 @@ const EN_WORDS = new Set([
   "yes", "what", "when", "where", "who", "why", "how", "which", "can", "could", "would", "should", "will", "shall", "please", "thanks", "thank", "hello",
   "hi", "just", "so", "if", "then", "there", "here", "now", "today", "tomorrow", "yesterday", "about", "from", "by", "as", "up", "out", "some", "any",
   "fix", "run", "build", "test", "open", "check", "read", "start", "stop", "deploy", "commit", "search",
+  "it's", "that's", "what's", "can't", "don't", "won't", "i'm", "you're", "we're", "they're", "isn't", "aren't", "doesn't", "didn't", "spelled",
 ]);
 
 const ES_WORDS = new Set([
@@ -40,7 +42,8 @@ export function wordsOf(text: string): string[] {
 
 /** A guess of the language of a few words: the one whose own common words they hold more of. Ties are "unknown". */
 export function guessLanguage(text: string): Lang {
-  const words = wordsOf(text);
+  const collapsed = collapseSpelledLetters(text);
+  const words = wordsOf(collapsed);
   if (words.length === 0) return "unknown";
   let pt = 0;
   let en = 0;
@@ -78,7 +81,7 @@ export function guessLanguage(text: string): Lang {
 
 /** Whether a single utterance mixes distinct English and Romance (Portuguese/Spanish) words (natural bilingual code-switching). */
 export function hasCodeSwitch(text: string): boolean {
-  const words = wordsOf(text);
+  const words = wordsOf(collapseSpelledLetters(text));
   if (words.length < 3) return false;
   let romance = 0;
   let en = 0;

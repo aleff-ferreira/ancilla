@@ -4,8 +4,9 @@ import { formatPageDiagnostics, type PageDiagnostics } from "../browser/service.
 import { isRestrictedAssistantOrigin, isRestrictedAssistantUrl, originOf } from "../browser/sites.js";
 import { FileError, listFolder, readProjectFile, resolveInRoot, searchProjectFiles } from "../files.js";
 import type { ToolCall, ToolSpec } from "./brain.js";
-import { resolveByFuzzyName } from "./harness.js";
+import { resolveByFuzzyName, scoreNameMatch } from "./harness.js";
 import type { ToolResult } from "./host.js";
+import { collapseSpelledLetters } from "./normalize.js";
 
 /**
  * Provider-independent workspace inspection, process/URL/editor launching, and live page/animation diagnostics for calls
@@ -136,9 +137,21 @@ export class WorkspaceVoiceTools {
 
   resolveProject(named?: string | null): WorkspaceProjectRef | null {
     const all = this.deps.projects();
-    const query = (named ?? "").trim();
+    const query = collapseSpelledLetters(named ?? "").trim();
     if (query) {
-      return resolveByFuzzyName(all, (p) => p.name, query);
+      const byName = resolveByFuzzyName(all, (p) => p.name, query);
+      if (byName) return byName;
+      const scored = all
+        .map((p) => {
+          const base = p.displayCwd.split(/[\\/]/).filter(Boolean).pop() ?? p.name;
+          const score = Math.max(scoreNameMatch(p.name, query), scoreNameMatch(base, query));
+          return { p, score };
+        })
+        .filter((e) => e.score >= 0.6)
+        .sort((a, b) => b.score - a.score);
+      if (scored.length === 1) return scored[0]!.p;
+      if (scored.length > 1 && scored[0]!.score - scored[1]!.score >= 0.06) return scored[0]!.p;
+      return null;
     }
     return this.deps.currentProject();
   }

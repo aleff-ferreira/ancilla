@@ -906,15 +906,22 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <span className="truncate text-sm font-semibold tracking-[-0.01em] text-fg">{name}</span>
-            {view.model ? (
-              <span className="max-w-[136px] truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-muted" title={view.model}>
-                {view.model}
-              </span>
-            ) : null}
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate text-sm font-semibold tracking-[-0.01em] text-fg" title={name}>
+              {name}
+            </span>
             <DotsSixIcon size={13} className="shrink-0 text-subtle/70" aria-hidden="true" />
           </div>
+          {view.model ? (
+            <div className="mt-0.5 flex min-w-0 items-center">
+              <span
+                className="max-w-full truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] leading-tight text-muted"
+                title={view.model}
+              >
+                {view.model}
+              </span>
+            </div>
+          ) : null}
           <div className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted" role="status" aria-live="polite">
             {live ? (
               <span

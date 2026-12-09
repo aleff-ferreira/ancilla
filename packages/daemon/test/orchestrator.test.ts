@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   AncillaStore,
+  ORCHESTRATOR_WAVE_JSON_SCHEMA,
   buildBlackboardArtifact,
   buildOrchestratorWavePrompt,
   buildSmartPresets,
   compileTeamBlueprint,
+  computeArtifactWeights,
+  computeConvergenceMetrics,
   inferAgentCapabilityProfile,
   makeModelRefKey,
   normalizeOrchestratorConfig,
@@ -2019,5 +2022,966 @@ describe("AncillaStore orchestrator_runs persistence & cascade", () => {
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("emergent convergence, closed-loop refine/debate, serial stall recovery & partial salvage", () => {
+  it("parses multi-JSON outputs with trailing comments/commas, infers actions, and parses checklist/hypotheses/perspective", () => {
+    const catalog = buildWorkstationCatalog();
+    const blueprint = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4" },
+      ],
+      catalog,
+      strategy: "emergent-convergence",
+    });
+
+    const raw = [
+      "Debug note: earlier object { \"ignored\": true } should not shadow the real plan.",
+      "{",
+      "  // trailing comments and commas should be tolerated",
+      "  \"thought\": \"Close the loop on contradiction in A1\",",
+      "  \"action\": \"refine\",",
+      "  \"waveGoal\": \"Resolve verification issues\",",
+      "  \"dispatches\": [",
+      "    {",
+      "      \"agentKey\": \"exec_1\",",
+      "      \"taskTitle\": \"Repair auth boundary\",",
+      "      \"perspective\": \"Reflexive Repair Engineer\",",
+      "      \"instructions\": \"Fix the issue flagged in A2\",",
+      "      \"dependsOnArtifacts\": [\"A1\", \"A2\"],",
+      "    },",
+      "  ],",
+      "  \"missionChecklist\": [{ \"id\": \"M1\", \"label\": \"Fix auth bug\", \"status\": \"in-progress\", \"evidenceArtifactIds\": [\"A1\"] }],",
+      "  \"hypotheses\": [{ \"id\": \"H1\", \"statement\": \"Clock skew causes replay\", \"status\": \"corroborated\", \"supportingArtifacts\": [\"A2\"] }],",
+      "}",
+    ].join("\n");
+
+    const parsed = parseWaveDecision(raw, {
+      executors: blueprint.executors,
+      knownArtifactIds: new Set(["A1", "A2"]),
+      workspaceAccess: "workspace-write",
+    });
+    assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.reason);
+    if (!parsed.ok) return;
+    assert.equal(parsed.value.action, "refine");
+    assert.equal(parsed.value.dispatches[0]?.perspective, "Reflexive Repair Engineer");
+    assert.equal(parsed.value.missionChecklist?.[0]?.id, "M1");
+    assert.equal(parsed.value.hypotheses?.[0]?.status, "corroborated");
+
+    // Empty Blackboard must reject refine and debate
+    const rejected = parseWaveDecision(raw, {
+      executors: blueprint.executors,
+      knownArtifactIds: new Set(),
+      workspaceAccess: "workspace-write",
+    });
+    assert.equal(rejected.ok, false);
+
+    // Omitting action with valid dispatches infers "dispatch"
+    const inferred = parseWaveDecision(
+      JSON.stringify({
+        thought: "Implicit dispatch",
+        waveGoal: "Run",
+        dispatches: [{ agentKey: "exec_1", taskTitle: "Inspect", instructions: "Inspect repo" }],
+      }),
+      {
+        executors: blueprint.executors,
+        knownArtifactIds: new Set(),
+        workspaceAccess: "read-only",
+      },
+    );
+    assert.equal(inferred.ok, true);
+    if (inferred.ok) assert.equal(inferred.value.action, "dispatch");
+  });
+
+  it("auto-triggers closed-loop dialectical debate on contradicted verdicts and updates convergence metrics", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        verificationPolicy: "strict",
+        workspaceAccess: "read-only",
+        maxWaves: 6,
+      },
+      true,
+    );
+    assert.equal(config.strategy, "emergent-convergence");
+    assert.equal(config.maxWaves, 6);
+
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    assert.ok(blueprint.synergies.some((s) => s.kind === "iterative-reflexion-loop"));
+    assert.ok(blueprint.synergies.some((s) => s.kind === "dialectical-debate"));
+    assert.ok(blueprint.synergies.some((s) => s.kind === "recursive-refinement"));
+
+    let planCount = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-emergent-debate",
+        sessionId: "sess-em",
+        prompt: "Verify whether all images in Rosalva were inspected",
+        config,
+        blueprint,
+        workspaceSnapshot: "Image directories: ./ (12), sub/ (8)",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            planCount += 1;
+            if (planCount === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Start empirical check.",
+                  action: "dispatch",
+                  waveGoal: "Empirical scan",
+                  dispatches: [
+                    {
+                      agentKey: blueprint.executors[0]!.agentKey,
+                      taskTitle: "Inspect images",
+                      perspective: "Empirical Investigator",
+                      instructions: "Count and inspect workspace images.",
+                      mode: "read-only",
+                    },
+                  ],
+                  missionChecklist: [{ id: "M1", label: "Inspect all image folders", status: "in-progress" }],
+                }),
+                usage: null,
+              };
+            }
+            // Attempt to synthesize early — engine must enforce Wave 2 verify AND Wave 3 debate after contradiction!
+            return {
+              text: JSON.stringify({
+                thought: "Try synthesizing.",
+                action: "synthesize",
+                waveGoal: "Done",
+                dispatches: [],
+                missionChecklist: [{ id: "M1", label: "Inspect all image folders", status: "verified" }],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Emergent Converged Synthesis\nResolved contradiction across sub/ folder.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Found 12 images in root.\n### Confidence\nhigh",
+              usage: null,
+              toolCalls: 2,
+              error: null,
+            };
+          }
+          if (req.wave === 2) {
+            return {
+              status: "completed",
+              text: "### Summary\nMissed 8 images in sub/ folder!\n### Verdict\ncontradicted\n### Confidence\nhigh",
+              usage: null,
+              toolCalls: 2,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: "### Key Findings\n- Confirmed all 20 images across root (12) and sub/ (8).\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 3,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.view.waves.length, 3, "Wave 1 dispatch + Wave 2 verify + Wave 3 auto-debate");
+    assert.equal(outcome.view.waves[1]?.kind, "verify");
+    assert.equal(outcome.view.waves[2]?.kind, "debate");
+    assert.ok(outcome.view.convergence);
+    assert.equal(outcome.view.convergence.unresolvedContradictions, 0, "contradiction must be resolved after Wave 3 debate");
+    assert.ok(outcome.view.convergence.score >= 70, `expected high convergence score, got ${outcome.view.convergence.score}`);
+    assert.ok(outcome.view.synergiesTriggered.includes("Dialectical Multi-Agent Debate"));
+    const recomputed = computeConvergenceMetrics(outcome.view);
+    assert.equal(recomputed.score, outcome.view.convergence.score);
+  });
+
+  it("recovers stalled parallel local executors via serial retry, salvages partial tool work, and never reports phantom W2/6 on Wave-1 failure", async () => {
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 6,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+
+    // Case A: Both fail with stream stall concurrently -> serial recovery succeeds 1-at-a-time
+    const attemptsByDispatch = new Map<string, number>();
+    let activeSerialCount = 0;
+    let maxDuringRetry = 0;
+    const recovered = await runOrchestratorEngine(
+      {
+        runId: "run-serial-recovery",
+        sessionId: "sess-rec",
+        prompt: "Inspect all images in Rosalva",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            // Fail Wave 1 plan to test orthogonal fallback + serial recovery, then synthesize on Wave 2
+            if (attemptsByDispatch.size === 0) {
+              return { text: "invalid plan to test orthogonal fallback + recovery", usage: null };
+            }
+            return {
+              text: JSON.stringify({
+                thought: "Both recovered artifacts complete the mission.",
+                action: "synthesize",
+                waveGoal: "Synthesize",
+                dispatches: [],
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Recovered Synthesis\nBoth medgemma passes completed serially.", usage: null };
+        },
+        runExecutor: async (req) => {
+          const n = (attemptsByDispatch.get(req.dispatchId) ?? 0) + 1;
+          attemptsByDispatch.set(req.dispatchId, n);
+          if (n === 1) {
+            return {
+              status: "failed",
+              text: "",
+              usage: null,
+              toolCalls: 6,
+              error: "other: The model stream stalled without sending data for 60000ms",
+            };
+          }
+          activeSerialCount += 1;
+          maxDuringRetry = Math.max(maxDuringRetry, activeSerialCount);
+          await new Promise((r) => setTimeout(r, 15));
+          activeSerialCount -= 1;
+          return {
+            status: "completed",
+            text: `### Key Findings\n- Recovered findings for ${req.executor.callsign}\n### Confidence\nhigh`,
+            usage: null,
+            toolCalls: 7,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(recovered.status, "completed");
+    assert.equal(maxDuringRetry, 1, "serial retry must run failed dispatches 1-at-a-time");
+    assert.equal(recovered.view.blackboard.length, 2);
+    assert.equal(recovered.view.waves[0]?.dispatches.every((d) => d.retried === true), true);
+    // Fallback Wave 1 must assign distinct orthogonal perspectives even for duplicate models
+    assert.notEqual(
+      recovered.view.waves[0]?.dispatches[0]?.perspective,
+      recovered.view.waves[0]?.dispatches[1]?.perspective,
+    );
+
+    // Case B: Persistent stall with partial tool trace -> salvaged into partial synthesis instead of losing work
+    const salvaged = await runOrchestratorEngine(
+      {
+        runId: "run-partial-salvage",
+        sessionId: "sess-rec",
+        prompt: "Inspect all images in Rosalva",
+        config: { ...config, maxWaves: 1 },
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) =>
+          req.kind === "plan"
+            ? { text: "bad json", usage: null }
+            : { text: "## Salvaged Synthesis\nUsed preserved tool trace.", usage: null },
+        runExecutor: async () => ({
+          status: "failed",
+          text: "",
+          usage: null,
+          toolCalls: 7,
+          error: "other: The model stream stalled without sending data for 120000ms",
+          toolTrace: ["list_folder: . => 14 images found", "read_image: img_01.png => loaded"],
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(salvaged.status, "partial");
+    assert.ok(salvaged.view.blackboard.length >= 1, "tool trace must be salvaged onto Blackboard");
+    assert.equal(salvaged.view.blackboard[0]?.salvagedPartial, true);
+
+    // Case C: Total Wave 1 failure with zero output -> fails cleanly at W1/6 (never phantom W2/6!)
+    const totalFail = await runOrchestratorEngine(
+      {
+        runId: "run-w1-fail",
+        sessionId: "sess-rec",
+        prompt: "Inspect all images",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async () => ({ text: "bad json", usage: null }),
+        runExecutor: async () => ({
+          status: "failed",
+          text: "",
+          usage: null,
+          toolCalls: 0,
+          error: "Local GPU offline",
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(totalFail.status, "failed");
+    assert.equal(totalFail.view.waves.length, 1);
+    assert.equal(totalFail.view.wave, 1, "must report wave 1, never phantom W2/6 on empty Blackboard");
+  });
+
+  it("includes Emergent Convergence Council in smart presets and supports up to 12 waves", () => {
+    const catalog = buildWorkstationCatalog();
+    const presets = buildSmartPresets(catalog);
+    const emergent = presets.find((p) => p.strategy === "emergent-convergence");
+    assert.ok(emergent, "smart presets must include an emergent-convergence council preset");
+    const cfg = normalizeOrchestratorConfig(
+      { orchestrator: emergent.orchestrator, executors: emergent.executors, strategy: "emergent-convergence", maxWaves: 12 },
+      true,
+    );
+    assert.equal(cfg.maxWaves, 12);
+  });
+
+  it("enforces strict JSON schema compliance, recovers Wave 2 artifact refs from prose, engages Convergence Controller on Wave 2 plan failure, and rejects salvagedPartial contradiction resolution", async () => {
+    // 1. OpenAI strict:true schema compliance check (every property in every object node is in required[])
+    const checkStrict = (node: Record<string, unknown>, path = "$"): string[] => {
+      const issues: string[] = [];
+      if (node["type"] === "object" && node["properties"] && typeof node["properties"] === "object") {
+        const req = new Set(Array.isArray(node["required"]) ? (node["required"] as string[]) : []);
+        for (const [k, v] of Object.entries(node["properties"] as Record<string, Record<string, unknown>>)) {
+          if (!req.has(k)) issues.push(`${path}.${k}`);
+          issues.push(...checkStrict(v, `${path}.${k}`));
+        }
+      }
+      if (node["type"] === "array" && node["items"] && typeof node["items"] === "object") {
+        issues.push(...checkStrict(node["items"] as Record<string, unknown>, `${path}[]`));
+      }
+      return issues;
+    };
+    assert.deepEqual(checkStrict(ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>), []);
+
+    const catalog = buildWorkstationCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", role: "Investigator" },
+          { providerId: "api", accountId: "local", modelId: "qwen4", role: "Falsifier" },
+        ],
+        strategy: "emergent-convergence",
+        verificationPolicy: "strict",
+        workspaceAccess: "read-only",
+        maxWaves: 4,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: { gpuCount: 2, totalGpuVramMiB: 49_152, gpus: [] },
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    // 2. Recover artifact IDs mentioned in instructions/labels on action="verify"
+    const recoveredVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Cross-check A1",
+        action: "verify",
+        waveGoal: "Verify A1",
+        dispatches: [
+          {
+            agentKey: "exec_2",
+            taskTitle: "Audit Artifact A1",
+            instructions: "Independently verify every factual claim in A1.",
+            dependsOnArtifacts: [],
+            verifyArtifactId: null,
+          },
+        ],
+      }),
+      { executors: blueprint.executors, knownArtifactIds: new Set(["A1", "A2"]), workspaceAccess: "read-only" },
+    );
+    assert.equal(recoveredVerify.ok, true);
+    if (recoveredVerify.ok) {
+      assert.equal(recoveredVerify.value.dispatches[0]?.verifyArtifactId, "A1");
+      assert.deepEqual(recoveredVerify.value.dispatches[0]?.dependsOnArtifacts, ["A1"]);
+    }
+
+    // 3. Wave 2 planning failure triggers deterministic Verification via Convergence Controller instead of aborting after Wave 1
+    let planWave = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-w2-recovery",
+        sessionId: "sess-w2",
+        prompt: "Audit image access and verify findings.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            planWave += 1;
+            if (planWave === 1) {
+              return {
+                text: JSON.stringify({
+                  thought: "Wave 1 exploration",
+                  action: "dispatch",
+                  waveGoal: "Explore",
+                  dispatches: [
+                    { agentKey: "exec_1", taskTitle: "Inspect", instructions: "Inspect all files", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null },
+                  ],
+                }),
+                usage: null,
+              };
+            }
+            if (planWave <= 3) {
+              // Fail Wave 2 planning + retry! Convergence Controller must step in with deterministic verify wave.
+              return { text: "not valid json at all", usage: null };
+            }
+            return {
+              text: JSON.stringify({
+                thought: "Verified and ready.",
+                action: "synthesize",
+                waveGoal: "Synthesize",
+                dispatches: [],
+              }),
+              usage: null,
+            };
+          }
+          // Synthesis omits visual media -> engine must preserve Blackboard mediaMarkdown automatically
+          assert.ok(req.prompt.includes("Certainty-Weighted Epistemic Evidence Ranking"));
+          return { text: "## Emergent Answer\nAll claims verified.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Found 5 images.\n### Confidence\nhigh",
+              mediaMarkdown: ["![Preview](/api/mesh/media/preview.png)"],
+              usage: null,
+              toolCalls: 4,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: "### Verdict\nverified\n### Key Findings\n- Independently confirmed all 5 images.\n### Confidence\nhigh",
+            usage: null,
+            toolCalls: 2,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.view.waves.length, 2, "Convergence Controller must execute deterministic Wave 2 verify after Wave 2 JSON failure");
+    assert.equal(outcome.view.waves[1]?.kind, "verify");
+    assert.ok(outcome.synthesis?.includes("![Preview](/api/mesh/media/preview.png)"), "missing Blackboard mediaMarkdown must be preserved in final synthesis");
+
+    // 4. salvagedPartial refine artifact must NEVER resolve an unresolved contradiction, and computeArtifactWeights ranks verified > salvaged
+    const mockView: OrchestratorRunView = {
+      ...outcome.view,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "W1",
+          orchestratorThought: "",
+          startedAt: "",
+          endedAt: "",
+          dispatches: [{ ...outcome.view.waves[0]!.dispatches[0]!, artifactId: "A1", toolCalls: 5 }],
+        },
+        {
+          wave: 2,
+          kind: "verify",
+          goal: "W2",
+          orchestratorThought: "",
+          startedAt: "",
+          endedAt: "",
+          dispatches: [{ ...outcome.view.waves[1]!.dispatches[0]!, artifactId: "A2", verifyArtifactId: "A1", dependsOnArtifacts: ["A1"], toolCalls: 3 }],
+        },
+        {
+          wave: 3,
+          kind: "refine",
+          goal: "W3",
+          orchestratorThought: "",
+          startedAt: "",
+          endedAt: "",
+          dispatches: [{ ...outcome.view.waves[0]!.dispatches[0]!, dispatchId: "d3", wave: 3, artifactId: "A3", dependsOnArtifacts: ["A1", "A2"], toolCalls: 1 }],
+        },
+      ],
+      blackboard: [
+        { ...outcome.view.blackboard[0]!, artifactId: "A1", wave: 1, verdict: null, verifiedArtifactId: null },
+        { ...outcome.view.blackboard[1]!, artifactId: "A2", wave: 2, verdict: "contradicted", verifiedArtifactId: "A1" },
+        { ...outcome.view.blackboard[0]!, artifactId: "A3", wave: 3, verdict: null, verifiedArtifactId: null, salvagedPartial: true, confidence: "low" },
+      ],
+    };
+    const convWithSalvage = computeConvergenceMetrics(mockView);
+    assert.equal(convWithSalvage.unresolvedContradictions, 1, "salvagedPartial refine must NOT clear unresolvedContradictions");
+    const weights = computeArtifactWeights(mockView);
+    const salvagedWeight = weights.find((w) => w.artifactId === "A3")!.weight;
+    assert.ok(salvagedWeight < 0.5, `salvagedPartial artifact weight must be heavily downweighted, got ${salvagedWeight}`);
+  });
+
+  it("serializes same-local-model vision/single-slot dispatches (2x medgemma) without blocking cloud or distinct cohosted local peers", async () => {
+    const baseCatalog = buildWorkstationCatalog();
+    // Add a text-only multi-slot local model and a single-slot transformers local model for slot-cap verification
+    const textMultiSlot: OrchestratorCatalogEntry = {
+      refKey: makeModelRefKey("api", "api-mesh-local", "llama3-8b-text"),
+      providerId: "api",
+      providerDisplayName: "API / Local",
+      accountId: "api-mesh-local",
+      accountLabel: "Local GPU",
+      modelId: "llama3-8b-text",
+      canonicalId: "llama3-8b-text",
+      displayLabel: "Llama 3 8B",
+      description: "Local 8B text model",
+      locality: "local",
+      available: true,
+      unavailableReason: null,
+      isCanonicalDuplicate: false,
+      aliasFor: null,
+      profile: inferAgentCapabilityProfile({
+        providerId: "api",
+        modelId: "llama3-8b-text",
+        locality: "local",
+        hasVision: false,
+        estimatedVramMiB: 6_000,
+        parallelSlots: 2,
+      }),
+    };
+    const singleSlotLocal: OrchestratorCatalogEntry = {
+      ...textMultiSlot,
+      refKey: makeModelRefKey("api", "api-mesh-local", "single-slot-local"),
+      modelId: "single-slot-local",
+      canonicalId: "single-slot-local",
+      displayLabel: "Single-Slot Local",
+      profile: inferAgentCapabilityProfile({
+        providerId: "api",
+        modelId: "single-slot-local",
+        locality: "local",
+        hasVision: false,
+        estimatedVramMiB: 6_000,
+        parallelSlots: 1,
+      }),
+    };
+    const catalog = [...baseCatalog, textMultiSlot, singleSlotLocal];
+
+    // 1. Screenshot 2 topology: Cloud Lead + 2x local medgemma (vision) + 1 cloud peer, maxParallel=2
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "claude", accountId: null, modelId: "claude-sonnet-4-6", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 1,
+        maxParallel: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+    assert.equal(blueprint.gpuSchedule.localBatchingActive, false, "single local weight group does not trigger weight-swap batching");
+    assert.equal(blueprint.gpuSchedule.cohostGroups.length, 1);
+    assert.equal(blueprint.gpuSchedule.cohostGroups[0]?.maxGroupParallel, 1, "shared local vision model must cap same-model concurrency to 1");
+    assert.match(blueprint.gpuSchedule.cohostGroups[0]?.serializationReason ?? "", /vision/i);
+
+    // Verify multi-slot text-only vs single-slot local cap inference
+    const bpMultiSlot = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: [
+        { providerId: "api", accountId: "api-mesh-local", modelId: "llama3-8b-text" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "llama3-8b-text" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+    assert.equal(bpMultiSlot.gpuSchedule.cohostGroups[0]?.maxGroupParallel, 2, "text-only local model with 2 parallelSlots allows 2 concurrent dispatches");
+
+    const bpSingleSlot = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: [
+        { providerId: "api", accountId: "api-mesh-local", modelId: "single-slot-local" },
+        { providerId: "api", accountId: "api-mesh-local", modelId: "single-slot-local" },
+      ],
+      catalog,
+      hardware: HARDWARE_2X4090,
+    });
+    assert.equal(bpSingleSlot.gpuSchedule.cohostGroups[0]?.maxGroupParallel, 1, "single-slot local runtime must cap concurrency to 1");
+
+    // Execute Wave 1 with [MEDGEMMA, MEDGEMMA-2, SONNET] and maxParallel=2:
+    // MEDGEMMA & MEDGEMMA-2 must NEVER overlap, while SONNET must overlap MEDGEMMA (zero head-of-line blocking!).
+    let activeMedgemma = 0;
+    let maxMedgemma = 0;
+    let cloudOverlappedMedgemma = false;
+    let sawWaitingForSlotActivity = false;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-same-model-slot-cap",
+        sessionId: "sess-slot",
+        prompt: "Inspect all project images cleanly without GPU stall",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: (v) => {
+          if (v.waves[0]?.dispatches.some((d) => d.activity === "Waiting for local GPU slot")) {
+            sawWaitingForSlotActivity = true;
+          }
+        },
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Dispatch 2x medgemma + sonnet.",
+                action: "dispatch",
+                waveGoal: "Multimodal inspection",
+                dispatches: blueprint.executors.map((e, i) => ({
+                  agentKey: e.agentKey,
+                  taskTitle: `Inspect ${i + 1}`,
+                  instructions: "Inspect images",
+                  mode: "read-only",
+                })),
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Synthesis\nAll images inspected cleanly.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.executor.modelId === "medgemma") {
+            activeMedgemma += 1;
+            maxMedgemma = Math.max(maxMedgemma, activeMedgemma);
+            await new Promise((r) => setTimeout(r, 35));
+            activeMedgemma -= 1;
+          } else {
+            await new Promise((r) => setTimeout(r, 12));
+            if (activeMedgemma > 0) cloudOverlappedMedgemma = true;
+          }
+          return { status: "completed", text: `Findings from ${req.executor.callsign}`, usage: null, toolCalls: 3, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.view.blackboard.length, 3, "all 3 executors (2x medgemma + sonnet) must complete");
+    assert.equal(maxMedgemma, 1, "2x medgemma must NEVER run concurrently against the same local vision backend");
+    assert.equal(cloudOverlappedMedgemma, true, "cloud executor must run concurrently with first medgemma without head-of-line blocking");
+    assert.equal(sawWaitingForSlotActivity, true, "queued duplicate local executor should surface 'Waiting for local GPU slot' activity");
+
+    // 2. Aborting while second same-model executor waits for GPU slot cleanly cancels it
+    const abortCtrl = new AbortController();
+    const abortedOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-slot-abort",
+        sessionId: "sess-slot-abort",
+        prompt: "Abort during local slot wait",
+        config: {
+          ...config,
+          executors: config.executors.slice(0, 2),
+        },
+        blueprint: compileTeamBlueprint({
+          orchestrator: config.orchestrator,
+          executors: config.executors.slice(0, 2),
+          catalog,
+          hardware: HARDWARE_2X4090,
+          workspaceAccess: "read-only",
+        }),
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async () => ({
+          text: JSON.stringify({
+            thought: "Dispatch 2x medgemma.",
+            action: "dispatch",
+            waveGoal: "Wait abort test",
+            dispatches: [
+              { agentKey: "exec_1", taskTitle: "First", instructions: "First", mode: "read-only" },
+              { agentKey: "exec_2", taskTitle: "Second", instructions: "Second", mode: "read-only" },
+            ],
+          }),
+          usage: null,
+        }),
+        runExecutor: async () => {
+          abortCtrl.abort();
+          return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "aborted" };
+        },
+      },
+      abortCtrl.signal,
+    );
+    assert.equal(abortedOutcome.status, "cancelled");
+    assert.equal(
+      abortedOutcome.view.waves[0]?.dispatches.every((d) => d.status === "cancelled"),
+      true,
+      "queued same-model peer must be marked cancelled when aborted during local GPU slot wait",
+    );
+  });
+
+  it("serializes same-model tailnet peer vision executors without blocking local/cloud lanes, and never penalizes verifier artifacts in computeArtifactWeights", async () => {
+    const tailnetCatalog: OrchestratorCatalogEntry[] = [
+      ...buildWorkstationCatalog(),
+      makeCatalogEntry({
+        providerId: "api",
+        providerDisplayName: "API",
+        accountId: "api-mesh-calderon-workstation",
+        accountLabel: "calderon-workstation",
+        modelId: "medgemma",
+        displayLabel: "medgemma",
+        locality: "tailnet",
+        hasVision: true,
+        supportsTools: true,
+      }),
+    ];
+
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        executors: [
+          { providerId: "api", accountId: "api-mesh-calderon-workstation", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-calderon-workstation", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 1,
+        maxParallel: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: tailnetCatalog,
+      hardware: HARDWARE_2X4090,
+      workspaceAccess: "read-only",
+    });
+
+    assert.equal(blueprint.gpuSchedule.localBatchingActive, false, "remote tailnet peer must not trigger host-local VRAM batching against local qwen4");
+    const tailnetGroup = blueprint.gpuSchedule.cohostGroups.find((g) => g.canonicalModelId.toLowerCase() === "medgemma");
+    assert.ok(tailnetGroup, "tailnet 2x medgemma must form a concurrency-bounded schedule group");
+    assert.equal(tailnetGroup.agentKeys.length, 2);
+    assert.equal(tailnetGroup.maxGroupParallel, 1, "shared tailnet vision model must cap same-model concurrency to 1");
+    assert.match(tailnetGroup.serializationReason ?? "", /vision/i);
+
+    let activeTailnet = 0;
+    let maxTailnet = 0;
+    let localOverlappedTailnet = false;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-tailnet-slot-cap",
+        sessionId: "sess-tailnet",
+        prompt: "Inspect Rosalva images over Tailscale without colliding on calderon-workstation",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "plan") {
+            return {
+              text: JSON.stringify({
+                thought: "Dispatch 2x tailnet medgemma + local qwen4.",
+                action: "dispatch",
+                waveGoal: "Tailnet + local execution",
+                dispatches: blueprint.executors.map((e, i) => ({
+                  agentKey: e.agentKey,
+                  taskTitle: `Inspect ${i + 1}`,
+                  instructions: "Inspect images",
+                  mode: "read-only",
+                })),
+              }),
+              usage: null,
+            };
+          }
+          return { text: "## Synthesis\nCompleted across tailnet and local peers.", usage: null };
+        },
+        runExecutor: async (req) => {
+          if (req.executor.locality === "tailnet") {
+            activeTailnet += 1;
+            maxTailnet = Math.max(maxTailnet, activeTailnet);
+            await new Promise((r) => setTimeout(r, 35));
+            activeTailnet -= 1;
+          } else {
+            await new Promise((r) => setTimeout(r, 12));
+            if (activeTailnet > 0) localOverlappedTailnet = true;
+          }
+          return { status: "completed", text: `Done ${req.executor.callsign}`, usage: null, toolCalls: 2, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(outcome.status, "completed");
+    assert.equal(maxTailnet, 1, "2x tailnet medgemma on same peer must serialize cleanly");
+    assert.equal(localOverlappedTailnet, true, "local qwen4 must run concurrently with tailnet medgemma");
+
+    // Verify computeArtifactWeights never penalizes a verifier artifact for issuing a "contradicted" verdict against another artifact
+    const weights = computeArtifactWeights({
+      waves: [],
+      blackboard: [
+        {
+          artifactId: "A1",
+          wave: 1,
+          dispatchId: "d1",
+          agentKey: "exec_1",
+          callsign: "BUILDER",
+          providerId: "api",
+          modelId: "qwen4",
+          displayLabel: "builder",
+          role: "Builder",
+          mode: "read-only",
+          taskTitle: "Initial draft",
+          summary: "Draft",
+          content: "Claimed X=1",
+          keyFindings: [],
+          filesModified: [],
+          mediaMarkdown: [],
+          uncertainties: [],
+          confidence: "high",
+          verdict: null,
+          verifiedArtifactId: null,
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          artifactId: "A2",
+          wave: 2,
+          dispatchId: "d2",
+          agentKey: "exec_2",
+          callsign: "VERIFIER",
+          providerId: "claude",
+          modelId: "claude-sonnet-4-6",
+          displayLabel: "verifier",
+          role: "Verifier",
+          mode: "read-only",
+          taskTitle: "Audit A1",
+          summary: "Caught error",
+          content: "X is actually 2. Verdict: contradicted.",
+          keyFindings: [],
+          filesModified: [],
+          mediaMarkdown: [],
+          uncertainties: [],
+          confidence: "high",
+          verdict: "contradicted",
+          verifiedArtifactId: "A1",
+          createdAt: "2026-01-01T00:00:01Z",
+        },
+      ],
+    });
+    const wA1 = weights.find((w) => w.artifactId === "A1")!;
+    const wA2 = weights.find((w) => w.artifactId === "A2")!;
+    assert.ok(wA2.weight > wA1.weight * 2, `verifier A2 (${wA2.weight}) must strongly outrank contradicted target A1 (${wA1.weight})`);
+    assert.ok(wA1.reasons.includes("contradicted"));
+    assert.ok(!wA2.reasons.includes("contradicted"), "verifier A2 must not be penalized as contradicted");
+    assert.ok(wA2.reasons.includes("audit:contradicted"));
   });
 });

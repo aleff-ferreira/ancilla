@@ -9,6 +9,7 @@ import { makeBrain, makeBrowseBrain, type BrainContext, type BrainFactoryDeps, t
 import type { BrainProvider, BrainRequest, ChatMessage, ToolCall } from "./brain.js";
 import type { MuseBrainHost, MuseThreadBrain } from "./muse-brain.js";
 import { AssistantVoiceHost, TaskHub } from "./assistant-host.js";
+import { ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
 import type { VoiceConnectors } from "./tools.js";
 import type { HarnessReader } from "./harness.js";
 import type { WorkspaceVoiceDeps } from "./workspace-tools.js";
@@ -24,7 +25,7 @@ import type { ClientMessage, ServerMessage, TurnMetrics } from "./protocol.js";
 import { serialize } from "./protocol.js";
 import { systemScheduler, type Scheduler } from "./scheduler.js";
 import { VoiceSession } from "./session.js";
-import { isTalkerBrain, primeBrain, standalonePrefix, standaloneQuestion } from "./talker.js";
+import { isTalkerBrain, primeBrain, standalonePrefix, standaloneQuestion, TalkerTurn } from "./talker.js";
 import { guessLanguage, hasCodeSwitch } from "./text.js";
 import { selectToolsForTurn } from "./tool-router.js";
 import { S2sVoiceTransport, type S2sTransportOptions } from "./s2s-transport.js";
@@ -103,6 +104,8 @@ export interface VoiceServiceDeps {
   connectors?: VoiceConnectors | null;
   /** Workspace inspection, authorized process/URL launching, and live page/animation diagnostics. */
   workspace?: WorkspaceVoiceDeps | null;
+  /** Full Ancilla app control, interactive terminal sessions, filesystem ops, and host computer automation. */
+  computer?: ComputerToolsDeps | null;
   /** Shared user authorization hub for inline call-card prompts. */
   authorizations?: AuthorizationHub | null;
   scheduler?: Scheduler;
@@ -688,8 +691,25 @@ export class VoiceService {
       this.brainDeps(),
     );
     void activeChosen.brain.warm?.();
+    const callComputerTools = this.deps.computer ? new ComputerTools(this.deps.computer) : null;
     const host = new AssistantVoiceHost({
-      liveControls: { spec: controlTool(hello.appControls === true), run: (call, context) => session.controlFromModel(call, context) },
+      liveControls: {
+        spec: controlTool(hello.appControls === true, Boolean(callComputerTools)),
+        run: async (call, context) => {
+          if (callComputerTools) {
+            try {
+              const parsed = JSON.parse(call.arguments || "{}") as unknown;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const ext = await callComputerTools.runControlAppExtension(parsed as Record<string, unknown>, context);
+                if (ext !== null) return ext;
+              }
+            } catch {
+              /* fall through to live call controls */
+            }
+          }
+          return session.controlFromModel(call, context);
+        },
+      },
       assistant,
       conversations: store,
       conversationId: conversation,
@@ -700,6 +720,7 @@ export class VoiceService {
       ...(this.deps.browse ? { browse: this.deps.browse } : {}),
       ...(this.deps.connectors ? { connectors: this.deps.connectors } : {}),
       ...(this.deps.workspace ? { workspace: this.deps.workspace } : {}),
+      ...(this.deps.computer ? { computer: this.deps.computer } : {}),
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: activeChosen.brain.label, recentSwitch: recentSwitchLabel }),
       ...(this.deps.workers ? { workers: this.deps.workers } : {}),
@@ -1011,7 +1032,30 @@ export class VoiceService {
       this.brainDeps(),
     );
 
+    const turnComputerTools = this.deps.computer ? new ComputerTools(this.deps.computer) : null;
+    const ownCall = [...this.calls.values()].find(c => !c.ended && c.deviceId === deviceId && c.conversation === input.conversationId);
     const host = new AssistantVoiceHost({
+      ...(turnComputerTools
+        ? {
+            liveControls: {
+              spec: controlTool(Boolean(ownCall), true),
+              run: async (call, context) => {
+                try {
+                  const parsed = JSON.parse(call.arguments || "{}") as unknown;
+                  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    const ext = await turnComputerTools.runControlAppExtension(parsed as Record<string, unknown>, context);
+                    if (ext !== null) return ext;
+                  }
+                } catch {
+                  /* fall through */
+                }
+                return ownCall
+                  ? ownCall.session.controlFromModel(call, context)
+                  : { ok: false, text: "That call control requires an active voice call." };
+              },
+            },
+          }
+        : {}),
       assistant,
       conversations: store,
       conversationId: input.conversationId,
@@ -1022,6 +1066,7 @@ export class VoiceService {
       ...(this.deps.browse ? { browse: this.deps.browse } : {}),
       ...(this.deps.connectors ? { connectors: this.deps.connectors } : {}),
       ...(this.deps.workspace ? { workspace: this.deps.workspace } : {}),
+      ...(this.deps.computer ? { computer: this.deps.computer } : {}),
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: chosen.brain.label, recentSwitch: null }),
       ...(this.deps.workers ? { workers: this.deps.workers } : {}),
@@ -1043,10 +1088,14 @@ export class VoiceService {
       }
     }
 
-    const ownCall = [...this.calls.values()].find(c => !c.ended && c.deviceId === deviceId && c.conversation === input.conversationId);
     const action = ownCall ? ownCall.session.requestedControl(cleanText, source) : directLiveAction(cleanText, host.persona().name);
-    const control = action && ownCall ? await ownCall.session.applyLiveAction(action)
-      : action ? { ok: false, text: "There is no active call in this conversation on this device." } : null;
+    const control = action && ownCall
+      ? await ownCall.session.applyLiveAction(action)
+      : action && typeof action === "string" && action.startsWith("open_") && this.deps.computer?.ancilla
+        ? await this.deps.computer.ancilla.execute("navigate", { tab: action.slice(5) }, { turn, isPreAuthorized: this.deps.computer.isPreAuthorized() })
+        : action
+          ? { ok: false, text: "There is no active call in this conversation on this device." }
+          : null;
     const assignment = control
       ? { text: control.text, ...(control.ok ? { tool: "control_app" } : {}) }
       : await host.assignNamed(cleanText, turn, clientTurnId ? JSON.stringify([deviceId, clientTurnId]) : undefined, source);
@@ -1067,6 +1116,7 @@ export class VoiceService {
         compact: talker,
         codeSwitched: hasCodeSwitch(cleanText),
         liveState: host.liveState(),
+        liveControls: host.tools().some((t) => t.name === "control_app"),
       });
       const fullContext = [approvalOutcomeNote, context, prompt.context]
         .filter((part): part is string => Boolean(part && part.trim() !== ""))
@@ -1086,41 +1136,66 @@ export class VoiceService {
           });
       const rounds: ChatMessage[] = [];
       const abort = new AbortController();
-      for (let round = 1; round <= 6; round += 1) {
-        const calls: ToolCall[] = [];
-        let roundText = "";
-        this.prioritizeTurn();
-        for await (const event of chosen.brain.stream({
-          messages: [...base, ...rounds],
-          tools: round > 5 ? [] : tools,
-          signal: abort.signal,
-        })) {
-          if (event.type === "text") {
-            roundText += event.delta;
-          } else if (event.type === "tool") {
-            calls.push(event.call);
-          } else if (event.type === "error") {
-            failed = true;
-            if (!roundText && !fullReply) roundText = event.message;
+      if (talker && !standalone) {
+        const prepared = await new TalkerTurn().prepare(cleanText, host, replyLang, { turn, signal: abort.signal });
+        if (prepared.say) {
+          fullReply = prepared.say;
+        } else if (prepared.rounds.length > 0) {
+          rounds.push(...prepared.rounds);
+          for (const line of prepared.ran) {
+            const toolName = line.split(" -> ")[0]?.trim();
+            if (toolName) toolsRan.push(toolName);
           }
         }
-        fullReply += roundText;
-        if (failed || calls.length === 0) break;
-        rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
-        for (const call of calls) {
-          const result = await host.runTool(call, { turn, signal: abort.signal });
-          toolsRan.push(call.name);
-          if (result.narration && !fullReply.trim()) {
-            fullReply += `${result.narration} `;
+      }
+      if (!fullReply) {
+        let narrationPrefix = "";
+        let preambleFallback = "";
+        let finalRoundText = "";
+        for (let round = 1; round <= 6; round += 1) {
+          const calls: ToolCall[] = [];
+          let roundText = "";
+          this.prioritizeTurn();
+          for await (const event of chosen.brain.stream({
+            messages: [...base, ...rounds],
+            tools: round > 5 ? [] : tools,
+            signal: abort.signal,
+          })) {
+            if (event.type === "text") {
+              roundText += event.delta;
+            } else if (event.type === "tool") {
+              calls.push(event.call);
+            } else if (event.type === "error") {
+              failed = true;
+              if (!roundText && !finalRoundText && !preambleFallback) roundText = event.message;
+            }
           }
-          rounds.push({
-            role: "tool",
-            toolCallId: call.id,
-            name: call.name,
-            content: result.text,
-            ...(result.narration ? { spokenNarration: result.narration } : {}),
-          });
+          if (failed || calls.length === 0) {
+            finalRoundText = roundText;
+            break;
+          }
+          if (roundText.trim()) {
+            preambleFallback = roundText;
+          }
+          rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
+          for (const call of calls) {
+            const result = await host.runTool(call, { turn, signal: abort.signal });
+            toolsRan.push(call.name);
+            if (result.narration && !narrationPrefix && !preambleFallback) {
+              narrationPrefix = result.narration;
+            }
+            rounds.push({
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              content: result.text,
+              ...(result.narration ? { spokenNarration: result.narration } : {}),
+            });
+          }
         }
+        const cleanTextOut = (raw: string): string =>
+          raw.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "").replace(/<tool_call>[\s\S]*$/gi, "").trim();
+        fullReply = [narrationPrefix.trim(), cleanTextOut(finalRoundText) || cleanTextOut(preambleFallback)].filter(Boolean).join(" ");
       }
     }
 

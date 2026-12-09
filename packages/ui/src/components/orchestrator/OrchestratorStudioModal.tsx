@@ -903,7 +903,7 @@ export function OrchestratorStudioModal() {
                   <div className="text-2xs text-subtle">Adaptive multi-wave depth before final synthesis</div>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {[1, 2, 3, 4, 5, 6].map((n) => (
+                  {[1, 2, 3, 4, 6, 8, 12].map((n) => (
                     <button
                       key={n}
                       type="button"

@@ -2075,6 +2075,55 @@ if (rev === this.yoloSettingsRev) {
         this.applyOrchestratorRuns(event.sessionId, [event.run]);
         break;
       }
+      case "app-control": {
+        const ctl = event.control;
+        switch (ctl.kind) {
+          case "open_thread":
+            if (ctl.sessionId) this.openThread(ctl.sessionId);
+            break;
+          case "open_project":
+            if (ctl.sessionId) this.openThread(ctl.sessionId);
+            else if (ctl.projectCwd) this.newThread(ctl.projectCwd);
+            break;
+          case "open_settings":
+            this.navigate({ kind: "settings" });
+            break;
+          case "open_usage":
+            this.navigate({ kind: "usage" });
+            break;
+          case "open_browser":
+            this.toggleBrowserPanel(true);
+            break;
+          case "open_orchestrator_studio":
+            this.setOrchestratorMode(true);
+            this.setOrchestratorStudioOpen(true);
+            break;
+          case "set_orchestrator_mode":
+            this.setOrchestratorMode(ctl.enabled !== false);
+            break;
+          case "open_assistant_tab":
+            if (ctl.tab) wantAssistantTab(ctl.tab);
+            this.navigate({ kind: "assistant" });
+            break;
+          case "toggle_sidebar":
+            if (typeof ctl.enabled === "boolean") this.setPrefs({ sidebarCollapsed: !ctl.enabled });
+            else this.toggleSidebar();
+            break;
+          case "toggle_inspector":
+            this.toggleFiles(ctl.enabled);
+            break;
+          case "notify":
+            if (ctl.message) this.toast("info", "Assistant", ctl.message);
+            break;
+        }
+        break;
+      }
+      case "settings-changed": {
+        void this.loadYoloSettings();
+        void this.loadSandboxSettings();
+        void this.loadResearchSettings();
+        break;
+      }
       case "assistant": {
         this.assistantChanged(event);
         break;

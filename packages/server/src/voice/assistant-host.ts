@@ -13,6 +13,7 @@ import type { CallApproval } from "./protocol.js";
 import type { VoiceSettings } from "./settings.js";
 import { guessLanguage, type Lang } from "./text.js";
 import { ambientDigest, HARNESS_TOOL_NAMES, HarnessTools, type HarnessReader } from "./harness.js";
+import { COMPUTER_TOOL_NAMES, ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
 import { VoiceTools, type VoiceConnectors } from "./tools.js";
 import { WORKSPACE_TOOL_NAMES, WorkspaceVoiceTools, type WorkspaceVoiceDeps } from "./workspace-tools.js";
 
@@ -84,6 +85,8 @@ export interface AssistantVoiceHostDeps {
   connectors?: VoiceConnectors;
   /** Workspace inspection, authorized process/URL launching, and live page/animation diagnostics. */
   workspace?: WorkspaceVoiceDeps | null;
+  /** Full Ancilla app control, interactive terminal sessions, filesystem ops, and computer automation. */
+  computer?: ComputerToolsDeps | null;
   /** True when global user pre-authorization (such as YOLO mode) permits immediate execution of proposals. */
   isPreAuthorized?: () => boolean;
   /** Shared user authorization hub for inline call-card prompts. */
@@ -118,6 +121,7 @@ export class AssistantVoiceHost implements VoiceHost {
   private readonly voiceTools: VoiceTools;
   private readonly harnessTools: HarnessTools | null;
   private readonly workspaceTools: WorkspaceVoiceTools | null;
+  private readonly computerTools: ComputerTools | null;
   private readonly authHub: AuthorizationHub | null;
   private cachedProjectFiles: { cwd: string; at: number; files: string[] } | null = null;
 
@@ -129,6 +133,7 @@ export class AssistantVoiceHost implements VoiceHost {
       return cwd ? workspace?.projects().find(p => p.cwd === cwd || p.displayCwd === cwd) ?? null : null;
     };
     this.workspaceTools = workspace ? new WorkspaceVoiceTools({ ...workspace, currentProject }) : null;
+    this.computerTools = deps.computer ? new ComputerTools(deps.computer) : null;
     this.voiceTools = new VoiceTools({
       assistant: deps.assistant,
       ...(deps.workers ? { workers: deps.workers } : {}),
@@ -240,6 +245,12 @@ export class AssistantVoiceHost implements VoiceHost {
       for (const proj of this.deps.workspace?.projects() ?? []) {
         add(proj.name);
         add(basename(proj.cwd));
+      }
+      for (const proj of this.deps.harness?.projects() ?? []) {
+        add(proj.name);
+      }
+      for (const run of this.deps.harness?.orchestratorRuns?.() ?? []) {
+        add(run.project);
       }
     } catch {
       /* optional */
@@ -396,6 +407,7 @@ export class AssistantVoiceHost implements VoiceHost {
       ...(this.deps.liveControls ? [this.deps.liveControls.spec] : []),
       ...(this.harnessTools ? this.harnessTools.specs() : []),
       ...(this.workspaceTools ? this.workspaceTools.specs() : []),
+      ...(this.computerTools ? this.computerTools.specs() : []),
     ];
   }
 
@@ -409,6 +421,7 @@ export class AssistantVoiceHost implements VoiceHost {
 
   runTool(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> {
     if (this.deps.liveControls && call.name === this.deps.liveControls.spec.name) return this.deps.liveControls.run(call, context);
+    if (this.computerTools && COMPUTER_TOOL_NAMES.has(call.name)) return this.computerTools.run(call, context);
     if (this.harnessTools && HARNESS_TOOL_NAMES.has(call.name)) return this.harnessTools.run(call);
     if (this.workspaceTools && WORKSPACE_TOOL_NAMES.has(call.name)) return this.workspaceTools.run(call, context.turn);
     return this.voiceTools.run(call, context.turn);

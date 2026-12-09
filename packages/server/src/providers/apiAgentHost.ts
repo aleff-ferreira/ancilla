@@ -1331,6 +1331,7 @@ export class ApiAgentHost implements AgentHost {
   private readonly countTokensUnsupported = new Set<string>();
   private readonly liveSlotCounts = new Map<string, number>();
   private readonly sessionSlotOverrides = new Map<string, number>();
+  private readonly activeModelSlots = new Map<string, Map<number, number>>();
   private forkSlotCursor = 0;
   private readonly pendingForkRestores = new Map<string, { filename: string; modelId: string }>();
   private readonly lastRoundCertainty = new Map<string, TokenCertaintyMetrics>();
@@ -2026,6 +2027,51 @@ export class ApiAgentHost implements AgentHost {
     return this.deterministicSlotForSession(sessionId, count);
   }
 
+  private acquireLocalSlot(modelId: string, sessionId: string, slotCount = 2): number {
+    const count = Math.max(1, slotCount);
+    let slotMap = this.activeModelSlots.get(modelId);
+    if (!slotMap) {
+      slotMap = new Map<number, number>();
+      this.activeModelSlots.set(modelId, slotMap);
+    }
+    const preferred = this.slotForSession(sessionId, count);
+    let chosen = preferred;
+    const preferredBusy = slotMap.get(preferred) ?? 0;
+    if (preferredBusy > 0 && count > 1) {
+      let bestSlot = preferred;
+      let bestLoad = preferredBusy;
+      for (let offset = 1; offset < count; offset += 1) {
+        const candidate = (preferred + offset) % count;
+        const load = slotMap.get(candidate) ?? 0;
+        if (load < bestLoad) {
+          bestLoad = load;
+          bestSlot = candidate;
+          if (load === 0) break;
+        }
+      }
+      chosen = bestSlot;
+      if (chosen !== preferred) {
+        this.sessionSlotOverrides.set(sessionId, chosen);
+      }
+    }
+    slotMap.set(chosen, (slotMap.get(chosen) ?? 0) + 1);
+    return chosen;
+  }
+
+  private releaseLocalSlot(modelId: string, slot: number): void {
+    const slotMap = this.activeModelSlots.get(modelId);
+    if (!slotMap) return;
+    const next = (slotMap.get(slot) ?? 0) - 1;
+    if (next <= 0) {
+      slotMap.delete(slot);
+      if (slotMap.size === 0) {
+        this.activeModelSlots.delete(modelId);
+      }
+    } else {
+      slotMap.set(slot, next);
+    }
+  }
+
   private async handleForkSession(
     source: CanonicalSessionState,
     newSessionId: string,
@@ -2521,6 +2567,7 @@ export class ApiAgentHost implements AgentHost {
     doneReason: "stop" | "tool" | "length";
     overflowError: string | null;
     visionUnsupportedError: string | null;
+    retryableStallError: string | null;
     certainty: TokenCertaintyMetrics | null;
   }> {
     let reasoningItemId: string | null = null;
@@ -2641,6 +2688,7 @@ export class ApiAgentHost implements AgentHost {
             doneReason,
             overflowError: ev.message,
             visionUnsupportedError: null,
+            retryableStallError: null,
             certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
           };
         }
@@ -2661,6 +2709,33 @@ export class ApiAgentHost implements AgentHost {
             doneReason,
             overflowError: null,
             visionUnsupportedError: ev.message,
+            retryableStallError: null,
+            certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
+          };
+        }
+        if (
+          ev.retryable &&
+          assistantText.trim() === "" &&
+          toolCalls.length === 0 &&
+          /stalled|timed out|could not be reached/i.test(ev.message)
+        ) {
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
+          return {
+            assistantText,
+            reasoningContent,
+            toolCalls,
+            roundIn,
+            roundOut,
+            roundCached,
+            roundReasoning,
+            sawUsage,
+            doneReason,
+            overflowError: null,
+            visionUnsupportedError: null,
+            retryableStallError: ev.message,
             certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
           };
         }
@@ -2717,6 +2792,7 @@ export class ApiAgentHost implements AgentHost {
       doneReason,
       overflowError: null,
       visionUnsupportedError: null,
+      retryableStallError: null,
       certainty,
     };
   }
@@ -2945,7 +3021,14 @@ export class ApiAgentHost implements AgentHost {
       !this.config.brainFactory;
     const isLocalMeshBase = isLocalOpenAi && /\/api\/mesh\/v1$/i.test(this.config.baseUrl.replace(/\/+$/, ""));
     const slotCount = this.liveSlotCounts.get(modelId) ?? 2;
-    const pinnedSlot = isLocalOpenAi ? this.slotForSession(session.sessionId, slotCount) : undefined;
+    const pinnedSlot = isLocalOpenAi ? this.acquireLocalSlot(modelId, session.sessionId, slotCount) : undefined;
+    let releasedPinnedSlot = false;
+    const releaseSlotOnce = (): void => {
+      if (pinnedSlot !== undefined && !releasedPinnedSlot) {
+        releasedPinnedSlot = true;
+        this.releaseLocalSlot(modelId, pinnedSlot);
+      }
+    };
 
     // If this session was forked from a local KV-cache checkpoint, restore it into its pinned slot once.
     const pendingFork = this.pendingForkRestores.get(session.sessionId);
@@ -3015,8 +3098,9 @@ export class ApiAgentHost implements AgentHost {
         let roundOutcome: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
         let roundLengthRecovered = false;
         let overflowAttempts = 0;
+        let stallRetries = 0;
         let visionStripUsed = false;
-        for (let attempt = 0; attempt < 4; attempt += 1) {
+        for (let attempt = 0; attempt < 6; attempt += 1) {
           if (signal.aborted) return;
           windowTokens = getEffectiveWindowTokens();
           budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
@@ -3119,6 +3203,30 @@ export class ApiAgentHost implements AgentHost {
             attemptResult = recovery;
           }
 
+          if (attemptResult.retryableStallError) {
+            if (stallRetries >= 2 || signal.aborted) {
+              throw new Error(attemptResult.retryableStallError);
+            }
+            const delayMs = stallRetries === 0 ? 400 : 1200;
+            stallRetries += 1;
+            await new Promise<void>((resolve) => {
+              if (signal.aborted) {
+                resolve();
+                return;
+              }
+              const onAbort = () => {
+                clearTimeout(t);
+                resolve();
+              };
+              const t = setTimeout(() => {
+                signal.removeEventListener("abort", onAbort);
+                resolve();
+              }, delayMs);
+              signal.addEventListener("abort", onAbort, { once: true });
+            });
+            if (signal.aborted) return;
+            continue;
+          }
           if (attemptResult.visionUnsupportedError && !visionStripUsed) {
             visionStripUsed = true;
             const stripped = pruneStaleToolImages(history, {
@@ -3507,6 +3615,7 @@ export class ApiAgentHost implements AgentHost {
         }
       }
     } finally {
+      releaseSlotOnce();
       // Strip intra-turn `reasoningContent` at turn end so multi-turn history stays lean.
       for (let i = 0; i < history.length; i += 1) {
         const m = history[i]!;

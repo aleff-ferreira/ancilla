@@ -27,6 +27,7 @@ const VISUAL_ENDPOINT_TIMEOUT_MS = 600_000;
 const READ_ONLY_TOOL_NAMES = new Set([
   "list_folder",
   "read_file",
+  "read_image",
   "search_files",
   "grep_content",
   "read",
@@ -478,7 +479,17 @@ function summarizeToolActivity(item: Record<string, unknown>): string {
   if (typeof item["args"] === "string") {
     try {
       const parsed = recordOf(JSON.parse(item["args"]));
-      const val = parsed?.["path"] ?? parsed?.["pattern"] ?? parsed?.["query"] ?? parsed?.["command"] ?? parsed?.["url"];
+      const val =
+        parsed?.["path"] ??
+        parsed?.["directory"] ??
+        parsed?.["folder"] ??
+        (Array.isArray(parsed?.["paths"]) && typeof parsed["paths"][0] === "string"
+          ? `${parsed["paths"][0]}${parsed["paths"].length > 1 ? ` (+${parsed["paths"].length - 1})` : ""}`
+          : undefined) ??
+        parsed?.["pattern"] ??
+        parsed?.["query"] ??
+        parsed?.["command"] ??
+        parsed?.["url"];
       if (typeof val === "string") subject = val.trim().slice(0, 60);
     } catch {
       // ignore
@@ -663,15 +674,39 @@ export class MultiProviderOrchestratorRunner {
     let effectiveReasoning = initial.reasoningContent;
     let effectiveUsage = initialUsage;
 
-    // One-shot recovery when a local thinking model burns its output budget before emitting final answer text.
-    if (!effectiveContent.trim() && effectiveReasoning.trim().length > 0 && !params.suppressThinking && params.endpoint.local && !params.signal.aborted) {
+    // One-shot recovery when a local thinking model burns its output budget before emitting final answer text
+    // OR truncates a structured JSON schema completion at finish_reason="length".
+    const finishReason = typeof effectiveChoice?.["finish_reason"] === "string" ? effectiveChoice["finish_reason"] : "";
+    const truncatedSchemaJson = Boolean(
+      params.jsonSchema &&
+        finishReason === "length" &&
+        effectiveContent.trim().length > 0 &&
+        (() => {
+          try {
+            JSON.parse(effectiveContent);
+            return false;
+          } catch {
+            return true;
+          }
+        })(),
+    );
+    if (
+      ((!effectiveContent.trim() && effectiveReasoning.trim().length > 0 && !params.suppressThinking && params.endpoint.local) ||
+        truncatedSchemaJson) &&
+      !params.signal.aborted
+    ) {
+      const retryMaxTokens = truncatedSchemaJson
+        ? Math.min(12_288, Math.max(params.maxTokens + 2048, 8192))
+        : Math.min(params.maxTokens, 4096);
       this.host.log?.(
-        `orchestrator: model "${params.modelId}" exhausted reasoning budget; retrying once with enable_thinking=false.`,
+        truncatedSchemaJson
+          ? `orchestrator: model "${params.modelId}" truncated structured JSON at ${params.maxTokens} tokens; retrying once with max_tokens=${retryMaxTokens}.`
+          : `orchestrator: model "${params.modelId}" exhausted reasoning budget; retrying once with enable_thinking=false.`,
       );
       const retryResp = await sendWithFallback({
-        maxTokens: Math.min(params.maxTokens, 4096),
-        useSchema: false,
-        useTemplateKwargs: true,
+        maxTokens: retryMaxTokens,
+        useSchema: truncatedSchemaJson ? wantSchema : false,
+        useTemplateKwargs: params.endpoint.local,
         useLogprobs: wantLogprobs,
         useReasoningEffort: false,
         timeoutMs: Math.min(params.timeoutMs, 120_000),
@@ -731,6 +766,8 @@ export class MultiProviderOrchestratorRunner {
     toolCalls: number;
     filesModified: string[];
     error: string | null;
+    partialText?: string;
+    toolTrace?: string[];
   }> {
     const startupAllowance = this.host.startupMs ?? DEFAULT_STARTUP_MS;
     const opened = await raceStartup(
@@ -778,6 +815,9 @@ export class MultiProviderOrchestratorRunner {
     const session = opened.value;
     const seenToolIds = new Set<string>();
     const editedFiles = new Set<string>();
+    const toolTraceById = new Map<string, string>();
+    const agentMessages: string[] = [];
+    let streamedFull = "";
     let streamedPreview = "";
 
     let outcome: Awaited<ReturnType<typeof runTurn>>;
@@ -838,15 +878,26 @@ export class MultiProviderOrchestratorRunner {
               const itemId = typeof item["itemId"] === "string" ? item["itemId"] : `${seenToolIds.size + 1}`;
               seenToolIds.add(itemId);
               for (const p of extractEditedPathsFromItem(item)) editedFiles.add(p);
+              const activity = summarizeToolActivity(item);
+              if (method === "item/completed" && toolTraceById.size < 20) {
+                const rawOut = typeof item["output"] === "string" ? item["output"].replace(/\s+/g, " ").trim() : "";
+                const outSnippet = rawOut ? ` => ${rawOut.slice(0, 180)}` : "";
+                toolTraceById.set(itemId, `${activity}${outSnippet}`);
+              } else if (!toolTraceById.has(itemId) && toolTraceById.size < 20) {
+                toolTraceById.set(itemId, activity);
+              }
               params.onProgress?.({
                 toolCalls: seenToolIds.size,
-                activity: summarizeToolActivity(item),
+                activity,
               });
             } else if (item["kind"] === "fileChange") {
               const itemId = typeof item["itemId"] === "string" ? item["itemId"] : `fc-${seenToolIds.size + 1}`;
               seenToolIds.add(itemId);
               const changed = extractEditedPathsFromItem(item);
               for (const p of changed) editedFiles.add(p);
+              if (changed.length > 0 && toolTraceById.size < 20) {
+                toolTraceById.set(itemId, `fileChange: ${changed.join(", ")}`);
+              }
               params.onProgress?.({
                 toolCalls: seenToolIds.size,
                 activity: changed.length > 0 ? `Edited ${changed[0]}` : "Editing files",
@@ -855,17 +906,22 @@ export class MultiProviderOrchestratorRunner {
               params.onProgress?.({ activity: "Reasoning", toolCalls: seenToolIds.size });
             } else if (item["kind"] === "agentMessage" && typeof item["text"] === "string" && item["text"].trim()) {
               const cleaned = item["text"].trim();
+              if (method === "item/completed") {
+                agentMessages.push(cleaned);
+                if (agentMessages.length > 8) agentMessages.shift();
+              }
               params.onProgress?.({
                 activity: "Writing findings",
                 preview: cleaned.slice(-240),
                 toolCalls: seenToolIds.size,
               });
             }
-          } else if (method === "item/delta" && params.onProgress) {
+          } else if (method === "item/delta") {
             const field = notif["field"];
             if ((field === undefined || field === "text") && typeof notif["delta"] === "string") {
+              streamedFull = (streamedFull + notif["delta"]).slice(-12_000);
               streamedPreview = (streamedPreview + notif["delta"]).slice(-280);
-              params.onProgress({
+              params.onProgress?.({
                 activity: "Streaming output",
                 preview: streamedPreview.trim(),
                 toolCalls: seenToolIds.size,
@@ -878,13 +934,25 @@ export class MultiProviderOrchestratorRunner {
       this.host.cleanupSession?.(session.sessionId, params.control);
     }
 
+    // For control planning calls, if the final message has no JSON object but an earlier agentMessage did,
+    // combine them so multi-message CLI leads don't lose their JSON decision to trailing prose.
+    let finalText = outcome.text;
+    if (params.control && agentMessages.length > 1 && !finalText.includes("{")) {
+      const joined = agentMessages.join("\n\n");
+      if (joined.includes("{")) finalText = joined;
+    }
+    const partialText = (finalText || agentMessages.join("\n\n") || streamedFull).trim();
+    const toolTrace = [...toolTraceById.values()];
+
     return {
       status: outcome.status,
-      text: outcome.text,
+      text: finalText,
       usage: outcome.usage,
       toolCalls: seenToolIds.size,
       filesModified: [...editedFiles],
       error: outcome.error,
+      ...(partialText ? { partialText } : {}),
+      ...(toolTrace.length > 0 ? { toolTrace } : {}),
     };
   }
 
@@ -896,7 +964,7 @@ export class MultiProviderOrchestratorRunner {
         endpoint: direct,
         modelId: req.orchestrator.modelId,
         prompt: req.prompt,
-        maxTokens: isPlan ? 2048 : 8192,
+        maxTokens: isPlan ? 6144 : 10240,
         jsonSchema: isPlan && req.expectJsonSchema ? (ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>) : null,
         suppressThinking: isPlan,
         timeoutMs: req.timeoutMs,
@@ -1264,6 +1332,8 @@ export class MultiProviderOrchestratorRunner {
       toolCalls: res.toolCalls,
       filesModified: res.filesModified,
       error: res.error,
+      ...(res.partialText ? { partialText: res.partialText } : {}),
+      ...(res.toolTrace && res.toolTrace.length > 0 ? { toolTrace: res.toolTrace } : {}),
     };
   }
 }

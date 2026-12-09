@@ -79,6 +79,7 @@ export interface BrainRequest {
   cachePrompt?: boolean;
   n?: number;
   requestTimeoutMs?: number;
+  firstChunkTimeoutMs?: number;
   streamStallMs?: number;
 }
 
@@ -126,6 +127,7 @@ export interface OpenAiOptions {
   fetchImpl?: typeof fetch;
   temperature?: number;
   requestTimeoutMs?: number;
+  firstChunkTimeoutMs?: number;
   streamStallMs?: number;
   retryDelaysMs?: readonly number[];
 }
@@ -152,6 +154,12 @@ const OVERFLOW_STATUS = new Set([400, 413, 422]);
 const TRANSIENT_RETRY_STATUS = new Set([429, 502, 503]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const DEFAULT_STREAM_STALL_MS = 60_000;
+const DEFAULT_LOCAL_REQUEST_TIMEOUT_MS = 300_000;
+const DEFAULT_LOCAL_MULTIMODAL_REQUEST_TIMEOUT_MS = 420_000;
+const DEFAULT_LOCAL_STREAM_STALL_MS = 120_000;
+const DEFAULT_LOCAL_FIRST_CHUNK_TIMEOUT_MS = 240_000;
+const DEFAULT_LOCAL_MULTIMODAL_FIRST_CHUNK_TIMEOUT_MS = 360_000;
+const DEFAULT_REMOTE_MULTIMODAL_FIRST_CHUNK_TIMEOUT_MS = 120_000;
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [250, 750];
 const MAX_RETRY_AFTER_MS = 5_000;
 const streamOptionsUnsupported = new Set<string>();
@@ -169,12 +177,63 @@ function capabilityCacheKey(base: string, model: string): string {
 }
 
 class RequestTimeoutError extends Error {}
-class StreamStallError extends Error {}
+class StreamStallError extends Error {
+  constructor(message: string, readonly timeoutMs: number) {
+    super(message);
+  }
+}
 
 function resolveTimeoutMs(requestVal: number | undefined, optionVal: number | undefined, fallback: number): number {
   if (typeof requestVal === "number" && Number.isFinite(requestVal) && requestVal > 0) return requestVal;
   if (typeof optionVal === "number" && Number.isFinite(optionVal) && optionVal > 0) return optionVal;
   return fallback;
+}
+
+function hasRequestImages(messages: readonly ChatMessage[]): boolean {
+  for (const m of messages) {
+    if (m.role === "user" && m.images && m.images.length > 0) return true;
+  }
+  return false;
+}
+
+function resolveProviderTimeouts(
+  request: BrainRequest,
+  options: { local?: boolean; requestTimeoutMs?: number; firstChunkTimeoutMs?: number; streamStallMs?: number },
+): { requestTimeoutMs: number; firstChunkTimeoutMs: number; streamStallMs: number } {
+  const isLocal = options.local === true;
+  const hasImages = hasRequestImages(request.messages);
+  const requestTimeoutMs = resolveTimeoutMs(
+    request.requestTimeoutMs,
+    options.requestTimeoutMs,
+    isLocal
+      ? hasImages
+        ? DEFAULT_LOCAL_MULTIMODAL_REQUEST_TIMEOUT_MS
+        : DEFAULT_LOCAL_REQUEST_TIMEOUT_MS
+      : DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+  const explicitStall =
+    (typeof request.streamStallMs === "number" && Number.isFinite(request.streamStallMs) && request.streamStallMs > 0) ||
+    (typeof options.streamStallMs === "number" && Number.isFinite(options.streamStallMs) && options.streamStallMs > 0);
+  const streamStallMs = resolveTimeoutMs(
+    request.streamStallMs,
+    options.streamStallMs,
+    isLocal ? DEFAULT_LOCAL_STREAM_STALL_MS : DEFAULT_STREAM_STALL_MS,
+  );
+  const defaultFirstChunk = explicitStall
+    ? streamStallMs
+    : isLocal
+      ? hasImages
+        ? DEFAULT_LOCAL_MULTIMODAL_FIRST_CHUNK_TIMEOUT_MS
+        : DEFAULT_LOCAL_FIRST_CHUNK_TIMEOUT_MS
+      : hasImages
+        ? DEFAULT_REMOTE_MULTIMODAL_FIRST_CHUNK_TIMEOUT_MS
+        : streamStallMs;
+  const firstChunkTimeoutMs = resolveTimeoutMs(
+    request.firstChunkTimeoutMs,
+    options.firstChunkTimeoutMs,
+    defaultFirstChunk,
+  );
+  return { requestTimeoutMs, firstChunkTimeoutMs, streamStallMs };
 }
 
 function parseRetryAfterMs(headerVal: string | null): number | null {
@@ -248,6 +307,7 @@ async function* readSseWithStallTimeout(
   attemptAbort: AbortController,
   outerSignal: AbortSignal,
   stallMs: number,
+  firstChunkTimeoutMs: number = stallMs,
 ): AsyncGenerator<Uint8Array> {
   const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
   const onOuterAbort = () => attemptAbort.abort();
@@ -257,8 +317,10 @@ async function* readSseWithStallTimeout(
     outerSignal.addEventListener("abort", onOuterAbort, { once: true });
   }
 
+  let receivedAnyChunk = false;
   try {
     while (true) {
+      const activeTimeoutMs = receivedAnyChunk ? stallMs : Math.max(stallMs, firstChunkTimeoutMs);
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onAttemptAbort: (() => void) | null = null;
       let stalled = false;
@@ -271,7 +333,7 @@ async function* readSseWithStallTimeout(
         }
         onAttemptAbort = () => {
           if (stalled && !outerSignal.aborted) {
-            reject(new StreamStallError(`Stream stalled for ${stallMs}ms`));
+            reject(new StreamStallError(`Stream stalled for ${activeTimeoutMs}ms`, activeTimeoutMs));
           } else {
             reject(new Error("aborted"));
           }
@@ -280,10 +342,10 @@ async function* readSseWithStallTimeout(
         timer = setTimeout(() => {
           stalled = true;
           if (!outerSignal.aborted) {
-            reject(new StreamStallError(`Stream stalled for ${stallMs}ms`));
+            reject(new StreamStallError(`Stream stalled for ${activeTimeoutMs}ms`, activeTimeoutMs));
           }
           attemptAbort.abort();
-        }, stallMs);
+        }, activeTimeoutMs);
       });
       racePromise.catch(() => undefined);
 
@@ -292,7 +354,7 @@ async function* readSseWithStallTimeout(
         step = await Promise.race([nextPromise, racePromise]);
       } catch (err) {
         if (stalled && !outerSignal.aborted) {
-          throw new StreamStallError(`Stream stalled for ${stallMs}ms`);
+          throw new StreamStallError(`Stream stalled for ${activeTimeoutMs}ms`, activeTimeoutMs);
         }
         throw err;
       } finally {
@@ -300,6 +362,7 @@ async function* readSseWithStallTimeout(
         if (onAttemptAbort) attemptAbort.signal.removeEventListener("abort", onAttemptAbort);
       }
       if (step.done) break;
+      receivedAnyChunk = true;
       yield step.value;
     }
   } finally {
@@ -317,10 +380,11 @@ async function* iterateSseLines(
   attemptAbort: AbortController,
   outerSignal: AbortSignal,
   stallMs: number,
+  firstChunkTimeoutMs: number = stallMs,
 ): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
-  for await (const chunk of readSseWithStallTimeout(body, attemptAbort, outerSignal, stallMs)) {
+  for await (const chunk of readSseWithStallTimeout(body, attemptAbort, outerSignal, stallMs, firstChunkTimeoutMs)) {
     buffer += decoder.decode(chunk, { stream: true });
     let nl: number;
     while ((nl = buffer.indexOf("\n")) >= 0) {
@@ -4292,8 +4356,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       return;
     }
 
-    const requestTimeoutMs = resolveTimeoutMs(request.requestTimeoutMs, o.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
-    const streamStallMs = resolveTimeoutMs(request.streamStallMs, o.streamStallMs, DEFAULT_STREAM_STALL_MS);
+    const { requestTimeoutMs, firstChunkTimeoutMs, streamStallMs } = resolveProviderTimeouts(request, o);
     const retryDelays = o.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
 
     const effectiveEnableThinking =
@@ -4597,7 +4660,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     const inlineFilter =
       request.tools.length > 0 ? new InlineToolCallFilter(new Set(request.tools.map((t) => t.name))) : null;
     try {
-      for await (const line of iterateSseLines(response.body, attemptAbort, request.signal, streamStallMs)) {
+      for await (const line of iterateSseLines(response.body, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
@@ -4731,7 +4794,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       if (request.signal.aborted) return;
       const msg =
         error instanceof StreamStallError
-          ? `The model stream stalled without sending data for ${streamStallMs}ms`
+          ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
           : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
       yield { type: "error", message: msg, retryable: true };
       return;
@@ -4779,8 +4842,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
   private async *streamResponses(base: string, request: BrainRequest): AsyncGenerator<BrainEvent> {
     const o = this.options;
     const doFetch = o.fetchImpl ?? fetch;
-    const requestTimeoutMs = resolveTimeoutMs(request.requestTimeoutMs, o.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
-    const streamStallMs = resolveTimeoutMs(request.streamStallMs, o.streamStallMs, DEFAULT_STREAM_STALL_MS);
+    const { requestTimeoutMs, firstChunkTimeoutMs, streamStallMs } = resolveProviderTimeouts(request, o);
     const retryDelays = o.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     const instructions: string[] = [];
     const input: Record<string, unknown>[] = [];
@@ -4872,7 +4934,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
     const think = new ThinkTagFilter();
 
     try {
-      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs)) {
+      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
@@ -4966,7 +5028,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       if (request.signal.aborted) return;
       const msg =
         error instanceof StreamStallError
-          ? `The model stream stalled without sending data for ${streamStallMs}ms`
+          ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
           : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
       yield {
         type: "error",
@@ -5015,6 +5077,7 @@ export interface AnthropicOptions {
   enableThinking?: boolean | null;
   reasoningEffort?: string | null;
   requestTimeoutMs?: number;
+  firstChunkTimeoutMs?: number;
   streamStallMs?: number;
   retryDelaysMs?: readonly number[];
 }
@@ -5082,8 +5145,7 @@ export class AnthropicProvider implements BrainProvider {
     const o = this.options;
     const doFetch = o.fetchImpl ?? fetch;
     const base = normalizeAnthropicBaseUrl(o.baseUrl ?? "https://api.anthropic.com/v1");
-    const requestTimeoutMs = resolveTimeoutMs(request.requestTimeoutMs, o.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
-    const streamStallMs = resolveTimeoutMs(request.streamStallMs, o.streamStallMs, DEFAULT_STREAM_STALL_MS);
+    const { requestTimeoutMs, firstChunkTimeoutMs, streamStallMs } = resolveProviderTimeouts(request, o);
     const retryDelays = o.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     const shaped = anthropicMessages(request.messages);
 
@@ -5176,7 +5238,7 @@ export class AnthropicProvider implements BrainProvider {
     const think = new ThinkTagFilter();
 
     try {
-      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs)) {
+      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
@@ -5261,7 +5323,7 @@ export class AnthropicProvider implements BrainProvider {
       if (request.signal.aborted) return;
       const msg =
         error instanceof StreamStallError
-          ? `The model stream stalled without sending data for ${streamStallMs}ms`
+          ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
           : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
       yield { type: "error", message: msg, retryable: true };
       return;
@@ -5305,6 +5367,7 @@ export interface GoogleGenAiOptions {
   enableThinking?: boolean | null;
   reasoningEffort?: string | null;
   requestTimeoutMs?: number;
+  firstChunkTimeoutMs?: number;
   streamStallMs?: number;
   retryDelaysMs?: readonly number[];
 }
@@ -5377,8 +5440,7 @@ export class GoogleGenAiProvider implements BrainProvider {
     const base = normalizeGoogleBaseUrl(o.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta");
     const bareModel = o.model.replace(/^models\//, "");
     const modelPath = o.model.startsWith("models/") ? o.model : `models/${o.model}`;
-    const requestTimeoutMs = resolveTimeoutMs(request.requestTimeoutMs, o.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
-    const streamStallMs = resolveTimeoutMs(request.streamStallMs, o.streamStallMs, DEFAULT_STREAM_STALL_MS);
+    const { requestTimeoutMs, firstChunkTimeoutMs, streamStallMs } = resolveProviderTimeouts(request, o);
     const retryDelays = o.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     const shaped = geminiMessages(request.messages);
 
@@ -5482,7 +5544,7 @@ export class GoogleGenAiProvider implements BrainProvider {
     let callIdx = 0;
 
     try {
-      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs)) {
+      for await (const line of iterateSseLines(response.body!, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
@@ -5550,7 +5612,7 @@ export class GoogleGenAiProvider implements BrainProvider {
       if (request.signal.aborted) return;
       const msg =
         error instanceof StreamStallError
-          ? `The model stream stalled without sending data for ${streamStallMs}ms`
+          ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
           : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
       yield {
         type: "error",

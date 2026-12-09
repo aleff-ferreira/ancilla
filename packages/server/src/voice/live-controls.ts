@@ -16,15 +16,90 @@ export function isCallTimer(action: LiveAction): action is CallTimer {
   return typeof action === "object" && (action.kind === "schedule_end_call" || action.kind === "cancel_end_call" || action.kind === "clarify_end_time");
 }
 
-export function controlTool(screen: boolean): ToolSpec {
+export const EXTENDED_CONTROL_ACTIONS = [
+  "ancilla",
+  "terminal",
+  "fs",
+  "computer",
+  "navigate",
+  "open_settings",
+  "open_orchestrator_studio",
+  "open_browser",
+  "open_usage",
+  "find_project",
+  "list_projects",
+  "open_project",
+  "list_threads",
+  "open_thread",
+  "read_thread",
+  "orchestrator_status",
+  "orchestrator_inspect",
+  "orchestrator_start",
+  "orchestrator_stop",
+  "create_task",
+  "extend_task",
+  "pause_task",
+  "resume_task",
+  "retry_task",
+  "confirm_task",
+  "set_yolo",
+  "set_reasoning_effort",
+  "set_thread_provider",
+  "set_sandbox_mode",
+  "set_research_settings",
+  "refresh_providers",
+  "sync_mesh",
+  "restart_hosts",
+  "local_models",
+  "local_runtime_status",
+  "local_runtime_scan",
+  "local_runtime_check_updates",
+  "local_runtime_install_update",
+  "local_runtime_slots",
+  "run_command",
+  "system_info",
+  "gpu_status",
+  "process_list",
+  "service_status",
+  "service_logs",
+] as const;
+
+export function controlTool(screen: boolean, extended = false): ToolSpec {
+  const baseActions = screen ? [...CALL_ACTIONS, ...SCREEN_ACTIONS, "press_control", "set_field"] : [...CALL_ACTIONS];
+  const actions = extended ? [...new Set([...baseActions, ...EXTENDED_CONTROL_ACTIONS])] : baseActions;
   return {
     name: "control_app",
-    description: "Operate this app. Use end_call to hang up and stop_speaking to silence a reply. Use press_control or set_field for a control the user names on screen.",
+    description: extended
+      ? [
+          "Operate Ancilla at every level and control this computer.",
+          "Direct actions: end_call, stop_speaking, press_control, set_field, navigate (value=settings|usage|browser|orchestrator_studio|home|memory|tasks|connectors|desktop|persona|voice|sidebar|inspector), open_settings, open_orchestrator_studio, open_browser, open_usage, find_project (value=name), list_projects, open_project (value=name), list_threads, open_thread, read_thread, orchestrator_status, orchestrator_inspect, orchestrator_start (value=prompt), orchestrator_stop, create_task (value=goal), extend_task (value=task id/title, params={turns,minutes}), pause_task, resume_task, retry_task, confirm_task, set_yolo (value=true|false), set_reasoning_effort (value=effort), set_thread_provider, set_sandbox_mode (value=on|off), set_research_settings, refresh_providers, sync_mesh, restart_hosts, local_models, local_runtime_status, local_runtime_scan, local_runtime_check_updates, local_runtime_install_update, local_runtime_slots, run_command (value=shell command), system_info, gpu_status, process_list (value=filter), service_status, service_logs.",
+          "Sub-gateways (pass sub-action in label or params.action):",
+          "- action='fs': label=list|read|grep|find|stat|write|edit|mkdir|move|copy|delete, params={path, project, startLine, endLine, query, content, oldText, newText, destination, recursive}.",
+          "- action='terminal': exec via value/params.command, or interactive PTY session with label=start|write|read|list|signal|kill, params={sessionId, command, input, cwd, pty}.",
+          "- action='computer': label=capabilities|system_info|gpu_status|process_list|process_kill|ports|service_status|service_logs|service_control|clipboard_read|clipboard_write|screenshot|browser_open|browser_snapshot|browser_click|browser_type|browser_screenshot|open_app|open_url.",
+          "- action='ancilla': label=overview|navigate|add_project|create_project|rename_project|pin_project|remove_project|create_thread|send_message|interrupt_thread|compact_thread|fork_thread|archive_thread|rename_thread|delete_thread|switch_model|set_reasoning_effort|set_thread_provider|set_approval_mode|decide_approval|orchestrator_models|orchestrator_presets|orchestrator_blueprint|load_local_model|unload_local_model|unload_all_local_models|local_runtime_status|local_runtime_scan|local_runtime_check_updates|local_runtime_install_update|local_runtime_slots|get_providers|refresh_providers|sync_mesh|restart_hosts|get_settings|set_yolo|set_sandbox_mode|set_research_settings|get_voice_settings|set_voice_settings|set_voice_model|get_persona|update_persona|memory_search|memory_list|memory_save|memory_delete|research_start|research_status|research_stop|list_tasks|task_status|create_task|extend_task|pause_task|resume_task|retry_task|confirm_task|cancel_task|usage.",
+        ].join(" ")
+      : "Operate this app. Use end_call to hang up and stop_speaking to silence a reply. Use press_control or set_field for a control the user names on screen.",
     parameters: {
-      type: "object", required: ["action"], additionalProperties: false,
+      type: "object",
+      required: ["action"],
+      additionalProperties: false,
       properties: {
-        action: { type: "string", enum: screen ? [...CALL_ACTIONS, ...SCREEN_ACTIONS, "press_control", "set_field"] : [...CALL_ACTIONS] },
-        ...(screen ? { label: { type: "string", description: "Exact control label for press_control or set_field." }, value: { type: "string", description: "Field value from the user." } } : {}),
+        action: { type: "string", enum: actions },
+        ...(screen || extended
+          ? {
+              label: { type: "string", description: "Control label (press_control/set_field) or sub-action name for ancilla/fs/terminal/computer (e.g. read, list, process_list, navigate)." },
+              value: { type: "string", description: "Field value, project/thread query, tab name, file path, filter, or shell command." },
+            }
+          : {}),
+        ...(extended
+          ? {
+              params: {
+                type: "object",
+                description: "Structured arguments for ancilla, terminal, fs, computer, or orchestrator_start (e.g. {path, startLine, endLine, query, command, cwd, pty, project, tab, enabled}).",
+              },
+            }
+          : {}),
       },
     },
   };
@@ -129,7 +204,7 @@ function command(words: string, persona: string): LiveAction | null {
   if (/^unmute (?:my |the |this )?(?:mic|microphone)$/.test(body)) return "unmute_microphone";
   if (/^(?:switch|change|go) to hands free(?: mode)?$/.test(body)) return "hands_free";
   if (/^(?:switch|change|go) to push to talk(?: mode)?$/.test(body)) return "push_to_talk";
-  const tab = /^(?:open|show|go to|take me to) (?:me )?(?:(?:the|your|my|assistant|companion) )*(home|memory|tasks|connectors|desktop|persona|voice|settings)(?: tab| page| panel)?$/.exec(body);
+  const tab = /^(?:open|show|go to|take me to) (?:me )?(?:(?:the|your|my|assistant|companion) )*(home|memory|tasks|connectors|desktop|persona|voice|settings)(?: tab| page| panel)?(?: in (?:ancilla|the app))?$/.exec(body);
   return tab ? SCREEN_ACTIONS.find(action => action === "open_" + tab[1]) ?? null : null;
 }
 

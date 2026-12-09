@@ -1,5 +1,7 @@
 import type { ToolCall, ToolSpec } from "./brain.js";
+import { phoneticSimilarity } from "./grounding.js";
 import type { ToolResult } from "./host.js";
+import { collapseSpelledLetters } from "./normalize.js";
 import { sayable } from "./prompt.js";
 
 /**
@@ -33,6 +35,17 @@ export interface HarnessMessage {
   text: string;
 }
 
+export interface HarnessOrchestratorRunSummary {
+  id: string;
+  project: string;
+  prompt: string;
+  status: string;
+  wave: number;
+  maxWaves: number;
+  failure: string | null;
+  updatedAt: number;
+}
+
 export interface HarnessReader {
   /** Threads, most recently active first (archived ones left out). */
   threads(): HarnessThread[];
@@ -46,6 +59,8 @@ export interface HarnessReader {
   projects(): { name: string; threads: number }[];
   /** The project selected for this conversation, by name. */
   currentProject(): string | null;
+  /** Optional summary of active or recently completed/failed orchestrator runs. */
+  orchestratorRuns?(): HarnessOrchestratorRunSummary[];
 }
 
 const QUERY_NOISE_WORDS = new Set([
@@ -163,6 +178,10 @@ function tokenSimilarity(cand: string, q: string): number {
     const ratio = 1 - levenshteinDistance(cand, q) / longer.length;
     if (ratio >= 0.75) return Number((ratio * 0.92).toFixed(4));
   }
+  if (shorter.length >= 4) {
+    const phon = phoneticSimilarity(cand, q);
+    if (phon >= 0.72) return Number((phon * 0.9).toFixed(4));
+  }
   if (shorter.length >= 5 && longer.includes(shorter)) {
     return 0.72;
   }
@@ -171,16 +190,17 @@ function tokenSimilarity(cand: string, q: string): number {
 
 /**
  * Scores how well `candidate` (e.g. `"amazonia_river"`) matches spoken/typed `query` (e.g. `"Amazon River"`,
- * `"trail of Amazonia River"`), returning a number in `[0, 1]`.
+ * `"trail of Amazonia River"`, `"R O S A L V A"`, `"Hosova"` -> `"Rosalva"`), returning a number in `[0, 1]`.
  */
 export function scoreNameMatch(candidate: string, query: string): number {
+  const expandedQuery = collapseSpelledLetters(query);
   const candClean = candidate.trim().toLowerCase();
-  const queryClean = query.trim().toLowerCase();
+  const queryClean = expandedQuery.trim().toLowerCase();
   if (!candClean || !queryClean) return 0;
   if (candClean === queryClean) return 1;
 
   const candTokens = tokenizeName(candidate, false);
-  const queryTokens = tokenizeName(query, true);
+  const queryTokens = tokenizeName(expandedQuery, true);
   if (candTokens.length === 0 || queryTokens.length === 0) return 0;
   if (candTokens.join(" ") === queryTokens.join(" ")) return 0.99;
 
@@ -194,13 +214,20 @@ export function scoreNameMatch(candidate: string, query: string): number {
     matchedSum += best;
   }
   const queryCoverage = matchedSum / queryTokens.length;
-  if (queryCoverage < 0.6) return 0;
-  const candCoverage = Math.min(1, matchedSum / candTokens.length);
-  return Number((queryCoverage * 0.78 + candCoverage * 0.22).toFixed(4));
+  let score = 0;
+  if (queryCoverage >= 0.6) {
+    const candCoverage = Math.min(1, matchedSum / candTokens.length);
+    score = Number((queryCoverage * 0.78 + candCoverage * 0.22).toFixed(4));
+  }
+  const wholePhon = phoneticSimilarity(candTokens.join(""), queryTokens.join(""));
+  if (wholePhon >= 0.74) {
+    score = Math.max(score, Number((wholePhon * 0.88).toFixed(4)));
+  }
+  return score;
 }
 
 export function resolveByFuzzyName<T>(items: readonly T[], getName: (item: T) => string, query: string, minScore = 0.65): T | null {
-  const q = query.trim();
+  const q = collapseSpelledLetters(query).trim();
   if (!q || items.length === 0) return null;
   const lower = q.toLowerCase();
   const exact = items.find((item) => getName(item).trim().toLowerCase() === lower);
@@ -228,7 +255,11 @@ export const HARNESS_TOOLS: readonly ToolSpec[] = [
     parameters: { type: "object", properties: { thread: { type: "string" }, count: { type: "number" } }, required: ["thread"] },
   },
   { name: "usage", description: "How much of the plan's five-hour and weekly limits is used.", parameters: { type: "object", properties: {} } },
-  { name: "list_projects", description: "The projects Ancilla knows, with their thread counts.", parameters: { type: "object", properties: {} } },
+  {
+    name: "list_projects",
+    description: "List or search all known Ancilla projects with their thread counts.",
+    parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } } },
+  },
 ];
 
 export const HARNESS_TOOL_NAMES: ReadonlySet<string> = new Set(HARNESS_TOOLS.map((t) => t.name));
@@ -287,6 +318,22 @@ export function ambientDigest(reader: HarnessReader, taskCounts: { active: numbe
   if (running.length > 0) lines.push(`Running now: ${running.slice(0, 3).map((t) => sayable(t.title, 50)).join("; ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}.`);
   if (waiting.length > 0) lines.push(`Waiting on the user: ${waiting.slice(0, 3).map((t) => sayable(t.title, 50)).join("; ")}${waiting.length > 3 ? ` and ${waiting.length - 3} more` : ""}.`);
   if (taskCounts.waiting > 0) lines.push(`${taskCounts.waiting} background task${taskCounts.waiting === 1 ? "" : "s"} wait${taskCounts.waiting === 1 ? "s" : ""} on the user.`);
+  const orchRuns = reader.orchestratorRuns?.() ?? [];
+  const activeOrch = orchRuns.filter((r) => r.status === "running" || r.status === "queued");
+  const recentFailedOrch = orchRuns.filter(
+    (r) => (r.status === "failed" || r.status === "partial") && now - r.updatedAt <= 10 * 60_000,
+  );
+  if (activeOrch.length > 0) {
+    lines.push(
+      `Orchestrator running: ${activeOrch.slice(0, 2).map((r) => `${r.project} (W${r.wave}/${r.maxWaves}: ${sayable(r.prompt, 45)})`).join("; ")}.`,
+    );
+  }
+  if (recentFailedOrch.length > 0) {
+    const f = recentFailedOrch[0]!;
+    lines.push(
+      `Recent orchestrator ${f.status} in ${f.project}: "${sayable(f.prompt, 45)}"${f.failure ? ` (${sayable(f.failure, 70)})` : ""}.`,
+    );
+  }
   if (usage && ((usage.weeklyPercent ?? 0) >= 80 || (usage.windowPercent ?? 0) >= 80)) lines.push(usageLine(usage, now));
   return lines.length === 0 ? null : `Right now in Ancilla:\n${lines.join("\n")}`;
 }
@@ -375,7 +422,41 @@ export class HarnessTools {
         }
         case "list_projects": {
           const projects = reader.projects();
-          return { ok: true, text: projects.length === 0 ? "No projects yet." : projects.slice(0, 20).map((p) => `${p.name}: ${p.threads} thread${p.threads === 1 ? "" : "s"}`).join("\n") };
+          if (projects.length === 0) return { ok: true, text: "No projects yet." };
+          const rawQuery = typeof a["query"] === "string" ? collapseSpelledLetters(a["query"]).trim() : "";
+          const limit = count(a["limit"], 20, 100);
+          if (rawQuery !== "") {
+            const qLower = rawQuery.toLowerCase();
+            const scored = projects
+              .map((p) => {
+                const lower = p.name.toLowerCase();
+                let score = scoreNameMatch(p.name, rawQuery);
+                if (lower === qLower) score = 1;
+                else if (lower.includes(qLower)) score = Math.max(score, 0.9);
+                return { p, score };
+              })
+              .filter((e) => e.score >= 0.55)
+              .sort((x, y) => y.score - x.score || y.p.threads - x.p.threads);
+            if (scored.length === 0) {
+              return { ok: true, text: `No project matched "${rawQuery}" across ${projects.length} projects.` };
+            }
+            return {
+              ok: true,
+              text: scored
+                .slice(0, limit)
+                .map(({ p }) => `${p.name}: ${p.threads} thread${p.threads === 1 ? "" : "s"}`)
+                .join("\n"),
+            };
+          }
+          const body = projects
+            .slice(0, limit)
+            .map((p) => `${p.name}: ${p.threads} thread${p.threads === 1 ? "" : "s"}`)
+            .join("\n");
+          const suffix =
+            projects.length > limit
+              ? `\n(${projects.length - limit} more projects; pass query to search all ${projects.length} projects.)`
+              : "";
+          return { ok: true, text: `${body}${suffix}` };
         }
         default:
           return { ok: false, text: `There is no tool called ${call.name}.` };

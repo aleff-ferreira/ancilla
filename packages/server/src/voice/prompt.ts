@@ -53,11 +53,18 @@ export function buildSystemPrompt(
     "If the user interrupts you, drop what you were saying and answer the new thing. What they heard of your last reply is what is shown to you: do not repeat what they heard.",
     "Work that takes time goes to the background through your tools; say so in a few words and carry on talking. Multiple background tasks can run at the same time: answering a new question or starting another task never stops already-running tasks, and you only pause or cancel a task when the user asks. Share relevant progress, blockers or finished results concisely.",
   ];
-  if (options.liveControls) lines.push('You control this app. When the user asks to hang up now, call control_app with {"action":"end_call"}. For other app controls, call the tool and rely on its result. A spoken promise does not operate the app.');
+  if (options.liveControls) {
+    lines.push(
+      options.compact
+        ? 'You have full control of Ancilla and this computer through control_app (direct actions like find_project, open_project, open_settings, navigate, orchestrator_status, extend_task, resume_task, local_runtime_status, refresh_providers, run_command, process_list, gpu_status, plus sub-gateways action="fs", action="terminal", action="computer", action="ancilla" with sub-action in label or params.action). When asked to hang up now, call control_app with {"action":"end_call"}. Always invoke the tool and report its exact result; never fabricate outputs or claim a tool is missing.'
+        : 'You have full control of Ancilla and this computer through your tools (control_app, ancilla_control, terminal_exec, terminal_session, fs_ops, computer_use). When the user asks to hang up now, call control_app with {"action":"end_call"}. For projects, threads, orchestrator runs, background tasks (extend/resume/create/cancel), local runtime, providers/mesh, settings, terminal commands, files, or computer actions, call the tool and rely on its exact result. A spoken promise does not operate the app.',
+    );
+  }
   if (persona.tone) lines.push(`How you sound: ${persona.tone}`);
   const moving = [`The local time is ${now.toLocaleString("en-GB", { weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })}.`];
   if (lang === "pt" && !persona.language) moving.push("The user is speaking Portuguese now.");
   if (lang === "es" && !persona.language) moving.push("The user is speaking Spanish now.");
+  if (lang === "en" && !persona.language && !options.codeSwitched) moving.push("The user is speaking English now; reply in English even if folder or file names use another language.");
   if (options.codeSwitched && !persona.language) {
     const mixed = lang === "pt" ? "English and Portuguese" : lang === "es" ? "English and Spanish" : "English and another language";
     moving.push(`The user mixed ${mixed} in this turn; match their main language naturally.`);

@@ -585,7 +585,7 @@ export class Executive {
     try {
       await run();
     } catch (error) {
-      this.log(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.closed) this.log(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

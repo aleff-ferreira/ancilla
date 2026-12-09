@@ -1239,6 +1239,7 @@ export async function handleMeshRequest(
       let pausedForDrain = false;
       let upstreamResRef: IncomingMessage | null = null;
       let upstreamReqRef: http.ClientRequest | null = null;
+      let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
       const onDrain = () => {
         if (pausedForDrain) {
@@ -1258,6 +1259,10 @@ export async function handleMeshRequest(
       const settle = () => {
         if (settled) return;
         settled = true;
+        if (keepaliveTimer) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
         releaseLocalLease?.();
         res.removeListener("close", onResClose);
         res.removeListener("drain", onDrain);
@@ -1294,6 +1299,7 @@ export async function handleMeshRequest(
             return;
           }
           const contentType = upstreamRes.headers["content-type"] ?? "application/json; charset=utf-8";
+          const isEventStream = /text\/event-stream/i.test(String(contentType));
           res.writeHead(upstreamRes.statusCode ?? 502, {
             "content-type": contentType,
             "cache-control": "no-store",
@@ -1301,12 +1307,34 @@ export async function handleMeshRequest(
             ...(localRuntimeMetaHeaders ?? {}),
           });
           res.flushHeaders?.();
+          let lastChunkAt = Date.now();
+          if (isEventStream) {
+            keepaliveTimer = setInterval(() => {
+              if (settled || clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+                if (keepaliveTimer) {
+                  clearInterval(keepaliveTimer);
+                  keepaliveTimer = null;
+                }
+                return;
+              }
+              if (pausedForDrain) return;
+              if (Date.now() - lastChunkAt < 14_000) return;
+              lastChunkAt = Date.now();
+              try {
+                res.write(": keepalive\n\n");
+              } catch {
+                /* ignore write race on closing socket */
+              }
+            }, 15_000);
+            keepaliveTimer.unref?.();
+          }
           upstreamRes.on("data", (chunk: Buffer) => {
             if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
               upstreamRes.destroy();
               settle();
               return;
             }
+            lastChunkAt = Date.now();
             const ok = res.write(chunk);
             if (!ok && !pausedForDrain) {
               pausedForDrain = true;

@@ -40,6 +40,7 @@ export interface ProfileInferenceInput {
   sizeBytes?: number | null;
   estimatedVramMiB?: number | null;
   residentGpus?: readonly number[];
+  parallelSlots?: number | null;
   locality?: ModelLocality;
 }
 
@@ -122,6 +123,10 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
   const isLocalWeight = locality === "local";
   const estimatedVramMiB = inferEstimatedVram(input);
   const residentGpus = [...(input.residentGpus ?? [])];
+  const parallelSlots =
+    typeof input.parallelSlots === "number" && Number.isFinite(input.parallelSlots) && input.parallelSlots >= 1
+      ? Math.trunc(input.parallelSlots)
+      : null;
   const isMoe = input.isMoe ?? /\bA\d+B\b|moe|mot\b/i.test(`${input.modelId} ${input.description ?? ""}`);
 
   const supportedReasoningEfforts = [...(input.supportedReasoningEfforts ?? [])];
@@ -379,6 +384,7 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     residentGpus,
     isLocalWeight,
     isMoe,
+    parallelSlots,
     strengths,
     constraints,
     optimalPromptingStyle,
@@ -592,12 +598,26 @@ function buildCompiledSystemBriefing(params: {
     }
   }
 
-  if (gpuSchedule.localBatchingActive) {
+  const serializedGroups = gpuSchedule.cohostGroups.filter(
+    (g) => g.agentKeys.length >= 2 && (g.maxGroupParallel ?? 1) < g.agentKeys.length,
+  );
+  if (gpuSchedule.localBatchingActive || serializedGroups.length > 0) {
     lines.push(``);
     lines.push(`## LOCAL GPU CO-HOSTING & BATCHING GUIDANCE`);
-    lines.push(
-      `- Host GPU pool: ${gpuSchedule.gpuCount} GPU(s), ${(gpuSchedule.totalGpuVramMiB / 1024).toFixed(1)} GiB total VRAM. Cloud agents execute in parallel with local agents at zero VRAM cost. Ancilla automatically groups same-model local dispatches onto parallel slots and sequences mutually incompatible heavyweight local models to avoid weight-swap thrashing.`,
-    );
+    const parts: string[] = [];
+    if (gpuSchedule.localBatchingActive) {
+      parts.push(
+        `Host GPU pool: ${gpuSchedule.gpuCount} GPU(s), ${(gpuSchedule.totalGpuVramMiB / 1024).toFixed(1)} GiB total VRAM. Cloud agents execute in parallel with local agents at zero VRAM cost, while mutually incompatible heavyweight local models are automatically sequenced to avoid weight-swap thrashing.`,
+      );
+    }
+    for (const g of serializedGroups) {
+      parts.push(
+        `Shared local model "${g.canonicalModelId}" (${g.agentKeys.join(", ")}) is capped at ${g.maxGroupParallel ?? 1} concurrent slot(s)${g.serializationReason ? ` (${g.serializationReason})` : ""} to prevent multimodal/KV-cache prefill stalls; keep each peer's prompt concise and orthogonal.`,
+      );
+    }
+    for (const p of parts) {
+      lines.push(`- ${p}`);
+    }
   }
 
   if (warnings.length > 0) {
@@ -609,21 +629,21 @@ function buildCompiledSystemBriefing(params: {
   }
 
   lines.push(``);
-  lines.push(`## ORCHESTRATION PRINCIPLES FOR EMERGENT INTELLIGENCE`);
+  lines.push(`## ORCHESTRATION PRINCIPLES FOR EMERGENT INTELLIGENCE & CONVERGENCE`);
   lines.push(
-    `1. **Complementarity over Redundancy**: Route each sub-problem to the agent whose architecture, domain training, context window, and tool posture yield the lowest error rate.`,
+    `1. **Page's Diversity Principle (Orthogonal Decomposition)**: Collective Error = Average Individual Error − Prediction Diversity. Never send identical generic prompts to two executors. Assign distinct, orthogonal epistemic lenses (e.g., empirical inspector vs. adversarial falsifier vs. structural architect) via explicit \`perspective\` fields.`,
   );
   lines.push(
-    `2. **Blackboard Continuity**: Reference prior artifacts by exact \`dependsOnArtifacts\` IDs (e.g. \`["A1"]\`) so downstream agents build directly on distilled findings without losing critical facts.`,
+    `2. **Popperian Conjecture & Refutation**: Track explicit \`missionChecklist\` items and \`hypotheses\` across waves. Treat Wave 1 outputs as conjectures; when verification is enabled, dispatch an independent model family with \`verifyArtifactId\` to hunt for counterexamples, missing data, or edge cases.`,
   );
   lines.push(
-    `3. **Tool-Bridged Packaging**: Never send raw file paths or tool instructions to a \`tools=NO\` specialist; first gather/extract data via a tool-capable agent, then pass clean self-contained context packets via \`dependsOnArtifacts\` + concise instructions.`,
+    `3. **Closed-Loop Reflexion (\`"refine"\`) & Dialectical Debate (\`"debate"\`)**: Verification is never a dead end. When a verifier reports \`issues-found\` or \`contradicted\`, issue a \`refine\` wave (feeding exact critique + evidence back for repair) or a \`debate\` wave (forcing opposing agents to confront each other's strongest evidence) before synthesizing.`,
   );
   lines.push(
-    `4. **Adversarial Cross-Verification**: For non-trivial conclusions, risky edits, or contested hypotheses, dispatch a *different* model family with \`verifyArtifactId\` to independently challenge assumptions, verify edge cases, or run tests.`,
+    `4. **Blackboard Continuity & Tool-Bridged Packaging**: Reference prior artifacts by exact \`dependsOnArtifacts\` IDs (e.g. \`["A1"]\`). Never send raw file paths or tool instructions to a \`tools=NO\` specialist; gather/extract data via a tool-capable agent first, then pass self-contained packets.`,
   );
   lines.push(
-    `5. **Write Discipline & Mode Ceilings**: Assign \`workspace-write\` only when file edits or verification commands are actually needed (and only on executors whose \`default_mode\` permits writes), keeping parallel exploration dispatches \`read-only\`.`,
+    `5. **Information-Theoretic Convergence & Write Discipline**: Monitor the live Convergence Telemetry Dashboard each wave. Synthesize only when mission coverage is complete, unresolved contradictions are zero, and marginal information gain plateaus. Assign \`workspace-write\` only when edits or verification commands are needed.`,
   );
 
   return lines.join("\n");
@@ -685,7 +705,9 @@ export function compileTeamBlueprint(params: {
     const callsign = makeCallsign(item.entry.modelId, item.entry.profile.family, idx, usedCallsigns);
     const canonicalKey = item.entry.profile.isLocalWeight
       ? (item.entry.canonicalId ?? item.entry.modelId).toLowerCase()
-      : null;
+      : item.entry.locality === "tailnet"
+        ? `tailnet:${(item.entry.accountId ?? "peer").toLowerCase()}:${(item.entry.canonicalId ?? item.entry.modelId).toLowerCase()}`
+        : null;
 
     return {
       agentKey,
@@ -738,36 +760,80 @@ export function compileTeamBlueprint(params: {
   const families = [...familySet];
   const distinctFamilyCount = cognitiveFamilySet.size;
 
-  // Compute GPU schedule groups for all local GPU weights (text + visual models share the same GPU pool).
+  // Compute GPU/slot schedule groups for all local AND tailnet self-hosted weights (text + visual models).
   const gpuCount = params.hardware?.gpuCount ?? 0;
   const totalGpuVramMiB = params.hardware?.totalGpuVramMiB ?? 0;
-  const localGroupsMap = new Map<string, GpuScheduleGroup>();
+  const localGroupsMap = new Map<string, { group: GpuScheduleGroup; executors: CompiledExecutorSpec[]; isLocalHost: boolean }>();
   for (const ex of compiledExecutors) {
     if (!ex.gpuGroupKey) continue;
+    const isLocalHost = ex.profile.isLocalWeight;
     const existing = localGroupsMap.get(ex.gpuGroupKey);
     const vram = ex.profile.estimatedVramMiB ?? (ex.executionMode === "visual" ? 18_000 : 12_000);
     if (existing) {
-      existing.agentKeys.push(ex.agentKey);
-      existing.estimatedVramMiB = Math.max(existing.estimatedVramMiB, vram);
+      existing.group.agentKeys.push(ex.agentKey);
+      existing.group.estimatedVramMiB = Math.max(existing.group.estimatedVramMiB, vram);
+      existing.executors.push(ex);
+      existing.isLocalHost = existing.isLocalHost || isLocalHost;
     } else {
       localGroupsMap.set(ex.gpuGroupKey, {
-        groupId: `gpu-group-${localGroupsMap.size + 1}`,
-        canonicalModelId: ex.canonicalId ?? ex.modelId,
-        agentKeys: [ex.agentKey],
-        estimatedVramMiB: vram,
-        canCohostWithAll: true,
+        group: {
+          groupId: `gpu-group-${localGroupsMap.size + 1}`,
+          canonicalModelId: ex.canonicalId ?? ex.modelId,
+          agentKeys: [ex.agentKey],
+          estimatedVramMiB: vram,
+          canCohostWithAll: true,
+        },
+        executors: [ex],
+        isLocalHost,
       });
     }
   }
-  const cohostGroups = [...localGroupsMap.values()];
-  const sumLocalVram = cohostGroups.reduce((acc, g) => acc + g.estimatedVramMiB, 0);
+  const cohostGroups: GpuScheduleGroup[] = [];
+  const localHostGroups: GpuScheduleGroup[] = [];
+  for (const { group, executors: groupExecs, isLocalHost } of localGroupsMap.values()) {
+    const hasVisualMode = groupExecs.some((ex) => ex.executionMode === "visual");
+    const hasVisionModel = groupExecs.some((ex) => ex.profile.hasVision);
+    const declaredSlots = groupExecs
+      .map((ex) => ex.profile.parallelSlots)
+      .filter((s): s is number => typeof s === "number" && Number.isFinite(s) && s >= 1);
+    const minDeclaredSlots = declaredSlots.length > 0 ? Math.min(...declaredSlots) : null;
+
+    let maxGroupParallel: number;
+    let serializationReason: string | null = null;
+    if (hasVisualMode) {
+      maxGroupParallel = 1;
+      serializationReason = "visual generation pipeline runs single-slot";
+    } else if (minDeclaredSlots !== null && minDeclaredSlots <= 1) {
+      maxGroupParallel = 1;
+      serializationReason = isLocalHost ? "local runtime exposes 1 inference slot" : "self-hosted peer exposes 1 inference slot";
+    } else if (hasVisionModel) {
+      maxGroupParallel = 1;
+      serializationReason = isLocalHost
+        ? "multimodal vision encoder & KV prefill contention on shared local model"
+        : "multimodal vision encoder & KV prefill contention on shared self-hosted peer model";
+    } else if (minDeclaredSlots !== null) {
+      maxGroupParallel = Math.max(1, Math.min(4, minDeclaredSlots));
+    } else if (isLocalHost && gpuCount <= 1 && group.estimatedVramMiB >= 16_000) {
+      maxGroupParallel = 1;
+      serializationReason = "heavy local model on single GPU";
+    } else {
+      maxGroupParallel = 2;
+    }
+    group.maxGroupParallel = maxGroupParallel;
+    group.serializationReason = serializationReason;
+    cohostGroups.push(group);
+    if (isLocalHost) {
+      localHostGroups.push(group);
+    }
+  }
+  const sumLocalVram = localHostGroups.reduce((acc, g) => acc + g.estimatedVramMiB, 0);
   const effectiveCapacity = totalGpuVramMiB > 0 ? totalGpuVramMiB - VRAM_COHOST_HEADROOM_MIB : 0;
   const canAllCohost =
-    cohostGroups.length <= 1 || (effectiveCapacity > 0 && sumLocalVram <= effectiveCapacity && gpuCount >= 2);
-  for (const g of cohostGroups) {
+    localHostGroups.length <= 1 || (effectiveCapacity > 0 && sumLocalVram <= effectiveCapacity && gpuCount >= 2);
+  for (const g of localHostGroups) {
     g.canCohostWithAll = canAllCohost;
   }
-  const localBatchingActive = cohostGroups.length > 1 && !canAllCohost;
+  const localBatchingActive = localHostGroups.length > 1 && !canAllCohost;
 
   const gpuSchedule = {
     totalGpuVramMiB,
@@ -776,7 +842,7 @@ export function compileTeamBlueprint(params: {
     localBatchingActive,
     estimatedPeakLocalVramMiB: canAllCohost
       ? sumLocalVram
-      : cohostGroups.reduce((max, g) => Math.max(max, g.estimatedVramMiB), 0),
+      : localHostGroups.reduce((max, g) => Math.max(max, g.estimatedVramMiB), 0),
   };
 
   // Detect active emergent synergy mechanics.
@@ -961,6 +1027,73 @@ export function compileTeamBlueprint(params: {
     });
   }
 
+  // 10. Orthogonal Epistemic Decomposition (Page's Diversity Prediction Theorem)
+  const nonVisualExecs = compiledExecutors.filter((e) => e.executionMode !== "visual");
+  if (nonVisualExecs.length >= 2) {
+    synergies.push({
+      id: "syn-epistemic-decomp",
+      kind: "epistemic-decomposition",
+      title: "Orthogonal Epistemic Decomposition",
+      summary: `Partitions the mission across ${nonVisualExecs.length} independent analytical lenses to maximize prediction diversity and prevent correlated blind spots.`,
+      agents: nonVisualExecs.map((e) => e.callsign),
+      directive:
+        "Assign each parallel executor a strictly non-overlapping scope or analytical lens (`perspective`) so independent errors cancel out during synthesis.",
+    });
+  }
+
+  // 11. Iterative Reflexion & Self-Correction Loop
+  if (nonVisualExecs.length >= 2 || strategy === "emergent-convergence") {
+    synergies.push({
+      id: "syn-reflexion-loop",
+      kind: "iterative-reflexion-loop",
+      title: "Closed-Loop Reflexion & Repair",
+      summary: `Feeds verification critiques and uncovered gaps directly back into targeted \`refine\` waves rather than stopping at first-pass answers.`,
+      agents: nonVisualExecs.map((e) => e.callsign),
+      directive:
+        "Whenever verification returns `issues-found` or `contradicted` (or open uncertainties block completion), issue `action: \"refine\"` targeting the defective artifact so builders fix flaws with exact critique evidence.",
+    });
+  }
+
+  // 12. Dialectical Multi-Agent Debate
+  const distinctExecFamilies = new Set(nonVisualExecs.map((e) => e.profile.family)).size;
+  if (distinctExecFamilies >= 2 || (nonVisualExecs.length >= 2 && (strategy === "emergent-convergence" || strategy === "parallel-consensus"))) {
+    synergies.push({
+      id: "syn-dialectical-debate",
+      kind: "dialectical-debate",
+      title: "Dialectical Multi-Agent Debate",
+      summary: `Resolves competing hypotheses by confronting divergent agents with each other's strongest opposing evidence in a dedicated \`debate\` wave.`,
+      agents: nonVisualExecs.map((e) => e.callsign),
+      directive:
+        "When artifacts conflict on key conclusions or design trade-offs, run `action: \"debate\"` referencing both conflicting artifact IDs so agents synthesize falsifiable resolution criteria.",
+    });
+  }
+
+  // 13. Certainty-Weighted Arbitration
+  if (localAgents.length > 0 && nonVisualExecs.length >= 2) {
+    synergies.push({
+      id: "syn-certainty-arbitration",
+      kind: "certainty-weighted-arbitration",
+      title: "Certainty-Weighted Epistemic Arbitration",
+      summary: `Combines native token-entropy telemetry from local models with cross-family verification to escalate uncertain claims automatically.`,
+      agents: nonVisualExecs.map((e) => e.callsign),
+      directive:
+        "Weight Blackboard claims by empirical tool evidence, cross-family corroboration, and token certainty; escalate any high-entropy artifact (`shouldVerify=true`) to an independent family.",
+    });
+  }
+
+  // 14. Recursive Convergence Protocol (Emergent Convergence Strategy)
+  if (strategy === "emergent-convergence") {
+    synergies.push({
+      id: "syn-recursive-convergence",
+      kind: "recursive-refinement",
+      title: "Recursive Convergence & Optimal Stopping",
+      summary: `Iterates Decompose -> Verify -> Refine/Debate waves until Convergence Score, Mission Checklist, and Contradiction Count reach convergence.`,
+      agents: [compiledOrchestrator.displayLabel, ...nonVisualExecs.map((e) => e.callsign)],
+      directive:
+        "Maintain `missionChecklist` and `hypotheses` every wave; stop only when convergence telemetry reports `ready-to-synthesize`, zero unresolved contradictions, and plateauing marginal gain.",
+    });
+  }
+
   if (compiledExecutors.length === 0) {
     warnings.push("Select at least one executor model to unlock multi-model orchestration.");
   }
@@ -1101,6 +1234,37 @@ export function buildSmartPresets(catalog: readonly OrchestratorCatalogEntry[]):
       orchestrator: toSel(primaryLead),
       executors: execs,
       tags: ["Cross-Family", "Strict Verify", "Coding"],
+    });
+
+    const councilExecs: OrchestratorAgentSelection[] = [
+      toSel(altFamilyCoder, "Empirical Investigator & Primary Builder", "workspace-write"),
+    ];
+    if (thirdFamily) {
+      councilExecs.push(toSel(thirdFamily, "Popperian Falsifier & Adversarial Critic", "read-only"));
+    } else {
+      const secondary = textReady.find((m) => m.refKey !== altFamilyCoder.refKey && m.profile.supportsTools);
+      if (secondary) councilExecs.push(toSel(secondary, "Popperian Falsifier & Adversarial Critic", "read-only"));
+    }
+    const fourthFamily = textReady.find(
+      (m) =>
+        m.refKey !== primaryLead.refKey &&
+        m.refKey !== altFamilyCoder.refKey &&
+        m.refKey !== thirdFamily?.refKey &&
+        m.profile.supportsTools &&
+        m.profile.family !== primaryLead.profile.family,
+    );
+    if (fourthFamily) {
+      councilExecs.push(toSel(fourthFamily, "Orthogonal Specialist & Debate Arbiter", "read-only"));
+    }
+    presets.push({
+      id: "preset-emergent-convergence",
+      name: "Emergent Convergence Council",
+      tagline: "Iterative Decompose -> Verify -> Debate -> Refine loop with live epistemic convergence tracking.",
+      strategy: "emergent-convergence",
+      verificationPolicy: "strict",
+      orchestrator: toSel(primaryLead),
+      executors: councilExecs,
+      tags: ["Emergent", "Iterative", "Convergence"],
     });
   }
 

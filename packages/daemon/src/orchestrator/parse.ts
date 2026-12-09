@@ -3,6 +3,8 @@ import type {
   ExecutorMode,
   OrchestratorArtifact,
   OrchestratorCertaintyMetrics,
+  OrchestratorHypothesis,
+  OrchestratorMissionItem,
   OrchestratorWaveDecision,
   OrchestratorWorkspaceAccess,
   PlannedDispatch,
@@ -12,17 +14,35 @@ import type {
 export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["thought", "action", "waveGoal", "dispatches"],
+  required: [
+    "action",
+    "waveGoal",
+    "thought",
+    "dispatches",
+    "synthesisGuidance",
+    "convergenceAssessment",
+    "missionChecklist",
+    "hypotheses",
+  ],
   properties: {
-    thought: { type: "string" },
-    action: { type: "string", enum: ["dispatch", "verify", "synthesize"] },
+    action: { type: "string", enum: ["dispatch", "verify", "refine", "debate", "synthesize"] },
     waveGoal: { type: "string" },
+    thought: { type: "string" },
     dispatches: {
       type: "array",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["agentKey", "taskTitle", "instructions"],
+        required: [
+          "agentKey",
+          "taskTitle",
+          "instructions",
+          "mode",
+          "dependsOnArtifacts",
+          "verifyArtifactId",
+          "expectedOutput",
+          "perspective",
+        ],
         properties: {
           agentKey: { type: "string" },
           taskTitle: { type: "string" },
@@ -31,10 +51,41 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
           dependsOnArtifacts: { type: "array", items: { type: "string" } },
           verifyArtifactId: { type: ["string", "null"] },
           expectedOutput: { type: ["string", "null"] },
+          perspective: { type: ["string", "null"] },
         },
       },
     },
     synthesisGuidance: { type: ["string", "null"] },
+    convergenceAssessment: { type: ["string", "null"] },
+    missionChecklist: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label", "status", "evidenceArtifactIds"],
+        properties: {
+          id: { type: "string" },
+          label: { type: "string" },
+          status: { type: "string", enum: ["pending", "in-progress", "verified", "blocked"] },
+          evidenceArtifactIds: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+    hypotheses: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "statement", "status", "supportingArtifacts", "challengingArtifacts"],
+        properties: {
+          id: { type: "string" },
+          statement: { type: "string" },
+          status: { type: "string", enum: ["proposed", "corroborated", "contested", "falsified"] },
+          supportingArtifacts: { type: "array", items: { type: "string" } },
+          challengingArtifacts: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
   },
 } as const;
 
@@ -45,15 +96,59 @@ export function stripThinkBlocks(raw: string): string {
     .trim();
 }
 
-function extractBalancedJson(text: string): string | null {
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0;
+function extractAllBalancedJson(text: string): string[] {
+  const results: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf("{", cursor);
+    if (start < 0) break;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end >= start) {
+      results.push(text.slice(start, end + 1));
+      cursor = end + 1;
+    } else {
+      cursor = start + 1;
+    }
+  }
+  return results;
+}
+
+function sanitizeJsonCandidate(cand: string): string {
+  // Strip trailing commas and standalone // comments safely outside string literals.
+  let out = "";
   let inStr = false;
   let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const ch = text[i]!;
+  for (let i = 0; i < cand.length; i += 1) {
+    const ch = cand[i]!;
     if (inStr) {
+      out += ch;
       if (escaped) {
         escaped = false;
       } else if (ch === "\\") {
@@ -65,16 +160,18 @@ function extractBalancedJson(text: string): string | null {
     }
     if (ch === '"') {
       inStr = true;
-    } else if (ch === "{") {
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        return text.slice(start, i + 1);
-      }
+      out += ch;
+      continue;
     }
+    if (ch === "/" && cand[i + 1] === "/") {
+      const nl = cand.indexOf("\n", i + 2);
+      if (nl < 0) break;
+      i = nl - 1;
+      continue;
+    }
+    out += ch;
   }
-  return null;
+  return out.replace(/,\s*([}\]])/g, "$1");
 }
 
 function tryParseJsonObject(raw: string): Record<string, unknown> | null {
@@ -92,23 +189,31 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
     candidates.push(fenced[i]!);
   }
   candidates.push(cleaned);
-  const balanced = extractBalancedJson(cleaned);
-  if (balanced) candidates.push(balanced);
+  // 2. All balanced JSON objects in reverse order (last valid decision object wins over earlier tool/prose snippets)
+  const allBalanced = extractAllBalancedJson(cleaned);
+  for (let i = allBalanced.length - 1; i >= 0; i -= 1) {
+    candidates.push(allBalanced[i]!);
+  }
 
+  let fallbackObj: Record<string, unknown> | null = null;
   for (const cand of candidates) {
-    const attempts = [cand, cand.replace(/,\s*([}\]])/g, "$1")];
+    const attempts = [cand, sanitizeJsonCandidate(cand)];
     for (const attempt of attempts) {
       try {
         const parsed = JSON.parse(attempt) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
+          const rec = parsed as Record<string, unknown>;
+          if (typeof rec["action"] === "string" || Array.isArray(rec["dispatches"])) {
+            return rec;
+          }
+          if (!fallbackObj) fallbackObj = rec;
         }
       } catch {
         // Try next candidate
       }
     }
   }
-  return null;
+  return fallbackObj;
 }
 
 function resolveExecutor(
@@ -193,22 +298,35 @@ export function parseWaveDecision(
   }
 
   const rawAction = typeof obj["action"] === "string" ? obj["action"].trim().toLowerCase() : "";
+  const rawDispatches = Array.isArray(obj["dispatches"]) ? obj["dispatches"] : [];
   let action: OrchestratorWaveDecision["action"];
   if (rawAction === "dispatch" || rawAction === "execute" || rawAction === "delegate") {
     action = "dispatch";
-  } else if (rawAction === "verify" || rawAction === "critique" || rawAction === "review") {
+  } else if (rawAction === "verify" || rawAction === "critique" || rawAction === "review" || rawAction === "audit") {
     action = "verify";
+  } else if (rawAction === "refine" || rawAction === "repair" || rawAction === "fix" || rawAction === "iterate" || rawAction === "revise") {
+    action = "refine";
+  } else if (rawAction === "debate" || rawAction === "reconcile" || rawAction === "arbitrate" || rawAction === "adversarial") {
+    action = "debate";
   } else if (rawAction === "synthesize" || rawAction === "finish" || rawAction === "complete" || rawAction === "done") {
     action = "synthesize";
+  } else if (!rawAction && rawDispatches.length > 0) {
+    const hasVerifyTarget = rawDispatches.some(
+      (d) => d && typeof d === "object" && !Array.isArray(d) && typeof (d as Record<string, unknown>)["verifyArtifactId"] === "string",
+    );
+    action = hasVerifyTarget && opts.knownArtifactIds.size > 0 ? "verify" : "dispatch";
   } else {
-    return { ok: false, reason: `Unknown action "${String(obj["action"] ?? "")}". Expected "dispatch", "verify", or "synthesize".` };
+    return {
+      ok: false,
+      reason: `Unknown action "${String(obj["action"] ?? "")}". Expected "dispatch", "verify", "refine", "debate", or "synthesize".`,
+    };
   }
 
   if (opts.knownArtifactIds.size === 0) {
-    if (action === "verify") {
+    if (action === "verify" || action === "refine" || action === "debate") {
       return {
         ok: false,
-        reason: 'Cannot run action "verify" when the Blackboard is empty. Use action "dispatch" first to produce primary artifacts.',
+        reason: `Cannot run action "${action}" when the Blackboard is empty. Use action "dispatch" first to produce primary artifacts.`,
       };
     }
     if (action === "synthesize") {
@@ -227,13 +345,20 @@ export function parseWaveDecision(
         ? "Converge & Synthesize"
         : action === "verify"
           ? "Cross-Model Verification"
-          : "Coordinated Execution Wave";
+          : action === "refine"
+            ? "Reflexive Refinement & Repair"
+            : action === "debate"
+              ? "Dialectical Multi-Agent Debate"
+              : "Coordinated Execution Wave";
   const synthesisGuidance =
     typeof obj["synthesisGuidance"] === "string" && obj["synthesisGuidance"].trim()
       ? obj["synthesisGuidance"].trim()
       : null;
+  const convergenceAssessment =
+    typeof obj["convergenceAssessment"] === "string" && obj["convergenceAssessment"].trim()
+      ? obj["convergenceAssessment"].trim().slice(0, 400)
+      : null;
 
-  const rawDispatches = Array.isArray(obj["dispatches"]) ? obj["dispatches"] : [];
   const limit = Math.max(1, opts.maxDispatches ?? 8);
   const dispatches: PlannedDispatch[] = [];
 
@@ -253,22 +378,51 @@ export function parseWaveDecision(
         ? rec["taskTitle"].trim().slice(0, 120)
         : `${resolved.callsign}: ${resolved.role}`;
 
+    const extractKnownArtifactIds = (rawValue: string): string[] => {
+      const cleanedVal = rawValue.trim().replace(/^@artifact:/i, "");
+      if (opts.knownArtifactIds.has(cleanedVal)) return [cleanedVal];
+      const matches = cleanedVal.match(/\bA\d+\b/gi) ?? [];
+      const found: string[] = [];
+      for (const m of matches) {
+        const upper = m.toUpperCase();
+        if (opts.knownArtifactIds.has(upper) && !found.includes(upper)) found.push(upper);
+      }
+      return found;
+    };
+
     const mode = enforceModeForExecutor(rec["mode"], resolved, opts.workspaceAccess);
-    const rawDeps = Array.isArray(rec["dependsOnArtifacts"]) ? rec["dependsOnArtifacts"] : [];
+    const rawDeps = Array.isArray(rec["dependsOnArtifacts"])
+      ? rec["dependsOnArtifacts"]
+      : typeof rec["dependsOnArtifacts"] === "string"
+        ? [rec["dependsOnArtifacts"]]
+        : [];
     const dependsOnArtifacts = [
       ...new Set(
         rawDeps
           .filter((id): id is string => typeof id === "string")
-          .map((id) => id.trim().replace(/^@artifact:/i, ""))
-          .filter((id) => opts.knownArtifactIds.has(id)),
+          .flatMap((id) => extractKnownArtifactIds(id)),
       ),
     ];
 
-    const rawVerify =
-      typeof rec["verifyArtifactId"] === "string"
-        ? rec["verifyArtifactId"].trim().replace(/^@artifact:/i, "")
-        : null;
-    const verifyArtifactId = rawVerify && opts.knownArtifactIds.has(rawVerify) ? rawVerify : null;
+    const rawVerify = typeof rec["verifyArtifactId"] === "string" ? rec["verifyArtifactId"] : null;
+    let verifyArtifactId = rawVerify ? (extractKnownArtifactIds(rawVerify)[0] ?? null) : null;
+    // Recover explicit Blackboard artifact references written inside taskTitle/instructions by models that omit verifyArtifactId/dependsOnArtifacts.
+    if (
+      opts.knownArtifactIds.size > 0 &&
+      (action === "verify" || action === "refine" || action === "debate") &&
+      verifyArtifactId === null &&
+      dependsOnArtifacts.length === 0
+    ) {
+      const mentioned = extractKnownArtifactIds(`${taskTitle} ${instructions}`);
+      if (mentioned.length > 0) {
+        for (const id of mentioned) {
+          if (!dependsOnArtifacts.includes(id)) dependsOnArtifacts.push(id);
+        }
+        if (action === "verify") {
+          verifyArtifactId = mentioned[0] ?? null;
+        }
+      }
+    }
     if (verifyArtifactId && !dependsOnArtifacts.includes(verifyArtifactId)) {
       dependsOnArtifacts.push(verifyArtifactId);
     }
@@ -276,6 +430,11 @@ export function parseWaveDecision(
     const expectedOutput =
       typeof rec["expectedOutput"] === "string" && rec["expectedOutput"].trim()
         ? rec["expectedOutput"].trim().slice(0, 400)
+        : null;
+
+    const perspective =
+      typeof rec["perspective"] === "string" && rec["perspective"].trim()
+        ? rec["perspective"].trim().slice(0, 120)
         : null;
 
     dispatches.push({
@@ -286,10 +445,11 @@ export function parseWaveDecision(
       dependsOnArtifacts,
       verifyArtifactId,
       expectedOutput,
+      ...(perspective ? { perspective } : {}),
     });
   }
 
-  if ((action === "dispatch" || action === "verify") && dispatches.length === 0) {
+  if ((action === "dispatch" || action === "verify" || action === "refine" || action === "debate") && dispatches.length === 0) {
     return {
       ok: false,
       reason: `Action "${action}" requires at least one valid dispatch referencing a known executor agentKey.`,
@@ -326,6 +486,71 @@ export function parseWaveDecision(
     }
   }
 
+  const missionChecklist: OrchestratorMissionItem[] = [];
+  if (Array.isArray(obj["missionChecklist"])) {
+    for (const rawItem of obj["missionChecklist"].slice(0, 12)) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const rec = rawItem as Record<string, unknown>;
+      const label = typeof rec["label"] === "string" ? rec["label"].trim().slice(0, 180) : "";
+      if (!label) continue;
+      const id =
+        typeof rec["id"] === "string" && rec["id"].trim()
+          ? rec["id"].trim().slice(0, 32)
+          : `M${missionChecklist.length + 1}`;
+      const rawSt = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "pending";
+      const status: OrchestratorMissionItem["status"] =
+        rawSt === "verified" || rawSt === "in-progress" || rawSt === "blocked" ? rawSt : "pending";
+      const evidenceArtifactIds = Array.isArray(rec["evidenceArtifactIds"])
+        ? rec["evidenceArtifactIds"]
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim().replace(/^@artifact:/i, ""))
+            .filter((x) => opts.knownArtifactIds.has(x))
+        : undefined;
+      missionChecklist.push({
+        id,
+        label,
+        status,
+        ...(evidenceArtifactIds && evidenceArtifactIds.length > 0 ? { evidenceArtifactIds } : {}),
+      });
+    }
+  }
+
+  const hypotheses: OrchestratorHypothesis[] = [];
+  if (Array.isArray(obj["hypotheses"])) {
+    for (const rawHyp of obj["hypotheses"].slice(0, 10)) {
+      if (!rawHyp || typeof rawHyp !== "object" || Array.isArray(rawHyp)) continue;
+      const rec = rawHyp as Record<string, unknown>;
+      const statement = typeof rec["statement"] === "string" ? rec["statement"].trim().slice(0, 240) : "";
+      if (!statement) continue;
+      const id =
+        typeof rec["id"] === "string" && rec["id"].trim()
+          ? rec["id"].trim().slice(0, 32)
+          : `H${hypotheses.length + 1}`;
+      const rawSt = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "proposed";
+      const status: OrchestratorHypothesis["status"] =
+        rawSt === "corroborated" || rawSt === "contested" || rawSt === "falsified" ? rawSt : "proposed";
+      const supportingArtifacts = Array.isArray(rec["supportingArtifacts"])
+        ? rec["supportingArtifacts"]
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim().replace(/^@artifact:/i, ""))
+            .filter((x) => opts.knownArtifactIds.has(x))
+        : undefined;
+      const challengingArtifacts = Array.isArray(rec["challengingArtifacts"])
+        ? rec["challengingArtifacts"]
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim().replace(/^@artifact:/i, ""))
+            .filter((x) => opts.knownArtifactIds.has(x))
+        : undefined;
+      hypotheses.push({
+        id,
+        statement,
+        status,
+        ...(supportingArtifacts && supportingArtifacts.length > 0 ? { supportingArtifacts } : {}),
+        ...(challengingArtifacts && challengingArtifacts.length > 0 ? { challengingArtifacts } : {}),
+      });
+    }
+  }
+
   return {
     ok: true,
     value: {
@@ -334,6 +559,9 @@ export function parseWaveDecision(
       waveGoal,
       dispatches,
       synthesisGuidance,
+      ...(convergenceAssessment ? { convergenceAssessment } : {}),
+      ...(missionChecklist.length > 0 ? { missionChecklist } : {}),
+      ...(hypotheses.length > 0 ? { hypotheses } : {}),
     },
   };
 }
@@ -426,10 +654,14 @@ export function buildBlackboardArtifact(params: {
   extraMediaMarkdown?: readonly string[];
   extraFilesModified?: readonly string[];
   certainty?: OrchestratorCertaintyMetrics | null;
+  perspective?: string | null;
+  salvagedPartial?: boolean;
   createdAt: string;
 }): OrchestratorArtifact {
   const content = stripThinkBlocks(params.rawText);
   const keyFindings = extractSectionLines(content, /^key\s+findings|findings|highlights|takeaways$/i);
+  const explicitClaims = extractSectionLines(content, /^claims|assertions|verified\s+facts|evidence$/i);
+  const claims = (explicitClaims.length > 0 ? explicitClaims : keyFindings).slice(0, 8);
   const parsedFiles = extractSectionLines(content, /^files?\s+(?:modified|changed|touched|created)$/i);
   const uncertainties = extractSectionLines(content, /^uncertaint(?:y|ies)|open\s+questions|risks?|caveats$/i);
 
@@ -446,7 +678,7 @@ export function buildBlackboardArtifact(params: {
   ]);
 
   const certainty = params.certainty ?? null;
-  const confidence = certainty?.shouldVerify === true ? "low" : extractConfidence(content);
+  const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : extractConfidence(content);
   const verdict = extractVerdict(content, Boolean(params.verifyArtifactId));
   const summary = buildCompactSummary(content, keyFindings);
 
@@ -465,6 +697,7 @@ export function buildBlackboardArtifact(params: {
     summary,
     content,
     keyFindings,
+    ...(claims.length > 0 ? { claims } : {}),
     filesModified: [...filesSet],
     mediaMarkdown: [...mediaSet],
     uncertainties,
@@ -472,6 +705,8 @@ export function buildBlackboardArtifact(params: {
     ...(certainty ? { certainty } : {}),
     verdict,
     verifiedArtifactId: params.verifyArtifactId,
+    ...(params.perspective ? { perspective: params.perspective } : {}),
+    ...(params.salvagedPartial ? { salvagedPartial: true } : {}),
     createdAt: params.createdAt,
   };
 }

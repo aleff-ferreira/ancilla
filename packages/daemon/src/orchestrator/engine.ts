@@ -4,10 +4,13 @@ import { buildExecutorTaskPrompt, buildOrchestratorWavePrompt, buildSynthesisPro
 import type {
   CompiledExecutorSpec,
   OrchestratorArtifact,
+  OrchestratorConvergenceMetrics,
   OrchestratorDispatchRecord,
   OrchestratorEngineDeps,
   OrchestratorEngineInput,
   OrchestratorEngineOutcome,
+  OrchestratorHypothesis,
+  OrchestratorMissionItem,
   OrchestratorRunView,
   OrchestratorWaveDecision,
   OrchestratorWaveRecord,
@@ -48,6 +51,57 @@ class AsyncMutex {
   }
 }
 
+/** Counting semaphore for bounding concurrency while remaining immediately abortable. */
+class AsyncSemaphore {
+  private available: number;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(limit: number) {
+    this.available = Math.max(1, Math.trunc(limit));
+  }
+
+  async run<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    if (signal.aborted) {
+      throw new Error("Run cancelled while waiting for execution slot.");
+    }
+    if (this.available <= 0) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = this.queue.indexOf(onGrant);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          reject(new Error("Run cancelled while waiting for execution slot."));
+        };
+        const onGrant = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.queue.push(onGrant);
+      });
+    } else {
+      this.available -= 1;
+    }
+    if (signal.aborted) {
+      this.release();
+      throw new Error("Run cancelled while acquiring execution slot.");
+    }
+    try {
+      return await task();
+    } finally {
+      this.release();
+    }
+  }
+
+  private release(): void {
+    const next = this.queue.shift();
+    if (next) {
+      next();
+    } else {
+      this.available += 1;
+    }
+  }
+}
+
 /** Runs async jobs with a bounded concurrency limit. */
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -66,6 +120,33 @@ async function runWithConcurrency<T>(
   await Promise.all(workers);
 }
 
+const ORTHOGONAL_FALLBACK_LENSES: ReadonlyArray<{ title: string; perspective: string; directive: string }> = [
+  {
+    title: "Primary Empirical Investigation",
+    perspective: "Empirical Investigator",
+    directive:
+      "Conduct a thorough, direct primary investigation of the workspace/inputs relevant to the user's mission. Cite exact paths, concrete observations, counts, and verified facts.",
+  },
+  {
+    title: "Completeness & Adversarial Audit",
+    perspective: "Adversarial Completeness Auditor",
+    directive:
+      "Approach the mission from an independent, skeptical completeness lens: enumerate every relevant subdirectory/edge case, check what a superficial first pass would miss, and surface counterexamples or hidden gaps.",
+  },
+  {
+    title: "Structural & First-Principles Analysis",
+    perspective: "First-Principles Architect",
+    directive:
+      "Analyze systemic structure, invariants, cross-cutting constraints, and alternative explanations from first principles.",
+  },
+  {
+    title: "Verification & Synthesis Preparation",
+    perspective: "Empirical Verifier",
+    directive:
+      "Cross-check critical assumptions, verify data integrity, and produce falsifiable acceptance criteria.",
+  },
+];
+
 function buildFallbackWave1Dispatches(
   objective: string,
   executors: readonly CompiledExecutorSpec[],
@@ -77,26 +158,588 @@ function buildFallbackWave1Dispatches(
   const primaryPool = pool.filter((e) => e.profile.supportsTools || e.executionMode === "visual");
   const chosen = (primaryPool.length > 0 ? primaryPool : nonTool).slice(0, Math.max(1, maxParallel));
 
-  const dispatches: PlannedDispatch[] = chosen.map((ex) => ({
-    agentKey: ex.agentKey,
-    taskTitle: `${ex.role}`,
-    instructions:
-      ex.executionMode === "visual"
-        ? objective
-        : `Apply your strengths as ${ex.role} (${ex.displayLabel}) to analyze and address the user's mission:\n\n${objective}`,
-    mode: ex.executionMode,
-    dependsOnArtifacts: [],
-    verifyArtifactId: null,
-    expectedOutput: "Clear, verified findings and concrete deliverables tailored to your specialty.",
-  }));
+  const dispatches: PlannedDispatch[] = chosen.map((ex, idx) => {
+    const lens = ORTHOGONAL_FALLBACK_LENSES[idx % ORTHOGONAL_FALLBACK_LENSES.length]!;
+    return {
+      agentKey: ex.agentKey,
+      taskTitle: chosen.length > 1 && ex.executionMode !== "visual" ? `${ex.role} — ${lens.title}` : `${ex.role}`,
+      instructions:
+        ex.executionMode === "visual"
+          ? objective
+          : [
+              `Apply your strengths as ${ex.role} (${ex.displayLabel}) under the orthogonal lens **${lens.perspective}**:`,
+              lens.directive,
+              ``,
+              `Mission:`,
+              objective,
+            ].join("\n"),
+      mode: ex.executionMode,
+      dependsOnArtifacts: [],
+      verifyArtifactId: null,
+      expectedOutput: "Clear, verified findings with exact file/evidence citations tailored to your assigned lens.",
+      ...(ex.executionMode !== "visual" ? { perspective: lens.perspective } : {}),
+    };
+  });
 
   return {
-    thought: "Initiating complementary parallel execution across selected agents using their compiled capability profiles.",
+    thought:
+      "Initiating orthogonal multi-perspective Wave 1 execution across selected agents using their compiled capability profiles.",
     action: "dispatch",
-    waveGoal: "Parallel Specialist Execution",
+    waveGoal: "Orthogonal Parallel Specialist Execution",
     dispatches,
     synthesisGuidance: null,
   };
+}
+
+function tokenizeForNovelty(text: string): Set<string> {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9_./-]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 4);
+  return new Set(tokens.slice(0, 600));
+}
+
+function findUnresolvedVerifications(view: Pick<OrchestratorRunView, "blackboard" | "waves">): OrchestratorArtifact[] {
+  const verifications = view.blackboard.filter(
+    (a) => a.verifiedArtifactId !== null && (a.verdict === "contradicted" || a.verdict === "issues-found"),
+  );
+  if (verifications.length === 0) return [];
+  const waveKindByNumber = new Map<number, OrchestratorWaveRecord["kind"]>();
+  for (const w of view.waves) {
+    waveKindByNumber.set(w.wave, w.kind);
+  }
+  const depsByArtifact = new Map<string, Set<string>>();
+  for (const w of view.waves) {
+    for (const d of w.dispatches) {
+      if (d.artifactId) {
+        depsByArtifact.set(d.artifactId, new Set(d.dependsOnArtifacts));
+      }
+    }
+  }
+
+  return verifications.filter((v) => {
+    const laterNonSalvaged = view.blackboard.filter((later) => later.wave > v.wave && !later.salvagedPartial);
+    // 1. Explicitly verified cleanly in a subsequent wave (either original target or a refined descendant)
+    const verifiedLater = laterNonSalvaged.some((later) => {
+      if (later.verdict !== "verified") return false;
+      if (later.verifiedArtifactId === v.verifiedArtifactId) return true;
+      if (later.verifiedArtifactId) {
+        const refinedDeps = depsByArtifact.get(later.verifiedArtifactId);
+        if (refinedDeps && (refinedDeps.has(v.artifactId) || (v.verifiedArtifactId !== null && refinedDeps.has(v.verifiedArtifactId)))) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (verifiedLater) return false;
+
+    // 2. Resolved by a later clean debate wave with >= 2 non-salvaged participating agents (none returning contradicted/issues-found)
+    const debateWaves = new Set<number>();
+    for (const later of laterNonSalvaged) {
+      if (waveKindByNumber.get(later.wave) !== "debate") continue;
+      const deps = depsByArtifact.get(later.artifactId);
+      if (deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId)))) {
+        debateWaves.add(later.wave);
+      }
+    }
+    for (const dw of debateWaves) {
+      const debateArts = laterNonSalvaged.filter((a) => a.wave === dw);
+      const hasNegativeVerdict = debateArts.some((a) => a.verdict === "contradicted" || a.verdict === "issues-found");
+      if (!hasNegativeVerdict && debateArts.length >= 2) {
+        return false;
+      }
+    }
+
+    // 3. Resolved by a later clean non-salvaged refine wave artifact referencing this verification (that did not itself fail verification)
+    const cleanRefines = laterNonSalvaged.filter((later) => {
+      if (waveKindByNumber.get(later.wave) !== "refine") return false;
+      const deps = depsByArtifact.get(later.artifactId);
+      return Boolean(deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId))));
+    });
+    if (cleanRefines.length > 0) {
+      const latestRefine = cleanRefines[cleanRefines.length - 1]!;
+      const refineContradicted = laterNonSalvaged.some(
+        (later) =>
+          later.wave > latestRefine.wave &&
+          later.verifiedArtifactId === latestRefine.artifactId &&
+          (later.verdict === "contradicted" || later.verdict === "issues-found"),
+      );
+      if (!refineContradicted) return false;
+    }
+
+    return true;
+  });
+}
+
+/**
+ * Computes deterministic certainty-weighted epistemic reliability scores for every Blackboard artifact
+ * (Bayesian / Certainty-Weighted Arbitration) so final Meta-Synthesis weights verified, well-grounded
+ * artifacts above unverified or salvaged partial outputs.
+ */
+export function computeArtifactWeights(
+  view: Pick<OrchestratorRunView, "blackboard" | "waves">,
+): Array<{ artifactId: string; callsign: string; weight: number; reasons: string[] }> {
+  const verdictByTarget = new Map<string, OrchestratorArtifact["verdict"]>();
+  for (const art of view.blackboard) {
+    if (art.verifiedArtifactId && art.verdict) {
+      verdictByTarget.set(art.verifiedArtifactId, art.verdict);
+    }
+  }
+  const toolCallsByArtifact = new Map<string, number>();
+  for (const w of view.waves) {
+    for (const d of w.dispatches) {
+      if (d.artifactId) toolCallsByArtifact.set(d.artifactId, d.toolCalls);
+    }
+  }
+  return view.blackboard
+    .map((art) => {
+      let weight = 1.0;
+      const reasons: string[] = [];
+      if (art.salvagedPartial) {
+        weight *= 0.35;
+        reasons.push("salvaged-partial");
+      }
+      const targetVerdict = verdictByTarget.get(art.artifactId) ?? null;
+      if (targetVerdict === "verified") {
+        weight *= 1.35;
+        reasons.push("independently-verified");
+      } else if (targetVerdict === "issues-found") {
+        weight *= 0.65;
+        reasons.push("issues-flagged");
+      } else if (targetVerdict === "contradicted") {
+        weight *= 0.35;
+        reasons.push("contradicted");
+      } else if (art.verifiedArtifactId !== null && art.verdict !== null) {
+        reasons.push(`audit:${art.verdict}`);
+      }
+      if (art.certainty) {
+        const cert = Math.max(0.3, Math.min(1.2, 0.55 * (1 - art.certainty.meanEntropyNats / 2.2) + 0.45 * art.certainty.meanMargin + 0.2));
+        weight *= cert;
+        reasons.push(art.certainty.shouldVerify ? "high-entropy" : "calibrated-certainty");
+      } else if (art.confidence === "high") {
+        weight *= 1.1;
+      } else if (art.confidence === "low") {
+        weight *= 0.75;
+        reasons.push("low-confidence");
+      }
+      const tools = toolCallsByArtifact.get(art.artifactId) ?? 0;
+      if (tools > 0) {
+        weight *= 1.15;
+        reasons.push(`${tools}-tool-grounded`);
+      }
+      return {
+        artifactId: art.artifactId,
+        callsign: art.callsign,
+        weight: Number(Math.max(0.1, Math.min(2.0, weight)).toFixed(2)),
+        reasons,
+      };
+    })
+    .sort((a, b) => b.weight - a.weight);
+}
+
+/**
+ * Computes quantitative epistemic convergence metrics for an Orchestrator run grounded in
+ * Page's Diversity Prediction Theorem, Popperian falsification coverage, native certainty calibration,
+ * and information-theoretic marginal gain across waves.
+ */
+export function computeConvergenceMetrics(view: OrchestratorRunView): OrchestratorConvergenceMetrics {
+  const blackboard = view.blackboard;
+  if (blackboard.length === 0) {
+    return {
+      score: 0,
+      verificationCoverage: 0,
+      agreementScore: 0,
+      diversityScore: 0,
+      certaintyScore: null,
+      marginalGain: 1,
+      missionCoverage: 0,
+      unresolvedContradictions: 0,
+      openUncertainties: 0,
+      status: "exploring",
+      recommendation: "continue-exploring",
+      rationale: "No Blackboard artifacts yet; awaiting Wave 1 empirical exploration.",
+    };
+  }
+
+  const primaryNonVisual = blackboard.filter((a) => a.verifiedArtifactId === null && a.mode !== "visual");
+  const verifications = blackboard.filter((a) => a.verifiedArtifactId !== null && a.verdict !== null);
+  const unresolvedVerifications = findUnresolvedVerifications(view);
+  const unresolvedContradictions = unresolvedVerifications.length;
+  const hasHardContradiction = unresolvedVerifications.some((v) => v.verdict === "contradicted");
+
+  const verifiedTargets = new Set(verifications.map((v) => v.verifiedArtifactId!));
+  const verificationCoverage =
+    primaryNonVisual.length > 0
+      ? Math.min(1, primaryNonVisual.filter((a) => verifiedTargets.has(a.artifactId)).length / primaryNonVisual.length)
+      : verifications.length > 0
+        ? 1
+        : 0;
+
+  let agreementScore = 0.65;
+  if (verifications.length > 0) {
+    const unresolvedIds = new Set(unresolvedVerifications.map((v) => v.artifactId));
+    let weightedSum = 0;
+    for (const v of verifications) {
+      if (v.verdict === "verified") {
+        weightedSum += 1.0;
+      } else if (!unresolvedIds.has(v.artifactId)) {
+        weightedSum += 0.85;
+      } else if (v.verdict === "issues-found") {
+        weightedSum += 0.3;
+      } else {
+        weightedSum += 0.0;
+      }
+    }
+    agreementScore = Math.max(0, Math.min(1, weightedSum / verifications.length));
+  }
+
+  // Cognitive diversity (Page's Diversity Theorem): distinct contributing families + orthogonal perspectives.
+  const contributingFamilies = new Set<string>();
+  const contributingPerspectives = new Set<string>();
+  for (const art of blackboard) {
+    const ex = view.blueprint.executors.find((e) => e.agentKey === art.agentKey);
+    if (ex && ex.profile.tier !== "visual") contributingFamilies.add(ex.profile.family);
+    if (art.perspective) contributingPerspectives.add(art.perspective.toLowerCase());
+  }
+  const maxPossibleFamilies = Math.max(
+    1,
+    new Set(view.blueprint.executors.filter((e) => e.profile.tier !== "visual").map((e) => e.profile.family)).size,
+  );
+  const familyTerm = Math.min(1, contributingFamilies.size / Math.max(2, maxPossibleFamilies));
+  const perspectiveTerm = Math.min(1, Math.max(contributingPerspectives.size, new Set(blackboard.map((a) => a.agentKey)).size) / Math.max(2, Math.min(3, view.blueprint.executors.length || 1)));
+  const diversityScore = Math.max(0, Math.min(1, 0.55 * familyTerm + 0.45 * perspectiveTerm));
+
+  // Calibrated certainty across logprobs / explicit confidence signals.
+  const certaintySamples: number[] = [];
+  for (const art of blackboard) {
+    if (art.salvagedPartial) {
+      certaintySamples.push(0.25);
+      continue;
+    }
+    if (art.certainty) {
+      const entropyConf = Math.max(0, Math.min(1, 1 - art.certainty.meanEntropyNats / 2.2));
+      const marginConf = Math.max(0, Math.min(1, art.certainty.meanMargin));
+      certaintySamples.push(0.55 * entropyConf + 0.45 * marginConf);
+    } else if (art.confidence === "high") {
+      certaintySamples.push(0.9);
+    } else if (art.confidence === "medium") {
+      certaintySamples.push(0.65);
+    } else if (art.confidence === "low") {
+      certaintySamples.push(0.35);
+    }
+  }
+  const certaintyScore =
+    certaintySamples.length > 0
+      ? certaintySamples.reduce((a, b) => a + b, 0) / certaintySamples.length
+      : null;
+
+  // Information-theoretic marginal gain: novelty of latest wave over prior waves.
+  const maxArtWave = Math.max(...blackboard.map((a) => a.wave));
+  const latestWaveArts = blackboard.filter((a) => a.wave === maxArtWave);
+  const earlierWaveArts = blackboard.filter((a) => a.wave < maxArtWave);
+  let marginalGain = 1.0;
+  if (earlierWaveArts.length > 0 && latestWaveArts.length > 0) {
+    const priorTokens = tokenizeForNovelty(earlierWaveArts.map((a) => `${a.summary} ${a.keyFindings.join(" ")} ${a.content.slice(0, 1200)}`).join(" "));
+    const latestTokens = tokenizeForNovelty(latestWaveArts.map((a) => `${a.summary} ${a.keyFindings.join(" ")} ${a.content.slice(0, 1200)}`).join(" "));
+    if (latestTokens.size > 0) {
+      let novel = 0;
+      for (const tok of latestTokens) {
+        if (!priorTokens.has(tok)) novel += 1;
+      }
+      marginalGain = Math.max(0, Math.min(1, novel / latestTokens.size));
+    } else {
+      marginalGain = 0;
+    }
+  }
+
+  // Mission checklist coverage (blending explicit checklist status with substantive completed artifact evidence).
+  const checklist = view.missionChecklist ?? [];
+  const solidArtifacts = blackboard.filter((a) => !a.salvagedPartial && a.content.trim().length >= 80).length;
+  const targetBaseline = Math.max(1, Math.min(2, view.blueprint.executors.length));
+  const artifactDensity = Math.min(1, solidArtifacts / targetBaseline);
+  let missionCoverage: number;
+  const blockedChecklistCount = checklist.filter((item) => item.status === "blocked").length;
+  if (checklist.length > 0) {
+    const pts = checklist.reduce(
+      (sum, item) => sum + (item.status === "verified" ? 1 : item.status === "in-progress" ? 0.55 : 0),
+      0,
+    );
+    const explicitCov = Math.max(0, Math.min(1, pts / checklist.length));
+    // If checklist was seeded on Wave 1 and Lead hasn't updated statuses yet after substantive artifacts completed,
+    // give partial credit (capped at 0.65) so live telemetry reflects completed empirical progress without claiming full verification.
+    const anyExplicitUpdate = checklist.some((item) => item.status !== "pending");
+    missionCoverage = anyExplicitUpdate ? Math.max(explicitCov, Math.min(0.6, artifactDensity * 0.6)) : Math.min(0.65, artifactDensity * 0.65);
+    if (blockedChecklistCount > 0) {
+      missionCoverage = Math.min(missionCoverage, Math.max(0, 1 - blockedChecklistCount / checklist.length));
+    }
+  } else {
+    missionCoverage = artifactDensity;
+  }
+
+  // Hypothesis ledger epistemic consistency penalty for explicitly contested hypotheses.
+  const hypotheses = view.hypotheses ?? [];
+  const contestedHypothesesCount = hypotheses.filter((h) => h.status === "contested").length;
+  if (contestedHypothesesCount > 0) {
+    agreementScore = Math.max(0, Math.min(agreementScore, 0.55 - Math.min(3, contestedHypothesesCount - 1) * 0.1));
+  }
+
+  const latestByAgent = new Map<string, OrchestratorArtifact>();
+  for (const art of blackboard) latestByAgent.set(art.agentKey, art);
+  const openUncertainties = [...latestByAgent.values()].reduce((sum, a) => sum + a.uncertainties.length, 0);
+  const uncertaintyFactor = Math.max(0.25, 1 - Math.min(6, openUncertainties) * 0.1);
+
+  const effCertainty = certaintyScore ?? 0.72;
+  const nonVisualExecCount = view.blueprint.executors.filter((e) => e.executionMode !== "visual").length;
+  const verifyWeight = view.config.verificationPolicy === "off" || nonVisualExecCount < 2 ? 0.08 : 0.24;
+  const missionWeight = 0.28 + (0.24 - verifyWeight);
+  let rawScore =
+    100 *
+    (missionWeight * missionCoverage +
+      verifyWeight * verificationCoverage +
+      0.22 * agreementScore +
+      0.12 * diversityScore +
+      0.08 * effCertainty +
+      0.06 * uncertaintyFactor);
+  if (unresolvedContradictions > 0) {
+    rawScore = Math.min(rawScore, hasHardContradiction ? 45 : 62);
+  }
+  if (contestedHypothesesCount > 0) {
+    rawScore = Math.min(rawScore, 68);
+  }
+  const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+
+  let status: OrchestratorConvergenceMetrics["status"];
+  let recommendation: OrchestratorConvergenceMetrics["recommendation"];
+  let rationale: string;
+
+  if (unresolvedContradictions > 0) {
+    status = hasHardContradiction ? "diverging" : "refining";
+    recommendation =
+      hasHardContradiction && contributingFamilies.size >= 2 && nonVisualExecCount >= 2
+        ? "debate-divergence"
+        : "refine-contradictions";
+    rationale = `${unresolvedContradictions} verification verdict(s) reported ${hasHardContradiction ? "contradictions" : "issues"} not yet resolved by a refinement or debate wave.`;
+  } else if (contestedHypothesesCount > 0) {
+    status = "refining";
+    recommendation = nonVisualExecCount >= 2 ? "debate-divergence" : "refine-contradictions";
+    rationale = `${contestedHypothesesCount} working hypothesis(es) remain contested; run targeted empirical verification or dialectical debate before synthesizing.`;
+  } else if (
+    view.config.verificationPolicy !== "off" &&
+    nonVisualExecCount >= 2 &&
+    verificationCoverage < 0.5 &&
+    (view.config.verificationPolicy === "strict" ||
+      view.config.strategy === "emergent-convergence" ||
+      blackboard.some((a) => a.certainty?.shouldVerify === true && !verifiedTargets.has(a.artifactId)))
+  ) {
+    status = "exploring";
+    recommendation = "verify-needed";
+    rationale = `Primary evidence exists (${primaryNonVisual.length} artifact(s)), but cross-model verification coverage is ${Math.round(verificationCoverage * 100)}%.`;
+  } else if (score >= 82 && unresolvedContradictions === 0 && blockedChecklistCount === 0) {
+    status = "converged";
+    recommendation = "ready-to-synthesize";
+    rationale = `High epistemic convergence (${score}/100) with zero unresolved contradictions and strong evidence coverage.`;
+  } else if (score >= 65 && (marginalGain < 0.25 || view.waves.length >= view.maxWaves)) {
+    status = "converging";
+    recommendation = "ready-to-synthesize";
+    rationale = `Evidence converging (${score}/100) with diminishing marginal novelty (${Math.round(marginalGain * 100)}%).`;
+  } else {
+    status = score >= 65 ? "converging" : "exploring";
+    recommendation = "continue-exploring";
+    rationale = `Exploration ongoing (${score}/100; mission coverage ${Math.round(missionCoverage * 100)}%, marginal info gain ${Math.round(marginalGain * 100)}%).`;
+  }
+
+  return {
+    score,
+    verificationCoverage: Number(verificationCoverage.toFixed(3)),
+    agreementScore: Number(agreementScore.toFixed(3)),
+    diversityScore: Number(diversityScore.toFixed(3)),
+    certaintyScore: certaintyScore !== null ? Number(certaintyScore.toFixed(3)) : null,
+    marginalGain: Number(marginalGain.toFixed(3)),
+    missionCoverage: Number(missionCoverage.toFixed(3)),
+    unresolvedContradictions,
+    openUncertainties,
+    status,
+    recommendation,
+    rationale,
+  };
+}
+
+function buildAutoRefinementDecision(
+  view: OrchestratorRunView,
+  executors: readonly CompiledExecutorSpec[],
+  attemptedRefineVerificationIds: ReadonlySet<string>,
+  opts: { includeIssuesFound: boolean; maxDispatches: number },
+): { decision: OrchestratorWaveDecision; addressedVerificationId: string } | null {
+  const unresolved = findUnresolvedVerifications(view).filter(
+    (v) =>
+      !attemptedRefineVerificationIds.has(v.artifactId) &&
+      (v.verdict === "contradicted" || (opts.includeIssuesFound && v.verdict === "issues-found")),
+  );
+  if (unresolved.length === 0) return null;
+
+  const targetVer = unresolved[0]!;
+  const origArtifact = targetVer.verifiedArtifactId
+    ? view.blackboard.find((a) => a.artifactId === targetVer.verifiedArtifactId) ?? null
+    : null;
+  const origExec = origArtifact ? executors.find((e) => e.agentKey === origArtifact.agentKey) ?? null : null;
+  const verifierExec = executors.find((e) => e.agentKey === targetVer.agentKey) ?? null;
+
+  // Pick a capable builder to refine (prefer original author if tool-capable/non-visual, else best non-verifier executor).
+  const builder =
+    (origExec && origExec.executionMode !== "visual" ? origExec : null) ??
+    executors.find((e) => e.agentKey !== targetVer.agentKey && e.executionMode !== "visual") ??
+    executors.find((e) => e.executionMode !== "visual") ??
+    null;
+  if (!builder) return null;
+
+  const deps = [
+    ...(origArtifact ? [origArtifact.artifactId] : []),
+    targetVer.artifactId,
+  ];
+
+  // If a hard contradiction occurred between two distinct non-visual agents and maxDispatches >= 2, run a dialectical debate!
+  if (
+    targetVer.verdict === "contradicted" &&
+    verifierExec &&
+    verifierExec.agentKey !== builder.agentKey &&
+    verifierExec.executionMode !== "visual" &&
+    opts.maxDispatches >= 2
+  ) {
+    return {
+      addressedVerificationId: targetVer.artifactId,
+      decision: {
+        thought: `Verification artifact ${targetVer.artifactId} (${targetVer.callsign}) contradicted ${origArtifact?.artifactId ?? "prior findings"}; initiating dialectical debate wave to reconcile opposing evidence before synthesis.`,
+        action: "debate",
+        waveGoal: `Dialectical Resolution of ${origArtifact?.artifactId ?? "Conflict"} vs ${targetVer.artifactId}`,
+        dispatches: [
+          {
+            agentKey: builder.agentKey,
+            taskTitle: `Reconcile & Repair ${origArtifact?.artifactId ?? "Findings"}`,
+            perspective: "Primary Author Re-Verification",
+            instructions: `Artifact ${targetVer.artifactId} (${targetVer.callsign}) issued verdict CONTRADICTED against ${origArtifact?.artifactId ?? "your prior artifact"}. Re-check every disputed claim empirically, accept valid critiques, fix any errors, and provide concrete proof resolving the contradiction.`,
+            mode: builder.executionMode,
+            dependsOnArtifacts: deps,
+            verifyArtifactId: null,
+            expectedOutput: "Point-by-point empirical reconciliation and corrected deliverable.",
+          },
+          {
+            agentKey: verifierExec.agentKey,
+            taskTitle: `Arbitrate Contradiction Criteria (${targetVer.artifactId})`,
+            perspective: "Dialectical Falsifier",
+            instructions: `Compare ${origArtifact?.artifactId ?? "the original claim"} and your critique ${targetVer.artifactId}. Identify the minimal decisive test or evidence that settles the contradiction unambiguously, verify directly if tools allow, and state the resolved position.`,
+            mode: verifierExec.profile.supportsTools && verifierExec.executionMode !== "pure-inference" ? "read-only" : "pure-inference",
+            dependsOnArtifacts: deps,
+            verifyArtifactId: null,
+            expectedOutput: "Decisive evidence-backed arbitration resolving the disagreement.",
+          },
+        ],
+        synthesisGuidance: null,
+      },
+    };
+  }
+
+  return {
+    addressedVerificationId: targetVer.artifactId,
+    decision: {
+      thought: `Verification artifact ${targetVer.artifactId} (${targetVer.callsign}) returned ${targetVer.verdict?.toUpperCase()} on ${origArtifact?.artifactId ?? "prior work"}; triggering closed-loop reflexive refinement via ${builder.callsign} before synthesis.`,
+      action: "refine",
+      waveGoal: `Reflexive Refinement Addressing ${targetVer.artifactId}`,
+      dispatches: [
+        {
+          agentKey: builder.agentKey,
+          taskTitle: `Refine ${origArtifact?.artifactId ?? "Deliverable"} per ${targetVer.artifactId}`,
+          perspective: "Reflexive Repair Specialist",
+          instructions: `Address every issue, gap, or contradiction identified in verification artifact ${targetVer.artifactId} (${targetVer.callsign}) regarding ${origArtifact?.artifactId ?? "the prior deliverable"}. Verify each fix empirically and document clearly what changed.`,
+          mode: builder.executionMode,
+          dependsOnArtifacts: deps,
+          verifyArtifactId: null,
+          expectedOutput: "Corrected, verified findings resolving every item flagged by the verifier.",
+        },
+      ],
+      synthesisGuidance: null,
+    },
+  };
+}
+
+function buildAutoHypothesisResolutionDecision(
+  view: OrchestratorRunView,
+  executors: readonly CompiledExecutorSpec[],
+  maxDispatches: number,
+): OrchestratorWaveDecision | null {
+  const contested = (view.hypotheses ?? []).filter((h) => h.status === "contested");
+  if (contested.length === 0) return null;
+  const nonVisual = executors.filter((e) => e.executionMode !== "visual");
+  if (nonVisual.length === 0) return null;
+  const recentIds = view.blackboard.slice(-3).map((a) => a.artifactId);
+  const focus = contested.slice(0, 2);
+  const summary = focus.map((h) => `- ${h.id}: ${h.statement}`).join("\n");
+  const chosen = nonVisual.slice(0, Math.min(2, Math.max(1, maxDispatches)));
+  return {
+    thought: `Contested working hypothesis(es) remain unresolved (${focus.map((h) => h.id).join(", ")}); dispatching targeted ${chosen.length >= 2 ? "dialectical arbitration" : "empirical falsification"} wave before synthesis.`,
+    action: chosen.length >= 2 ? "debate" : "refine",
+    waveGoal: `Resolve Contested Hypothesis ${focus[0]!.id}`,
+    dispatches: chosen.map((ex, idx) => ({
+      agentKey: ex.agentKey,
+      taskTitle: idx === 0 ? `Empirically Test ${focus[0]!.id}` : `Falsify & Arbitrate ${focus[0]!.id}`,
+      perspective: idx === 0 ? "Empirical Hypothesis Tester" : "Popperian Falsifier",
+      instructions: `Resolve the contested hypothesis(es) below using direct evidence from the workspace and Blackboard artifacts:\n${summary}\n\nCite exact proof confirming or falsifying each hypothesis.`,
+      mode: ex.profile.supportsTools && ex.executionMode !== "pure-inference" ? "read-only" : "pure-inference",
+      dependsOnArtifacts: recentIds,
+      verifyArtifactId: null,
+      expectedOutput: "Decisive evidence confirming or falsifying each contested hypothesis.",
+    })),
+    synthesisGuidance: null,
+  };
+}
+
+function mergeMissionChecklist(
+  existing: readonly OrchestratorMissionItem[] | undefined,
+  incoming: readonly OrchestratorMissionItem[] | undefined,
+): OrchestratorMissionItem[] | undefined {
+  if (!incoming || incoming.length === 0) return existing ? [...existing] : undefined;
+  const byId = new Map<string, OrchestratorMissionItem>();
+  for (const item of existing ?? []) byId.set(item.id, item);
+  for (const item of incoming) {
+    const prev = byId.get(item.id);
+    const mergedEvidence = [
+      ...new Set([...(prev?.evidenceArtifactIds ?? []), ...(item.evidenceArtifactIds ?? [])]),
+    ];
+    byId.set(item.id, {
+      id: item.id,
+      label: item.label || prev?.label || item.id,
+      status: item.status,
+      ...(mergedEvidence.length > 0 ? { evidenceArtifactIds: mergedEvidence } : {}),
+    });
+  }
+  return [...byId.values()].slice(0, 12);
+}
+
+function mergeHypotheses(
+  existing: readonly OrchestratorHypothesis[] | undefined,
+  incoming: readonly OrchestratorHypothesis[] | undefined,
+): OrchestratorHypothesis[] | undefined {
+  if (!incoming || incoming.length === 0) return existing ? [...existing] : undefined;
+  const byId = new Map<string, OrchestratorHypothesis>();
+  for (const h of existing ?? []) byId.set(h.id, h);
+  for (const h of incoming) {
+    const prev = byId.get(h.id);
+    const sup = [...new Set([...(prev?.supportingArtifacts ?? []), ...(h.supportingArtifacts ?? [])])];
+    const chl = [...new Set([...(prev?.challengingArtifacts ?? []), ...(h.challengingArtifacts ?? [])])];
+    byId.set(h.id, {
+      id: h.id,
+      statement: h.statement || prev?.statement || h.id,
+      status: h.status,
+      ...(sup.length > 0 ? { supportingArtifacts: sup } : {}),
+      ...(chl.length > 0 ? { challengingArtifacts: chl } : {}),
+    });
+  }
+  return [...byId.values()].slice(0, 10);
+}
+
+function isRetryableTransientError(errText: string | null): boolean {
+  if (!errText) return false;
+  return /stalled|timed?\s*out|could not be reached|econnreset|socket hang up|empty response|502|503|429/i.test(errText);
 }
 
 function buildAutoVerificationDecision(
@@ -299,6 +942,19 @@ function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
   if (view.blueprint.gpuSchedule.localBatchingActive && contributingExecKeys.size >= 2) {
     tags.push("VRAM-Aware GPU Batching");
   }
+  if (view.waves.some((w) => w.kind === "refine" && w.dispatches.some((d) => d.status === "completed"))) {
+    tags.push("Reflexive Self-Correction Loop");
+  }
+  if (view.waves.some((w) => w.kind === "debate" && w.dispatches.some((d) => d.status === "completed"))) {
+    tags.push("Dialectical Multi-Agent Debate");
+  }
+  const distinctPerspectives = new Set(view.blackboard.map((a) => a.perspective).filter((p): p is string => Boolean(p)));
+  if (distinctPerspectives.size >= 2) {
+    tags.push(`Orthogonal Perspectives (${distinctPerspectives.size})`);
+  }
+  if (view.convergence?.status === "converged") {
+    tags.push(`Epistemic Convergence (${view.convergence.score}%)`);
+  }
   return tags;
 }
 
@@ -334,6 +990,9 @@ export async function runOrchestratorEngine(
     waves: [],
     blackboard: [],
     synergiesTriggered: [],
+    convergence: null,
+    missionChecklist: [],
+    hypotheses: [],
     synthesis: null,
     synthesisPath: null,
     failure: null,
@@ -344,11 +1003,13 @@ export async function runOrchestratorEngine(
   };
 
   const emitUpdate = (): void => {
+    view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
     deps.onUpdate(cloneView(view));
   };
 
   const checkpoint = async (): Promise<void> => {
+    view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
     const snap = cloneView(view);
     deps.onUpdate(snap);
@@ -366,6 +1027,8 @@ export async function runOrchestratorEngine(
 
   const writeMutex = new AsyncMutex();
   const attemptedVerifyArtifactIds = new Set<string>();
+  const attemptedRefineVerificationIds = new Set<string>();
+  let attemptedHypothesisResolution = false;
   let nextArtifactNumber = 1;
   let nextDispatchNumber = 1;
   let synthesisGuidance: string | null = null;
@@ -397,6 +1060,9 @@ export async function runOrchestratorEngine(
         workspaceSnapshot: input.workspaceSnapshot,
         threadContext: input.threadContext,
         hasVerified: hasVerificationWave,
+        convergence: view.convergence,
+        missionChecklist: view.missionChecklist,
+        hypotheses: view.hypotheses,
       });
 
       let decision: OrchestratorWaveDecision | null = null;
@@ -463,15 +1129,75 @@ export async function runOrchestratorEngine(
           deps.log?.(`orchestrator: falling back to complementary Wave 1 fan-out (${planError ?? "invalid plan"}).`);
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, config.maxParallel);
         } else {
-          partialReason = `Wave ${waveNum} planning failed (${planError ?? "invalid JSON"}); proceeding to synthesis.`;
-          break;
+          // Deterministic Convergence Controller fallback: if Lead planning JSON fails on Wave 2+ while
+          // high-value verification or contradiction resolution is pending, execute it cleanly rather than aborting!
+          let deterministicFallback: OrchestratorWaveDecision | null = null;
+          if (config.verificationPolicy !== "off" && view.blackboard.length > 0 && waveNum <= config.maxWaves) {
+            const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
+              includeIssuesFound: config.strategy === "emergent-convergence" || config.verificationPolicy === "strict",
+              maxDispatches: config.maxParallel,
+            });
+            if (autoRefine) {
+              attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
+              deterministicFallback = autoRefine.decision;
+            } else if (
+              !hasVerificationWave &&
+              (config.verificationPolicy === "strict" || config.strategy === "emergent-convergence")
+            ) {
+              deterministicFallback = buildAutoVerificationDecision(view.blackboard, blueprint.executors, {
+                onlyCertaintyUncertain: false,
+                attemptedVerifyArtifactIds,
+                maxDispatches: config.maxParallel,
+              });
+            }
+          }
+          if (deterministicFallback) {
+            deps.log?.(
+              `orchestrator: wave ${waveNum} plan failed (${planError ?? "invalid JSON"}); Convergence Controller engaging deterministic ${deterministicFallback.action} wave.`,
+            );
+            decision = deterministicFallback;
+          } else {
+            const currentConv = computeConvergenceMetrics(view);
+            const hasVerifiedCleanProgress =
+              hasVerificationWave &&
+              view.waves.length >= 2 &&
+              view.blackboard.length >= 2 &&
+              currentConv.unresolvedContradictions === 0;
+            if (hasVerifiedCleanProgress) {
+              deps.log?.(
+                `orchestrator: wave ${waveNum} plan failed (${planError ?? "invalid JSON"}) after ${view.waves.length} verified waves (convergence ${currentConv.score}%); Convergence Controller advancing cleanly to synthesis.`,
+              );
+              decision = {
+                thought: `Convergence Controller: ${view.waves.length} waves completed with verification and zero unresolved contradictions (${currentConv.score}%); advancing cleanly to final synthesis.`,
+                action: "synthesize",
+                waveGoal: "Emergent Final Synthesis",
+                dispatches: [],
+                synthesisGuidance:
+                  "Synthesize all verified and refined Blackboard artifacts using certainty-weighted evidence arbitration, noting any remaining open uncertainties explicitly.",
+                convergenceAssessment: currentConv.rationale,
+              };
+            } else {
+              view.wave = view.waves.length;
+              partialReason = `Wave ${waveNum} planning failed (${planError ?? "invalid JSON"}); proceeding to synthesis.`;
+              break;
+            }
+          }
         }
       }
 
-      // Enforce cross-model verification before synthesizing when:
-      // 1. `verificationPolicy === "strict"` and no verification wave has run yet, OR
-      // 2. `verificationPolicy !== "off"` and a completed artifact triggered native logprobs
-      //    certainty gating (`certainty.shouldVerify === true`) without yet being audited.
+      // Persist Lead's live mission checklist and Popperian hypothesis ledger across waves.
+      if (decision.missionChecklist && decision.missionChecklist.length > 0) {
+        view.missionChecklist = mergeMissionChecklist(view.missionChecklist, decision.missionChecklist);
+      }
+      if (decision.hypotheses && decision.hypotheses.length > 0) {
+        view.hypotheses = mergeHypotheses(view.hypotheses, decision.hypotheses);
+      }
+
+      // Enforce cross-model verification AND closed-loop reflexive refinement/debate before synthesizing:
+      // 1. `verificationPolicy === "strict"` or `strategy === "emergent-convergence"` without a verification wave yet, OR
+      // 2. `verificationPolicy !== "off"` and a completed artifact triggered native logprobs certainty gating (`shouldVerify`), OR
+      // 3. Unresolved `contradicted` verdict (any non-off policy) or `issues-found` verdict (`strict` / `emergent-convergence`), OR
+      // 4. Explicitly contested working hypotheses under `emergent-convergence`.
       const hasUnauditedUncertainArtifact = view.blackboard.some(
         (a) =>
           a.mode !== "visual" &&
@@ -485,9 +1211,11 @@ export async function runOrchestratorEngine(
         config.verificationPolicy !== "off" &&
         view.blackboard.length > 0 &&
         waveNum <= config.maxWaves &&
-        ((config.verificationPolicy === "strict" && !hasVerificationWave) || hasUnauditedUncertainArtifact)
+        (((config.verificationPolicy === "strict" || config.strategy === "emergent-convergence") && !hasVerificationWave) ||
+          hasUnauditedUncertainArtifact)
       ) {
-        const onlyCertaintyUncertain = config.verificationPolicy !== "strict" || hasVerificationWave;
+        const onlyCertaintyUncertain =
+          (config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence") || hasVerificationWave;
         const autoVerify = buildAutoVerificationDecision(view.blackboard, blueprint.executors, {
           onlyCertaintyUncertain,
           attemptedVerifyArtifactIds,
@@ -498,20 +1226,54 @@ export async function runOrchestratorEngine(
         }
       }
 
+      if (
+        decision.action === "synthesize" &&
+        config.verificationPolicy !== "off" &&
+        view.blackboard.length > 0 &&
+        waveNum <= config.maxWaves
+      ) {
+        const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
+          includeIssuesFound: config.strategy === "emergent-convergence" || config.verificationPolicy === "strict",
+          maxDispatches: config.maxParallel,
+        });
+        if (autoRefine) {
+          attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
+          decision = autoRefine.decision;
+        }
+      }
+
+      if (
+        decision.action === "synthesize" &&
+        config.strategy === "emergent-convergence" &&
+        !attemptedHypothesisResolution &&
+        waveNum <= config.maxWaves
+      ) {
+        const autoHyp = buildAutoHypothesisResolutionDecision(view, blueprint.executors, config.maxParallel);
+        if (autoHyp) {
+          attemptedHypothesisResolution = true;
+          decision = autoHyp;
+        }
+      }
+
       if (decision.action === "synthesize") {
         synthesisGuidance = decision.synthesisGuidance;
         if (waveNum === 1 && view.blackboard.length === 0) {
           // Ensure at least one executor contributes when the user explicitly ran Orchestrator Mode.
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, config.maxParallel);
         } else {
+          view.wave = view.waves.length;
           break;
         }
       }
 
-      const waveKind: "dispatch" | "verify" =
+      const waveKind: OrchestratorWaveRecord["kind"] =
         decision.action === "verify" || decision.dispatches.some((d) => d.verifyArtifactId !== null)
           ? "verify"
-          : "dispatch";
+          : decision.action === "refine"
+            ? "refine"
+            : decision.action === "debate"
+              ? "debate"
+              : "dispatch";
       if (waveKind === "verify") hasVerificationWave = true;
       for (const d of decision.dispatches) {
         if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
@@ -543,6 +1305,7 @@ export async function runOrchestratorEngine(
             dependsOnArtifacts: [...d.dependsOnArtifacts],
             verifyArtifactId: d.verifyArtifactId,
             expectedOutput: d.expectedOutput,
+            ...(d.perspective ? { perspective: d.perspective } : {}),
             status: "queued",
             activity: "Queued",
             preview: null,
@@ -558,10 +1321,19 @@ export async function runOrchestratorEngine(
       };
 
       view.waves.push(waveRecord);
-      view.phase = waveKind === "verify" ? "verifying" : "executing";
+      view.phase =
+        waveKind === "verify"
+          ? "verifying"
+          : waveKind === "refine"
+            ? "refining"
+            : waveKind === "debate"
+              ? "debating"
+              : "executing";
       await checkpoint();
 
-      const executeSingleDispatch = async (rec: OrchestratorDispatchRecord): Promise<void> => {
+      const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; mediaMarkdown?: string[] }>();
+
+      const executeSingleDispatch = async (rec: OrchestratorDispatchRecord, isSerialRetry = false): Promise<void> => {
         const ex = executorByKey.get(rec.agentKey)!;
         if (signal.aborted) {
           rec.status = "cancelled";
@@ -575,7 +1347,13 @@ export async function runOrchestratorEngine(
           const t0 = deps.now();
           rec.status = "running";
           rec.startedAt = isoAt(t0);
-          rec.activity = rec.mode === "visual" ? "Synthesizing visual media" : "Starting executor";
+          rec.error = null;
+          rec.activity = isSerialRetry
+            ? "Retrying serially (contended slot recovery)"
+            : rec.mode === "visual"
+              ? "Synthesizing visual media"
+              : "Starting executor";
+          if (isSerialRetry) rec.retried = true;
           emitUpdate();
 
           const referencedArtifacts = rec.dependsOnArtifacts
@@ -597,6 +1375,8 @@ export async function runOrchestratorEngine(
             referencedArtifacts,
             verifyArtifact,
             isVisual: rec.mode === "visual",
+            waveKind,
+            perspective: rec.perspective ?? null,
           });
 
           try {
@@ -625,14 +1405,16 @@ export async function runOrchestratorEngine(
 
             const t1 = deps.now();
             rec.endedAt = isoAt(t1);
-            rec.durationMs = Math.max(0, t1 - t0);
-            rec.toolCalls = result.toolCalls;
+            rec.durationMs = (isSerialRetry && rec.durationMs ? rec.durationMs : 0) + Math.max(0, t1 - t0);
+            const prevToolCalls = isSerialRetry ? rec.toolCalls : 0;
+            rec.toolCalls = result.status === "completed" ? result.toolCalls : Math.max(prevToolCalls, result.toolCalls);
             if (result.usage) {
-              rec.usage = result.usage;
+              rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
               view.usage = addUsage(view.usage, result.usage);
             }
 
             if (result.status === "completed" && result.text.trim()) {
+              partialSalvageCandidates.delete(rec.dispatchId);
               const artifactId = `A${nextArtifactNumber++}`;
               const artifact = buildBlackboardArtifact({
                 artifactId,
@@ -646,6 +1428,7 @@ export async function runOrchestratorEngine(
                 extraMediaMarkdown: result.mediaMarkdown,
                 extraFilesModified: result.filesModified,
                 certainty: result.certainty ?? null,
+                perspective: rec.perspective ?? null,
                 createdAt: rec.endedAt,
               });
               view.blackboard.push(artifact);
@@ -661,11 +1444,28 @@ export async function runOrchestratorEngine(
               rec.status = result.status === "completed" ? "failed" : result.status;
               rec.error = result.error ?? (result.status === "completed" ? "Executor returned an empty response." : `Executor ${result.status}.`);
               rec.activity = rec.status === "cancelled" ? "Cancelled" : "Failed";
+              const partialBody = (result.partialText ?? result.text ?? "").trim();
+              const trace = result.toolTrace ?? [];
+              if (rec.status !== "cancelled" && (partialBody.length >= 40 || (result.toolCalls > 0 && trace.length > 0))) {
+                const existing = partialSalvageCandidates.get(rec.dispatchId);
+                const richerThanExisting =
+                  !existing ||
+                  partialBody.length > existing.text.length ||
+                  trace.length > existing.toolTrace.length;
+                if (richerThanExisting) {
+                  partialSalvageCandidates.set(rec.dispatchId, {
+                    text: partialBody,
+                    toolTrace: trace,
+                    filesModified: result.filesModified,
+                    mediaMarkdown: result.mediaMarkdown,
+                  });
+                }
+              }
             }
           } catch (err) {
             const t1 = deps.now();
             rec.endedAt = isoAt(t1);
-            rec.durationMs = Math.max(0, t1 - t0);
+            rec.durationMs = (isSerialRetry && rec.durationMs ? rec.durationMs : 0) + Math.max(0, t1 - t0);
             rec.status = signal.aborted ? "cancelled" : "failed";
             rec.error = err instanceof Error ? err.message : String(err);
             rec.activity = rec.status === "cancelled" ? "Cancelled" : "Failed";
@@ -690,50 +1490,201 @@ export async function runOrchestratorEngine(
         }
       };
 
-      // Schedule wave dispatches with VRAM-aware local weight batching + full cloud parallelism.
-      if (blueprint.gpuSchedule.localBatchingActive) {
-        const cloudLane: OrchestratorDispatchRecord[] = [];
-        const localGroups = new Map<string, OrchestratorDispatchRecord[]>();
-        for (const rec of waveRecord.dispatches) {
-          const ex = executorByKey.get(rec.agentKey)!;
-          if (ex.gpuGroupKey) {
-            const bucket = localGroups.get(ex.gpuGroupKey) ?? [];
-            bucket.push(rec);
-            localGroups.set(ex.gpuGroupKey, bucket);
-          } else {
-            cloudLane.push(rec);
+      // Schedule wave dispatches with VRAM-aware local weight batching, per-model local slot bounding
+      // (preventing same-model vision/single-slot GPU contention like 2x medgemma), and full cloud parallelism.
+      const runDispatch = (rec: OrchestratorDispatchRecord) => executeSingleDispatch(rec, false);
+      const groupCapByKey = new Map<string, number>();
+      for (const g of blueprint.gpuSchedule.cohostGroups) {
+        const cap =
+          typeof g.maxGroupParallel === "number" && Number.isFinite(g.maxGroupParallel) && g.maxGroupParallel >= 1
+            ? Math.trunc(g.maxGroupParallel)
+            : config.maxParallel;
+        for (const agentKey of g.agentKeys) {
+          const ex = executorByKey.get(agentKey);
+          if (ex?.gpuGroupKey) {
+            groupCapByKey.set(ex.gpuGroupKey, Math.max(1, Math.min(config.maxParallel, cap)));
           }
         }
+      }
 
-        const runCloud = runWithConcurrency(cloudLane, config.maxParallel, executeSingleDispatch);
-        const runLocalSequenced = (async () => {
-          for (const groupRecs of localGroups.values()) {
-            if (signal.aborted) {
-              const nowIsoStr = isoAt(deps.now());
-              for (const rec of groupRecs) {
-                if (rec.status === "queued") {
-                  rec.status = "cancelled";
-                  rec.activity = "Cancelled";
-                  rec.endedAt = nowIsoStr;
-                }
-              }
-              emitUpdate();
-              continue;
-            }
-            await runWithConcurrency(groupRecs, config.maxParallel, executeSingleDispatch);
+      const cloudLane: OrchestratorDispatchRecord[] = [];
+      const hostLocalGroups = new Map<string, OrchestratorDispatchRecord[]>();
+      const tailnetGroups = new Map<string, OrchestratorDispatchRecord[]>();
+      for (const rec of waveRecord.dispatches) {
+        const ex = executorByKey.get(rec.agentKey)!;
+        if (ex.gpuGroupKey) {
+          const targetMap = ex.profile.isLocalWeight ? hostLocalGroups : tailnetGroups;
+          const bucket = targetMap.get(ex.gpuGroupKey) ?? [];
+          bucket.push(rec);
+          targetMap.set(ex.gpuGroupKey, bucket);
+        } else {
+          cloudLane.push(rec);
+        }
+      }
+
+      const markQueuedCancelled = (recs: readonly OrchestratorDispatchRecord[]): void => {
+        const nowIsoStr = isoAt(deps.now());
+        let changed = false;
+        for (const rec of recs) {
+          if (rec.status === "queued") {
+            rec.status = "cancelled";
+            rec.activity = "Cancelled";
+            rec.endedAt = nowIsoStr;
+            changed = true;
           }
-        })();
-        await Promise.all([runCloud, runLocalSequenced]);
+        }
+        if (changed) emitUpdate();
+      };
+
+      const waveSem = new AsyncSemaphore(config.maxParallel);
+      const runBoundedDispatch = async (rec: OrchestratorDispatchRecord): Promise<void> => {
+        if (signal.aborted) {
+          markQueuedCancelled([rec]);
+          return;
+        }
+        try {
+          await waveSem.run(signal, () => runDispatch(rec));
+        } catch {
+          if (signal.aborted) {
+            markQueuedCancelled([rec]);
+          }
+        }
+      };
+
+      const runLocalGroup = async (groupKey: string, groupRecs: OrchestratorDispatchRecord[]): Promise<void> => {
+        const groupCap = groupCapByKey.get(groupKey) ?? config.maxParallel;
+        if (groupRecs.length > groupCap) {
+          for (const queuedRec of groupRecs.slice(groupCap)) {
+            if (queuedRec.status === "queued") {
+              queuedRec.activity = "Waiting for local GPU slot";
+            }
+          }
+          emitUpdate();
+        }
+        await runWithConcurrency(groupRecs, groupCap, async (rec) => {
+          if (signal.aborted) {
+            markQueuedCancelled([rec]);
+            return;
+          }
+          await runBoundedDispatch(rec);
+        });
+      };
+
+      const hasLocalSlotContention =
+        [...hostLocalGroups.entries()].some(([k, recs]) => recs.length > (groupCapByKey.get(k) ?? config.maxParallel)) ||
+        [...tailnetGroups.entries()].some(([k, recs]) => recs.length > (groupCapByKey.get(k) ?? config.maxParallel));
+
+      if (blueprint.gpuSchedule.localBatchingActive) {
+        const lanes: Promise<void>[] = [];
+        if (cloudLane.length > 0) {
+          lanes.push(runWithConcurrency(cloudLane, config.maxParallel, runBoundedDispatch));
+        }
+        for (const [groupKey, groupRecs] of tailnetGroups.entries()) {
+          lanes.push(runLocalGroup(groupKey, groupRecs));
+        }
+        if (hostLocalGroups.size > 0) {
+          lanes.push(
+            (async () => {
+              for (const [groupKey, groupRecs] of hostLocalGroups.entries()) {
+                if (signal.aborted) {
+                  markQueuedCancelled(groupRecs);
+                  continue;
+                }
+                await runLocalGroup(groupKey, groupRecs);
+              }
+            })(),
+          );
+        }
+        await Promise.all(lanes);
+      } else if (hasLocalSlotContention) {
+        // Cohostable local groups, distinct Tailscale peer groups, and cloud lane execute concurrently
+        // with zero head-of-line blocking, while same-model dispatches are bounded by `maxGroupParallel`.
+        const lanes: Promise<void>[] = [];
+        if (cloudLane.length > 0) {
+          lanes.push(runWithConcurrency(cloudLane, config.maxParallel, runBoundedDispatch));
+        }
+        for (const [groupKey, groupRecs] of hostLocalGroups.entries()) {
+          lanes.push(runLocalGroup(groupKey, groupRecs));
+        }
+        for (const [groupKey, groupRecs] of tailnetGroups.entries()) {
+          lanes.push(runLocalGroup(groupKey, groupRecs));
+        }
+        await Promise.all(lanes);
       } else {
-        await runWithConcurrency(waveRecord.dispatches, config.maxParallel, executeSingleDispatch);
+        await runWithConcurrency(waveRecord.dispatches, config.maxParallel, runDispatch);
+      }
+
+      // Automatic serial 1-at-a-time recovery for dispatches that failed with transient/stall errors.
+      if (!signal.aborted && waveRecord.dispatches.length >= 1) {
+        const transientFailed = waveRecord.dispatches.filter(
+          (rec) =>
+            (rec.status === "failed" || rec.status === "timed_out") &&
+            !rec.retried &&
+            isRetryableTransientError(rec.error),
+        );
+        if (transientFailed.length > 0) {
+          deps.log?.(
+            `orchestrator: wave ${waveNum} had ${transientFailed.length} transient/stalled dispatch(es); retrying serially (1-at-a-time).`,
+          );
+          for (const rec of transientFailed) {
+            if (signal.aborted) break;
+            await executeSingleDispatch(rec, true);
+          }
+        }
+      }
+
+      // Salvage partial tool/text findings for any dispatch that still failed after retry so work isn't lost.
+      for (const rec of waveRecord.dispatches) {
+        if (rec.artifactId || rec.status === "completed" || rec.status === "cancelled") continue;
+        const salvage = partialSalvageCandidates.get(rec.dispatchId);
+        if (!salvage) continue;
+        const ex = executorByKey.get(rec.agentKey)!;
+        const sections: string[] = [
+          `> **Partial Salvage Notice**: Executor \`${rec.callsign}\` stopped early (${rec.error ?? rec.status}) after ${rec.toolCalls} tool call(s). Preserved partial observations below:`,
+        ];
+        if (salvage.text) {
+          sections.push(``, `### Partial Output`, salvage.text);
+        }
+        if (salvage.toolTrace.length > 0) {
+          sections.push(``, `### Completed Tool Trace`, ...salvage.toolTrace.map((t) => `- ${t}`));
+        }
+        sections.push(``, `### Uncertainties`, `- Executor failed before completing full turn: ${rec.error ?? rec.status}`, ``, `Confidence: low`);
+        const artifactId = `A${nextArtifactNumber++}`;
+        const artifact = buildBlackboardArtifact({
+          artifactId,
+          wave: waveNum,
+          dispatchId: rec.dispatchId,
+          executor: ex,
+          mode: rec.mode,
+          taskTitle: `${rec.taskTitle} (Partial Salvage)`,
+          rawText: sections.join("\n"),
+          verifyArtifactId: null,
+          extraMediaMarkdown: salvage.mediaMarkdown,
+          extraFilesModified: salvage.filesModified,
+          perspective: rec.perspective ?? null,
+          salvagedPartial: true,
+          createdAt: rec.endedAt ?? isoAt(deps.now()),
+        });
+        view.blackboard.push(artifact);
+        rec.artifactId = artifactId;
+        rec.preview = artifact.summary;
       }
 
       waveRecord.endedAt = isoAt(deps.now());
       await checkpoint();
 
+      // Never advance into Wave 2 planning on a completely empty Blackboard when Wave 1 yielded zero artifacts.
+      if (waveNum === 1 && view.blackboard.length === 0) {
+        break;
+      }
+
       if (config.strategy === "fast-delegate") {
         break;
       }
+    }
+
+    if (view.wave > view.waves.length) {
+      view.wave = view.waves.length;
     }
 
     // Handle cancellation before synthesis.
@@ -763,6 +1714,7 @@ export async function runOrchestratorEngine(
     view.phase = "synthesizing";
     await checkpoint();
 
+    const artifactWeights = computeArtifactWeights(view);
     const synthesisPrompt = buildSynthesisPrompt({
       blueprint,
       objective: input.prompt,
@@ -770,6 +1722,10 @@ export async function runOrchestratorEngine(
       blackboard: view.blackboard,
       synthesisGuidance,
       partialReason,
+      convergence: view.convergence,
+      missionChecklist: view.missionChecklist,
+      hypotheses: view.hypotheses,
+      artifactWeights,
     });
 
     let finalSynthesis: string | null = null;
@@ -814,6 +1770,14 @@ export async function runOrchestratorEngine(
         view.blackboard,
         partialReason ?? "synthesis returned empty output",
       );
+    } else {
+      // Preserve any verified Blackboard visual media links verbatim if the Lead omitted them.
+      const missingMedia = [...new Set(view.blackboard.flatMap((a) => a.mediaMarkdown))].filter(
+        (md) => !finalSynthesis!.includes(md),
+      );
+      if (missingMedia.length > 0) {
+        finalSynthesis = `${finalSynthesis.trimEnd()}\n\n### Visual Deliverables\n${missingMedia.join("\n")}`;
+      }
     }
 
     const hadFailures = view.waves.some((w) => w.dispatches.some((d) => d.status === "failed" || d.status === "timed_out"));

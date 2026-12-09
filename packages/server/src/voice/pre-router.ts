@@ -8,10 +8,19 @@
  * "cancel it?" before anything is done, see talker.ts); the rest is reading.
  */
 
+import { collapseSpelledLetters } from "./normalize.js";
+
+export type RouteToolCall = {
+  tool: "list_tasks" | "task_status" | "recall" | "control_app";
+  args: Record<string, string>;
+};
+
 export type Route =
   | { kind: "none" }
   /** Run this tool now, and give the model what it says. */
-  | { kind: "run"; tool: "list_tasks" | "task_status" | "recall"; args: Record<string, string> }
+  | ({ kind: "run" } & RouteToolCall)
+  /** Run multiple read-only tools in sequence before the model answers (e.g. project lookup + orchestrator status). */
+  | { kind: "run_many"; calls: RouteToolCall[] }
   /** The person asks to cancel a task: `ref` is what they called it, or "last". */
   | { kind: "cancel"; ref: string }
   /** The person answers the question that was asked before a cancellation. */
@@ -154,12 +163,71 @@ const RECALL: RegExp[] = [
   /\bdonde (?:puse|guarde|deje|anote)\b/,
 ];
 
+const PROJECT_OPEN_NAMED: RegExp[] = [
+  /\b(?:open|switch to|go to|abrir|abre|muda para|ir para|cambia a)\s+(?:the\s+|my\s+|a\s+|o\s+|el\s+)?(?:project|folder|repo|projeto|pasta|proyecto|carpeta)(?:\s+(?:named|called|name|chamado|chamada|llamado|llamada))?\s+([a-z0-9][a-z0-9 _-]{1,60})$/,
+];
+
+const PROJECT_FIND_NAMED: RegExp[] = [
+  /\b(?:find|locate|search|look for|see|check)\s+(?:the\s+|my\s+|a\s+)?(?:project|folder|repo|projeto|pasta|proyecto|carpeta)(?:\s+(?:named|called|name|chamado|chamada|llamado|llamada))?\s+([a-z0-9][a-z0-9 _-]{1,80})$/,
+  /\b(?:do you (?:have|see|find)|can(?:t| not)? you (?:find|see)|is there|where is|wheres|onde esta|donde esta|voce (?:acha|encontra|ve)|consegue (?:achar|encontrar|ver))\s+(?:the\s+|my\s+|a\s+|o\s+|um\s+|el\s+|un\s+)?(?:project|folder|projeto|proyecto)(?:\s+(?:named|called|name|chamado|chamada|llamado|llamada))?\s+([a-z0-9][a-z0-9 _-]{1,80})$/,
+];
+
+const LIST_PROJECTS_RE: RegExp[] = [
+  /^(?:(?:what|which)(?:\s+are)?|list|show|show me|tell me|give me)\s+(?:all\s+)?(?:the\s+|my\s+|our\s+)?projects\b/,
+  /^(?:quais|mostra|mostre|lista|liste)\s+(?:sao\s+)?(?:os\s+|meus\s+)?projetos\b/,
+  /^(?:cuales|muestra|lista)\s+(?:son\s+)?(?:los\s+|mis\s+)?proyectos\b/,
+];
+
+const ORCHESTRATOR_STATUS_RE =
+  /\b(?:orchestrator|orquestrador|orquestador)\b.*\b(?:status|run|runs|fail|failed|error|errors|parsing|issue|issues|problem|problems|stall|stalled|timeout|stuck|wave|waves|artifact|artifacts|progress|going|happened|estado|andamento|erro|erros|falhou|fallo|problema|problemas)\b|\b(?:status|progress|what happened|how is|como esta|como va)\b.*\b(?:orchestrator|orquestrador|orquestador)\b/;
+
+const SPELLED_FOLLOWUP_RE =
+  /^(?:(?:it is|its|that is|thats|name is|its called|e|se escreve|se escribe)\s+)?(?:spelled|spelling|soletra(?:do|da)?|deletrea(?:do|da)?)\s+([a-z0-9][a-z0-9_-]{2,40})$/;
+
+const GPU_STATUS_RE =
+  /\b(?:check|show|what(?:\s+is|s)?|how(?:\s+is|s)?|list|get|ver|mostra|mostrar|checa|verifica)\b.*\b(?:gpus?|vram|nvidia|graphics card|placa de video)\b|\b(?:gpu|vram)\s+(?:status|usage|memory|temp|temperature|load)\b/;
+
+const PROCESS_LIST_RE =
+  /\b(?:show|list|check|what|which|find|mostra|listar|quais)\b.*\b(?:active\s+|running\s+)?(?:processes?|processos?|procesos?)(?:\s+(?:running|matching|named|called|for|with|like|de|com|con)\s+([a-z0-9._-]{2,40}))?$/;
+
+function cleanExtractedProjectName(raw: string): string {
+  // Trim trailing clauses such as "with rosalva", "spelled rosalva", "or its orchestrator parsing issues", "please"
+  let cleaned = raw
+    .replace(/\b(?:or|and|with|spelled|spelling|about|its|whose|having|that|which|on|in|for)\b.*$/i, "")
+    .replace(/\b(?:please|now|for me|por favor|agora|ahora)\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    cleaned = raw.replace(/\b(?:please|now|for me|por favor|agora|ahora)\b/g, "").trim();
+  }
+  return cleaned;
+}
+
+function matchProjectLookup(folded: string): { action: "open_project" | "find_project"; target: string } | null {
+  for (const re of PROJECT_OPEN_NAMED) {
+    const m = re.exec(folded);
+    if (m?.[1]) {
+      const target = cleanExtractedProjectName(m[1]);
+      if (target) return { action: "open_project", target };
+    }
+  }
+  for (const re of PROJECT_FIND_NAMED) {
+    const m = re.exec(folded);
+    if (m?.[1]) {
+      const target = cleanExtractedProjectName(m[1]);
+      if (target) return { action: "find_project", target };
+    }
+  }
+  return null;
+}
+
 /**
  * What a spoken request is, as far as it can be told without a model. `awaiting` says that the call has just asked whether to
  * cancel a task, so that a "yes" or a "no" is an answer to that and not a new request.
  */
 export function routeUtterance(text: string, awaiting = false): Route {
-  const folded = foldText(text);
+  const expanded = collapseSpelledLetters(text);
+  const folded = foldText(expanded);
   if (folded === "") return { kind: "none" };
   const words = folded.split(" ");
   if (awaiting && words.length <= 6) {
@@ -172,6 +240,34 @@ export function routeUtterance(text: string, awaiting = false): Route {
   if (cancel && TASK_NOUN.test(cancel[1] as string)) return { kind: "cancel", ref: refOf(cancel[1] as string) };
 
   if (LIST_DONE.some((re) => re.test(folded))) return { kind: "run", tool: "list_tasks", args: { filter: "done" } };
+  const projLookup = matchProjectLookup(folded);
+  const wantsOrchestrator = ORCHESTRATOR_STATUS_RE.test(folded);
+  if (projLookup && wantsOrchestrator) {
+    return {
+      kind: "run_many",
+      calls: [
+        { tool: "control_app", args: { action: projLookup.action, value: projLookup.target } },
+        { tool: "control_app", args: { action: "orchestrator_status" } },
+      ],
+    };
+  }
+  if (wantsOrchestrator) {
+    return { kind: "run", tool: "control_app", args: { action: "orchestrator_status" } };
+  }
+  if (GPU_STATUS_RE.test(folded)) {
+    return { kind: "run", tool: "control_app", args: { action: "gpu_status" } };
+  }
+  if (LIST_PROJECTS_RE.some((re) => re.test(folded))) {
+    return { kind: "run", tool: "control_app", args: { action: "list_projects" } };
+  }
+  const procMatch = PROCESS_LIST_RE.exec(folded);
+  if (procMatch) {
+    const q = procMatch[1]?.trim() ?? "";
+    return { kind: "run", tool: "control_app", args: q ? { action: "process_list", value: q } : { action: "process_list" } };
+  }
+  if (projLookup) {
+    return { kind: "run", tool: "control_app", args: { action: projLookup.action, value: projLookup.target } };
+  }
   for (const [re, needs] of NAMED) {
     const m = re.exec(folded);
     const subject = m?.[1];
@@ -183,5 +279,11 @@ export function routeUtterance(text: string, awaiting = false): Route {
   if (BARE_STATUS.test(folded)) return { kind: "run", tool: "task_status", args: { id: "last" } };
   if (LIST_ACTIVE.some((re) => re.test(folded))) return { kind: "run", tool: "list_tasks", args: { filter: "active" } };
   if (RECALL.some((re) => re.test(folded))) return { kind: "run", tool: "recall", args: { query: text.trim().slice(0, 400) } };
+  if (expanded !== text) {
+    const spelled = SPELLED_FOLLOWUP_RE.exec(folded);
+    if (spelled?.[1]) {
+      return { kind: "run", tool: "control_app", args: { action: "find_project", value: spelled[1] } };
+    }
+  }
   return { kind: "none" };
 }

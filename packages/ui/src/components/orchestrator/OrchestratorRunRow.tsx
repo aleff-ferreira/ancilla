@@ -172,10 +172,14 @@ function WaveSection({
             "inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
             wave.kind === "verify"
               ? "bg-brand-soft text-brand-text"
-              : "bg-cyber-soft text-cyber-text",
+              : wave.kind === "refine"
+                ? "bg-ok-soft text-ok-text"
+                : wave.kind === "debate"
+                  ? "bg-warn-soft text-warn-text"
+                  : "bg-cyber-soft text-cyber-text",
           )}
         >
-          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : "Execute"}
+          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : wave.kind === "refine" ? "Refine" : wave.kind === "debate" ? "Debate" : "Execute"}
         </span>
         <span className="text-xs font-semibold text-fg">{wave.goal}</span>
       </div>
@@ -229,6 +233,21 @@ function WaveSection({
               </div>
 
               <div className="text-xs font-medium text-fg/95 [overflow-wrap:anywhere]">{d.taskTitle}</div>
+
+              {(d.perspective || d.retried) ? (
+                <div className="flex flex-wrap items-center gap-1">
+                  {d.perspective ? (
+                    <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted">
+                      {d.perspective}
+                    </span>
+                  ) : null}
+                  {d.retried ? (
+                    <span className="rounded bg-warn-soft/80 px-1.5 py-px font-mono text-[9.5px] text-warn-text">
+                      Serial recovery
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
 
               {(d.activity || d.preview || d.error) ? (
                 <p
@@ -375,7 +394,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           </span>
           {run.wave > 0 ? (
             <span className="text-subtle">
-              · W{run.wave}/{run.maxWaves}
+              · W{live ? run.wave : Math.min(run.wave, run.waves.length || run.wave)}/{run.maxWaves}
             </span>
           ) : null}
           {elapsedMs !== null ? <span className="text-subtle">· {durationText(elapsedMs)}</span> : null}
@@ -420,6 +439,95 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               {tag}
             </span>
           ))}
+        </div>
+      ) : null}
+
+      {/* Epistemic Convergence Telemetry Strip */}
+      {run.convergence && run.blackboard.length > 0 ? (
+        <div
+          className="flex flex-col gap-2 rounded-xl border border-line/70 bg-sunken/50 px-3 py-2 font-mono text-[10.5px]"
+          title={run.convergence.rationale}
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span
+              className={cn(
+                "font-semibold uppercase",
+                run.convergence.status === "converged"
+                  ? "text-ok-text"
+                  : run.convergence.status === "diverging"
+                    ? "text-danger-text"
+                    : run.convergence.status === "refining"
+                      ? "text-warn-text"
+                      : "text-cyber-text",
+              )}
+            >
+              Convergence {run.convergence.score}% · {run.convergence.status}
+            </span>
+            <span className="text-muted">Verify {Math.round(run.convergence.verificationCoverage * 100)}%</span>
+            <span className="text-muted">Agree {Math.round(run.convergence.agreementScore * 100)}%</span>
+            <span className="text-muted">Diversity {Math.round(run.convergence.diversityScore * 100)}%</span>
+            <span className="text-muted">InfoGain {Math.round(run.convergence.marginalGain * 100)}%</span>
+            {run.convergence.certaintyScore !== null ? (
+              <span className="text-muted">Certainty {Math.round(run.convergence.certaintyScore * 100)}%</span>
+            ) : null}
+            {run.convergence.unresolvedContradictions > 0 ? (
+              <span className="font-semibold text-danger-text">
+                {run.convergence.unresolvedContradictions} contradiction{run.convergence.unresolvedContradictions === 1 ? "" : "s"}
+              </span>
+            ) : null}
+            {run.missionChecklist && run.missionChecklist.length > 0 ? (
+              <span className="text-subtle">
+                Checklist {run.missionChecklist.filter((m) => m.status === "verified").length}/{run.missionChecklist.length}
+              </span>
+            ) : null}
+            {run.hypotheses && run.hypotheses.length > 0 ? (
+              <span className="text-subtle">
+                Hypotheses {run.hypotheses.filter((h) => h.status === "corroborated").length}/{run.hypotheses.length}
+              </span>
+            ) : null}
+          </div>
+          {((run.missionChecklist && run.missionChecklist.length > 0) || (run.hypotheses && run.hypotheses.length > 0)) ? (
+            <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5 font-sans text-[10.5px]">
+              {(run.missionChecklist ?? []).slice(0, 6).map((item) => (
+                <span
+                  key={item.id}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-1.5 py-0.5",
+                    item.status === "verified"
+                      ? "bg-ok-soft/60 text-ok-text"
+                      : item.status === "blocked"
+                        ? "bg-danger-soft/60 text-danger-text"
+                        : item.status === "in-progress"
+                          ? "bg-cyber-soft/60 text-cyber-text"
+                          : "bg-raised/70 text-muted",
+                  )}
+                  title={`${item.id}: ${item.label} (${item.status})`}
+                >
+                  <span className="font-mono text-[9.5px] font-semibold">{item.id}</span>
+                  <span className="max-w-[180px] truncate">{item.label}</span>
+                </span>
+              ))}
+              {(run.hypotheses ?? []).slice(0, 4).map((hyp) => (
+                <span
+                  key={hyp.id}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5",
+                    hyp.status === "corroborated"
+                      ? "border-ok-text/30 bg-ok-soft/30 text-ok-text"
+                      : hyp.status === "contested"
+                        ? "border-warn-line/50 bg-warn-soft/50 text-warn-text"
+                        : hyp.status === "falsified"
+                          ? "border-danger/35 bg-danger-soft/40 text-danger-text line-through"
+                          : "border-line/60 bg-raised/50 text-muted",
+                  )}
+                  title={`${hyp.id} (${hyp.status}): ${hyp.statement}`}
+                >
+                  <span className="font-mono text-[9.5px] font-semibold">{hyp.id}</span>
+                  <span className="max-w-[180px] truncate">{hyp.statement}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

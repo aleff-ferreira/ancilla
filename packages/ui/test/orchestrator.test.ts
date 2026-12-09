@@ -834,5 +834,61 @@ describe("orchestrator React component rendering (SSR)", () => {
     assert.match(uncertainHtml, /whitespace-nowrap[^>]*>Low certainty</);
     assert.match(uncertainHtml, /Certainty-Gated Cross-Model Audit/);
     assert.doesNotMatch(transcriptHtml, /Low certainty/, "confident artifacts must not display Low certainty badge");
+
+    // Convergence telemetry strip + Refine/Debate wave badges + phantom-wave clamping
+    const convergedRun: OrchestratorRunView = {
+      ...completedRun,
+      runId: "orch-ssr-converged",
+      wave: 3,
+      maxWaves: 6,
+      waves: [
+        ...completedRun.waves,
+        {
+          ...completedRun.waves[0]!,
+          wave: 2,
+          kind: "debate",
+          goal: "Dialectical conflict resolution",
+          dispatches: [
+            {
+              ...completedRun.waves[0]!.dispatches[0]!,
+              dispatchId: "d2",
+              wave: 2,
+              perspective: "Dialectical Falsifier",
+              retried: true,
+            },
+          ],
+        },
+      ],
+      convergence: {
+        score: 91,
+        verificationCoverage: 1,
+        agreementScore: 1,
+        diversityScore: 0.85,
+        certaintyScore: 0.9,
+        marginalGain: 0.18,
+        missionCoverage: 1,
+        unresolvedContradictions: 0,
+        openUncertainties: 0,
+        status: "converged",
+        recommendation: "ready-to-synthesize",
+        rationale: "High epistemic convergence with zero unresolved contradictions.",
+      },
+      missionChecklist: [{ id: "M1", label: "Verify markers", status: "verified" }],
+    };
+    const convergedHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: convergedRun, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(convergedHtml, /Convergence 91% · converged/);
+    assert.match(convergedHtml, /Wave 2 · Debate/);
+    assert.match(convergedHtml, /Dialectical Falsifier/);
+    assert.match(convergedHtml, /Serial recovery/);
+    assert.match(convergedHtml, /Checklist 1\/1/);
+    // Finished run with wave: 3 but waves.length: 2 clamps display to W2/6 instead of phantom W3/6
+    assert.match(convergedHtml, /W2\/6/);
   });
 });

@@ -87,6 +87,7 @@ function substCost(a: string, b: string): number {
   if ((a === "f" && b === "v") || (a === "v" && b === "f")) return 0.45;
   if ((a === "w" && b === "v") || (a === "v" && b === "w")) return 0.45;
   if ((a === "s" && b === "x") || (a === "x" && b === "s")) return 0.5;
+  if ((a === "r" && b === "h") || (a === "h" && b === "r")) return 0.45;
   if ((a === "l" && b === "r") || (a === "r" && b === "l")) return 0.55;
   if ((a === "d" && b === "l") || (a === "l" && b === "d")) return 0.6;
   return 1;

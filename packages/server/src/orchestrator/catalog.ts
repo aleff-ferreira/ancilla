@@ -220,6 +220,7 @@ export async function buildOrchestratorCatalog(
 
   const localModelsById = new Map<string, NonNullable<LocalRuntimeStatusSnapshot["models"]>[number]>();
   const residentGpusByModel = new Map<string, number[]>();
+  const parallelSlotsByModel = new Map<string, number>();
   if (localStatus) {
     for (const m of localStatus.models) {
       localModelsById.set(m.id.toLowerCase(), m);
@@ -227,10 +228,14 @@ export async function buildOrchestratorCatalog(
     for (const inst of localStatus.instances) {
       if (inst.status === "stopping") continue;
       const gpus = [...inst.gpuIds];
+      const liveSlots = inst.backend === "transformers" ? 1 : Math.max(1, Math.trunc(inst.parallelSlots || 1));
       residentGpusByModel.set(inst.modelId.toLowerCase(), gpus);
       residentGpusByModel.set(inst.canonicalId.toLowerCase(), gpus);
+      parallelSlotsByModel.set(inst.modelId.toLowerCase(), liveSlots);
+      parallelSlotsByModel.set(inst.canonicalId.toLowerCase(), liveSlots);
       for (const alias of inst.aliases) {
         residentGpusByModel.set(alias.toLowerCase(), gpus);
+        parallelSlotsByModel.set(alias.toLowerCase(), liveSlots);
       }
     }
   }
@@ -311,6 +316,17 @@ export async function buildOrchestratorCatalog(
         residentGpusByModel.get(modelId.toLowerCase()) ??
         (canonicalId ? residentGpusByModel.get(canonicalId.toLowerCase()) : undefined) ??
         [];
+      const rawParallelSlots =
+        typeof raw["parallelSlots"] === "number" && Number.isFinite(raw["parallelSlots"]) && raw["parallelSlots"] >= 1
+          ? Math.trunc(raw["parallelSlots"])
+          : typeof raw["parallel_slots"] === "number" && Number.isFinite(raw["parallel_slots"]) && raw["parallel_slots"] >= 1
+            ? Math.trunc(raw["parallel_slots"])
+            : null;
+      const parallelSlots =
+        parallelSlotsByModel.get(modelId.toLowerCase()) ??
+        (canonicalId ? parallelSlotsByModel.get(canonicalId.toLowerCase()) : undefined) ??
+        (localMeta ? (localMeta.backend === "transformers" ? 1 : (localMeta.loadSettings.parallelSlots ?? null)) : null) ??
+        rawParallelSlots;
 
       const profile = inferAgentCapabilityProfile({
         providerId: target.providerId,
@@ -329,6 +345,7 @@ export async function buildOrchestratorCatalog(
         sizeBytes: localMeta?.sizeBytes ?? null,
         estimatedVramMiB,
         residentGpus,
+        parallelSlots,
         locality: target.locality,
       });
 

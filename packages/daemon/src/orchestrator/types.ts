@@ -3,7 +3,12 @@ import type { ReasoningEffort } from "../sessions.js";
 import type { TokenUsage } from "../research/types.js";
 
 export type ExecutorMode = "workspace-write" | "read-only" | "pure-inference" | "visual";
-export type OrchestratorStrategy = "adaptive" | "parallel-consensus" | "pipeline-verify" | "fast-delegate";
+export type OrchestratorStrategy =
+  | "adaptive"
+  | "emergent-convergence"
+  | "parallel-consensus"
+  | "pipeline-verify"
+  | "fast-delegate";
 export type OrchestratorVerificationPolicy = "auto" | "strict" | "off";
 export type OrchestratorWorkspaceAccess = "read-only" | "workspace-write" | "full";
 export type ModelLocality = "local" | "cloud" | "tailnet";
@@ -35,7 +40,12 @@ export type SynergyKind =
   | "visual-creation-loop"
   | "gpu-cohost-scheduling"
   | "hybrid-cloud-local"
-  | "adversarial-dual-role";
+  | "adversarial-dual-role"
+  | "iterative-reflexion-loop"
+  | "dialectical-debate"
+  | "certainty-weighted-arbitration"
+  | "epistemic-decomposition"
+  | "recursive-refinement";
 
 export interface AgentCapabilityProfile {
   family: AgentFamily;
@@ -55,6 +65,8 @@ export interface AgentCapabilityProfile {
   residentGpus: number[];
   isLocalWeight: boolean;
   isMoe: boolean;
+  /** Parallel inference slots exposed by the local runtime (`1` for single-slot/transformers, `2+` for multi-slot llama-server). */
+  parallelSlots?: number | null;
   strengths: string[];
   constraints: string[];
   optimalPromptingStyle: string;
@@ -163,6 +175,10 @@ export interface GpuScheduleGroup {
   agentKeys: string[];
   estimatedVramMiB: number;
   canCohostWithAll: boolean;
+  /** Maximum concurrent dispatches allowed against this shared local model to prevent slot/vision prefill stalls. */
+  maxGroupParallel?: number;
+  /** Short explanation when `maxGroupParallel === 1` serializes duplicate same-model dispatches. */
+  serializationReason?: string | null;
 }
 
 export interface OrchestratorTeamBlueprint {
@@ -226,8 +242,63 @@ export type OrchestratorRunPhase =
   | "planning"
   | "executing"
   | "verifying"
+  | "refining"
+  | "debating"
   | "synthesizing"
   | "done";
+
+export interface OrchestratorMissionItem {
+  id: string;
+  label: string;
+  status: "pending" | "in-progress" | "verified" | "blocked";
+  evidenceArtifactIds?: string[];
+}
+
+export interface OrchestratorHypothesis {
+  id: string;
+  statement: string;
+  status: "proposed" | "corroborated" | "contested" | "falsified";
+  supportingArtifacts?: string[];
+  challengingArtifacts?: string[];
+}
+
+export type OrchestratorConvergenceStatus =
+  | "diverging"
+  | "exploring"
+  | "refining"
+  | "converging"
+  | "converged";
+
+export type OrchestratorConvergenceRecommendation =
+  | "continue-exploring"
+  | "verify-needed"
+  | "refine-contradictions"
+  | "debate-divergence"
+  | "ready-to-synthesize";
+
+export interface OrchestratorConvergenceMetrics {
+  /** Composite epistemic convergence score from 0 to 100. */
+  score: number;
+  /** Fraction (0..1) of substantive primary artifacts independently verified. */
+  verificationCoverage: number;
+  /** Fraction (0..1) of verification verdicts free of contradictions/unresolved issues. */
+  agreementScore: number;
+  /** Cognitive diversity index (0..1) per Page's Diversity Prediction Theorem. */
+  diversityScore: number;
+  /** Mean calibrated certainty (0..1) when logprobs/confidence are available, else null. */
+  certaintyScore: number | null;
+  /** Information-theoretic novelty / marginal gain (0..1) of the most recent wave over earlier waves. */
+  marginalGain: number;
+  /** Fraction (0..1) of mission checklist items verified (or artifact completeness proxy when checklist empty). */
+  missionCoverage: number;
+  /** Number of verification verdicts currently contradicted or issues-found without subsequent refinement. */
+  unresolvedContradictions: number;
+  /** Number of open uncertainties across latest non-superseded artifacts. */
+  openUncertainties: number;
+  status: OrchestratorConvergenceStatus;
+  recommendation: OrchestratorConvergenceRecommendation;
+  rationale: string;
+}
 
 export type OrchestratorDispatchStatus =
   | "queued"
@@ -266,6 +337,7 @@ export interface OrchestratorArtifact {
   summary: string;
   content: string;
   keyFindings: string[];
+  claims?: string[];
   filesModified: string[];
   mediaMarkdown: string[];
   uncertainties: string[];
@@ -273,6 +345,8 @@ export interface OrchestratorArtifact {
   certainty?: OrchestratorCertaintyMetrics | null;
   verdict: VerificationVerdict | null;
   verifiedArtifactId: string | null;
+  perspective?: string | null;
+  salvagedPartial?: boolean;
   createdAt: string;
 }
 
@@ -292,6 +366,8 @@ export interface OrchestratorDispatchRecord {
   dependsOnArtifacts: string[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
+  perspective?: string | null;
+  retried?: boolean;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -306,7 +382,7 @@ export interface OrchestratorDispatchRecord {
 
 export interface OrchestratorWaveRecord {
   wave: number;
-  kind: "dispatch" | "verify";
+  kind: "dispatch" | "verify" | "refine" | "debate";
   goal: string;
   orchestratorThought: string;
   startedAt: string;
@@ -327,6 +403,9 @@ export interface OrchestratorRunView {
   waves: OrchestratorWaveRecord[];
   blackboard: OrchestratorArtifact[];
   synergiesTriggered: string[];
+  convergence?: OrchestratorConvergenceMetrics | null;
+  missionChecklist?: OrchestratorMissionItem[];
+  hypotheses?: OrchestratorHypothesis[];
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;
@@ -360,14 +439,18 @@ export interface PlannedDispatch {
   dependsOnArtifacts: string[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
+  perspective?: string | null;
 }
 
 export interface OrchestratorWaveDecision {
   thought: string;
-  action: "dispatch" | "verify" | "synthesize";
+  action: "dispatch" | "verify" | "refine" | "debate" | "synthesize";
   waveGoal: string;
   dispatches: PlannedDispatch[];
   synthesisGuidance: string | null;
+  missionChecklist?: OrchestratorMissionItem[];
+  hypotheses?: OrchestratorHypothesis[];
+  convergenceAssessment?: string | null;
 }
 
 export interface OrchestratorControlRequest {
@@ -415,6 +498,8 @@ export interface ExecutorRunResult {
   mediaMarkdown?: string[];
   filesModified?: string[];
   certainty?: OrchestratorCertaintyMetrics | null;
+  partialText?: string;
+  toolTrace?: string[];
 }
 
 export interface OrchestratorEngineInput {
@@ -449,7 +534,7 @@ export interface OrchestratorEngineOutcome {
 export const DEFAULT_ORCHESTRATOR_LIMITS = {
   maxWaves: 4,
   minWaves: 1,
-  maxWavesCeiling: 6,
+  maxWavesCeiling: 12,
   maxParallel: 4,
   minParallel: 1,
   maxParallelCeiling: 8,
@@ -468,7 +553,10 @@ export function normalizeOrchestratorConfig(
   hasWorkspace: boolean,
 ): OrchestratorConfig {
   const strategy: OrchestratorStrategy =
-    raw.strategy === "parallel-consensus" || raw.strategy === "pipeline-verify" || raw.strategy === "fast-delegate"
+    raw.strategy === "emergent-convergence" ||
+    raw.strategy === "parallel-consensus" ||
+    raw.strategy === "pipeline-verify" ||
+    raw.strategy === "fast-delegate"
       ? raw.strategy
       : "adaptive";
   const verificationPolicy: OrchestratorVerificationPolicy =
@@ -487,7 +575,9 @@ export function normalizeOrchestratorConfig(
         ? Math.trunc(raw.maxWaves)
         : strategy === "fast-delegate"
           ? 1
-          : DEFAULT_ORCHESTRATOR_LIMITS.maxWaves,
+          : strategy === "emergent-convergence"
+            ? 6
+            : DEFAULT_ORCHESTRATOR_LIMITS.maxWaves,
     ),
   );
   const maxParallel = Math.max(

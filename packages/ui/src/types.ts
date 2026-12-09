@@ -1659,7 +1659,12 @@ export interface ServerResearchRunEvent {
 }
 
 export type OrchestratorExecutorMode = "workspace-write" | "read-only" | "pure-inference" | "visual";
-export type OrchestratorStrategy = "adaptive" | "parallel-consensus" | "pipeline-verify" | "fast-delegate";
+export type OrchestratorStrategy =
+  | "adaptive"
+  | "emergent-convergence"
+  | "parallel-consensus"
+  | "pipeline-verify"
+  | "fast-delegate";
 export type OrchestratorVerificationPolicy = "auto" | "strict" | "off";
 export type OrchestratorWorkspaceAccess = "read-only" | "workspace-write" | "full";
 export type OrchestratorLocality = "local" | "cloud" | "tailnet";
@@ -1822,6 +1827,8 @@ export interface OrchestratorTeamBlueprint {
       agentKeys: string[];
       estimatedVramMiB: number;
       canCohostWithAll: boolean;
+      maxGroupParallel?: number;
+      serializationReason?: string | null;
     }>;
     localBatchingActive: boolean;
     estimatedPeakLocalVramMiB: number;
@@ -1851,8 +1858,45 @@ export type OrchestratorRunPhase =
   | "planning"
   | "executing"
   | "verifying"
+  | "refining"
+  | "debating"
   | "synthesizing"
   | "done";
+
+export interface OrchestratorMissionItemView {
+  id: string;
+  label: string;
+  status: "pending" | "in-progress" | "verified" | "blocked";
+  evidenceArtifactIds?: string[];
+}
+
+export interface OrchestratorHypothesisView {
+  id: string;
+  statement: string;
+  status: "proposed" | "corroborated" | "contested" | "falsified";
+  supportingArtifacts?: string[];
+  challengingArtifacts?: string[];
+}
+
+export interface OrchestratorConvergenceView {
+  score: number;
+  verificationCoverage: number;
+  agreementScore: number;
+  diversityScore: number;
+  certaintyScore: number | null;
+  marginalGain: number;
+  missionCoverage: number;
+  unresolvedContradictions: number;
+  openUncertainties: number;
+  status: "diverging" | "exploring" | "refining" | "converging" | "converged";
+  recommendation:
+    | "continue-exploring"
+    | "verify-needed"
+    | "refine-contradictions"
+    | "debate-divergence"
+    | "ready-to-synthesize";
+  rationale: string;
+}
 
 export type OrchestratorDispatchStatus =
   | "queued"
@@ -1889,6 +1933,7 @@ export interface OrchestratorArtifactView {
   summary: string;
   content: string;
   keyFindings: string[];
+  claims?: string[];
   filesModified: string[];
   mediaMarkdown: string[];
   uncertainties: string[];
@@ -1896,6 +1941,8 @@ export interface OrchestratorArtifactView {
   certainty?: OrchestratorCertaintyView | null;
   verdict: "verified" | "issues-found" | "contradicted" | null;
   verifiedArtifactId: string | null;
+  perspective?: string | null;
+  salvagedPartial?: boolean;
   createdAt: string;
 }
 
@@ -1915,6 +1962,8 @@ export interface OrchestratorDispatchView {
   dependsOnArtifacts: string[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
+  perspective?: string | null;
+  retried?: boolean;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -1929,7 +1978,7 @@ export interface OrchestratorDispatchView {
 
 export interface OrchestratorWaveView {
   wave: number;
-  kind: "dispatch" | "verify";
+  kind: "dispatch" | "verify" | "refine" | "debate";
   goal: string;
   orchestratorThought: string;
   startedAt: string;
@@ -1950,6 +1999,9 @@ export interface OrchestratorRunView {
   waves: OrchestratorWaveView[];
   blackboard: OrchestratorArtifactView[];
   synergiesTriggered: string[];
+  convergence?: OrchestratorConvergenceView | null;
+  missionChecklist?: OrchestratorMissionItemView[];
+  hypotheses?: OrchestratorHypothesisView[];
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;
@@ -2001,6 +2053,34 @@ export interface ServerConnectionEvent {
   reason?: "unauthorized";
 }
 
+export interface ServerAppControlEvent {
+  type: "app-control";
+  control: {
+    kind:
+      | "open_project"
+      | "open_thread"
+      | "open_settings"
+      | "open_usage"
+      | "open_browser"
+      | "open_orchestrator_studio"
+      | "set_orchestrator_mode"
+      | "open_assistant_tab"
+      | "toggle_sidebar"
+      | "toggle_inspector"
+      | "notify";
+    projectId?: string | null;
+    projectCwd?: string | null;
+    sessionId?: string | null;
+    tab?: string | null;
+    enabled?: boolean;
+    message?: string | null;
+  };
+}
+
+export interface ServerSettingsChangedEvent {
+  type: "settings-changed";
+}
+
 export type AncillaEvent =
   | AssistantEventView
   | DesktopEventView
@@ -2011,6 +2091,8 @@ export type AncillaEvent =
   | ServerShellRunEvent
   | ServerResearchRunEvent
   | ServerOrchestratorRunEvent
+  | ServerAppControlEvent
+  | ServerSettingsChangedEvent
   | ServerPlanUsageEvent
   | ServerProviderUsageEvent
   | ServerLoginCompletedEvent

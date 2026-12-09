@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname as osHostname, tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
@@ -161,7 +161,7 @@ import { exportFileName, exportFormatOfName, isExportFormat, questionSlug, rende
 import { handleAssistant, isAssistantPath, type AssistantReply } from "./assistant/routes.js";
 import type { SessionApprovalView } from "./assistant/companionSync.js";
 import { AuthorizationHub, LaunchManager, type PlannedSpawn } from "./assistant/launcher.js";
-import { awaitsApproval } from "./assistant/tasks.js";
+import { awaitsApproval, parseTaskSpec } from "./assistant/tasks.js";
 import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
 import {
   discoverProvidersSnapshot,
@@ -185,7 +185,15 @@ import { CompanionTunnelAdapter, type TunnelMode } from "./companion/tunnel.js";
 import { LocalRuntimeManager } from "./runtime/manager.js";
 import { handleLocalRuntimeRoute, isLocalRuntimePath } from "./runtime/routes.js";
 import { handleVoice, isVoicePath } from "./voice/routes.js";
-import type { HarnessMessage, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
+import {
+  TerminalSessionManager,
+  resolveProjectFuzzy,
+  searchProjectsFuzzy,
+  type AncillaAppControlBridge,
+  type AppUiControlEvent,
+  type BrowserAutomationBridge,
+} from "./voice/computer-tools.js";
+import type { HarnessMessage, HarnessOrchestratorRunSummary, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
 import type { MuseBrainHost } from "./voice/muse-brain.js";
 import { VoiceService } from "./voice/service.js";
 import { voiceWorkers } from "./voice/worker-routing.js";
@@ -1239,6 +1247,7 @@ export class AncillaServer {
   private sentinelHost: SentinelHost | null = null;
   private authorizationHub: AuthorizationHub | null = null;
   private launchManager: LaunchManager | null = null;
+  private readonly terminalSessions = new TerminalSessionManager();
   private readonly researchEngine: ResearchEngine;
   private readonly researchMaxWorkers: number | undefined;
   private readonly researchStartupOverride: { option: number | undefined; env: string | undefined };
@@ -1796,16 +1805,17 @@ export class AncillaServer {
 
   /** Provider-independent workspace inspection, launch, and live page/animation diagnostic dependencies for calls. */
   private workspaceVoiceDeps(): WorkspaceVoiceDeps {
-    const nameOf = (cwd: string): string => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
-    const toRef = (cwd: string): WorkspaceProjectRef => ({
-      name: nameOf(cwd),
+    const nameOf = (cwd: string, displayName?: string | null): string =>
+      (displayName && displayName.trim()) || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
+    const toRef = (cwd: string, displayName?: string | null): WorkspaceProjectRef => ({
+      name: nameOf(cwd, displayName),
       cwd: this.syncLocalRootFor(cwd),
       displayCwd: cwd,
     });
     return {
       projects: () => {
         try {
-          return this.store.listFolders().map((p) => toRef(p.cwd));
+          return this.store.listFolders().map((p) => toRef(p.cwd, p.displayName));
         } catch {
           return [];
         }
@@ -2077,6 +2087,19 @@ export class AncillaServer {
           available: (id) => this.connectorRunnerFor().available(id),
         },
         workspace: this.workspaceVoiceDeps(),
+        computer: {
+          terminal: this.terminalSessions,
+          ancilla: this.ancillaControlBridge(),
+          authorizations: this.authorizationsFor(),
+          isPreAuthorized: () => {
+            try {
+              return this.store.getYoloSettings().enabled;
+            } catch {
+              return false;
+            }
+          },
+          log: (line) => this.log(line),
+        },
         authorizations: this.authorizationsFor(),
         onUtteranceRecorded: (ev) => {
           this.emit("ancilla", {
@@ -2630,15 +2653,21 @@ export class AncillaServer {
 
   /** What the call may look at of the harness: read only, folders shown as project names. */
   private harnessReader(): HarnessReader {
-    const nameOf = (cwd: string): string => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
+    const nameOf = (cwd: string, displayName?: string | null): string =>
+      (displayName && displayName.trim()) || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
     const usageOf = (usage: SubscriptionUsage | null): HarnessUsage | null =>
       usage ? { tier: usage.tier, windowPercent: usage.window.usedPercent, weeklyPercent: usage.weekly.usedPercent, weeklyResetsAt: usage.weekly.resetsAtMs } : null;
     return {
       threads: (): HarnessThread[] =>
         this.store
           .listFolders({ includeGeneral: true })
-          .flatMap((project) => this.store.listSessionsByProject(project.id).map((record) => ({ record, project: project.cwd ? nameOf(project.cwd) : "General" })))
-          .filter(({ record }) => record.origin !== "research-worker")
+          .flatMap((project) =>
+            this.store.listSessionsByProject(project.id).map((record) => ({
+              record,
+              project: project.cwd ? nameOf(project.cwd, project.displayName) : "General",
+            })),
+          )
+          .filter(({ record }) => record.origin !== "research-worker" && record.origin !== "orchestrator-worker")
           .map(({ record, project }): HarnessThread => {
             const live = this.live.get(record.id);
             const waiting = Boolean(live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0));
@@ -2665,8 +2694,1566 @@ export class AncillaServer {
       },
       cachedUsage: () => usageOf(this.defaultPlanUsage),
       usage: async () => usageOf((await this.readPlanUsage()).usage),
-      projects: () => this.store.listFolders().map((p) => ({ name: nameOf(p.cwd), threads: this.store.listSessionsByProject(p.id).length })),
+      projects: () =>
+        this.store.listFolders().map((p) => ({
+          name: nameOf(p.cwd, p.displayName),
+          threads: this.store.listSessionsByProject(p.id).length,
+        })),
       currentProject: () => null,
+      orchestratorRuns: (): HarnessOrchestratorRunSummary[] => {
+        try {
+          const runs = this.store.listRecentOrchestratorRuns(12);
+          return runs.map((r) => {
+            const found = this.store.findSession(r.sessionId);
+            const proj = found?.cwd
+              ? this.store.listFolders({ includeGeneral: true }).find((p) => p.cwd === found.cwd)
+              : null;
+            const projName = found?.cwd ? nameOf(found.cwd, proj?.displayName) : "General";
+            const view = this.orchestratorJobs.view(r);
+            return {
+              id: r.id,
+              project: projName,
+              prompt: r.prompt,
+              status: view.status,
+              wave: view.wave,
+              maxWaves: view.maxWaves,
+              failure: view.failure,
+              updatedAt: Date.parse(view.endedAt ?? view.startedAt ?? view.createdAt) || Date.now(),
+            };
+          });
+        } catch {
+          return [];
+        }
+      },
+    };
+  }
+
+  private emitAppControl(control: AppUiControlEvent): void {
+    this.emit("ancilla", { type: "app-control", control });
+  }
+
+  private browserAutomationBridge(): BrowserAutomationBridge {
+    const activeTab = async (): Promise<{ id: string; url: string; title: string }> => {
+      const browser = this.browserFor();
+      const tabs = await browser.listTabs();
+      const preferred = tabs.find((t) => t.context === "assistant") ?? tabs[0];
+      if (preferred) return { id: preferred.id, url: preferred.url, title: preferred.title };
+      const opened = await browser.openTab("assistant", "about:blank");
+      return { id: opened.id, url: opened.url, title: opened.title };
+    };
+    return {
+      available: () => this.browseRunnerFor().available(),
+      open: async (url) => {
+        const tab = await this.openAncillaTabFor(url);
+        const browser = this.browserFor();
+        await browser.waitLoaded(tab.id, 4000).catch(() => undefined);
+        const snap = await browser.snapshot(tab.id, { maxChars: 6000 }).catch(() => ({ text: "", refs: 0, truncated: false }));
+        return { url: tab.url, title: tab.title, snapshot: snap.text };
+      },
+      snapshot: async () => {
+        const tab = await activeTab();
+        const snap = await this.browserFor().snapshot(tab.id, { maxChars: 8000 });
+        return { url: tab.url, title: tab.title, snapshot: snap.text };
+      },
+      click: async (selector) => {
+        const tab = await activeTab();
+        const pos = await this.browserFor().click(tab.id, { ref: selector });
+        return { ok: true, detail: `Clicked ${selector} at (${pos.x}, ${pos.y}).` };
+      },
+      type: async (selector, text, submit) => {
+        const tab = await activeTab();
+        await this.browserFor().type(tab.id, selector ? { ref: selector } : null, text, { submit: Boolean(submit) });
+        return { ok: true, detail: `Typed ${text.length} chars into ${selector || "focused element"}.` };
+      },
+      evaluate: async (_expression) => {
+        return {
+          ok: false,
+          value: "Arbitrary JS evaluation is disabled on the integrated browser; use browser_snapshot, browser_click, and browser_type.",
+        };
+      },
+      screenshot: async () => {
+        const tab = await activeTab();
+        const buf = await this.browserFor().screenshot(tab.id, "png", 8000);
+        const out = join(tmpdir(), `ancilla-browser-${Date.now()}.png`);
+        await writeFile(out, buf);
+        return { ok: true, path: out, detail: `Saved screenshot (${buf.length} bytes) to ${out}` };
+      },
+    };
+  }
+
+  /**
+   * Full multi-level control bridge allowing the assistant to inspect and operate every part of Ancilla:
+   * projects, threads, orchestrator runs, local GPU models, settings/YOLO, voice/persona, memory, research,
+   * background tasks, and live UI navigation.
+   */
+  private ancillaControlBridge(): AncillaAppControlBridge {
+    const projectLabel = (p: { cwd: string; displayName?: string | null }): string =>
+      (p.displayName && p.displayName.trim()) || p.cwd.split(/[\\/]/).filter(Boolean).pop() || p.cwd;
+
+    const listIndexedProjects = () =>
+      this.store.listFolders().map((p) => ({
+        ...p,
+        name: projectLabel(p),
+        displayCwd: p.cwd,
+        threads: this.store.listSessionsByProject(p.id).filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker").length,
+      }));
+
+    const findProject = (rawQuery?: unknown) => {
+      const q = typeof rawQuery === "string" ? rawQuery.trim() : "";
+      if (!q) return null;
+      const all = listIndexedProjects();
+      const byExactPath = all.find((p) => p.cwd === q || p.cwd.toLowerCase() === q.toLowerCase());
+      if (byExactPath) return byExactPath;
+      return resolveProjectFuzzy(all, q);
+    };
+
+    const findSession = (rawRef?: unknown, projectQuery?: unknown) => {
+      const ref = typeof rawRef === "string" ? rawRef.trim() : "";
+      const proj = projectQuery ? findProject(projectQuery) : null;
+      const allProjects = this.store.listFolders({ includeGeneral: true });
+      const sessions = allProjects
+        .filter((p) => !proj || p.id === proj.id)
+        .flatMap((p) =>
+          this.store
+            .listSessionsByProject(p.id)
+            .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
+            .map((s) => ({ session: s, project: p, projectName: p.cwd ? projectLabel(p) : "General" })),
+        )
+        .sort((a, b) => (Date.parse(b.session.activityAt) || 0) - (Date.parse(a.session.activityAt) || 0));
+      if (!ref || ref.toLowerCase() === "latest" || ref.toLowerCase() === "last") {
+        return sessions[0] ?? null;
+      }
+      const lower = ref.toLowerCase();
+      const byId = sessions.find((e) => e.session.id.toLowerCase() === lower || e.session.id.toLowerCase().startsWith(lower));
+      if (byId) return byId;
+      const bySub = sessions.find((e) => e.session.title.toLowerCase().includes(lower));
+      if (bySub) return bySub;
+      return resolveProjectFuzzy(
+        sessions.map((e) => ({ ...e, name: `${e.projectName} ${e.session.title}` })),
+        ref,
+      );
+    };
+
+    const requireAuthForDestructive = (title: string, detail: string, turn: number, isPreAuthorized: boolean, onAllow: () => Promise<string>) => {
+      if (isPreAuthorized) {
+        return onAllow()
+          .then((text) => ({ ok: true, text }))
+          .catch((err) => ({ ok: false, text: errorInfo(err).message }));
+      }
+      const auth = this.authorizationsFor().request({
+        kind: "launch",
+        title,
+        detail,
+        allowLabel: "Allow",
+        denyLabel: "Cancel",
+        createdTurn: turn,
+        onDecide: async (allow) => {
+          if (!allow) return { ok: true, message: "Cancelled." };
+          try {
+            const message = await onAllow();
+            return { ok: true, message };
+          } catch (err) {
+            return { ok: false, message: errorInfo(err).message };
+          }
+        },
+      });
+      return Promise.resolve({
+        ok: true,
+        text: `Authorization required: "${auth.title}" is queued for user confirmation. Ask the user to click ${auth.allowLabel} or say "go ahead".`,
+      });
+    };
+
+    return {
+      browser: this.browserAutomationBridge(),
+      resolveProjectPath: async (name) => {
+        const proj = findProject(name);
+        if (!proj) return null;
+        return { name: proj.name, cwd: await this.localRootFor(proj.cwd) };
+      },
+      currentProjectPath: async () => {
+        const allProjects = this.store.listFolders({ includeGeneral: true });
+        const sessions = allProjects
+          .flatMap((p) =>
+            this.store
+              .listSessionsByProject(p.id)
+              .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
+              .map((s) => ({ session: s, project: p, projectName: p.cwd ? projectLabel(p) : "General" })),
+          )
+          .sort((a, b) => (Date.parse(b.session.activityAt) || 0) - (Date.parse(a.session.activityAt) || 0));
+        for (const entry of sessions) {
+          if (!entry.project.cwd) continue;
+          try {
+            const localRoot = await this.localRootFor(entry.project.cwd);
+            if ((await stat(localRoot)).isDirectory()) {
+              return { name: entry.projectName, cwd: localRoot };
+            }
+          } catch {
+            /* skip deleted/temporary project folders */
+          }
+        }
+        return null;
+      },
+      execute: async (rawAction, params, context) => {
+        const action = rawAction.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        const pStr = (key: string, max = 4000): string =>
+          typeof params[key] === "string" ? (params[key] as string).trim().slice(0, max) : "";
+        const pBool = (key: string): boolean | undefined => (typeof params[key] === "boolean" ? (params[key] as boolean) : undefined);
+        const pNum = (key: string): number | undefined =>
+          typeof params[key] === "number" && Number.isFinite(params[key] as number) ? (params[key] as number) : undefined;
+
+        try {
+          switch (action) {
+            case "overview": {
+              const projects = listIndexedProjects();
+              const recentRuns = this.store.listRecentOrchestratorRuns(5);
+              const yolo = this.store.getYoloSettings().enabled;
+              const liveThreads = [...this.live.entries()].filter(([, l]) => Boolean(l.activeTurnId)).length;
+              const waiting = [...this.live.entries()].filter(([, l]) => l.pendingApprovals.size > 0 || l.pendingInputs.size > 0).length;
+              const voiceBrain = this.voiceService?.settings.get().brain;
+              const lines = [
+                `Ancilla Overview: ${projects.length} projects, ${liveThreads} active thread(s), ${waiting} waiting approval(s), YOLO=${yolo ? "ON" : "OFF"}.`,
+                ...(voiceBrain ? [`Assistant voice brain: ${voiceBrain.kind}${"model" in voiceBrain && voiceBrain.model ? ` (${voiceBrain.model})` : ""}`] : []),
+                ...(recentRuns.length > 0
+                  ? [
+                      `Recent Orchestrator runs:`,
+                      ...recentRuns.slice(0, 4).map((r) => {
+                        const v = this.orchestratorJobs.view(r);
+                        return `- ${r.id.slice(0, 8)} [${v.status} W${v.wave}/${v.maxWaves}] "${r.prompt.slice(0, 80)}"${v.failure ? ` — ${v.failure.slice(0, 100)}` : ""}`;
+                      }),
+                    ]
+                  : ["No recent Orchestrator runs."]),
+              ];
+              return { ok: true, text: lines.join("\n") };
+            }
+
+            case "navigate": {
+              const tab = pStr("tab", 60) || pStr("page", 60) || pStr("target", 60);
+              const lowerTab = tab.toLowerCase();
+              if (lowerTab === "settings") {
+                this.emitAppControl({ kind: "open_settings" });
+                return { ok: true, text: "Opened Settings in Ancilla." };
+              }
+              if (lowerTab === "usage") {
+                this.emitAppControl({ kind: "open_usage" });
+                return { ok: true, text: "Opened Usage panel in Ancilla." };
+              }
+              if (lowerTab === "browser") {
+                this.emitAppControl({ kind: "open_browser" });
+                return { ok: true, text: "Opened integrated Browser in Ancilla." };
+              }
+              if (lowerTab === "orchestrator" || lowerTab === "orchestrator_studio" || lowerTab === "studio") {
+                this.emitAppControl({ kind: "open_orchestrator_studio" });
+                return { ok: true, text: "Opened Orchestrator Studio in Ancilla." };
+              }
+              if (lowerTab === "sidebar") {
+                this.emitAppControl({ kind: "toggle_sidebar", enabled: pBool("enabled") });
+                return { ok: true, text: "Toggled sidebar in Ancilla." };
+              }
+              if (lowerTab === "inspector") {
+                this.emitAppControl({ kind: "toggle_inspector", enabled: pBool("enabled") });
+                return { ok: true, text: "Toggled inspector panel in Ancilla." };
+              }
+              if (tab) {
+                this.emitAppControl({ kind: "open_assistant_tab", tab: lowerTab });
+                return { ok: true, text: `Navigated to ${lowerTab} in Ancilla.` };
+              }
+              return { ok: false, text: "Specify tab/page to navigate to (settings, usage, browser, orchestrator_studio, home, memory, tasks, connectors, desktop, persona, voice, sidebar, inspector)." };
+            }
+
+            case "list_projects":
+            case "find_project": {
+              const projects = listIndexedProjects();
+              const query = pStr("query", 200) || pStr("project", 200) || pStr("name", 200);
+              const limit = Math.max(1, Math.min(100, Math.trunc(pNum("limit") ?? 25)));
+              const ranked = searchProjectsFuzzy(projects, query, limit);
+              if (ranked.length === 0) {
+                if (query) {
+                  // Fallback: search unregistered local folders in $HOME and common workspace roots (bounded, depth <= 2)
+                  const home = homedir();
+                  const scanRoots = [
+                    home,
+                    join(home, "Documents"),
+                    join(home, "Projects"),
+                    join(home, "projects"),
+                    join(home, "workspace"),
+                    join(home, "workspaces"),
+                    join(home, "Desktop"),
+                    join(home, "Downloads"),
+                    join(home, "nexus"),
+                  ];
+                  const seenPaths = new Set<string>(projects.map((p) => p.cwd));
+                  const diskCandidates: Array<{ name: string; cwd: string }> = [];
+                  for (const root of scanRoots) {
+                    if (diskCandidates.length >= 300) break;
+                    try {
+                      const entries = await readdir(root, { withFileTypes: true });
+                      for (const ent of entries) {
+                        if (diskCandidates.length >= 300) break;
+                        if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "node_modules") continue;
+                        const fullPath = join(root, ent.name);
+                        if (seenPaths.has(fullPath)) continue;
+                        seenPaths.add(fullPath);
+                        diskCandidates.push({ name: ent.name, cwd: fullPath });
+                      }
+                    } catch {
+                      /* root does not exist or unreadable */
+                    }
+                  }
+                  const diskRanked = searchProjectsFuzzy(diskCandidates, query, Math.min(limit, 10));
+                  if (diskRanked.length > 0) {
+                    const diskLines = diskRanked.map(({ project }) => `- ${project.name} | ${project.cwd}`);
+                    return {
+                      ok: true,
+                      text:
+                        `No registered Ancilla project matched "${query}" across ${projects.length} registered projects, ` +
+                        `but found ${diskRanked.length} matching folder${diskRanked.length === 1 ? "" : "s"} on disk:\n` +
+                        `${diskLines.join("\n")}\n` +
+                        `You can register and open one with ancilla_control action="add_project" path="<folder path>".`,
+                    };
+                  }
+                }
+                return {
+                  ok: true,
+                  text: query
+                    ? `No project or local folder matched "${query}" across ${projects.length} registered projects.`
+                    : "No projects are registered yet.",
+                };
+              }
+              const lines = ranked.map(
+                ({ project }) =>
+                  `${project.name}${project.pinned ? " ★" : ""} | ${project.threads} thread${project.threads === 1 ? "" : "s"} | ${project.cwd}`,
+              );
+              const header = query
+                ? `Found ${ranked.length} project match${ranked.length === 1 ? "" : "es"} for "${query}" (of ${projects.length} total):`
+                : `Registered projects (showing ${ranked.length} of ${projects.length}):`;
+              return { ok: true, text: `${header}\n${lines.join("\n")}` };
+            }
+
+            case "open_project": {
+              const query = pStr("query", 200) || pStr("project", 200) || pStr("name", 200);
+              const proj = findProject(query);
+              if (!proj) return { ok: false, text: `No project matched "${query}".` };
+              const latestSession = this.store
+                .listSessionsByProject(proj.id)
+                .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
+                .sort((a, b) => (Date.parse(b.activityAt) || 0) - (Date.parse(a.activityAt) || 0))[0];
+              this.emitAppControl({
+                kind: "open_project",
+                projectId: String(proj.id),
+                projectCwd: proj.cwd,
+                sessionId: latestSession?.id ?? null,
+              });
+              return {
+                ok: true,
+                text: `Opened project "${proj.name}" (${proj.cwd})${latestSession ? ` — latest thread: "${latestSession.title}" (${latestSession.id.slice(0, 8)})` : " (no threads yet)"}.`,
+              };
+            }
+
+            case "add_project":
+            case "create_project": {
+              const rawPath = pStr("path", 800) || pStr("cwd", 800);
+              if (!rawPath) return { ok: false, text: "Provide path/cwd of the folder to add as a project." };
+              const norm = normalizeCwd(rawPath);
+              const localCheck = await this.localRootFor(norm);
+              const existsAsDir = await stat(localCheck).then((s) => s.isDirectory(), () => false);
+              if (!existsAsDir) {
+                return { ok: false, text: `Directory does not exist: ${localCheck}` };
+              }
+              const proj = this.store.upsertProject(norm);
+              const customName = pStr("name", 120);
+              if (customName) this.store.renameProject(proj.cwd, customName);
+              this.notifySessionsChange();
+              this.emitAppControl({ kind: "open_project", projectId: String(proj.id), projectCwd: proj.cwd });
+              return { ok: true, text: `Added project "${customName || projectLabel(proj)}" at ${proj.cwd}.` };
+            }
+
+            case "rename_project": {
+              const proj = findProject(pStr("project", 200) || pStr("query", 200));
+              const newName = pStr("newName", 120) || pStr("name", 120);
+              if (!proj) return { ok: false, text: "Specify which project to rename." };
+              if (!newName) return { ok: false, text: "Provide newName." };
+              this.store.renameProject(proj.cwd, newName);
+              this.notifySessionsChange();
+              return { ok: true, text: `Renamed project "${proj.name}" to "${newName}".` };
+            }
+
+            case "pin_project": {
+              const proj = findProject(pStr("project", 200) || pStr("query", 200));
+              if (!proj) return { ok: false, text: "Specify which project to pin/unpin." };
+              const pinned = pBool("pinned") ?? !proj.pinned;
+              this.store.setPinned(proj.cwd, pinned);
+              this.notifySessionsChange();
+              return { ok: true, text: `${pinned ? "Pinned" : "Unpinned"} project "${proj.name}".` };
+            }
+
+            case "remove_project": {
+              const proj = findProject(pStr("project", 200) || pStr("query", 200));
+              if (!proj) return { ok: false, text: "Specify which project to hide/remove." };
+              return await requireAuthForDestructive(
+                `Remove project "${proj.name}" from Ancilla sidebar`,
+                proj.cwd,
+                context.turn,
+                context.isPreAuthorized,
+                async () => {
+                  this.store.setHidden(proj.cwd, true);
+                  this.notifySessionsChange();
+                  return `Hid project "${proj.name}" from Ancilla.`;
+                },
+              );
+            }
+
+            case "list_threads": {
+              const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
+              const filter = pStr("filter", 30).toLowerCase() || "all";
+              const limit = Math.max(1, Math.min(50, Math.trunc(pNum("limit") ?? 15)));
+              const allProjects = this.store.listFolders({ includeGeneral: true });
+              const rows = allProjects
+                .filter((p) => !proj || p.id === proj.id)
+                .flatMap((p) =>
+                  this.store
+                    .listSessionsByProject(p.id)
+                    .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
+                    .map((s) => {
+                      const live = this.live.get(s.id);
+                      const state = live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0)
+                        ? "waiting"
+                        : live?.activeTurnId
+                          ? "running"
+                          : "idle";
+                      return { s, project: p.cwd ? projectLabel(p) : "General", state };
+                    }),
+                )
+                .filter((r) => filter === "all" || r.state === filter)
+                .sort((a, b) => (Date.parse(b.s.activityAt) || 0) - (Date.parse(a.s.activityAt) || 0))
+                .slice(0, limit);
+              if (rows.length === 0) return { ok: true, text: "No matching threads found." };
+              return {
+                ok: true,
+                text: rows
+                  .map((r) => `${r.s.id.slice(0, 8)} | ${r.s.title} | ${r.project} | ${r.state} | ${r.s.providerId}:${r.s.modelId ?? "default"}`)
+                  .join("\n"),
+              };
+            }
+
+            case "read_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const count = Math.max(1, Math.min(20, Math.trunc(pNum("count") ?? 8)));
+              const msgs = await this.harnessReader().messages(found.session.id, count);
+              const orchRuns = this.store.listOrchestratorRuns(found.session.id);
+              const orchLines =
+                orchRuns.length > 0
+                  ? [
+                      `\nOrchestrator runs in this thread (${orchRuns.length}):`,
+                      ...orchRuns.slice(-3).map((r) => {
+                        const v = this.orchestratorJobs.view(r);
+                        return `- ${r.id.slice(0, 8)} [${v.status} W${v.wave}/${v.maxWaves}] "${r.prompt.slice(0, 100)}"${v.failure ? ` | error: ${v.failure.slice(0, 120)}` : ""}`;
+                      }),
+                    ]
+                  : [];
+              const body =
+                msgs.length > 0
+                  ? msgs.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text.slice(0, 600)}`).join("\n")
+                  : "(no chat messages yet)";
+              return {
+                ok: true,
+                text: `Thread "${found.session.title}" (${found.session.id.slice(0, 8)} · ${found.projectName}):\n${body}${orchLines.join("\n")}`,
+              };
+            }
+
+            case "create_thread": {
+              const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
+              const cwd = proj ? proj.cwd : "";
+              const providerId = pStr("providerId", 40) ? this.normalizeProviderId(pStr("providerId", 40)) : this.threadProvider(cwd).providerId;
+              const accountId = pStr("accountId", 120) || (cwd ? this.threadProvider(cwd).accountId : null);
+              const modelId = pStr("modelId", 160) || undefined;
+              const yolo = this.store.getYoloSettings().enabled;
+              const created = await this.startSession(cwd, yolo ? "allowAll" : undefined, modelId, accountId, providerId);
+              const sessionId = String(created["sessionId"]);
+              const title = pStr("title", 120);
+              if (title) this.store.updateSession(sessionId, { title, titleSource: "user" });
+              this.notifySessionsChange();
+              this.emitAppControl({ kind: "open_thread", sessionId, projectCwd: cwd || null });
+              return { ok: true, text: `Created and opened thread ${sessionId.slice(0, 8)} in ${proj?.name ?? "General"} (${providerId}${modelId ? `:${modelId}` : ""}).` };
+            }
+
+            case "open_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              this.emitAppControl({
+                kind: "open_thread",
+                sessionId: found.session.id,
+                projectId: String(found.project.id),
+                projectCwd: found.project.cwd || null,
+              });
+              return { ok: true, text: `Opened thread "${found.session.title}" (${found.session.id.slice(0, 8)}) in ${found.projectName}.` };
+            }
+
+            case "send_message": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const message = pStr("message", 16_000) || pStr("text", 16_000) || pStr("prompt", 16_000);
+              if (!found) return { ok: false, text: "No matching thread found to send message to." };
+              if (!message) return { ok: false, text: "Provide message text." };
+              const managed = await this.hostForSession(found.session.id);
+              if (this.store.getYoloSettings().enabled) {
+                await this.applyApprovalMode(managed.manager, found.session.id, "allowAll").catch(() => undefined);
+              }
+              this.wake(found.session.id);
+              const live = this.liveFor(found.session.id);
+              const rev = ++live.activityRevision;
+              const ack = await managed.manager.sendTurn(found.session.id, message);
+              this.afterTurnAccepted(found.session.id, managed, ack, live, rev);
+              this.emitAppControl({ kind: "open_thread", sessionId: found.session.id, projectCwd: found.project.cwd || null });
+              return { ok: true, text: `Sent message to thread "${found.session.title}" (${found.session.id.slice(0, 8)}). Turn started (${ack.turnId ?? "active"}).` };
+            }
+
+            case "interrupt_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const mgr = await this.managerForSession(found.session.id);
+              await mgr.interruptTurn(found.session.id);
+              return { ok: true, text: `Interrupted active turn in thread "${found.session.title}" (${found.session.id.slice(0, 8)}).` };
+            }
+
+            case "compact_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const mgr = await this.managerForSession(found.session.id);
+              await mgr.compactSession(found.session.id);
+              return { ok: true, text: `Compacted context for thread "${found.session.title}".` };
+            }
+
+            case "fork_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const mgr = await this.managerForSession(found.session.id);
+              const forked = await mgr.forkSession(found.session.id);
+              const newId = String(forked.sessionId);
+              this.notifySessionsChange();
+              this.emitAppControl({ kind: "open_thread", sessionId: newId, projectCwd: found.project.cwd || null });
+              return { ok: true, text: `Forked thread "${found.session.title}" -> new thread ${newId.slice(0, 8)}.` };
+            }
+
+            case "archive_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const archived = pBool("archived") ?? true;
+              this.store.updateSession(found.session.id, { archived });
+              this.notifySessionsChange();
+              return { ok: true, text: `${archived ? "Archived" : "Unarchived"} thread "${found.session.title}".` };
+            }
+
+            case "rename_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const title = pStr("title", 120) || pStr("newTitle", 120);
+              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!title) return { ok: false, text: "Provide title." };
+              this.store.updateSession(found.session.id, { title, titleSource: "user" });
+              this.notifySessionsChange();
+              return { ok: true, text: `Renamed thread to "${title}".` };
+            }
+
+            case "delete_thread": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              return await requireAuthForDestructive(
+                `Delete thread "${found.session.title}"`,
+                `${found.projectName} · ${found.session.id}`,
+                context.turn,
+                context.isPreAuthorized,
+                async () => {
+                  this.store.deleteSession(found.session.id);
+                  this.notifySessionsChange();
+                  return `Deleted thread "${found.session.title}".`;
+                },
+              );
+            }
+
+            case "switch_model": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const modelId = pStr("modelId", 160) || pStr("model", 160);
+              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!modelId) return { ok: false, text: "Provide modelId." };
+              await this.setThreadModel(found.session.id, { modelId });
+              return { ok: true, text: `Switched thread "${found.session.title}" to model "${modelId}".` };
+            }
+
+            case "set_reasoning_effort":
+            case "set_effort": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const rawEffort = params["reasoningEffort"] ?? params["effort"];
+              const chosenEffort =
+                rawEffort === null || rawEffort === "" || rawEffort === "default"
+                  ? null
+                  : typeof rawEffort === "string"
+                    ? rawEffort.trim().toLowerCase()
+                    : rawEffort;
+              if (!isReasoningEffortOrNull(chosenEffort)) {
+                return { ok: false, text: "reasoningEffort must be null/default or one of: none, minimal, low, medium, high, xhigh, max, ultra." };
+              }
+              const mgr = await this.managerForSession(found.session.id);
+              await mgr.setReasoningEffort(found.session.id, chosenEffort);
+              this.effortApplied.set(found.session.id, chosenEffort);
+              return {
+                ok: true,
+                text: `Set reasoning effort for "${found.session.title}" (${found.session.id.slice(0, 8)}) to ${chosenEffort ?? "model default"}.`,
+              };
+            }
+
+            case "set_thread_provider":
+            case "switch_provider": {
+              const rawProv = pStr("providerId", 40) || pStr("provider", 40);
+              if (!isProviderId(rawProv)) {
+                return { ok: false, text: "Provide a valid providerId (muse, codex, claude, gemini, api, etc.)." };
+              }
+              const rawAcct = params["accountId"];
+              const accountId = typeof rawAcct === "string" && rawAcct.trim().length > 0 ? rawAcct.trim() : null;
+              await this.validateProviderAccount(rawProv, accountId);
+              const projQuery = pStr("project", 200);
+              const proj = projQuery ? findProject(projQuery) : null;
+              if (projQuery && !proj) return { ok: false, text: `No project matched "${projQuery}".` };
+              const targetCwd = proj ? proj.cwd : "";
+              this.store.transaction(() => {
+                this.store.upsertProject(targetCwd);
+                this.store.setDefaultProvider(targetCwd, rawProv, accountId);
+              });
+              this.notifySessionsChange();
+              return {
+                ok: true,
+                text: `Set default thread provider${proj ? ` for "${proj.name}"` : " (global)"} to ${rawProv}${accountId ? ` (${accountId})` : ""}.`,
+              };
+            }
+
+            case "set_approval_mode": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const mode = pStr("mode", 40);
+              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!isApprovalMode(mode)) return { ok: false, text: "mode must be onRequest, allowAll, denyUnmatched, or promptUnmatched." };
+              const apply = async (): Promise<string> => {
+                const mgr = await this.managerForSession(found.session.id);
+                await this.applyApprovalMode(mgr, found.session.id, mode);
+                return `Set approval mode of "${found.session.title}" to ${mode}.`;
+              };
+              if (mode === "allowAll" && !context.isPreAuthorized) {
+                return await requireAuthForDestructive(
+                  `Set approval mode of "${found.session.title}" to allowAll`,
+                  `Permits autonomous edits and commands in thread ${found.session.id.slice(0, 8)}`,
+                  context.turn,
+                  false,
+                  apply,
+                );
+              }
+              return { ok: true, text: await apply() };
+            }
+
+            case "decide_approval": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!found) return { ok: false, text: "No matching thread found." };
+              const live = this.live.get(found.session.id);
+              const approvalId = pStr("approvalId", 120) || (live ? [...live.pendingApprovals][0] ?? "" : "");
+              if (!approvalId) return { ok: false, text: "No pending approval found in that thread." };
+              const allow = pBool("allow") !== false;
+              const feedback = pStr("feedback", 300) || null;
+              const runDecide = async (): Promise<string> => {
+                const mgr = await this.managerForSession(found.session.id);
+                await mgr.decideApproval({
+                  sessionId: found.session.id,
+                  approvalId,
+                  requirementId: null,
+                  choiceId: allow ? "allow_once" : "deny_once",
+                  feedback,
+                });
+                return `${allow ? "Approved" : "Denied"} pending request ${approvalId.slice(0, 8)} in "${found.session.title}".`;
+              };
+              if (allow && !context.isPreAuthorized) {
+                return await requireAuthForDestructive(
+                  `Approve pending request in "${found.session.title}"`,
+                  `Approval ${approvalId.slice(0, 8)}`,
+                  context.turn,
+                  false,
+                  runDecide,
+                );
+              }
+              return { ok: true, text: await runDecide() };
+            }
+
+            case "orchestrator_blueprint": {
+              const catalog = await this.getOrchestratorCatalog(false);
+              const presetId = pStr("presetId", 100);
+              const preset =
+                (presetId ? catalog.presets.find((p) => p.id === presetId || p.name.toLowerCase().includes(presetId.toLowerCase())) : null) ??
+                catalog.presets.find((p) => p.strategy === "emergent-convergence") ??
+                catalog.presets[0] ??
+                null;
+              const orchSel = params["orchestrator"] ? this.parseOrchestratorSelection(params["orchestrator"], "orchestrator") : preset?.orchestrator;
+              const rawExecs = Array.isArray(params["executors"]) ? params["executors"] : null;
+              const execSels = rawExecs && rawExecs.length > 0
+                ? rawExecs.slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors).map((item, idx) => this.parseOrchestratorSelection(item, `executors[${idx}]`))
+                : preset?.executors ?? [];
+              if (!orchSel || execSels.length === 0) {
+                return { ok: false, text: "Provide orchestrator + executors or select a presetId to preview a blueprint." };
+              }
+              const strategy = (pStr("strategy", 40) || preset?.strategy || "emergent-convergence") as OrchestratorConfig["strategy"];
+              const workspaceAccess = (pStr("workspaceAccess", 30) || "workspace-write") as OrchestratorConfig["workspaceAccess"];
+              const bp = compileTeamBlueprint({
+                orchestrator: orchSel,
+                executors: execSels,
+                catalog: catalog.models,
+                hardware: catalog.hardware,
+                strategy,
+                workspaceAccess,
+              });
+              return {
+                ok: true,
+                text: [
+                  `Blueprint: ${bp.topologyName} (${strategy})`,
+                  `Lead: ${bp.orchestrator.displayLabel} | Executors: ${bp.executors.map((e) => `${e.callsign}(${e.modelId}, ${e.executionMode})`).join(", ")}`,
+                  `Synergies (${bp.synergies.length}): ${bp.synergies.map((s) => s.title).join(", ")}`,
+                  ...(bp.warnings.length > 0 ? [`Warnings: ${bp.warnings.join(" | ")}`] : []),
+                ].join("\n"),
+              };
+            }
+
+            case "get_providers": {
+              const accounts = this.store.listProviderAccounts();
+              const lines = accounts.map(
+                (a) => `${a.providerId}:${a.id} | ${a.name}${a.apiKind ? ` (${a.apiKind})` : ""}${a.apiBaseUrl ? ` | ${a.apiBaseUrl}` : ""}`,
+              );
+              return { ok: true, text: lines.length > 0 ? `Configured provider accounts (${lines.length}):\n${lines.join("\n")}` : "No provider accounts configured." };
+            }
+
+            case "refresh_providers":
+            case "sync_mesh":
+            case "discover_providers": {
+              this.meshCache.invalidate();
+              this.fleetCache = null;
+              this.orchestratorCatalogCache = null;
+              if (!this.options.cloudMode && this.options.dataDir !== ":memory:") {
+                await this.syncTailnetMeshProviders().catch(() => undefined);
+              }
+              const view = await this.listProvidersView(true);
+              const rawProviders = Array.isArray(view["providers"]) ? (view["providers"] as Array<Record<string, unknown>>) : [];
+              const summaryLines = rawProviders.map((p) => {
+                const binary = asRecord(p["binary"]);
+                const rawAccts = Array.isArray(p["accounts"]) ? (p["accounts"] as Array<Record<string, unknown>>) : [];
+                const accts = rawAccts
+                  .map((a) => {
+                    const id = typeof a["id"] === "string" ? a["id"] : "";
+                    const name = typeof a["name"] === "string" ? a["name"] : id;
+                    return `${name}${id.startsWith("api-mesh-") ? " [mesh]" : ""}`;
+                  })
+                  .join(", ");
+                return `${String(p["id"] ?? "")} (${String(p["displayName"] ?? "")}): binary=${binary?.["available"] ? "yes" : "no"}, accounts=${rawAccts.length}${accts ? ` [${accts}]` : ""}`;
+              });
+              return {
+                ok: true,
+                text: `Refreshed providers & Tailscale mesh (${rawProviders.length} providers):\n${summaryLines.join("\n")}`,
+              };
+            }
+
+            case "restart_hosts": {
+              if (this.anythingRunning()) {
+                return { ok: false, text: "Cannot restart hosts while a turn, approval, research run, compaction, or fork is active." };
+              }
+              return await requireAuthForDestructive(
+                "Restart Ancilla provider hosts",
+                "Restarts idle Muse/CLI hosts to reload fresh model lists and runtime settings.",
+                context.turn,
+                context.isPreAuthorized,
+                async () => {
+                  const restartOp = this.restartChain.then(() =>
+                    this.restartHosts("Hosts restarted via assistant control."),
+                  );
+                  this.restartChain = restartOp.catch(() => undefined);
+                  await restartOp;
+                  return "Restarted Ancilla provider hosts cleanly.";
+                },
+              );
+            }
+
+            case "orchestrator_models": {
+              const cat = await this.getOrchestratorCatalog(pBool("refresh") === true);
+              const lines = cat.models
+                .filter((m) => m.available && !m.isCanonicalDuplicate)
+                .slice(0, 40)
+                .map((m) => `${m.providerId}:${m.modelId}${m.accountId ? ` (${m.accountId})` : ""} | ${m.displayLabel} | ${m.locality} | ${m.profile.family}/${m.profile.tier}${m.profile.hasVision ? " vision" : ""}`);
+              return {
+                ok: true,
+                text: `Available Orchestrator models (${lines.length}) · GPUs: ${cat.hardware.gpuCount} (${(cat.hardware.totalGpuVramMiB / 1024).toFixed(1)} GiB):\n${lines.join("\n")}`,
+              };
+            }
+
+            case "orchestrator_presets": {
+              const cat = await this.getOrchestratorCatalog(false);
+              if (cat.presets.length === 0) return { ok: true, text: "No Orchestrator presets available yet." };
+              return {
+                ok: true,
+                text: cat.presets
+                  .map((p) => `${p.id} | ${p.name} [${p.strategy}, verify=${p.verificationPolicy}] | Lead=${p.orchestrator.modelId} | Executors=${p.executors.map((e) => e.modelId).join(", ")}`)
+                  .join("\n"),
+              };
+            }
+
+            case "orchestrator_runs": {
+              const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
+              const allRuns = this.store.listRecentOrchestratorRuns(25);
+              const filtered = proj
+                ? allRuns.filter((r) => {
+                    const s = this.store.findSession(r.sessionId);
+                    return s?.cwd === proj.cwd;
+                  })
+                : allRuns;
+              if (filtered.length === 0) {
+                return { ok: true, text: proj ? `No Orchestrator runs found in project "${proj.name}".` : "No Orchestrator runs found." };
+              }
+              const lines = filtered.slice(0, 12).map((r) => {
+                const v = this.orchestratorJobs.view(r);
+                const s = this.store.findSession(r.sessionId);
+                const pName = s?.cwd ? (this.store.listFolders().find((p) => p.cwd === s.cwd)?.displayName || s.cwd.split(/[\\/]/).pop()) : "General";
+                const conv = v.convergence ? ` conv=${v.convergence.score}%` : "";
+                return `${r.id.slice(0, 8)} | ${pName} | ${v.status} W${v.wave}/${v.maxWaves}${conv} | ${v.blackboard.length} artifacts | "${r.prompt.slice(0, 80)}"${v.failure ? ` | err: ${v.failure.slice(0, 120)}` : ""}`;
+              });
+              return { ok: true, text: `Orchestrator runs (${filtered.length}):\n${lines.join("\n")}` };
+            }
+
+            case "orchestrator_inspect": {
+              const runRef = pStr("runId", 120) || pStr("id", 120);
+              const allRuns = this.store.listRecentOrchestratorRuns(25);
+              const rec = runRef
+                ? allRuns.find((r) => r.id === runRef || r.id.startsWith(runRef)) ?? this.store.getOrchestratorRun(runRef)
+                : allRuns[0] ?? null;
+              if (!rec) return { ok: false, text: "No matching Orchestrator run found." };
+              const v = this.orchestratorJobs.view(rec);
+              const waveLines = v.waves.map(
+                (w) =>
+                  `- Wave ${w.wave} (${w.kind}): ${w.goal} -> ${w.dispatches.map((d) => `${d.callsign}:${d.status}(${d.toolCalls} tools${d.error ? `, err=${d.error.slice(0, 70)}` : ""})`).join(", ")}`,
+              );
+              const convLine = v.convergence
+                ? `Convergence: ${v.convergence.score}/100 (${v.convergence.status}) · verify=${Math.round(v.convergence.verificationCoverage * 100)}% · agree=${Math.round(v.convergence.agreementScore * 100)}% · contradictions=${v.convergence.unresolvedContradictions}`
+                : "";
+              return {
+                ok: true,
+                text: [
+                  `Run ${v.runId.slice(0, 8)} [${v.status} · phase=${v.phase} · W${v.wave}/${v.maxWaves}]`,
+                  `Prompt: ${v.prompt}`,
+                  `Lead: ${v.blueprint.orchestrator.displayLabel} | Executors: ${v.blueprint.executors.map((e) => `${e.callsign}(${e.modelId})`).join(", ")}`,
+                  ...(convLine ? [convLine] : []),
+                  ...(v.failure ? [`Failure: ${v.failure}`] : []),
+                  `Blackboard artifacts: ${v.blackboard.length}`,
+                  ...waveLines,
+                  ...(v.synthesis ? [`\nSynthesis excerpt:\n${v.synthesis.slice(0, 1500)}`] : []),
+                ].join("\n"),
+              };
+            }
+
+            case "orchestrator_start": {
+              const prompt = pStr("prompt", 16_000);
+              if (!prompt) return { ok: false, text: "Provide prompt for orchestrator_start." };
+              let target = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!target) {
+                const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
+                const cwd = proj ? proj.cwd : "";
+                const def = this.threadProvider(cwd);
+                const created = await this.startSession(cwd, this.store.getYoloSettings().enabled ? "allowAll" : undefined, undefined, def.accountId, def.providerId);
+                target = findSession(String(created["sessionId"]));
+              }
+              if (!target) return { ok: false, text: "Could not resolve or create target thread for Orchestrator." };
+              const thread = await this.buildOrchestratorThreadContext(target.session.id);
+              if (!thread) return { ok: false, text: "Could not build thread context." };
+
+              const catalog = await this.getOrchestratorCatalog(false);
+              const presetId = pStr("presetId", 100);
+              const preset =
+                (presetId ? catalog.presets.find((p) => p.id === presetId || p.name.toLowerCase().includes(presetId.toLowerCase())) : null) ??
+                catalog.presets.find((p) => p.strategy === "emergent-convergence") ??
+                catalog.presets[0] ??
+                null;
+              if (!preset && !params["orchestrator"]) {
+                return { ok: false, text: "No available Orchestrator preset or explicit orchestrator/executors config found." };
+              }
+              const orchSel = params["orchestrator"] ? this.parseOrchestratorSelection(params["orchestrator"], "orchestrator") : preset!.orchestrator;
+              const rawExecs = Array.isArray(params["executors"]) ? params["executors"] : null;
+              const execSels = rawExecs && rawExecs.length > 0
+                ? rawExecs.slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors).map((item, idx) => this.parseOrchestratorSelection(item, `executors[${idx}]`))
+                : preset!.executors;
+
+              const config = normalizeOrchestratorConfig(
+                {
+                  orchestrator: orchSel,
+                  executors: execSels,
+                  strategy: (pStr("strategy", 40) || preset?.strategy || "emergent-convergence") as OrchestratorConfig["strategy"],
+                  verificationPolicy: (pStr("verificationPolicy", 20) || preset?.verificationPolicy || "strict") as OrchestratorConfig["verificationPolicy"],
+                  workspaceAccess: (pStr("workspaceAccess", 30) || "workspace-write") as OrchestratorConfig["workspaceAccess"],
+                  maxWaves: pNum("maxWaves"),
+                  maxParallel: pNum("maxParallel"),
+                },
+                thread.hasWorkspace,
+              );
+              const blueprint = compileTeamBlueprint({
+                orchestrator: config.orchestrator,
+                executors: config.executors,
+                catalog: catalog.models,
+                hardware: catalog.hardware,
+                strategy: config.strategy,
+                workspaceAccess: config.workspaceAccess,
+              });
+              const runId = uuidv7();
+              const createdAt = nowIso();
+              const initialView: OrchestratorRunView = {
+                runId,
+                sessionId: target.session.id,
+                status: "queued",
+                phase: "initializing",
+                prompt,
+                wave: 0,
+                maxWaves: config.maxWaves,
+                blueprint,
+                config,
+                waves: [],
+                blackboard: [],
+                synergiesTriggered: [],
+                convergence: null,
+                missionChecklist: [],
+                hypotheses: [],
+                synthesis: null,
+                synthesisPath: null,
+                failure: null,
+                usage: { ...ZERO_USAGE },
+                createdAt,
+                startedAt: null,
+                endedAt: null,
+              };
+              const record = this.store.createOrchestratorRun({
+                id: runId,
+                sessionId: target.session.id,
+                commandId: uuidv7(),
+                prompt,
+                config,
+                blueprint,
+                state: initialView,
+                createdAt,
+              });
+              this.store.updateSession(target.session.id, { activityAt: createdAt });
+              this.orchestratorJobs.start(record, thread);
+              this.emitAppControl({ kind: "open_thread", sessionId: target.session.id, projectCwd: target.project.cwd || null });
+              return {
+                ok: true,
+                text: `Started Orchestrator run ${runId.slice(0, 8)} in "${target.projectName}" (${config.strategy}, maxWaves=${config.maxWaves}, Lead=${blueprint.orchestrator.displayLabel}, Executors=${blueprint.executors.map((e) => e.callsign).join(", ")}).`,
+              };
+            }
+
+            case "orchestrator_stop": {
+              const runRef = pStr("runId", 120) || pStr("id", 120);
+              const running = this.store.listRunningOrchestratorRuns();
+              const rec = runRef ? running.find((r) => r.id === runRef || r.id.startsWith(runRef)) ?? this.store.getOrchestratorRun(runRef) : running[0] ?? null;
+              if (!rec) return { ok: false, text: "No active Orchestrator run found to stop." };
+              this.orchestratorJobs.stop(rec.id, pBool("writeSynthesis") !== false);
+              return { ok: true, text: `Stopped Orchestrator run ${rec.id.slice(0, 8)}.` };
+            }
+
+            case "orchestrator_open_studio": {
+              this.emitAppControl({ kind: "open_orchestrator_studio" });
+              return { ok: true, text: "Opened Orchestrator Studio." };
+            }
+
+            case "orchestrator_set_mode": {
+              const enabled = pBool("enabled") ?? true;
+              this.emitAppControl({ kind: "set_orchestrator_mode", enabled });
+              return { ok: true, text: `${enabled ? "Enabled" : "Disabled"} Orchestrator Mode in the composer.` };
+            }
+
+            case "gpu_status":
+            case "local_models": {
+              if (!this.localRuntime) return { ok: false, text: "Local runtime manager is not active on this server." };
+              const st = await this.localRuntime.status({ refresh: true });
+              const gpus = (st.hardware?.gpus ?? [])
+                .map((g) => `GPU ${g.index}: ${g.name} (${g.memoryUsedMiB}/${g.memoryTotalMiB} MiB)`)
+                .join("; ");
+              const loaded = (st.instances ?? []).map(
+                (r) => `${r.modelId} [port ${r.port}, gpus=${r.gpuIds.join(",")}, ctx=${r.contextLength}]`,
+              );
+              const avail = (st.models ?? []).map((m) => m.id);
+              return {
+                ok: true,
+                text: [
+                  `GPUs: ${gpus || "none detected"}`,
+                  `Loaded resident models (${loaded.length}): ${loaded.join(", ") || "none"}`,
+                  `Discovered local models (${avail.length}): ${avail.join(", ") || "none"}`,
+                ].join("\n"),
+              };
+            }
+
+            case "load_local_model": {
+              if (!this.localRuntime) return { ok: false, text: "Local runtime manager is not active." };
+              const modelId = pStr("modelId", 160) || pStr("model", 160);
+              if (!modelId) return { ok: false, text: "Provide modelId to load." };
+              const res = await this.localRuntime.ensureModelReady(modelId);
+              const release = res.acquireRequestLease();
+              release();
+              return {
+                ok: true,
+                text: `Loaded local model "${res.resolvedModelId}" on ${res.upstreamBaseUrl} (ctx=${res.instance.contextLength}).`,
+              };
+            }
+
+            case "unload_local_model": {
+              if (!this.localRuntime) return { ok: false, text: "Local runtime manager is not active." };
+              const modelId = pStr("modelId", 160) || pStr("model", 160);
+              if (!modelId) return { ok: false, text: "Provide modelId to unload." };
+              const res = await this.localRuntime.unloadModel(modelId, { force: pBool("force") === true });
+              return { ok: true, text: `Unloaded: ${res.unloaded.join(", ") || "none (not currently loaded)"}.` };
+            }
+
+            case "unload_all_local_models": {
+              if (!this.localRuntime) return { ok: false, text: "Local runtime manager is not active." };
+              const res = await this.localRuntime.unloadAll({ force: pBool("force") === true });
+              return { ok: true, text: `Unloaded all local models: ${res.unloaded.join(", ") || "none"}${res.skippedBusy.length > 0 ? ` (busy skipped: ${res.skippedBusy.join(", ")})` : ""}.` };
+            }
+
+            case "local_runtime_status": {
+              if (!this.localRuntime) return { ok: false, text: "Built-in local runtime manager is not active on this server." };
+              const st = await this.localRuntime.status({ refresh: pBool("refresh") !== false });
+              const gpus = (st.hardware?.gpus ?? [])
+                .map((g) => `GPU ${g.index}: ${g.name} (${g.memoryUsedMiB}/${g.memoryTotalMiB} MiB)`)
+                .join("; ");
+              const loaded = (st.instances ?? []).map(
+                (r) => `${r.modelId} [${r.status}, port ${r.port}, gpus=${r.gpuIds.join(",")}, ctx=${r.contextLength}, slots=${r.parallelSlots}, active=${r.activeRequests}]`,
+              );
+              return {
+                ok: true,
+                text: [
+                  `Local Runtime: enabled=${st.enabled} | channel=${st.config.channel} | llama-server=${st.llamaBinary.available ? `${st.llamaBinary.version ?? "installed"} (${st.llamaBinary.accelerator}, ${st.llamaBinary.source})` : "not installed"}`,
+                  `GPUs: ${gpus || "none detected"}`,
+                  `Resident instances (${loaded.length}): ${loaded.join("; ") || "none"}`,
+                  `Discovered models: ${st.models.length} | Default slots=${st.config.defaultParallelSlots}, KV=${st.config.defaultKvCacheType}`,
+                ].join("\n"),
+              };
+            }
+
+            case "local_runtime_scan": {
+              if (!this.localRuntime) return { ok: false, text: "Built-in local runtime manager is not active." };
+              const st = await this.localRuntime.scan();
+              this.meshCache.invalidate();
+              this.fleetCache = null;
+              this.orchestratorCatalogCache = null;
+              if (!this.options.cloudMode && this.options.dataDir !== ":memory:") {
+                await this.syncTailnetMeshProviders().catch(() => undefined);
+              }
+              return {
+                ok: true,
+                text: `Scanned local models: discovered ${st.models.length} model(s): ${st.models.slice(0, 20).map((m) => m.id).join(", ") || "none"}.`,
+              };
+            }
+
+            case "local_runtime_check_updates": {
+              if (!this.localRuntime) return { ok: false, text: "Built-in local runtime manager is not active." };
+              const u = await this.localRuntime.checkUpdates();
+              if (!u.ok) return { ok: false, text: u.error ?? "Failed to check local runtime updates." };
+              return {
+                ok: true,
+                text: [
+                  `Local runtime channel: ${u.channel} (${u.platform}/${u.arch}, accelerator=${u.accelerator})`,
+                  `Installed: ${u.currentVersion ?? "unknown"}${u.currentBuild ? ` (b${u.currentBuild})` : ""} | Pinned: ${u.pinnedTag} | Latest: ${u.latestTag ?? "unknown"}`,
+                  `Update available: ${u.updateAvailable ? "yes" : "no"}${u.recommendedAssetName ? ` | Asset: ${u.recommendedAssetName}` : ""}`,
+                ].join("\n"),
+              };
+            }
+
+            case "local_runtime_install_update": {
+              if (!this.localRuntime) return { ok: false, text: "Built-in local runtime manager is not active." };
+              const rawChannel = pStr("channel", 20).toLowerCase();
+              const channel = rawChannel === "stable" || rawChannel === "latest" ? rawChannel : undefined;
+              return await requireAuthForDestructive(
+                `Install llama.cpp runtime update${channel ? ` (${channel} channel)` : ""}`,
+                `Downloads and installs the managed llama.cpp runtime binary for ${channel ?? "configured"} channel.`,
+                context.turn,
+                context.isPreAuthorized,
+                async () => {
+                  const res = await this.localRuntime!.installUpdate(channel ? { channel } : undefined);
+                  this.meshCache.invalidate();
+                  this.fleetCache = null;
+                  this.orchestratorCatalogCache = null;
+                  if (!this.options.cloudMode && this.options.dataDir !== ":memory:") {
+                    await this.syncTailnetMeshProviders().catch(() => undefined);
+                  }
+                  return `Installed llama.cpp ${res.install.tag} (${res.install.channel} channel) at ${res.install.binaryPath}.`;
+                },
+              );
+            }
+
+            case "local_runtime_slots": {
+              if (!this.localRuntime) return { ok: false, text: "Built-in local runtime manager is not active." };
+              const model = pStr("model", 160) || pStr("modelId", 160) || null;
+              const res = await this.localRuntime.fetchSlots(model);
+              return {
+                ok: res.status >= 200 && res.status < 300,
+                text: typeof res.body === "string" ? res.body : JSON.stringify(res.body, null, 2).slice(0, 8000),
+              };
+            }
+
+            case "get_settings": {
+              const yolo = this.store.getYoloSettings();
+              const sandbox = this.store.getSandboxSettings();
+              const research = this.store.getResearchSettings();
+              const threadProvider = this.threadProvider("");
+              const voice = this.voiceService?.settings.get() ?? null;
+              return {
+                ok: true,
+                text: JSON.stringify(
+                  { yolo, sandbox, research, threadProvider, voiceBrain: voice?.brain ?? null, voiceProactive: voice?.proactive ?? null },
+                  null,
+                  2,
+                ),
+              };
+            }
+
+            case "set_sandbox_mode":
+            case "set_sandbox": {
+              const disabledArg = pBool("disabled");
+              const enabledArg = pBool("enabled");
+              const disabled = disabledArg !== undefined ? disabledArg : enabledArg !== undefined ? !enabledArg : undefined;
+              if (disabled === undefined) {
+                return { ok: false, text: "Provide boolean disabled (or enabled) for set_sandbox_mode." };
+              }
+              const applySandbox = async (): Promise<string> => {
+                const prev = this.store.getSandboxSettings().disabled;
+                const updated = this.store.setSandboxSettings({ disabled });
+                if (prev !== updated.disabled) {
+                  const restartOp = this.restartChain.then(() => this.restartHosts());
+                  this.restartChain = restartOp.catch(() => undefined);
+                }
+                this.emit("ancilla", { type: "settings-changed" });
+                return `Sandbox mode is now ${updated.disabled ? "DISABLED (unsandboxed)" : "ENABLED (sandboxed)"}.`;
+              };
+              if (disabled && !context.isPreAuthorized) {
+                return await requireAuthForDestructive(
+                  "Disable Ancilla execution sandbox",
+                  "Allows provider commands to run without OS sandbox isolation.",
+                  context.turn,
+                  false,
+                  applySandbox,
+                );
+              }
+              return { ok: true, text: await applySandbox() };
+            }
+
+            case "set_research_settings": {
+              const enabled = pBool("enabled");
+              const patch: { enabled?: boolean; config?: Partial<ResearchConfig> } = {};
+              if (enabled !== undefined) patch.enabled = enabled;
+              if (typeof params["config"] === "object" && params["config"] !== null) {
+                patch.config = params["config"] as Partial<ResearchConfig>;
+              }
+              if (patch.enabled === undefined && !patch.config) {
+                return { ok: false, text: "Provide enabled and/or config for set_research_settings." };
+              }
+              const updated = this.store.setResearchSettings(patch);
+              this.emit("ancilla", { type: "settings-changed" });
+              return { ok: true, text: `Updated Deep Research settings (enabled=${updated.enabled}).` };
+            }
+
+            case "set_yolo": {
+              const enabled = pBool("enabled");
+              if (enabled === undefined) return { ok: false, text: "Provide boolean enabled for set_yolo." };
+              if (enabled && !context.isPreAuthorized) {
+                return await requireAuthForDestructive(
+                  "Enable YOLO Auto-Approval Mode across Ancilla",
+                  "Allows autonomous tool execution without per-action prompts.",
+                  context.turn,
+                  false,
+                  async () => {
+                    this.store.setYoloSettings({ enabled: true });
+                    this.emit("ancilla", { type: "settings-changed" });
+                    return "Enabled YOLO mode.";
+                  },
+                );
+              }
+              this.store.setYoloSettings({ enabled });
+              this.emit("ancilla", { type: "settings-changed" });
+              return { ok: true, text: `${enabled ? "Enabled" : "Disabled"} YOLO auto-approval mode.` };
+            }
+
+            case "get_voice_settings": {
+              const vs = this.voiceFor().settings.get();
+              return { ok: true, text: JSON.stringify(vs, null, 2) };
+            }
+
+            case "set_voice_settings":
+            case "set_voice_model": {
+              const vs = this.voiceFor();
+              const patch: Record<string, unknown> = { ...params };
+              if (action === "set_voice_model") {
+                const model = pStr("model", 160) || pStr("modelId", 160);
+                const providerId = pStr("providerId", 40);
+                const accountId = pStr("accountId", 120) || null;
+                if (!model) return { ok: false, text: "Provide model/modelId." };
+                patch["brain"] = providerId
+                  ? { kind: "provider", providerId, accountId, model }
+                  : { ...vs.settings.get().brain, model };
+              }
+              const updated = vs.settings.update(patch);
+              return { ok: true, text: `Updated voice settings (brain=${updated.brain.kind}${"model" in updated.brain && updated.brain.model ? `:${updated.brain.model}` : ""}).` };
+            }
+
+            case "get_persona": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant memory store unavailable." };
+              return { ok: true, text: JSON.stringify(asst.store.getProfile(), null, 2) };
+            }
+
+            case "update_persona": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant memory store unavailable." };
+              const updated = asst.store.saveProfile(params);
+              return { ok: true, text: `Updated assistant persona "${updated.name}".` };
+            }
+
+            case "memory_list":
+            case "memory_search": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant memory store unavailable." };
+              const query = pStr("query", 300);
+              const limit = Math.max(1, Math.min(50, Math.trunc(pNum("limit") ?? 15)));
+              const hits = asst.store.list({ ...(query ? { q: query } : {}), limit }).items;
+              if (hits.length === 0) return { ok: true, text: query ? `No memories matched "${query}".` : "No saved memories." };
+              return { ok: true, text: hits.map((m) => `${m.id.slice(0, 8)} [${m.kind}] ${m.text}`).join("\n") };
+            }
+
+            case "memory_save": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant memory store unavailable." };
+              const text = pStr("text", 2000) || pStr("summary", 2000) || pStr("detail", 2000);
+              if (!text) return { ok: false, text: "Provide text/summary to save in memory." };
+              const res = asst.store.remember({
+                kind: "fact",
+                text,
+                scope: { kind: "global", key: "" },
+              });
+              return { ok: true, text: `Saved memory ${res.id.slice(0, 8)} (${res.change.type}): ${text}` };
+            }
+
+            case "memory_delete": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant memory store unavailable." };
+              const id = pStr("id", 120);
+              if (!id) return { ok: false, text: "Provide memory id to delete." };
+              const hits = asst.store.list({ limit: 100 }).items;
+              const matched = hits.find((m) => m.id === id || m.id.startsWith(id));
+              if (!matched) return { ok: false, text: `No memory matched "${id}".` };
+              asst.store.forget([matched.id], "assistant");
+              return { ok: true, text: `Removed memory ${matched.id.slice(0, 8)}: ${matched.text.slice(0, 120)}` };
+            }
+
+            case "research_start": {
+              const question = pStr("question", 4000) || pStr("prompt", 4000) || pStr("query", 4000);
+              if (!question) return { ok: false, text: "Provide question/prompt for research_start." };
+              const settings = this.store.getResearchSettings();
+              if (!settings.enabled) return { ok: false, text: "Deep research is switched off in Settings." };
+              let target = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!target) {
+                const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
+                const cwd = proj ? proj.cwd : "";
+                const def = this.threadProvider(cwd);
+                const created = await this.startSession(cwd, this.store.getYoloSettings().enabled ? "allowAll" : undefined, undefined, def.accountId, def.providerId);
+                target = findSession(String(created["sessionId"]));
+              }
+              if (!target) return { ok: false, text: "Could not resolve or create target thread for Deep Research." };
+              const thread = this.researchThreadFor(target.session.id);
+              if (!thread) return { ok: false, text: "Could not prepare research thread context." };
+              const cfgOverrides = typeof params["config"] === "object" && params["config"] !== null ? (params["config"] as Partial<ResearchConfig>) : null;
+              const config = resolveResearchConfig(cfgOverrides, settings.config);
+              const record = this.store.createResearchRun({
+                id: uuidv7(),
+                sessionId: target.session.id,
+                commandId: uuidv7(),
+                question,
+                config,
+                createdAt: nowIso(),
+              });
+              this.store.updateSession(target.session.id, { activityAt: nowIso() });
+              this.researchJobs.start(record, thread);
+              this.emitAppControl({ kind: "open_thread", sessionId: target.session.id, projectCwd: target.project.cwd || null });
+              return { ok: true, text: `Started Deep Research run ${record.id.slice(0, 8)} in "${target.projectName}": "${question.slice(0, 100)}".` };
+            }
+
+            case "research_status": {
+              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const runs = found ? this.store.listResearchRuns(found.session.id) : [];
+              if (runs.length === 0) return { ok: true, text: "No Deep Research runs found for that thread." };
+              return {
+                ok: true,
+                text: runs
+                  .slice(-5)
+                  .map((r) => `${r.id.slice(0, 8)} [${r.status}] "${r.question.slice(0, 90)}"`)
+                  .join("\n"),
+              };
+            }
+
+            case "research_stop": {
+              const runId = pStr("runId", 120);
+              if (!runId) return { ok: false, text: "Provide runId to stop." };
+              this.researchJobs.stop(runId, true);
+              return { ok: true, text: `Stopped research run ${runId.slice(0, 8)}.` };
+            }
+
+            case "list_tasks":
+            case "task_status":
+            case "create_task":
+            case "start_task":
+            case "extend_task":
+            case "extend_task_budget":
+            case "pause_task":
+            case "resume_task":
+            case "unblock_task":
+            case "retry_task":
+            case "confirm_task":
+            case "cancel_task": {
+              const asst = this.assistantFor(true);
+              if (!asst) return { ok: false, text: "Assistant store unavailable." };
+              const executive = asst.executive;
+
+              if (action === "list_tasks") {
+                const rawFilter = pStr("filter", 20).toLowerCase();
+                const filter = rawFilter === "done" ? "done" : rawFilter === "active" ? "active" : "all";
+                const all = asst.tasks.list(filter, 30);
+                const tasks = rawFilter === "blocked" ? all.filter((t) => t.status === "blocked") : all;
+                if (tasks.length === 0) return { ok: true, text: rawFilter === "blocked" ? "No blocked background tasks." : "No background tasks." };
+                return {
+                  ok: true,
+                  text: tasks
+                    .map((t) => {
+                      const minsUsed = Math.max(0, Math.round(asst.tasks.elapsedMs(t.id) / 60_000));
+                      return `${t.id.slice(0, 8)} | ${t.status} | ${t.title} | budget=${t.turnsUsed}/${t.maxTurns} turns, ${minsUsed}/${t.maxMinutes}m${t.reason ? ` | ${t.reason.slice(0, 120)}` : ""}`;
+                    })
+                    .join("\n"),
+                };
+              }
+
+              if (action === "create_task" || action === "start_task") {
+                if (!executive) return { ok: false, text: "Background task executive is not active on this server." };
+                const goal = pStr("goal", 4000) || pStr("prompt", 4000) || pStr("description", 4000);
+                if (!goal) return { ok: false, text: "Provide goal for create_task." };
+                const projQuery = pStr("project", 200);
+                const proj = projQuery ? findProject(projQuery) : null;
+                if (projQuery && !proj) return { ok: false, text: `No project matched "${projQuery}".` };
+                const cwd = proj ? proj.cwd : null;
+                const allowWrites = pBool("allowWrites") === true;
+                const title = pStr("title", 120);
+                const profile = asst.store.getProfile();
+                const effectiveProfile =
+                  allowWrites && context.isPreAuthorized && !profile.policy.allowProjectWrites
+                    ? { ...profile, policy: { ...profile.policy, allowProjectWrites: true } }
+                    : profile;
+                const spec = parseTaskSpec(
+                  { goal, cwd, allowWrites, ...(title ? { title } : {}) },
+                  effectiveProfile,
+                  (c) => asst.projectKey(c),
+                  { allowGeneral: !allowWrites },
+                );
+                if (allowWrites && !context.isPreAuthorized) {
+                  const proposed = executive.propose(spec);
+                  this.voiceService?.hub.emit({ taskId: proposed.id });
+                  return {
+                    ok: true,
+                    text: `Proposed write task "${proposed.title}" (${proposed.id.slice(0, 8)}). Waiting for user approval on screen before running.`,
+                  };
+                }
+                const created = executive.create({ ...spec, origin: "user" });
+                this.voiceService?.hub.emit({ taskId: created.id });
+                return {
+                  ok: true,
+                  text: `Started background task "${created.title}" (${created.id.slice(0, 8)}, status=${created.status}${proj ? `, project=${proj.name}` : ""}).`,
+                };
+              }
+
+              const ref = pStr("id", 120) || pStr("taskId", 120) || pStr("query", 120);
+              const all = asst.tasks.list("all", 60);
+              const task = ref
+                ? all.find(
+                    (t) =>
+                      t.id === ref ||
+                      t.id.startsWith(ref) ||
+                      t.title.toLowerCase().includes(ref.toLowerCase()),
+                  ) ??
+                  resolveProjectFuzzy(
+                    all.map((t) => ({ ...t, name: t.title })),
+                    ref,
+                  )
+                : (action === "extend_task" || action === "extend_task_budget" || action === "resume_task" || action === "unblock_task"
+                    ? all.find((t) => t.status === "blocked" || t.status === "paused" || t.status === "waiting")
+                    : undefined) ?? all[0];
+              if (!task) return { ok: false, text: ref ? `No task matched "${ref}".` : "No background tasks found." };
+
+              if (action === "task_status") {
+                const steps = asst.tasks.steps(task.id);
+                const minsUsed = Math.max(0, Math.round(asst.tasks.elapsedMs(task.id) / 60_000));
+                const stepLines =
+                  steps.length > 0
+                    ? `\nSteps:\n${steps.map((s) => `- [${s.status}] ${s.title}${s.evidence ? `: ${s.evidence.slice(0, 120)}` : ""}`).join("\n")}`
+                    : "";
+                return {
+                  ok: true,
+                  text: `${task.title} (${task.id.slice(0, 8)}) — status=${task.status} · budget=${task.turnsUsed}/${task.maxTurns} turns, ${minsUsed}/${task.maxMinutes}m${task.reason ? ` · ${task.reason}` : ""}${stepLines}${task.result ? `\nResult:\n${task.result.slice(0, 1000)}` : ""}`,
+                };
+              }
+
+              if (action === "extend_task" || action === "extend_task_budget") {
+                if (!executive) return { ok: false, text: "Background task executive is not active." };
+                const policy = asst.store.getProfile().policy;
+                const maxAddTurns = Math.max(0, policy.maxTurnsPerTask * 2 - task.maxTurns);
+                const maxAddMinutes = Math.max(0, policy.maxMinutesPerTask * 2 - task.maxMinutes);
+                const explicitTurns = pNum("turns");
+                const explicitMinutes = pNum("minutes");
+                let addTurns = explicitTurns !== undefined ? Math.max(0, Math.floor(explicitTurns)) : 0;
+                let addMinutes = explicitMinutes !== undefined ? Math.max(0, Math.floor(explicitMinutes)) : 0;
+                if (explicitTurns === undefined && explicitMinutes === undefined) {
+                  addMinutes = Math.min(30, maxAddMinutes);
+                  addTurns = Math.min(10, maxAddTurns);
+                  if (addMinutes === 0 && addTurns === 0) {
+                    return {
+                      ok: false,
+                      text: `Task "${task.title}" (${task.id.slice(0, 8)}) is already at maximum extendable budget (${task.maxTurns}/${policy.maxTurnsPerTask * 2} turns, ${task.maxMinutes}/${policy.maxMinutesPerTask * 2}m).`,
+                    };
+                  }
+                }
+                const runExtend = async (): Promise<string> => {
+                  const updated = executive.extend(task.id, addTurns, addMinutes);
+                  this.voiceService?.hub.emit({ taskId: updated.id });
+                  return `Extended task "${updated.title}" (${updated.id.slice(0, 8)}) by +${addTurns} turns / +${addMinutes} min -> status=${updated.status}, new budget=${updated.maxTurns} turns / ${updated.maxMinutes}m.`;
+                };
+                if (!context.isPreAuthorized) {
+                  return await requireAuthForDestructive(
+                    `Extend budget for task "${task.title}"`,
+                    `+${addTurns} turns, +${addMinutes} minutes (currently ${task.status}${task.reason ? `: ${task.reason}` : ""})`,
+                    context.turn,
+                    false,
+                    runExtend,
+                  );
+                }
+                return { ok: true, text: await runExtend() };
+              }
+
+              if (action === "pause_task") {
+                if (!executive) return { ok: false, text: "Background task executive is not active." };
+                const updated = executive.pause(task.id);
+                this.voiceService?.hub.emit({ taskId: updated.id });
+                return { ok: true, text: `Paused task "${updated.title}" (${updated.id.slice(0, 8)}).` };
+              }
+
+              if (action === "resume_task" || action === "unblock_task") {
+                if (!executive) return { ok: false, text: "Background task executive is not active." };
+                if (awaitsApproval(task)) {
+                  return {
+                    ok: false,
+                    text: `Task "${task.title}" is a write proposal waiting for explicit user approval on screen and cannot be resumed automatically.`,
+                  };
+                }
+                if (task.status === "blocked" && /budget/i.test(task.reason)) {
+                  const policy = asst.store.getProfile().policy;
+                  const addMinutes = Math.min(30, Math.max(0, policy.maxMinutesPerTask * 2 - task.maxMinutes));
+                  const addTurns = Math.min(10, Math.max(0, policy.maxTurnsPerTask * 2 - task.maxTurns));
+                  if (addMinutes === 0 && addTurns === 0) {
+                    return {
+                      ok: false,
+                      text: `Task "${task.title}" is blocked on budget and already at the maximum extendable ceiling (${task.maxTurns} turns / ${task.maxMinutes}m).`,
+                    };
+                  }
+                  const doUnblockBudget = async (): Promise<string> => {
+                    const updated = executive.extend(task.id, addTurns, addMinutes);
+                    this.voiceService?.hub.emit({ taskId: updated.id });
+                    return `Extended budget (+${addTurns} turns, +${addMinutes}m) and resumed blocked task "${updated.title}" (${updated.id.slice(0, 8)}) -> status=${updated.status}.`;
+                  };
+                  if (!context.isPreAuthorized) {
+                    return await requireAuthForDestructive(
+                      `Extend budget & resume "${task.title}"`,
+                      `+${addTurns} turns, +${addMinutes} min (${task.reason})`,
+                      context.turn,
+                      false,
+                      doUnblockBudget,
+                    );
+                  }
+                  return { ok: true, text: await doUnblockBudget() };
+                }
+                if (task.status === "blocked" || task.status === "failed") {
+                  const updated = executive.retry(task.id);
+                  this.voiceService?.hub.emit({ taskId: updated.id });
+                  return { ok: true, text: `Re-queued ${task.status} task "${updated.title}" (${updated.id.slice(0, 8)}) -> status=${updated.status}.` };
+                }
+                const updated = executive.resume(task.id);
+                this.voiceService?.hub.emit({ taskId: updated.id });
+                return { ok: true, text: `Resumed task "${updated.title}" (${updated.id.slice(0, 8)}) -> status=${updated.status}.` };
+              }
+
+              if (action === "retry_task") {
+                if (!executive) return { ok: false, text: "Background task executive is not active." };
+                const updated = executive.retry(task.id);
+                this.voiceService?.hub.emit({ taskId: updated.id });
+                return { ok: true, text: `Retrying task "${updated.title}" (${updated.id.slice(0, 8)}) -> status=${updated.status}.` };
+              }
+
+              if (action === "confirm_task") {
+                if (!executive) return { ok: false, text: "Background task executive is not active." };
+                return await requireAuthForDestructive(
+                  `Confirm unverified task "${task.title}"`,
+                  `Marks "${task.title}" (${task.id.slice(0, 8)}) as completed.`,
+                  context.turn,
+                  context.isPreAuthorized,
+                  async () => {
+                    const updated = executive.confirm(task.id);
+                    this.voiceService?.hub.emit({ taskId: updated.id });
+                    return `Confirmed task "${updated.title}" (${updated.id.slice(0, 8)}) as completed.`;
+                  },
+                );
+              }
+
+              if (action === "cancel_task") {
+                if (executive) {
+                  await executive.cancel(task.id, "Cancelled via assistant control.");
+                } else {
+                  asst.tasks.setStatus(task.id, "cancelled", "Cancelled via assistant control.");
+                }
+                this.voiceService?.hub.emit({ taskId: task.id });
+                return { ok: true, text: `Cancelled task "${task.title}" (${task.id.slice(0, 8)}).` };
+              }
+              return { ok: false, text: `Unhandled task action "${action}".` };
+            }
+
+            case "list_authorizations": {
+              const pending = this.authorizationsFor().list();
+              if (pending.length === 0) return { ok: true, text: "No pending authorization requests." };
+              return { ok: true, text: pending.map((a) => `${a.id.slice(0, 8)} | ${a.title} | ${a.detail}`).join("\n") };
+            }
+
+            case "decide_authorization": {
+              // Security invariant: never let the model self-approve its own queued authorization prompt.
+              const allow = pBool("allow") !== false;
+              if (allow) {
+                return {
+                  ok: false,
+                  text: 'Cannot self-approve authorization requests. Ask the user to click Allow on screen or say "go ahead".',
+                };
+              }
+              const hub = this.authorizationsFor();
+              const id = pStr("id", 120) || hub.current()?.id || "";
+              if (!id) return { ok: false, text: "No pending authorization request." };
+              const res = await hub.decide(id, false);
+              return { ok: res.ok, text: res.message };
+            }
+
+            case "usage": {
+              const u = await this.harnessReader().usage();
+              if (!u) return { ok: true, text: "No plan usage has been read yet." };
+              return { ok: true, text: `Plan ${u.tier}: 5h=${u.windowPercent ?? "?"}%, weekly=${u.weeklyPercent ?? "?"}%.` };
+            }
+
+            default:
+              return { ok: false, text: `Unknown ancilla_control action "${rawAction}".` };
+          }
+        } catch (err) {
+          return { ok: false, text: errorInfo(err).message };
+        }
+      },
     };
   }
 
@@ -3563,6 +5150,7 @@ export class AncillaServer {
       this.localRuntime ? this.localRuntime.close().catch(() => undefined) : undefined,
     ]);
     this.launchManager = null;
+    this.terminalSessions.closeAll();
     this.authorizationHub?.clear();
     this.authorizationHub = null;
     this.hosts.clear();
@@ -9589,7 +11177,155 @@ export class AncillaServer {
       } catch {
         // Ignore unreadable folder
       }
-      for (const manifest of ["package.json", "pyproject.toml", "Cargo.toml"]) {
+      // Bounded recursive inventory so Lead and executors see nested image/doc/code/archive folders immediately.
+      try {
+        const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg", ".heic", ".dcm"]);
+        const ARCHIVE_EXTS = new Set([".zip", ".tar", ".tgz", ".gz", ".7z"]);
+        const DOC_EXTS = new Set([".md", ".txt", ".pdf", ".docx", ".doc", ".rtf", ".html"]);
+        const DATA_EXTS = new Set([".csv", ".tsv", ".json", ".jsonl", ".parquet", ".xlsx", ".xls", ".yaml", ".yml", ".xml", ".nii"]);
+        const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".java", ".c", ".cpp", ".h", ".sh", ".sql"]);
+        const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".ancilla", "__pycache__", ".venv", "venv", ".next", "target"]);
+        let visited = 0;
+        let truncated = false;
+        let imageCount = 0;
+        let archiveCount = 0;
+        let docCount = 0;
+        let dataCount = 0;
+        let codeCount = 0;
+        const imageFolders = new Map<string, number>();
+        const sampleImages: string[] = [];
+        const archivePaths: Array<{ relPath: string; absPath: string; ext: string }> = [];
+        const walk = async (relDir: string, depth: number): Promise<void> => {
+          if (depth > 3 || visited >= 450) {
+            if (visited >= 450) truncated = true;
+            return;
+          }
+          const absDir = relDir ? join(localRoot, relDir) : localRoot;
+          let dirEntries;
+          try {
+            dirEntries = await readdir(absDir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const entry of dirEntries) {
+            if (visited >= 450) {
+              truncated = true;
+              return;
+            }
+            if (entry.name.startsWith(".") && entry.name !== ".env.example") continue;
+            visited += 1;
+            const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+              if (!SKIP_DIRS.has(entry.name)) {
+                await walk(relPath, depth + 1);
+              }
+              continue;
+            }
+            if (!entry.isFile()) continue;
+            const ext = extname(entry.name).toLowerCase();
+            if (IMAGE_EXTS.has(ext)) {
+              imageCount += 1;
+              const folderKey = relDir || ".";
+              imageFolders.set(folderKey, (imageFolders.get(folderKey) ?? 0) + 1);
+              if (sampleImages.length < 14) sampleImages.push(relPath);
+            } else if (ARCHIVE_EXTS.has(ext)) {
+              archiveCount += 1;
+              if (archivePaths.length < 5) archivePaths.push({ relPath, absPath: join(absDir, entry.name), ext });
+            } else if (DOC_EXTS.has(ext)) {
+              docCount += 1;
+            } else if (DATA_EXTS.has(ext)) {
+              dataCount += 1;
+            } else if (CODE_EXTS.has(ext)) {
+              codeCount += 1;
+            }
+          }
+        };
+        await walk("", 0);
+        const peekZipSummary = async (absPath: string): Promise<string | null> => {
+          // Pure-Node ZIP Central Directory reader (reads only EOCD + CD headers; zero decompression, zero native addons).
+          let fh: Awaited<ReturnType<typeof open>> | null = null;
+          try {
+            fh = await open(absPath, "r");
+            const st = await fh.stat();
+            if (st.size < 22) return null;
+            const tailLen = Math.min(st.size, 65_557);
+            const tailBuf = Buffer.alloc(tailLen);
+            await fh.read(tailBuf, 0, tailLen, st.size - tailLen);
+            let eocdOff = -1;
+            for (let i = tailLen - 22; i >= 0; i -= 1) {
+              if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+                eocdOff = i;
+                break;
+              }
+            }
+            if (eocdOff < 0) return null;
+            const totalEntries = tailBuf.readUInt16LE(eocdOff + 10);
+            const cdSize = tailBuf.readUInt32LE(eocdOff + 12);
+            const cdOffset = tailBuf.readUInt32LE(eocdOff + 16);
+            if (cdSize === 0 || cdSize > 4 * 1024 * 1024 || cdOffset + cdSize > st.size) {
+              return `${totalEntries} entries (${(st.size / (1024 * 1024)).toFixed(1)} MB)`;
+            }
+            const cdBuf = Buffer.alloc(cdSize);
+            await fh.read(cdBuf, 0, cdSize, cdOffset);
+            let pos = 0;
+            let zipImgs = 0;
+            let fileEntries = 0;
+            const samples: string[] = [];
+            while (pos + 46 <= cdBuf.length && fileEntries < 5000) {
+              if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+              const nameLen = cdBuf.readUInt16LE(pos + 28);
+              const extraLen = cdBuf.readUInt16LE(pos + 30);
+              const commentLen = cdBuf.readUInt16LE(pos + 32);
+              const name = cdBuf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+              pos += 46 + nameLen + extraLen + commentLen;
+              if (!name || name.endsWith("/")) continue;
+              fileEntries += 1;
+              if (IMAGE_EXTS.has(extname(name).toLowerCase())) {
+                zipImgs += 1;
+              }
+              if (samples.length < 4) samples.push(name);
+            }
+            const imgNote = zipImgs > 0 ? `, ${zipImgs} images` : "";
+            const sampleNote = samples.length > 0 ? `, sample: ${samples.join(", ")}` : "";
+            return `${(st.size / (1024 * 1024)).toFixed(1)} MB, ${fileEntries} files${imgNote}${sampleNote}`;
+          } catch {
+            return null;
+          } finally {
+            await fh?.close().catch(() => undefined);
+          }
+        };
+        const counts: string[] = [];
+        if (imageCount > 0) counts.push(`${imageCount} image${imageCount === 1 ? "" : "s"}`);
+        if (archiveCount > 0) counts.push(`${archiveCount} archive${archiveCount === 1 ? "" : "s"}`);
+        if (docCount > 0) counts.push(`${docCount} doc${docCount === 1 ? "" : "s"}`);
+        if (dataCount > 0) counts.push(`${dataCount} data file${dataCount === 1 ? "" : "s"}`);
+        if (codeCount > 0) counts.push(`${codeCount} code file${codeCount === 1 ? "" : "s"}`);
+        if (counts.length > 0) {
+          parts.push(`Recursive inventory (depth<=3${truncated ? ", truncated" : ""}): ${counts.join(", ")}.`);
+        }
+        if (imageCount > 0) {
+          const folderSummary = [...imageFolders.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([dir, n]) => `${dir}/ (${n})`)
+            .join(", ");
+          parts.push(`Image directories: ${folderSummary}`);
+          if (sampleImages.length > 0) {
+            parts.push(`Sample image paths: ${sampleImages.join(", ")}${imageCount > sampleImages.length ? ", ..." : ""}`);
+          }
+        }
+        if (archivePaths.length > 0) {
+          const archiveSummaries: string[] = [];
+          for (const arc of archivePaths) {
+            const detail = arc.ext === ".zip" ? await peekZipSummary(arc.absPath) : null;
+            archiveSummaries.push(detail ? `${arc.relPath} (${detail})` : arc.relPath);
+          }
+          parts.push(`Archives: ${archiveSummaries.join("; ")}`);
+        }
+      } catch {
+        // Ignore inventory walk failures
+      }
+      for (const manifest of ["package.json", "pyproject.toml", "Cargo.toml", "README.md"]) {
         try {
           const file = await readProjectFile(localRoot, localRoot, manifest);
           if (file.content) {
@@ -9600,7 +11336,7 @@ export class AncillaServer {
           // Ignore absent manifest
         }
       }
-      return parts.join("\n").slice(0, 1800);
+      return parts.join("\n").slice(0, 2600);
     } catch {
       return null;
     }
@@ -9645,7 +11381,13 @@ export class AncillaServer {
         `Prior orchestration mission: "${lastCompleted.prompt.slice(0, 200)}"\nPrior synthesis excerpt:\n${lastCompleted.synthesis!.slice(0, 1200)}`,
       );
     }
-    const threadContext = contextParts.length > 0 ? contextParts.join("\n\n").slice(0, 2600) : null;
+    const latestRun = priorRuns.length > 0 ? priorRuns[priorRuns.length - 1] : null;
+    if (latestRun && latestRun.id !== lastCompleted?.id && (latestRun.status === "failed" || latestRun.status === "interrupted")) {
+      contextParts.push(
+        `Most recent orchestration run (${latestRun.status}): "${latestRun.prompt.slice(0, 180)}" — ${latestRun.failure ?? "stopped before synthesis"}`,
+      );
+    }
+    const threadContext = contextParts.length > 0 ? contextParts.join("\n\n").slice(0, 2800) : null;
 
     return {
       sessionId,
@@ -9707,6 +11449,7 @@ export class AncillaServer {
       started = await host.manager.startSession({
         workspaceRoot,
         ...(spec.modelId ? { modelId: spec.modelId } : {}),
+        ...(spec.control && providerId !== "api" ? { approvalMode: "denyUnmatched" as const } : {}),
       });
     } finally {
       spec.giveUp?.removeEventListener("abort", onGiveUp);

@@ -489,9 +489,31 @@ function collapseSpokenPaths(input: string): string {
   return text;
 }
 
+const LOWERCASE_FUNCTION_LETTERS = new Set(["a", "e", "i", "o", "u", "y"]);
+
+/**
+ * Collapses dictated single-letter spellings like `"R O S A L V A"`, `"R. O. S. A. L. V. A."`, or `"r-o-s-a-l-v-a"`
+ * into a single word (`"ROSALVA"`) while leaving ordinary prose untouched.
+ */
+export function collapseSpelledLetters(raw: string): string {
+  return raw.replace(
+    /(?<![A-Za-z0-9_])([A-Za-z])(?:(?:\s*[-.,]\s*|\s+)[A-Za-z]){2,}(?![A-Za-z0-9_])/g,
+    (match) => {
+      const letters = match.match(/[A-Za-z]/g);
+      if (!letters || letters.length < 3) return match;
+      const hasSeparatorPunct = /[-.,]/.test(match);
+      const hasUpper = letters.some((ch) => ch >= "A" && ch <= "Z");
+      if (!hasUpper && !hasSeparatorPunct && letters.every((ch) => LOWERCASE_FUNCTION_LETTERS.has(ch))) {
+        return match;
+      }
+      return letters.join("");
+    },
+  );
+}
+
 export function normalizeSpokenTechnical(raw: string): string {
   if (!raw || raw.trim() === "") return raw;
-  let text = raw;
+  let text = collapseSpelledLetters(raw);
 
   // 1. Casing operators ("camel case foo bar" -> "fooBar", "snake case amazonia river" -> "amazonia_river").
   text = applyCasingOperators(text);

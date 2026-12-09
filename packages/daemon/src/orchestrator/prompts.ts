@@ -4,6 +4,9 @@ import type {
   ExecutorMode,
   OrchestratorArtifact,
   OrchestratorConfig,
+  OrchestratorConvergenceMetrics,
+  OrchestratorHypothesis,
+  OrchestratorMissionItem,
   OrchestratorTeamBlueprint,
   OrchestratorWaveRecord,
 } from "./types.js";
@@ -24,7 +27,7 @@ function formatBlackboardForOrchestrator(blackboard: readonly OrchestratorArtifa
     .map((art) => {
       const header = [
         `### Artifact ${art.artifactId} (Wave ${art.wave}) — ${art.callsign} [${art.agentKey} · ${art.displayLabel} · ${art.role}]`,
-        `Task: ${art.taskTitle} | Mode: ${art.mode}${art.confidence ? ` | Confidence: ${art.confidence}` : ""}${art.verdict ? ` | Verification Verdict on ${art.verifiedArtifactId}: ${art.verdict.toUpperCase()}` : ""}`,
+        `Task: ${art.taskTitle} | Mode: ${art.mode}${art.perspective ? ` | Perspective: ${art.perspective}` : ""}${art.confidence ? ` | Confidence: ${art.confidence}` : ""}${art.salvagedPartial ? " | PARTIAL SALVAGE" : ""}${art.verdict ? ` | Verification Verdict on ${art.verifiedArtifactId}: ${art.verdict.toUpperCase()}` : ""}`,
       ];
       if (art.certainty) {
         const c = art.certainty;
@@ -70,12 +73,46 @@ function formatWaveHistory(waves: readonly OrchestratorWaveRecord[]): string {
     .join("\n");
 }
 
+function formatConvergenceDashboard(
+  convergence: OrchestratorConvergenceMetrics | null | undefined,
+  checklist: readonly OrchestratorMissionItem[] | undefined,
+  hypotheses: readonly OrchestratorHypothesis[] | undefined,
+): string | null {
+  const parts: string[] = [];
+  if (convergence) {
+    parts.push(
+      `### Live Epistemic Convergence Telemetry`,
+      `- Convergence Score: **${convergence.score}/100** (\`${convergence.status}\`) | Recommendation: \`${convergence.recommendation}\``,
+      `- Verification Coverage: ${Math.round(convergence.verificationCoverage * 100)}% | Agreement: ${Math.round(convergence.agreementScore * 100)}% | Cognitive Diversity: ${Math.round(convergence.diversityScore * 100)}% | Marginal Info Gain: ${Math.round(convergence.marginalGain * 100)}%`,
+      `- Mission Coverage: ${Math.round(convergence.missionCoverage * 100)}% | Unresolved Contradictions: ${convergence.unresolvedContradictions} | Open Uncertainties: ${convergence.openUncertainties}${convergence.certaintyScore !== null ? ` | Calibrated Certainty: ${Math.round(convergence.certaintyScore * 100)}%` : ""}`,
+      `- Assessment: ${convergence.rationale}`,
+    );
+  }
+  if (checklist && checklist.length > 0) {
+    parts.push(``, `### Mission Checklist`);
+    for (const item of checklist) {
+      const ev = item.evidenceArtifactIds && item.evidenceArtifactIds.length > 0 ? ` [${item.evidenceArtifactIds.join(", ")}]` : "";
+      parts.push(`- [${item.status.toUpperCase()}] ${item.id}: ${item.label}${ev}`);
+    }
+  }
+  if (hypotheses && hypotheses.length > 0) {
+    parts.push(``, `### Hypothesis Ledger (Popperian Falsification Tracking)`);
+    for (const h of hypotheses) {
+      const sup = h.supportingArtifacts?.length ? ` +[${h.supportingArtifacts.join(",")}]` : "";
+      const chl = h.challengingArtifacts?.length ? ` -[${h.challengingArtifacts.join(",")}]` : "";
+      parts.push(`- (${h.status.toUpperCase()}) ${h.id}: ${h.statement}${sup}${chl}`);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
 function strategyDirective(
   config: OrchestratorConfig,
   waveNumber: number,
   hasVerified: boolean,
   blueprint: OrchestratorTeamBlueprint,
   blackboard: readonly OrchestratorArtifact[],
+  convergence?: OrchestratorConvergenceMetrics | null,
 ): string {
   const parts: string[] = [];
   const nonVisualExecCount = blueprint.executors.filter(
@@ -83,12 +120,25 @@ function strategyDirective(
   ).length;
   const allowVerify = config.verificationPolicy !== "off" && nonVisualExecCount >= 2;
   switch (config.strategy) {
+    case "emergent-convergence":
+      parts.push(
+        waveNumber === 1
+          ? "Strategy `emergent-convergence`: Wave 1 MUST decompose the mission into an explicit `missionChecklist`, seed initial `hypotheses`, and dispatch executors under orthogonal `perspective` lenses so independent reasoning errors cancel out."
+          : convergence && convergence.unresolvedContradictions > 0
+            ? "Strategy `emergent-convergence`: unresolved contradictions/issues exist on the Blackboard — dispatch `action: \"refine\"` (to fix flaws with critique evidence) or `action: \"debate\"` (to arbitrate conflicting claims) before synthesizing."
+            : !hasVerified && allowVerify
+              ? "Strategy `emergent-convergence`: run an independent adversarial verification wave (`action: \"verify\"`) using a distinct model family to stress-test hypotheses and check completeness before synthesizing."
+              : convergence && convergence.score >= 82 && convergence.unresolvedContradictions === 0
+                ? "Strategy `emergent-convergence`: epistemic convergence threshold reached with zero unresolved contradictions; update `missionChecklist`/`hypotheses` and select `action: \"synthesize\"` unless a critical checklist gap remains."
+                : "Strategy `emergent-convergence`: iteratively deepen weak evidence, close open checklist items or uncertainties (`dispatch`/`refine`), verify new artifacts, and synthesize once convergence stabilizes.",
+      );
+      break;
     case "parallel-consensus":
       parts.push(
         waveNumber === 1
           ? "Strategy `parallel-consensus`: on Wave 1, fan out independent complementary analyses across your diverse executors in parallel so each model brings its own angle without anchoring bias."
           : !hasVerified && allowVerify
-            ? "Strategy `parallel-consensus`: now run a cross-model critique/reconciliation wave (`action: \"verify\"`) to surface disagreements and resolve contradictions before synthesizing."
+            ? "Strategy `parallel-consensus`: now run a cross-model critique/reconciliation wave (`action: \"verify\"` or `action: \"debate\"`) to surface disagreements and resolve contradictions before synthesizing."
             : "Strategy `parallel-consensus`: converge into final synthesis once disagreements are resolved.",
       );
       break;
@@ -108,7 +158,7 @@ function strategyDirective(
       break;
     default:
       parts.push(
-        "Strategy `adaptive`: dynamically choose whether to fan out in parallel, sequence specialist handoffs via `dependsOnArtifacts`, trigger cross-family adversarial verification (`action: \"verify\"`), or converge to `action: \"synthesize\"` as soon as the Blackboard has sufficient verified evidence.",
+        "Strategy `adaptive`: dynamically choose whether to fan out in parallel (`dispatch`), run cross-family adversarial audits (`verify`), close critique loops (`refine`), reconcile conflicting claims (`debate`), or converge to `synthesize` once Blackboard evidence is verified and complete.",
       );
       break;
   }
@@ -160,8 +210,25 @@ export function buildOrchestratorWavePrompt(params: {
   workspaceSnapshot: string | null;
   threadContext: string | null;
   hasVerified: boolean;
+  convergence?: OrchestratorConvergenceMetrics | null;
+  missionChecklist?: readonly OrchestratorMissionItem[];
+  hypotheses?: readonly OrchestratorHypothesis[];
 }): string {
-  const { blueprint, config, objective, waveNumber, maxWaves, waves, blackboard, workspaceSnapshot, threadContext, hasVerified } = params;
+  const {
+    blueprint,
+    config,
+    objective,
+    waveNumber,
+    maxWaves,
+    waves,
+    blackboard,
+    workspaceSnapshot,
+    threadContext,
+    hasVerified,
+    convergence,
+    missionChecklist,
+    hypotheses,
+  } = params;
   const remainingWaves = Math.max(0, maxWaves - waveNumber + 1);
   const validKeys = blueprint.executors.map((e) => `\`${e.agentKey}\` (${e.callsign})`).join(", ");
 
@@ -183,10 +250,12 @@ export function buildOrchestratorWavePrompt(params: {
   const imageGenerators = blueprint.executors.filter((e) => e.profile.visualCapabilities.includes("image-generation"));
   const pureUpscalers = blueprint.executors.filter((e) => isPureVisualUpscaler(e));
   const hasVisualMediaYet = blackboard.some((a) => a.mediaMarkdown.length > 0);
+  const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   sections.push(
     ``,
     `## EXECUTION STATE (WAVE ${waveNumber} OF ${maxWaves} · ${remainingWaves} WAVE(S) REMAINING)`,
-    strategyDirective(config, waveNumber, hasVerified, blueprint, blackboard),
+    strategyDirective(config, waveNumber, hasVerified, blueprint, blackboard, convergence),
+    ...(convergenceBlock ? [``, convergenceBlock] : []),
     ``,
     `### Completed Waves`,
     formatWaveHistory(waves),
@@ -196,28 +265,31 @@ export function buildOrchestratorWavePrompt(params: {
     ``,
     `## YOUR DECISION`,
     isWave1Empty
-      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate 1 to ${config.maxParallel} primary tasks across your executors (${validKeys}) using \`dependsOnArtifacts: []\`. Do NOT select \`"verify"\` or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
+      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate 1 to ${config.maxParallel} primary tasks across your executors (${validKeys}) using \`dependsOnArtifacts: []\` and distinct orthogonal \`perspective\` lenses. Do NOT select \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
       : `Choose the single highest-leverage next step:`,
     ...(isWave1Empty
       ? []
       : [
-          `- \`"dispatch"\`: delegate 1 to ${config.maxParallel} targeted tasks across your executors (${validKeys}).`,
-          `- \`"verify"\`: dispatch 1 to ${config.maxParallel} independent cross-model verification / adversarial critique tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
-          `- \`"synthesize"\`: (only after Blackboard has strong evidence, or if no further delegation adds value) stop delegating and proceed to final emergent synthesis.`,
+          `- \`"dispatch"\`: delegate 1 to ${config.maxParallel} targeted tasks across your executors (${validKeys}) to cover new scope or unresolved checklist items.`,
+          `- \`"verify"\`: dispatch 1 to ${config.maxParallel} independent cross-model verification / adversarial falsification tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
+          `- \`"refine"\`: dispatch 1 to ${config.maxParallel} reflexive repair / deepening tasks feeding prior artifacts + verifier critiques via \`dependsOnArtifacts\` to fix \`issues-found\`/\`contradicted\` verdicts or close evidence gaps.`,
+          `- \`"debate"\`: dispatch 2+ executors referencing conflicting artifact IDs via \`dependsOnArtifacts\` to directly confront opposing evidence and converge on falsifiable arbitration criteria.`,
+          `- \`"synthesize"\`: (only after Blackboard evidence is verified, contradictions are resolved, and further waves have low marginal gain) stop delegating and proceed to Mixture-of-Agents final emergent synthesis.`,
         ]),
     ``,
     `Return ONLY a single valid JSON object with this exact shape:`,
     `\`\`\`json`,
     `{`,
-    `  "thought": "Concise strategic rationale explaining how this wave exploits agent complementarity and synergy.",`,
+    `  "thought": "Concise strategic rationale explaining how this wave exploits agent complementarity, diversity, and epistemic convergence.",`,
     isWave1Empty
       ? `  "action": "dispatch",`
-      : `  "action": "dispatch" | "verify" | "synthesize",`,
+      : `  "action": "dispatch" | "verify" | "refine" | "debate" | "synthesize",`,
     `  "waveGoal": "Short human-readable title for this wave",`,
     `  "dispatches": [`,
     `    {`,
     `      "agentKey": "exec_1",`,
     `      "taskTitle": "Short crisp task title",`,
+    `      "perspective": "Orthogonal analytical lens (e.g. Empirical Inventory, Adversarial Falsifier, Structural Architect)",`,
     `      "instructions": "Exact instructions tailored to this agent's strengths and constraints",`,
     `      "mode": "read-only" | "workspace-write" | "pure-inference" | "visual",`,
     isWave1Empty ? `      "dependsOnArtifacts": [],` : `      "dependsOnArtifacts": ["A1"],`,
@@ -225,13 +297,16 @@ export function buildOrchestratorWavePrompt(params: {
     `      "expectedOutput": "Exact deliverable format expected"`,
     `    }`,
     `  ],`,
+    `  "missionChecklist": [{ "id": "M1", "label": "Concrete requirement", "status": "pending", "evidenceArtifactIds": [] }],`,
+    `  "hypotheses": [{ "id": "H1", "statement": "Falsifiable working hypothesis", "status": "proposed" }],`,
+    `  "convergenceAssessment": "Brief status of evidence completeness and remaining uncertainty",`,
     `  "synthesisGuidance": null`,
     `}`,
     `\`\`\``,
     `Rules:`,
     `- Valid \`agentKey\` values: ${blueprint.executors.map((e) => `"${e.agentKey}"`).join(", ")}.`,
     ...(isWave1Empty
-      ? [`- Because no Blackboard artifacts exist yet, \`action\` MUST be \`"dispatch"\` (never \`"verify"\` or \`"synthesize"\`).`]
+      ? [`- Because no Blackboard artifacts exist yet, \`action\` MUST be \`"dispatch"\` (never \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\`).`]
       : [`- When \`action\` is \`"synthesize"\`, \`dispatches\` must be \`[]\`.`]),
     ...(imageGenerators.length > 0 && pureUpscalers.length > 0 && !hasVisualMediaYet
       ? [
@@ -261,8 +336,24 @@ export function buildExecutorTaskPrompt(params: {
   referencedArtifacts: readonly OrchestratorArtifact[];
   verifyArtifact: OrchestratorArtifact | null;
   isVisual: boolean;
+  waveKind?: "dispatch" | "verify" | "refine" | "debate";
+  perspective?: string | null;
 }): string {
-  const { executor, orchestratorLabel, topologyName, mode, objective, taskTitle, instructions, expectedOutput, referencedArtifacts, verifyArtifact, isVisual } = params;
+  const {
+    executor,
+    orchestratorLabel,
+    topologyName,
+    mode,
+    objective,
+    taskTitle,
+    instructions,
+    expectedOutput,
+    referencedArtifacts,
+    verifyArtifact,
+    isVisual,
+    waveKind,
+    perspective,
+  } = params;
 
   if (isVisual) {
     return instructions;
@@ -276,7 +367,7 @@ export function buildExecutorTaskPrompt(params: {
   const lines: string[] = [
     `# DELEGATED MISSION — ${executor.callsign} (${executor.role})`,
     `You are operating inside an orchestrated multi-model team (${topologyName}) led by ${orchestratorLabel}.`,
-    `Execution Mode: \`${mode}\`${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
+    `Execution Mode: \`${mode}\`${perspective ? ` | Epistemic Lens: **${perspective}**` : ""}${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
     ``,
     `## OVERALL USER OBJECTIVE`,
     truncateBlock(objective, 2000),
@@ -284,6 +375,26 @@ export function buildExecutorTaskPrompt(params: {
     `## YOUR SPECIFIC ASSIGNMENT: ${taskTitle}`,
     instructions,
   ];
+
+  if (waveKind === "refine") {
+    lines.push(
+      ``,
+      `## REFLEXIVE REFINEMENT MANDATE`,
+      `This is a closed-loop **REFINE** wave responding to prior verification critiques or uncovered gaps:`,
+      `1. Address EVERY flaw, contradiction, missing file/image, or uncertainty cited in the referenced Blackboard artifacts.`,
+      `2. Ground your corrections in direct empirical checks${mode !== "pure-inference" ? " (re-inspect files, images, or run tests directly)" : ""} rather than defending prior assumptions.`,
+      `3. Explicitly document what changed from prior artifacts and which issues are now definitively resolved.`,
+    );
+  } else if (waveKind === "debate") {
+    lines.push(
+      ``,
+      `## DIALECTICAL DEBATE & ARBITRATION MANDATE`,
+      `This is a **DEBATE** wave resolving divergent conclusions across the team Blackboard:`,
+      `1. Steelman the strongest opposing claim from the referenced artifacts before evaluating it.`,
+      `2. Identify the exact empirical or logical fault line separating the competing positions.`,
+      `3. Propose a decisive, falsifiable resolution grounded in direct evidence${mode !== "pure-inference" ? " (verify via tools if workspace-checkable)" : ""}, and explicitly state what remains uncertain.`,
+    );
+  }
 
   if (expectedOutput) {
     lines.push(``, `## EXPECTED DELIVERABLE`, expectedOutput);
@@ -346,18 +457,49 @@ export function buildSynthesisPrompt(params: {
   blackboard: readonly OrchestratorArtifact[];
   synthesisGuidance: string | null;
   partialReason: string | null;
+  convergence?: OrchestratorConvergenceMetrics | null;
+  missionChecklist?: readonly OrchestratorMissionItem[];
+  hypotheses?: readonly OrchestratorHypothesis[];
+  artifactWeights?: ReadonlyArray<{ artifactId: string; callsign: string; weight: number; reasons: readonly string[] }>;
 }): string {
-  const { blueprint, objective, waves, blackboard, synthesisGuidance, partialReason } = params;
+  const {
+    blueprint,
+    objective,
+    waves,
+    blackboard,
+    synthesisGuidance,
+    partialReason,
+    convergence,
+    missionChecklist,
+    hypotheses,
+    artifactWeights,
+  } = params;
   const allMedia = [...new Set(blackboard.flatMap((a) => a.mediaMarkdown))];
   const allFiles = [...new Set(blackboard.flatMap((a) => a.filesModified))];
 
   const sections: string[] = [
-    `# FINAL EMERGENT SYNTHESIS — ORCHESTRATOR LEAD (${blueprint.orchestrator.displayLabel})`,
-    `Topology: **${blueprint.topologyName}** | Ensemble: ${blueprint.executors.map((e) => `${e.callsign} (${e.displayLabel})`).join(", ")}`,
+    `# FINAL EMERGENT META-SYNTHESIS (MIXTURE-OF-AGENTS) — ORCHESTRATOR LEAD (${blueprint.orchestrator.displayLabel})`,
+    `Topology: **${blueprint.topologyName}** | Ensemble: ${blueprint.executors.map((e) => `${e.callsign} (${e.displayLabel})`).join(", ")} | Completed Waves: ${waves.length}`,
     ``,
     `## ORIGINAL USER OBJECTIVE`,
     objective,
   ];
+
+  const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
+  if (convergenceBlock) {
+    sections.push(``, convergenceBlock);
+  }
+
+  if (artifactWeights && artifactWeights.length > 0) {
+    sections.push(
+      ``,
+      `### Certainty-Weighted Epistemic Evidence Ranking`,
+      ...artifactWeights.map(
+        (w) =>
+          `- **${w.artifactId}** (${w.callsign}): weight=\`${w.weight.toFixed(2)}\`${w.reasons.length > 0 ? ` [${w.reasons.join(", ")}]` : ""}`,
+      ),
+    );
+  }
 
   if (partialReason) {
     sections.push(
@@ -394,12 +536,12 @@ export function buildSynthesisPrompt(params: {
 
   sections.push(
     ``,
-    `## SYNTHESIS DIRECTIVE`,
+    `## MIXTURE-OF-AGENTS EMERGENT SYNTHESIS DIRECTIVE`,
     `Produce a single, extraordinary, cohesive final answer for the user that achieves true **emergent intelligence** beyond what any single agent wrote:`,
-    `1. **Integrate, Don't Concatenate**: Synthesize the strongest verified insights across agents into a clear, decisive, directly usable solution.`,
-    `2. **Resolve Disagreements Explicitly**: Where agents diverged or a cross-family verifier caught an issue, explain how the conflict was resolved and ground conclusions in the strongest evidence.`,
-    `3. **Preserve Concrete Proof**: Cite exact file paths, test results, biological/domain findings, or visual media verbatim — never fabricate anything not supported by the Blackboard.`,
-    `4. **Close with a Concise Synergy Summary**: End with a brief 2–4 bullet \`### Ensemble Synergy Summary\` noting what each contributing model uniquely unlocked.`,
+    `1. **Integrate & Elevate, Never Concatenate**: Synthesize the strongest empirically grounded insights across waves and perspectives into a decisive, directly usable solution.`,
+    `2. **Certainty-Weighted Contradiction Resolution**: Where models diverged, verifiers reported \`issues-found\`/\`contradicted\`, or token certainty flagged uncertainty, weight claims by empirical tool proof and cross-family verification and state explicitly how conflicts were resolved.`,
+    `3. **Preserve Concrete Proof & Honest Boundaries**: Cite exact file paths, inspected images/data, test results, or visual media verbatim — and transparently flag any salvaged partial results or unresolved uncertainties rather than papering over gaps.`,
+    `4. **Close with a Concise Synergy Summary**: End with a brief 2–4 bullet \`### Ensemble Synergy Summary\` noting what each contributing model and wave uniquely unlocked (including verification/refinement gains).`,
     `Do NOT invoke any tools during this synthesis turn; write the final Markdown answer directly.`,
   );
 

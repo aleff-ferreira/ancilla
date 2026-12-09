@@ -63,6 +63,8 @@ export const ORCHESTRATOR_PHASE_LABEL: Readonly<Record<OrchestratorRunPhase, str
   planning: "Lead planning next wave",
   executing: "Executors running wave",
   verifying: "Cross-model verification",
+  refining: "Reflexive refinement & repair",
+  debating: "Dialectical multi-agent debate",
   synthesizing: "Lead synthesizing emergent answer",
   done: "Complete",
 };
@@ -78,6 +80,12 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     label: "Adaptive DAG",
     short: "Adaptive",
     description: "Lead dynamically chooses parallel waves, specialist handoffs, verification, and convergence.",
+  },
+  {
+    value: "emergent-convergence",
+    label: "Emergent Convergence",
+    short: "Emergent",
+    description: "Iterative Decompose -> Verify -> Debate -> Refine loop with live epistemic convergence tracking until contradictions reach zero.",
   },
   {
     value: "parallel-consensus",
@@ -296,8 +304,10 @@ const PHASE_ORDER: Readonly<Record<OrchestratorRunPhase, number>> = {
   planning: 1,
   executing: 2,
   verifying: 3,
-  synthesizing: 4,
-  done: 5,
+  refining: 4,
+  debating: 4,
+  synthesizing: 5,
+  done: 6,
 };
 
 function dispatchProgressScore(run: OrchestratorRunView): number {
@@ -417,7 +427,10 @@ export function loadPersistedOrchestratorDraft(): OrchestratorDraftState {
             }))
         : [],
       strategy:
-        parsed.strategy === "parallel-consensus" || parsed.strategy === "pipeline-verify" || parsed.strategy === "fast-delegate"
+        parsed.strategy === "emergent-convergence" ||
+        parsed.strategy === "parallel-consensus" ||
+        parsed.strategy === "pipeline-verify" ||
+        parsed.strategy === "fast-delegate"
           ? parsed.strategy
           : base.strategy,
       verificationPolicy:
@@ -430,7 +443,7 @@ export function loadPersistedOrchestratorDraft(): OrchestratorDraftState {
           : base.workspaceAccess,
       maxWaves:
         typeof parsed.maxWaves === "number" && Number.isFinite(parsed.maxWaves)
-          ? Math.max(1, Math.min(6, Math.trunc(parsed.maxWaves)))
+          ? Math.max(1, Math.min(12, Math.trunc(parsed.maxWaves)))
           : base.maxWaves,
       maxParallel:
         typeof parsed.maxParallel === "number" && Number.isFinite(parsed.maxParallel)

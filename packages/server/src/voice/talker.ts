@@ -139,6 +139,18 @@ export class TalkerTurn {
       if (match.kind === "many") return this.read(host, "list_tasks", { filter: "active" }, context);
       return NOTHING;
     }
+    if (route.kind === "run_many") {
+      const rounds: ChatMessage[] = [];
+      const ran: string[] = [];
+      for (const spec of route.calls) {
+        const done = await this.run(host, spec.tool, spec.args, context);
+        if (done) {
+          rounds.push(...done.rounds);
+          ran.push(done.line);
+        }
+      }
+      return rounds.length > 0 ? { ...NOTHING, rounds, ran } : NOTHING;
+    }
     return this.read(host, route.tool, route.args, context);
   }
 

@@ -2300,6 +2300,14 @@ export class AncillaStore {
     return rows.map((r) => this.toOrchestratorRun(r));
   }
 
+  listRecentOrchestratorRuns(limit = 20): OrchestratorRunRecord[] {
+    const cap = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_runs ORDER BY created_at DESC LIMIT ?`)
+      .all(cap) as Row[];
+    return rows.map((r) => this.toOrchestratorRun(r));
+  }
+
   updateOrchestratorRun(
     id: string,
     patch: {
