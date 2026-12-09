@@ -579,7 +579,7 @@ function TreeFile(props: { sessionId: string; cwd: string; entry: FileEntry; dep
   );
 }
 
-function FileView(props: {
+export function FileView(props: {
   sessionId: string;
   cwd: string;
   path: string;
@@ -589,6 +589,7 @@ function FileView(props: {
   const fileHashKey = fileKey(props.cwd, props.path);
   const fileRevision = useApp((st) => st.fileVersions[fileHashKey] ?? 0);
   const unsavedDraft = useApp((st) => st.fileDrafts[fileHashKey] ?? null);
+  const hasConflict = useApp((st) => Boolean(st.fileConflicts?.[fileHashKey]));
   const saveOperationPending = useApp((st) => Boolean(st.busy[`save:${fileHashKey}`]));
 
   const [documentContent, setDocumentContent] = useState<FileContent | null>(null);
@@ -622,6 +623,18 @@ function FileView(props: {
 
   const triggerFileSave = () => {
     void ctrl.saveFile(props.cwd, props.path);
+  };
+
+  const triggerFileReload = () => {
+    if (
+      unsavedDraft !== null &&
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function" &&
+      !window.confirm(`Discard your unsaved changes to ${basenameOf(props.path)} and reload from disk?`)
+    ) {
+      return;
+    }
+    ctrl.reloadFile(props.cwd, props.path);
   };
 
   const navLinksContext = useMemo<FileLinks>(() => {
@@ -671,6 +684,15 @@ function FileView(props: {
           </Button>
         ) : null}
 
+        <Tip label="Reload from disk">
+          <IconButton
+            size="sm"
+            label="Reload file"
+            onClick={triggerFileReload}
+            children={<ArrowsClockwiseIcon size={13} />}
+          />
+        </Tip>
+
         {isEditableMd ? (
           <ViewToggleControls isSource={showRawSource} onToggle={setShowRawSource} />
         ) : null}
@@ -686,6 +708,22 @@ function FileView(props: {
           </Tip>
         ) : null}
       </header>
+
+      {hasConflict ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-warn-line/50 bg-warn-soft/50 px-3 py-1.5 text-xs text-fg">
+          <span className="min-w-0 flex-1 text-pretty text-warn-text">
+            This file changed on disk since you opened it.
+          </span>
+          <Button size="sm" variant="secondary" className="h-6 px-2 text-xs" onClick={triggerFileReload}>
+            Reload from disk
+          </Button>
+          {unsavedDraft ? (
+            <Button size="sm" variant="danger" className="h-6 px-2 text-xs" loading={saveOperationPending} onClick={() => void ctrl.saveFile(props.cwd, props.path, true)}>
+              Overwrite
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       <section className="min-h-0 flex-1 overflow-auto document-scroll-area">
         {fetchFailure ? (

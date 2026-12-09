@@ -8,6 +8,13 @@ import {
 } from "./providers/types.js";
 import { DEFAULT_RESEARCH_SETTINGS, resolveResearchConfig, type ResearchConfig, type ResearchSettings } from "./research/config.js";
 import type { ResearchEvent, ResearchRunState, ResearchStatus, WorkerStatus } from "./research/types.js";
+import type {
+  OrchestratorConfig,
+  OrchestratorRunRecord,
+  OrchestratorRunStatus,
+  OrchestratorRunView,
+  OrchestratorTeamBlueprint,
+} from "./orchestrator/types.js";
 
 export type ApiProviderKind = "openai" | "anthropic" | "google";
 
@@ -317,6 +324,21 @@ CREATE TABLE IF NOT EXISTS deleted_sessions (
   session_id TEXT PRIMARY KEY,
   deleted_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS orchestrator_runs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id),
+  command_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  config TEXT NOT NULL,
+  blueprint TEXT NOT NULL,
+  state TEXT NOT NULL,
+  synthesis TEXT,
+  failure TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  ended_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_shell_runs_session ON shell_runs(session_id, at);
 CREATE INDEX IF NOT EXISTS idx_usage_at ON usage(at);
@@ -326,6 +348,7 @@ CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id, turn_id);
 CREATE INDEX IF NOT EXISTS idx_research_runs_session ON research_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_research_events_run ON research_events(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_orchestrator_runs_session ON orchestrator_runs(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider ON provider_accounts(provider_id);
 CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id, seq);
 `;
@@ -1974,6 +1997,7 @@ export class AncillaStore {
       this.db.prepare(`DELETE FROM research_events WHERE run_id IN (SELECT id FROM research_runs WHERE session_id = ?)`).run(sessionId);
       this.db.prepare(`DELETE FROM research_workers WHERE run_id IN (SELECT id FROM research_runs WHERE session_id = ?)`).run(sessionId);
       this.db.prepare(`DELETE FROM research_runs WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM orchestrator_runs WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM turns WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM attachments WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM shell_runs WHERE session_id = ?`).run(sessionId);
@@ -2219,6 +2243,136 @@ export class AncillaStore {
       createdAt: String(row["created_at"]),
       lastUsedAt:
         row["last_used_at"] === null || row["last_used_at"] === undefined ? null : String(row["last_used_at"]),
+    };
+  }
+
+  createOrchestratorRun(input: {
+    id: string;
+    sessionId: string;
+    commandId: string;
+    prompt: string;
+    config: OrchestratorConfig;
+    blueprint: OrchestratorTeamBlueprint;
+    state: OrchestratorRunView;
+    createdAt?: string;
+  }): OrchestratorRunRecord {
+    const createdAt = input.createdAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO orchestrator_runs
+          (id, session_id, command_id, status, prompt, config, blueprint, state, synthesis, failure, created_at, started_at, ended_at)
+         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL)`,
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.commandId,
+        input.prompt,
+        JSON.stringify(input.config),
+        JSON.stringify(input.blueprint),
+        JSON.stringify(input.state),
+        createdAt,
+      );
+    return this.getOrchestratorRun(input.id)!;
+  }
+
+  getOrchestratorRun(id: string): OrchestratorRunRecord | null {
+    const row = this.db.prepare(`SELECT * FROM orchestrator_runs WHERE id = ?`).get(id) as Row | undefined;
+    return row ? this.toOrchestratorRun(row) : null;
+  }
+
+  getOrchestratorRunByCommand(commandId: string): OrchestratorRunRecord | null {
+    const row = this.db.prepare(`SELECT * FROM orchestrator_runs WHERE command_id = ?`).get(commandId) as Row | undefined;
+    return row ? this.toOrchestratorRun(row) : null;
+  }
+
+  listOrchestratorRuns(sessionId: string): OrchestratorRunRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_runs WHERE session_id = ? ORDER BY created_at ASC, id ASC`)
+      .all(sessionId) as Row[];
+    return rows.map((r) => this.toOrchestratorRun(r));
+  }
+
+  listRunningOrchestratorRuns(): OrchestratorRunRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_runs WHERE status IN ('queued', 'running') ORDER BY created_at ASC`)
+      .all() as Row[];
+    return rows.map((r) => this.toOrchestratorRun(r));
+  }
+
+  updateOrchestratorRun(
+    id: string,
+    patch: {
+      status?: OrchestratorRunStatus;
+      state?: OrchestratorRunView;
+      synthesis?: string | null;
+      failure?: string | null;
+      startedAt?: string | null;
+      endedAt?: string | null;
+    },
+  ): OrchestratorRunRecord | null {
+    const cols: string[] = [];
+    const params: Array<string | null> = [];
+    if (patch.status !== undefined) {
+      cols.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.state !== undefined) {
+      cols.push("state = ?");
+      params.push(JSON.stringify(patch.state));
+    }
+    if (patch.synthesis !== undefined) {
+      cols.push("synthesis = ?");
+      params.push(patch.synthesis);
+    }
+    if (patch.failure !== undefined) {
+      cols.push("failure = ?");
+      params.push(patch.failure);
+    }
+    if (patch.startedAt !== undefined) {
+      cols.push("started_at = ?");
+      params.push(patch.startedAt);
+    }
+    if (patch.endedAt !== undefined) {
+      cols.push("ended_at = ?");
+      params.push(patch.endedAt);
+    }
+    if (cols.length > 0) {
+      this.db.prepare(`UPDATE orchestrator_runs SET ${cols.join(", ")} WHERE id = ?`).run(...params, id);
+    }
+    return this.getOrchestratorRun(id);
+  }
+
+  private toOrchestratorRun(row: Row): OrchestratorRunRecord {
+    const config = JSON.parse(String(row["config"])) as OrchestratorConfig;
+    const blueprint = JSON.parse(String(row["blueprint"])) as OrchestratorTeamBlueprint;
+    const state = JSON.parse(String(row["state"])) as OrchestratorRunView;
+    const status = String(row["status"]) as OrchestratorRunStatus;
+    const synthesis = row["synthesis"] === null || row["synthesis"] === undefined ? null : String(row["synthesis"]);
+    const failure = row["failure"] === null || row["failure"] === undefined ? null : String(row["failure"]);
+    const startedAt = row["started_at"] === null || row["started_at"] === undefined ? null : String(row["started_at"]);
+    const endedAt = row["ended_at"] === null || row["ended_at"] === undefined ? null : String(row["ended_at"]);
+    return {
+      id: String(row["id"]),
+      sessionId: String(row["session_id"]),
+      commandId: String(row["command_id"]),
+      status,
+      prompt: String(row["prompt"]),
+      config,
+      blueprint,
+      state: {
+        ...state,
+        status,
+        synthesis: synthesis ?? state.synthesis ?? null,
+        failure: failure ?? state.failure ?? null,
+        startedAt: startedAt ?? state.startedAt ?? null,
+        endedAt: endedAt ?? state.endedAt ?? null,
+      },
+      synthesis,
+      failure,
+      createdAt: String(row["created_at"]),
+      startedAt,
+      endedAt,
     };
   }
 

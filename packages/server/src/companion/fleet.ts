@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import { promisify } from "node:util";
+import { isReasoningEffort, type ReasoningEffort } from "@ancilla/daemon";
 import { findTailscaleBinary, matchesLocalServeTarget, parseTailscaleServeStatus, tailscaleUrlForPort } from "./tunnel.js";
 
 const execFileAsync = promisify(execFile);
@@ -63,13 +64,28 @@ export interface FleetHardwareSummary {
   gpus: FleetGpuInfo[];
 }
 
-export type FleetModelServerKind = "ancilla-mesh" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai";
+export type FleetModelServerKind =
+  | "ancilla-local"
+  | "ancilla-mesh"
+  | "unsloth"
+  | "media"
+  | "ollama"
+  | "lmstudio"
+  | "vllm"
+  | "openai";
 
 export interface FleetModelDetails {
   displayName?: string;
   description?: string;
   contextLength?: number;
   aliasFor?: string;
+  capabilities?: string[];
+  ready?: boolean;
+  supportedReasoningEfforts?: ReasoningEffort[];
+  defaultReasoningEffort?: ReasoningEffort | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  modelFamily?: string;
 }
 
 export interface FleetModelServer {
@@ -292,8 +308,120 @@ export function extractModelIdsFromOpenAiPayload(rawBody: string): string[] {
   return ids;
 }
 
+interface KnownLocalModelProfile {
+  contextLength: number;
+  supportsTools: boolean;
+  isConversational: boolean;
+  supportedReasoningEfforts: ReasoningEffort[];
+  defaultReasoningEffort: ReasoningEffort | null;
+  modelFamily: string;
+}
+
+function normalizeModelProfileKey(rawId: string): string {
+  const trimmed = rawId.trim().toLowerCase();
+  if (!trimmed || /^[a-z]:[\\/]/.test(trimmed)) return trimmed;
+  const colonIdx = trimmed.indexOf(":");
+  return colonIdx > 0 ? trimmed.slice(0, colonIdx).trim() : trimmed;
+}
+
+function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
+  switch (key) {
+    case "cellgemma":
+    case "google/cellgemma-e4b":
+      return {
+        contextLength: 16384,
+        supportsTools: false,
+        isConversational: false,
+        supportedReasoningEfforts: [],
+        defaultReasoningEffort: null,
+        modelFamily: "cellgemma",
+      };
+    case "qwen4-uncensored":
+    case "atomicchat/qwen4-35b-a3b-uncensored-gguf":
+      return {
+        contextLength: 65536,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["low", "high", "xhigh"],
+        defaultReasoningEffort: null,
+        modelFamily: "qwen",
+      };
+    case "qwen4-long":
+      return {
+        contextLength: 131072,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+        defaultReasoningEffort: null,
+        modelFamily: "qwen",
+      };
+    case "qwen4":
+    case "unsloth/qwen4-35b-a3b-gguf":
+      return {
+        contextLength: 65536,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+        defaultReasoningEffort: null,
+        modelFamily: "qwen",
+      };
+    case "medgemma":
+    case "unsloth/medgemma-2-26b-a4b-it-gguf":
+      return {
+        contextLength: 262144,
+        supportsTools: true,
+        isConversational: true,
+        supportedReasoningEfforts: ["none", "low", "medium", "high"],
+        defaultReasoningEffort: null,
+        modelFamily: "gemma4",
+      };
+    default:
+      return null;
+  }
+}
+
+function inferKnownLocalModelProfile(rawId: string, aliasFor?: string): KnownLocalModelProfile | null {
+  const direct = matchKnownLocalProfileKey(normalizeModelProfileKey(rawId));
+  if (direct) return direct;
+  if (aliasFor) {
+    return matchKnownLocalProfileKey(normalizeModelProfileKey(aliasFor));
+  }
+  return null;
+}
+
+function parseReasoningEffortsField(rec: Record<string, unknown>): ReasoningEffort[] | undefined {
+  const raw =
+    rec["supported_reasoning_efforts"] ??
+    rec["supportedReasoningEfforts"] ??
+    rec["reasoning_effort_variants"] ??
+    rec["variants"];
+  if (!Array.isArray(raw)) return undefined;
+  const out: ReasoningEffort[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase();
+    if (isReasoningEffort(normalized) && !out.includes(normalized)) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function parseDefaultReasoningEffortField(rec: Record<string, unknown>): ReasoningEffort | null | undefined {
+  const hasSnake = Object.prototype.hasOwnProperty.call(rec, "default_reasoning_effort");
+  const hasCamel = Object.prototype.hasOwnProperty.call(rec, "defaultReasoningEffort");
+  if (!hasSnake && !hasCamel) return undefined;
+  const raw = hasSnake ? rec["default_reasoning_effort"] : rec["defaultReasoningEffort"];
+  if (raw === null) return null;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (isReasoningEffort(normalized)) return normalized;
+  }
+  return undefined;
+}
+
 /**
- * Extracts per-model display names, context lengths, and alias relationships from an
+ * Extracts per-model display names, context lengths, capability metadata, and alias relationships from an
  * OpenAI-compatible `/v1/models` payload (such as Unsloth Studio) and prioritizes friendly aliases.
  */
 export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
@@ -332,20 +460,64 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
         : null;
     const contextLength =
       positiveInt(rec["context_length"]) ??
+      positiveInt(rec["contextWindowTokens"]) ??
+      positiveInt(rec["context_window_tokens"]) ??
       positiveInt(rec["max_model_len"]) ??
       positiveInt(rec["context_window"]) ??
       positiveInt(rec["n_ctx"]) ??
       positiveInt(loadSettings?.["max_seq_length"]);
+    const rawDescription =
+      typeof rec["description"] === "string" && rec["description"].trim() ? rec["description"].trim() : undefined;
+    const rawCapabilities = Array.isArray(rec["capabilities"])
+      ? rec["capabilities"]
+          .filter((cap): cap is string => typeof cap === "string" && cap.trim().length > 0)
+          .map((cap) => cap.trim())
+      : [];
+    const ready = typeof rec["ready"] === "boolean" ? rec["ready"] : undefined;
+    const supportedReasoningEfforts = parseReasoningEffortsField(rec);
+    const defaultReasoningEffort = parseDefaultReasoningEffortField(rec);
+    const supportsTools =
+      typeof rec["supports_tools"] === "boolean"
+        ? rec["supports_tools"]
+        : typeof rec["supportsTools"] === "boolean"
+          ? rec["supportsTools"]
+          : undefined;
+    const isConversational =
+      typeof rec["is_conversational"] === "boolean"
+        ? rec["is_conversational"]
+        : typeof rec["isConversational"] === "boolean"
+          ? rec["isConversational"]
+          : undefined;
+    const modelFamily =
+      typeof rec["model_family"] === "string" && rec["model_family"].trim()
+        ? rec["model_family"].trim()
+        : typeof rec["modelFamily"] === "string" && rec["modelFamily"].trim()
+          ? rec["modelFamily"].trim()
+          : undefined;
+
     const descriptionParts: string[] = [];
     if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
     else if (quant) descriptionParts.push(quant);
     if (contextLength) descriptionParts.push(`${Math.round(contextLength / 1024)}K ctx`);
+    if (descriptionParts.length === 0 && rawDescription) {
+      descriptionParts.push(rawDescription);
+    }
+    if (descriptionParts.length === 0 && rawCapabilities.length > 0) {
+      descriptionParts.push(rawCapabilities.join(", "));
+    }
 
     const details: FleetModelDetails = {};
     if (displayName) details.displayName = displayName;
     if (descriptionParts.length > 0) details.description = descriptionParts.join(" · ");
     if (contextLength !== undefined) details.contextLength = contextLength;
     if (aliasFor) details.aliasFor = aliasFor;
+    if (rawCapabilities.length > 0) details.capabilities = rawCapabilities;
+    if (ready !== undefined) details.ready = ready;
+    if (supportedReasoningEfforts !== undefined) details.supportedReasoningEfforts = supportedReasoningEfforts;
+    if (defaultReasoningEffort !== undefined) details.defaultReasoningEffort = defaultReasoningEffort;
+    if (supportsTools !== undefined) details.supportsTools = supportsTools;
+    if (isConversational !== undefined) details.isConversational = isConversational;
+    if (modelFamily !== undefined) details.modelFamily = modelFamily;
     if (Object.keys(details).length > 0) {
       modelDetails[rawId] = details;
     }
@@ -362,48 +534,132 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     return colonIdx > 0 ? target.slice(0, colonIdx).trim() : target;
   };
 
-  // Pass 2a: an alias without explicit contextLength inherits from its canonical model.
+  const mergeMissingFields = (
+    target: FleetModelDetails,
+    source: FleetModelDetails,
+    descriptionParts: string[],
+    opts: { includeContext?: boolean } = {},
+  ): boolean => {
+    let changed = false;
+    if (opts.includeContext && target.contextLength === undefined && source.contextLength !== undefined) {
+      target.contextLength = source.contextLength;
+      descriptionParts.push(`${Math.round(source.contextLength / 1024)}K ctx`);
+      target.description = descriptionParts.join(" · ");
+      changed = true;
+    }
+    if (target.supportedReasoningEfforts === undefined && source.supportedReasoningEfforts !== undefined) {
+      target.supportedReasoningEfforts = [...source.supportedReasoningEfforts];
+      changed = true;
+    }
+    if (target.defaultReasoningEffort === undefined && source.defaultReasoningEffort !== undefined) {
+      target.defaultReasoningEffort = source.defaultReasoningEffort;
+      changed = true;
+    }
+    if (target.supportsTools === undefined && source.supportsTools !== undefined) {
+      target.supportsTools = source.supportsTools;
+      changed = true;
+    }
+    if (target.isConversational === undefined && source.isConversational !== undefined) {
+      target.isConversational = source.isConversational;
+      changed = true;
+    }
+    if (target.modelFamily === undefined && source.modelFamily !== undefined) {
+      target.modelFamily = source.modelFamily;
+      changed = true;
+    }
+    return changed;
+  };
+
+  // Pass 2a: an alias without explicit metadata inherits omitted fields from its canonical model.
   for (const entry of metaList) {
     if (!entry.aliasFor) continue;
-    const details = modelDetails[entry.rawId];
-    if (details?.contextLength !== undefined) continue;
     const targetId = resolveCanonicalTarget(entry.aliasFor);
-    const inherited = modelDetails[targetId]?.contextLength ?? modelDetails[entry.aliasFor]?.contextLength;
-    if (inherited !== undefined) {
-      const next = details ? { ...details } : { aliasFor: entry.aliasFor };
-      next.contextLength = inherited;
-      entry.descriptionParts.push(`${Math.round(inherited / 1024)}K ctx`);
-      next.description = entry.descriptionParts.join(" · ");
+    const canonicalDetails = modelDetails[targetId] ?? modelDetails[entry.aliasFor];
+    if (!canonicalDetails) continue;
+    const existing = modelDetails[entry.rawId];
+    const next: FleetModelDetails = existing ? { ...existing } : { aliasFor: entry.aliasFor };
+    if (mergeMissingFields(next, canonicalDetails, entry.descriptionParts, { includeContext: true })) {
       modelDetails[entry.rawId] = next;
     }
   }
 
-  // Pass 2b: unloaded canonical models without contextLength inherit from pointing aliases
-  // (preferring standard aliases over `-long` variants, then conservative minimum).
-  const aliasesByTarget = new Map<string, Array<{ id: string; contextLength: number }>>();
+  // Pass 2b: unloaded canonical models without explicit metadata inherit from pointing aliases
+  // (preferring standard aliases over `-long` variants, then conservative minimum for contextLength).
+  const aliasesByTarget = new Map<string, Array<{ id: string; details: FleetModelDetails }>>();
   for (const entry of metaList) {
     if (!entry.aliasFor) continue;
-    const ctx = modelDetails[entry.rawId]?.contextLength;
-    if (ctx === undefined) continue;
+    const details = modelDetails[entry.rawId];
+    if (!details) continue;
     const targetId = resolveCanonicalTarget(entry.aliasFor);
     const list = aliasesByTarget.get(targetId) ?? [];
-    list.push({ id: entry.rawId, contextLength: ctx });
+    list.push({ id: entry.rawId, details });
     aliasesByTarget.set(targetId, list);
   }
   for (const entry of metaList) {
     if (entry.aliasFor) continue;
-    const existing = modelDetails[entry.rawId];
-    if (existing?.contextLength !== undefined) continue;
     const candidates = aliasesByTarget.get(entry.rawId);
     if (!candidates || candidates.length === 0) continue;
+    const existing = modelDetails[entry.rawId];
+    const next: FleetModelDetails = existing ? { ...existing } : {};
+    let changed = false;
+
     const nonLong = candidates.filter((c) => !/-long$/i.test(c.id));
     const pool = nonLong.length > 0 ? nonLong : candidates;
-    const minCtx = Math.min(...pool.map((c) => c.contextLength));
+    if (next.contextLength === undefined) {
+      const ctxPool = pool.map((c) => c.details.contextLength).filter((n): n is number => n !== undefined);
+      if (ctxPool.length > 0) {
+        const minCtx = Math.min(...ctxPool);
+        next.contextLength = minCtx;
+        entry.descriptionParts.push(`${Math.round(minCtx / 1024)}K ctx`);
+        next.description = entry.descriptionParts.join(" · ");
+        changed = true;
+      }
+    }
+    const primarySource = pool[0]?.details;
+    if (primarySource && mergeMissingFields(next, primarySource, entry.descriptionParts, { includeContext: false })) {
+      changed = true;
+    }
+    if (changed) {
+      modelDetails[entry.rawId] = next;
+    }
+  }
+
+  // Pass 3: fill known local model profiles only where fields remain undefined after explicit parsing and inheritance.
+  for (const entry of metaList) {
+    const profile = inferKnownLocalModelProfile(entry.rawId, entry.aliasFor);
+    if (!profile) continue;
+    const existing = modelDetails[entry.rawId];
     const next: FleetModelDetails = existing ? { ...existing } : {};
-    next.contextLength = minCtx;
-    entry.descriptionParts.push(`${Math.round(minCtx / 1024)}K ctx`);
-    next.description = entry.descriptionParts.join(" · ");
-    modelDetails[entry.rawId] = next;
+    let changed = false;
+    if (next.contextLength === undefined) {
+      next.contextLength = profile.contextLength;
+      entry.descriptionParts.push(`${Math.round(profile.contextLength / 1024)}K ctx`);
+      next.description = entry.descriptionParts.join(" · ");
+      changed = true;
+    }
+    if (next.supportsTools === undefined) {
+      next.supportsTools = profile.supportsTools;
+      changed = true;
+    }
+    if (next.isConversational === undefined) {
+      next.isConversational = profile.isConversational;
+      changed = true;
+    }
+    if (next.supportedReasoningEfforts === undefined) {
+      next.supportedReasoningEfforts = [...profile.supportedReasoningEfforts];
+      changed = true;
+    }
+    if (next.defaultReasoningEffort === undefined) {
+      next.defaultReasoningEffort = profile.defaultReasoningEffort;
+      changed = true;
+    }
+    if (next.modelFamily === undefined) {
+      next.modelFamily = profile.modelFamily;
+      changed = true;
+    }
+    if (changed) {
+      modelDetails[entry.rawId] = next;
+    }
   }
 
   return {
@@ -506,6 +762,7 @@ export async function discoverLocalModelServers(opts: {
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
+  localRuntimeServer?: FleetModelServer | null;
 } = {}): Promise<FleetModelServer[]> {
   const probe = opts.probe ?? defaultHttpProbe;
   const timeoutMs = Math.min(opts.timeoutMs ?? 600, 1200);
@@ -513,6 +770,15 @@ export async function discoverLocalModelServers(opts: {
 
   const checks = await Promise.all([
     probeUnslothEndpoint("http://127.0.0.1:8888", probe, timeoutMs, undefined, keys.unsloth),
+    probeOpenAiCompatibleEndpoint({
+      id: "media:8890",
+      kind: "media",
+      label: "Visual Models",
+      baseUrl: "http://127.0.0.1:8890/v1",
+      apiKey: keys.media,
+      probe,
+      timeoutMs,
+    }),
     probeOpenAiCompatibleEndpoint({
       id: "ollama:11434",
       kind: "ollama",
@@ -543,7 +809,11 @@ export async function discoverLocalModelServers(opts: {
     }),
   ]);
 
-  return checks.filter((server): server is FleetModelServer => server !== null);
+  const discovered = checks.filter((server): server is FleetModelServer => server !== null);
+  if (opts.localRuntimeServer && opts.localRuntimeServer.reachable && opts.localRuntimeServer.models.length > 0) {
+    return [opts.localRuntimeServer, ...discovered];
+  }
+  return discovered;
 }
 
 interface RawTailscaleNode {
@@ -765,6 +1035,7 @@ export async function discoverTailnetFleet(opts: {
   timeoutMs?: number;
   remoteTimeoutMs?: number;
   preloadedServers?: FleetModelServer[];
+  localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetSnapshot> {
   const exec = opts.exec ?? defaultExec;
@@ -777,7 +1048,12 @@ export async function discoverTailnetFleet(opts: {
     collectLocalHardware(exec),
     opts.preloadedServers
       ? Promise.resolve(opts.preloadedServers)
-      : discoverLocalModelServers({ probe, timeoutMs, backendApiKeys: opts.backendApiKeys }),
+      : discoverLocalModelServers({
+          probe,
+          timeoutMs,
+          backendApiKeys: opts.backendApiKeys,
+          localRuntimeServer: opts.localRuntimeServer,
+        }),
     bin
       ? exec(bin, ["status", "--json"], { timeout: 3000, windowsHide: true }).catch(() => null)
       : Promise.resolve(null),
@@ -943,12 +1219,14 @@ export async function discoverProvidersSnapshot(opts: {
   exec?: FleetExecFn;
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
+  localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<LocalProviderDiscoverySnapshot> {
   const localServers = await discoverLocalModelServers({
     probe: opts.probe,
     timeoutMs: opts.timeoutMs,
     backendApiKeys: opts.backendApiKeys,
+    localRuntimeServer: opts.localRuntimeServer,
   });
   const fleet = await discoverTailnetFleet({ ...opts, preloadedServers: localServers });
   const tailnetMachines = fleet.machines.filter((m) => !m.isSelf && m.online && m.modelServers.length > 0);

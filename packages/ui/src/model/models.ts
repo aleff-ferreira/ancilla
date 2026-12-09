@@ -147,12 +147,41 @@ function widerEfforts(first: ModelOption["efforts"], second: ModelOption["effort
 function fillRow(winner: ModelOption, other: ModelOption): ModelOption {
   const efforts = widerEfforts(winner.efforts, other.efforts);
   const contextLimit = winner.contextLimit ?? other.contextLimit;
+  const contextWindowTokens = winner.contextWindowTokens ?? other.contextWindowTokens;
   const outputLimit = winner.outputLimit ?? other.outputLimit;
   const cost = winner.cost ?? other.cost;
-  if (efforts === winner.efforts && contextLimit === winner.contextLimit && outputLimit === winner.outputLimit && cost === winner.cost) {
+  const supportsTools = winner.supportsTools ?? other.supportsTools;
+  const isConversational = winner.isConversational ?? other.isConversational;
+  const modelFamily = winner.modelFamily ?? other.modelFamily;
+  const defaultReasoningEffort = winner.defaultReasoningEffort ?? other.defaultReasoningEffort;
+  const supportsReasoning = winner.supportsReasoning ?? other.supportsReasoning;
+  if (
+    efforts === winner.efforts &&
+    contextLimit === winner.contextLimit &&
+    contextWindowTokens === winner.contextWindowTokens &&
+    outputLimit === winner.outputLimit &&
+    cost === winner.cost &&
+    supportsTools === winner.supportsTools &&
+    isConversational === winner.isConversational &&
+    modelFamily === winner.modelFamily &&
+    defaultReasoningEffort === winner.defaultReasoningEffort &&
+    supportsReasoning === winner.supportsReasoning
+  ) {
     return winner;
   }
-  return { ...winner, contextLimit, outputLimit, cost, ...(efforts === undefined ? {} : { efforts }) };
+  return {
+    ...winner,
+    contextLimit,
+    outputLimit,
+    cost,
+    ...(efforts === undefined ? {} : { efforts }),
+    ...(contextWindowTokens === undefined ? {} : { contextWindowTokens }),
+    ...(supportsTools === undefined ? {} : { supportsTools }),
+    ...(isConversational === undefined ? {} : { isConversational }),
+    ...(modelFamily === undefined ? {} : { modelFamily }),
+    ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
+    ...(supportsReasoning === undefined ? {} : { supportsReasoning }),
+  };
 }
 
 /**
@@ -387,6 +416,10 @@ export interface ModelChoice {
   note: ModelNote | null;
   /** On a `pin` row, why the list does not offer it; null on every other row. */
   unlisted: PinReason | null;
+  providerName?: string;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  supportsReasoning?: boolean;
 }
 
 function contributorNote(description: string | null): boolean {
@@ -408,12 +441,15 @@ function modelChoice(model: ModelOption, selected: boolean): ModelChoice {
     label,
     displayLabel,
     description: model.description && !contributorNote(model.description) ? model.description : null,
-    contextLimit: model.contextLimit,
+    contextLimit: model.contextLimit ?? model.contextWindowTokens ?? null,
     isDefault: model.isDefault,
     contributor: model.contributor,
     selected,
     note: null,
     unlisted: null,
+    ...(model.supportsTools !== undefined ? { supportsTools: model.supportsTools } : {}),
+    ...(model.isConversational !== undefined ? { isConversational: model.isConversational } : {}),
+    ...(model.supportsReasoning !== undefined ? { supportsReasoning: model.supportsReasoning } : {}),
   };
 }
 
@@ -486,6 +522,7 @@ export function modelChoices(
       selected: true,
       note: unlisted === "plan" ? (onThread ? "not offered" : "unavailable") : null,
       unlisted,
+      ...(providerName !== "Muse" ? { providerName } : {}),
     });
   }
   let chosen = false;
@@ -783,12 +820,27 @@ export function choiceDetail(choice: ModelChoice): string | null {
   }
   if (choice.kind === "pin") {
     // A built-in list names few models: that it lacks the one a thread runs on is not news. Another account's list may offer it.
-    return choice.unlisted === "limited" ? MODEL_COPY.notNamed : choice.unlisted === "elsewhere" ? MODEL_COPY.elsewhere : MODEL_COPY.notListed;
+    if (choice.unlisted === "limited") {
+      return choice.providerName && choice.providerName !== "Muse"
+        ? `${choice.providerName}'s built-in list does not name it`
+        : MODEL_COPY.notNamed;
+    }
+    if (choice.unlisted === "elsewhere") {
+      return MODEL_COPY.elsewhere;
+    }
+    return choice.providerName && choice.providerName !== "Muse"
+      ? `Not in ${choice.providerName}'s list. ${choice.providerName} checks access when you send a prompt.`
+      : MODEL_COPY.notListed;
   }
   if (choice.contributor) {
     return CONTRIBUTOR_NOTE;
   }
-  const parts = [choice.description, choice.contextLimit ? `${formatTokens(choice.contextLimit)} token context` : null].filter(Boolean);
+  const parts = [
+    choice.description,
+    choice.contextLimit ? `${formatTokens(choice.contextLimit)} token context` : null,
+    choice.supportsTools === false ? "No tools" : null,
+    choice.isConversational === false ? "Non-conversational" : null,
+  ].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
@@ -1044,14 +1096,22 @@ export function modelCompletions(
 ): ModelCompletion[] {
   const pool = limited ? [...models, ...publishedStubs(models)] : models;
   const found = query.trim() ? modelMatches(pool, query, label) : pool;
-  return found.map((model) => ({
-    id: model.modelId,
-    label: modelDisplayName(model.modelId),
-    detail: model.contextLimit ? `${formatTokens(model.contextLimit)} token context` : null,
-    isDefault: model.isDefault,
-    contributor: model.contributor,
-    published: !models.some((m) => m.modelId === model.modelId),
-  }));
+  return found.map((model) => {
+    const ctx = model.contextLimit ?? model.contextWindowTokens;
+    const detailParts = [
+      ctx ? `${formatTokens(ctx)} token context` : null,
+      model.supportsTools === false ? "No tools" : null,
+      model.isConversational === false ? "Non-conversational" : null,
+    ].filter(Boolean);
+    return {
+      id: model.modelId,
+      label: modelDisplayName(model.modelId),
+      detail: detailParts.length > 0 ? detailParts.join(" · ") : null,
+      isDefault: model.isDefault,
+      contributor: model.contributor,
+      published: !models.some((m) => m.modelId === model.modelId),
+    };
+  });
 }
 
 /** The line under a completion that is only a try: Meta publishes the model, but Muse's built-in list does not name it. */

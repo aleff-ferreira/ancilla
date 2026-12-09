@@ -1,4 +1,4 @@
-import type { CommandConnection, SubscriptionUsage } from "../sessions.js";
+import type { CommandConnection, ReasoningEffort, SubscriptionUsage } from "../sessions.js";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
 
 export type BuiltinProviderId =
@@ -62,6 +62,7 @@ export interface ProviderCapabilities {
   readonly supportsSkills: boolean;
   readonly supportsGoals: boolean;
   readonly supportsSubagents: boolean;
+  readonly supportsBackgroundTasks: boolean;
   readonly supportsOutputPaging: boolean;
   readonly supportsImageAttachments: boolean;
   readonly supportsNativeWebSearch: boolean;
@@ -72,9 +73,32 @@ export interface ProviderModelSeed {
   modelId: string;
   displayLabel: string;
   description?: string;
-  supportedReasoningEfforts?: readonly string[];
-  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: readonly ReasoningEffort[];
+  defaultReasoningEffort?: ReasoningEffort | null;
   contextWindowTokens?: number;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  modelFamily?: string;
+}
+
+export interface ModelOption {
+  modelId: string;
+  displayLabel: string;
+  description?: string;
+  providerId?: ProviderId;
+  isDefault?: boolean;
+  isActive?: boolean;
+  contextLimit?: number | null;
+  contextWindowTokens?: number | null;
+  outputLimit?: number | null;
+  variants?: readonly string[];
+  reasoningEffortVariants?: readonly string[];
+  supportedReasoningEfforts?: readonly ReasoningEffort[] | readonly string[];
+  defaultReasoningEffort?: ReasoningEffort | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  modelFamily?: string;
+  [key: string]: unknown;
 }
 
 export interface ProviderDescriptor {
@@ -107,6 +131,7 @@ export const MUSE_CAPABILITIES: ProviderCapabilities = {
   supportsSkills: true,
   supportsGoals: true,
   supportsSubagents: true,
+  supportsBackgroundTasks: true,
   supportsOutputPaging: true,
   supportsImageAttachments: true,
   supportsNativeWebSearch: true,
@@ -126,6 +151,7 @@ export const CODEX_CAPABILITIES: ProviderCapabilities = {
   supportsSkills: false,
   supportsGoals: false,
   supportsSubagents: false,
+  supportsBackgroundTasks: false,
   supportsOutputPaging: true,
   supportsImageAttachments: true,
   supportsNativeWebSearch: true,
@@ -145,6 +171,7 @@ export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
   supportsSkills: false,
   supportsGoals: false,
   supportsSubagents: false,
+  supportsBackgroundTasks: false,
   supportsOutputPaging: true,
   supportsImageAttachments: true,
   supportsNativeWebSearch: true,
@@ -158,12 +185,13 @@ export const ACP_CAPABILITIES: ProviderCapabilities = {
   supportsFork: true,
   supportsCompact: false,
   supportsSteer: false,
-  supportsReasoningEffort: false,
+  supportsReasoningEffort: true,
   supportsApprovalModes: ["allowAll", "onRequest", "promptUnmatched"],
   supportsInteractiveQuestions: false,
   supportsSkills: false,
   supportsGoals: false,
   supportsSubagents: false,
+  supportsBackgroundTasks: false,
   supportsOutputPaging: true,
   supportsImageAttachments: true,
   supportsNativeWebSearch: true,
@@ -183,6 +211,7 @@ export const API_CAPABILITIES: ProviderCapabilities = {
   supportsSkills: false,
   supportsGoals: false,
   supportsSubagents: false,
+  supportsBackgroundTasks: false,
   supportsOutputPaging: true,
   supportsImageAttachments: true,
   supportsNativeWebSearch: false,
@@ -502,6 +531,7 @@ export interface AgentHost {
   start(clientVersion: string): Promise<AgentHostStartResult>;
   close(): Promise<ServeExit>;
   onExit?(handler: (exit: ServeExit) => void): void;
+  forgetSession?(sessionId: string): void;
 }
 
 export interface ProviderHostSpawnSpec {

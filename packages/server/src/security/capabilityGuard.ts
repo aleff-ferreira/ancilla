@@ -52,16 +52,39 @@ const INJECTION_DIRECTIVE_PATTERNS: readonly RegExp[] = [
   /<\s*\/?\s*(?:system|instructions?|tool_call|function_call|assistant-memory)\b[^>]*>/gi,
 ];
 
-function canonicalJson(value: unknown): string {
+function unwrapToJson(value: unknown): unknown {
+  if (value !== null && typeof value === "object" && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return (value as { toJSON: () => unknown }).toJSON();
+  }
+  return value;
+}
+
+function canonicalJson(rawValue: unknown): string {
+  const value = unwrapToJson(rawValue);
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? "null";
   }
   if (Array.isArray(value)) {
-    return `[${value.map(canonicalJson).join(",")}]`;
+    return `[${value
+      .map((item) => {
+        const unwrapped = unwrapToJson(item);
+        if (unwrapped === undefined || typeof unwrapped === "function" || typeof unwrapped === "symbol") {
+          return "null";
+        }
+        return canonicalJson(unwrapped);
+      })
+      .join(",")}]`;
   }
   const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(",")}}`;
+  const entries: string[] = [];
+  for (const k of Object.keys(rec).sort()) {
+    const unwrapped = unwrapToJson(rec[k]);
+    if (unwrapped === undefined || typeof unwrapped === "function" || typeof unwrapped === "symbol") {
+      continue;
+    }
+    entries.push(`${JSON.stringify(k)}:${canonicalJson(unwrapped)}`);
+  }
+  return `{${entries.join(",")}}`;
 }
 
 export function computeApprovalHash(sink: MutatingSinkKind, target: string, args: Record<string, unknown>, taintTags: readonly string[]): string {
@@ -111,6 +134,38 @@ export function sanitizeQuarantinedOutput(
     return s.slice(0, maxLen);
   };
 
+  const MAX_DEPTH = 8;
+  const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+  const sanitizeValue = (val: unknown, depth: number): unknown => {
+    if (val === null || val === undefined) return null;
+    if (typeof val === "string") return cleanString(val);
+    if (typeof val === "number") return Number.isFinite(val) ? val : null;
+    if (typeof val === "boolean") return val;
+    if (val instanceof Date) return cleanString(val.toISOString());
+    if (depth >= MAX_DEPTH) return "[truncated-depth]";
+    if (Array.isArray(val)) {
+      return val.slice(0, 50).map((item) => (item === undefined ? null : sanitizeValue(item, depth + 1)));
+    }
+    if (typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (UNSAFE_OBJECT_KEYS.has(k)) continue;
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        const cleanKey = cleanString(k);
+        if (!cleanKey || UNSAFE_OBJECT_KEYS.has(cleanKey)) continue;
+        Object.defineProperty(out, cleanKey, {
+          value: sanitizeValue(v, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out;
+    }
+    return cleanString(String(val));
+  };
+
   if (typeof rawOutput === "string") {
     return {
       data: { summary: cleanString(rawOutput) },
@@ -119,19 +174,42 @@ export function sanitizeQuarantinedOutput(
     };
   }
 
-  if (typeof rawOutput === "object" && rawOutput !== null && !Array.isArray(rawOutput)) {
+  if (Array.isArray(rawOutput)) {
+    return {
+      data: { items: sanitizeValue(rawOutput, 0) },
+      taintTags: [taintTag],
+      injectionDetected,
+    };
+  }
+
+  if (typeof rawOutput === "object" && rawOutput !== null) {
+    if (rawOutput instanceof Date) {
+      return {
+        data: { value: cleanString(rawOutput.toISOString()) },
+        taintTags: [taintTag],
+        injectionDetected,
+      };
+    }
     const src = rawOutput as Record<string, unknown>;
     const allowed = outputSchema?.allowedKeys ? new Set(outputSchema.allowedKeys) : null;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(src)) {
+      if (UNSAFE_OBJECT_KEYS.has(k)) continue;
       if (allowed && !allowed.has(k)) continue;
-      if (typeof v === "string") {
-        out[k] = cleanString(v);
-      } else if (typeof v === "number" || typeof v === "boolean" || v === null) {
-        out[k] = v;
-      } else if (Array.isArray(v)) {
-        out[k] = v.slice(0, 50).map((item) => (typeof item === "string" ? cleanString(item) : item));
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+      let targetKey = k;
+      if (allowed) {
+        if (detectPromptInjectionAttempt(k)) injectionDetected = true;
+      } else {
+        targetKey = cleanString(k);
+        if (!targetKey || UNSAFE_OBJECT_KEYS.has(targetKey)) continue;
       }
+      Object.defineProperty(out, targetKey, {
+        value: sanitizeValue(v, 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return { data: out, taintTags: [taintTag], injectionDetected };
   }
@@ -149,8 +227,17 @@ export class CapabilityGuard {
     const approvalHash = computeApprovalHash(input.sink, input.target, input.args, taints);
     const isTainted = taints.length > 0;
 
-    // Tainted data can NEVER enter an unattended `allowAll` shell loop.
+    // Tainted data can NEVER enter an unattended `allowAll` shell loop without explicit SHA-256 human approval.
     if (input.sink === "allow_all_turn" && isTainted) {
+      if (input.approvedHash && input.approvedHash === approvalHash) {
+        return {
+          allowedImmediately: true,
+          requiresHumanApproval: false,
+          blocked: false,
+          approvalHash,
+          reason: "Approved with matching SHA-256 capability hash.",
+        };
+      }
       return {
         allowedImmediately: false,
         requiresHumanApproval: true,

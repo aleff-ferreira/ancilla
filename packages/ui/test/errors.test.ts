@@ -37,6 +37,21 @@ describe("stuckThread error classification and remediation", () => {
     assert.equal(stuckThread(errorMessage)?.remedy, "compact");
   });
 
+  it("classifies context-overflow errors matching CONTEXT_OVERFLOW_RE as kind=context with remedy=compact", () => {
+    for (const msg of [
+      "API error 400: request exceeds the available context size (81920 > 65536)",
+      "exceed_context_size: prompt too large for n_ctx",
+      "maximum context length is 16384 tokens, however your messages resulted in 21000 tokens",
+      "max_model_len exceeded",
+      "Requested 45,000 tokens in the messages, exceeding limit",
+    ]) {
+      const diag = stuckThread(msg);
+      assert.equal(diag?.kind, "context", `expected kind=context for ${msg}`);
+      assert.equal(diag?.remedy, "compact", `expected remedy=compact for ${msg}`);
+      assert.match(diag?.message ?? "", /Compact/i);
+    }
+  });
+
   it("ignores standard operational errors without classifying them as stuck states", () => {
     assert.equal(stuckThread("API error 429: Rate limit or subscription quota exceeded."), null);
     assert.equal(stuckThread("The agent turn failed unexpectedly."), null);

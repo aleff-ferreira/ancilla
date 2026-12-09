@@ -1,0 +1,8 @@
+{
+  "name": "ancilla-e2e-workspace-sample",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/math.test.js"
+  }
+}

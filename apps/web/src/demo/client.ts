@@ -3,13 +3,16 @@
 // running simulated scenarios, interactive mock workflows, and virtual projects
 // without live server processes or external network dependencies.
 
-import { AncillaError, parseModelCatalog, researchLive } from "@ancilla/ui";
+import { AncillaError, orchestratorLive, parseModelCatalog, researchLive, selectionRefKey } from "@ancilla/ui";
 import type {
   AccountView, ThreadProvider, ProviderId, AncillaClient, AncillaEvent, ApprovalDecisionInput, ApprovalMode,
   ApprovalRequest, AttachmentView, CloudRootEntry, DirectoryListing, EnvironmentStatus, EventHandler,
   FileContent, FileEntry, FileListing, GitHubRepoList, GoalAction, GoogleDriveFolderList,
   GoogleDriveSyncResult, LiveView, ModelCatalog, ModelOption,
-  MspItem, OutputRange, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
+  MspItem, OrchestratorAgentSelection, OrchestratorArtifactView, OrchestratorCatalogEntry, OrchestratorCatalogSnapshot,
+  OrchestratorCompiledExecutorView, OrchestratorCompiledLeadView, OrchestratorConfigView, OrchestratorDispatchView,
+  OrchestratorExecutorMode, OrchestratorPreset, OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
+  OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess, OutputRange, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
   ResearchRunView, ResearchSettings, ResearchWorkerView, SandboxSettings, SessionSummary,
   ShellRun, SkillCatalog, TaskAction, TitleSettings, TranscriptLoad, TurnOptions,
   UsageBucket, UsageReport, UsageThread, ViewEvent, WorkflowAction, YoloSettings,
@@ -104,6 +107,8 @@ export class DemoAncillaClient implements AncillaClient {
   private activeResearchSettings: ResearchSettings = { enabled: true, config: RESEARCH_CONFIG };
   private readonly activeResearchRuns = new Map<string, ResearchRunView>();
   private readonly scheduledResearchTimers = new Map<string, ScheduledTimerHandle>();
+  private readonly activeOrchestratorRuns = new Map<string, OrchestratorRunView>();
+  private readonly scheduledOrchestratorTimers = new Map<string, ScheduledTimerHandle>();
   private readonly assistantController = new DemoAssistant();
   constructor(readonly scenario: Scenario = "running") {
     const initializedSeed = seed(this.baselineTimestamp, scenario);
@@ -907,6 +912,7 @@ export class DemoAncillaClient implements AncillaClient {
       attachments: [],
       shellRuns: [],
       researchRuns: this.queryResearchForSession(sessionId),
+      orchestratorRuns: this.queryOrchestratorForSession(sessionId),
       pending: {
         approvals: [...thread.approvals],
         userInputs: [],
@@ -1902,7 +1908,7 @@ export class DemoAncillaClient implements AncillaClient {
     });
   }
   async setReasoningEffort(): Promise<void> {}
-  async compact(sessionId: string): Promise<{ noop: boolean; reason: string | null }> {
+  async compact(sessionId: string): Promise<import("@ancilla/ui").CompactResult> {
     const thread = this.activeThreads.get(sessionId);
     const lastContextUsage = [...(thread?.events ?? [])]
       .reverse()
@@ -1910,7 +1916,15 @@ export class DemoAncillaClient implements AncillaClient {
     const tokenCountBefore = typeof lastContextUsage === "number" ? lastContextUsage : 0;
 
     if (!thread || tokenCountBefore < 20_000) {
-      return { noop: true, reason: "no_compactable_history" };
+      return {
+        ok: true,
+        outcome: "noop",
+        status: "noop",
+        noop: true,
+        reason: "no_compactable_history",
+        tokensBefore: tokenCountBefore,
+        tokensAfter: tokenCountBefore,
+      };
     }
 
     const tokenCountAfter = Math.round(tokenCountBefore * 0.18);
@@ -1933,7 +1947,15 @@ export class DemoAncillaClient implements AncillaClient {
       pressure: "normal",
     });
 
-    return { noop: false, reason: null };
+    return {
+      ok: true,
+      outcome: "compacted",
+      status: "compacted",
+      noop: false,
+      reason: null,
+      tokensBefore: tokenCountBefore,
+      tokensAfter: tokenCountAfter,
+    };
   }
   // ---------------------------------------------------------------- Deep Research
 
@@ -2068,6 +2090,604 @@ export class DemoAncillaClient implements AncillaClient {
       throw Object.assign(new Error("No such research run."), { status: 404 });
     }
     return { ...run };
+  }
+
+  private buildDemoOrchestratorCatalog(): OrchestratorCatalogSnapshot {
+    const models: OrchestratorCatalogEntry[] = [
+      {
+        refKey: selectionRefKey({ providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" }),
+        providerId: "muse",
+        providerDisplayName: "Muse",
+        accountId: null,
+        accountLabel: "Muse Default",
+        modelId: "muse-wonder-1.0",
+        canonicalId: "muse-wonder-1.0",
+        displayLabel: "Wonder 1.0",
+        description: "Flagship 1M-context reasoning and full-stack coding lead",
+        locality: "cloud",
+        available: true,
+        unavailableReason: null,
+        isCanonicalDuplicate: false,
+        aliasFor: null,
+        profile: {
+          family: "muse",
+          tier: "frontier",
+          domains: ["general", "coding", "architecture", "research", "reasoning", "vision"],
+          contextWindowTokens: 1_000_000,
+          supportsTools: true,
+          isConversational: true,
+          supportsReasoning: true,
+          supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+          defaultReasoningEffort: "high",
+          hasVision: true,
+          visualCapabilities: [],
+          canOrchestrate: true,
+          orchestratorWarning: null,
+          estimatedVramMiB: null,
+          residentGpus: [],
+          isLocalWeight: false,
+          isMoe: false,
+          strengths: ["1M token full-context reasoning", "Strong multi-step architecture and synthesis"],
+          constraints: [],
+          optimalPromptingStyle: "Provide architectural objectives and explicit verification criteria.",
+          defaultRole: "Lead Architect",
+          defaultExecutionMode: "read-only",
+        },
+      },
+      {
+        refKey: selectionRefKey({ providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" }),
+        providerId: "codex",
+        providerDisplayName: "Codex",
+        accountId: null,
+        accountLabel: "Codex Default",
+        modelId: "gpt-6.2-astra",
+        canonicalId: "gpt-6.2-astra",
+        displayLabel: "GPT-6.2 Astra",
+        description: "Independent frontier coding & adversarial verification model",
+        locality: "cloud",
+        available: true,
+        unavailableReason: null,
+        isCanonicalDuplicate: false,
+        aliasFor: null,
+        profile: {
+          family: "gpt",
+          tier: "frontier",
+          domains: ["coding", "architecture", "verification", "reasoning"],
+          contextWindowTokens: 400_000,
+          supportsTools: true,
+          isConversational: true,
+          supportsReasoning: true,
+          supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+          defaultReasoningEffort: "high",
+          hasVision: true,
+          visualCapabilities: [],
+          canOrchestrate: true,
+          orchestratorWarning: null,
+          estimatedVramMiB: null,
+          residentGpus: [],
+          isLocalWeight: false,
+          isMoe: false,
+          strengths: ["Precision implementation & diff review", "Cross-family adversarial bug detection"],
+          constraints: [],
+          optimalPromptingStyle: "Assign exact file scopes, interfaces, and test assertions.",
+          defaultRole: "Precision Implementer",
+          defaultExecutionMode: "workspace-write",
+        },
+      },
+      {
+        refKey: selectionRefKey({ providerId: "api", accountId: "local-gpu", modelId: "qwen4" }),
+        providerId: "api",
+        providerDisplayName: "Local GPU",
+        accountId: "local-gpu",
+        accountLabel: "Workstation 2× RTX 4090",
+        modelId: "qwen4",
+        canonicalId: "qwen4",
+        displayLabel: "Qwen 4 (Local RTX 4090)",
+        description: "Fast local open-weights executor with native tool calling",
+        locality: "local",
+        available: true,
+        unavailableReason: null,
+        isCanonicalDuplicate: false,
+        aliasFor: null,
+        profile: {
+          family: "qwen",
+          tier: "specialist",
+          domains: ["coding", "general", "verification", "fast"],
+          contextWindowTokens: 262_144,
+          supportsTools: true,
+          isConversational: true,
+          supportsReasoning: true,
+          supportedReasoningEfforts: ["low", "medium", "high"],
+          defaultReasoningEffort: "medium",
+          hasVision: false,
+          visualCapabilities: [],
+          canOrchestrate: true,
+          orchestratorWarning: null,
+          estimatedVramMiB: 19_456,
+          residentGpus: [0],
+          isLocalWeight: true,
+          isMoe: true,
+          strengths: ["Zero-latency local execution & codebase scanning", "Independent open-weights second opinion"],
+          constraints: [],
+          optimalPromptingStyle: "Give focused code/file analysis tasks with crisp output structure.",
+          defaultRole: "Local Code Scanner",
+          defaultExecutionMode: "read-only",
+        },
+      },
+      {
+        refKey: selectionRefKey({ providerId: "api", accountId: "local-gpu", modelId: "medgemma" }),
+        providerId: "api",
+        providerDisplayName: "Local GPU",
+        accountId: "local-gpu",
+        accountLabel: "Workstation 2× RTX 4090",
+        modelId: "medgemma",
+        canonicalId: "medgemma",
+        displayLabel: "MedGemma (Biomedical)",
+        description: "Clinical & biomedical local domain specialist",
+        locality: "local",
+        available: true,
+        unavailableReason: null,
+        isCanonicalDuplicate: false,
+        aliasFor: null,
+        profile: {
+          family: "gemma",
+          tier: "specialist",
+          domains: ["biomedical", "reasoning", "vision"],
+          contextWindowTokens: 131_072,
+          supportsTools: true,
+          isConversational: true,
+          supportsReasoning: true,
+          supportedReasoningEfforts: ["medium", "high"],
+          defaultReasoningEffort: "medium",
+          hasVision: true,
+          visualCapabilities: [],
+          canOrchestrate: true,
+          orchestratorWarning: null,
+          estimatedVramMiB: 17_408,
+          residentGpus: [1],
+          isLocalWeight: true,
+          isMoe: false,
+          strengths: ["Clinical guidelines, pharmacology, and biomedical synthesis"],
+          constraints: [],
+          optimalPromptingStyle: "Supply structured clinical context and ask for mechanistic reasoning.",
+          defaultRole: "Biomedical Specialist",
+          defaultExecutionMode: "pure-inference",
+        },
+      },
+      {
+        refKey: selectionRefKey({ providerId: "api", accountId: "local-gpu", modelId: "cellgemma" }),
+        providerId: "api",
+        providerDisplayName: "Local GPU",
+        accountId: "local-gpu",
+        accountLabel: "Workstation 2× RTX 4090",
+        modelId: "cellgemma",
+        canonicalId: "cellgemma",
+        displayLabel: "CellGemma (Single-Cell Bio)",
+        description: "Single-cell genomics PyTorch specialist (pure inference, 16K ctx)",
+        locality: "local",
+        available: true,
+        unavailableReason: null,
+        isCanonicalDuplicate: false,
+        aliasFor: null,
+        profile: {
+          family: "gemma",
+          tier: "specialist",
+          domains: ["genomics", "biomedical"],
+          contextWindowTokens: 16_384,
+          supportsTools: false,
+          isConversational: false,
+          supportsReasoning: false,
+          supportedReasoningEfforts: [],
+          defaultReasoningEffort: null,
+          hasVision: false,
+          visualCapabilities: [],
+          canOrchestrate: false,
+          orchestratorWarning: "Pure-inference single-turn specialist; best used as an executor.",
+          estimatedVramMiB: 20_480,
+          residentGpus: [],
+          isLocalWeight: true,
+          isMoe: false,
+          strengths: ["Single-cell transcriptomics, cell-type annotation, and marker gene analysis"],
+          constraints: ["No tool calling (pure inference only)", "Single-turn prompt only", "16K context ceiling"],
+          optimalPromptingStyle: "Pre-extract concise gene/marker payloads via a tool-capable scout before querying.",
+          defaultRole: "Genomics Oracle",
+          defaultExecutionMode: "pure-inference",
+        },
+      },
+    ];
+
+    const presets: OrchestratorPreset[] = [
+      {
+        id: "demo-frontier-adversarial",
+        name: "Cross-Family Engineering Triad",
+        tagline: "Muse Lead + Codex Implementer + Local Qwen Verifier",
+        strategy: "adaptive",
+        verificationPolicy: "strict",
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", role: "Precision Implementer", executionMode: "workspace-write" },
+          { providerId: "api", accountId: "local-gpu", modelId: "qwen4", role: "Independent Auditor", executionMode: "read-only" },
+        ],
+        tags: ["Cross-Family Verification", "Hybrid Cloud + Local"],
+      },
+      {
+        id: "demo-biomed-fusion",
+        name: "Tool-Bridged Bio-Discovery",
+        tagline: "Muse Lead + Qwen Scout + CellGemma Genomics Oracle",
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { providerId: "api", accountId: "local-gpu", modelId: "qwen4", role: "Data & File Scout", executionMode: "read-only" },
+          { providerId: "api", accountId: "local-gpu", modelId: "cellgemma", role: "Single-Cell Oracle", executionMode: "pure-inference" },
+        ],
+        tags: ["Tool-Bridged Specialist", "Domain Fusion"],
+      },
+    ];
+
+    return {
+      models,
+      presets,
+      hardware: {
+        gpuCount: 2,
+        totalGpuVramMiB: 49_128,
+        gpus: [
+          { index: 0, name: "NVIDIA GeForce RTX 4090", memoryUsedMiB: 6_364, memoryTotalMiB: 24_564 },
+          { index: 1, name: "NVIDIA GeForce RTX 4090", memoryUsedMiB: 2_664, memoryTotalMiB: 24_564 },
+        ],
+      },
+      updatedAt: Date.now(),
+    };
+  }
+
+  async listOrchestratorModels(): Promise<OrchestratorCatalogSnapshot> {
+    return this.buildDemoOrchestratorCatalog();
+  }
+
+  async compileOrchestratorBlueprint(payload: {
+    orchestrator: OrchestratorAgentSelection;
+    executors: OrchestratorAgentSelection[];
+    strategy?: OrchestratorStrategy;
+    verificationPolicy?: OrchestratorVerificationPolicy;
+    workspaceAccess?: OrchestratorWorkspaceAccess;
+    maxWaves?: number;
+    maxParallel?: number;
+    hasWorkspace?: boolean;
+  }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }> {
+    const catalog = this.buildDemoOrchestratorCatalog();
+    const byKey = new Map(catalog.models.map((m) => [m.refKey, m]));
+    const lookup = (sel: OrchestratorAgentSelection): OrchestratorCatalogEntry =>
+      byKey.get(selectionRefKey(sel)) ?? catalog.models[0]!;
+
+    const leadEntry = lookup(payload.orchestrator);
+    const orchestrator: OrchestratorCompiledLeadView = {
+      refKey: leadEntry.refKey,
+      providerId: leadEntry.providerId,
+      providerDisplayName: leadEntry.providerDisplayName,
+      accountId: leadEntry.accountId,
+      accountLabel: leadEntry.accountLabel,
+      modelId: leadEntry.modelId,
+      canonicalId: leadEntry.canonicalId,
+      displayLabel: leadEntry.displayLabel,
+      locality: leadEntry.locality,
+      reasoningEffort: payload.orchestrator.reasoningEffort ?? leadEntry.profile.defaultReasoningEffort,
+      profile: leadEntry.profile,
+    };
+
+    const executors: OrchestratorCompiledExecutorView[] = payload.executors.map((sel, idx) => {
+      const entry = lookup(sel);
+      const mode: OrchestratorExecutorMode = !entry.profile.supportsTools
+        ? "pure-inference"
+        : (sel.executionMode ?? entry.profile.defaultExecutionMode);
+      return {
+        agentKey: sel.agentKey?.trim() || `exec-${idx + 1}`,
+        callsign: `${(entry.displayLabel.split(" ")[0] ?? "AGENT").toUpperCase()}-${idx + 1}`,
+        refKey: entry.refKey,
+        providerId: entry.providerId,
+        providerDisplayName: entry.providerDisplayName,
+        accountId: entry.accountId,
+        accountLabel: entry.accountLabel,
+        modelId: entry.modelId,
+        canonicalId: entry.canonicalId,
+        displayLabel: entry.displayLabel,
+        locality: entry.locality,
+        role: sel.role?.trim() || entry.profile.defaultRole,
+        executionMode: mode,
+        reasoningEffort: sel.reasoningEffort ?? entry.profile.defaultReasoningEffort,
+        profile: entry.profile,
+        gpuGroupKey: entry.profile.isLocalWeight ? (entry.canonicalId ?? entry.modelId) : null,
+        canRunInParallelWithLead: entry.locality !== "local" || orchestrator.locality !== "local",
+        verifierCandidates: [],
+      };
+    });
+
+    for (const ex of executors) {
+      ex.verifierCandidates = executors
+        .filter((other) => other.agentKey !== ex.agentKey && other.profile.family !== ex.profile.family)
+        .map((other) => other.agentKey);
+    }
+
+    const families = [...new Set([orchestrator.profile.family, ...executors.map((e) => e.profile.family)])];
+    const synergies: OrchestratorTeamBlueprint["synergies"] = [];
+    if (families.length >= 2) {
+      synergies.push({
+        id: "cross-family-verification",
+        kind: "cross-family-verification",
+        title: "Cross-Family Verification",
+        summary: `Distinct model families (${families.join(", ")}) cross-check claims to cut correlated blind spots.`,
+        agents: ["orchestrator", ...executors.map((e) => e.agentKey)],
+        directive: "Route critical artifacts to an executor from a different model family for adversarial review.",
+      });
+    }
+    if (executors.some((e) => !e.profile.supportsTools) && executors.some((e) => e.profile.supportsTools)) {
+      synergies.push({
+        id: "tool-bridged-specialist",
+        kind: "tool-bridged-specialist",
+        title: "Tool-Bridged Specialist Amplification",
+        summary: "Tool-enabled scouts extract compact payloads so pure-inference specialists run inside their sweet spot.",
+        agents: executors.map((e) => e.agentKey),
+        directive: "Dispatch tool-enabled scouts in Wave 1 before routing distilled inputs to pure-inference specialists in Wave 2.",
+      });
+    }
+    if (executors.some((e) => e.locality === "local") && (orchestrator.locality !== "local" || executors.some((e) => e.locality !== "local"))) {
+      synergies.push({
+        id: "hybrid-cloud-local",
+        kind: "hybrid-cloud-local",
+        title: "Hybrid Cloud + Local Mesh",
+        summary: "Cloud frontier models run concurrently with local GPU executors for zero-idle latency.",
+        agents: ["orchestrator", ...executors.map((e) => e.agentKey)],
+        directive: "Overlap cloud and local dispatches inside the same wave.",
+      });
+    }
+
+    const config: OrchestratorConfigView = {
+      orchestrator: payload.orchestrator,
+      executors: payload.executors,
+      strategy: payload.strategy ?? "adaptive",
+      verificationPolicy: payload.verificationPolicy ?? "auto",
+      workspaceAccess: payload.workspaceAccess ?? "workspace-write",
+      maxWaves: payload.maxWaves ?? 4,
+      maxParallel: payload.maxParallel ?? 4,
+      executorTimeoutMs: 600_000,
+      orchestratorTimeoutMs: 180_000,
+    };
+
+    const localExecutors = executors.filter((e) => e.profile.isLocalWeight);
+    const estPeakVram = localExecutors.reduce((sum, e) => sum + (e.profile.estimatedVramMiB ?? 0), 0);
+    const blueprint: OrchestratorTeamBlueprint = {
+      version: 1,
+      topologyId: families.length >= 2 ? "cross-family-triad" : "specialist-star",
+      topologyName: families.length >= 2 ? "Cross-Family Emergent Ensemble" : "Specialist Star Topology",
+      topologySummary: `${orchestrator.displayLabel} orchestrates ${executors.length} specialized executor${executors.length === 1 ? "" : "s"} across ${families.length} model famil${families.length === 1 ? "y" : "ies"}.`,
+      orchestrator,
+      executors,
+      families,
+      distinctFamilyCount: families.length,
+      synergies,
+      warnings: [],
+      gpuSchedule: {
+        totalGpuVramMiB: catalog.hardware.totalGpuVramMiB,
+        gpuCount: catalog.hardware.gpuCount,
+        cohostGroups: localExecutors.map((e, i) => ({
+          groupId: `gpu-group-${i + 1}`,
+          canonicalModelId: e.canonicalId ?? e.modelId,
+          agentKeys: [e.agentKey],
+          estimatedVramMiB: e.profile.estimatedVramMiB ?? 0,
+          canCohostWithAll: estPeakVram <= catalog.hardware.totalGpuVramMiB,
+        })),
+        localBatchingActive: estPeakVram > catalog.hardware.totalGpuVramMiB,
+        estimatedPeakLocalVramMiB: estPeakVram,
+      },
+      capabilities: {
+        hasTools: executors.some((e) => e.profile.supportsTools),
+        hasVision: orchestrator.profile.hasVision || executors.some((e) => e.profile.hasVision),
+        hasVisualGen: executors.some((e) => e.profile.visualCapabilities.length > 0),
+        hasDomainSpecialists: executors.some((e) => e.profile.domains.some((d) => d === "biomedical" || d === "genomics")),
+        hasCrossFamilyVerification: families.length >= 2,
+        maxContextTokens: Math.max(
+          orchestrator.profile.contextWindowTokens ?? 0,
+          ...executors.map((e) => e.profile.contextWindowTokens ?? 0),
+        ) || null,
+      },
+      compiledSystemBriefing: [
+        `ORCHESTRATOR BRIEFING (${orchestrator.displayLabel} → ${executors.map((e) => `${e.callsign}:${e.displayLabel}`).join(", ")})`,
+        `Active Synergies: ${synergies.map((s) => s.title).join(" · ") || "Parallel Specialist Decomposition"}`,
+        `Strategy: ${config.strategy} | Verification: ${config.verificationPolicy} | Access: ${config.workspaceAccess}`,
+      ].join("\n"),
+    };
+
+    return { blueprint, config };
+  }
+
+  async startOrchestratorRun(
+    sessionId: string,
+    prompt: string,
+    configInput: Partial<OrchestratorConfigView> & Pick<OrchestratorConfigView, "orchestrator" | "executors">,
+    _commandId: string,
+  ): Promise<OrchestratorRunView> {
+    const { blueprint, config } = await this.compileOrchestratorBlueprint(configInput);
+    const now = Date.now();
+    const runId = `orch-${sampleId(`orch:${++this.generatedEntityIndex}:${now}`)}`;
+    const initialRun: OrchestratorRunView = {
+      runId,
+      sessionId,
+      status: "running",
+      phase: "planning",
+      prompt: prompt.trim(),
+      wave: 1,
+      maxWaves: config.maxWaves,
+      blueprint,
+      config,
+      waves: [],
+      blackboard: [],
+      synergiesTriggered: [],
+      synthesis: null,
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+      createdAt: iso(now),
+      startedAt: iso(now),
+      endedAt: null,
+    };
+    this.commitOrchestratorRun(initialRun);
+
+    const t1 = setTimeout(() => {
+      const cur = this.activeOrchestratorRuns.get(runId);
+      if (!cur || !orchestratorLive(cur)) return;
+      const waveStart = iso(Date.now());
+      const waveDispatches: OrchestratorDispatchView[] = blueprint.executors.map((ex, i) => ({
+        dispatchId: `w1-d${i + 1}`,
+        wave: 1,
+        agentKey: ex.agentKey,
+        callsign: ex.callsign,
+        modelId: ex.modelId,
+        displayLabel: ex.displayLabel,
+        providerId: ex.providerId,
+        accountId: ex.accountId,
+        role: ex.role,
+        mode: ex.executionMode,
+        taskTitle: `Wave 1 — ${ex.role}`,
+        instructions: `Analyze "${prompt.trim()}" from the ${ex.role} perspective.`,
+        dependsOnArtifacts: [],
+        verifyArtifactId: null,
+        expectedOutput: "Structured findings with confidence and edge cases",
+        status: "running",
+        activity: "Inspecting problem surface & compiling structured findings…",
+        preview: null,
+        toolCalls: ex.profile.supportsTools ? 2 : 0,
+        startedAt: waveStart,
+        endedAt: null,
+        durationMs: null,
+        usage: null,
+        artifactId: null,
+        error: null,
+      }));
+      this.commitOrchestratorRun({
+        ...cur,
+        phase: "executing",
+        waves: [{
+          wave: 1,
+          kind: "dispatch",
+          goal: `Dispatching ${blueprint.executors.length} complementary executors in parallel.`,
+          orchestratorThought: `Activating ${blueprint.synergies.map((s) => s.title).join(", ") || "specialist decomposition"}.`,
+          startedAt: waveStart,
+          endedAt: null,
+          dispatches: waveDispatches,
+        }],
+        synergiesTriggered: blueprint.synergies.map((s) => s.title),
+      });
+
+      const t2 = setTimeout(() => {
+        const cur2 = this.activeOrchestratorRuns.get(runId);
+        if (!cur2 || !orchestratorLive(cur2)) return;
+        const doneAt = iso(Date.now());
+        const blackboard: OrchestratorArtifactView[] = blueprint.executors.map((ex, i) => ({
+          artifactId: `art-w1-${i + 1}`,
+          wave: 1,
+          dispatchId: `w1-d${i + 1}`,
+          agentKey: ex.agentKey,
+          callsign: ex.callsign,
+          modelId: ex.modelId,
+          displayLabel: ex.displayLabel,
+          providerId: ex.providerId,
+          role: ex.role,
+          mode: ex.executionMode,
+          taskTitle: `${ex.role} Analysis`,
+          summary: `${ex.displayLabel} completed structured analysis for "${prompt.trim()}".`,
+          content: `### ${ex.callsign} (${ex.displayLabel})\n\nKey findings produced in Demo Mode for **${prompt.trim()}**.\n\n- **Confidence**: High\n- **Synergy Role**: ${ex.role}`,
+          keyFindings: [`Structured finding from ${ex.displayLabel} (${ex.role})`],
+          filesModified: [],
+          mediaMarkdown: [],
+          uncertainties: [],
+          confidence: "high",
+          verdict: ex.executionMode === "read-only" ? "verified" : null,
+          verifiedArtifactId: null,
+          createdAt: doneAt,
+        }));
+        const completedDispatches: OrchestratorDispatchView[] = (cur2.waves[0]?.dispatches ?? []).map((d, i) => ({
+          ...d,
+          status: "completed",
+          endedAt: doneAt,
+          durationMs: 1_600,
+          activity: "Artifact published to Blackboard",
+          artifactId: blackboard[i]?.artifactId ?? null,
+        }));
+        this.commitOrchestratorRun({
+          ...cur2,
+          status: "completed",
+          phase: "done",
+          endedAt: doneAt,
+          waves: [{
+            ...cur2.waves[0]!,
+            endedAt: doneAt,
+            dispatches: completedDispatches,
+          }],
+          blackboard,
+          synthesis: [
+            `## Orchestrated Synthesis (${blueprint.orchestrator.displayLabel})`,
+            "",
+            `Completed **Demo Mode** orchestration for: *${prompt.trim()}*`,
+            "",
+            `### Ensemble Synergy Applied`,
+            ...blueprint.synergies.map((s) => `- **${s.title}**: ${s.summary}`),
+            "",
+            `### Executor Contributions`,
+            ...blackboard.map((a) => `- **${a.callsign}** (${a.displayLabel} · ${a.role}): ${a.summary}`),
+          ].join("\n"),
+        });
+      }, 1_600);
+      this.scheduledOrchestratorTimers.set(runId, t2);
+    }, 900);
+    this.scheduledOrchestratorTimers.set(runId, t1);
+    return { ...initialRun };
+  }
+
+  async stopOrchestratorRun(runId: string, writeSynthesis = true): Promise<OrchestratorRunView> {
+    const timer = this.scheduledOrchestratorTimers.get(runId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.scheduledOrchestratorTimers.delete(runId);
+    }
+    const existing = this.activeOrchestratorRuns.get(runId);
+    if (!existing) {
+      throw Object.assign(new Error("No such orchestrator run."), { status: 404 });
+    }
+    const stopped: OrchestratorRunView = {
+      ...existing,
+      status: writeSynthesis && existing.blackboard.length > 0 ? "partial" : "cancelled",
+      phase: "done",
+      endedAt: iso(Date.now()),
+      failure: "Stopped by user",
+    };
+    this.commitOrchestratorRun(stopped);
+    return { ...stopped };
+  }
+
+  async listOrchestratorRuns(sessionId: string): Promise<OrchestratorRunView[]> {
+    return this.queryOrchestratorForSession(sessionId);
+  }
+
+  async getOrchestratorRun(runId: string): Promise<OrchestratorRunView> {
+    const run = this.activeOrchestratorRuns.get(runId);
+    if (!run) {
+      throw Object.assign(new Error("No such orchestrator run."), { status: 404 });
+    }
+    return { ...run };
+  }
+
+  private queryOrchestratorForSession(sessionId: string): OrchestratorRunView[] {
+    return [...this.activeOrchestratorRuns.values()]
+      .filter((r) => r.sessionId === sessionId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+  }
+
+  private commitOrchestratorRun(run: OrchestratorRunView): void {
+    this.activeOrchestratorRuns.set(run.runId, run);
+    this.dispatchToSubscribers({
+      type: "orchestrator-run",
+      sessionId: run.sessionId,
+      run: { ...run },
+    });
   }
 
   async assistant<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {

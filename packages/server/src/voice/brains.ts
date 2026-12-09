@@ -97,14 +97,14 @@ function makeApiAccountBrain(
   const label = `${resolved.label} (${model})`;
   const problem = resolved.apiKey === null && !resolved.local ? missingKeyHint.replace("{label}", resolved.label) : null;
   if (resolved.apiKind === "anthropic") {
-    const provider = new AnthropicProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local });
+    const provider = new AnthropicProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local, enableThinking: false });
     return { brain: withToolFallback(provider, { key: `anthropic:${resolved.baseUrl}|${model}` }), problem };
   }
   if (resolved.apiKind === "google") {
-    const provider = new GoogleGenAiProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local });
+    const provider = new GoogleGenAiProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local, enableThinking: false });
     return { brain: withToolFallback(provider, { key: `google:${resolved.baseUrl}|${model}` }), problem };
   }
-  const provider = new OpenAiCompatibleProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local });
+  const provider = new OpenAiCompatibleProvider({ baseUrl: resolved.baseUrl, model, apiKey: resolved.apiKey, label, local: resolved.local, enableThinking: false });
   return { brain: withToolFallback(provider, { key: `${resolved.baseUrl}|${model}` }), problem };
 }
 
@@ -113,7 +113,7 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
   if (choice.kind === "openai") {
     const apiKey = deps.keyFor(choice);
     // A server that cannot take tools (a model on this computer often cannot) is given them through text instead.
-    const provider = new OpenAiCompatibleProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new OpenAiCompatibleProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for this model. Add one in Settings, Voice." : null,
@@ -121,7 +121,7 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
   }
   if (choice.kind === "anthropic") {
     const apiKey = deps.keyFor(choice);
-    const provider = new AnthropicProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new AnthropicProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `anthropic:${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for this model. Add one in Settings, Voice." : null,
@@ -129,7 +129,7 @@ export function makeBrain(settings: VoiceSettings, context: BrainContext, deps: 
   }
   if (choice.kind === "google") {
     const apiKey = deps.keyFor(choice);
-    const provider = new GoogleGenAiProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new GoogleGenAiProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `google:${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for this model. Add one in Settings, Voice." : null,
@@ -216,7 +216,7 @@ export function makeBrowseBrain(settings: VoiceSettings, deps: BrowseBrainDeps):
   const choice: BrainSetting = settings.brain.kind === "assistant" ? { kind: "muse", model: null } : settings.brain;
   if (choice.kind === "openai") {
     const apiKey = deps.keyFor(choice);
-    const provider = new OpenAiCompatibleProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new OpenAiCompatibleProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for the model that browses. Add one in Settings, Voice." : null,
@@ -224,7 +224,7 @@ export function makeBrowseBrain(settings: VoiceSettings, deps: BrowseBrainDeps):
   }
   if (choice.kind === "anthropic") {
     const apiKey = deps.keyFor(choice);
-    const provider = new AnthropicProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new AnthropicProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `anthropic:${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for the model that browses. Add one in Settings, Voice." : null,
@@ -232,7 +232,7 @@ export function makeBrowseBrain(settings: VoiceSettings, deps: BrowseBrainDeps):
   }
   if (choice.kind === "google") {
     const apiKey = deps.keyFor(choice);
-    const provider = new GoogleGenAiProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local });
+    const provider = new GoogleGenAiProvider({ baseUrl: choice.baseUrl, model: choice.model, apiKey, label: choice.label ?? choice.model, local: choice.local, enableThinking: false });
     return {
       brain: withToolFallback(provider, { key: `google:${choice.baseUrl}|${choice.model}` }),
       problem: apiKey === null && !choice.local ? "No key is set for the model that browses. Add one in Settings, Voice." : null,

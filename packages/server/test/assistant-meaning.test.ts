@@ -4,7 +4,28 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import { DEFAULT_EMBEDDING_SETTINGS, EMBEDDING_FILE, EmbeddingRejected, OpenAiEmbedder, dot, parseEmbeddingSettings, readEmbeddingSettings, testEmbedding, writeEmbeddingSettings, type Embedder, type EmbeddingSettings } from "../src/assistant/embed.js";
+import {
+  ALLOWED_EMBEDDING_API_KEY_ENVS,
+  DEFAULT_EMBEDDING_SETTINGS,
+  EMBEDDING_FILE,
+  EmbeddingRejected,
+  OpenAiEmbedder,
+  dequantizeInt8,
+  dot,
+  dotInt8,
+  embedderFor,
+  isExplicitLoopbackHostname,
+  isForbiddenEmbeddingIp,
+  keyIsSet,
+  parseEmbeddingSettings,
+  quantizeInt8,
+  readEmbeddingSettings,
+  testEmbedding,
+  validateEmbeddingTargetUrl,
+  writeEmbeddingSettings,
+  type Embedder,
+  type EmbeddingSettings,
+} from "../src/assistant/embed.js";
 import { selectByMeaning } from "../src/assistant/meaning.js";
 import { scopeKey } from "../src/assistant/rank.js";
 import { handleAssistant, type AssistantReply } from "../src/assistant/routes.js";
@@ -237,7 +258,7 @@ describe("choosing which notes to add", () => {
     assert.deepEqual(pick([n("a", 0.55), n("b", 0.38)], [], s), ["a"]);
     assert.deepEqual(pick([n("a", 0.55), n("b", 0.5)], [], s), [], "not clearly ahead of the next: nothing answers this more than the rest");
     assert.deepEqual(pick([n("a", 0.45), n("b", 0.1)], [], s), [], "ahead, but not near enough to be an answer");
-    assert.deepEqual(pick([n("a", 0.55)], [], s), ["a"], "the only note can stand out, if it is near enough");
+    assert.deepEqual(pick([n("a", 0.55)], [], s), [], "a lone note below the bar cannot stand out without a second note to compare against");
     assert.deepEqual(pick([], [], s), []);
   });
 
@@ -517,7 +538,7 @@ describe("the settings", () => {
     const dir = mkdtempSync(join(tmpdir(), "ancilla-embed-"));
     try {
       assert.equal(readEmbeddingSettings(dir), null);
-      const settings = parseEmbeddingSettings({ baseUrl: "http://127.0.0.1:8792/v1", model: "m", apiKeyEnv: "SOME_KEY", queryPrefix: "Query: " });
+      const settings = parseEmbeddingSettings({ baseUrl: "http://127.0.0.1:8792/v1", model: "m", apiKeyEnv: "OPENAI_API_KEY", queryPrefix: "Query: " });
       writeEmbeddingSettings(dir, settings);
       assert.deepEqual(readEmbeddingSettings(dir), settings);
       assert.ok(!readFileSync(join(dir, EMBEDDING_FILE), "utf8").includes("secret"), "only the name of a variable is kept, never a key");
@@ -645,7 +666,7 @@ describe("the page's routes for meaning search", () => {
     const { server, url, seen } = await startEmbeddingServer({ key: KEY_VALUE });
     servers.push(server);
     const dir = mkdtempSync(join(tmpdir(), "ancilla-embed-routes-"));
-    process.env["ANCILLA_TEST_EMBED_KEY"] = KEY_VALUE;
+    process.env["ANCILLA_EMBEDDING_API_KEY"] = KEY_VALUE;
     const events: AssistantEvent[] = [];
     const open = () => AssistantService.open(dir, { log: () => undefined, emit: (e) => events.push(e) });
     let service = open();
@@ -656,7 +677,7 @@ describe("the page's routes for meaning search", () => {
       assert.equal(bad.status, 400);
       assert.equal((bad.body as { field: string }).field, "baseUrl");
 
-      const put = await call(service, "PUT", "/api/assistant/embeddings", { baseUrl: url, model: "fake", apiKeyEnv: "ANCILLA_TEST_EMBED_KEY" });
+      const put = await call(service, "PUT", "/api/assistant/embeddings", { baseUrl: url, model: "fake", apiKeyEnv: "ANCILLA_EMBEDDING_API_KEY" });
       assert.equal(put.status, 200);
       assert.equal((put.body as { configured: boolean; keyPresent: boolean }).configured, true);
       assert.equal((put.body as { keyPresent: boolean }).keyPresent, true);
@@ -691,7 +712,7 @@ describe("the page's routes for meaning search", () => {
       service = open();
       assert.equal(service.embeddingStatus().configured, false, "off stays off after a restart");
     } finally {
-      delete process.env["ANCILLA_TEST_EMBED_KEY"];
+      delete process.env["ANCILLA_EMBEDDING_API_KEY"];
       service.close();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -728,5 +749,161 @@ describe("a call", () => {
     assert.ok(took < 900, `the turn waited ${took} ms`);
     assert.ok(block?.includes("beagle puppy"), "and the words still answered");
     r.service.close();
+  });
+});
+
+describe("direct dotInt8 scoring and edge-case hardening", () => {
+  it("guards invalid scale, dimension mismatch, empty inputs, and non-finite query values", () => {
+    const vec = Float32Array.from([0.6, 0.8, 0, 0]);
+    const q = quantizeInt8(vec);
+    assert.equal(dotInt8(vec, q.i8, 0), 0);
+    assert.equal(dotInt8(vec, q.i8, -1), 0);
+    assert.equal(dotInt8(vec, q.i8, Number.NaN), 0);
+    assert.equal(dotInt8(vec, q.i8, Number.POSITIVE_INFINITY), 0);
+    assert.equal(dotInt8(Float32Array.from([0.6, 0.8]), q.i8, q.scale), 0);
+    assert.equal(dotInt8(new Float32Array(0), new Uint8Array(0), 0.1), 0);
+    assert.equal(dotInt8(Float32Array.from([Number.NaN, 0.8, 0, 0]), q.i8, q.scale), 0);
+
+    const expected = dot(vec, dequantizeInt8(q.i8, q.scale));
+    const direct = dotInt8(vec, q.i8, q.scale);
+    assert.ok(Math.abs(direct - expected) < 1e-6);
+  });
+
+  it("scores quantized vectors via scoreVectors matching dequantized dot products and handling zero-norm queries", () => {
+    const r = rig();
+    const a = r.remember("The user drives a Subaru Outback");
+    const b = r.remember("The user has a beagle puppy");
+    const va = unit("Subaru Outback");
+    const vb = unit("beagle puppy");
+    assert.equal(r.store.putVector(a, r.embedder.id, va, "The user drives a Subaru Outback"), true);
+    assert.equal(r.store.putVector(b, r.embedder.id, vb, "The user has a beagle puppy"), true);
+
+    const scopes = [scopeKey({ kind: "global", key: "" })];
+    const scored = r.store.scoreVectors(r.embedder.id, va, scopes, ["active", "contested"]);
+    const deq = r.store.vectorsFor(r.embedder.id, scopes, ["active", "contested"]);
+    assert.equal(scored.length, 2);
+    for (const s of scored) {
+      const match = deq.find((d) => d.item.id === s.item.id)!;
+      assert.ok(Math.abs(s.cosine - dot(va, match.vec)) < 1e-6);
+    }
+
+    const zeroScored = r.store.scoreVectors(r.embedder.id, new Float32Array(va.length), scopes, ["active"]);
+    assert.ok(zeroScored.every((s) => s.cosine === 0));
+    r.service.close();
+  });
+});
+
+describe("embedding SSRF and apiKeyEnv exfiltration guards", () => {
+  it("rejects non-allowlisted apiKeyEnv names across parseEmbeddingSettings, keyIsSet, embedderFor, testEmbedding, and routes", async () => {
+    assert.equal(ALLOWED_EMBEDDING_API_KEY_ENVS.has("AWS_SECRET_ACCESS_KEY"), false);
+    assert.equal(ALLOWED_EMBEDDING_API_KEY_ENVS.has("SOME_KEY"), false);
+    assert.throws(() => parseEmbeddingSettings({ baseUrl: "http://127.0.0.1:8792/v1", model: "m", apiKeyEnv: "AWS_SECRET_ACCESS_KEY" }), /apiKeyEnv/);
+
+    const forgedSettings: EmbeddingSettings = {
+      ...DEFAULT_EMBEDDING_SETTINGS,
+      baseUrl: "http://127.0.0.1:8792/v1",
+      model: "m",
+      apiKeyEnv: "AWS_SECRET_ACCESS_KEY",
+    };
+    const env = { AWS_SECRET_ACCESS_KEY: "super-secret-value" } as NodeJS.ProcessEnv;
+    assert.equal(keyIsSet(forgedSettings, env), false);
+
+    let capturedAuth: string | null = null;
+    const fakeFetch: typeof fetch = async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      capturedAuth = headers.get("authorization");
+      return new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }), { status: 200 });
+    };
+    const embedder = embedderFor(forgedSettings, env, fakeFetch);
+    await embedder.embed(["hello"]);
+    assert.equal(capturedAuth, null, "non-allowlisted apiKeyEnv must never be sent in Authorization header");
+
+    const tested = await testEmbedding(forgedSettings, env, fakeFetch);
+    assert.equal(tested.ok, false);
+    if (!tested.ok) assert.match(tested.error, /allowlisted/i);
+
+    const svc = new AssistantService(MemoryStore.open(":memory:"), { log: () => undefined, emit: () => undefined });
+    try {
+      const invoke = async (method: string, path: string, body: Record<string, unknown>) => {
+        const url = new URL(path, "http://localhost");
+        const reply = await handleAssistant({ get: () => svc, unavailable: () => null }, { method, path: url.pathname, query: url.searchParams, body: async () => body });
+        assert.ok(reply);
+        return reply;
+      };
+      const putRes = await invoke("PUT", "/api/assistant/embeddings", {
+        baseUrl: "http://127.0.0.1:8792/v1",
+        model: "m",
+        apiKeyEnv: "AWS_SECRET_ACCESS_KEY",
+      });
+      assert.equal(putRes.status, 400);
+      const testRes = await invoke("POST", "/api/assistant/embeddings/test", {
+        baseUrl: "http://127.0.0.1:8792/v1",
+        model: "m",
+        apiKeyEnv: "AWS_SECRET_ACCESS_KEY",
+      });
+      assert.equal(testRes.status, 400);
+    } finally {
+      svc.close();
+    }
+  });
+
+  it("blocks private/metadata IPs, internal hostnames, DNS rebinding, and HTTP redirects", async () => {
+    for (const blocked of [
+      "http://169.254.169.254/latest",
+      "http://10.0.0.5/v1",
+      "http://192.168.1.1/v1",
+      "http://[::ffff:127.0.0.1]:8080/v1",
+      "http://[::169.254.169.254]/v1",
+      "http://[::127.0.0.1]/v1",
+      "http://[::10.0.0.1]/v1",
+      "http://[::a9fe:a9fe]/v1",
+      "http://[::7f00:1]/v1",
+      "http://[::2]/v1",
+      "http://metadata.internal/v1",
+      "http://host.local/v1",
+      "http://mybox.ts.net/v1",
+    ]) {
+      assert.throws(() => parseEmbeddingSettings({ baseUrl: blocked, model: "m" }), /baseUrl|private|internal/i, blocked);
+    }
+
+    assert.equal(isExplicitLoopbackHostname("127.0.0.1"), true);
+    assert.equal(isExplicitLoopbackHostname("localhost"), true);
+    assert.equal(isExplicitLoopbackHostname("::1"), true);
+    assert.equal(isExplicitLoopbackHostname("::127.0.0.1"), false);
+    assert.equal(isExplicitLoopbackHostname("::7f00:1"), false);
+    assert.equal(isForbiddenEmbeddingIp("::127.0.0.1", { allowLoopback: true }), true);
+    assert.equal(isForbiddenEmbeddingIp("::169.254.169.254", { allowLoopback: true }), true);
+    assert.equal(isForbiddenEmbeddingIp("::1", { allowLoopback: true }), false);
+
+    // DNS resolution to private/metadata IPs fails validation; explicit localhost resolving to 127.0.0.1 passes; DNS rebinding to ::ffff:127.0.0.1 fails
+    await assert.rejects(
+      () => validateEmbeddingTargetUrl("https://rebind.example.com/v1", {
+        lookup: (async () => [{ address: "169.254.169.254", family: 4 }]) as never,
+      }),
+      /private|link-local|restricted/i,
+    );
+    await assert.rejects(
+      () => validateEmbeddingTargetUrl("http://localhost:8080/v1", {
+        lookup: (async () => [{ address: "127.0.0.1", family: 4 }, { address: "10.0.0.2", family: 4 }]) as never,
+      }),
+      /localhost embedding target must resolve only to loopback/i,
+    );
+    const localUrl = await validateEmbeddingTargetUrl("http://localhost:8080/v1", {
+      lookup: (async () => [{ address: "127.0.0.1", family: 4 }]) as never,
+    });
+    assert.equal(localUrl.hostname, "localhost");
+
+    // 3xx redirects are refused (redirect: "manual")
+    let capturedRedirect: RequestInit["redirect"];
+    const redirectFetch: typeof fetch = async (_url, init) => {
+      capturedRedirect = init?.redirect;
+      return new Response("", { status: 302, headers: { location: "http://169.254.169.254/latest" } });
+    };
+    const embedder = new OpenAiEmbedder({
+      settings: parseEmbeddingSettings({ baseUrl: "http://127.0.0.1:8792/v1", model: "m" }),
+      fetchImpl: redirectFetch,
+    });
+    await assert.rejects(() => embedder.embed(["hi"]), /redirect/i);
+    assert.equal(capturedRedirect, "manual");
   });
 });

@@ -2,10 +2,10 @@ import { assignTaskSteps, assignmentIntent, taskTarget, type VoiceWorker } from 
 import { safeEqual } from "../admission.js";
 import { isRestrictedAssistantUrl } from "../browser/sites.js";
 import { MAX_AVATAR_BYTES, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES } from "./avatars.js";
-import { parseEmbeddingSettings, testEmbedding } from "./embed.js";
+import { parseEmbeddingSettings, testEmbedding, validateEmbeddingTargetUrl } from "./embed.js";
 import { deleteUserModelBlock, listUserModelBlocks, setUserModelBlockPin } from "./graph.js";
 import { evaluateVoiInquiry } from "./innerThoughts.js";
-import { buildPrivilegedPlan } from "./planner.js";
+import { buildPrivilegedPlan, validateAssistantBrowseUrl } from "./planner.js";
 import { DEFAULT_PROFILE } from "./profile.js";
 import { NO_EMBEDDING, type AssistantService } from "./service.js";
 import { ConflictError, EMPTY_BOND, NotFoundError, ValidationError, type ListFilter } from "./store.js";
@@ -158,10 +158,15 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
   }
   if (req.method === "POST" && sub === "/tasks") {
     const rawBody = await req.body();
+    let validatedUrls: string[] | undefined;
+    if (rawBody["urls"] !== undefined) {
+      if (!Array.isArray(rawBody["urls"])) bad("urls must be a list of URLs", "urls");
+      validatedUrls = rawBody["urls"].map((u, idx) => validateAssistantBrowseUrl(u, `urls[${idx}]`));
+    }
     const shouldPlan =
       rawBody["steps"] === undefined &&
       (Array.isArray(rawBody["connectors"]) ||
-        Array.isArray(rawBody["urls"]) ||
+        validatedUrls !== undefined ||
         (rawBody["verifyCommand"] && typeof rawBody["verifyCommand"] === "object") ||
         rawBody["useSkills"] === true);
     const bodyWithPlan = shouldPlan
@@ -172,7 +177,7 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
             cwd: typeof rawBody["cwd"] === "string" ? rawBody["cwd"] : "",
             allowWrites: rawBody["allowWrites"] === true,
             connectors: Array.isArray(rawBody["connectors"]) ? (rawBody["connectors"].filter((c): c is string => typeof c === "string")) : undefined,
-            urls: Array.isArray(rawBody["urls"]) ? (rawBody["urls"].filter((u): u is string => typeof u === "string")) : undefined,
+            urls: validatedUrls,
             verifyCommand:
               rawBody["verifyCommand"] && typeof rawBody["verifyCommand"] === "object"
                 ? (rawBody["verifyCommand"] as { program: string; args?: string[] })
@@ -364,7 +369,9 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
   // Trying an embedding server touches no memory, so it needs (and creates) no assistant file.
   if (req.method === "POST" && sub === "/embeddings/test") {
     try {
-      return { status: 200, body: await testEmbedding(parseEmbeddingSettings(await req.body())) };
+      const settings = parseEmbeddingSettings(await req.body());
+      await validateEmbeddingTargetUrl(settings.baseUrl);
+      return { status: 200, body: await testEmbedding(settings) };
     } catch (error) {
       return replyError(error);
     }
@@ -606,7 +613,9 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
       if (rawKey !== undefined && rawKey !== null && typeof rawKey !== "string") bad("apiKey must be text", "apiKey");
       const current = req.method === "PATCH" ? service.embeddingSettings() : null;
       const merged = current ? { ...current, ...body } : body;
-      service.configureEmbeddings(parseEmbeddingSettings(merged), undefined, typeof rawKey === "string" || rawKey === null ? rawKey : undefined);
+      const settings = parseEmbeddingSettings(merged);
+      await validateEmbeddingTargetUrl(settings.baseUrl);
+      service.configureEmbeddings(settings, undefined, typeof rawKey === "string" || rawKey === null ? rawKey : undefined);
       return { status: 200, body: service.embeddingStatus() };
     }
     if (req.method === "DELETE" && sub === "/embeddings") {

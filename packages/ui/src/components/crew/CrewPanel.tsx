@@ -109,7 +109,7 @@ function locateAndFocusApproval(requestId: string | null): void {
   }
   if (!targetElement) {
     targetElement = document.querySelector<HTMLElement>(
-      '[data-request-panel], section[aria-label="Approval needed"], section[aria-label="Muse has a question"]',
+      '[data-request-panel], section[aria-label="Approval needed"], section[aria-label$="has a question"]',
     );
   }
   if (!targetElement) {

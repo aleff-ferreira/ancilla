@@ -85,7 +85,10 @@ export function activeVoiceProject(state: AppState | null | undefined): string |
 /** Starts a call. Does nothing when one is already live. Must be called from the click that asked for it: the browser ties the microphone prompt and the audio to that gesture. */
 export function startCall(controller: AncillaController, options: TalkOptions = {}): CallSession {
   if (active && callIsLive(active)) return active;
-  const io = browserCallIO(() => controller.voiceSocketUrl());
+  const io = browserCallIO(
+    () => controller.voiceSocketUrl(),
+    () => controller.prepareVoiceSocket(),
+  );
   const project = options.project !== undefined ? options.project : activeVoiceProject(controller.store?.get());
   const session = new CallSession(io, {
     mode: options.mode ?? "hands-free", lang: null, project,

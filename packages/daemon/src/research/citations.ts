@@ -210,6 +210,15 @@ export function buildFinalRegistry(registry: SourceEntry[], curated: CuratedSour
   return merged;
 }
 
+export function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** One code as the writer may spell it: a worker source, a curated source, or a bare worker-local code. */
 const CODE_TOKEN = String.raw`(?:A\d+-S\d+|C\d+|S\d+)`;
 /** A bracket group: `[A1-S2]`, `[A1-S2, A3-S1]` or `[A1-S2; C1]`. Adjacent groups `[A1-S2][A3-S1]` match twice. */
@@ -219,18 +228,92 @@ function splitGroup(group: string): string[] {
   return group.split(/\s*[,;]\s*/).map((code) => code.trim()).filter(Boolean);
 }
 
+function splitMarkdownLinesWithFenceState(text: string): Array<{ line: string; inFence: boolean }> {
+  const lines = text.split("\n");
+  const out: Array<{ line: string; inFence: boolean }> = [];
+  let fence: { char: string; len: number } | null = null;
+  for (const line of lines) {
+    if (fence === null) {
+      const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open) {
+        const marker = open[1] as string;
+        const info = open[2] ?? "";
+        if (!(marker[0] === "`" && info.includes("`"))) {
+          fence = { char: marker[0] as string, len: marker.length };
+          out.push({ line, inFence: true });
+          continue;
+        }
+      }
+      out.push({ line, inFence: false });
+    } else {
+      const close = new RegExp(`^\\s{0,3}${fence.char === "`" ? "`" : "~"}{${fence.len},}\\s*$`);
+      out.push({ line, inFence: true });
+      if (close.test(line)) fence = null;
+    }
+  }
+  return out;
+}
+
+function mapOutsideInlineCode(line: string, fn: (segment: string) => string): string {
+  let out = "";
+  let i = 0;
+  let plainStart = 0;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let ticks = 0;
+    while (i + ticks < line.length && line[i + ticks] === "`") ticks += 1;
+    let closeAt = -1;
+    let scan = i + ticks;
+    while (scan < line.length) {
+      if (line[scan] !== "`") {
+        scan += 1;
+        continue;
+      }
+      let run = 0;
+      while (scan + run < line.length && line[scan + run] === "`") run += 1;
+      if (run === ticks) {
+        closeAt = scan;
+        break;
+      }
+      scan += run;
+    }
+    if (closeAt >= 0) {
+      if (i > plainStart) out += fn(line.slice(plainStart, i));
+      out += line.slice(i, closeAt + ticks);
+      i = closeAt + ticks;
+      plainStart = i;
+    } else {
+      i += ticks;
+    }
+  }
+  if (plainStart < line.length) out += fn(line.slice(plainStart));
+  return out;
+}
+
+function mapOutsideCode(text: string, fn: (segment: string) => string): string {
+  return splitMarkdownLinesWithFenceState(text)
+    .map((entry) => (entry.inFence ? entry.line : mapOutsideInlineCode(entry.line, fn)))
+    .join("\n");
+}
+
 /** Inline citation codes in body order, deduplicated (upstream `extract_cited_codes`). */
 export function extractCitedCodes(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(CODE_GROUP_RE)) {
-    for (const code of splitGroup(match[1] ?? "")) {
-      if (!seen.has(code)) {
-        seen.add(code);
-        out.push(code);
+  mapOutsideCode(text, (segment) => {
+    for (const match of segment.matchAll(CODE_GROUP_RE)) {
+      for (const code of splitGroup(match[1] ?? "")) {
+        if (!seen.has(code)) {
+          seen.add(code);
+          out.push(code);
+        }
       }
     }
-  }
+    return segment;
+  });
   return out;
 }
 
@@ -238,18 +321,37 @@ function stripCitationPlan(text: string): string {
   return text.replace(/<CitationPlanList>[\s\S]*?<\/CitationPlanList>\s*/gi, "").trim();
 }
 
-/** The report body without any Sources or References section the writer produced despite the rules. */
+/** The report body without any trailing Sources or References section the writer produced despite the rules. */
 function bodyWithoutSources(text: string): string {
-  const cleaned = stripCitationPlan(text);
-  const header = /^#{1,3}\s+(?:Sources|References)\s*$/im.exec(cleaned);
-  if (!header) return cleaned;
-  return cleaned.slice(0, header.index).trimEnd();
+  const cleaned = stripCitationPlan(text).replace(/\r\n?/g, "\n");
+  const lines = splitMarkdownLinesWithFenceState(cleaned);
+  let headingIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const entry = lines[i]!;
+    if (entry.inFence) continue;
+    if (/^#{1,3}\s+(?:Sources|References)\s*$/i.test(entry.line)) {
+      const hasFollowingHeading = lines.slice(i + 1).some((later) => !later.inFence && /^#{1,6}\s+\S/.test(later.line));
+      if (!hasFollowingHeading) {
+        headingIdx = i;
+      }
+      break;
+    }
+  }
+  if (headingIdx < 0) return cleaned;
+  return lines
+    .slice(0, headingIdx)
+    .map((e) => e.line)
+    .join("\n")
+    .trimEnd();
 }
 
 /** Link text keeps its brackets literal; a URL with spaces or parentheses goes in angle brackets so it parses whole. */
 export function markdownLink(title: string, url: string): string {
-  const text = title.replace(/([\[\]\\])/g, "\\$1");
-  const target = /[\s()<>]/.test(url) ? `<${url.replace(/[<>]/g, (c) => encodeURIComponent(c))}>` : url;
+  const cleanTitle = title.replace(/[\r\n]+/g, " ").trim() || "Untitled";
+  const text = cleanTitle.replace(/([\[\]\\])/g, "\\$1");
+  const cleanUrl = url.replace(/[\r\n]+/g, "").trim();
+  if (!isSafeHttpUrl(cleanUrl)) return text;
+  const target = /[\s()<>]/.test(cleanUrl) ? `<${cleanUrl.replace(/[<>]/g, (c) => encodeURIComponent(c))}>` : cleanUrl;
   return `[${text}](${target})`;
 }
 
@@ -286,15 +388,22 @@ const TRAILING_URL = /^(.*?)\s*\(?\s*(https?:\/\/\S+?)\)?\s*$/;
  * reference definition is not a citation and keeps its brackets.
  */
 export function modernizeCitations(report: string): string {
-  const lines = report.replace(/\r\n?/g, "\n").split("\n");
+  const normalized = report.replace(/\r\n?/g, "\n");
+  const fencedLines = splitMarkdownLinesWithFenceState(normalized);
   let headingAt = -1;
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (/^#{1,3}\s+(?:Sources|References)\s*$/i.test(lines[i] as string)) {
-      headingAt = i;
+  for (let i = fencedLines.length - 1; i >= 0; i -= 1) {
+    const entry = fencedLines[i]!;
+    if (entry.inFence) continue;
+    if (/^#{1,3}\s+(?:Sources|References)\s*$/i.test(entry.line)) {
+      const hasFollowingHeading = fencedLines.slice(i + 1).some((later) => !later.inFence && /^#{1,6}\s+\S/.test(later.line));
+      if (!hasFollowingHeading) {
+        headingAt = i;
+      }
       break;
     }
   }
   if (headingAt < 0) return report;
+  const lines = fencedLines.map((e) => e.line);
   const numbers = new Set<string>();
   const sources = lines.slice(headingAt + 1).map((line) => {
     const match = LEGACY_SOURCE_LINE.exec(line.trim());
@@ -303,15 +412,16 @@ export function modernizeCitations(report: string): string {
     if (!located) return line;
     const number = (match[1] ?? match[2]) as string;
     const url = located[2] as string;
+    if (!isSafeHttpUrl(url)) return line;
     const title = (located[1] as string).trim().replace(/[\s:–-]+$/, "") || url;
     numbers.add(number);
     return `[^${number}]: ${markdownLink(title, url)}`;
   });
   if (numbers.size === 0) return report;
-  const body = lines
-    .slice(0, headingAt)
-    .join("\n")
-    .replace(/\[(\d+)\](?![(:])/g, (whole, number: string) => (numbers.has(number) ? `[^${number}]` : whole));
+  const rawBody = lines.slice(0, headingAt).join("\n");
+  const body = mapOutsideCode(rawBody, (segment) =>
+    segment.replace(/\[(\d+)\](?![(:])/g, (whole, number: string) => (numbers.has(number) ? `[^${number}]` : whole)),
+  );
   return [body, lines[headingAt], ...sources].join("\n");
 }
 
@@ -334,18 +444,20 @@ export function finalizeCitations(report: string, registry: SourceEntry[]): Fina
   const numberOf = new Map<string, number>();
   valid.forEach((code, index) => numberOf.set(code, index + 1));
 
-  const rewritten = body.replace(CODE_GROUP_RE, (_whole, group: string) => {
-    const known: string[] = [];
-    const unknown: string[] = [];
-    for (const code of splitGroup(group)) {
-      const number = numberOf.get(code);
-      if (number !== undefined) known.push(`[^${number}]`);
-      else unknown.push(code);
-    }
-    if (unknown.length === 0) return known.join("");
-    if (known.length === 0) return unknown.join(", ");
-    return `${known.join("")} ${unknown.join(", ")}`;
-  });
+  const rewritten = mapOutsideCode(body, (segment) =>
+    segment.replace(CODE_GROUP_RE, (_whole, group: string) => {
+      const known: string[] = [];
+      const unknown: string[] = [];
+      for (const code of splitGroup(group)) {
+        const number = numberOf.get(code);
+        if (number !== undefined) known.push(`[^${number}]`);
+        else unknown.push(code);
+      }
+      if (unknown.length === 0) return known.join("");
+      if (known.length === 0) return unknown.join(", ");
+      return `${known.join("")} ${unknown.join(", ")}`;
+    }),
+  );
 
   const citedEntries = valid.map((code) => byCode.get(code) as SourceEntry);
   if (citedEntries.length === 0) {

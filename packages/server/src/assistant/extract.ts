@@ -1,4 +1,5 @@
 import { GLOBAL, type Basis, type Candidate, type MemoryKind, type Scope, type SourceInput, type Trust } from "./types.js";
+import { looksSecret } from "./secrets.js";
 import { fold, identifiersOf, parseWhen, squash } from "./text.js";
 
 /**
@@ -35,13 +36,83 @@ const MAX_STATEMENT = 600;
 /** Something that changes is believed for this long before it must be checked again. */
 const VOLATILE_MS = 14 * 24 * 3_600_000;
 
+function stripInlineMultiTicks(line: string): string {
+  const fenceRe = /(`{3,}|~{3,})/g;
+  let out = "";
+  let cursor = 0;
+  for (;;) {
+    fenceRe.lastIndex = cursor;
+    const match = fenceRe.exec(line);
+    if (!match) break;
+    const marker = match[1]!;
+    const fenceChar = marker[0]!;
+    const fenceLen = marker.length;
+    const needle = fenceChar.repeat(fenceLen);
+    const closeIdx = line.indexOf(needle, match.index + fenceLen);
+    if (closeIdx < 0) {
+      out += line.slice(cursor, match.index + fenceLen);
+      cursor = match.index + fenceLen;
+      continue;
+    }
+    out += line.slice(cursor, match.index);
+    out += " ";
+    let end = closeIdx + fenceLen;
+    while (end < line.length && line[end] === fenceChar) {
+      end += 1;
+    }
+    cursor = end;
+  }
+  out += line.slice(cursor);
+  return out;
+}
+
+/** Strips CommonMark backtick (```) and tilde (~~~) fenced code blocks and inline ```/~~~ spans in linear time. */
+function stripCodeFences(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const kept: string[] = [];
+  let inFence: { char: string; len: number } | null = null;
+
+  for (const line of lines) {
+    if (inFence) {
+      const closeMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1]![0] === inFence.char && closeMatch[1]!.length >= inFence.len) {
+        inFence = null;
+        kept.push(" ");
+      }
+      continue;
+    }
+
+    const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const fenceChar = marker[0]!;
+      const info = openMatch[2] ?? "";
+      if (fenceChar !== "`" || !info.includes("`")) {
+        inFence = { char: fenceChar, len: marker.length };
+        kept.push(" ");
+        continue;
+      }
+    }
+
+    kept.push(stripInlineMultiTicks(line));
+  }
+
+  return kept.join("\n");
+}
+
 /** What is left of a message once the parts that are not the user's own words are taken out. */
 export function ownWords(text: string): string {
-  let t = text.slice(0, READ_LIMIT);
-  t = t.replace(/```[\s\S]*?(?:```|$)/g, " ");
+  let t = stripCodeFences(text);
+  const innerTagRe =
+    /<(tool|file|document|untrusted|assistant-memory)\b[^>]*>(?:[^<]|<(?!(?:tool|file|document|untrusted|assistant-memory)\b))*?<\/\1\s*>/gi;
+  for (let pass = 0; pass < 32; pass += 1) {
+    const next = t.replace(innerTagRe, " ");
+    if (next === t) break;
+    t = next;
+  }
+  t = t.replace(/<(tool|file|document|untrusted|assistant-memory)\b[^>]*>[\s\S]*$/gi, " ");
   t = t.replace(/^[ \t]*>.*$/gm, " ");
-  t = t.replace(/<(?:tool|file|document|untrusted)[^>]*>[\s\S]*?<\/(?:tool|file|document|untrusted)>/gi, " ");
-  return t;
+  return t.slice(0, READ_LIMIT);
 }
 
 /** Sentences, without splitting an identifier such as docs/NOTES.md or 1.2.3 at its dots, while also splitting lowercase ASR sentences. */
@@ -455,6 +526,13 @@ const IMPLICIT_RULES: Rule[] = [
     test: (s) => {
       const m = /^our\s+([\w][\w\s'-]{1,36}?)\s+(?:is|are|=|lives in|runs on|goes in)\s+\S/i.exec(s);
       if (!m) return null;
+      if (
+        /(?:^|[^a-z0-9])(?:password|passwd|pwd|passphrase|secret|token|api[-_\s]?key|private[-_\s]?key|access[-_\s]?key|secret[-_\s]?key|credential|pin)(?:$|[^a-z0-9])/i.test(
+          m[1] as string,
+        )
+      ) {
+        return null;
+      }
       return {
         kind: "fact",
         slot: `project.${fold(m[1] as string).replace(/\s+/g, " ").trim()}`,
@@ -469,7 +547,7 @@ const IMPLICIT_RULES: Rule[] = [
     name: "implicit.infra_fact",
     test: (s) => {
       if (
-        /^the\s+(?:[\w-]+\s+){0,3}?(?:server|cluster|database|db|branch|license|licence|bucket|registry|endpoint|url|port|host|region|ttl|limit|quota|roadmap|vpn|password|token|key|cert(?:ificate)?)\s+(?:is|are|lives|runs|goes|rotates|expires|drops|starts|ends)\b\s+\S/i.test(
+        /^the\s+(?:[\w-]+\s+){0,3}?(?:(?:server|cluster|database|db|branch|license|licence|bucket|registry|endpoint|url|port|host|region|ttl|limit|quota|roadmap|vpn|cert(?:ificate)?)\s+(?:is|are|lives|runs|goes|rotates|expires|drops|starts|ends)|(?:password|token|key)\s+(?:rotates|expires))\b\s+\S/i.test(
           s,
         )
       ) {
@@ -496,7 +574,9 @@ const IMPLICIT_RULES: Rule[] = [
  */
 export function extractImplicitCandidates(message: string, ctx: ExtractContext): Candidate[] {
   if (ctx.role !== "user") return [];
-  const explicit = extractCandidates(message, ctx);
+  const explicit = extractCandidates(message, ctx).filter(
+    (c) => c.intent === "forget" || (looksSecret(c.text) === null && looksSecret(c.source.excerpt) === null),
+  );
   const explicitTexts = new Set(explicit.map((c) => fold(c.text)));
   const out: Candidate[] = [...explicit];
 
@@ -526,6 +606,7 @@ export function extractImplicitCandidates(message: string, ctx: ExtractContext):
     }
     if (!matched) continue;
     const cleanText = squash(matched.text).replace(/[.!]+$/, "");
+    if (looksSecret(rawTrimmed) !== null || looksSecret(cleanText) !== null) continue;
     if (explicitTexts.has(fold(cleanText))) continue;
     explicitTexts.add(fold(cleanText));
 

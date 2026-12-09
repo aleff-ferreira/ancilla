@@ -6,6 +6,7 @@ import { useSampled } from "../../app/sampled.js";
 import type { AncillaController } from "../../model/controller.js";
 import { buildTurns, type EchoAttachment, type LocalEcho, type ThreadFold, type TurnView } from "../../model/fold.js";
 import { describeTool, formatClock, formatDuration, formatFullDate, formatSpeed, formatTokens, parseArgs, toolKind } from "../../model/format.js";
+import { providerBadgeName } from "../../model/models.js";
 import { streamingSpeed, turnCosts, turnSpeeds, type TurnCost, type TurnSpeed } from "../../model/usage.js";
 import { turnCostLabel, turnCostTip } from "../../model/usage-labels.js";
 import { stuckThread } from "../../model/errors.js";
@@ -21,6 +22,7 @@ import { Button, IconButton, Shimmer, Spinner, cn } from "../ui/primitives.js";
 import { Collapse, PixelLoader } from "../ui/sourced.js";
 import { AgentText, CompactionRow, DiffChips, GenericRow, ReasoningRow, ShellRow, SteerBubble, SubagentRow, ToolRow, type Gate } from "./items.js";
 import { CrewAnchorRow } from "../crew/CrewAnchorRow.js";
+import { OrchestratorRunRow } from "../orchestrator/OrchestratorRunRow.js";
 import { ResearchRunRow } from "./ResearchRunRow.js";
 
 type GateMapping = Record<string, Gate>;
@@ -257,12 +259,21 @@ function UserPromptBubble({ item, sentAt, files = [], sessionId, running, readOn
   );
 }
 
+function useSessionProviderLabel(sessionId?: string | null): string {
+  return useApp((s) => {
+    const pid = sessionId ? s.sessions[sessionId]?.providerId : undefined;
+    if (!pid || pid === "muse") return "Muse";
+    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
+  });
+}
+
 function LocalShellExecutionRow({ run, sessionId }: { run: ShellRun; sessionId: string }) {
   const ctrl = useController();
+  const providerLabel = useSessionProviderLabel(sessionId);
   const hasFailed = run.exitCode !== 0;
   const stdoutOutput = run.output.trim();
 
-  return <section className="enter-up flex flex-col gap-1.5" aria-label={`Command ${run.command}`}><div className="flex items-center gap-2"><TerminalWindowIcon size={14} className="shrink-0 text-subtle" /><span className="shrink-0 text-xs text-muted">You ran</span><code className="min-w-0 flex-1 truncate rounded-md bg-sunken px-1.5 py-0.5 font-mono text-xs text-fg">{run.command}</code>{hasFailed && <span className="shrink-0 text-xs text-danger-text">Exit {run.exitCode ?? "?"}</span>}{run.durationMs !== null && <span className="shrink-0 text-2xs text-subtle tabular-nums">{formatDuration(run.durationMs)}</span>}<Tip label="Muse did not see this run; this sends it the command and its output"><Button size="sm" variant="ghost" onClick={() => void ctrl.sendShellOutput(sessionId, run)}>Send to Muse</Button></Tip></div>{stdoutOutput && <CodeBlock code={run.truncated ? `[earlier output dropped]\n${stdoutOutput}` : stdoutOutput} language="text" className="my-0" />}</section>;
+  return <section className="enter-up flex flex-col gap-1.5" aria-label={`Command ${run.command}`}><div className="flex items-center gap-2"><TerminalWindowIcon size={14} className="shrink-0 text-subtle" /><span className="shrink-0 text-xs text-muted">You ran</span><code className="min-w-0 flex-1 truncate rounded-md bg-sunken px-1.5 py-0.5 font-mono text-xs text-fg">{run.command}</code>{hasFailed && <span className="shrink-0 text-xs text-danger-text">Exit {run.exitCode ?? "?"}</span>}{run.durationMs !== null && <span className="shrink-0 text-2xs text-subtle tabular-nums">{formatDuration(run.durationMs)}</span>}<Tip label={`${providerLabel} did not see this run; this sends it the command and its output`}><Button size="sm" variant="ghost" onClick={() => void ctrl.sendShellOutput(sessionId, run)}>Send to {providerLabel}</Button></Tip></div>{stdoutOutput && <CodeBlock code={run.truncated ? `[earlier output dropped]\n${stdoutOutput}` : stdoutOutput} language="text" className="my-0" />}</section>;
 }
 
 function InTransitPromptIndicator({ echo }: { echo: LocalEcho }) {
@@ -273,10 +284,11 @@ function InTransitPromptIndicator({ echo }: { echo: LocalEcho }) {
 function UnconfirmedOutcomeBanner({ sessionId, latest }: { sessionId: string; latest: boolean }) {
   const ctrl = useController();
   const isRefreshing = useApp((s) => s.threads[sessionId]?.load === "loading");
+  const providerLabel = useSessionProviderLabel(sessionId);
 
   if (!latest) return <p className="flex min-w-0 items-center gap-1.5 text-xs text-subtle"><ClockCounterClockwiseIcon size={12} className="shrink-0" /><span className="shrink-0">Outcome not saved yet</span></p>;
 
-  return <div className="flex items-start gap-3 rounded-xl bg-sunken px-3.5 py-3 shadow-[0_0_0_1px_var(--border)]"><ClockCounterClockwiseIcon size={15} className="mt-0.5 shrink-0 text-subtle" /><div className="min-w-0 flex-1"><p role="status" className="text-sm font-medium text-fg">Outcome not saved yet</p><p className="mt-0.5 text-xs text-muted">Muse reports this turn is over, but the saved history Ancilla could read stops before it ends. Nothing was sent again.</p></div><Button size="sm" loading={isRefreshing} onClick={() => void ctrl.retryStalledThread(sessionId)}>Reload results</Button></div>;
+  return <div className="flex items-start gap-3 rounded-xl bg-sunken px-3.5 py-3 shadow-[0_0_0_1px_var(--border)]"><ClockCounterClockwiseIcon size={15} className="mt-0.5 shrink-0 text-subtle" /><div className="min-w-0 flex-1"><p role="status" className="text-sm font-medium text-fg">Outcome not saved yet</p><p className="mt-0.5 text-xs text-muted">{providerLabel} reports this turn is over, but the saved history Ancilla could read stops before it ends. Nothing was sent again.</p></div><Button size="sm" loading={isRefreshing} onClick={() => void ctrl.retryStalledThread(sessionId)}>Reload results</Button></div>;
 }
 
 interface TurnFailureBannerProps { message: string; retryable: boolean; prompt: string | null; sessionId: string; turnId: string | null; readOnly: boolean; followed: boolean; files: AttachmentView[]; }
@@ -285,6 +297,14 @@ function TurnExecutionFailureBanner({ message, retryable, prompt, sessionId, tur
   const ctrl = useController();
   const containsImages = files.some((f) => f.kind === "image");
   const threadStallInfo = stuckThread(message, { ownImages: containsImages });
+  const supportsCompact = useApp((s) => {
+    const sess = s.sessions[sessionId];
+    const pid = sess?.providerId;
+    return sess?.capabilities?.supportsCompact
+      ?? (pid && pid !== "muse" ? s.providers?.find((p) => p.id === pid)?.capabilities.supportsCompact : undefined)
+      ?? true;
+  });
+  const effectiveRemedy = threadStallInfo?.remedy === "compact" && !supportsCompact ? "fresh" : threadStallInfo?.remedy;
 
   const executeRetryWithFiles = (action: (pack: FilePayloadPack) => Promise<unknown>) => {
     void readAttachedFilesAgain(ctrl, files, async (pack) => {
@@ -293,16 +313,18 @@ function TurnExecutionFailureBanner({ message, retryable, prompt, sessionId, tur
     });
   };
 
-  return <div className="flex items-start gap-3 rounded-xl bg-danger-soft px-3.5 py-3" role="alert"><WarningCircleIcon size={16} className="mt-0.5 shrink-0 text-danger" /><div className="min-w-0 flex-1"><p className="text-sm font-medium text-fg">{threadStallInfo ? "This thread cannot go on as it is" : followed ? "An earlier turn failed" : "This turn failed"}</p><p className="mt-0.5 text-sm break-words text-muted">{threadStallInfo ? threadStallInfo.message : message}</p>{threadStallInfo && <p className="mt-1 text-2xs break-words text-subtle">{message}</p>}</div>{threadStallInfo && threadStallInfo.remedy !== "none" && !readOnly ? (<Tip label={threadStallInfo.remedy === "compact" ? "Summarize the history, leave behind what cannot be sent, and carry on" : "Start a thread beside this one, without the history that cannot be sent"}><Button size="sm" onClick={() => { const textPrompt = prompt; executeRetryWithFiles((pack) => threadStallInfo.remedy === "compact" ? ctrl.compactAndRetry(sessionId, textPrompt, pack) : ctrl.freshThread(sessionId, textPrompt, pack)); }}>{threadStallInfo.remedy === "compact" ? (<><ArrowCounterClockwiseIcon size={13} /> {prompt ? "Compact and retry" : "Compact this thread"}</>) : (<><NotePencilIcon size={13} /> Start a fresh thread</>)}</Button></Tip>) : threadStallInfo && threadStallInfo.remedy === "none" && !readOnly ? (<Tip label="If the image you sent opens fine elsewhere, an older one in this thread is the unreadable one"><Button size="sm" variant="secondary" onClick={() => { ctrl.dismissTurnError(sessionId, turnId); void ctrl.compactAndRetry(sessionId, null); }}><ArrowCounterClockwiseIcon size={13} /> Compact the thread</Button></Tip>) : prompt && retryable ? (<Tip label="Send the same prompt again"><Button size="sm" variant="secondary" onClick={() => executeRetryWithFiles((pack) => ctrl.retryTurn(sessionId, prompt, pack))}><ArrowCounterClockwiseIcon size={13} /> Retry</Button></Tip>) : null}<Tip label="Dismiss"><IconButton size="sm" label="Dismiss this error" className="-mt-0.5 -mr-1 shrink-0" onClick={() => ctrl.dismissTurnError(sessionId, turnId)}><XIcon size={13} /></IconButton></Tip></div>;
+  return <div className="flex items-start gap-3 rounded-xl bg-danger-soft px-3.5 py-3" role="alert"><WarningCircleIcon size={16} className="mt-0.5 shrink-0 text-danger" /><div className="min-w-0 flex-1"><p className="text-sm font-medium text-fg">{threadStallInfo ? "This thread cannot go on as it is" : followed ? "An earlier turn failed" : "This turn failed"}</p><p className="mt-0.5 text-sm break-words text-muted">{threadStallInfo ? threadStallInfo.message : message}</p>{threadStallInfo && <p className="mt-1 text-2xs break-words text-subtle">{message}</p>}</div>{threadStallInfo && effectiveRemedy && effectiveRemedy !== "none" && !readOnly ? (<Tip label={effectiveRemedy === "compact" ? "Summarize the history, leave behind what cannot be sent, and carry on" : "Start a thread beside this one, without the history that cannot be sent"}><Button size="sm" onClick={() => { const textPrompt = prompt; executeRetryWithFiles((pack) => effectiveRemedy === "compact" ? ctrl.compactAndRetry(sessionId, textPrompt, pack) : ctrl.freshThread(sessionId, textPrompt, pack)); }}>{effectiveRemedy === "compact" ? (<><ArrowCounterClockwiseIcon size={13} /> {prompt ? "Compact and retry" : "Compact this thread"}</>) : (<><NotePencilIcon size={13} /> Start a fresh thread</>)}</Button></Tip>) : threadStallInfo && threadStallInfo.remedy === "none" && !readOnly ? (<Tip label="If the image you sent opens fine elsewhere, an older one in this thread is the unreadable one"><Button size="sm" variant="secondary" onClick={() => { ctrl.dismissTurnError(sessionId, turnId); if (supportsCompact) { void ctrl.compactAndRetry(sessionId, null); } else { void ctrl.freshThread(sessionId, null); } }}><ArrowCounterClockwiseIcon size={13} /> {supportsCompact ? "Compact the thread" : "Start a fresh thread"}</Button></Tip>) : prompt && retryable ? (<Tip label="Send the same prompt again"><Button size="sm" variant="secondary" onClick={() => executeRetryWithFiles((pack) => ctrl.retryTurn(sessionId, prompt, pack))}><ArrowCounterClockwiseIcon size={13} /> Retry</Button></Tip>) : null}<Tip label="Dismiss"><IconButton size="sm" label="Dismiss this error" className="-mt-0.5 -mr-1 shrink-0" onClick={() => ctrl.dismissTurnError(sessionId, turnId)}><XIcon size={13} /></IconButton></Tip></div>;
 }
 
 function SessionLoadFailureView({ sessionId, message }: { sessionId: string; message: string | null }) {
   const ctrl = useController();
-  return <div className="flex items-start gap-3 rounded-xl bg-danger-soft px-3.5 py-3" role="alert"><WarningCircleIcon size={16} className="mt-0.5 shrink-0 text-danger" /><div className="min-w-0 flex-1"><p className="text-sm font-medium text-fg">Could not open this thread</p><p className="mt-0.5 text-sm break-words text-muted">{message ?? "Muse did not answer."}</p></div><Button size="sm" onClick={() => void ctrl.loadThread(sessionId)}>Try again</Button></div>;
+  const providerLabel = useSessionProviderLabel(sessionId);
+  return <div className="flex items-start gap-3 rounded-xl bg-danger-soft px-3.5 py-3" role="alert"><WarningCircleIcon size={16} className="mt-0.5 shrink-0 text-danger" /><div className="min-w-0 flex-1"><p className="text-sm font-medium text-fg">Could not open this thread</p><p className="mt-0.5 text-sm break-words text-muted">{message ?? `${providerLabel} did not answer.`}</p></div><Button size="sm" onClick={() => void ctrl.loadThread(sessionId)}>Try again</Button></div>;
 }
 
-function FreshThreadCleanSlate() {
-  return <div className="flex flex-col items-center pt-[14vh] text-center"><p className="font-display text-2xl text-fg">A clean slate</p><p className="mt-2 max-w-[44ch] text-sm text-muted">Describe the change you want. Muse reads the project, runs what it needs, and asks before anything risky.</p></div>;
+function FreshThreadCleanSlate({ sessionId }: { sessionId: string }) {
+  const providerLabel = useSessionProviderLabel(sessionId);
+  return <div className="flex flex-col items-center pt-[14vh] text-center"><p className="font-display text-2xl text-fg">A clean slate</p><p className="mt-2 max-w-[44ch] text-sm text-muted">Describe the change you want. {providerLabel} reads the project, runs what it needs, and asks before anything risky.</p></div>;
 }
 
 function TranscriptSkeletonCards() {
@@ -405,10 +427,20 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
     });
     const shellElements = (thread.shellRuns ?? []).map((s) => ({ kind: "run" as const, at: Date.parse(s.at) || 0, run: s }));
     const researchElements = (thread.researchRuns ?? []).map((r) => ({ kind: "research" as const, at: Date.parse(r.createdAt) || 0, run: r }));
-    return [...turnElements, ...shellElements, ...researchElements].sort((x, y) => x.at - y.at);
-  }, [turnViews, thread.shellRuns, thread.researchRuns]);
+    const orchestratorElements = (thread.orchestratorRuns ?? []).map((r) => ({ kind: "orchestrator" as const, at: Date.parse(r.createdAt) || 0, run: r }));
+    return [...turnElements, ...shellElements, ...researchElements, ...orchestratorElements].sort((x, y) => x.at - y.at);
+  }, [turnViews, thread.shellRuns, thread.researchRuns, thread.orchestratorRuns]);
 
   const latestResearchReportId = useMemo(() => newestReportedRun(thread.researchRuns ?? []), [thread.researchRuns]);
+  const latestOrchestratorRunId = useMemo(() => {
+    const runs = thread.orchestratorRuns ?? [];
+    if (runs.length === 0) return null;
+    let newest = runs[0]!;
+    for (const r of runs) {
+      if ((Date.parse(r.createdAt) || 0) >= (Date.parse(newest.createdAt) || 0)) newest = r;
+    }
+    return newest.runId;
+  }, [thread.orchestratorRuns]);
 
   const terminalTurnKey = useMemo(() => {
     for (let pos = chronologicalEntries.length - 1; pos >= 0; pos -= 1) {
@@ -453,13 +485,14 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
   }, [scrollRef, scrollToBottom]);
 
   const isTranscriptBlank = chronologicalEntries.length === 0 && visibleEchoPrompts.length === 0;
+  const providerLabel = useSessionProviderLabel(sessionId);
 
   return (
     <FileLinksContext.Provider value={markdownFileHandlers}>
       <div className="relative min-h-0 flex-1">
         <div ref={scrollRef} className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]">
           <div ref={contentRef} className="mx-auto flex w-full max-w-[800px] flex-col gap-9 px-4 pt-8 pb-10 @min-[520px]:px-6">
-            {thread.truncated && <p className="text-center text-xs text-subtle">Earlier turns are not shown. Open the session in Muse to see the full history.</p>}
+            {thread.truncated && <p className="text-center text-xs text-subtle">Earlier turns are not shown. Open the session in {providerLabel} to see the full history.</p>}
             {thread.load === "loading" && isTranscriptBlank && <TranscriptSkeletonCards />}
             {chronologicalEntries.map((entry) =>
               entry.kind === "turn" ? (
@@ -478,13 +511,15 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
                 />
               ) : entry.kind === "run" ? (
                 <LocalShellExecutionRow key={entry.run.id} run={entry.run} sessionId={sessionId} />
+              ) : entry.kind === "orchestrator" ? (
+                <OrchestratorRunRow key={entry.run.runId} run={entry.run} sessionId={sessionId} latest={entry.run.runId === latestOrchestratorRunId} />
               ) : (
                 <ResearchRunRow key={entry.run.runId} run={entry.run} sessionId={sessionId} latest={entry.run.runId === latestResearchReportId} />
               )
             )}
             {visibleEchoPrompts.map((echo) => <InTransitPromptIndicator key={echo.localId} echo={echo} />)}
             {thread.load === "error" && <SessionLoadFailureView sessionId={sessionId} message={thread.error} />}
-            {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate />}
+            {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate sessionId={sessionId} />}
           </div>
         </div>
         {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-brand-line/45 bg-raised/90 px-3 text-xs font-medium text-muted shadow-pop backdrop-blur-md transition-colors hover:border-brand-line hover:text-fg"><ArrowDownIcon size={13} /> Latest</button></div>)}

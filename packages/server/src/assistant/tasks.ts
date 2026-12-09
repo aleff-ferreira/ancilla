@@ -1,8 +1,14 @@
 import type { ProviderId } from "@ancilla/daemon";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { validateCheckCommand } from "./brain-step.js";
-import { DAG_STEP_KINDS, validateDagTopology, validateVerifyCommandSpec, type DagStepKind } from "./planner.js";
+import { scrubbedCheckEnv } from "./brain-step.js";
+import {
+  DAG_STEP_KINDS,
+  validateAssistantBrowseUrl,
+  validateDagTopology,
+  validateVerifyCommandSpec,
+  type DagStepKind,
+} from "./planner.js";
 import { nextRun, SCHEDULE_LIMITS, validZone, type ScheduleKind } from "./schedule.js";
 import { looksSecret } from "./secrets.js";
 import { ConflictError, NotFoundError, ValidationError, type MemoryStore, type Param, type Row } from "./store.js";
@@ -254,9 +260,8 @@ export function parseVerifier(value: unknown, field: string): Verifier {
   if (v["type"] === "file_exists") return { type: "file_exists", path: projectPath(v["path"], `${field}.path`) };
   if (v["type"] === "file_contains") return { type: "file_contains", path: projectPath(v["path"], `${field}.path`), text: words(v["text"], `${field}.text`, 500) };
   if (v["type"] === "command") {
-    const checked = validateCheckCommand(words(v["program"], `${field}.program`, 80), v["args"]);
-    if (!checked.ok) throw new ValidationError(field, checked.reason);
-    return { type: "command", program: checked.program, args: checked.args };
+    const valid = validateVerifyCommandSpec({ program: words(v["program"], `${field}.program`, 80), args: v["args"] });
+    return { type: "command", program: valid.program, args: valid.args };
   }
   if (v["type"] === "manual") return { type: "manual" };
   throw new ValidationError(field, `${field}.type must be file_exists, file_contains, command or manual`);
@@ -281,7 +286,7 @@ export function parseSteps(value: unknown, field: string, allowWrites: boolean):
             : "read";
     const effect = o["effect"] === undefined ? defaultEffect : o["effect"];
     if (effect !== "read" && effect !== "write") throw new ValidationError(`${field}[${i}].effect`, "effect must be read or write");
-    if (effect === "write" && !allowWrites && stepKind === "provider_turn") {
+    if ((effect === "write" || stepKind === "connector_write" || stepKind === "browser_act") && !allowWrites) {
       throw new ValidationError(`${field}[${i}].effect`, "this task may not change anything: project writes are off for it");
     }
     const dependsOnRaw = o["dependsOn"];
@@ -292,6 +297,16 @@ export function parseSteps(value: unknown, field: string, allowWrites: boolean):
       }
       dependsOn = dependsOnRaw as number[];
     }
+    let capabilitySpec =
+      o["capabilitySpec"] && typeof o["capabilitySpec"] === "object" && !Array.isArray(o["capabilitySpec"])
+        ? { ...(o["capabilitySpec"] as Record<string, unknown>) }
+        : null;
+    if (stepKind === "verify_command") {
+      capabilitySpec = validateVerifyCommandSpec(capabilitySpec);
+    } else if (stepKind === "browser_extract" || stepKind === "browser_act") {
+      const validUrl = validateAssistantBrowseUrl(capabilitySpec?.["url"], `${field}[${i}].capabilitySpec.url`);
+      capabilitySpec = { ...(capabilitySpec ?? {}), url: validUrl };
+    }
     return {
       title: words(o["title"], `${field}[${i}].title`, 200),
       prompt: o["prompt"] === undefined || o["prompt"] === null ? null : words(o["prompt"], `${field}[${i}].prompt`, 4000),
@@ -299,7 +314,7 @@ export function parseSteps(value: unknown, field: string, allowWrites: boolean):
       verifier: o["verifier"] === undefined || o["verifier"] === null ? null : parseVerifier(o["verifier"], `${field}[${i}].verifier`),
       stepKind,
       dependsOn,
-      capabilitySpec: o["capabilitySpec"] && typeof o["capabilitySpec"] === "object" && !Array.isArray(o["capabilitySpec"]) ? (o["capabilitySpec"] as Record<string, unknown>) : null,
+      capabilitySpec,
       outputSchema: o["outputSchema"] && typeof o["outputSchema"] === "object" && !Array.isArray(o["outputSchema"]) ? (o["outputSchema"] as Record<string, unknown>) : null,
       fallbackOnFail: typeof o["fallbackOnFail"] === "string" ? words(o["fallbackOnFail"], `${field}[${i}].fallbackOnFail`, 200) : null,
       maxRetries: o["maxRetries"] === undefined ? 2 : whole(o["maxRetries"], `${field}[${i}].maxRetries`, 0, 5),
@@ -933,7 +948,7 @@ export function runVerifyExec(program: string, args: readonly string[], cwd: str
     execFile(
       program,
       [...args],
-      { cwd, timeout: 60_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+      { cwd, env: scrubbedCheckEnv(), timeout: 60_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         const combined = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
         if (!err) {

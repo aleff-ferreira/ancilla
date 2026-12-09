@@ -4,6 +4,8 @@ import type {
   CompanionFleetSnapshot,
   DiscoveredFleetMachine,
   LocalProviderDiscoveryResult,
+  LocalRuntimeStatusView,
+  LocalRuntimeUpdateCheckView,
 } from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
 import { projectForCwd } from "../../model/status.js";
@@ -17,7 +19,7 @@ import { Pick, Row, Section } from "./layout.js";
 const INPUT_CLASS =
   "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus";
 
-const API_PRESETS: readonly {
+export const API_PRESETS: readonly {
   id: string;
   label: string;
   apiKind: ApiProviderKind;
@@ -78,7 +80,7 @@ const API_PRESETS: readonly {
     baseUrl: "http://127.0.0.1:8888/v1",
     defaultModelId: "qwen4",
     customModels: "qwen4-long, cellgemma",
-    needsKey: false,
+    needsKey: true,
   },
   {
     id: "ollama",
@@ -261,7 +263,24 @@ function AddCliProfileModal(props: {
   );
 }
 
-function ApiEndpointModal(props: {
+export function endpointKeyGuidance(
+  baseUrl: string,
+  presetNeedsKey: boolean,
+  hasSavedKey = false,
+): { labelHint: string; isUnsloth: boolean; requiresKey: boolean } {
+  const isUnsloth = /^https?:\/\/(?:127\.0\.0\.1|localhost):8888(?:\/|$)/i.test(baseUrl.trim());
+  const requiresKey = presetNeedsKey || isUnsloth;
+  const labelHint = hasSavedKey
+    ? "(leave blank to keep saved key)"
+    : isUnsloth
+      ? "(required for Unsloth Studio)"
+      : requiresKey
+        ? "(required)"
+        : "(optional for local servers)";
+  return { labelHint, isUnsloth, requiresKey };
+}
+
+export function ApiEndpointModal(props: {
   open: boolean;
   editing: ProviderAccountView | null;
   onOpenChange: (open: boolean) => void;
@@ -274,6 +293,7 @@ function ApiEndpointModal(props: {
   const [apiKey, setApiKey] = useState("");
   const [defaultModelId, setDefaultModelId] = useState("");
   const [customModels, setCustomModels] = useState("");
+  const [selectedPresetNeedsKey, setSelectedPresetNeedsKey] = useState<boolean>(API_PRESETS[0]!.needsKey);
   const [useForProject, setUseForProject] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -293,6 +313,7 @@ function ApiEndpointModal(props: {
       setApiKey("");
       setDefaultModelId(props.editing.defaultModelId ?? "");
       setCustomModels((props.editing.customModels ?? []).join(", "));
+      setSelectedPresetNeedsKey(false);
       setUseForProject(false);
     } else {
       const preset = API_PRESETS[0]!;
@@ -302,6 +323,7 @@ function ApiEndpointModal(props: {
       setApiKey("");
       setDefaultModelId(preset.defaultModelId);
       setCustomModels(preset.customModels);
+      setSelectedPresetNeedsKey(preset.needsKey);
       setUseForProject(false);
     }
   }, [props.open, props.editing]);
@@ -312,6 +334,7 @@ function ApiEndpointModal(props: {
     setBaseUrl(preset.baseUrl);
     setDefaultModelId(preset.defaultModelId);
     setCustomModels(preset.customModels);
+    setSelectedPresetNeedsKey(preset.needsKey);
   };
 
   async function scanServers() {
@@ -338,7 +361,14 @@ function ApiEndpointModal(props: {
     setBaseUrl(baseUrlValue);
     setDefaultModelId(primary);
     setCustomModels(others.join(", "));
+    setSelectedPresetNeedsKey(/:8888(?:\/|$)/.test(baseUrlValue));
   }
+
+  const { labelHint, isUnsloth: isUnslothUrl } = endpointKeyGuidance(
+    baseUrl,
+    selectedPresetNeedsKey,
+    Boolean(props.editing?.hasApiKey),
+  );
 
   async function submit() {
     if (!name.trim() || !baseUrl.trim() || saving) {
@@ -486,7 +516,7 @@ function ApiEndpointModal(props: {
         </div>
         <div className="flex flex-col gap-1.5">
           <label className="text-xs font-medium text-muted" htmlFor="api-endpoint-key">
-            API key {props.editing?.hasApiKey ? "(leave blank to keep saved key)" : "(optional for local servers)"}
+            API key {labelHint}
           </label>
           <input
             id="api-endpoint-key"
@@ -497,6 +527,13 @@ function ApiEndpointModal(props: {
             placeholder={props.editing?.hasApiKey ? "Saved locally" : "sk-…"}
             className={`${INPUT_CLASS} font-mono text-xs`}
           />
+          {isUnslothUrl ? (
+            <p className="text-2xs leading-4 text-muted">
+              Unsloth Studio (:8888/v1) requires a Bearer API key. For zero-config local routing with no manual key, use{" "}
+              <span className="font-medium text-fg">Scan local &amp; tailnet servers</span> or Ancilla&apos;s built-in mesh at{" "}
+              <code className="rounded bg-sunken px-1 py-0.5 font-mono">http://127.0.0.1:8787/api/mesh/v1</code> (<code className="font-mono">api-mesh-local</code>).
+            </p>
+          ) : null}
         </div>
         <div className="flex flex-col gap-1.5">
           <label className="text-xs font-medium text-muted" htmlFor="api-endpoint-model">
@@ -853,6 +890,260 @@ export function ProviderLoginModal() {
   );
 }
 
+export interface LocalRuntimeSectionProps {
+  localRt: LocalRuntimeStatusView;
+  busy: string | null;
+  note: string | null;
+  updateInfo: LocalRuntimeUpdateCheckView | null;
+  gpuPickByModel: Record<string, string>;
+  customBinDraft: string;
+  onGpuPickChange: (modelId: string, value: string) => void;
+  onCustomBinDraftChange: (value: string) => void;
+  onScan: () => void;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
+  onLoadModel: (modelId: string) => void;
+  onUnloadModel: (modelId: string | null) => void;
+  onCohostPolicyChange: (policy: "auto" | "prefer-speed" | "always-evict") => void;
+  onChannelChange: (channel: "stable" | "latest" | "custom") => void;
+  onSaveCustomBinary: () => void;
+  onClearCustomBinary: () => void;
+}
+
+export function LocalRuntimeSection({
+  localRt,
+  busy,
+  note,
+  updateInfo,
+  gpuPickByModel,
+  customBinDraft,
+  onGpuPickChange,
+  onCustomBinDraftChange,
+  onScan,
+  onCheckUpdates,
+  onInstallUpdate,
+  onLoadModel,
+  onUnloadModel,
+  onCohostPolicyChange,
+  onChannelChange,
+  onSaveCustomBinary,
+  onClearCustomBinary,
+}: LocalRuntimeSectionProps) {
+  const visibleModels = localRt.models.filter(
+    (m) => Boolean(m.aliasFor) || !localRt.models.some((other) => other.aliasFor && other.canonicalId === m.canonicalId),
+  );
+  return (
+    <Section title="Local inference runtime (built-in)">
+      <Row
+        label={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>Native llama.cpp &amp; Transformers manager</span>
+            <StatusPill tone={localRt.llamaBinary.available ? "ok" : "warn"}>
+              {localRt.llamaBinary.available
+                ? `${localRt.llamaBinary.accelerator.toUpperCase()}${localRt.llamaBinary.buildNumber ? ` · b${localRt.llamaBinary.buildNumber}` : ""}`
+                : "llama-server not found"}
+            </StatusPill>
+            {localRt.pythonRuntime.available ? (
+              <StatusPill tone="ok">
+                {`Transformers ${localRt.pythonRuntime.transformersVersion ?? ""}`.trim()}
+              </StatusPill>
+            ) : null}
+          </span>
+        }
+        description={[
+          `Shared HuggingFace cache: ${localRt.hfCacheDir}`,
+          localRt.hardware.gpus.length > 0
+            ? localRt.hardware.gpus
+                .map(
+                  (g) =>
+                    `GPU ${g.index}: ${g.name.replace(/^NVIDIA GeForce /i, "")} (${(g.memoryUsedMiB / 1024).toFixed(1)}/${(g.memoryTotalMiB / 1024).toFixed(0)} GiB)`,
+                )
+                .join(" · ")
+            : "CPU / Unified memory",
+          "Direct 1-hop streaming with native logprobs, n>1, /slots KV persistence, and multi-GPU co-hosting.",
+        ].join(" · ")}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" loading={busy === "scan"} disabled={Boolean(busy)} onClick={onScan}>
+            <ArrowsClockwiseIcon size={13} /> Rescan cache
+          </Button>
+          <Button size="sm" variant="ghost" loading={busy === "update"} disabled={Boolean(busy)} onClick={onCheckUpdates}>
+            Check updates
+          </Button>
+          {localRt.instances.length > 0 ? (
+            <Button size="sm" variant="ghost" loading={busy === "unload:all"} disabled={Boolean(busy)} onClick={() => onUnloadModel(null)}>
+              Unload all
+            </Button>
+          ) : null}
+        </div>
+      </Row>
+      <Row
+        label="Multi-GPU placement policy"
+        description="Auto co-hosts compatible models across free GPUs without wiping KV caches; prefer-speed spans all GPUs when idle."
+      >
+        <Pick
+          value={localRt.config.cohostPolicy}
+          disabled={Boolean(busy)}
+          onChange={(val) => onCohostPolicyChange(val as "auto" | "prefer-speed" | "always-evict")}
+          options={[
+            { value: "auto", label: "Auto co-host (preserve KV)" },
+            { value: "prefer-speed", label: "Prefer multi-GPU speed" },
+            { value: "always-evict", label: "Single resident slot" },
+          ]}
+        />
+      </Row>
+      <Row
+        label="Runtime channel &amp; binary"
+        description={
+          localRt.llamaBinary.path
+            ? `Active llama-server (${localRt.llamaBinary.source}): ${localRt.llamaBinary.path}`
+            : localRt.llamaBinary.error ?? "Install a managed llama.cpp channel or point to a custom llama-server binary."
+        }
+      >
+        <Pick
+          value={localRt.config.channel}
+          disabled={Boolean(busy)}
+          onChange={(val) => onChannelChange(val as "stable" | "latest" | "custom")}
+          options={[
+            { value: "stable", label: "Stable (pinned)" },
+            { value: "latest", label: "Latest release" },
+            { value: "custom", label: "Custom binary" },
+          ]}
+        />
+      </Row>
+      {localRt.config.channel === "custom" || Boolean(localRt.config.llamaServerPath) ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/30 px-6 py-2.5">
+          <input
+            type="text"
+            aria-label="Custom llama-server binary path"
+            value={customBinDraft}
+            onChange={(e) => onCustomBinDraftChange(e.target.value)}
+            placeholder="/path/to/llama-server"
+            className={cn(INPUT_CLASS, "h-8 min-w-[220px] flex-1 text-xs")}
+          />
+          <Button size="sm" variant="secondary" loading={busy === "config"} disabled={Boolean(busy)} onClick={onSaveCustomBinary}>
+            Save path
+          </Button>
+          {localRt.config.llamaServerPath ? (
+            <Button size="sm" variant="ghost" disabled={Boolean(busy)} onClick={onClearCustomBinary}>
+              Clear
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {localRt.instances.length > 0 ? (
+        <div className="border-t border-line bg-sunken/40 px-6 py-2.5">
+          <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">Resident GPU instances</p>
+          <div className="flex flex-col gap-1.5">
+            {localRt.instances.map((inst) => (
+              <div key={inst.instanceId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-fg">{inst.modelId}</span>
+                  <StatusPill tone="ok">
+                    {inst.gpuIds.length > 0 ? `GPU ${inst.gpuIds.join("+")}` : "CPU/Metal"}
+                  </StatusPill>
+                  <StatusPill tone="neutral">{inst.backend}</StatusPill>
+                  <span className="text-2xs text-muted">
+                    {`${Math.round(inst.contextLength / 1024)}K ctx · ${inst.parallelSlots} slot${inst.parallelSlots === 1 ? "" : "s"} · :${inst.port}`}
+                  </span>
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={busy === `unload:${inst.modelId}`}
+                  disabled={Boolean(busy)}
+                  onClick={() => onUnloadModel(inst.modelId)}
+                >
+                  Unload
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {visibleModels.map((m) => {
+        const resident = localRt.instances.find((inst) => inst.modelId === m.id || inst.aliases.includes(m.id));
+        const gpuOptions =
+          localRt.hardware.gpus.length > 1
+            ? [
+                { value: "auto", label: "Auto GPU" },
+                ...localRt.hardware.gpus.map((g) => ({ value: String(g.index), label: `GPU ${g.index}` })),
+                { value: localRt.hardware.gpus.map((g) => g.index).join(","), label: "All GPUs" },
+              ]
+            : [];
+        return (
+          <Row
+            key={m.id}
+            label={
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span>{m.displayName}</span>
+                <StatusPill tone={resident ? "ok" : "neutral"}>
+                  {resident
+                    ? `Loaded · ${resident.gpuIds.length > 0 ? `GPU ${resident.gpuIds.join("+")}` : "CPU"}`
+                    : m.backend}
+                </StatusPill>
+                {m.hasVision ? <StatusPill tone="neutral">Vision</StatusPill> : null}
+                {m.hasMtp ? <StatusPill tone="neutral">MTP</StatusPill> : null}
+              </span>
+            }
+            description={m.description}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {!resident && gpuOptions.length > 0 ? (
+                <Pick
+                  value={gpuPickByModel[m.id] ?? "auto"}
+                  disabled={Boolean(busy)}
+                  onChange={(val) => onGpuPickChange(m.id, val)}
+                  options={gpuOptions}
+                />
+              ) : null}
+              {resident ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={busy === `unload:${m.id}`}
+                  disabled={Boolean(busy)}
+                  onClick={() => onUnloadModel(m.id)}
+                >
+                  Unload
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busy === `load:${m.id}`}
+                  disabled={Boolean(busy)}
+                  onClick={() => onLoadModel(m.id)}
+                >
+                  Load
+                </Button>
+              )}
+            </div>
+          </Row>
+        );
+      })}
+      {updateInfo?.recommendedAssetUrl && updateInfo.updateAvailable ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-sunken/30 px-6 py-2.5 text-xs text-muted">
+          <span>
+            Available llama.cpp release:{" "}
+            <a className="underline" href={updateInfo.releaseUrl ?? updateInfo.recommendedAssetUrl} target="_blank" rel="noreferrer">
+              {updateInfo.latestTag} ({updateInfo.recommendedAssetName})
+            </a>
+          </span>
+          {localRt.config.channel !== "custom" ? (
+            <Button size="sm" variant="secondary" loading={busy === "install"} disabled={Boolean(busy)} onClick={onInstallUpdate}>
+              Install {updateInfo.latestTag}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {note ? (
+        <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{note}</div>
+      ) : null}
+    </Section>
+  );
+}
+
 export function ProvidersSettings() {
   const controller = useController();
   const providers = useApp((s) => s.providers);
@@ -865,6 +1156,12 @@ export function ProvidersSettings() {
   const [fleet, setFleet] = useState<CompanionFleetSnapshot | null>(null);
   const [syncingFleet, setSyncingFleet] = useState(false);
   const [fleetStatus, setFleetStatus] = useState<string | null>(null);
+  const [localRt, setLocalRt] = useState<LocalRuntimeStatusView | null>(null);
+  const [localRtBusy, setLocalRtBusy] = useState<string | null>(null);
+  const [localRtNote, setLocalRtNote] = useState<string | null>(null);
+  const [localRtUpdate, setLocalRtUpdate] = useState<LocalRuntimeUpdateCheckView | null>(null);
+  const [gpuPickByModel, setGpuPickByModel] = useState<Record<string, string>>({});
+  const [customBinDraft, setCustomBinDraft] = useState("");
 
   useEffect(() => {
     void controller.loadProviders?.();
@@ -874,6 +1171,15 @@ export function ProvidersSettings() {
     let active = true;
     controller.client?.companion?.<CompanionFleetSnapshot>("GET", "/fleet").then(
       (snap) => { if (active) setFleet(snap); },
+      () => {},
+    );
+    controller.client?.localRuntime?.<LocalRuntimeStatusView>("GET", "/status").then(
+      (snap) => {
+        if (active) {
+          setLocalRt(snap);
+          setCustomBinDraft(snap.config.llamaServerPath ?? "");
+        }
+      },
       () => {},
     );
     return () => { active = false; };
@@ -987,6 +1293,167 @@ export function ProvidersSettings() {
     }
   }
 
+  async function scanLocalRuntime() {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("scan");
+    setLocalRtNote(null);
+    try {
+      const snap = await controller.client.localRuntime<LocalRuntimeStatusView>("POST", "/scan", {});
+      setLocalRt(snap);
+      void controller.loadProviders?.(false);
+      setLocalRtNote(`Scanned ${snap.hfCacheDir} — ${snap.models.length} runnable model entry${snap.models.length === 1 ? "" : " entries"} found.`);
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function loadLocalRuntimeModel(modelId: string) {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy(`load:${modelId}`);
+    setLocalRtNote(null);
+    try {
+      const pick = gpuPickByModel[modelId] ?? "auto";
+      const gpuIds =
+        pick === "auto"
+          ? undefined
+          : pick.split(",").map((s) => Number.parseInt(s, 10)).filter((n) => Number.isInteger(n) && n >= 0);
+      const res = await controller.client.localRuntime<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/load", {
+        model: modelId,
+        ...(gpuIds && gpuIds.length > 0 ? { gpuIds } : {}),
+      });
+      setLocalRt(res.status);
+      void controller.loadProviders?.(false);
+      setLocalRtNote(`Loaded ${modelId} natively${gpuIds && gpuIds.length > 0 ? ` on GPU ${gpuIds.join("+")}` : ""}.`);
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function unloadLocalRuntimeModel(modelId: string | null) {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy(modelId ? `unload:${modelId}` : "unload:all");
+    setLocalRtNote(null);
+    try {
+      const res = await controller.client.localRuntime<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/unload", modelId ? { model: modelId } : { all: true });
+      setLocalRt(res.status);
+      void controller.loadProviders?.(false);
+      setLocalRtNote(modelId ? `Unloaded ${modelId}.` : "Unloaded idle local models.");
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function checkLocalRuntimeUpdate() {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("update");
+    setLocalRtNote(null);
+    try {
+      const res = await controller.client.localRuntime<LocalRuntimeUpdateCheckView>("POST", "/updates/check", {});
+      setLocalRtUpdate(res);
+      setLocalRtNote(
+        res.ok
+          ? res.updateAvailable
+            ? `Update available: ${res.latestTag ?? "newer build"} (current: ${res.currentVersion ?? "not installed"}).`
+            : `Runtime is up to date (${res.currentVersion ?? res.pinnedTag}).`
+          : res.error ?? "Could not check runtime updates.",
+      );
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function installLocalRuntimeUpdate() {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("install");
+    setLocalRtNote(null);
+    try {
+      const channel = localRt?.config.channel === "latest" ? "latest" : "stable";
+      const res = await controller.client.localRuntime<{
+        ok: boolean;
+        install: { tag: string; binaryPath: string };
+        status: LocalRuntimeStatusView;
+      }>("POST", "/updates/install", { channel });
+      setLocalRt(res.status);
+      setLocalRtUpdate(null);
+      void controller.loadProviders?.(false);
+      setLocalRtNote(`Installed llama.cpp ${res.install.tag} to ${res.install.binaryPath}.`);
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function updateCohostPolicy(policy: "auto" | "prefer-speed" | "always-evict") {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("policy");
+    try {
+      const snap = await controller.client.localRuntime<LocalRuntimeStatusView>("PATCH", "/config", { cohostPolicy: policy });
+      setLocalRt(snap);
+      setLocalRtNote(`Multi-GPU placement policy set to "${policy}".`);
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function updateRuntimeChannel(channel: "stable" | "latest" | "custom") {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("config");
+    setLocalRtNote(null);
+    try {
+      const snap = await controller.client.localRuntime<LocalRuntimeStatusView>("PATCH", "/config", {
+        channel,
+        ...(channel !== "custom" ? { llamaServerPath: null } : {}),
+      });
+      setLocalRt(snap);
+      setCustomBinDraft(snap.config.llamaServerPath ?? "");
+      setLocalRtUpdate(null);
+      void controller.loadProviders?.(false);
+      setLocalRtNote(`Runtime channel switched to "${channel}".`);
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
+  async function saveCustomBinaryPath(pathValue: string | null) {
+    if (!controller.client?.localRuntime || localRtBusy) return;
+    setLocalRtBusy("config");
+    setLocalRtNote(null);
+    try {
+      const trimmed = pathValue?.trim() || null;
+      const snap = await controller.client.localRuntime<LocalRuntimeStatusView>("PATCH", "/config", {
+        llamaServerPath: trimmed,
+        ...(trimmed ? { channel: "custom" } : {}),
+      });
+      setLocalRt(snap);
+      setCustomBinDraft(snap.config.llamaServerPath ?? "");
+      void controller.loadProviders?.(false);
+      setLocalRtNote(
+        trimmed
+          ? snap.llamaBinary.available
+            ? `Custom llama-server active: ${snap.llamaBinary.path}`
+            : `Custom path saved, but probe failed: ${snap.llamaBinary.error ?? "not executable"}`
+          : "Cleared custom binary override.",
+      );
+    } catch (err) {
+      setLocalRtNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRtBusy(null);
+    }
+  }
+
   return (
     <>
       <Section title="AI subscriptions">
@@ -1095,6 +1562,28 @@ export function ProvidersSettings() {
           );
         })}
       </Section>
+
+      {localRt ? (
+        <LocalRuntimeSection
+          localRt={localRt}
+          busy={localRtBusy}
+          note={localRtNote}
+          updateInfo={localRtUpdate}
+          gpuPickByModel={gpuPickByModel}
+          customBinDraft={customBinDraft}
+          onGpuPickChange={(modelId, val) => setGpuPickByModel((prev) => ({ ...prev, [modelId]: val }))}
+          onCustomBinDraftChange={setCustomBinDraft}
+          onScan={() => void scanLocalRuntime()}
+          onCheckUpdates={() => void checkLocalRuntimeUpdate()}
+          onInstallUpdate={() => void installLocalRuntimeUpdate()}
+          onLoadModel={(modelId) => void loadLocalRuntimeModel(modelId)}
+          onUnloadModel={(modelId) => void unloadLocalRuntimeModel(modelId)}
+          onCohostPolicyChange={(policy) => void updateCohostPolicy(policy)}
+          onChannelChange={(channel) => void updateRuntimeChannel(channel)}
+          onSaveCustomBinary={() => void saveCustomBinaryPath(customBinDraft)}
+          onClearCustomBinary={() => void saveCustomBinaryPath(null)}
+        />
+      ) : null}
 
       {controller.client?.companion ? (
         <Section title="Connected machines (Tailscale)">

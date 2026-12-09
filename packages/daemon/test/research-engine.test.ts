@@ -12,6 +12,7 @@ import {
   failedResult,
   fetchCall,
   makeHarness,
+  researchingState,
   saved,
   searchCall,
   testConfig,
@@ -198,12 +199,15 @@ describe("runResearch", () => {
   it("rejects a short refusal from the writer and fails outright when nothing was collected", async () => {
     const clock = new FakeClock();
     const model = new FakeModel({
-      brief: [briefText()],
-      supervisor: [decision("RESEARCH_COMPLETE", []), decision("RESEARCH_COMPLETE", [])],
       writer: ["I cannot help with that.", ""],
     });
     const harness = makeHarness(model, new FakeWorker(), clock);
-    const outcome = await runResearch(INPUT, testConfig(), harness.deps, new AbortController().signal);
+    const resumeState = {
+      ...researchingState(testConfig(), clock.now),
+      phase: "writing" as const,
+      loopExit: { salvage: false, reason: "test" },
+    };
+    const outcome = await runResearch(INPUT, testConfig(), harness.deps, new AbortController().signal, resumeState);
     assert.equal(outcome.status, "failed");
     assert.match(outcome.failure ?? "", /empty report/);
     assert.equal(harness.events[harness.events.length - 1]?.type, "run_failed");
@@ -239,8 +243,12 @@ describe("runResearch", () => {
 
   it("falls back to the question as the brief after two unusable brief answers", async () => {
     const clock = new FakeClock();
-    const model = new FakeModel({ brief: ["no json", "{not json"], supervisor: [decision("RESEARCH_COMPLETE", []), decision("RESEARCH_COMPLETE", [])], writer: ["# Report\n\nNothing cited."] });
-    const harness = makeHarness(model, new FakeWorker(), clock);
+    const model = new FakeModel({
+      brief: ["no json", "{not json"],
+      supervisor: [decision("CONTINUE_RESEARCH", ["Topic A"]), decision("RESEARCH_COMPLETE", []), decision("RESEARCH_COMPLETE", [])],
+      writer: ["# Report\n\nNothing cited."],
+    });
+    const harness = makeHarness(model, new FakeWorker(() => completedResult("Uncited findings.", [])), clock);
     const outcome = await runResearch(INPUT, testConfig(), harness.deps, new AbortController().signal);
     assert.equal(outcome.state.brief, INPUT.question);
     assert.equal(outcome.state.targetLanguage, "English");
@@ -248,7 +256,7 @@ describe("runResearch", () => {
     assert.match(model.calls[1]?.prompt ?? "", /did not contain a valid fenced JSON object/);
     const scoped = harness.events.find((e) => e.type === "scope_completed");
     assert.equal(scoped?.payload.fallback, true);
-    // Nothing was researched, so nothing can be cited: the report stands, and the run says it ended without sources.
+    // Nothing was cited, so the report stands, and the run says it ended without sources.
     assert.equal(outcome.status, "partial");
     assert.equal(outcome.state.noCitableSources, true);
     assert.equal(outcome.report, "# Report\n\nNothing cited.");
@@ -513,5 +521,34 @@ describe("supervisor decisions that do not parse", () => {
     assert.match(outcome.failure ?? "", /supervisor decision failed \(no JSON object found\) with no findings to write from/);
     // The first supervisor call threw once and was tried again, which is where round 1's real decision came from.
     assert.equal(model.counts.supervisor, 4);
+  });
+
+  it("excludes offline pause downtime from elapsedMinutes on resume and validates finalized cited count", async () => {
+    const clock = new FakeClock();
+    const model1 = scriptedModel(clock, 3);
+    const controller = new AbortController();
+    const worker1 = new FakeWorker(verifiedWorkerScript());
+    worker1.onStart = (task) => {
+      if (task.agentId === 2) controller.abort();
+    };
+    const harness1 = makeHarness(model1, worker1, clock);
+    const first = await runResearch(INPUT, testConfig({ windowMaxMinutes: 10 }), harness1.deps, controller.signal);
+    assert.equal(first.status, "cancelled");
+    const checkpoint = harness1.checkpoints.find((s) => s.rounds.length === 2 && s.rounds[1]?.endedAt === null)!;
+    assert.ok(checkpoint);
+
+    // Simulate 120 minutes of offline downtime before resume (far longer than windowMaxMinutes=10!)
+    clock.advanceMinutes(120);
+    const model2 = new FakeModel({
+      supervisor: [decision("CONTINUE_RESEARCH", ["Post-resume topic"]), decision("RESEARCH_COMPLETE", [])],
+      writer: ["# Report\n\nUses [A1-S1] only."],
+    });
+    const harness2 = makeHarness(model2, new FakeWorker(verifiedWorkerScript()), clock);
+    const resumed = await runResearch(INPUT, testConfig({ windowMaxMinutes: 10 }), harness2.deps, new AbortController().signal, checkpoint);
+    assert.equal(resumed.status, "completed");
+    assert.ok((resumed.state.pausedMs ?? 0) >= 119 * 60_000, "offline downtime must be recorded in pausedMs");
+    assert.equal(resumed.state.noCitableSources, undefined, "report cited a valid source");
+    const validated = harness2.events.find((e) => e.type === "citations_validated");
+    assert.equal(validated?.payload.cited, 1);
   });
 });

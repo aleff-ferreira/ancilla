@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import {
   type ObservedToolCall,
   type ResearchFailureKind,
@@ -12,6 +13,7 @@ import {
   type WorkerStatus,
   type WorkerTask,
   parseFindings as parseEngineFindings,
+  stripLastFencedBlock,
 } from "@ancilla/daemon";
 import { DEFAULT_RESEARCH_STARTUP_MS, describeMs, raceStartup } from "./startup.js";
 import {
@@ -93,36 +95,183 @@ export interface MuseSessionWorkerRunnerOptions {
  * pattern, paths and output_mode), and what it prints is workspace text, which can hold any URL. These are no web
  * tools: they open no page, return no search results and are not approved for a worker.
  */
-const LOCAL_SEARCH_TOOL = /^(?:search|(?:files?|code|codebase|workspace|project|repo|repository|text|symbols?|local|memory|skills?)[_\s-]?search|search[_\s-]?(?:files?|code|codebase|workspace|project|repo|repository|text|symbols?|local|memory|skills?))$/i;
+const EXACT_SEARCH_TOOLS = new Set([
+  "web_search",
+  "websearch",
+  "search_web",
+  "internet_search",
+  "bing_search",
+  "exa_search",
+  "tavily_search",
+  "brave_search",
+  "duckduckgo_search",
+  "google_search",
+  "perplexity_search",
+  "serp_search",
+]);
 
-/** Muse's tool names are not pinned, so kinds are read off the name; unknown web-ish names count as `other`. */
+const EXACT_FETCH_TOOLS = new Set([
+  "web_fetch",
+  "webfetch",
+  "fetch_url",
+  "read_url",
+  "open_url",
+  "get_url",
+  "web_get",
+  "webget",
+  "web_read",
+  "web_open",
+  "browse",
+  "browser_fetch",
+  "browse_url",
+]);
+
+function normalizeToolName(tool: string): string {
+  return tool
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[\s-]+/g, "_")
+    .toLowerCase();
+}
+
+/** Explicit read-only web tool classification: non-allowlisted tools classify as `other`. */
 export function classifyTool(tool: string): ObservedToolCall["kind"] {
-  if (LOCAL_SEARCH_TOOL.test(tool.trim())) {
-    return "other";
-  }
-  if (/search/i.test(tool)) {
+  const norm = normalizeToolName(tool);
+  if (EXACT_SEARCH_TOOLS.has(norm)) {
     return "search";
   }
-  if (/fetch|read_?url|browse|open_?url|web_?get|crawl|http/i.test(tool)) {
+  if (EXACT_FETCH_TOOLS.has(norm)) {
     return "fetch";
   }
   return "other";
 }
 
-/** Whether a tool name looks like a web tool, the only kind a worker is allowed to be approved for. */
+/** Whether a tool name is an allowlisted read-only web tool, the only kind a worker is allowed to be approved for. */
 export function isWebTool(tool: string | null | undefined): boolean {
   return typeof tool === "string" && classifyTool(tool) !== "other";
 }
 
-/**
- * Whether a worker may have an approval: network access with no tool named (the web tools' own requests), or a
- * network or tool request that names a web tool. Everything else (shell, files, other tools) is denied.
- */
-export function workerApprovalAllowed(kind: string, toolName: string | null): boolean {
-  if (kind === "network") {
-    return toolName === null || isWebTool(toolName);
+function parseIpv6Hextets(ip: string): number[] | null {
+  if (isIP(ip) !== 6) return null;
+  const dbl = ip.indexOf("::");
+  const leftRaw = dbl === -1 ? ip : ip.slice(0, dbl);
+  const rightRaw = dbl === -1 ? "" : ip.slice(dbl + 2);
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1 || isIP(tok) !== 4) return null;
+        const octets = tok.split(".").map(Number);
+        out.push(((octets[0]! << 8) | octets[1]!) >>> 0, ((octets[2]! << 8) | octets[3]!) >>> 0);
+      } else {
+        const val = parseInt(tok, 16);
+        if (!Number.isFinite(val) || val < 0 || val > 0xffff) return null;
+        out.push(val);
+      }
+    }
+    return out;
+  };
+  const left = parsePart(leftRaw);
+  const right = parsePart(rightRaw);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if ((dbl === -1 && missing !== 0) || (dbl !== -1 && missing < 0)) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isRestrictedHost(rawHost: string): boolean {
+  const clean = rawHost.replace(/^\[|\]$/g, "").trim().toLowerCase().replace(/\.$/, "");
+  if (!clean) return true;
+  if (
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal") ||
+    clean.endsWith(".arpa") ||
+    clean.endsWith(".ts.net")
+  ) {
+    return true;
   }
-  return kind === "tool" && isWebTool(toolName);
+  const ip = clean.split("%")[0] ?? "";
+  if (isIP(ip) === 4) {
+    const [a = 0, b = 0, c = 0] = ip.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  const groups = parseIpv6Hextets(ip);
+  if (groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
+    // Reject all IPv4-compatible IPv6 (::/96, including :: and ::1) and check IPv4-mapped IPv6 (::ffff:0:0/96)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+      return isRestrictedHost(`${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`);
+    }
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+      return isRestrictedHost(`${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`);
+    }
+    if ((g0 & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    if ((g0 & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+    if ((g0 & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+    if (g0 === 0x0064 && g1 === 0xff9b && (g2 === 0 || g2 === 1)) return true; // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+    return false;
+  }
+  return false;
+}
+
+function subjectAllowedForWorker(subject?: Record<string, unknown> | null): boolean {
+  if (!subject) return true;
+  const rawMethod = subject["method"] ?? subject["httpMethod"];
+  if (typeof rawMethod === "string" && rawMethod.trim()) {
+    const method = rawMethod.trim().toUpperCase();
+    if (method !== "GET" && method !== "HEAD") return false;
+  }
+  const rawUrl = subject["url"] ?? subject["uri"] ?? subject["target"] ?? subject["endpoint"];
+  if (typeof rawUrl === "string" && rawUrl.trim()) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    if (isRestrictedHost(parsed.hostname)) return false;
+  }
+  const rawHost = subject["host"] ?? subject["hostname"];
+  if (typeof rawHost === "string" && rawHost.trim()) {
+    const trimmed = rawHost.trim();
+    const hostOnly = trimmed.startsWith("[")
+      ? trimmed.slice(1, trimmed.indexOf("]") > 0 ? trimmed.indexOf("]") : undefined)
+      : isIP(trimmed.split("%")[0] ?? "") === 6
+        ? trimmed
+        : trimmed.replace(/:\d+$/, "");
+    if (isRestrictedHost(hostOnly)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a worker may have an approval: read-only public-host network access with no tool named or an allowlisted
+ * web tool, or a tool request naming an allowlisted web tool. Everything else (shell, files, mutating HTTP,
+ * private/loopback/metadata targets, non-allowlisted tools) is denied.
+ */
+export function workerApprovalAllowed(kind: string, toolName: string | null, subject?: Record<string, unknown> | null): boolean {
+  if (kind === "network") {
+    return (toolName === null || isWebTool(toolName)) && subjectAllowedForWorker(subject);
+  }
+  return kind === "tool" && isWebTool(toolName) && subjectAllowedForWorker(subject);
 }
 
 /** Parentheses are allowed inside a URL (Wikipedia titles); the trailing punctuation of prose is not. */
@@ -370,9 +519,7 @@ export function parseFindings(text: string): ParsedFindings {
   // block carries none of its own.
   const contract = parseEngineFindings(text);
   if (contract.ok) {
-    const fences = [...text.matchAll(/```[ \t]*[A-Za-z0-9_-]*[ \t]*\r?\n[\s\S]*?```/g)];
-    const last = fences[fences.length - 1];
-    const outside = last && last.index !== undefined ? (text.slice(0, last.index) + text.slice(last.index + last[0].length)).trim() : "";
+    const outside = stripLastFencedBlock(text);
     return { findings: contract.value.findings || outside, saved: contract.value.saved };
   }
   const match = /```findings[^\n]*\n([\s\S]*?)```/i.exec(text) ?? /<findings>([\s\S]*?)<\/findings>/i.exec(text);
@@ -610,7 +757,7 @@ export class MuseSessionWorkerRunner implements WorkerRunner {
       if (!approvalId) {
         return;
       }
-      const allow = workerApprovalAllowed(kind, toolName);
+      const allow = workerApprovalAllowed(kind, toolName, recordOf(params["subject"]));
       const plan = planApproval(params, allow, WORKER_DENY_FEEDBACK);
       const subject = `${kind}${toolName ? ` ${toolName}` : ""}`;
       if (!plan) {

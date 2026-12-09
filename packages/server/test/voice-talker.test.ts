@@ -57,10 +57,12 @@ describe("the tools of a talker", () => {
     assert.equal(withAccounts.length, 8, "the connected accounts are the eighth");
   });
 
-  it("leave every other model as it was: all the tools, none for a greeting", () => {
+  it("leave every other model as it was: all the tools, none for a greeting unless prefixCache or hasHistory is set", () => {
     assert.equal(selectToolsForTurn("What is the plan for the release?", MANY, []).length, MANY.length);
     assert.deepEqual(selectToolsForTurn("Hello", MANY, []), []);
     assert.equal(selectToolsForTurn("Hello", MANY, ["recall"]).length, MANY.length);
+    assert.equal(selectToolsForTurn("Hello", MANY, [], { prefixCache: true }).length, MANY.length);
+    assert.equal(selectToolsForTurn("Hello", MANY, [], { hasHistory: true }).length, MANY.length);
   });
 
   it("are not taken from a host that offers none of them", () => {

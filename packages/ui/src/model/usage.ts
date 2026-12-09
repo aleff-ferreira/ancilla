@@ -23,7 +23,7 @@ export interface ContextBreakdown {
 
 const BREAKDOWN_TITLES: Readonly<Record<SliceKey, string>> = {
   prompts: "Your messages",
-  replies: "Muse's replies",
+  replies: "Assistant's replies",
   tools: "Tool calls and results",
   subagents: "Subagent results",
   summary: "Compacted summary",
@@ -82,12 +82,40 @@ export function contextUsageOf(fold: ThreadFold, models: readonly ModelOption[])
   }
   const callList = Object.values(fold.meta.calls);
   const latestCall = callList[callList.length - 1];
-  if (!latestCall) {
-    return null;
-  }
-  const targetModelId = latestCall.modelId ?? fold.meta.modelId;
+  const targetModelId = latestCall?.modelId ?? fold.meta.modelId;
   const matchedModel = models.find((opt) => opt.modelId === targetModelId);
-  const contextWindow = matchedModel?.contextLimit ?? undefined;
+  const contextWindow = matchedModel?.contextLimit ?? matchedModel?.contextWindowTokens ?? undefined;
+  if (!latestCall) {
+    if (fold.order.length === 0 && Object.keys(fold.turns).length === 0) {
+      return null;
+    }
+    const { activeItems, latestSummary } = extractActiveContext(fold);
+    let estimated = latestSummary?.tokensAfter ?? 0;
+    for (const entry of activeItems) {
+      switch (entry.kind) {
+        case "userMessage":
+          estimated += estimateTokens(entry.displayText ?? entry.text);
+          break;
+        case "agentMessage":
+          estimated += estimateTokens(entry.text);
+          break;
+        case "toolCall":
+          estimated += estimateTokens(entry.args) + estimateTokens(entry.visibleOutput);
+          break;
+        case "userShell":
+          estimated += estimateTokens(entry.commandText) + estimateTokens(entry.visibleOutput);
+          break;
+        case "subagent":
+          estimated += estimateTokens(entry.result?.summary ?? entry.result?.text ?? entry.objective);
+          break;
+      }
+    }
+    return {
+      usedTokens: estimated,
+      windowTokens: contextWindow,
+      pressure: ESTIMATED_PRESSURE,
+    };
+  }
   const tokensUsed = compactionTokensAfterTurn(fold, latestCall) ?? (latestCall.promptTokens + latestCall.outputTokens);
   return {
     usedTokens: tokensUsed,
@@ -96,7 +124,7 @@ export function contextUsageOf(fold: ThreadFold, models: readonly ModelOption[])
   };
 }
 
-export function contextBreakdown(fold: ThreadFold, models: readonly ModelOption[]): ContextBreakdown | null {
+export function contextBreakdown(fold: ThreadFold, models: readonly ModelOption[], providerName?: string): ContextBreakdown | null {
   const usage = contextUsageOf(fold, models);
   if (!usage) {
     return null;
@@ -137,7 +165,8 @@ export function contextBreakdown(fold: ThreadFold, models: readonly ModelOption[
   for (const k of orderedKeys) {
     const sliceTokens = Math.round(bucketCounts[k] * scaling);
     if (sliceTokens > 0) {
-      sliceList.push({ key: k, label: BREAKDOWN_TITLES[k], tokens: sliceTokens });
+      const label = k === "replies" && providerName ? `${providerName}'s replies` : BREAKDOWN_TITLES[k];
+      sliceList.push({ key: k, label, tokens: sliceTokens });
       accountedFor += sliceTokens;
     }
   }

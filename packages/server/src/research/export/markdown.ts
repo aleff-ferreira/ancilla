@@ -41,6 +41,19 @@ export interface SplitReport {
   numberOf: Map<string, number>;
 }
 
+/** Only `http:` and `https:` URLs are permitted in exported hyperlinks. */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u0020\u007f"<>\\`{}]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** `Title (https://url)`, `Title https://url` or a bare URL: a footnote definition written without a link. */
 const TRAILING_URL = /^(.*?)\s*\(?\s*(https?:\/\/\S+?)\)?\s*$/;
 
@@ -94,14 +107,16 @@ function sourceOf(definition: FootnoteDefinition): { title: string; url: string 
   const link = collect(definition, "link")[0];
   if (link) {
     const title = plainText(link.children).trim();
-    return { title: title || link.url, url: link.url };
+    const safe = safeHttpUrl(link.url);
+    return { title: title || (safe ?? link.url), url: safe };
   }
   const text = plainText(definition.children).trim();
   const located = TRAILING_URL.exec(text);
   if (located) {
-    const url = located[2] as string;
+    const rawUrl = located[2] as string;
+    const url = safeHttpUrl(rawUrl);
     const title = (located[1] as string).trim().replace(/[\s:–-]+$/, "");
-    return { title: title || url, url };
+    return { title: title || (url ?? rawUrl), url };
   }
   return { title: text || definition.label || definition.identifier, url: null };
 }

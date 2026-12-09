@@ -1,0 +1,28 @@
+// Local re-exports of verified Phosphor icons from ../ui/icons.ts so orchestrator components
+// never reference icons absent from Ancilla's tree-shaken icon catalog.
+export {
+  ArrowRightIcon,
+  ArrowsClockwiseIcon,
+  BrainIcon,
+  CaretDownIcon,
+  CaretRightIcon,
+  CheckCircleIcon,
+  CheckIcon,
+  CircleDashedIcon,
+  ClockIcon,
+  CopyIcon,
+  CpuIcon,
+  EyeIcon,
+  FileTextIcon,
+  GitForkIcon,
+  LightningIcon,
+  MagnifyingGlassIcon,
+  PlusIcon,
+  SealCheckIcon as ShieldCheckIcon,
+  SlidersHorizontalFallback as SlidersIcon,
+  StopCircleIcon,
+  TreeStructureIcon,
+  WarningCircleIcon,
+  WrenchIcon,
+  XIcon,
+} from "./iconBridge.js";

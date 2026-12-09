@@ -170,3 +170,26 @@ describe("modernizeCitations", () => {
     assert.equal(modernizeCitations(odd), odd);
   });
 });
+
+describe("citation security and code-fence preservation", () => {
+  it("ignores bracketed codes inside fenced and inline code spans across extractCitedCodes, finalizeCitations, and modernizeCitations", () => {
+    const reg = [entry("A1-S1", "https://a.org/1", "Real Source")];
+    const body = "Inline `[A1-S1]` and text [A1-S1].\n```ts\nconst x = '[A1-S1]';\nconst y = [1];\n```\n";
+    assert.deepEqual(extractCitedCodes(body), ["A1-S1"]);
+    const finalized = finalizeCitations(body, reg);
+    assert.ok(finalized.report.includes("Inline `[A1-S1]` and text [^1]."));
+    assert.ok(finalized.report.includes("const x = '[A1-S1]';"));
+
+    const legacy = "Inline `[1]` and text [1].\n```js\nconst arr = [1];\n```\n\n## Sources\n\n[1] One (https://a.org/1)";
+    const modernized = modernizeCitations(legacy);
+    assert.ok(modernized.includes("Inline `[1]` and text [^1]."));
+    assert.ok(modernized.includes("const arr = [1];"));
+  });
+
+  it("blocks javascript: and non-http(s) URLs and strips newlines in markdownLink", () => {
+    assert.equal(markdownLink("XSS", "javascript:alert(1)"), "XSS");
+    assert.equal(markdownLink("Data", "data:text/html,<script>1</script>"), "Data");
+    assert.equal(markdownLink("File", "file:///etc/passwd"), "File");
+    assert.equal(markdownLink("Safe\r\nTitle", "https://example.org/a\r\nb"), "[Safe Title](https://example.org/ab)");
+  });
+});

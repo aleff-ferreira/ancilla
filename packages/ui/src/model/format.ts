@@ -489,6 +489,29 @@ function splitDiffEcho(output: string): { blocks: EchoBlock[]; rest: string } | 
 export function withoutDiffEcho(output: string): string | null {
   return splitDiffEcho(output)?.rest ?? null;
 }
+function extractEmbeddedUnifiedDiff(output: string): { diff: string; rest: string } | null {
+  const normalized = output.replace(/\r\n/g, "\n");
+  const headerMatch = /(?:^|\n)(--- (?:a\/)?[^\n]+\n\+\+\+ (?:b\/)?[^\n]+\n@@[^\n]*@@[\s\S]*)$/m.exec(normalized);
+  if (headerMatch && headerMatch[1]) {
+    const startIdx = normalized.indexOf(headerMatch[1]);
+    return {
+      diff: headerMatch[1].trimEnd(),
+      rest: normalized.slice(0, startIdx).trim(),
+    };
+  }
+  const hunkMatch = /(?:^|\n)(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@[^\n]*\n[\s\S]*)$/m.exec(normalized);
+  if (hunkMatch && hunkMatch[1]) {
+    const startIdx = normalized.indexOf(hunkMatch[1]);
+    return {
+      diff: hunkMatch[1].trimEnd(),
+      rest: normalized.slice(0, startIdx).trim(),
+    };
+  }
+  return null;
+}
+export function withoutEmbeddedUnifiedDiff(output: string): string | null {
+  return extractEmbeddedUnifiedDiff(output)?.rest ?? null;
+}
 export function diffFromEcho(output: string, path: string | null): DiffView | null {
   const parsedEcho = splitDiffEcho(output);
   if (!parsedEcho) {
@@ -506,8 +529,8 @@ export function extractDiff(item: MspItem): DiffView | null {
     return null;
   }
   const targetPath = pickString(parsedArgs, PATH_KEYS);
-  const oldTextKey = ["old_string", "oldString", "old_str", "find", "search", "old"].find((k) => typeof parsedArgs[k] === "string");
-  const newTextKey = ["new_string", "newString", "new_str", "replace", "new"].find((k) => typeof parsedArgs[k] === "string");
+  const oldTextKey = ["old_text", "oldText", "old_string", "oldString", "old_str", "find", "search", "old"].find((k) => typeof parsedArgs[k] === "string");
+  const newTextKey = ["new_text", "newText", "new_string", "newString", "new_str", "replace", "new"].find((k) => typeof parsedArgs[k] === "string");
   if (oldTextKey && newTextKey) {
     return { path: targetPath, hunks: [{ rows: alignLines(lines(parsedArgs[oldTextKey]), lines(parsedArgs[newTextKey])) }] };
   }
@@ -518,14 +541,43 @@ export function extractDiff(item: MspItem): DiffView | null {
       if (!editObj) {
         continue;
       }
-      const oldStr = editObj["old_string"] ?? editObj["oldString"] ?? editObj["old_str"];
-      const newStr = editObj["new_string"] ?? editObj["newString"] ?? editObj["new_str"];
+      const oldStr = editObj["old_text"] ?? editObj["oldText"] ?? editObj["old_string"] ?? editObj["oldString"] ?? editObj["old_str"];
+      const newStr = editObj["new_text"] ?? editObj["newText"] ?? editObj["new_string"] ?? editObj["newString"] ?? editObj["new_str"];
       if (typeof oldStr === "string" || typeof newStr === "string") {
         editHunks.push({ rows: alignLines(lines(oldStr), lines(newStr)) });
       }
     }
     if (editHunks.length > 0) {
       return { path: targetPath, hunks: editHunks };
+    }
+  }
+  if (Array.isArray(parsedArgs["changes"])) {
+    const patchParts: string[] = [];
+    const changeHunks: DiffHunk[] = [];
+    let firstChangePath: string | null = targetPath;
+    for (const changeEntry of parsedArgs["changes"] as unknown[]) {
+      const changeObj = changeEntry && typeof changeEntry === "object" ? (changeEntry as Record<string, unknown>) : null;
+      if (!changeObj) {
+        continue;
+      }
+      if (!firstChangePath && typeof changeObj["path"] === "string" && changeObj["path"].length > 0) {
+        firstChangePath = changeObj["path"];
+      }
+      if (typeof changeObj["diff"] === "string" && changeObj["diff"].trim().length > 0) {
+        patchParts.push(changeObj["diff"].trimEnd());
+      } else {
+        const oldStr = changeObj["old_text"] ?? changeObj["oldText"] ?? changeObj["old_string"] ?? changeObj["oldString"];
+        const newStr = changeObj["new_text"] ?? changeObj["newText"] ?? changeObj["new_string"] ?? changeObj["newString"] ?? changeObj["content"];
+        if (typeof oldStr === "string" || typeof newStr === "string") {
+          changeHunks.push({ rows: alignLines(lines(oldStr), lines(newStr)) });
+        }
+      }
+    }
+    if (patchParts.length > 0) {
+      return { path: firstChangePath, patch: patchParts.join("\n") };
+    }
+    if (changeHunks.length > 0) {
+      return { path: firstChangePath, hunks: changeHunks };
     }
   }
   const rawPatchText = pickString(parsedArgs, ["patch", "diff", "input"]);
@@ -539,7 +591,14 @@ export function extractDiff(item: MspItem): DiffView | null {
   if (item.visibleOutput && !item.truncated) {
     const evaluatedKind = toolKind(item.tool, parsedArgs);
     if (evaluatedKind === "edit" || evaluatedKind === "write") {
-      return diffFromEcho(item.visibleOutput, targetPath);
+      const fromEcho = diffFromEcho(item.visibleOutput, targetPath);
+      if (fromEcho) {
+        return fromEcho;
+      }
+      const embedded = extractEmbeddedUnifiedDiff(item.visibleOutput);
+      if (embedded) {
+        return { path: targetPath, patch: embedded.diff };
+      }
     }
   }
   return null;
@@ -620,7 +679,10 @@ export function describeApproval(request: ApprovalRequest): ApprovalDescription 
   const assembledStagesCommand = targetSubject.stages?.map((s) => s.argv.join(" ")).join(" | ");
   switch (targetSubject.kind) {
     case "shell":
+    case "command":
       return { title: "Run a shell command", detail: targetSubject.command ?? assembledStagesCommand ?? request.rawArgs ?? null, mono: true };
+    case "fileWrite":
+      return { title: "Write to a file", detail: targetSubject.path ?? targetSubject.target ?? null, mono: true };
     case "fileAccess": {
       const accessKind = targetSubject.access ? targetSubject.access.toLowerCase() : "access";
       const actionVerb = accessKind.includes("write") ? "Write to" : accessKind.includes("read") ? "Read" : "Access";

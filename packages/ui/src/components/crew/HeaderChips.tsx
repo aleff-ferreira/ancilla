@@ -7,7 +7,7 @@ import { IconButton, MOD, Spinner } from "../ui/primitives.js";
 import { RollingDigits } from "../ui/sourced.js";
 
 export const LANDED_MS = 5000;
-const DOCK_REQUEST_SELECTORS = 'section[aria-label="Approval needed"], section[aria-label="Muse has a question"]';
+const DOCK_REQUEST_SELECTORS = '[data-request-panel], section[aria-label="Approval needed"], section[aria-label$="has a question"]';
 
 export function focusRequestPanel(requestId: string | null = null): boolean {
   if (typeof document === "undefined") return false;

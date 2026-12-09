@@ -52,6 +52,7 @@ interface ActiveCodexTurn {
   canonicalTurnId: string;
   externalTurnId: string | null;
   startedAtMs: number;
+  lastUsageAtMs: number;
   itemMap: Map<string, string>;
   resolve: () => void;
   reject: (err: Error) => void;
@@ -152,6 +153,14 @@ export class CodexAppServerHost implements AgentHost {
       active.reject(new Error("Codex app-server host closed."));
     }
     return this.peer.close();
+  }
+
+  forgetSession(sessionId: string): void {
+    const existing = this.runtime.getSession(sessionId);
+    if (existing?.externalSessionId) {
+      this.activeTurns.delete(existing.externalSessionId);
+    }
+    this.runtime.forgetSession(sessionId);
   }
 
   // ------------------------------------------------------------------ Session & Turn Hooks
@@ -365,10 +374,12 @@ export class CodexAppServerHost implements AgentHost {
       rejectDone = rej;
     });
 
+    const startedAtMs = Date.now();
     const active: ActiveCodexTurn = {
       canonicalTurnId: turnId,
       externalTurnId: null,
-      startedAtMs: Date.now(),
+      startedAtMs,
+      lastUsageAtMs: startedAtMs,
       itemMap: new Map(),
       resolve: resolveDone,
       reject: rejectDone,
@@ -487,6 +498,8 @@ export class CodexAppServerHost implements AgentHost {
           const canonicalId = this.runtime.startToolCall(session, turnId, {
             tool: "web_search",
             args: JSON.stringify({ query }),
+            tainted: true,
+            taintTags: ["web_search"],
           });
           active.itemMap.set(extItemId, canonicalId);
         } else if (itemType === "mcpToolCall") {
@@ -577,10 +590,17 @@ export class CodexAppServerHost implements AgentHost {
             output: diffs || undefined,
           });
         } else if (itemType === "webSearch" || itemType === "mcpToolCall") {
-          const id = canonicalId ?? this.runtime.startToolCall(session, turnId, { tool: itemType });
+          const isWebSearch = itemType === "webSearch";
+          const id =
+            canonicalId ??
+            this.runtime.startToolCall(session, turnId, {
+              tool: isWebSearch ? "web_search" : itemType,
+              ...(isWebSearch ? { tainted: true, taintTags: ["web_search"] } : {}),
+            });
           this.runtime.completeToolCall(session, turnId, id, {
             status: item["status"] === "failed" ? "failed" : "completed",
             output: item["result"] ? JSON.stringify(item["result"], null, 2) : undefined,
+            ...(isWebSearch ? { tainted: true, taintTags: ["web_search"] } : {}),
           });
         }
         break;
@@ -610,13 +630,18 @@ export class CodexAppServerHost implements AgentHost {
           const reasoningTok = num(last["reasoningOutputTokens"]) ?? 0;
           const windowTok = num(tokenUsage?.["modelContextWindow"]);
           if (inTok > 0 || outTok > 0) {
+            const now = Date.now();
+            const deltaMs = active ? Math.max(0, now - active.lastUsageAtMs) : null;
+            if (active) {
+              active.lastUsageAtMs = now;
+            }
             this.runtime.recordTokenUsage(session, turnId, {
               inputTokens: Math.max(0, inTok - cachedTok),
               outputTokens: outTok,
               cacheReadTokens: cachedTok,
               reasoningTokens: reasoningTok,
               contextWindowTokens: windowTok,
-              durationMs: active ? Date.now() - active.startedAtMs : null,
+              durationMs: deltaMs,
             });
           }
         }
@@ -656,6 +681,7 @@ export class CodexAppServerHost implements AgentHost {
       const decision = await this.runtime.requestApproval(session, turnId, {
         toolName: "commandExecution",
         rawArgs: cmd,
+        forcePrompt: this.runtime.hasTaintedToolCalls(session),
         subject: { kind: "command", command: cmd, toolName: "Run command" },
       });
       return {
@@ -667,6 +693,7 @@ export class CodexAppServerHost implements AgentHost {
       const path = str(params["grantRoot"]) ?? str(params["reason"]) ?? "workspace files";
       const decision = await this.runtime.requestApproval(session, turnId, {
         toolName: "fileChange",
+        forcePrompt: this.runtime.hasTaintedToolCalls(session),
         subject: { kind: "fileWrite", path, toolName: "Modify files" },
       });
       return {

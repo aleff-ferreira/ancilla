@@ -35,7 +35,84 @@ export interface ParsedFindings {
   saved: SavedSource[];
 }
 
-const FENCE_RE = /```[ \t]*([A-Za-z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+function findBalancedJsonObjectEnd(text: string, openBraceIdx: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIdx; i < text.length; i += 1) {
+    const ch = text[i] as string;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+interface FencedBlock {
+  start: number;
+  end: number;
+  content: string;
+}
+
+function extractFencedBlocks(text: string): FencedBlock[] {
+  const blocks: FencedBlock[] = [];
+  const openRe = /^[ \t]*(`{3,})[ \t]*[A-Za-z0-9_-]*[ \t]*\r?\n/gm;
+  let match: RegExpExecArray | null;
+  while ((match = openRe.exec(text)) !== null) {
+    const fenceLen = (match[1] as string).length;
+    const bodyStart = match.index + match[0].length;
+    let firstNonWs = bodyStart;
+    while (firstNonWs < text.length && /[ \t\r\n]/.test(text[firstNonWs] as string)) {
+      firstNonWs += 1;
+    }
+    if (text[firstNonWs] === "{") {
+      const objEnd = findBalancedJsonObjectEnd(text, firstNonWs);
+      if (objEnd >= 0) {
+        const afterObj = text.slice(objEnd + 1);
+        const closeRe = new RegExp(`^[ \\t]*(?:\\r?\\n[ \\t]*)?\`{${fenceLen},}[ \\t]*(?:\\r?\\n|$)`);
+        const closeMatch = closeRe.exec(afterObj);
+        if (closeMatch) {
+          const tickOffset = closeMatch[0].indexOf("`");
+          const closeStart = objEnd + 1 + tickOffset;
+          const end = objEnd + 1 + closeMatch[0].length;
+          blocks.push({ start: match.index, end, content: text.slice(bodyStart, closeStart) });
+          openRe.lastIndex = end;
+          continue;
+        }
+      }
+    }
+    const closeLineRe = new RegExp(`^[ \\t]*\`{${fenceLen},}[ \\t]*(?:\\r?\\n|$)`, "gm");
+    closeLineRe.lastIndex = bodyStart;
+    const closeMatch = closeLineRe.exec(text);
+    if (!closeMatch) break;
+    const end = closeMatch.index + closeMatch[0].length;
+    blocks.push({ start: match.index, end, content: text.slice(bodyStart, closeMatch.index) });
+    openRe.lastIndex = end;
+  }
+  return blocks;
+}
+
+export function stripLastFencedBlock(text: string): string {
+  const blocks = extractFencedBlocks(text);
+  if (blocks.length === 0) return text.trim();
+  const last = blocks[blocks.length - 1] as FencedBlock;
+  return `${text.slice(0, last.start)}${text.slice(last.end)}`.trim();
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -55,10 +132,10 @@ function tryParse(text: string): ParseResult<Record<string, unknown>> {
 /** One JSON object from model text: the last fenced block, or the bare object the whole text is. */
 export function extractJsonObject(text: string): ParseResult<Record<string, unknown>> {
   if (typeof text !== "string" || !text.trim()) return { ok: false, reason: "empty output" };
-  const blocks = [...text.matchAll(FENCE_RE)];
+  const blocks = extractFencedBlocks(text);
   if (blocks.length > 0) {
-    const last = blocks[blocks.length - 1] as RegExpMatchArray;
-    return tryParse((last[2] ?? "").trim());
+    const last = blocks[blocks.length - 1] as FencedBlock;
+    return tryParse(last.content.trim());
   }
   const trimmed = text.trim();
   if (trimmed.startsWith("{")) {

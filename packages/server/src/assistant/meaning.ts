@@ -1,4 +1,3 @@
-import { dot } from "./embed.js";
 import type { Hit } from "./rank.js";
 import type { MemoryStore } from "./store.js";
 import { scopeKey } from "./rank.js";
@@ -41,7 +40,14 @@ export function meaningScore(cosine: number, base: number): number {
 export function selectByMeaning<T extends { id: string; cosine: number }>(nearestFirst: readonly T[], found: ReadonlySet<string>, s: Selection): T[] {
   const top = nearestFirst[0];
   const next = nearestFirst[1];
-  const standout = top !== undefined && !found.has(top.id) && top.cosine >= s.floor && top.cosine - (next?.cosine ?? 0) >= s.gap ? top : null;
+  const standout =
+    top !== undefined &&
+    next !== undefined &&
+    !found.has(top.id) &&
+    top.cosine >= s.floor &&
+    top.cosine - next.cosine >= s.gap
+      ? top
+      : null;
   const chosen: T[] = standout ? [standout] : [];
   for (const c of nearestFirst) {
     if (chosen.length >= s.most || c.cosine < s.bar) break;
@@ -57,11 +63,9 @@ export function withMeaningVectors(store: MemoryStore, options: MeaningOptions) 
     // past, say) is the ranking's decision, as for every other candidate.
     const have = new Set(hits.map((h) => h.item.id));
     const scored = store
-      .vectorsFor(options.model, query.scopes.map(scopeKey), ["active", "contested"])
-      // Something that was made by a different model, or a different size of it, does not share the question's space.
-      .filter(({ vec }) => vec.length === options.queryVector.length)
-      .map(({ item, vec }) => ({ id: item.id, item, cosine: dot(options.queryVector, vec) }))
-      .sort((a, b) => b.cosine - a.cosine);
+      .scoreVectors(options.model, options.queryVector, query.scopes.map(scopeKey), ["active", "contested"])
+      .map(({ item, cosine }) => ({ id: item.id, item, cosine }))
+      .sort((a, b) => b.cosine - a.cosine || b.item.observedAt - a.item.observedAt || a.item.id.localeCompare(b.item.id));
     const base = Math.min(options.bar, options.floor);
     const added = selectByMeaning(scored, have, options).map((n) => ({ item: n.item, lexical: meaningScore(n.cosine, base), by: "meaning" as const }));
     return added.length === 0 ? hits : [...hits, ...added];

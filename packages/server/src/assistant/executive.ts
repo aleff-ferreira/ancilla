@@ -1,7 +1,7 @@
 import type { QuestionView, SiteRule } from "../browser/sites.js";
 import type { Trigger } from "../connectors/gate.js";
 import { CapabilityGuard, normalizeTaintTags, sanitizeQuarantinedOutput, type MutatingSinkKind } from "../security/capabilityGuard.js";
-import type { DagAdapterHandlers } from "./dag.js";
+import { DagHandlerUnavailableError, type DagAdapterHandlers } from "./dag.js";
 import { validateDagTopology, validateVerifyCommandSpec } from "./planner.js";
 import { ConflictError, NotFoundError, ValidationError } from "./store.js";
 import { sameWorker, type TaskWorker, awaitsApproval, stepPrompt, runVerifier, runVerifyExec, TERMINAL_TASK, type FileRead, type NewTask, type Schedule, type Task, type TaskAttempt, type TaskStatus, type TaskStep, type TaskStore } from "./tasks.js";
@@ -167,6 +167,7 @@ export interface RecoverySummary {
 
 export class Executive {
   private ticking = false;
+  private tickAgain = false;
   private closed = false;
   private readonly watchers = new Map<string, () => void>();
   /** Events heard before the start that caused them was recorded: kept briefly, then matched, never dropped on a race. */
@@ -551,7 +552,11 @@ export class Executive {
    * makes the next one a no-op.
    */
   async tick(): Promise<void> {
-    if (this.ticking || this.closed) return;
+    if (this.closed) return;
+    if (this.ticking) {
+      this.tickAgain = true;
+      return;
+    }
     this.ticking = true;
     try {
       const profile = this.opts.profile();
@@ -567,6 +572,12 @@ export class Executive {
       await this.stage("start", () => this.startQueued(now, profile));
     } finally {
       this.ticking = false;
+      if (this.tickAgain && !this.closed) {
+        this.tickAgain = false;
+        queueMicrotask(() => {
+          if (!this.closed) void this.tick();
+        });
+      }
     }
   }
 
@@ -664,12 +675,14 @@ export class Executive {
     const mergedTaints: string[] = [...step.taintTags];
     for (const depIdx of step.dependsOn) {
       const dep = steps[depIdx];
-      if (!dep || dep.status !== "done") {
+      if (!dep || (dep.status !== "done" && dep.status !== "skipped")) {
         this.block(task, `Step ${step.ord + 1} depends on step ${depIdx + 1}, which is ${dep?.status ?? "missing"}.`);
         return;
       }
-      mergedTaints.push(...dep.taintTags);
-      if (dep.outputJson) upstreamOutputs[depIdx] = dep.outputJson;
+      if (dep.status === "done") {
+        mergedTaints.push(...dep.taintTags);
+        if (dep.outputJson) upstreamOutputs[depIdx] = dep.outputJson;
+      }
     }
     const effectiveTaints = normalizeTaintTags(mergedTaints);
     if (effectiveTaints.length !== step.taintTags.length) {
@@ -707,20 +720,16 @@ export class Executive {
       const matchedHash = this.tasks.hasUnconsumedCapabilityApproval(taskId, step.id, probe.approvalHash)
         ? probe.approvalHash
         : null;
-      // Note: `allow_all_turn` with tainted data requires explicit human sign-off (`file_write` upgrade once approved by hash).
-      const decision =
-        matchedHash && sink === "allow_all_turn"
-          ? { ...probe, allowedImmediately: true, requiresHumanApproval: false, blocked: false }
-          : matchedHash
-            ? this.capabilityGuard.evaluateSink({
-                sink,
-                target,
-                args: candidateArgs,
-                taintTags: effectiveTaints,
-                yoloEnabled: preAuth,
-                approvedHash: matchedHash,
-              })
-            : probe;
+      const decision = matchedHash
+        ? this.capabilityGuard.evaluateSink({
+            sink,
+            target,
+            args: candidateArgs,
+            taintTags: effectiveTaints,
+            yoloEnabled: preAuth,
+            approvedHash: matchedHash,
+          })
+        : probe;
       if (!decision.allowedImmediately) {
         this.tasks.pauseForCapabilityApproval(
           taskId,
@@ -1138,41 +1147,46 @@ export class Executive {
         evidence = `${program} ${args.join(" ")} exited 0.`.trim();
       } else if (step.stepKind === "connector_read") {
         const connector = String(step.capabilitySpec?.["connector"] ?? "connector");
-        const raw = this.opts.dagHandlers?.connectorRead
-          ? await this.opts.dagHandlers.connectorRead(connector, step.prompt ?? step.title, step.capabilitySpec ?? {})
-          : { summary: `Quarantined read from ${connector}` };
+        if (!this.opts.dagHandlers?.connectorRead) {
+          throw new DagHandlerUnavailableError("connector_read");
+        }
+        const raw = await this.opts.dagHandlers.connectorRead(connector, step.prompt ?? step.title, step.capabilitySpec ?? {});
         const quarantined = sanitizeQuarantinedOutput(raw, connector, step.outputSchema as { allowedKeys?: string[] } | null);
         outputJson = quarantined.data;
         nextTaints = normalizeTaintTags([...nextTaints, ...quarantined.taintTags]);
         evidence = `Quarantined read from ${connector} completed.`;
       } else if (step.stepKind === "browser_extract") {
         const url = String(step.capabilitySpec?.["url"] ?? "");
-        const raw = this.opts.dagHandlers?.browserExtract
-          ? await this.opts.dagHandlers.browserExtract(url, step.prompt ?? step.title)
-          : { summary: `Quarantined web extract from ${url || "page"}` };
+        if (!this.opts.dagHandlers?.browserExtract) {
+          throw new DagHandlerUnavailableError("browser_extract");
+        }
+        const raw = await this.opts.dagHandlers.browserExtract(url, step.prompt ?? step.title);
         const quarantined = sanitizeQuarantinedOutput(raw, "web", step.outputSchema as { allowedKeys?: string[] } | null);
         outputJson = quarantined.data;
         nextTaints = normalizeTaintTags([...nextTaints, ...quarantined.taintTags]);
         evidence = `Quarantined extract from ${url || "web"} completed.`;
       } else if (step.stepKind === "connector_write") {
         const connector = String(step.capabilitySpec?.["connector"] ?? "connector");
+        if (!this.opts.dagHandlers?.connectorWrite) {
+          throw new DagHandlerUnavailableError("connector_write");
+        }
         const args = { ...(step.capabilitySpec ?? {}), upstreamOutputs };
-        outputJson = this.opts.dagHandlers?.connectorWrite
-          ? await this.opts.dagHandlers.connectorWrite(connector, args, verifiedApprovalHash)
-          : { ok: true, approvalHash: verifiedApprovalHash };
+        outputJson = await this.opts.dagHandlers.connectorWrite(connector, args, verifiedApprovalHash);
         evidence = `Approved write to ${connector} completed.`;
       } else if (step.stepKind === "browser_act") {
         const url = String(step.capabilitySpec?.["url"] ?? "");
+        if (!this.opts.dagHandlers?.browserAct) {
+          throw new DagHandlerUnavailableError("browser_act");
+        }
         const action = { ...(step.capabilitySpec ?? {}), upstreamOutputs };
-        outputJson = this.opts.dagHandlers?.browserAct
-          ? await this.opts.dagHandlers.browserAct(url, action, verifiedApprovalHash)
-          : { ok: true, approvalHash: verifiedApprovalHash };
+        outputJson = await this.opts.dagHandlers.browserAct(url, action, verifiedApprovalHash);
         evidence = `Approved browser action on ${url || "page"} completed.`;
       } else if (step.stepKind === "deep_research") {
+        if (!this.opts.dagHandlers?.deepResearch) {
+          throw new DagHandlerUnavailableError("deep_research");
+        }
         const resumeRunId = typeof step.capabilitySpec?.["resumeRunId"] === "string" ? step.capabilitySpec["resumeRunId"] : null;
-        outputJson = this.opts.dagHandlers?.deepResearch
-          ? await this.opts.dagHandlers.deepResearch(step.prompt ?? step.title, resumeRunId)
-          : { summary: "Research step completed." };
+        outputJson = await this.opts.dagHandlers.deepResearch(step.prompt ?? step.title, resumeRunId);
         evidence = "Deep research step completed.";
       }
 
@@ -1187,16 +1201,33 @@ export class Executive {
       this.tasks.checkpoint(task.id);
       const fresh = this.tasks.require(task.id);
       this.opts.changed(task.id);
-      if (fresh.status === "paused" || fresh.status === "cancelled") return;
+      if (fresh.status === "paused" || TERMINAL_TASK.has(fresh.status)) return;
       await this.advance(task.id);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (step.effect === "read" && nextAttempts <= Math.max(0, step.maxRetries)) {
-        this.tasks.updateStep(step.id, { status: "pending", evidence: `Retry ${nextAttempts}: ${msg}`, attempts: nextAttempts });
-        this.wait(this.tasks.require(task.id), `Step ${step.ord + 1} failed (${msg}); retrying.`);
+      const fresh = this.tasks.get(task.id);
+      if (!fresh || TERMINAL_TASK.has(fresh.status)) {
+        if (fresh?.status === "cancelled") {
+          this.tasks.updateStep(step.id, { status: "cancelled", evidence: msg, verified: false, attempts: nextAttempts });
+        }
         return;
       }
-      if (step.fallbackOnFail && step.effect === "read") {
+      if (fresh.status === "paused") {
+        const canRetryLater = !(error instanceof DagHandlerUnavailableError) && step.effect === "read" && nextAttempts <= Math.max(0, step.maxRetries);
+        this.tasks.updateStep(step.id, {
+          status: canRetryLater ? "pending" : "failed",
+          evidence: canRetryLater ? `Paused after failure: ${msg}` : msg,
+          verified: false,
+          attempts: nextAttempts,
+        });
+        return;
+      }
+      if (!(error instanceof DagHandlerUnavailableError) && step.effect === "read" && nextAttempts <= Math.max(0, step.maxRetries)) {
+        this.tasks.updateStep(step.id, { status: "pending", evidence: `Retry ${nextAttempts}: ${msg}`, attempts: nextAttempts });
+        this.wait(fresh, `Step ${step.ord + 1} failed (${msg}); retrying.`);
+        return;
+      }
+      if (!(error instanceof DagHandlerUnavailableError) && step.fallbackOnFail && step.effect === "read") {
         this.tasks.updateStep(step.id, {
           status: "done",
           evidence: `Fallback used: ${step.fallbackOnFail}`,
@@ -1209,13 +1240,18 @@ export class Executive {
         return;
       }
       this.tasks.updateStep(step.id, { status: "failed", evidence: msg, verified: false, attempts: nextAttempts });
-      this.block(this.tasks.require(task.id), `Step ${step.ord + 1} failed: ${msg}`);
+      this.block(fresh, `Step ${step.ord + 1} failed: ${msg}`);
     }
   }
 
   private async afterSuccess(task: Task, step: TaskStep, directEvidence?: string): Promise<void> {
     if (step.verifier) {
-      const verdict = await runVerifier(step.verifier, (path) => this.host.readProjectFile(task.cwd, path), task.cwd);
+      let verdict: { ok: boolean; manual: boolean; evidence: string };
+      try {
+        verdict = await runVerifier(step.verifier, (path) => this.host.readProjectFile(task.cwd, path), task.cwd);
+      } catch (error) {
+        verdict = { ok: false, manual: false, evidence: error instanceof Error ? error.message : String(error) };
+      }
       if (verdict.manual) {
         this.tasks.updateStep(step.id, { status: "done", evidence: verdict.evidence, verified: false });
       } else if (verdict.ok) {

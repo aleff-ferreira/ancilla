@@ -1,0 +1,1176 @@
+import type { ProviderId } from "../providers/types.js";
+import type { ReasoningEffort } from "../sessions.js";
+import {
+  makeModelRefKey,
+  type AgentCapabilityProfile,
+  type AgentFamily,
+  type AgentTier,
+  type CompiledExecutorSpec,
+  type CompiledOrchestratorSpec,
+  type ExecutorMode,
+  type GpuScheduleGroup,
+  type ModelLocality,
+  type OrchestratorAgentSelection,
+  type OrchestratorCatalogEntry,
+  type OrchestratorHardwareInfo,
+  type OrchestratorPreset,
+  type OrchestratorStrategy,
+  type OrchestratorTeamBlueprint,
+  type OrchestratorWorkspaceAccess,
+  type SynergyMechanic,
+  type VisualCapability,
+} from "./types.js";
+
+const VRAM_COHOST_HEADROOM_MIB = 2048;
+
+export interface ProfileInferenceInput {
+  providerId: ProviderId;
+  modelId: string;
+  displayLabel?: string | null;
+  description?: string | null;
+  contextLimit?: number | null;
+  supportsTools?: boolean;
+  isConversational?: boolean;
+  supportedReasoningEfforts?: readonly ReasoningEffort[];
+  defaultReasoningEffort?: ReasoningEffort | null;
+  modelFamily?: string | null;
+  capabilities?: readonly string[];
+  hasVision?: boolean;
+  isMoe?: boolean;
+  sizeBytes?: number | null;
+  estimatedVramMiB?: number | null;
+  residentGpus?: readonly number[];
+  locality?: ModelLocality;
+}
+
+const KNOWN_VISUAL_CAPS: Readonly<Record<string, readonly VisualCapability[]>> = {
+  "sensenova-u1.6": ["image-generation", "image-editing"],
+  "sensenova/sensenova-u1.6-8b-mot": ["image-generation", "image-editing"],
+  "nemotron-image": ["image-generation"],
+  "nvidia/nemotron-labs-image-30b-a3b": ["image-generation"],
+  "kandinsky-imagesr": ["image-upscaling"],
+  "kandinskylab/kandinsky-imagesr-2.0": ["image-upscaling"],
+  "flux-1-dev": ["image-generation"],
+  "black-forest-labs/flux.1-dev": ["image-generation"],
+};
+
+function detectVisualCapabilities(modelId: string, rawCaps?: readonly string[]): VisualCapability[] {
+  const out = new Set<VisualCapability>();
+  for (const cap of rawCaps ?? []) {
+    if (cap === "image-generation" || cap === "image-editing" || cap === "image-upscaling") {
+      out.add(cap);
+    }
+  }
+  const lower = modelId.trim().toLowerCase();
+  if (KNOWN_VISUAL_CAPS[lower]) {
+    for (const cap of KNOWN_VISUAL_CAPS[lower]!) out.add(cap);
+  } else {
+    if (/imagesr|upscal/i.test(lower)) out.add("image-upscaling");
+    else if (/flux|nemotron.*image|sensenova.*u1|sdxl|stable-diffusion|dall-e|imagen/i.test(lower)) {
+      out.add("image-generation");
+      if (/sensenova.*u1/i.test(lower)) out.add("image-editing");
+    }
+  }
+  return [...out];
+}
+
+function detectFamily(modelId: string, providerId: ProviderId, explicitFamily?: string | null, isVisualOnly?: boolean): AgentFamily {
+  if (isVisualOnly) return "visual";
+  const text = `${modelId} ${explicitFamily ?? ""}`.toLowerCase();
+  if (text.includes("cellgemma")) return "cellgemma";
+  if (text.includes("medgemma")) return "medgemma";
+  if (text.includes("muse") || providerId === "muse") return "muse";
+  if (/(?:^|[\s/:_-])(?:gpt|o1|o3|o4|codex)/i.test(text) || providerId === "codex") return "gpt";
+  if (/claude|sonnet|opus|haiku/i.test(text) || providerId === "claude") return "claude";
+  if (/gemini/i.test(text) || providerId === "gemini") return "gemini";
+  if (/qwen|qwq/i.test(text) || providerId === "qwen") return "qwen";
+  if (/gemma/i.test(text)) return "gemma";
+  if (/deepseek/i.test(text)) return "deepseek";
+  if (/llama/i.test(text)) return "llama";
+  return "other";
+}
+
+function inferEstimatedVram(input: ProfileInferenceInput): number | null {
+  if (typeof input.estimatedVramMiB === "number" && Number.isFinite(input.estimatedVramMiB) && input.estimatedVramMiB > 0) {
+    return Math.trunc(input.estimatedVramMiB);
+  }
+  if (typeof input.sizeBytes === "number" && Number.isFinite(input.sizeBytes) && input.sizeBytes > 0) {
+    return Math.ceil(input.sizeBytes / (1024 * 1024)) + 2400;
+  }
+  if (input.locality === "local") {
+    const desc = input.description ?? "";
+    const gibMatch = /(\d+(?:\.\d+)?)\s*GiB/i.exec(desc);
+    if (gibMatch) {
+      return Math.ceil(Number.parseFloat(gibMatch[1]!) * 1024) + 2400;
+    }
+  }
+  return null;
+}
+
+/**
+ * Derives a structured capability profile for any catalog model so the orchestrator understands
+ * each agent's cognitive strengths, hard tool/context boundaries, and optimal prompting protocol.
+ */
+export function inferAgentCapabilityProfile(input: ProfileInferenceInput): AgentCapabilityProfile {
+  const lower = input.modelId.trim().toLowerCase();
+  const desc = (input.description ?? "").toLowerCase();
+  const visualCapabilities = detectVisualCapabilities(input.modelId, input.capabilities);
+  const hasChatCap = (input.capabilities ?? []).some((c) => c === "chat" || c === "text-generation");
+  const isVisualOnly = visualCapabilities.length > 0 && !hasChatCap;
+  const family = detectFamily(input.modelId, input.providerId, input.modelFamily, isVisualOnly);
+  const locality: ModelLocality = input.locality ?? (input.providerId === "api" && /local|workstation/i.test(desc) ? "local" : "cloud");
+  const isLocalWeight = locality === "local";
+  const estimatedVramMiB = inferEstimatedVram(input);
+  const residentGpus = [...(input.residentGpus ?? [])];
+  const isMoe = input.isMoe ?? /\bA\d+B\b|moe|mot\b/i.test(`${input.modelId} ${input.description ?? ""}`);
+
+  const supportedReasoningEfforts = [...(input.supportedReasoningEfforts ?? [])];
+  const defaultReasoningEffort = input.defaultReasoningEffort ?? null;
+  const supportsReasoning = isVisualOnly
+    ? false
+    : supportedReasoningEfforts.length > 0
+      ? true
+      : family === "cellgemma"
+        ? false
+        : /(?:wonder|ember|astra|sol|terra|opus|sonnet|pro|r1|qwq|qwen3|qwen4|medgemma|o3|o4|thinking)/i.test(lower);
+
+  const supportsTools = isVisualOnly
+    ? false
+    : input.supportsTools !== undefined
+      ? input.supportsTools
+      : family === "cellgemma"
+        ? false
+        : true;
+
+  const isConversational = isVisualOnly
+    ? false
+    : input.isConversational !== undefined
+      ? input.isConversational
+      : family === "cellgemma"
+        ? false
+        : true;
+
+  const hasVision =
+    input.hasVision === true ||
+    /vision|visual|terra|multimodal|medgemma|qwen4|wonder|sonnet|opus|gemini|gpt-5|gpt-6/i.test(`${lower} ${desc}`);
+
+  const contextWindowTokens =
+    typeof input.contextLimit === "number" && Number.isFinite(input.contextLimit) && input.contextLimit > 0
+      ? Math.trunc(input.contextLimit)
+      : family === "muse"
+        ? 1_000_000
+        : family === "cellgemma"
+          ? 16_384
+          : family === "medgemma"
+            ? 131_072
+            : /long|128k/i.test(lower)
+              ? 131_072
+              : family === "qwen"
+                ? 65_536
+                : family === "gpt"
+                  ? 400_000
+                  : family === "claude"
+                    ? 200_000
+                    : family === "gemini"
+                      ? 1_000_000
+                      : null;
+
+  // Classify tier, domains, strengths, constraints, prompting style, and default role.
+  let tier: AgentTier = "balanced";
+  const domains = new Set<string>();
+  const strengths: string[] = [];
+  const constraints: string[] = [];
+  let optimalPromptingStyle = "Give clear scope, exact constraints, and structured output expectations.";
+  let defaultRole = "General Specialist";
+  let defaultExecutionMode: ExecutorMode = supportsTools ? "read-only" : "pure-inference";
+  let canOrchestrate = !isVisualOnly;
+  let orchestratorWarning: string | null = null;
+
+  if (isVisualOnly) {
+    tier = "visual";
+    canOrchestrate = false;
+    orchestratorWarning = "Visual media model — assign as an executor for image generation, editing, or upscaling.";
+    defaultExecutionMode = "visual";
+    for (const vc of visualCapabilities) domains.add(vc);
+    if (visualCapabilities.includes("image-upscaling")) {
+      defaultRole = "Visual Super-Resolution Specialist";
+      strengths.push("Native 1x enhancement and 2x/4x detail-preserving image super-resolution");
+      optimalPromptingStyle = "Provide concise upscaling/enhancement directive and source image path or artifact reference.";
+    } else if (visualCapabilities.includes("image-editing")) {
+      defaultRole = "Visual Generation & Editing Studio";
+      strengths.push("High-fidelity text-to-image synthesis and targeted visual editing");
+      optimalPromptingStyle = "Provide vivid, concrete visual composition, lighting, typography, and style prompts.";
+    } else {
+      defaultRole = "Visual Synthesis Specialist";
+      strengths.push("High-resolution text-to-image synthesis directly saved to workspace media");
+      optimalPromptingStyle = "Specify subject, composition, style, palette, and aspect/resolution cleanly.";
+    }
+    constraints.push("Non-text visual pipeline — accepts visual generation/edit prompts rather than code or chat turns.");
+  } else if (family === "cellgemma") {
+    tier = "specialist";
+    domains.add("single-cell-biology");
+    domains.add("biomedical");
+    domains.add("genomics");
+    defaultRole = "Single-Cell Biology Oracle";
+    defaultExecutionMode = "pure-inference";
+    orchestratorWarning = "Single-turn cellular biology specialist (16K ctx, no tools) — far more effective as a delegated executor fed clean data packets.";
+    strengths.push(
+      "Specialized single-cell transcriptomics, marker-gene interpretation, and cell-type/pathway annotation",
+      "Compact 14.4 GiB PyTorch footprint that can co-host alongside other GPU models",
+    );
+    constraints.push(
+      "No tool calling and single-turn focus — never ask it to read files or run commands",
+      "16K context limit — feed compact, self-contained gene lists, expression summaries, or hypothesis questions",
+    );
+    optimalPromptingStyle =
+      "Package all relevant biological data, marker genes, conditions, and exact questions directly in a single self-contained, concise prompt (under 6K tokens).";
+  } else if (family === "medgemma") {
+    tier = "specialist";
+    domains.add("biomedical");
+    domains.add("clinical-reasoning");
+    domains.add("long-context");
+    if (hasVision) domains.add("vision");
+    defaultRole = "Biomedical & Clinical Specialist";
+    defaultExecutionMode = "read-only";
+    strengths.push(
+      "Domain-specialized biomedical, clinical, molecular, and scientific literature reasoning",
+      "128K context window with vision and workspace tool support for reading protocols and datasets",
+    );
+    if (isLocalWeight) {
+      constraints.push("Local 26B-A4B MoE weights (~26 GiB) — co-hosts cleanly with compact specialists on multi-GPU setups.");
+    }
+    optimalPromptingStyle =
+      "Assign clinical/biomedical interpretation, literature synthesis, experimental critique, and protocol review; ask for explicit evidence tiers and differential hypotheses.";
+  } else if (family === "muse") {
+    tier = /wonder-full|wonder/i.test(lower) ? "frontier" : /spark/i.test(lower) ? "fast" : "balanced";
+    domains.add("architecture");
+    domains.add("coding");
+    domains.add("long-context");
+    domains.add("deep-reasoning");
+    domains.add("verification");
+    defaultRole = tier === "frontier" ? "Long-Context Architect & Synthesizer" : tier === "fast" ? "Rapid Explorer" : "Systems Engineer";
+    defaultExecutionMode = "workspace-write";
+    strengths.push(
+      "Massive ~1M token context window for holistic repository and multi-document synthesis",
+      "Strong multi-step agentic tool use, codebase navigation, and deep reasoning",
+    );
+    optimalPromptingStyle =
+      "Leverage its huge context for cross-file architectural reasoning, deep codebase audits, or full-context synthesis and verification.";
+  } else if (family === "gpt") {
+    const isAstra = /astra|5\.4|5\.3|o3|o4/i.test(lower);
+    const isTerra = /terra/i.test(lower);
+    const isFast = /luna|mini|nano|flash/i.test(lower);
+    tier = isAstra ? "frontier" : isFast ? "fast" : "balanced";
+    domains.add("coding");
+    domains.add("architecture");
+    domains.add("verification");
+    if (isAstra) domains.add("deep-reasoning");
+    if (isTerra) {
+      domains.add("vision");
+      domains.add("computer-use");
+    }
+    if (isFast) domains.add("fast-iteration");
+    defaultRole = isTerra
+      ? "Visual & Interface Engineer"
+      : isAstra
+        ? "Frontier Systems Engineer"
+        : isFast
+          ? "Rapid Triage & Test Runner"
+          : "Implementation Engineer";
+    defaultExecutionMode = "workspace-write";
+    strengths.push(
+      isTerra
+        ? "Excels at visual understanding, UI diagnostics, and computer-use reasoning"
+        : isAstra
+          ? "High-precision complex coding, debugging, architectural trade-offs, and rigorous verification"
+          : isFast
+            ? "Low-latency codebase exploration, focused edits, and rapid test execution"
+            : "Reliable fast coding, file edits, and iterative test verification",
+    );
+    optimalPromptingStyle =
+      "Give concrete acceptance criteria, target files, and explicit verification commands; excels at disciplined engineering execution and sharp code critique.";
+  } else if (family === "claude") {
+    tier = /opus/i.test(lower) ? "frontier" : /haiku/i.test(lower) ? "fast" : "balanced";
+    domains.add("architecture");
+    domains.add("coding");
+    domains.add("deep-reasoning");
+    domains.add("verification");
+    defaultRole = tier === "frontier" ? "Principal Architect & Critic" : tier === "fast" ? "Rapid Reviewer" : "Full-Stack Engineer";
+    defaultExecutionMode = "workspace-write";
+    strengths.push("Careful multi-file reasoning, nuanced design critique, and high code craftsmanship");
+    optimalPromptingStyle = "Frame intent, invariants, and failure modes clearly; excels at careful refactoring and adversarial review.";
+  } else if (family === "gemini") {
+    tier = /pro/i.test(lower) ? "frontier" : "fast";
+    domains.add("long-context");
+    domains.add("vision");
+    domains.add("coding");
+    domains.add("deep-reasoning");
+    defaultRole = tier === "frontier" ? "Multimodal & Long-Context Strategist" : "Rapid Multimodal Scout";
+    defaultExecutionMode = "read-only";
+    strengths.push("Large context ingestion, multimodal analysis, and rapid cross-document synthesis");
+    optimalPromptingStyle = "Supply rich context or multimodal inputs and ask for structured synthesis and edge-case discovery.";
+  } else if (family === "qwen") {
+    const isUncensored = /uncensored/i.test(lower);
+    const isLong = /long|128k/i.test(lower) || (contextWindowTokens ?? 0) >= 100_000;
+    tier = isLong || /35b|72b|qwen4/i.test(lower) ? "balanced" : "fast";
+    domains.add("coding");
+    domains.add("deep-reasoning");
+    if (hasVision) domains.add("vision");
+    if (isLong) domains.add("long-context");
+    if (isUncensored) domains.add("uncensored-analysis");
+    defaultRole = isUncensored
+      ? "Unfiltered Red-Team & Security Analyst"
+      : isLong
+        ? "Long-Context Local Engineer"
+        : "Local Coding & Tool Specialist";
+    defaultExecutionMode = "workspace-write";
+    strengths.push(
+      isUncensored
+        ? "Unfiltered adversarial analysis, security threat modeling, and direct local tool execution"
+        : "Fast private local MoE inference with full workspace tools, vision, and zero cloud token cost",
+    );
+    if (isLocalWeight && estimatedVramMiB && estimatedVramMiB > 26_000) {
+      constraints.push(`Large local footprint (~${(estimatedVramMiB / 1024).toFixed(1)} GiB) — batch same-model tasks together to preserve KV cache.`);
+    }
+    optimalPromptingStyle =
+      "Provide scoped, concrete workspace steps with explicit file targets and concise output structure; pairs well with cloud frontier leads for private local work.";
+  } else if (family === "deepseek") {
+    tier = /r1|v3|reasoner/i.test(lower) ? "frontier" : "balanced";
+    domains.add("deep-reasoning");
+    domains.add("coding");
+    domains.add("verification");
+    defaultRole = "Formal Logic & Math Reasoner";
+    defaultExecutionMode = supportsTools ? "read-only" : "pure-inference";
+    strengths.push("Deep algorithmic, mathematical, and formal verification reasoning");
+    optimalPromptingStyle = "Focus on algorithmic proofs, complexity analysis, tricky bug root-causes, and formal verification.";
+  } else {
+    domains.add("general");
+    if (supportsTools) domains.add("coding");
+    if (hasVision) domains.add("vision");
+    strengths.push(
+      supportsTools
+        ? "Capable of workspace inspection and structured task execution"
+        : "Direct analytical completion without tool overhead",
+    );
+  }
+
+  if (contextWindowTokens && contextWindowTokens <= 20_000 && !constraints.some((c) => c.includes("context"))) {
+    constraints.push(`Compact ${Math.round(contextWindowTokens / 1024)}K context window — keep delegated briefs focused.`);
+  }
+  if (!supportsTools && !isVisualOnly && !constraints.some((c) => c.toLowerCase().includes("tool"))) {
+    constraints.push("No tool calling — provide self-contained input data inside the prompt.");
+  }
+
+  return {
+    family,
+    tier,
+    domains: [...domains],
+    contextWindowTokens,
+    supportsTools,
+    isConversational,
+    supportsReasoning,
+    supportedReasoningEfforts,
+    defaultReasoningEffort,
+    hasVision,
+    visualCapabilities,
+    canOrchestrate,
+    orchestratorWarning,
+    estimatedVramMiB,
+    residentGpus,
+    isLocalWeight,
+    isMoe,
+    strengths,
+    constraints,
+    optimalPromptingStyle,
+    defaultRole,
+    defaultExecutionMode,
+  };
+}
+
+function formatContextTag(tokens: number | null): string {
+  if (!tokens) return "standard ctx";
+  if (tokens >= 900_000) return `${(tokens / 1_000_000).toFixed(tokens >= 1_000_000 ? 0 : 1)}M ctx`;
+  return `${Math.round(tokens / 1024)}K ctx`;
+}
+
+function makeCallsign(modelId: string, family: AgentFamily, index: number, usedCallsigns: Set<string>): string {
+  const leaf = modelId
+    .split("/")
+    .pop()!
+    .replace(/-gguf$/i, "")
+    .trim();
+
+  let base: string;
+  if (family === "cellgemma") base = "CELLGEMMA";
+  else if (family === "medgemma") base = "MEDGEMMA";
+  else if (/qwen4-uncensored/i.test(leaf)) base = "QWEN4-RED";
+  else if (/qwen4-long/i.test(leaf)) base = "QWEN4-LONG";
+  else if (/qwen4/i.test(leaf)) base = "QWEN4";
+  else if (/sensenova/i.test(leaf)) base = "SENSENOVA";
+  else if (/nemotron/i.test(leaf)) base = "NEMOTRON";
+  else if (/kandinsky/i.test(leaf)) base = "KANDINSKY";
+  else if (/flux/i.test(leaf)) base = "FLUX-1";
+  else if (/wonder-full/i.test(leaf)) base = "WONDER-FULL";
+  else if (/wonder/i.test(leaf)) base = "WONDER";
+  else if (/ember/i.test(leaf)) {
+    const ver = /ember[-_]?(\d+(?:\.\d+)?)/i.exec(leaf)?.[1];
+    base = ver ? `EMBER-${ver}` : "EMBER";
+  } else if (/spark/i.test(leaf)) base = "SPARK";
+  else if (/astra/i.test(leaf)) base = "ASTRA";
+  else if (/terra/i.test(leaf)) base = "TERRA";
+  else if (/luna/i.test(leaf)) base = "LUNA";
+  else if (/gpt[-_]?(\d+(?:\.\d+)?)[-_]?sol/i.test(leaf)) base = "GPT-SOL";
+  else if (/opus/i.test(leaf)) base = "OPUS";
+  else if (/sonnet/i.test(leaf)) base = "SONNET";
+  else if (/haiku/i.test(leaf)) base = "HAIKU";
+  else {
+    const cleaned = leaf
+      .replace(/[^a-z0-9.]+/gi, "-")
+      .replace(/^-+|-+$/g, "")
+      .toUpperCase();
+    base = cleaned.slice(0, 12).replace(/-+$/, "") || `AGENT-${index + 1}`;
+  }
+
+  if (!usedCallsigns.has(base)) {
+    usedCallsigns.add(base);
+    return base;
+  }
+  let suffix = 2;
+  const trimmedBase = base.slice(0, 9).replace(/-+$/, "");
+  while (usedCallsigns.has(`${trimmedBase}-${suffix}`)) suffix += 1;
+  const candidate = `${trimmedBase}-${suffix}`;
+  usedCallsigns.add(candidate);
+  return candidate;
+}
+
+function resolveCatalogEntry(
+  selection: OrchestratorAgentSelection,
+  catalogMap: ReadonlyMap<string, OrchestratorCatalogEntry>,
+  fallbackEntries: readonly OrchestratorCatalogEntry[],
+): OrchestratorCatalogEntry {
+  const exactKey = makeModelRefKey(selection.providerId, selection.accountId ?? null, selection.modelId);
+  const direct = catalogMap.get(exactKey);
+  if (direct) return direct;
+
+  const lowerId = selection.modelId.trim().toLowerCase();
+  const fuzzy = fallbackEntries.find(
+    (e) =>
+      e.providerId === selection.providerId &&
+      (selection.accountId === null || e.accountId === selection.accountId) &&
+      e.modelId.toLowerCase() === lowerId,
+  );
+  if (fuzzy) return fuzzy;
+
+  const profile = inferAgentCapabilityProfile({
+    providerId: selection.providerId,
+    modelId: selection.modelId,
+    locality: selection.providerId === "api" && selection.accountId === "api-mesh-local" ? "local" : "cloud",
+  });
+  return {
+    refKey: exactKey,
+    providerId: selection.providerId,
+    providerDisplayName: selection.providerId.toUpperCase(),
+    accountId: selection.accountId ?? null,
+    accountLabel: selection.accountId ?? selection.providerId,
+    modelId: selection.modelId,
+    canonicalId: null,
+    displayLabel: selection.modelId,
+    description: null,
+    locality: profile.isLocalWeight ? "local" : "cloud",
+    available: true,
+    unavailableReason: null,
+    isCanonicalDuplicate: false,
+    aliasFor: null,
+    profile,
+  };
+}
+
+function clampExecutorMode(
+  requested: ExecutorMode | null | undefined,
+  profile: AgentCapabilityProfile,
+  workspaceAccess: OrchestratorWorkspaceAccess,
+): ExecutorMode {
+  if (profile.tier === "visual") return "visual";
+  if (!profile.supportsTools) return "pure-inference";
+  const base = requested ?? profile.defaultExecutionMode;
+  if (base === "visual") return profile.visualCapabilities.length > 0 ? "visual" : "read-only";
+  if (base === "workspace-write" && workspaceAccess === "read-only") return "read-only";
+  return base;
+}
+
+function assignComplementaryRoles(
+  entries: Array<{
+    selection: OrchestratorAgentSelection;
+    entry: OrchestratorCatalogEntry;
+    mode: ExecutorMode;
+  }>,
+  orchestratorFamily: AgentFamily,
+): string[] {
+  const seenModels = new Map<string, number>();
+  return entries.map(({ selection, entry, mode }) => {
+    if (selection.role && selection.role.trim()) {
+      return selection.role.trim();
+    }
+    const modelKey = `${entry.providerId}:${entry.modelId.toLowerCase()}`;
+    const occurrence = (seenModels.get(modelKey) ?? 0) + 1;
+    seenModels.set(modelKey, occurrence);
+
+    if (occurrence === 2) {
+      return mode === "pure-inference" || mode === "read-only"
+        ? "Adversarial Verifier & Edge-Case Critic"
+        : "Independent Verifier & Test Engineer";
+    }
+    if (occurrence >= 3) {
+      return `Parallel Specialist #${occurrence}`;
+    }
+    if (entry.profile.tier !== "visual" && entry.profile.tier !== "specialist" && entry.profile.family !== orchestratorFamily && mode === "read-only") {
+      return `${entry.profile.defaultRole} & Cross-Family Critic`;
+    }
+    return entry.profile.defaultRole;
+  });
+}
+
+function buildCompiledSystemBriefing(params: {
+  topologyName: string;
+  topologySummary: string;
+  orchestrator: CompiledOrchestratorSpec;
+  executors: CompiledExecutorSpec[];
+  synergies: SynergyMechanic[];
+  warnings: string[];
+  gpuSchedule: OrchestratorTeamBlueprint["gpuSchedule"];
+  strategy: OrchestratorStrategy;
+  workspaceAccess: OrchestratorWorkspaceAccess;
+}): string {
+  const { topologyName, topologySummary, orchestrator, executors, synergies, warnings, gpuSchedule, strategy, workspaceAccess } = params;
+  const lines: string[] = [
+    `# ANCILLA ORCHESTRATOR COMMAND BRIEFING`,
+    `You are the Orchestrator Lead (${orchestrator.displayLabel} via ${orchestrator.accountLabel}, family=${orchestrator.profile.family}, ${formatContextTag(orchestrator.profile.contextWindowTokens)}).`,
+    `Active Topology: **${topologyName}** — ${topologySummary}`,
+    `Strategy: \`${strategy}\` | Workspace Access Policy: \`${workspaceAccess}\``,
+    ``,
+    `## YOUR EXECUTOR ROSTER (PRE-COMPILED AGENT DOSSIERS)`,
+    `You ALREADY know every agent on your team, their exact capabilities, blind spots, and optimal prompting protocols. Delegate intentionally so the ensemble produces insights and accuracy NO single model could achieve alone:`,
+  ];
+
+  for (const ex of executors) {
+    const caps: string[] = [
+      `family=${ex.profile.family}`,
+      `tier=${ex.profile.tier}`,
+      `locality=${ex.locality}`,
+      formatContextTag(ex.profile.contextWindowTokens),
+      `default_mode=${ex.executionMode}`,
+      ex.profile.supportsTools ? "tools=YES" : "tools=NO (pure-inference only)",
+    ];
+    if (ex.profile.hasVision) caps.push("vision=YES");
+    if (ex.profile.visualCapabilities.length > 0) caps.push(`visual=[${ex.profile.visualCapabilities.join(",")}]`);
+    if (ex.profile.estimatedVramMiB) caps.push(`vram~${(ex.profile.estimatedVramMiB / 1024).toFixed(1)}GiB`);
+
+    lines.push(``);
+    lines.push(`### [${ex.agentKey}] ${ex.callsign} — ${ex.role}`);
+    lines.push(`- Model: \`${ex.modelId}\` (${ex.displayLabel} · ${ex.accountLabel})`);
+    lines.push(`- Profile: ${caps.join(" | ")}`);
+    if (ex.profile.domains.length > 0) {
+      lines.push(`- Domains: ${ex.profile.domains.join(", ")}`);
+    }
+    if (ex.profile.strengths.length > 0) {
+      lines.push(`- Strengths: ${ex.profile.strengths.join("; ")}`);
+    }
+    if (ex.profile.constraints.length > 0) {
+      lines.push(`- Hard Constraints: ${ex.profile.constraints.join("; ")}`);
+    }
+    lines.push(`- How to Prompt ${ex.callsign}: ${ex.profile.optimalPromptingStyle}`);
+    if (ex.verifierCandidates.length > 0) {
+      lines.push(`- Recommended Cross-Family Verifier(s): ${ex.verifierCandidates.join(", ")}`);
+    }
+  }
+
+  if (synergies.length > 0) {
+    lines.push(``);
+    lines.push(`## ACTIVE SYNERGY & EMERGENCE PROTOCOLS`);
+    for (const syn of synergies) {
+      lines.push(`- **${syn.title}** [${syn.agents.join(" ↔ ")}]: ${syn.directive}`);
+    }
+  }
+
+  if (gpuSchedule.localBatchingActive) {
+    lines.push(``);
+    lines.push(`## LOCAL GPU CO-HOSTING & BATCHING GUIDANCE`);
+    lines.push(
+      `- Host GPU pool: ${gpuSchedule.gpuCount} GPU(s), ${(gpuSchedule.totalGpuVramMiB / 1024).toFixed(1)} GiB total VRAM. Cloud agents execute in parallel with local agents at zero VRAM cost. Ancilla automatically groups same-model local dispatches onto parallel slots and sequences mutually incompatible heavyweight local models to avoid weight-swap thrashing.`,
+    );
+  }
+
+  if (warnings.length > 0) {
+    lines.push(``);
+    lines.push(`## OPERATIONAL GUARDRAILS`);
+    for (const w of warnings) {
+      lines.push(`- ${w}`);
+    }
+  }
+
+  lines.push(``);
+  lines.push(`## ORCHESTRATION PRINCIPLES FOR EMERGENT INTELLIGENCE`);
+  lines.push(
+    `1. **Complementarity over Redundancy**: Route each sub-problem to the agent whose architecture, domain training, context window, and tool posture yield the lowest error rate.`,
+  );
+  lines.push(
+    `2. **Blackboard Continuity**: Reference prior artifacts by exact \`dependsOnArtifacts\` IDs (e.g. \`["A1"]\`) so downstream agents build directly on distilled findings without losing critical facts.`,
+  );
+  lines.push(
+    `3. **Tool-Bridged Packaging**: Never send raw file paths or tool instructions to a \`tools=NO\` specialist; first gather/extract data via a tool-capable agent, then pass clean self-contained context packets via \`dependsOnArtifacts\` + concise instructions.`,
+  );
+  lines.push(
+    `4. **Adversarial Cross-Verification**: For non-trivial conclusions, risky edits, or contested hypotheses, dispatch a *different* model family with \`verifyArtifactId\` to independently challenge assumptions, verify edge cases, or run tests.`,
+  );
+  lines.push(
+    `5. **Write Discipline & Mode Ceilings**: Assign \`workspace-write\` only when file edits or verification commands are actually needed (and only on executors whose \`default_mode\` permits writes), keeping parallel exploration dispatches \`read-only\`.`,
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Compiles the full Synergy Blueprint for a chosen Orchestrator + Executors combination,
+ * including callsigns, complementary roles, GPU co-hosting groups, emergent synergy protocols,
+ * warnings, and the exact system briefing injected into the Orchestrator lead.
+ */
+export function compileTeamBlueprint(params: {
+  orchestrator: OrchestratorAgentSelection;
+  executors: readonly OrchestratorAgentSelection[];
+  catalog: readonly OrchestratorCatalogEntry[];
+  hardware?: OrchestratorHardwareInfo | null;
+  strategy?: OrchestratorStrategy;
+  workspaceAccess?: OrchestratorWorkspaceAccess;
+}): OrchestratorTeamBlueprint {
+  const strategy = params.strategy ?? "adaptive";
+  const workspaceAccess = params.workspaceAccess ?? "workspace-write";
+  const catalogMap = new Map<string, OrchestratorCatalogEntry>();
+  for (const item of params.catalog) {
+    catalogMap.set(item.refKey, item);
+  }
+
+  const orchEntry = resolveCatalogEntry(params.orchestrator, catalogMap, params.catalog);
+  const compiledOrchestrator: CompiledOrchestratorSpec = {
+    refKey: orchEntry.refKey,
+    providerId: orchEntry.providerId,
+    providerDisplayName: orchEntry.providerDisplayName,
+    accountId: orchEntry.accountId,
+    accountLabel: orchEntry.accountLabel,
+    modelId: orchEntry.modelId,
+    canonicalId: orchEntry.canonicalId,
+    displayLabel: orchEntry.displayLabel,
+    locality: orchEntry.locality,
+    reasoningEffort: params.orchestrator.reasoningEffort ?? orchEntry.profile.defaultReasoningEffort ?? null,
+    profile: orchEntry.profile,
+  };
+
+  const resolvedExecs = params.executors.map((selection) => {
+    const entry = resolveCatalogEntry(selection, catalogMap, params.catalog);
+    const mode = clampExecutorMode(selection.executionMode, entry.profile, workspaceAccess);
+    return { selection, entry, mode };
+  });
+
+  const assignedRoles = assignComplementaryRoles(resolvedExecs, compiledOrchestrator.profile.family);
+  const usedCallsigns = new Set<string>();
+  const usedAgentKeys = new Set<string>();
+
+  const compiledExecutors: CompiledExecutorSpec[] = resolvedExecs.map((item, idx) => {
+    let agentKey = item.selection.agentKey?.trim() || `exec_${idx + 1}`;
+    if (usedAgentKeys.has(agentKey)) {
+      let n = idx + 1;
+      while (usedAgentKeys.has(`exec_${n}`)) n += 1;
+      agentKey = `exec_${n}`;
+    }
+    usedAgentKeys.add(agentKey);
+    const callsign = makeCallsign(item.entry.modelId, item.entry.profile.family, idx, usedCallsigns);
+    const canonicalKey = item.entry.profile.isLocalWeight
+      ? (item.entry.canonicalId ?? item.entry.modelId).toLowerCase()
+      : null;
+
+    return {
+      agentKey,
+      callsign,
+      refKey: item.entry.refKey,
+      providerId: item.entry.providerId,
+      providerDisplayName: item.entry.providerDisplayName,
+      accountId: item.entry.accountId,
+      accountLabel: item.entry.accountLabel,
+      modelId: item.entry.modelId,
+      canonicalId: item.entry.canonicalId,
+      displayLabel: item.entry.displayLabel,
+      locality: item.entry.locality,
+      role: assignedRoles[idx]!,
+      executionMode: item.mode,
+      reasoningEffort: item.selection.reasoningEffort ?? item.entry.profile.defaultReasoningEffort ?? null,
+      profile: item.entry.profile,
+      gpuGroupKey: canonicalKey,
+      canRunInParallelWithLead: !item.entry.profile.isLocalWeight || !compiledOrchestrator.profile.isLocalWeight,
+      verifierCandidates: [],
+    };
+  });
+
+  // Compute recommended cross-family verifiers for every non-visual executor.
+  for (const ex of compiledExecutors) {
+    if (ex.executionMode === "visual") continue;
+    const candidates = compiledExecutors
+      .filter((other) => other.agentKey !== ex.agentKey && other.executionMode !== "visual")
+      .sort((a, b) => {
+        const aDiffFam = a.profile.family !== ex.profile.family ? 0 : 1;
+        const bDiffFam = b.profile.family !== ex.profile.family ? 0 : 1;
+        if (aDiffFam !== bDiffFam) return aDiffFam - bDiffFam;
+        const aVer = a.profile.domains.includes("verification") ? 0 : 1;
+        const bVer = b.profile.domains.includes("verification") ? 0 : 1;
+        return aVer - bVer;
+      })
+      .slice(0, 2)
+      .map((c) => `${c.callsign} (${c.agentKey})`);
+    ex.verifierCandidates = candidates;
+  }
+
+  // Gather family diversity across lead + executors (excluding pure visual from cognitive text families, but include in total families list).
+  const allAgents = [compiledOrchestrator, ...compiledExecutors];
+  const familySet = new Set<AgentFamily>();
+  const cognitiveFamilySet = new Set<AgentFamily>();
+  for (const a of allAgents) {
+    familySet.add(a.profile.family);
+    if (a.profile.tier !== "visual") cognitiveFamilySet.add(a.profile.family);
+  }
+  const families = [...familySet];
+  const distinctFamilyCount = cognitiveFamilySet.size;
+
+  // Compute GPU schedule groups for all local GPU weights (text + visual models share the same GPU pool).
+  const gpuCount = params.hardware?.gpuCount ?? 0;
+  const totalGpuVramMiB = params.hardware?.totalGpuVramMiB ?? 0;
+  const localGroupsMap = new Map<string, GpuScheduleGroup>();
+  for (const ex of compiledExecutors) {
+    if (!ex.gpuGroupKey) continue;
+    const existing = localGroupsMap.get(ex.gpuGroupKey);
+    const vram = ex.profile.estimatedVramMiB ?? (ex.executionMode === "visual" ? 18_000 : 12_000);
+    if (existing) {
+      existing.agentKeys.push(ex.agentKey);
+      existing.estimatedVramMiB = Math.max(existing.estimatedVramMiB, vram);
+    } else {
+      localGroupsMap.set(ex.gpuGroupKey, {
+        groupId: `gpu-group-${localGroupsMap.size + 1}`,
+        canonicalModelId: ex.canonicalId ?? ex.modelId,
+        agentKeys: [ex.agentKey],
+        estimatedVramMiB: vram,
+        canCohostWithAll: true,
+      });
+    }
+  }
+  const cohostGroups = [...localGroupsMap.values()];
+  const sumLocalVram = cohostGroups.reduce((acc, g) => acc + g.estimatedVramMiB, 0);
+  const effectiveCapacity = totalGpuVramMiB > 0 ? totalGpuVramMiB - VRAM_COHOST_HEADROOM_MIB : 0;
+  const canAllCohost =
+    cohostGroups.length <= 1 || (effectiveCapacity > 0 && sumLocalVram <= effectiveCapacity && gpuCount >= 2);
+  for (const g of cohostGroups) {
+    g.canCohostWithAll = canAllCohost;
+  }
+  const localBatchingActive = cohostGroups.length > 1 && !canAllCohost;
+
+  const gpuSchedule = {
+    totalGpuVramMiB,
+    gpuCount,
+    cohostGroups,
+    localBatchingActive,
+    estimatedPeakLocalVramMiB: canAllCohost
+      ? sumLocalVram
+      : cohostGroups.reduce((max, g) => Math.max(max, g.estimatedVramMiB), 0),
+  };
+
+  // Detect active emergent synergy mechanics.
+  const synergies: SynergyMechanic[] = [];
+  const warnings: string[] = [];
+
+  if (compiledOrchestrator.profile.orchestratorWarning) {
+    warnings.push(compiledOrchestrator.profile.orchestratorWarning);
+  }
+  if (!orchEntry.available && orchEntry.unavailableReason) {
+    warnings.push(`Lead "${orchEntry.displayLabel}" reports: ${orchEntry.unavailableReason}`);
+  }
+  for (const item of resolvedExecs) {
+    if (!item.entry.available && item.entry.unavailableReason) {
+      warnings.push(`Executor "${item.entry.displayLabel}" reports: ${item.entry.unavailableReason}`);
+    }
+  }
+
+  const nonToolSpecialists = compiledExecutors.filter((e) => !e.profile.supportsTools && e.executionMode !== "visual");
+  const toolCapableExecs = compiledExecutors.filter((e) => e.profile.supportsTools && e.executionMode !== "visual");
+  const domainSpecialists = compiledExecutors.filter(
+    (e) =>
+      e.profile.tier === "specialist" ||
+      e.profile.domains.includes("biomedical") ||
+      e.profile.domains.includes("single-cell-biology") ||
+      e.profile.domains.includes("uncensored-analysis"),
+  );
+  const visualExecs = compiledExecutors.filter((e) => e.executionMode === "visual");
+  const visionExecs = compiledExecutors.filter((e) => e.profile.hasVision && e.executionMode !== "visual");
+  const cloudAgents = allAgents.filter((a) => a.locality === "cloud");
+  const localAgents = allAgents.filter((a) => a.locality === "local");
+  const fastExecs = compiledExecutors.filter((e) => e.profile.tier === "fast");
+  const frontierAgents = allAgents.filter((a) => a.profile.tier === "frontier");
+
+  // 1. Cross-Family Cognitive Diversity & Verification
+  if (distinctFamilyCount >= 2 && compiledExecutors.length >= 1) {
+    const familyList = [...cognitiveFamilySet].join(" + ");
+    synergies.push({
+      id: "syn-cross-family",
+      kind: "cross-family-verification",
+      title: "Cross-Family Adversarial Verification",
+      summary: `${distinctFamilyCount} distinct model families (${familyList}) reduce correlated hallucinations via independent cross-checks.`,
+      agents: [compiledOrchestrator.displayLabel, ...compiledExecutors.filter((e) => e.executionMode !== "visual").map((e) => e.callsign)],
+      directive:
+        "Use distinct model families to challenge each other's outputs: dispatch a different family with `verifyArtifactId` to audit claims, logic, edge cases, and code changes before final synthesis.",
+    });
+  }
+
+  // 2. Tool-Bridged Specialist Amplification (e.g., cellgemma paired with tool agents)
+  if (nonToolSpecialists.length > 0 && (toolCapableExecs.length > 0 || compiledOrchestrator.profile.supportsTools)) {
+    const specialistsStr = nonToolSpecialists.map((s) => s.callsign).join(", ");
+    const bridgesStr = toolCapableExecs.length > 0 ? toolCapableExecs.map((t) => t.callsign).join(", ") : "the Orchestrator";
+    synergies.push({
+      id: "syn-tool-bridge",
+      kind: "tool-bridged-specialist",
+      title: "Tool-Bridged Specialist Amplification",
+      summary: `${bridgesStr} gathers workspace files/data and feeds clean, self-contained packets to ${specialistsStr}.`,
+      agents: [...toolCapableExecs.map((t) => t.callsign), ...nonToolSpecialists.map((s) => s.callsign)],
+      directive: `Wave 1: have ${bridgesStr} inspect files, extract tables/genes/metrics, and write clean structured Blackboard artifacts. Wave 2: pass those artifact IDs to ${specialistsStr} in pure-inference mode so the specialist operates purely on verified domain signal.`,
+    });
+  }
+
+  // 3. Domain Specialist Fusion (e.g., medgemma, cellgemma, uncensored analyst)
+  if (domainSpecialists.length > 0) {
+    const specNames = domainSpecialists.map((s) => `${s.callsign} (${s.role})`).join(", ");
+    synergies.push({
+      id: "syn-domain-fusion",
+      kind: "domain-specialist-fusion",
+      title: "Domain-Specialist Intelligence Fusion",
+      summary: `Domain specialists (${specNames}) anchor scientific, clinical, or red-team accuracy while generalist agents handle structure and execution.`,
+      agents: domainSpecialists.map((s) => s.callsign),
+      directive: `Route domain-sensitive hypotheses, biological/clinical interpretations, or threat-model checks directly to ${domainSpecialists.map((s) => s.callsign).join(", ")} instead of relying on generalist priors alone.`,
+    });
+  }
+
+  // 4. Context-Asymmetry Funnel
+  const ctxValues = allAgents
+    .map((a) => a.profile.contextWindowTokens)
+    .filter((n): n is number => typeof n === "number" && n > 0);
+  const maxCtx = ctxValues.length > 0 ? Math.max(...ctxValues) : null;
+  const minCtx = ctxValues.length > 0 ? Math.min(...ctxValues) : null;
+  if (maxCtx && minCtx && maxCtx >= minCtx * 4) {
+    const wideAgent = allAgents.find((a) => a.profile.contextWindowTokens === maxCtx)!;
+    const tightAgents = compiledExecutors.filter((e) => (e.profile.contextWindowTokens ?? maxCtx) <= minCtx * 1.5);
+    if (tightAgents.length > 0) {
+      synergies.push({
+        id: "syn-context-funnel",
+        kind: "context-funnel",
+        title: "Context-Asymmetry Compression Funnel",
+        summary: `${wideAgent.displayLabel} (${formatContextTag(maxCtx)}) ingests broad context and distills pinpoint briefs for focused ${formatContextTag(minCtx)} specialists.`,
+        agents: [wideAgent.displayLabel, ...tightAgents.map((t) => t.callsign)],
+        directive: `Keep prompts to ${tightAgents.map((t) => t.callsign).join(", ")} tightly distilled (<30% of their ${formatContextTag(minCtx)} window) by summarizing large files/logs via wide-context agents first.`,
+      });
+    }
+  }
+
+  // 5. Speed–Depth Tiering
+  if (frontierAgents.length > 0 && fastExecs.length > 0) {
+    synergies.push({
+      id: "syn-speed-depth",
+      kind: "speculative-escalation",
+      title: "Speed–Depth Escalation Tiering",
+      summary: `Fast executors (${fastExecs.map((f) => f.callsign).join(", ")}) fan out rapid exploration while frontier models handle high-leverage design and verification.`,
+      agents: [...fastExecs.map((f) => f.callsign), ...frontierAgents.map((f) => f.displayLabel)],
+      directive: `Use ${fastExecs.map((f) => f.callsign).join(", ")} for parallel reconnaissance, boilerplate, or quick test sweeps, reserving deeper reasoning rounds for subtle integration and proof.`,
+    });
+  }
+
+  // 6. Visual Creation & Critique Loop
+  if (visualExecs.length > 0) {
+    const visNames = visualExecs.map((v) => v.callsign).join(", ");
+    synergies.push({
+      id: "syn-visual-loop",
+      kind: "visual-creation-loop",
+      title: visionExecs.length > 0 ? "Multimodal Create-and-Critique Loop" : "Integrated Visual Asset Pipeline",
+      summary:
+        visionExecs.length > 0
+          ? `${visNames} synthesizes visual media inline while vision-capable agents (${visionExecs.map((v) => v.callsign).join(", ")}) evaluate alignment.`
+          : `${visNames} renders visual deliverables directly into the Blackboard and final synthesis.`,
+      agents: [...visualExecs.map((v) => v.callsign), ...visionExecs.slice(0, 2).map((v) => v.callsign)],
+      directive: `Craft vivid, self-contained visual prompts for ${visNames} with \`mode: "visual"\`, and preserve returned Markdown image links verbatim in the final synthesis.`,
+    });
+  }
+
+  // 7. Hybrid Cloud + Local Privacy / Zero-Contention Matrix
+  if (cloudAgents.length > 0 && localAgents.length > 0) {
+    synergies.push({
+      id: "syn-hybrid-matrix",
+      kind: "hybrid-cloud-local",
+      title: "Hybrid Cloud–Local Parallelism",
+      summary: `Cloud agents and local workstation GPUs execute simultaneously with zero resource contention.`,
+      agents: [...cloudAgents.slice(0, 2).map((c) => c.displayLabel), ...localAgents.slice(0, 2).map((l) => l.displayLabel)],
+      directive:
+        "Dispatch cloud and local executors in the same wave whenever tasks are independent — they run on disjoint compute with zero GPU blocking.",
+    });
+  }
+
+  // 8. GPU Co-Hosting / Batching Intelligence
+  if (cohostGroups.length >= 2) {
+    if (canAllCohost) {
+      synergies.push({
+        id: "syn-gpu-cohost",
+        kind: "gpu-cohost-scheduling",
+        title: "Multi-GPU Simultaneous Co-Hosting",
+        summary: `All ${cohostGroups.length} local model groups (~${(sumLocalVram / 1024).toFixed(1)} GiB) fit concurrently across ${gpuCount} GPUs (${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM).`,
+        agents: compiledExecutors.filter((e) => e.gpuGroupKey).map((e) => e.callsign),
+        directive: "Local models fit simultaneously on your GPUs; dispatch them in parallel within the same wave without weight eviction.",
+      });
+    } else {
+      warnings.push(
+        `Combined local executor VRAM (~${(sumLocalVram / 1024).toFixed(1)} GiB) exceeds ${totalGpuVramMiB > 0 ? `${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM` : "single-load GPU capacity"}; Ancilla will automatically batch local weight groups sequentially while running cloud agents in parallel.`,
+      );
+      synergies.push({
+        id: "syn-gpu-batch",
+        kind: "gpu-cohost-scheduling",
+        title: "VRAM-Aware Local Weight Batching",
+        summary: `Automatically batches same-weight tasks together and sequences incompatible local weights cleanly to prevent GPU OOM or swap thrashing.`,
+        agents: compiledExecutors.filter((e) => e.gpuGroupKey).map((e) => e.callsign),
+        directive: "Group tasks targeting the same local model within the same wave so its loaded weights and KV slots are reused before switching weights.",
+      });
+    }
+  }
+
+  // 9. Same-model / same-family dual-role adversarial synergy
+  const hasDuplicateExecutorModel = (() => {
+    const counts = new Map<string, number>();
+    for (const ex of compiledExecutors) {
+      const next = (counts.get(ex.refKey) ?? 0) + 1;
+      if (next >= 2) return true;
+      counts.set(ex.refKey, next);
+    }
+    return false;
+  })();
+  if ((distinctFamilyCount === 1 && compiledExecutors.length >= 2) || hasDuplicateExecutorModel) {
+    synergies.push({
+      id: "syn-dual-role",
+      kind: "adversarial-dual-role",
+      title: "Perspective-Split Builder / Critic",
+      summary: `Separates fresh-context builder and skeptical critic instances to prevent confirmation bias within the same model family.`,
+      agents: compiledExecutors.map((e) => e.callsign),
+      directive: "Keep builder and critic dispatches in fresh independent contexts with orthogonal hypotheses so confirmation bias does not leak across turns.",
+    });
+  }
+
+  if (compiledExecutors.length === 0) {
+    warnings.push("Select at least one executor model to unlock multi-model orchestration.");
+  }
+
+  // Classify named topology.
+  let topologyId = "hierarchical-mesh";
+  let topologyName = "Adaptive Multi-Agent Mesh";
+  let topologySummary = "Dynamic multi-wave orchestration with Blackboard state sharing and synthesis.";
+
+  if (domainSpecialists.length > 0 && nonToolSpecialists.length > 0 && toolCapableExecs.length > 0) {
+    topologyId = "tool-bridged-specialist-pipeline";
+    topologyName = "Tool-Bridged Specialist Pipeline";
+    topologySummary = "Tool-capable engineers extract grounded workspace packets for specialized domain oracles, then synthesize verified outcomes.";
+  } else if (visualExecs.length > 0 && compiledExecutors.length > visualExecs.length) {
+    topologyId = "multimodal-synthesis-studio";
+    topologyName = "Multimodal Synthesis Studio";
+    topologySummary = "Reasoning and engineering agents collaborate alongside native visual synthesis and editing pipelines.";
+  } else if (domainSpecialists.length > 0 && distinctFamilyCount >= 2) {
+    topologyId = "cross-family-specialist-mesh";
+    topologyName = "Cross-Family Specialist Mesh";
+    topologySummary = "Heterogeneous model families combine domain-specialist depth with independent cross-family verification.";
+  } else if (cloudAgents.length > 0 && localAgents.length > 0) {
+    topologyId = "hybrid-cloud-local-matrix";
+    topologyName = "Hybrid Cloud–Local Matrix";
+    topologySummary = "Zero-contention parallel execution spanning frontier cloud models and private local GPU workstations.";
+  } else if (distinctFamilyCount >= 2) {
+    topologyId = "cross-family-verification-swarm";
+    topologyName = "Cross-Family Verification Swarm";
+    topologySummary = "Independent model architectures decompose, execute, and adversarially cross-verify before emergent convergence.";
+  } else if (localAgents.length === allAgents.length && localAgents.length > 1) {
+    topologyId = "sovereign-local-fleet";
+    topologyName = "Sovereign Local GPU Fleet";
+    topologySummary = "100% private on-workstation multi-model orchestration with VRAM-aware scheduling.";
+  }
+
+  const capabilities = {
+    hasTools: compiledExecutors.some((e) => e.profile.supportsTools && e.executionMode !== "pure-inference" && e.executionMode !== "visual"),
+    hasVision: allAgents.some((a) => a.profile.hasVision),
+    hasVisualGen: visualExecs.length > 0,
+    hasDomainSpecialists: domainSpecialists.length > 0,
+    hasCrossFamilyVerification: distinctFamilyCount >= 2 && compiledExecutors.some((e) => e.executionMode !== "visual"),
+    maxContextTokens: maxCtx,
+  };
+
+  const compiledSystemBriefing = buildCompiledSystemBriefing({
+    topologyName,
+    topologySummary,
+    orchestrator: compiledOrchestrator,
+    executors: compiledExecutors,
+    synergies,
+    warnings,
+    gpuSchedule,
+    strategy,
+    workspaceAccess,
+  });
+
+  return {
+    version: 1,
+    topologyId,
+    topologyName,
+    topologySummary,
+    orchestrator: compiledOrchestrator,
+    executors: compiledExecutors,
+    families,
+    distinctFamilyCount,
+    synergies,
+    warnings,
+    gpuSchedule,
+    capabilities,
+    compiledSystemBriefing,
+  };
+}
+
+/**
+ * Generates high-synergy, one-click ensemble presets directly from the user's actually available models.
+ */
+export function buildSmartPresets(catalog: readonly OrchestratorCatalogEntry[]): OrchestratorPreset[] {
+  const ready = catalog.filter((m) => m.available && !m.isCanonicalDuplicate);
+  const textReady = ready.filter((m) => m.profile.canOrchestrate);
+  if (textReady.length === 0) return [];
+
+  const toSel = (e: OrchestratorCatalogEntry, role?: string, executionMode?: ExecutorMode): OrchestratorAgentSelection => ({
+    providerId: e.providerId,
+    accountId: e.accountId,
+    modelId: e.modelId,
+    ...(role ? { role } : {}),
+    ...(executionMode ? { executionMode } : {}),
+  });
+
+  const pickBestFrontier = (excludeFamily?: AgentFamily): OrchestratorCatalogEntry | null => {
+    const pool = textReady.filter((m) => !excludeFamily || m.profile.family !== excludeFamily);
+    return (
+      pool.find((m) => m.profile.tier === "frontier" && /astra|wonder-full|opus|5\.4|pro/i.test(m.modelId)) ??
+      pool.find((m) => m.profile.tier === "frontier") ??
+      pool.find((m) => m.profile.tier === "balanced" && m.profile.supportsTools) ??
+      pool[0] ??
+      null
+    );
+  };
+
+  const presets: OrchestratorPreset[] = [];
+  const primaryLead = pickBestFrontier();
+  if (!primaryLead) return [];
+
+  // Preset 1: Cross-Family Code & Adversarial Verify
+  const altFamilyCoder = textReady.find(
+    (m) =>
+      m.refKey !== primaryLead.refKey &&
+      m.profile.family !== primaryLead.profile.family &&
+      m.profile.supportsTools &&
+      m.profile.tier !== "specialist",
+  );
+  const thirdFamily = textReady.find(
+    (m) =>
+      m.refKey !== primaryLead.refKey &&
+      m.refKey !== altFamilyCoder?.refKey &&
+      m.profile.family !== primaryLead.profile.family &&
+      m.profile.family !== altFamilyCoder?.profile.family &&
+      m.profile.supportsTools &&
+      m.profile.tier !== "specialist",
+  );
+  if (altFamilyCoder) {
+    const execs: OrchestratorAgentSelection[] = [
+      toSel(altFamilyCoder, "Primary Implementation Engineer", "workspace-write"),
+    ];
+    if (thirdFamily) {
+      execs.push(toSel(thirdFamily, "Cross-Family Verifier & Security Auditor", "read-only"));
+    } else {
+      const secondary = textReady.find((m) => m.refKey !== altFamilyCoder.refKey && m.profile.supportsTools);
+      if (secondary) execs.push(toSel(secondary, "Independent Verifier & Edge-Case Critic", "read-only"));
+    }
+    presets.push({
+      id: "preset-cross-family-eng",
+      name: "Cross-Family Engineering Mesh",
+      tagline: "Distinct model architectures implement, test, and adversarially cross-verify.",
+      strategy: "adaptive",
+      verificationPolicy: "strict",
+      orchestrator: toSel(primaryLead),
+      executors: execs,
+      tags: ["Cross-Family", "Strict Verify", "Coding"],
+    });
+  }
+
+  // Preset 2: Bio / Single-Cell Specialist Pipeline (if medgemma or cellgemma exist!)
+  const medgemma = ready.find((m) => m.profile.family === "medgemma");
+  const cellgemma = ready.find((m) => m.profile.family === "cellgemma");
+  if (medgemma || cellgemma) {
+    const bioExecs: OrchestratorAgentSelection[] = [];
+    const dataEngineer =
+      textReady.find((m) => m.refKey !== primaryLead.refKey && m.profile.supportsTools && m.profile.family !== "medgemma" && m.profile.family !== "cellgemma") ??
+      primaryLead;
+    if (dataEngineer) bioExecs.push(toSel(dataEngineer, "Workspace Data Extractor & Code Builder", "workspace-write"));
+    if (medgemma) bioExecs.push(toSel(medgemma, "Biomedical & Clinical Specialist", "read-only"));
+    if (cellgemma) bioExecs.push(toSel(cellgemma, "Single-Cell Biology Oracle", "pure-inference"));
+    presets.push({
+      id: "preset-bio-specialist",
+      name: "Bio-Compute Specialist Lab",
+      tagline: "Tool-bridged pipeline pairing frontier planning with dedicated biomedical & cellular models.",
+      strategy: "pipeline-verify",
+      verificationPolicy: "auto",
+      orchestrator: toSel(primaryLead),
+      executors: bioExecs,
+      tags: ["Biomedical", "Tool-Bridged", "Specialists"],
+    });
+  }
+
+  // Preset 3: Sovereign Local GPU Fleet (if >= 2 local text models exist)
+  const localTexts = textReady.filter((m) => m.locality === "local");
+  if (localTexts.length >= 2) {
+    const localLead =
+      localTexts.find((m) => m.profile.supportsTools && /qwen4\b/i.test(m.modelId)) ??
+      localTexts.find((m) => m.profile.supportsTools) ??
+      localTexts[0]!;
+    const localExecs = localTexts
+      .filter((m) => m.refKey !== localLead.refKey && !/long/i.test(m.modelId))
+      .slice(0, 3)
+      .map((m) => toSel(m));
+    if (localExecs.length > 0) {
+      presets.push({
+        id: "preset-local-fleet",
+        name: "Sovereign Local GPU Fleet",
+        tagline: "100% private workstation orchestration with VRAM-aware scheduling and zero cloud calls.",
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        orchestrator: toSel(localLead),
+        executors: localExecs,
+        tags: ["100% Local", "Private", "GPU-Aware"],
+      });
+    }
+  }
+
+  // Preset 4: Multimodal Visual Studio (if visual executors exist)
+  const visualGen = ready.find((m) => m.profile.visualCapabilities.includes("image-generation"));
+  const visualUp = ready.find((m) => m.profile.visualCapabilities.includes("image-upscaling"));
+  if (visualGen) {
+    const execs: OrchestratorAgentSelection[] = [toSel(visualGen, "Visual Concept Generator", "visual")];
+    if (visualUp) execs.push(toSel(visualUp, "4x Super-Resolution Enhancer", "visual"));
+    const visionCritic = textReady.find((m) => m.refKey !== primaryLead.refKey && m.profile.hasVision && m.profile.supportsTools);
+    if (visionCritic) execs.push(toSel(visionCritic, "Creative Director & Visual Critic", "read-only"));
+    presets.push({
+      id: "preset-visual-studio",
+      name: "Multimodal Visual Studio",
+      tagline: "Combine reasoning, visual generation, super-resolution, and multimodal critique.",
+      strategy: "adaptive",
+      verificationPolicy: "auto",
+      orchestrator: toSel(primaryLead),
+      executors: execs,
+      tags: ["Visual Gen", "Multimodal"],
+    });
+  }
+
+  return presets;
+}

@@ -73,7 +73,8 @@ export class RunContext {
   }
 
   elapsedMinutes(): number {
-    return (this.now() - Date.parse(this.state.startedAt)) / 60_000;
+    const paused = typeof this.state.pausedMs === "number" && Number.isFinite(this.state.pausedMs) ? Math.max(0, this.state.pausedMs) : 0;
+    return Math.max(0, this.now() - Date.parse(this.state.startedAt) - paused) / 60_000;
   }
 
   log(message: string): void {
@@ -96,6 +97,7 @@ export class RunContext {
   }
 
   async checkpoint(options?: CheckpointOptions): Promise<void> {
+    this.state.lastActiveAt = this.nowIso();
     await this.deps.checkpoint(this.state, options);
   }
 

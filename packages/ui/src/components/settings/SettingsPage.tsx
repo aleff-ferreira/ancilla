@@ -422,7 +422,7 @@ function ConfirmBypassModal({
       open={open}
       onOpenChange={onOpenChange}
       title="Answer approvals for you?"
-      description="Every approval Muse raises, in any thread, is allowed once without showing you the command first. Muse asks about the commands it could not resolve, so these are the ones nothing else has checked. This lasts until you close Ancilla."
+      description="Every approval raised in any thread is allowed once without showing you the command first. The provider asks about commands it could not resolve, so these are the ones nothing else has checked. This lasts until you close Ancilla."
     >
       <div className="mt-6 flex items-center justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>Keep asking</Button>
@@ -552,6 +552,7 @@ function NewThreadsSection({
   yoloSettings,
   effort,
   effortHint,
+  supportsReasoning,
 }: {
   hasMultipleChatProviders: boolean;
   chatProviderOptions: readonly ProviderAccountOption[];
@@ -563,9 +564,13 @@ function NewThreadsSection({
   yoloSettings: { enabled: boolean } | null;
   effort: { shown: ReasoningEffort | null; levels: readonly { value: ReasoningEffort; label: string; description: string }[] };
   effortHint: string | null;
+  supportsReasoning: boolean;
 }) {
-  const PERMISSIONS_NOTE = "What Muse may do before it asks you.";
-  const REASONING_NOTE = "How long the model thinks before answering. Auto lets Muse choose per turn.";
+  const providerName = selectedChatScope.providerId && selectedChatScope.providerId !== "muse"
+    ? providerBadgeName(selectedChatScope.providerId)
+    : "Muse";
+  const PERMISSIONS_NOTE = `What ${providerName} may do before asking you.`;
+  const REASONING_NOTE = `How long the model thinks before answering. Auto lets ${providerName} choose per turn.`;
 
   return (
     <Section title="New threads">
@@ -582,7 +587,7 @@ function NewThreadsSection({
           />
         </Row>
       ) : null}
-      <Row label="Model" description="What a new thread starts on. Muse default follows whatever Muse picks. Changing it here leaves running threads alone.">
+      <Row label="Model" description={`What a new thread starts on. ${providerName} default follows whatever ${providerName} picks. Changing it here leaves running threads alone.`}>
         <ModelPick
           full
           scope={selectedChatScope}
@@ -613,19 +618,21 @@ function NewThreadsSection({
           ) : null}
         </div>
       </Row>
-      <Row label="Reasoning effort" description={REASONING_NOTE}>
-        <div className="flex min-w-0 w-full flex-col items-end gap-1 @min-[520px]:w-auto">
-          <Pick<ReasoningEffort | null>
-            value={effort.shown}
-            options={[
-              { label: "Auto", value: null, hint: "Muse picks the effort for each turn" },
-              ...effort.levels.map((lvl) => ({ hint: lvl.description, label: lvl.label, value: lvl.value })),
-            ]}
-            onChange={(effortChoice) => controller.setEffort(effortChoice)}
-          />
-          {effortHint ? <p className="text-xs text-subtle">{effortHint}</p> : null}
-        </div>
-      </Row>
+      {supportsReasoning ? (
+        <Row label="Reasoning effort" description={REASONING_NOTE}>
+          <div className="flex min-w-0 w-full flex-col items-end gap-1 @min-[520px]:w-auto">
+            <Pick<ReasoningEffort | null>
+              value={effort.shown}
+              options={[
+                { label: "Auto", value: null, hint: `Let ${providerName} pick the effort for each turn` },
+                ...effort.levels.map((lvl) => ({ hint: lvl.description, label: lvl.label, value: lvl.value })),
+              ]}
+              onChange={(effortChoice) => controller.setEffort(effortChoice)}
+            />
+            {effortHint ? <p className="text-xs text-subtle">{effortHint}</p> : null}
+          </div>
+        </Row>
+      ) : null}
     </Section>
   );
 }
@@ -1258,9 +1265,11 @@ export function SettingsPage() {
   const [confirmSandbox, setConfirmSandbox] = useState(false);
   const [confirmBypass, setConfirmBypass] = useState(false);
 
-  const startModel = activeModel({ models, accountModels, modelsStatus }, {}, null, prefs.defaultModelId);
+  const startModelPref = defaultModelForScope(prefs, selectedChatScope);
+  const startModel = activeModel({ models, accountModels, modelsStatus }, selectedChatScope, null, startModelPref.modelId);
   const effort = effortView(startModel, prefs.effort, LEVELS);
   const effortHint = effortNote(prefs.effort, effort.shown, startModel ? modelDisplayName(startModel.modelId) : undefined);
+  const startSupportsReasoning = startModel?.supportsReasoning !== false;
   const isUpdatingBusy = updates?.status === "checking" || updates?.status === "downloading" || updates?.status === "installing";
   const dragProps = useOverlayDragProps();
   const collapsed = useApp((s) => s.prefs.sidebarCollapsed);
@@ -1293,6 +1302,7 @@ export function SettingsPage() {
             yoloSettings={yoloSettings}
             effort={effort}
             effortHint={effortHint}
+            supportsReasoning={startSupportsReasoning}
           />
 
           <AssistantSection
@@ -1334,7 +1344,7 @@ export function SettingsPage() {
           <Section title="Deep research">
             <Row
               label="Deep research"
-              description="A research trigger in the composer and /research: parallel Muse workers search the web and read what they find, and a writer turns their notes into a report whose citations name pages a worker opened or found in its search results. Ancilla checks where a source came from, not that it supports a claim. Every model call and search runs through Muse on your plan."
+              description="A research trigger in the composer and /research: parallel research workers search the web and read what they find, and a writer turns their notes into a report whose citations name pages a worker opened or found in its search results. Ancilla checks where a source came from, not that it supports a claim."
             >
               {researchSettings ? (
                 <Toggle

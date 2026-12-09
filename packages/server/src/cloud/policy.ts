@@ -60,6 +60,7 @@ const MESH_PREFIX = "/api/mesh";
 const TASK_APPROVAL_PATH = /^\/api\/assistant\/tasks\/[A-Za-z0-9_-]{1,80}\/(?:approve|cancel)$/;
 const CONNECTOR_QUESTION_PATH = /^\/api\/assistant\/connectors\/question\/[A-Za-z0-9_-]{1,64}$/;
 const CONNECTOR_PROPOSAL_PATH = /^\/api\/assistant\/connectors\/proposals(?:\/[A-Za-z0-9_-]{1,64})?$/;
+const MESH_MEDIA_PATH = /^\/api\/mesh\/media\/[a-f0-9-]+\.(?:png|jpe?g|webp)$/i;
 
 /**
  * Strict least-privilege HTTP/WebSocket route allowlist for paired companion device tokens (`anc_dev_...`).
@@ -76,12 +77,20 @@ export function isDeviceTokenPathAllowed(method: string, path: string): boolean 
   if (path === COMPANION_PREFIX || path.startsWith(`${COMPANION_PREFIX}/`)) return true;
   if (path === `${MESH_PREFIX}/info` && m === "GET") return true;
   if (path === `${MESH_PREFIX}/v1/models` && m === "GET") return true;
+  if (path === `${MESH_PREFIX}/v1/props` && m === "GET") return true;
+  if (path === `${MESH_PREFIX}/v1/slots` && m === "GET") return true;
+  if (m === "GET" && MESH_MEDIA_PATH.test(path)) return true;
   if (
     m === "POST" &&
     (path === `${MESH_PREFIX}/v1/chat/completions` ||
+      path === `${MESH_PREFIX}/v1/chat/count_tokens` ||
+      path === `${MESH_PREFIX}/v1/messages/count_tokens` ||
+      path === `${MESH_PREFIX}/v1/tokenize` ||
       path === `${MESH_PREFIX}/v1/responses` ||
       path === `${MESH_PREFIX}/v1/completions` ||
-      path === `${MESH_PREFIX}/v1/embeddings`)
+      path === `${MESH_PREFIX}/v1/embeddings` ||
+      path === `${MESH_PREFIX}/v1/images/generations` ||
+      path === `${MESH_PREFIX}/v1/images/edits`)
   ) {
     return true;
   }

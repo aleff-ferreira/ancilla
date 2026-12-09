@@ -7,10 +7,91 @@ import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AncillaStore, isStoreBusy, type ResearchEvent, type ResearchRunPatch, type ResearchRunState } from "@ancilla/daemon";
-import { ResearchJobManager, type ResearchEngine } from "../src/research/index.js";
-import { aState, busyError, deferred, newRun, scriptedRig, seededStore, thread, tmpDir, untilAborted } from "./lifecycle-rig.js";
+import {
+  AncillaStore,
+  DEFAULT_RESEARCH_CONFIG,
+  ResearchFailure,
+  isStoreBusy,
+  runResearch,
+  type ModelClient,
+  type ModelRequest,
+  type ResearchEvent,
+  type ResearchRunPatch,
+  type ResearchRunState,
+  type WorkerRunner,
+} from "@ancilla/daemon";
+import { ResearchJobManager, uuidv7, type ResearchEngine, type ResearchJobManagerOptions, type WorkerUpdate } from "../src/research/index.js";
+import { aState, busyError, deferred, fenced, newRun, seededStore, thread, tmpDir, untilAborted, type ScriptedOptions, type ScriptedRig } from "./lifecycle-rig.js";
 import { waitFor } from "./harness.js";
+
+function scriptedRig(store: AncillaStore, options: ScriptedOptions = {}): ScriptedRig {
+  let supervisorCalls = 0;
+  let workerCalls = 0;
+  let waiting = false;
+  let writerSignal: AbortSignal | null = null;
+  const writerStarted = deferred();
+  const updates: WorkerUpdate[] = [];
+  const model: ModelClient = {
+    complete: async (request: ModelRequest) => {
+      if (request.role === "brief") {
+        return { text: fenced({ research_brief: "Brief.", input_language: "English", target_language: "English" }), usage: null, modelId: null };
+      }
+      if (request.role === "supervisor") {
+        supervisorCalls += 1;
+        const body = supervisorCalls <= (options.worker === "complete-first" ? 2 : 1)
+          ? { reflection: "r", verdict: "CONTINUE_RESEARCH", delegations: [{ topic: `T${supervisorCalls}`, discovery: false }] }
+          : { reflection: "done", verdict: "RESEARCH_COMPLETE", delegations: [] };
+        return { text: fenced(body), usage: null, modelId: null };
+      }
+      writerSignal = request.signal;
+      writerStarted.resolve();
+      if ((options.writer ?? "answer") === "answer") {
+        return { text: "# Report\n\nAn answer [A1-S1].", usage: null, modelId: null };
+      }
+      return new Promise((_resolve, reject) => {
+        request.signal.addEventListener("abort", () => reject(new ResearchFailure("cancelled", "the writer was stopped")), { once: true });
+      });
+    },
+  };
+  const manager = new ResearchJobManager({
+    store,
+    engine: runResearch,
+    createModelClient: () => model,
+    createWorkerRunner: (run, _thread, onWorkerUpdate) => {
+      const runner: WorkerRunner = {
+        async run(task, _budgets, signal) {
+          workerCalls += 1;
+          const update = (state: WorkerUpdate["state"]): void => {
+            const entry: WorkerUpdate = {
+              runId: run.id, round: task.round, agentId: task.agentId, topic: task.topic, discovery: task.discovery,
+              workerSessionId: `w${task.agentId}`, state, toolCalls: 0, searches: 0, reads: 0, saved: 0,
+              startedAt: new Date().toISOString(), endedAt: state === "working" ? null : new Date().toISOString(),
+            };
+            updates.push(entry);
+            onWorkerUpdate(entry);
+          };
+          update("working");
+          const mode = options.worker ?? "complete";
+          if (mode === "complete" || (mode === "complete-first" && task.agentId === 1)) {
+            update("completed");
+            const url = "https://example.org/a1";
+            return { status: "completed", findings: `Found (${url}).`, saved: [{ url, title: "A1", reason: "primary", excerpt: null }], observed: [{ tool: "web_fetch", kind: "fetch", query: null, urls: [url], results: [], at: new Date().toISOString() }], usage: null, error: null };
+          }
+          waiting = true;
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          update("cancelled");
+          return { status: "cancelled", findings: "", saved: [], observed: [], usage: null, error: "cancelled: stopped" };
+        },
+      };
+      return runner;
+    },
+    broadcast: () => undefined,
+    writeReport: async () => null,
+    ...(options.persistRetry ? { persistRetry: options.persistRetry } : {}),
+    ...(options.log ? { log: options.log } : {}),
+  });
+  return { manager, workerCalls: () => workerCalls, workerWaiting: () => waiting, writerRunning: writerStarted.promise, writerSignal: () => writerSignal, updates };
+}
 
 const eventAt = (store: AncillaStore, runId: string, seq: number, type: ResearchEvent["type"], at: string): void => {
   store.appendResearchEvent({ type, runId, seq, at, phase: null, round: null, agentId: null, payload: {} });
@@ -779,5 +860,74 @@ describe("the sweep at boot when the database is locked", () => {
     };
     assert.deepEqual(await manager.sweepInterruptedOnBoot([2, 2, 2]), []);
     assert.equal(attempts, 1);
+  });
+});
+
+describe("resume hasFindings salvage guard and close outcomePersisted race handling", () => {
+  it("does not jump to writing on resume if stop-and-write interrupted with zero findings", async () => {
+    const store = seededStore();
+    const manager = bareManager(store, {
+      engine: async (input, _cfg, _deps, signal) => {
+        await untilAborted(signal);
+        return { status: "cancelled", report: null, state: aState(input.runId), failure: "cancelled" };
+      },
+    });
+    const run = newRun(store, "c-empty-resume", "running");
+    store.updateResearchRun(run.id, { status: "interrupted", state: aState(run.id, { phase: "researching", notes: [] }) });
+    store.appendResearchEvent({
+      runId: run.id,
+      seq: 1,
+      at: "2026-10-13T12:00:00.000Z",
+      round: null,
+      agentId: null,
+      type: "run_interrupted",
+      phase: "researching",
+      payload: { aliveUntil: "2026-10-13T12:00:00.000Z", stopRequested: { writeReport: true } },
+    });
+
+    const resumed = manager.resume(store.getResearchRun(run.id)!, thread());
+    assert.equal(resumed.phase, "researching", "zero-findings resume must not enter writing phase");
+    const keepAlive = setInterval(() => undefined, 100);
+    try {
+      await manager.close(50);
+    } finally {
+      clearInterval(keepAlive);
+    }
+  });
+
+  it("leaves status interrupted if engine finishes on close() while database stays locked and outcome cannot persist", async () => {
+    const store = seededStore();
+    const finishGate = deferred();
+    const engine: ResearchEngine = async (input, _config, deps) => {
+      await deps.checkpoint(aState(input.runId, { phase: "researching" }));
+      await finishGate.promise;
+      return { status: "completed", report: "# Report", state: aState(input.runId, { phase: "done" }), failure: null };
+    };
+    const manager = bareManager(store, {
+      engine,
+      persistRetry: { firstDelayMs: 5, maxDelayMs: 10, windowMs: 30 },
+    });
+    const run = newRun(store, "c-close-busy", "queued");
+    manager.start(run, thread());
+    await waitFor(() => store.getResearchRun(run.id)?.state !== null, "checkpoint stored");
+
+    // Force DB busy on updateResearchRun while finishEngine tries to persist completion during close(120)
+    const origUpdate = store.updateResearchRun.bind(store);
+    let blockCompletedWrites = true;
+    store.updateResearchRun = (id, patch) => {
+      if (blockCompletedWrites && patch.status === "completed") {
+        throw busyError();
+      }
+      return origUpdate(id, patch);
+    };
+    finishGate.resolve();
+    const keepAlive = setInterval(() => undefined, 100);
+    try {
+      await manager.close(120);
+    } finally {
+      clearInterval(keepAlive);
+    }
+    blockCompletedWrites = false;
+    assert.equal(store.getResearchRun(run.id)?.status, "interrupted");
   });
 });

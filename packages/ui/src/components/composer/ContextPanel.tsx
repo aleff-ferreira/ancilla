@@ -3,6 +3,7 @@ import { Popover } from "radix-ui";
 import { useMemo, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { formatDuration, formatTokens, modelDisplayName } from "../../model/format.js";
+import { providerBadgeName } from "../../model/models.js";
 import { formatCost } from "../../model/pricing.js";
 import { contextBreakdown, contextUsageOf, sessionUsage, type ContextBreakdown, type SessionUsage, type SliceKey } from "../../model/usage.js";
 import { breakdownNote, contextCostValue, contextMeterView, contextTokenRows, costTitle, LOADED_ONLY, pressureNote, segmentBarLabel, share, SUBAGENT_CAPTION, unpricedWhy, type ContextTone } from "../../model/usage-labels.js";
@@ -59,13 +60,22 @@ export function ContextMeter({ sessionId }: { sessionId: string }) {
 export function ContextPanel({ sessionId }: { sessionId: string }) {
   const controller = useController();
   const threadState = useApp((s) => s.threads[sessionId] ?? null);
+  const session = useApp((s) => s.sessions[sessionId] ?? null);
+  const providers = useApp((s) => s.providers);
   const catalog = useApp((s) => s.models);
 
   const fold = threadState?.fold ?? null;
   const isReadOnly = Boolean(threadState?.readOnly);
   const isTruncated = threadState?.truncated ?? false;
+  const providerId = session?.providerId ?? "muse";
+  const providerName = providerId === "muse"
+    ? "Muse"
+    : (providers?.find((p) => p.id === providerId)?.displayName ?? providerBadgeName(providerId));
+  const supportsCompact = session?.capabilities?.supportsCompact
+    ?? (providerId !== "muse" ? providers?.find((p) => p.id === providerId)?.capabilities.supportsCompact : undefined)
+    ?? true;
 
-  const breakdown = useMemo(() => (fold ? contextBreakdown(fold, catalog) : null), [fold, catalog]);
+  const breakdown = useMemo(() => (fold ? contextBreakdown(fold, catalog, providerName) : null), [fold, catalog, providerName]);
   const usage = useMemo(() => (fold ? sessionUsage(fold, catalog, isTruncated) : null), [fold, catalog, isTruncated]);
 
   if (!breakdown || !usage) return null;
@@ -76,6 +86,8 @@ export function ContextPanel({ sessionId }: { sessionId: string }) {
         breakdown={breakdown}
         usage={usage}
         readOnly={isReadOnly}
+        supportsCompact={supportsCompact}
+        providerName={providerName}
         onCompact={() => void controller.compact(sessionId)}
       />
       <SectionSeparator />
@@ -92,11 +104,15 @@ function ContextWindowSection({
   breakdown,
   usage,
   readOnly,
+  supportsCompact,
+  providerName,
   onCompact,
 }: {
   breakdown: ContextBreakdown;
   usage: SessionUsage;
   readOnly: boolean;
+  supportsCompact: boolean;
+  providerName: string;
   onCompact: () => void;
 }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -116,15 +132,17 @@ function ContextWindowSection({
       <SegmentBar breakdown={breakdown} />
 
       <Collapse open={isOpen}>
-        <BreakdownView breakdown={breakdown} usage={usage} />
+        <BreakdownView breakdown={breakdown} usage={usage} providerName={providerName} />
       </Collapse>
 
       <footer className="mt-2.5 flex items-center gap-3 text-xs">
         <PressureNotice pressure={breakdown.pressure} />
         <span className="flex-1" />
-        <button type="button" disabled={readOnly} onClick={onCompact} className="shrink-0 font-medium text-accent-text underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-40">
-          Compact session
-        </button>
+        {supportsCompact ? (
+          <button type="button" disabled={readOnly} onClick={onCompact} className="shrink-0 font-medium text-accent-text underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-40">
+            Compact session
+          </button>
+        ) : null}
       </footer>
     </section>
   );
@@ -143,7 +161,7 @@ function SegmentBar({ breakdown }: { breakdown: ContextBreakdown }) {
   );
 }
 
-function BreakdownView({ breakdown, usage }: { breakdown: ContextBreakdown; usage: SessionUsage }) {
+function BreakdownView({ breakdown, usage, providerName }: { breakdown: ContextBreakdown; usage: SessionUsage; providerName: string }) {
   const toolTokens = usage.tools.reduce((acc, t) => acc + t.tokens, 0);
   const toolCalls = usage.tools.reduce((acc, t) => acc + t.calls, 0);
   const subagentTokens = usage.subagents.reduce((acc, a) => acc + a.tokens, 0);
@@ -189,7 +207,7 @@ function BreakdownView({ breakdown, usage }: { breakdown: ContextBreakdown; usag
         />
       )}
 
-      <p className="mt-2.5 text-2xs leading-4 text-subtle">{breakdownNote(breakdown.pressure)}</p>
+      <p className="mt-2.5 text-2xs leading-4 text-subtle">{breakdownNote(breakdown.pressure, providerName)}</p>
     </div>
   );
 }

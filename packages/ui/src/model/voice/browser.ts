@@ -13,7 +13,10 @@ export function micName(label: string): string {
   return label.replace(/^\s*(?:default|communications)\s+-\s+/i, "").trim();
 }
 
-export function browserCallIO(socketUrl: () => string | null): CallIO & { dispose(): void } {
+export function browserCallIO(
+  socketUrl: () => string | null,
+  prepareSocket?: () => Promise<void> | void,
+): CallIO & { dispose(): void } {
   let context: AudioContext | null = null;
 
   const ensureContext = (): AudioContext => {
@@ -24,6 +27,7 @@ export function browserCallIO(socketUrl: () => string | null): CallIO & { dispos
 
   return {
     socketUrl,
+    ...(prepareSocket ? { prepareSocket } : {}),
     openSocket: (url) => new WebSocket(url) as unknown as SocketLike,
     async startMic(onFrame): Promise<MicHandle> {
       if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error("no microphone support"), { name: "NotFoundError" });

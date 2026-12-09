@@ -1,0 +1,407 @@
+import { isPureVisualUpscaler } from "./parse.js";
+import type {
+  CompiledExecutorSpec,
+  ExecutorMode,
+  OrchestratorArtifact,
+  OrchestratorConfig,
+  OrchestratorTeamBlueprint,
+  OrchestratorWaveRecord,
+} from "./types.js";
+
+function truncateBlock(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars * 0.7);
+  const tail = maxChars - head - 48;
+  return `${text.slice(0, head)}\n... [${text.length - maxChars} chars omitted] ...\n${text.slice(-Math.max(120, tail))}`;
+}
+
+function formatBlackboardForOrchestrator(blackboard: readonly OrchestratorArtifact[]): string {
+  if (blackboard.length === 0) {
+    return "(Blackboard is empty — this is Wave 1.)";
+  }
+  const perArtifactCap = blackboard.length <= 4 ? 2600 : blackboard.length <= 8 ? 1600 : 1000;
+  return blackboard
+    .map((art) => {
+      const header = [
+        `### Artifact ${art.artifactId} (Wave ${art.wave}) — ${art.callsign} [${art.agentKey} · ${art.displayLabel} · ${art.role}]`,
+        `Task: ${art.taskTitle} | Mode: ${art.mode}${art.confidence ? ` | Confidence: ${art.confidence}` : ""}${art.verdict ? ` | Verification Verdict on ${art.verifiedArtifactId}: ${art.verdict.toUpperCase()}` : ""}`,
+      ];
+      if (art.certainty) {
+        const c = art.certainty;
+        const status = c.shouldVerify ? "LOW (UNCERTAIN — CROSS-FAMILY AUDIT RECOMMENDED)" : "OK";
+        const reasonText = c.reasons.length > 0 ? ` — ${c.reasons.join("; ")}` : "";
+        header.push(
+          `Token Certainty: ${status} (tokens=${c.tokenCount}, entropy=${c.meanEntropyNats.toFixed(2)} nats, margin=${c.meanMargin.toFixed(2)}, ppl=${c.perplexity.toFixed(2)}${reasonText})`,
+        );
+      }
+      if (art.filesModified.length > 0) {
+        header.push(`Files Modified: ${art.filesModified.join(", ")}`);
+      }
+      if (art.mediaMarkdown.length > 0) {
+        header.push(`Visual Media: ${art.mediaMarkdown.join(" ")}`);
+      }
+      if (art.keyFindings.length > 0) {
+        header.push(`Key Findings:\n${art.keyFindings.map((f) => `- ${f}`).join("\n")}`);
+      }
+      if (art.uncertainties.length > 0) {
+        header.push(`Open Uncertainties:\n${art.uncertainties.map((u) => `- ${u}`).join("\n")}`);
+      }
+      header.push(`Content:\n${truncateBlock(art.content, perArtifactCap)}`);
+      return header.join("\n");
+    })
+    .join("\n\n---\n\n");
+}
+
+function formatWaveHistory(waves: readonly OrchestratorWaveRecord[]): string {
+  if (waves.length === 0) return "(No waves executed yet.)";
+  return waves
+    .map((w) => {
+      const lines = [`- Wave ${w.wave} (${w.kind}): ${w.goal}`];
+      for (const d of w.dispatches) {
+        const suffix = d.artifactId
+          ? `-> ${d.artifactId}`
+          : d.error
+            ? `-> ERROR: ${d.error.slice(0, 140)}`
+            : `-> ${d.status}`;
+        lines.push(`  - [${d.agentKey}] ${d.callsign} (${d.mode}): ${d.taskTitle} ${suffix}`);
+      }
+      return lines.join("\n");
+    })
+    .join("\n");
+}
+
+function strategyDirective(
+  config: OrchestratorConfig,
+  waveNumber: number,
+  hasVerified: boolean,
+  blueprint: OrchestratorTeamBlueprint,
+  blackboard: readonly OrchestratorArtifact[],
+): string {
+  const parts: string[] = [];
+  const nonVisualExecCount = blueprint.executors.filter(
+    (e) => e.profile.tier !== "visual" && e.executionMode !== "visual",
+  ).length;
+  const allowVerify = config.verificationPolicy !== "off" && nonVisualExecCount >= 2;
+  switch (config.strategy) {
+    case "parallel-consensus":
+      parts.push(
+        waveNumber === 1
+          ? "Strategy `parallel-consensus`: on Wave 1, fan out independent complementary analyses across your diverse executors in parallel so each model brings its own angle without anchoring bias."
+          : !hasVerified && allowVerify
+            ? "Strategy `parallel-consensus`: now run a cross-model critique/reconciliation wave (`action: \"verify\"`) to surface disagreements and resolve contradictions before synthesizing."
+            : "Strategy `parallel-consensus`: converge into final synthesis once disagreements are resolved.",
+      );
+      break;
+    case "pipeline-verify":
+      parts.push(
+        waveNumber === 1
+          ? "Strategy `pipeline-verify`: stage your workflow cleanly — first gather grounded workspace/domain inputs or draft primary deliverables, then route structured artifacts to downstream specialists."
+          : !hasVerified && allowVerify
+            ? "Strategy `pipeline-verify`: dispatch an independent verification pass (`action: \"verify\"`) using a distinct model family before synthesizing."
+            : "Strategy `pipeline-verify`: once downstream specialist work and verification are complete, choose `action: \"synthesize\"`.",
+      );
+      break;
+    case "fast-delegate":
+      parts.push(
+        "Strategy `fast-delegate`: accomplish the core delegation decisively in a single parallel wave, then synthesize immediately.",
+      );
+      break;
+    default:
+      parts.push(
+        "Strategy `adaptive`: dynamically choose whether to fan out in parallel, sequence specialist handoffs via `dependsOnArtifacts`, trigger cross-family adversarial verification (`action: \"verify\"`), or converge to `action: \"synthesize\"` as soon as the Blackboard has sufficient verified evidence.",
+      );
+      break;
+  }
+
+  const verifiedIds = new Set(
+    blackboard.map((a) => a.verifiedArtifactId).filter((id): id is string => Boolean(id)),
+  );
+  const unauditedUncertain = blackboard.filter(
+    (a) =>
+      a.mode !== "visual" &&
+      a.verdict === null &&
+      a.certainty?.shouldVerify === true &&
+      !verifiedIds.has(a.artifactId),
+  );
+  if (config.verificationPolicy !== "off" && unauditedUncertain.length > 0 && blueprint.executors.length >= 2) {
+    const ids = unauditedUncertain.map((a) => a.artifactId).join(", ");
+    parts.push(
+      `Native Token Certainty Alert: Artifact(s) ${ids} reported elevated token entropy (\`shouldVerify=true\`). Dispatch an independent cross-family verification wave (\`action: "verify"\` with \`verifyArtifactId\`) before synthesizing.`,
+    );
+  }
+
+  if (config.verificationPolicy === "strict" && waveNumber > 1 && !hasVerified && blueprint.executors.length >= 2) {
+    parts.push(
+      "Verification Policy `strict`: you MUST run a cross-model verification wave (`action: \"verify\"` with `verifyArtifactId`) before selecting `action: \"synthesize\"`.",
+    );
+  } else if (config.verificationPolicy === "auto" && waveNumber > 1 && !hasVerified && blueprint.capabilities.hasCrossFamilyVerification) {
+    parts.push(
+      "Verification Policy `auto`: if prior artifacts contain high-stakes claims, subtle reasoning, or code edits that haven't been independently audited by another model family, consider a targeted `verify` wave before synthesizing.",
+    );
+  }
+  return parts.join("\n");
+}
+
+export const WAVE_RETRY_NUDGE =
+  "Your previous response could not be parsed as the required JSON object. Reply ONLY with a single valid JSON object matching the exact schema (`thought`, `action`, `waveGoal`, `dispatches`, `synthesisGuidance`) with no surrounding prose.";
+
+/**
+ * Builds the Orchestrator Lead's wave-planning prompt with its pre-compiled Team Synergy Briefing,
+ * workspace context, live Blackboard, and strict JSON action schema.
+ */
+export function buildOrchestratorWavePrompt(params: {
+  blueprint: OrchestratorTeamBlueprint;
+  config: OrchestratorConfig;
+  objective: string;
+  waveNumber: number;
+  maxWaves: number;
+  waves: readonly OrchestratorWaveRecord[];
+  blackboard: readonly OrchestratorArtifact[];
+  workspaceSnapshot: string | null;
+  threadContext: string | null;
+  hasVerified: boolean;
+}): string {
+  const { blueprint, config, objective, waveNumber, maxWaves, waves, blackboard, workspaceSnapshot, threadContext, hasVerified } = params;
+  const remainingWaves = Math.max(0, maxWaves - waveNumber + 1);
+  const validKeys = blueprint.executors.map((e) => `\`${e.agentKey}\` (${e.callsign})`).join(", ");
+
+  const sections: string[] = [
+    blueprint.compiledSystemBriefing,
+    ``,
+    `## USER MISSION`,
+    objective,
+  ];
+
+  if (workspaceSnapshot) {
+    sections.push(``, `## WORKSPACE SNAPSHOT`, workspaceSnapshot);
+  }
+  if (threadContext) {
+    sections.push(``, `## RECENT THREAD CONTEXT`, threadContext);
+  }
+
+  const isWave1Empty = blackboard.length === 0;
+  const imageGenerators = blueprint.executors.filter((e) => e.profile.visualCapabilities.includes("image-generation"));
+  const pureUpscalers = blueprint.executors.filter((e) => isPureVisualUpscaler(e));
+  const hasVisualMediaYet = blackboard.some((a) => a.mediaMarkdown.length > 0);
+  sections.push(
+    ``,
+    `## EXECUTION STATE (WAVE ${waveNumber} OF ${maxWaves} · ${remainingWaves} WAVE(S) REMAINING)`,
+    strategyDirective(config, waveNumber, hasVerified, blueprint, blackboard),
+    ``,
+    `### Completed Waves`,
+    formatWaveHistory(waves),
+    ``,
+    `### Shared Blackboard Artifacts`,
+    formatBlackboardForOrchestrator(blackboard),
+    ``,
+    `## YOUR DECISION`,
+    isWave1Empty
+      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate 1 to ${config.maxParallel} primary tasks across your executors (${validKeys}) using \`dependsOnArtifacts: []\`. Do NOT select \`"verify"\` or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
+      : `Choose the single highest-leverage next step:`,
+    ...(isWave1Empty
+      ? []
+      : [
+          `- \`"dispatch"\`: delegate 1 to ${config.maxParallel} targeted tasks across your executors (${validKeys}).`,
+          `- \`"verify"\`: dispatch 1 to ${config.maxParallel} independent cross-model verification / adversarial critique tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
+          `- \`"synthesize"\`: (only after Blackboard has strong evidence, or if no further delegation adds value) stop delegating and proceed to final emergent synthesis.`,
+        ]),
+    ``,
+    `Return ONLY a single valid JSON object with this exact shape:`,
+    `\`\`\`json`,
+    `{`,
+    `  "thought": "Concise strategic rationale explaining how this wave exploits agent complementarity and synergy.",`,
+    isWave1Empty
+      ? `  "action": "dispatch",`
+      : `  "action": "dispatch" | "verify" | "synthesize",`,
+    `  "waveGoal": "Short human-readable title for this wave",`,
+    `  "dispatches": [`,
+    `    {`,
+    `      "agentKey": "exec_1",`,
+    `      "taskTitle": "Short crisp task title",`,
+    `      "instructions": "Exact instructions tailored to this agent's strengths and constraints",`,
+    `      "mode": "read-only" | "workspace-write" | "pure-inference" | "visual",`,
+    isWave1Empty ? `      "dependsOnArtifacts": [],` : `      "dependsOnArtifacts": ["A1"],`,
+    `      "verifyArtifactId": null,`,
+    `      "expectedOutput": "Exact deliverable format expected"`,
+    `    }`,
+    `  ],`,
+    `  "synthesisGuidance": null`,
+    `}`,
+    `\`\`\``,
+    `Rules:`,
+    `- Valid \`agentKey\` values: ${blueprint.executors.map((e) => `"${e.agentKey}"`).join(", ")}.`,
+    ...(isWave1Empty
+      ? [`- Because no Blackboard artifacts exist yet, \`action\` MUST be \`"dispatch"\` (never \`"verify"\` or \`"synthesize"\`).`]
+      : [`- When \`action\` is \`"synthesize"\`, \`dispatches\` must be \`[]\`.`]),
+    ...(imageGenerators.length > 0 && pureUpscalers.length > 0 && !hasVisualMediaYet
+      ? [
+          `- Visual pipeline order: dispatch image-generation executor(s) first (${imageGenerators.map((e) => `"${e.agentKey}"`).join(", ")}); pure image-upscaling executor(s) (${pureUpscalers.map((e) => `"${e.agentKey}"`).join(", ")}) require an existing visual Blackboard artifact via \`dependsOnArtifacts\` in a subsequent wave.`,
+        ]
+      : []),
+    `- For \`tools=NO\` executors, always use \`mode: "pure-inference"\` and embed all necessary facts/data directly in \`instructions\` or \`dependsOnArtifacts\`.`,
+    `- Do NOT invoke any tools yourself during this planning turn; output ONLY the JSON object.`,
+  );
+
+  return sections.join("\n");
+}
+
+/**
+ * Builds the task prompt delivered to an individual Executor agent, hydrating referenced
+ * Blackboard artifacts and applying adversarial verification framing when requested.
+ */
+export function buildExecutorTaskPrompt(params: {
+  executor: CompiledExecutorSpec;
+  orchestratorLabel: string;
+  topologyName: string;
+  mode: ExecutorMode;
+  objective: string;
+  taskTitle: string;
+  instructions: string;
+  expectedOutput: string | null;
+  referencedArtifacts: readonly OrchestratorArtifact[];
+  verifyArtifact: OrchestratorArtifact | null;
+  isVisual: boolean;
+}): string {
+  const { executor, orchestratorLabel, topologyName, mode, objective, taskTitle, instructions, expectedOutput, referencedArtifacts, verifyArtifact, isVisual } = params;
+
+  if (isVisual) {
+    return instructions;
+  }
+
+  const maxArtifactChars =
+    executor.profile.contextWindowTokens && executor.profile.contextWindowTokens <= 20_000
+      ? 2400
+      : 6000;
+
+  const lines: string[] = [
+    `# DELEGATED MISSION — ${executor.callsign} (${executor.role})`,
+    `You are operating inside an orchestrated multi-model team (${topologyName}) led by ${orchestratorLabel}.`,
+    `Execution Mode: \`${mode}\`${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
+    ``,
+    `## OVERALL USER OBJECTIVE`,
+    truncateBlock(objective, 2000),
+    ``,
+    `## YOUR SPECIFIC ASSIGNMENT: ${taskTitle}`,
+    instructions,
+  ];
+
+  if (expectedOutput) {
+    lines.push(``, `## EXPECTED DELIVERABLE`, expectedOutput);
+  }
+
+  if (verifyArtifact) {
+    const certaintyWarning = verifyArtifact.certainty?.shouldVerify
+      ? [
+          `4. **Native Token Certainty Alert**: Logprobs from ${verifyArtifact.displayLabel} flagged elevated uncertainty (${verifyArtifact.certainty.reasons.join("; ") || `mean entropy ${verifyArtifact.certainty.meanEntropyNats.toFixed(2)} nats`}). Scrutinize uncertain claims with extra rigor.`,
+        ]
+      : [];
+    lines.push(
+      ``,
+      `## ADVERSARIAL VERIFICATION TARGET — Artifact ${verifyArtifact.artifactId} (from ${verifyArtifact.callsign} / ${verifyArtifact.displayLabel})`,
+      `Your mandate is INDEPENDENT, SKEPTICAL VERIFICATION — do NOT rubber-stamp:`,
+      `1. Check every material claim, assumption, edge case, calculation, or code change in Artifact ${verifyArtifact.artifactId}.`,
+      `2. Actively search for counterexamples, silent failures, factual inaccuracies, security/logic bugs, or untested paths${mode !== "pure-inference" ? " (use read/test tools if workspace-relevant)" : ""}.`,
+      `3. Explicitly state \`Verdict: verified\`, \`Verdict: issues-found\`, or \`Verdict: contradicted\`, followed by exact evidence.`,
+      ...certaintyWarning,
+      ``,
+      `### Content of ${verifyArtifact.artifactId} (${verifyArtifact.taskTitle})`,
+      truncateBlock(verifyArtifact.content, maxArtifactChars),
+    );
+  }
+
+  const extraRefs = referencedArtifacts.filter((a) => !verifyArtifact || a.artifactId !== verifyArtifact.artifactId);
+  if (extraRefs.length > 0) {
+    lines.push(``, `## REFERENCED BLACKBOARD ARTIFACTS`);
+    const perRef = Math.max(800, Math.floor(maxArtifactChars / extraRefs.length));
+    for (const art of extraRefs) {
+      lines.push(
+        `### ${art.artifactId} — ${art.callsign} (${art.role}): ${art.taskTitle}`,
+        truncateBlock(art.content, perRef),
+      );
+    }
+  }
+
+  lines.push(
+    ``,
+    `## HANDOFF FORMAT`,
+    `Deliver your complete, rigorous answer cleanly, and close with compact structured sections so the Orchestrator can integrate your work onto the team Blackboard:`,
+    `- **Key Findings** (3–6 sharp bullets)`,
+    ...(mode === "workspace-write" ? [`- **Files Modified** (exact relative paths edited/created, or \`None\`)`] : []),
+    `- **Uncertainties** (any unresolved edge cases, missing evidence, or assumptions — or \`None\`)`,
+    `- **Confidence**: \`high\` | \`medium\` | \`low\``,
+    ...(verifyArtifact ? [`- **Verdict**: \`verified\` | \`issues-found\` | \`contradicted\``] : []),
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Builds the Orchestrator Lead's final emergent synthesis prompt integrating all Blackboard
+ * artifacts, cross-model verification outcomes, workspace edits, and visual outputs.
+ */
+export function buildSynthesisPrompt(params: {
+  blueprint: OrchestratorTeamBlueprint;
+  objective: string;
+  waves: readonly OrchestratorWaveRecord[];
+  blackboard: readonly OrchestratorArtifact[];
+  synthesisGuidance: string | null;
+  partialReason: string | null;
+}): string {
+  const { blueprint, objective, waves, blackboard, synthesisGuidance, partialReason } = params;
+  const allMedia = [...new Set(blackboard.flatMap((a) => a.mediaMarkdown))];
+  const allFiles = [...new Set(blackboard.flatMap((a) => a.filesModified))];
+
+  const sections: string[] = [
+    `# FINAL EMERGENT SYNTHESIS — ORCHESTRATOR LEAD (${blueprint.orchestrator.displayLabel})`,
+    `Topology: **${blueprint.topologyName}** | Ensemble: ${blueprint.executors.map((e) => `${e.callsign} (${e.displayLabel})`).join(", ")}`,
+    ``,
+    `## ORIGINAL USER OBJECTIVE`,
+    objective,
+  ];
+
+  if (partialReason) {
+    sections.push(
+      ``,
+      `## PARTIAL SALVAGE NOTICE`,
+      `The run stopped early (${partialReason}). Synthesize the highest-value verified answer possible from the completed Blackboard artifacts below, and transparently note what remains unfinished.`,
+    );
+  }
+
+  if (synthesisGuidance) {
+    sections.push(``, `## YOUR SYNTHESIS GUIDANCE`, synthesisGuidance);
+  }
+
+  sections.push(
+    ``,
+    `## EXECUTION WAVES SUMMARY`,
+    formatWaveHistory(waves),
+    ``,
+    `## COMPLETE TEAM BLACKBOARD`,
+    formatBlackboardForOrchestrator(blackboard),
+  );
+
+  if (allFiles.length > 0) {
+    sections.push(``, `## WORKSPACE FILES MODIFIED BY EXECUTORS`, allFiles.map((f) => `- \`${f}\``).join("\n"));
+  }
+  if (allMedia.length > 0) {
+    sections.push(
+      ``,
+      `## GENERATED VISUAL MEDIA (PRESERVE VERBATIM)`,
+      `Include these exact Markdown image links verbatim in your response so they render inline:`,
+      allMedia.join("\n"),
+    );
+  }
+
+  sections.push(
+    ``,
+    `## SYNTHESIS DIRECTIVE`,
+    `Produce a single, extraordinary, cohesive final answer for the user that achieves true **emergent intelligence** beyond what any single agent wrote:`,
+    `1. **Integrate, Don't Concatenate**: Synthesize the strongest verified insights across agents into a clear, decisive, directly usable solution.`,
+    `2. **Resolve Disagreements Explicitly**: Where agents diverged or a cross-family verifier caught an issue, explain how the conflict was resolved and ground conclusions in the strongest evidence.`,
+    `3. **Preserve Concrete Proof**: Cite exact file paths, test results, biological/domain findings, or visual media verbatim — never fabricate anything not supported by the Blackboard.`,
+    `4. **Close with a Concise Synergy Summary**: End with a brief 2–4 bullet \`### Ensemble Synergy Summary\` noting what each contributing model uniquely unlocked.`,
+    `Do NOT invoke any tools during this synthesis turn; write the final Markdown answer directly.`,
+  );
+
+  return sections.join("\n");
+}

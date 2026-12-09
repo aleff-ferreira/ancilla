@@ -1774,7 +1774,11 @@ export class VoiceSession {
         { role: "user", content: fullContext !== "" ? `${fullContext}\n\n${text}` : text, rawUserText: text },
       ];
       this.history.push({ role: "user", content: text });
-      const tools = selectToolsForTurn(text, availableTools, [...this.recentToolNames], { talker });
+      const tools = selectToolsForTurn(text, availableTools, [...this.recentToolNames], {
+        talker,
+        prefixCache: brain.capabilities.prefixCache === true,
+        hasHistory: this.history.length > 1,
+      });
       const rounds: ChatMessage[] = [...(routed?.rounds ?? [])];
       const requestedControl = !discussesControl(text) && (refersToHangup(text) || /^(?:(?:could|can|would) you |please )*(?:click|press|tap|activate|select|set the .+ field|mute|unmute)\b/i.test(text));
       let round = 0;

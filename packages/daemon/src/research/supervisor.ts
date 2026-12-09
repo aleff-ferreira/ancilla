@@ -334,6 +334,12 @@ export async function runSupervisorLoop(ctx: RunContext): Promise<LoopExit> {
     if (pre) {
       const previous = lastRound(ctx);
       if (previous && previous.exit === null) previous.exit = pre;
+      if (!hasFindings(state)) {
+        state.aborted = true;
+        state.abortReason = `${pre} with no findings to write from`;
+        ctx.log(`research ends: ${state.abortReason}`);
+        return { kind: "aborted", reason: state.abortReason };
+      }
       ctx.log(`research ends: ${pre}`);
       return { kind: "write", reason: pre, salvage: false };
     }
@@ -429,19 +435,28 @@ export async function runSupervisorLoop(ctx: RunContext): Promise<LoopExit> {
 
     if (delegations.length === 0) {
       const previousEmpty = previous !== null && previous.delegations.length === 0;
-      if (verdict === "RESEARCH_COMPLETE" && (elapsed >= config.windowMinMinutes || previousEmpty)) {
+      const foundAny = hasFindings(state);
+      if (foundAny && verdict === "RESEARCH_COMPLETE" && (elapsed >= config.windowMinMinutes || previousEmpty)) {
         endRound(ctx, round, "research complete");
         await ctx.checkpoint();
         return { kind: "write", reason: "research complete", salvage: false };
       }
-      if (previousEmpty) {
+      if (foundAny && previousEmpty) {
         // Two idle rounds in a row: upstream exits on a decision without tool calls, and so do we.
         endRound(ctx, round, "no delegations in two consecutive rounds");
         await ctx.checkpoint();
         return { kind: "write", reason: "no delegations in two consecutive rounds", salvage: false };
       }
-      notice =
-        verdict === "RESEARCH_COMPLETE"
+      if (!foundAny && previousEmpty) {
+        state.aborted = true;
+        state.abortReason = "no delegations and no findings to write from";
+        endRound(ctx, round, state.abortReason);
+        await ctx.checkpoint();
+        return { kind: "aborted", reason: state.abortReason };
+      }
+      notice = !foundAny
+        ? "No findings have been collected yet. Delegate at least one research topic before concluding."
+        : verdict === "RESEARCH_COMPLETE"
           ? `Your previous decision set RESEARCH_COMPLETE after ${elapsed.toFixed(1)} minutes, before the minimum of ` +
             `${config.windowMinMinutes} minutes. Delegate at least one more research topic; set RESEARCH_COMPLETE again ` +
             "with no delegations only if nothing is left to research."

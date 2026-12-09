@@ -27,7 +27,7 @@ import {
   type IRunOptions,
   type ParagraphChild,
 } from "docx";
-import { type ReportMeta, type ReportSource, headingOf, plainText, splitReport, subtitleOf } from "./markdown.js";
+import { type ReportMeta, type ReportSource, headingOf, plainText, safeHttpUrl, splitReport, subtitleOf } from "./markdown.js";
 
 const BODY_FONT = "Calibri";
 const MONO_FONT = "Consolas";
@@ -94,9 +94,15 @@ class DocxBuilder {
         case "break":
           out.push(new TextRun({ break: 1 }));
           break;
-        case "link":
-          out.push(new ExternalHyperlink({ link: node.url, children: this.runs(node.children, { ...style, link: true }) }));
+        case "link": {
+          const safe = safeHttpUrl(node.url);
+          if (safe) {
+            out.push(new ExternalHyperlink({ link: safe, children: this.runs(node.children, { ...style, link: true }) }));
+          } else {
+            out.push(...this.runs(node.children, style));
+          }
           break;
+        }
         case "linkReference":
           out.push(...this.runs(node.children, style));
           break;
@@ -255,12 +261,13 @@ class DocxBuilder {
     const instance = this.nextInstance();
     const out: Block[] = [new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Sources")] })];
     for (const source of sources) {
-      const title = source.url
-        ? new ExternalHyperlink({ link: source.url, children: [new TextRun({ text: source.title, style: "Hyperlink" })] })
+      const safe = safeHttpUrl(source.url);
+      const title = safe
+        ? new ExternalHyperlink({ link: safe, children: [new TextRun({ text: source.title, style: "Hyperlink" })] })
         : new TextRun(source.title);
       const children: ParagraphChild[] = [new Bookmark({ id: docxAnchor(source.number), children: [title] })];
-      if (source.url) {
-        children.push(new TextRun({ text: ` ${source.url}`, color: MUTED, size: 18 }));
+      if (safe) {
+        children.push(new TextRun({ text: ` ${safe}`, color: MUTED, size: 18 }));
       }
       out.push(new Paragraph({ numbering: { reference: "sources", level: 0, instance }, spacing: { after: 100 }, children }));
     }

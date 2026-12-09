@@ -4,9 +4,9 @@
  */
 import type { Element, ElementContent, Text } from "hast";
 import { toHtml } from "hast-util-to-html";
-import type { FootnoteReference, Image, ImageReference, Root } from "mdast";
+import type { FootnoteReference, Image, ImageReference, Link, LinkReference, Root } from "mdast";
 import { type Handlers, type State, toHast } from "mdast-util-to-hast";
-import { type ReportMeta, type ReportSource, headingOf, splitReport } from "./markdown.js";
+import { type ReportMeta, type ReportSource, headingOf, safeHttpUrl, splitReport } from "./markdown.js";
 
 const CSS = `
 :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff; --rule: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da; --quote: #d1d9e0; }
@@ -62,6 +62,27 @@ function handlers(numberOf: Map<string, number>): Partial<Handlers> {
     imageReference(_state: State, node: ImageReference): ElementContent {
       return text(node.alt ?? "");
     },
+    link(state: State, node: Link): ElementContent | ElementContent[] {
+      const safe = safeHttpUrl(node.url);
+      const children = state.all(node);
+      if (!safe) return children;
+      const properties: Element["properties"] = { href: safe };
+      if (node.title) properties.title = node.title;
+      const el: Element = { type: "element", tagName: "a", properties, children };
+      state.patch(node, el);
+      return el;
+    },
+    linkReference(state: State, node: LinkReference): ElementContent | ElementContent[] {
+      const def = state.definitionById.get(String(node.identifier).toUpperCase());
+      const safe = safeHttpUrl(def?.url);
+      const children = state.all(node);
+      if (!safe) return children;
+      const properties: Element["properties"] = { href: safe };
+      if (def?.title) properties.title = def.title;
+      const el: Element = { type: "element", tagName: "a", properties, children };
+      state.patch(node, el);
+      return el;
+    },
   };
 }
 
@@ -75,10 +96,11 @@ function sourcesHtml(sources: ReportSource[]): string {
   }
   const items = sources.map((source) => {
     const title = escapeHtml(source.title);
-    if (!source.url) {
+    const safe = safeHttpUrl(source.url);
+    if (!safe) {
       return `<li id="src-${source.number}">${title}</li>`;
     }
-    const url = escapeHtml(source.url);
+    const url = escapeHtml(safe);
     return `<li id="src-${source.number}"><a href="${url}" rel="noopener">${title}</a> <span class="url">${url}</span></li>`;
   });
   return `<section class="sources">\n<h2 id="sources-heading">Sources</h2>\n<ol id="sources">\n${items.join("\n")}\n</ol>\n</section>`;

@@ -1636,6 +1636,7 @@ function SidebarBottomBar() {
   const hasAssistantGlance = useApp((s) => s.assistantGlance !== null);
   const hostEnv = useApp((s) => s.env);
   const serverConnection = useApp((s) => s.connection);
+  const connectionReason = useApp((s) => s.connectionReason);
   const scanningForThreads = useApp((s) => s.discovering);
   const daemonIssue = useApp((s) => s.hostError);
 
@@ -1651,7 +1652,9 @@ function SidebarBottomBar() {
   });
 
   const connectionBanner = serverConnection === "lost"
-    ? { dotClass: "bg-warn", message: "Reconnecting to Ancilla" }
+    ? connectionReason === "unauthorized"
+      ? { dotClass: "bg-danger", message: "Sign in required" }
+      : { dotClass: "bg-warn", message: "Reconnecting to Ancilla" }
     : daemonIssue
       ? hasAltProviderAvailable
         ? { dotClass: "bg-ok", message: "Providers ready" }

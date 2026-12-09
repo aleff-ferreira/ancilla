@@ -55,6 +55,10 @@ export function isReasoningEffort(val: unknown): val is ReasoningEffort {
   );
 }
 
+export function isReasoningEffortOrNull(val: unknown): val is ReasoningEffort | null {
+  return val === null || isReasoningEffort(val);
+}
+
 /** Behavior when sending a turn while the session is currently executing. */
 export type IfBusy = "queue" | "steer" | "replace";
 
@@ -154,7 +158,7 @@ export interface TurnImage {
 export interface SendTurnOptions {
   displayText?: string;
   ifBusy?: string;
-  reasoningEffort?: string;
+  reasoningEffort?: string | null;
   images?: TurnImage[];
 }
 
@@ -523,7 +527,7 @@ export class SessionManager {
     return await this.connection.command("userInput/clarify", clarificationPayload);
   }
 
-  async setReasoningEffort(sessionId: string, reasoningEffort: ReasoningEffort): Promise<unknown> {
+  async setReasoningEffort(sessionId: string, reasoningEffort: ReasoningEffort | null): Promise<unknown> {
     if (!this.capabilities.supportsReasoningEffort) {
       throw new UnsupportedCapabilityError(this.providerId, "reasoning effort");
     }

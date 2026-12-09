@@ -6,3 +6,4 @@ export * from "./citations.js";
 export * from "./notes.js";
 export * from "./parse.js";
 export * from "./prompts/index.js";
+export { hasFindings } from "./context.js";

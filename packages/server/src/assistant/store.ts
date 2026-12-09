@@ -3,7 +3,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ConflictError, NotFoundError, ValidationError } from "../errors.js";
 import { avatarBytes, MAX_AVATARS, MAX_TOTAL_AVATAR_BYTES, parseAvatarInput, parseAvatarPatch, type AvatarData, type AvatarKind } from "./avatars.js";
 import { assembleContext } from "./context.js";
-import { dequantizeInt8, fromBlob, quantizeInt8, toBlob } from "./embed.js";
+import { dequantizeInt8, dot, dotInt8, fromBlob, quantizeInt8, toBlob } from "./embed.js";
 import { extractCandidates, type ExtractContext } from "./extract.js";
 import {
   eraseItemsFromGraph,
@@ -20,7 +20,7 @@ import { asksAboutMemory, asksForEverything, itemTokenSet, rankMemories, scopeKe
 import { resolve, type Resolution } from "./resolve.js";
 import { EPISODIC_FTS_DDL, FTS_DDL, LATEST_VERSION, migrate, schemaVersion } from "./schema.js";
 import { looksSecret } from "./secrets.js";
-import { STOPWORDS, containment, digest, fold, identifiersOf, squash, stem, tokenSet } from "./text.js";
+import { STOPWORDS, containment, digest, fold, identifiersOf, matchesIdentifier, squash, stem, tokenSet } from "./text.js";
 import {
   GLOBAL,
   type AssembledContext,
@@ -568,8 +568,14 @@ export class MemoryStore {
   private vectorStamp = 0;
   private alwaysStamp = 0;
   private readonly alwaysMemo = new Map<string, MemoryItem[]>();
-  /** The vectors of the notes that are believed, decoded once and kept until a note or a vector changes: a turn should cost a few dot products, not a read of the file. */
-  private vectorMemo: { key: string; rows: { item: MemoryItem; vec: Float32Array }[] } | null = null;
+  /** The vectors of the notes that are believed, kept compact as Int8 when quantized and refreshed when notes or vectors change. */
+  private vectorMemo: {
+    key: string;
+    rows: (
+      | { item: MemoryItem; dim: number; i8: Uint8Array; scale: number }
+      | { item: MemoryItem; dim: number; vec: Float32Array }
+    )[];
+  } | null = null;
   /** How many times the vectors were read from the file. The tests use it to show that it is not once per turn. */
   vectorLoads = 0;
 
@@ -618,37 +624,95 @@ export class MemoryStore {
     return { indexed, pending: Math.max(0, wanted - indexed) };
   }
 
-  /**
-   * The vectors of the notes in these scopes that were made by `model`. Only notes that are believed now (active or
-   * disputed) have any worth keeping, so no other status is answered with anything.
-   */
-  vectorsFor(model: string, scopeKeys: readonly string[], statuses: readonly string[]): { item: MemoryItem; vec: Float32Array }[] {
-    if (scopeKeys.length === 0 || statuses.length === 0) return [];
+  private ensureVectorMemo(model: string) {
     // Any write to the notes moves the epoch and any change to a vector moves the stamp: either one means reading again.
     const key = `${model}|${this.epoch()}|${this.vectorStamp}`;
     if (!this.vectorMemo || this.vectorMemo.key !== key) {
       const v8 = schemaVersion(this.db) >= 8;
       const rows = this.all(
         v8
-          ? "SELECT i.*, v.vec AS vec, v.vec_i8 AS vec_i8, v.scale AS scale FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')"
-          : "SELECT i.*, v.vec AS vec FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')",
+          ? "SELECT i.*, v.dim AS dim, v.vec_i8 AS vec_i8, v.scale AS scale, CASE WHEN v.vec_i8 IS NOT NULL AND v.scale IS NOT NULL THEN NULL ELSE v.vec END AS vec FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')"
+          : "SELECT i.*, v.dim AS dim, v.vec AS vec FROM memory_vectors v JOIN memory_items i ON i.id = v.item_id WHERE v.model = ? AND i.assistant_id = ? AND i.status IN ('active','contested')",
         [model, ASSISTANT_ID],
       );
       this.vectorMemo = {
         key,
-        rows: rows.map((r) => ({
-          item: toItem(r),
-          vec:
-            r.vec_i8 instanceof Uint8Array && typeof r.scale === "number"
-              ? dequantizeInt8(r.vec_i8, r.scale)
-              : fromBlob(r.vec as Uint8Array),
-        })),
+        rows: rows.map((r) => {
+          const item = toItem(r);
+          if (
+            r.vec_i8 instanceof Uint8Array &&
+            r.vec_i8.byteLength > 0 &&
+            typeof r.scale === "number" &&
+            Number.isFinite(r.scale) &&
+            r.scale > 0
+          ) {
+            const dim = typeof r.dim === "number" && Number.isFinite(r.dim) ? r.dim : r.vec_i8.byteLength;
+            return { item, dim, i8: r.vec_i8, scale: r.scale };
+          }
+          const vec = fromBlob(r.vec as Uint8Array);
+          const dim = typeof r.dim === "number" && Number.isFinite(r.dim) ? r.dim : vec.length;
+          return { item, dim, vec };
+        }),
       };
       this.vectorLoads += 1;
     }
+    return this.vectorMemo.rows;
+  }
+
+  /**
+   * Scores stored vectors directly against `queryVector` using `dotInt8` when Int8-quantized, avoiding per-row
+   * `Float32Array` dequantization overhead.
+   */
+  scoreVectors(
+    model: string,
+    queryVector: Float32Array,
+    scopeKeys: readonly string[],
+    statuses: readonly string[],
+  ): { item: MemoryItem; cosine: number }[] {
+    if (scopeKeys.length === 0 || statuses.length === 0 || queryVector.length === 0) return [];
+    let qNormSq = 0;
+    let qFinite = true;
+    for (let i = 0; i < queryVector.length; i++) {
+      const q = queryVector[i] ?? 0;
+      if (!Number.isFinite(q)) {
+        qFinite = false;
+        break;
+      }
+      qNormSq += q * q;
+    }
+    const zeroOrInvalidQuery = !qFinite || !Number.isFinite(qNormSq) || qNormSq <= 0;
+    const rows = this.ensureVectorMemo(model);
     const scopes = new Set(scopeKeys);
     const wanted = new Set(statuses);
-    return this.vectorMemo.rows.filter((r) => scopes.has(scopeKey(r.item.scope)) && wanted.has(r.item.status));
+    const out: { item: MemoryItem; cosine: number }[] = [];
+    for (const r of rows) {
+      if (!scopes.has(scopeKey(r.item.scope)) || !wanted.has(r.item.status) || r.dim !== queryVector.length) continue;
+      if (zeroOrInvalidQuery) {
+        out.push({ item: r.item, cosine: 0 });
+      } else if ("i8" in r) {
+        out.push({ item: r.item, cosine: dotInt8(queryVector, r.i8, r.scale) });
+      } else {
+        out.push({ item: r.item, cosine: dot(queryVector, r.vec) });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The vectors of the notes in these scopes that were made by `model`. Only notes that are believed now (active or
+   * disputed) have any worth keeping, so no other status is answered with anything.
+   */
+  vectorsFor(model: string, scopeKeys: readonly string[], statuses: readonly string[]): { item: MemoryItem; vec: Float32Array }[] {
+    if (scopeKeys.length === 0 || statuses.length === 0) return [];
+    const rows = this.ensureVectorMemo(model);
+    const scopes = new Set(scopeKeys);
+    const wanted = new Set(statuses);
+    return rows
+      .filter((r) => scopes.has(scopeKey(r.item.scope)) && wanted.has(r.item.status))
+      .map((r) => ({
+        item: r.item,
+        vec: "i8" in r ? dequantizeInt8(r.i8, r.scale) : r.vec,
+      }));
   }
 
   /**
@@ -2098,13 +2162,15 @@ export class MemoryStore {
     const q = tokenSet(query.text);
     const lowerQuery = query.text.toLowerCase();
     const byId = new Map<string, Hit>();
-    const add = (item: MemoryItem, lexical: number): void => {
+    const add = (item: MemoryItem, lexical: number, bm25Rank?: number): void => {
       const cur = byId.get(item.id);
-      if (!cur || lexical > cur.lexical) byId.set(item.id, { item, lexical });
+      if (!cur || lexical > cur.lexical) {
+        byId.set(item.id, bm25Rank !== undefined ? { item, lexical, bm25Rank } : { item, lexical });
+      }
     };
 
     const found = this.textSearch(queryWords(query.text), keys, query.history === true || query.asOf !== undefined, 60);
-    const maxAbs = found.reduce((m, f) => Math.max(m, Math.abs(f.rank)), 0);
+    let lexicalRank = 0;
     for (const f of found) {
       const item = f.item ?? this.getItem(f.id);
       if (!item) continue;
@@ -2112,11 +2178,13 @@ export class MemoryStore {
       const cover = containment(q, itoks);
       let shared = 0;
       for (const w of q) if (itoks.has(w)) shared += 1;
-      const namesIt = item.identifiers.length > 0 && item.identifiers.some((idn) => lowerQuery.includes(idn.toLowerCase()));
+      const namesIt = item.identifiers.length > 0 && item.identifiers.some((idn) => matchesIdentifier(lowerQuery, idn));
       // A single common word is not a match: a note needs a third of the question's words, two words, or an identifier.
       if (!(cover >= 0.34 || shared >= 2 || namesIt)) continue;
-      const rel = maxAbs > 0 ? Math.abs(f.rank) / maxAbs : 1;
-      add(item, Math.min(1, rel * (0.4 + 0.6 * cover)));
+      lexicalRank += 1;
+      // Scale-free rank saturation preserves `graph.ts` `lexical >= 0.35` seed gate without query-local `maxAbs` distortion.
+      const rankDecay = 1 / (1 + 0.12 * (lexicalRank - 1));
+      add(item, Math.min(1, rankDecay * (0.4 + 0.6 * cover)), lexicalRank);
     }
 
     // Always on: what the user pinned, their standing rules, what they owe, and the working notes of this thread.
@@ -2195,28 +2263,324 @@ export class MemoryStore {
         [ASSISTANT_ID],
       );
       for (const g of groups) {
-        const items = this.all("SELECT * FROM memory_items WHERE assistant_id = ? AND status IN ('active','contested','pending') AND scope_kind = ? AND scope_key = ? AND kind = ? AND digest = ? ORDER BY created_at, rowid", [ASSISTANT_ID, String(g.scope_kind), String(g.scope_key), String(g.kind), String(g.digest)]).map(toItem);
+        const items = this.all(
+          "SELECT * FROM memory_items WHERE assistant_id = ? AND status IN ('active','contested','pending') AND scope_kind = ? AND scope_key = ? AND kind = ? AND digest = ? ORDER BY created_at, rowid",
+          [ASSISTANT_ID, String(g.scope_kind), String(g.scope_key), String(g.kind), String(g.digest)],
+        ).map(toItem);
         const keeper = items[0];
         if (!keeper) continue;
         const others = items.slice(1);
-        for (const other of others) this.run("INSERT OR IGNORE INTO memory_evidence (item_id, source_id, rev) SELECT ?, source_id, ? FROM memory_evidence WHERE item_id = ?", [keeper.id, keeper.rev, other.id]);
         const explicit = items.some((i) => i.basis === "explicit");
+        const promoteActive = explicit || items.some((i) => i.status === "active");
+        const nextStatus: MemoryStatus =
+          promoteActive && (keeper.status === "pending" || keeper.status === "contested")
+            ? "active"
+            : keeper.status === "pending" && items.some((i) => i.status === "contested")
+              ? "contested"
+              : keeper.status;
         const keepAt = this.now();
-        this.run("UPDATE memory_items SET last_confirmed_at = ?, basis = ?, pinned = ?, status = CASE WHEN status = 'pending' AND ? = 1 THEN 'active' ELSE status END, rev = rev + 1, updated_at = ? WHERE id = ?", [
-          Math.max(...items.map((i) => i.lastConfirmedAt)), explicit ? "explicit" : keeper.basis, items.some((i) => i.pinned) ? 1 : 0, explicit ? 1 : 0, keepAt, keeper.id,
-        ]);
+        this.run(
+          "UPDATE memory_items SET last_confirmed_at = ?, basis = ?, pinned = ?, status = ?, rev = rev + 1, updated_at = ? WHERE id = ?",
+          [Math.max(...items.map((i) => i.lastConfirmedAt)), explicit ? "explicit" : keeper.basis, items.some((i) => i.pinned) ? 1 : 0, nextStatus, keepAt, keeper.id],
+        );
         this.recordSyncLog("memory_item", keeper.id, "upsert", keepAt);
-        this.erase(others.map((o) => o.id), { actor: "consolidation", reason: "the same memory twice", at: now, lineage: false, tombstone: false, keepSharedSources: true }, new Set());
+        this.mergeDuplicateItems(keeper, others, nextStatus, keepAt);
         merged += others.length;
         this.audit("merge", keeper.id, "consolidation", `${others.length} copy(ies)`);
       }
-      const old = this.all("SELECT id FROM memory_items WHERE assistant_id = ? AND kind = 'working' AND status != 'deleted' AND valid_to IS NOT NULL AND valid_to <= ?", [ASSISTANT_ID, now - 14 * 86_400_000]).map((r) => String(r.id));
-      if (old.length > 0) this.erase(old, { actor: "consolidation", reason: "a working note past its time", at: now, lineage: false, tombstone: false }, new Set());
+      const old = this.all(
+        "SELECT id FROM memory_items WHERE assistant_id = ? AND kind = 'working' AND status != 'deleted' AND valid_to IS NOT NULL AND valid_to <= ?",
+        [ASSISTANT_ID, now - 14 * 86_400_000],
+      ).map((r) => String(r.id));
+      if (old.length > 0) this.expireItems(old, now);
       const rolledUp = this.rollUp(now);
       if (merged + old.length + rolledUp > 0) this.bump();
       this.setMeta("consolidated_at", String(now));
       return { merged, expired: old.length, rolledUp };
     });
+  }
+
+  private chunkIds(ids: readonly string[], size = 400): string[][] {
+    const out: string[][] = [];
+    for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+    return out;
+  }
+
+  private rewriteJsonIdColumns(
+    table: "working_packets" | "pulse_briefings" | "procedural_skills" | "memory_summaries",
+    column: "source_item_ids" | "derived_from",
+    targetIds: ReadonlySet<string>,
+    replacementId: string | null,
+  ): void {
+    const rows = this.all(`SELECT id, ${column} AS ids FROM ${table}`);
+    for (const r of rows) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(r.ids ?? "[]"));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsed)) continue;
+      let changed = false;
+      const next: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of parsed) {
+        if (typeof raw !== "string") continue;
+        const mapped = targetIds.has(raw) ? replacementId : raw;
+        if (mapped !== raw) changed = true;
+        if (!mapped || seen.has(mapped)) {
+          if (mapped && seen.has(mapped)) changed = true;
+          continue;
+        }
+        seen.add(mapped);
+        next.push(mapped);
+      }
+      if (changed) {
+        this.run(`UPDATE ${table} SET ${column} = ? WHERE id = ?`, [JSON.stringify(next), String(r.id)]);
+      }
+    }
+  }
+
+  private rewriteAssistantMetaRefs(targetIds: ReadonlySet<string>, replacementId: string | null): void {
+    for (const r of this.all("SELECT key, value FROM assistant_meta WHERE key LIKE 'last:%'")) {
+      const val = String(r.value ?? "");
+      if (!targetIds.has(val)) continue;
+      if (replacementId) {
+        this.run("UPDATE assistant_meta SET value = ? WHERE key = ?", [replacementId, String(r.key)]);
+      } else {
+        this.run("DELETE FROM assistant_meta WHERE key = ?", [String(r.key)]);
+      }
+    }
+    for (const r of this.all("SELECT key, value FROM assistant_meta WHERE key LIKE 'recent:%'")) {
+      let parsed: { ids?: unknown; at?: unknown };
+      try {
+        parsed = JSON.parse(String(r.value ?? "{}")) as { ids?: unknown; at?: unknown };
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsed.ids)) continue;
+      let changed = false;
+      const next: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of parsed.ids) {
+        if (typeof raw !== "string") continue;
+        const mapped = targetIds.has(raw) ? replacementId : raw;
+        if (mapped !== raw) changed = true;
+        if (!mapped || seen.has(mapped)) {
+          if (mapped && seen.has(mapped)) changed = true;
+          continue;
+        }
+        seen.add(mapped);
+        next.push(mapped);
+      }
+      if (changed) {
+        this.run("UPDATE assistant_meta SET value = ? WHERE key = ?", [
+          JSON.stringify({ ...parsed, ids: next }),
+          String(r.key),
+        ]);
+      }
+    }
+  }
+
+  private mergeDuplicateItems(keeper: MemoryItem, others: readonly MemoryItem[], nextStatus: MemoryStatus, keepAt: number): void {
+    const otherIds = others.map((o) => o.id);
+    if (otherIds.length === 0) return;
+    const otherSet = new Set(otherIds);
+    const ver = schemaVersion(this.db);
+
+    for (const batch of this.chunkIds(otherIds)) {
+      const marks = batch.map(() => "?").join(",");
+      this.run(
+        `INSERT OR IGNORE INTO memory_evidence (item_id, source_id, rev) SELECT ?, source_id, ? FROM memory_evidence WHERE item_id IN (${marks})`,
+        [keeper.id, keeper.rev + 1, ...batch],
+      );
+      this.run(`DELETE FROM memory_evidence WHERE item_id IN (${marks})`, batch);
+      this.run(`DELETE FROM memory_revisions WHERE item_id IN (${marks})`, batch);
+      this.run(`UPDATE OR IGNORE memory_links SET from_id = ? WHERE from_id IN (${marks}) AND to_id != ?`, [keeper.id, ...batch, keeper.id]);
+      this.run(`UPDATE OR IGNORE memory_links SET to_id = ? WHERE to_id IN (${marks}) AND from_id != ?`, [keeper.id, ...batch, keeper.id]);
+      this.run(`DELETE FROM memory_links WHERE from_id IN (${marks}) OR to_id IN (${marks})`, [...batch, ...batch]);
+      this.run(`UPDATE memory_items SET superseded_by = ? WHERE superseded_by IN (${marks})`, [keeper.id, ...batch]);
+      this.run(`UPDATE memory_audit SET item_id = ? WHERE item_id IN (${marks})`, [keeper.id, ...batch]);
+
+      if (ver >= 8) {
+        this.run(
+          `INSERT OR IGNORE INTO memory_vectors (item_id, model, dim, vec, vec_i8, scale) SELECT ?, model, dim, vec, vec_i8, scale FROM memory_vectors WHERE item_id IN (${marks})`,
+          [keeper.id, ...batch],
+        );
+      } else {
+        this.run(
+          `INSERT OR IGNORE INTO memory_vectors (item_id, model, dim, vec) SELECT ?, model, dim, vec FROM memory_vectors WHERE item_id IN (${marks})`,
+          [keeper.id, ...batch],
+        );
+      }
+      this.run(`DELETE FROM memory_vectors WHERE item_id IN (${marks})`, batch);
+
+      if (ver >= 8) {
+        this.run(
+          `DELETE FROM memory_mentions WHERE item_id IN (${marks}) AND EXISTS (SELECT 1 FROM memory_mentions k WHERE k.node_id = memory_mentions.node_id AND k.item_id = ?)`,
+          [...batch, keeper.id],
+        );
+        this.run(`UPDATE memory_mentions SET item_id = ? WHERE item_id IN (${marks})`, [keeper.id, ...batch]);
+        this.run(`UPDATE memory_edges SET source_item_id = ? WHERE source_item_id IN (${marks})`, [keeper.id, ...batch]);
+        this.run(
+          `INSERT OR IGNORE INTO scene_members (scene_id, member_kind, member_id) SELECT scene_id, 'memory_item', ? FROM scene_members WHERE member_kind = 'memory_item' AND member_id IN (${marks})`,
+          [keeper.id, ...batch],
+        );
+        this.run(`DELETE FROM scene_members WHERE member_kind = 'memory_item' AND member_id IN (${marks})`, batch);
+        this.run(
+          `INSERT OR IGNORE INTO artifact_lineage (artifact_id, source_kind, source_id) SELECT artifact_id, 'memory_item', ? FROM artifact_lineage WHERE source_kind = 'memory_item' AND source_id IN (${marks})`,
+          [keeper.id, ...batch],
+        );
+        this.run(`DELETE FROM artifact_lineage WHERE source_kind = 'memory_item' AND source_id IN (${marks})`, batch);
+        this.run(`UPDATE user_model_observations SET source_item_id = ? WHERE source_item_id IN (${marks})`, [keeper.id, ...batch]);
+      }
+
+      if (ver >= 9) {
+        this.run(`UPDATE pro_events SET source_item_id = ? WHERE source_item_id IN (${marks})`, [keeper.id, ...batch]);
+      }
+    }
+
+    if (nextStatus === "active") {
+      const partners = new Set<string>();
+      for (const r of this.all(
+        "SELECT DISTINCT CASE WHEN from_id = ? THEN to_id ELSE from_id END AS other FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)",
+        [keeper.id, keeper.id, keeper.id],
+      )) {
+        partners.add(String(r.other));
+      }
+      this.run("DELETE FROM memory_links WHERE kind = 'contests' AND (from_id = ? OR to_id = ?)", [keeper.id, keeper.id]);
+      for (const other of partners) {
+        if (other === keeper.id || otherSet.has(other)) continue;
+        const open = Number(
+          this.get(
+            "SELECT COUNT(*) AS n FROM memory_links l JOIN memory_items i ON i.id = CASE WHEN l.from_id = ? THEN l.to_id ELSE l.from_id END WHERE l.kind = 'contests' AND (l.from_id = ? OR l.to_id = ?) AND i.status = 'contested'",
+            [other, other, other],
+          )?.n ?? 0,
+        );
+        if (open === 0) {
+          this.run("UPDATE memory_items SET status = 'active', rev = rev + 1, updated_at = ? WHERE id = ? AND status = 'contested'", [keepAt, other]);
+          this.recordSyncLog("memory_item", other, "upsert", keepAt);
+          if (ver >= 8) {
+            const updatedPartner = this.itemRow(other);
+            const hasMention = this.get("SELECT 1 AS x FROM memory_mentions WHERE item_id = ? LIMIT 1", [other]);
+            if (updatedPartner && !hasMention) {
+              indexItemInGraph(this, toItem(updatedPartner), keepAt);
+            }
+          }
+        }
+      }
+    }
+
+    if (ver >= 8) {
+      this.run(
+        "DELETE FROM memory_mentions WHERE item_id = ? AND rowid NOT IN (SELECT MIN(rowid) FROM memory_mentions WHERE item_id = ? GROUP BY node_id)",
+        [keeper.id, keeper.id],
+      );
+      this.rewriteJsonIdColumns("working_packets", "source_item_ids", otherSet, keeper.id);
+    }
+    if (ver >= 9) {
+      this.rewriteJsonIdColumns("pulse_briefings", "source_item_ids", otherSet, keeper.id);
+      this.rewriteJsonIdColumns("procedural_skills", "source_item_ids", otherSet, keeper.id);
+    }
+    this.rewriteJsonIdColumns("memory_summaries", "derived_from", otherSet, keeper.id);
+    this.rewriteAssistantMetaRefs(otherSet, keeper.id);
+
+    if (ver >= 8 && (keeper.status === "pending" || keeper.status === "contested") && (nextStatus === "active" || nextStatus === "contested")) {
+      const updatedKeeper = this.itemRow(keeper.id);
+      const hasMention = this.get("SELECT 1 AS x FROM memory_mentions WHERE item_id = ? LIMIT 1", [keeper.id]);
+      if (updatedKeeper && !hasMention) {
+        indexItemInGraph(this, toItem(updatedKeeper), keepAt);
+      }
+    }
+
+    for (const otherId of otherIds) {
+      this.unindexItem(otherId);
+      this.run(
+        "UPDATE memory_items SET status = 'deleted', text = '', identifiers = '[]', digest = '', slot = NULL, pinned = 0, valid_from = NULL, valid_to = NULL, due_at = NULL, commitment = NULL, superseded_by = NULL, revalidate_after_ms = NULL, rev = rev + 1, updated_at = ? WHERE id = ?",
+        [keepAt, otherId],
+      );
+      this.recordSyncLog("memory_item", otherId, "delete", keepAt);
+      this.audit("merge-drop", otherId, "consolidation", `merged into ${keeper.id}`);
+    }
+    if (this.fts) this.run("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
+  }
+
+  private expireItems(ids: readonly string[], now: number): void {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const ver = schemaVersion(this.db);
+    const sourceIds = new Set<string>();
+    const partners = new Set<string>();
+
+    for (const batch of this.chunkIds(ids)) {
+      const marks = batch.map(() => "?").join(",");
+      for (const r of this.all(`SELECT DISTINCT source_id FROM memory_evidence WHERE item_id IN (${marks})`, batch)) {
+        sourceIds.add(String(r.source_id));
+      }
+      for (const r of this.all(
+        `SELECT DISTINCT CASE WHEN from_id IN (${marks}) THEN to_id ELSE from_id END AS other FROM memory_links WHERE kind = 'contests' AND (from_id IN (${marks}) OR to_id IN (${marks}))`,
+        [...batch, ...batch, ...batch],
+      )) {
+        partners.add(String(r.other));
+      }
+
+      this.run(`DELETE FROM memory_evidence WHERE item_id IN (${marks})`, batch);
+      this.run(`DELETE FROM memory_revisions WHERE item_id IN (${marks})`, batch);
+      this.run(`DELETE FROM memory_links WHERE from_id IN (${marks}) OR to_id IN (${marks})`, [...batch, ...batch]);
+
+      if (ver >= 8) {
+        eraseItemsFromGraph(this, batch);
+        this.run(`DELETE FROM scene_members WHERE member_kind = 'memory_item' AND member_id IN (${marks})`, batch);
+        this.run(`DELETE FROM artifact_lineage WHERE source_kind = 'memory_item' AND source_id IN (${marks})`, batch);
+        this.run(`UPDATE user_model_observations SET source_item_id = NULL WHERE source_item_id IN (${marks})`, batch);
+      }
+      if (ver >= 9) {
+        this.run(`UPDATE pro_events SET source_item_id = NULL WHERE source_item_id IN (${marks})`, batch);
+      }
+    }
+
+    for (const sourceId of sourceIds) {
+      const left = Number(this.get("SELECT COUNT(*) AS n FROM memory_evidence WHERE source_id = ?", [sourceId])?.n ?? 0);
+      if (left === 0) {
+        this.run("DELETE FROM memory_sources WHERE id = ?", [sourceId]);
+      }
+    }
+
+    if (ver >= 8) {
+      this.rewriteJsonIdColumns("working_packets", "source_item_ids", idSet, null);
+    }
+    if (ver >= 9) {
+      this.rewriteJsonIdColumns("pulse_briefings", "source_item_ids", idSet, null);
+      this.rewriteJsonIdColumns("procedural_skills", "source_item_ids", idSet, null);
+    }
+    this.rewriteJsonIdColumns("memory_summaries", "derived_from", idSet, null);
+    this.rewriteAssistantMetaRefs(idSet, null);
+
+    for (const itemId of ids) {
+      this.unindexItem(itemId);
+      this.run(
+        "UPDATE memory_items SET status = 'deleted', text = '', identifiers = '[]', digest = '', slot = NULL, pinned = 0, valid_from = NULL, valid_to = NULL, due_at = NULL, commitment = NULL, superseded_by = NULL, revalidate_after_ms = NULL, rev = rev + 1, updated_at = ? WHERE id = ?",
+        [now, itemId],
+      );
+      this.recordSyncLog("memory_item", itemId, "delete", now);
+      this.audit("expire", itemId, "consolidation", "a working note past its time");
+    }
+
+    for (const other of partners) {
+      if (idSet.has(other)) continue;
+      const open = Number(
+        this.get(
+          "SELECT COUNT(*) AS n FROM memory_links l JOIN memory_items i ON i.id = CASE WHEN l.from_id = ? THEN l.to_id ELSE l.from_id END WHERE l.kind = 'contests' AND (l.from_id = ? OR l.to_id = ?) AND i.status = 'contested'",
+          [other, other, other],
+        )?.n ?? 0,
+      );
+      if (open === 0) {
+        this.run("UPDATE memory_items SET status = 'active', rev = rev + 1 WHERE id = ? AND status = 'contested'", [other]);
+        this.recordSyncLog("memory_item", other, "upsert", now);
+      }
+    }
+
+    if (this.fts) this.run("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
   }
 
   /** One derived line per scope and month for events and decisions older than a month, once there are enough to be worth it. */

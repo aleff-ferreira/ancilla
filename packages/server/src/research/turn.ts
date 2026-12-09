@@ -1,4 +1,4 @@
-import { addUsage, type ResearchFailureKind, type SessionManager, type TokenUsage, type WorkerStatus } from "@ancilla/daemon";
+import { addUsage, type ReasoningEffort, type ResearchFailureKind, type SessionManager, type TokenUsage, type WorkerStatus } from "@ancilla/daemon";
 
 /** A Muse session a turn runs in: its id and the manager of the host it lives on. */
 export interface TurnSession {
@@ -174,6 +174,8 @@ export interface RunTurnOptions {
   label: string;
   /** Names the turn in error messages: "the worker turn", "the control turn". */
   kind: "worker" | "control";
+  /** Optional reasoning-effort override passed through to `SessionManager.sendTurn`. */
+  reasoningEffort?: ReasoningEffort | null;
   log?(message: string): void;
 }
 
@@ -449,7 +451,10 @@ export async function runTurn(session: TurnSession, text: string, options: RunTu
 
   void (async () => {
     try {
-      const ack = await manager.sendTurn(sessionId, text);
+      const ack =
+        options.reasoningEffort !== undefined
+          ? await manager.sendTurn(sessionId, text, { reasoningEffort: options.reasoningEffort })
+          : await manager.sendTurn(sessionId, text);
       if (settled) {
         // The turn completed, or was given up on, before its acknowledgement settled: no timer is armed now. One
         // that was given up on while still running has nobody reading it, so it is ended by id.

@@ -6,11 +6,13 @@
 import type {
   ApprovalMode, AssistantCharacterView, AttachmentView, EnvironmentStatus,
   ModelOption, ModelsStatus, OutgoingAttachment, PlanUsage,
+  OrchestratorCatalogSnapshot, OrchestratorRunView, OrchestratorTeamBlueprint,
   ProjectView, ReasoningEffort, SandboxSettings, SessionSummary,
   ResearchRunView, ResearchSettings, ShellRun, SkillEntry,
   TitleSettings, YoloSettings,
 } from "../types.js";
 import type { EchoAttachment, ThreadFold } from "./fold.js";
+import { loadPersistedOrchestratorDraft, type OrchestratorDraftState } from "./orchestrator.js";
 import type { ResearchStopAction, ResearchTyped } from "./research.js";
 import type { UpdateState } from "./updates.js";
 import {
@@ -239,6 +241,7 @@ export interface ThreadState {
   readonly attachments: AttachmentView[];
   readonly shellRuns: ShellRun[];
   readonly researchRuns: ResearchRunView[];
+  readonly orchestratorRuns?: OrchestratorRunView[];
   readonly stalled: boolean;
   readonly historySync?: { checkedAt: number; progressAt: number | null };
   readonly stale?: boolean;
@@ -272,6 +275,7 @@ export interface AppState {
   readonly linuxDesktop: import("../types.js").LinuxDesktopStatus | null;
   readonly linuxDesktopError: string | null;
   readonly connection: "connecting" | "open" | "lost";
+  readonly connectionReason?: "unauthorized" | null;
   readonly threadProvider: import("../types.js").ThreadProvider;
   readonly projects: ProjectView[];
   readonly sessions: Record<string, SessionSummary>;
@@ -293,6 +297,15 @@ export interface AppState {
   readonly researchStopping: Record<string, ResearchStopAction>;
   readonly researchMode: boolean;
   readonly researchTyped: ResearchTyped;
+  readonly orchestratorMode: boolean;
+  readonly orchestratorStudioOpen: boolean;
+  readonly orchestratorCatalog: OrchestratorCatalogSnapshot | null;
+  readonly orchestratorCatalogLoading: boolean;
+  readonly orchestratorCatalogError: string | null;
+  readonly orchestratorDraft: OrchestratorDraftState;
+  readonly orchestratorBlueprint: OrchestratorTeamBlueprint | null;
+  readonly orchestratorBlueprintLoading: boolean;
+  readonly orchestratorStopping: Record<string, boolean>;
   readonly prefs: Prefs;
   readonly toasts: Toast[];
   readonly paletteOpen: boolean;
@@ -332,6 +345,7 @@ export interface AppState {
   readonly filePanels: Record<string, FilePanel>;
   readonly fileDrafts: Record<string, FileDraft>;
   readonly fileVersions: Record<string, number>;
+  readonly fileConflicts?: Record<string, boolean>;
   readonly fileTreeOpen: Record<string, string[]>;
   readonly crew: CrewState;
 }
@@ -344,7 +358,8 @@ export type ComposerPicker =
   | "confirmBypass"
   | "confirmYolo"
   | "account"
-  | "research";
+  | "research"
+  | "orchestrator";
 
 export type AccountLoginState =
   | { accountId: string | null; url: string; code: string | null; status: "starting" | "waiting" | "done" | "timeout" | "error"; loginId?: string; message?: string }
@@ -381,6 +396,7 @@ export function initialState(prefs: Prefs): AppState {
     linuxDesktop: null,
     linuxDesktopError: null,
     connection: "connecting" as const,
+    connectionReason: null,
     threadProvider: { providerId: "muse", accountId: null },
     projects: [],
     sessions: {},
@@ -402,6 +418,15 @@ export function initialState(prefs: Prefs): AppState {
     researchStopping: {},
     researchMode: false,
     researchTyped: { windowMin: null, windowMax: null, parallel: null },
+    orchestratorMode: false,
+    orchestratorStudioOpen: false,
+    orchestratorCatalog: null,
+    orchestratorCatalogLoading: false,
+    orchestratorCatalogError: null,
+    orchestratorDraft: loadPersistedOrchestratorDraft(),
+    orchestratorBlueprint: null,
+    orchestratorBlueprintLoading: false,
+    orchestratorStopping: {},
     prefs,
     toasts: [],
     paletteOpen: Boolean(false),
@@ -437,6 +462,7 @@ export function initialState(prefs: Prefs): AppState {
     filePanels: {},
     fileDrafts: {},
     fileVersions: {},
+    fileConflicts: {},
     fileTreeOpen: {},
     crew: emptyCrewState(),
     draftHandoff: null,

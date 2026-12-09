@@ -28,6 +28,7 @@ import { projectForCwd, threadStatus } from "../../model/status.js";
 import { Modal } from "../ui/overlays.js";
 import { MOD, Shortcut } from "../ui/primitives.js";
 import { StatusGlyph } from "../ui/StatusGlyph.js";
+import { SlidersIcon, TreeStructureIcon } from "../orchestrator/orchestratorIcons.js";
 import type { ProjectView, SessionSummary } from "../../types.js";
 
 const PALETTE_GROUP_CLASS =
@@ -268,6 +269,21 @@ export function CommandPalette() {
       execute: () => controller.toggleCrewPanel(),
       shortcutKeys: [MOD, "Shift", "M"],
       searchTerms: ["agents", "workflow", "timeline", "roster"],
+    },
+    {
+      id: "action-toggle-orchestrator",
+      title: "Toggle Orchestrator Mode",
+      icon: <TreeStructureIcon size={15} />,
+      execute: () => controller.toggleOrchestratorMode(),
+      shortcutKeys: [MOD, "Shift", "G"],
+      searchTerms: ["orchestrator", "ensemble", "multi-model", "lead", "executors", "synergy"],
+    },
+    {
+      id: "action-orchestrator-studio",
+      title: "Configure Orchestrator Ensemble",
+      icon: <SlidersIcon size={15} />,
+      execute: () => controller.setOrchestratorStudioOpen(true),
+      searchTerms: ["orchestrator", "studio", "models", "executors", "lead", "synergy", "gpu"],
     },
     {
       id: "action-theme-system",

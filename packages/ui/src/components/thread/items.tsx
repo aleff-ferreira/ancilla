@@ -3,7 +3,8 @@ import { Popover } from "radix-ui";
 import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { fileTarget } from "../../model/files.js";
-import { basename, describeTool, diffLines, diffStats, extractDiff, formatDuration, formatTokens, humanize, lastLine, mergeDiffLines, parseArgs, withoutDiffEcho, type DiffLine, type DiffView, type ToolKind } from "../../model/format.js";
+import { basename, describeTool, diffLines, diffStats, extractDiff, formatDuration, formatTokens, humanize, lastLine, mergeDiffLines, parseArgs, withoutDiffEcho, withoutEmbeddedUnifiedDiff, type DiffLine, type DiffView, type ToolKind } from "../../model/format.js";
+import { providerBadgeName } from "../../model/models.js";
 import type { MspItem, OutputRef, SubagentAction, UserInputAnswer } from "../../types.js";
 import { CodeBlock, Markdown, highlightCode, languageFromPath } from "../ui/Markdown.js";
 import { Button, IconButton, Shimmer, Spinner, cn } from "../ui/primitives.js";
@@ -108,7 +109,7 @@ export function OutputBlock(props: { text: string; truncated?: boolean; label?: 
 
   const totalByteLength = validStored?.ref.byteLen;
 
-  return <div className="overflow-hidden rounded-xl border border-line/80 bg-sunken/90 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)]">{props.label && <div className="px-3 pt-2 font-sans text-2xs font-medium text-subtle">{props.label}</div>}<pre className="max-h-72 overflow-x-hidden overflow-y-auto px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{sanitized}</pre>{props.truncated && !paginated?.eof && (<div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-3 py-1.5"><p className="min-w-0 flex-1 text-2xs text-subtle">{err ? <span className="text-danger-text">{err}</span> : paginated ? `Showing the first ${prettyBytes(paginated.next)}${totalByteLength ? ` of ${prettyBytes(totalByteLength)}` : ""}.` : validStored ? `Output was trimmed here${totalByteLength ? `; the full log is ${prettyBytes(totalByteLength)}` : ""}.` : "Output was trimmed here; the full log is in the Muse session."}</p>{validStored && <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={loading} onClick={() => void handleFetchMore()}>{paginated ? "Show more" : "Show full output"}</Button>}</div>)}</div>;
+  return <div className="overflow-hidden rounded-xl border border-line/80 bg-sunken/90 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)]">{props.label && <div className="px-3 pt-2 font-sans text-2xs font-medium text-subtle">{props.label}</div>}<pre className="max-h-72 overflow-x-hidden overflow-y-auto px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{sanitized}</pre>{props.truncated && !paginated?.eof && (<div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-3 py-1.5"><p className="min-w-0 flex-1 text-2xs text-subtle">{err ? <span className="text-danger-text">{err}</span> : paginated ? `Showing the first ${prettyBytes(paginated.next)}${totalByteLength ? ` of ${prettyBytes(totalByteLength)}` : ""}.` : validStored ? `Output was trimmed here${totalByteLength ? `; the full log is ${prettyBytes(totalByteLength)}` : ""}.` : "Output was trimmed here; the full log is in the session."}</p>{validStored && <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={loading} onClick={() => void handleFetchMore()}>{paginated ? "Show more" : "Show full output"}</Button>}</div>)}</div>;
 }
 
 function resolveStoredOutput(item: MspItem, sid?: string): StoredOutput | null {
@@ -129,6 +130,15 @@ function ToolTaskActions({ item, sessionId }: { item: MspItem; sessionId: string
   const ctrl = useController();
   const isReadOnly = useApp((s) => s.threads[sessionId]?.readOnly ?? true);
   const isProcessing = useApp((s) => Boolean(s.busy[`task:${sessionId}:${item.itemId}`]));
+  const supportsBackgroundTasks = useApp((s) => {
+    const sess = s.sessions[sessionId];
+    const caps = sess?.capabilities
+      ?? (sess?.providerId && sess.providerId !== "muse"
+        ? s.providers?.find((p) => p.id === sess.providerId)?.capabilities
+        : undefined);
+    if (!caps) return true;
+    return caps.supportsBackgroundTasks === true;
+  });
 
   if (isReadOnly || item.status !== "inProgress") return null;
 
@@ -136,11 +146,11 @@ function ToolTaskActions({ item, sessionId }: { item: MspItem; sessionId: string
     <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={isProcessing} onClick={() => void ctrl.taskAction(sessionId, "stop", item.itemId)}>
       <StopCircleIcon size={12} /> Stop
     </Button>
-  ) : (
-    <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={isProcessing} title="Let this keep running while Muse moves on" onClick={() => void ctrl.taskAction(sessionId, "background", item.itemId)}>
+  ) : supportsBackgroundTasks ? (
+    <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={isProcessing} title="Let this keep running in the background" onClick={() => void ctrl.taskAction(sessionId, "background", item.itemId)}>
       <ArrowLineDownIcon size={12} /> Background
     </Button>
-  );
+  ) : null;
 }
 
 export function DiffCount({ added, removed }: { added: number; removed: number }) {
@@ -253,7 +263,10 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
       payloadElements.push(<DiffBlock key="diff-view" diff={activeDiff} />);
     }
     if (item.visibleOutput) {
-      const trimmedEcho = activeDiff && (descriptor.kind === "edit" || descriptor.kind === "write") && !item.truncated ? withoutDiffEcho(item.visibleOutput) : null;
+      const isFileChange = descriptor.kind === "edit" || descriptor.kind === "write";
+      const trimmedEcho = activeDiff && isFileChange && !item.truncated
+        ? (withoutDiffEcho(item.visibleOutput) ?? withoutEmbeddedUnifiedDiff(item.visibleOutput))
+        : null;
       const textToRender = trimmedEcho ?? item.visibleOutput;
       if (textToRender.trim().length > 0) {
         payloadElements.push(
@@ -309,10 +322,10 @@ export const ReasoningRow = memo(function ReasoningRow({ item }: { item: MspItem
   const inProgress = item.status === "inProgress";
   const primaryTitle = (thoughts[thoughts.length - 1] ?? narrative).split("\n").find((str) => str.trim())?.replace(/\*\*/g, "") ?? "";
 
-  return <ItemDisclosureRow icon={inProgress ? <Spinner size={11} /> : <span className="size-1.5 rounded-full bg-[var(--border-strong)]" />} label={inProgress ? <Shimmer>Thinking</Shimmer> : <span className="text-muted">Thought</span>} detail={primaryTitle || undefined} body={narrative ? <Markdown text={narrative} className="text-sm text-muted" /> : undefined} />;
+  return <ItemDisclosureRow icon={inProgress ? <Spinner size={11} /> : <span className="size-1.5 rounded-full bg-[var(--border-strong)]" />} label={inProgress ? <Shimmer>Thinking</Shimmer> : <span className="text-muted">Thought</span>} detail={primaryTitle || undefined} body={narrative ? <Markdown text={narrative} stream={inProgress} className="text-sm text-muted" /> : undefined} />;
 });
 
-function RequestAgentExecutionButton({ sessionId, command }: { sessionId: string; command: string }) {
+function RequestAgentExecutionButton({ sessionId, command, providerLabel }: { sessionId: string; command: string; providerLabel: string }) {
   const ctrl = useController();
   const [submitting, setSubmitting] = useState(false);
 
@@ -322,10 +335,15 @@ function RequestAgentExecutionButton({ sessionId, command }: { sessionId: string
     void ctrl.askToRun(sessionId, command).finally(() => setSubmitting(false));
   };
 
-  return <Button size="sm" variant="secondary" loading={submitting} onClick={handleClick}>Ask Muse to run it</Button>;
+  return <Button size="sm" variant="secondary" loading={submitting} onClick={handleClick}>Ask {providerLabel} to run it</Button>;
 }
 
 export const ShellRow = memo(function ShellRow({ item, sessionId }: { item: MspItem; sessionId?: string }) {
+  const providerLabel = useApp((s) => {
+    const pid = sessionId ? s.sessions[sessionId]?.providerId : undefined;
+    if (!pid || pid === "muse") return "Muse";
+    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
+  });
   const inProgress = item.status === "inProgress";
   const returnCode = item.exitCode;
   const executionFailed = (returnCode !== undefined && returnCode !== 0) || FAILURE_STATUS_KEYS.has(item.status);
@@ -346,8 +364,8 @@ export const ShellRow = memo(function ShellRow({ item, sessionId }: { item: MspI
       <OutputBlock text={item.visibleOutput} truncated={item.truncated} stored={resolveStoredOutput(item, sessionId)} />
       {sandboxUnavailable && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <p className="text-xs text-pretty text-muted">Muse can't sandbox <code className="font-mono">!</code> commands when Ancilla hosts it, so this one never started. The agent's own shell works.</p>
-          {sessionId && item.commandText && <RequestAgentExecutionButton sessionId={sessionId} command={item.commandText} />}
+          <p className="text-xs text-pretty text-muted">{providerLabel} can&apos;t sandbox <code className="font-mono">!</code> commands when Ancilla hosts it, so this one never started. The agent&apos;s own shell works.</p>
+          {sessionId && item.commandText && <RequestAgentExecutionButton sessionId={sessionId} command={item.commandText} providerLabel={providerLabel} />}
         </div>
       )}
     </>

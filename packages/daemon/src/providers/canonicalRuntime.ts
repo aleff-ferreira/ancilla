@@ -12,6 +12,7 @@ import {
   type UserInputAnswerItem,
   isApprovalMode,
   isReasoningEffort,
+  isReasoningEffortOrNull,
 } from "../sessions.js";
 import {
   type ProviderCapabilities,
@@ -59,6 +60,7 @@ export interface CanonicalSessionState {
   pendingApprovals: Map<string, CanonicalPendingApproval>;
   pendingUserInputs: Map<string, CanonicalPendingUserInput>;
   sessionAllowedTools: Set<string>;
+  taintedToolCallIds: Set<string>;
   cumulativePromptTokens: number;
   cumulativeOutputTokens: number;
   contextWindowTokens: number | null;
@@ -84,15 +86,17 @@ export interface CanonicalDriverHooks {
     workspaceRoot: string;
     approvalMode: ApprovalMode;
     modelId: string | null;
-  }): Promise<{ externalSessionId?: string | null; modelId?: string | null } | void>;
-  onResumeSession?(session: CanonicalSessionState): Promise<{ externalSessionId?: string | null; modelId?: string | null } | void>;
+  }): Promise<{ externalSessionId?: string | null; modelId?: string | null; contextWindowTokens?: number | null } | void>;
+  onResumeSession?(
+    session: CanonicalSessionState,
+  ): Promise<{ externalSessionId?: string | null; modelId?: string | null; contextWindowTokens?: number | null } | void>;
   onRunTurn(ctx: CanonicalTurnContext, runtime: CanonicalSessionRuntime): Promise<void>;
   onSteerTurn?(session: CanonicalSessionState, turnId: string, text: string, runtime: CanonicalSessionRuntime): Promise<void>;
   onInterruptTurn?(session: CanonicalSessionState, turnId: string | undefined, retract: boolean): Promise<void>;
   onListModels?(session: CanonicalSessionState | null): Promise<{ models: Record<string, unknown>[]; source?: string } | null>;
   onSetModel?(session: CanonicalSessionState, modelId: string): Promise<void>;
   onSetApprovalMode?(session: CanonicalSessionState, mode: ApprovalMode): Promise<void>;
-  onSetReasoningEffort?(session: CanonicalSessionState, effort: ReasoningEffort): Promise<void>;
+  onSetReasoningEffort?(session: CanonicalSessionState, effort: ReasoningEffort | null): Promise<void>;
   onCompactSession?(session: CanonicalSessionState, runtime: CanonicalSessionRuntime): Promise<unknown>;
   onForkSession?(
     source: CanonicalSessionState,
@@ -130,11 +134,48 @@ export class CanonicalSessionRuntime implements CommandConnection {
   private readonly notificationHandlers: NotificationHandler[] = [];
   private readonly protocolErrorHandlers: ProtocolErrorHandler[] = [];
   private readonly storedOutputs = new Map<string, Buffer>();
+  private readonly knownContextWindows = new Map<string, number>();
   private subscriptionUsage: SubscriptionUsage | null = null;
 
   constructor(private readonly hooks: CanonicalDriverHooks) {
     this.providerId = hooks.providerId;
     this.capabilities = hooks.capabilities ?? capabilitiesForProvider(hooks.providerId);
+    for (const seed of descriptorForProvider(this.providerId).fallbackModels) {
+      this.rememberContextWindow(seed.modelId, seed.contextWindowTokens);
+    }
+  }
+
+  private validWindow(value: unknown): number | null {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+  }
+
+  private rememberContextWindow(modelId: string | null | undefined, tokens: unknown): number | null {
+    const valid = this.validWindow(tokens);
+    if (valid !== null && modelId) {
+      this.knownContextWindows.set(modelId, valid);
+    }
+    return valid;
+  }
+
+  private resolveKnownContextWindow(modelId: string | null | undefined): number | null {
+    if (!modelId) return null;
+    const direct = this.knownContextWindows.get(modelId);
+    if (direct !== undefined) return direct;
+    const lower = modelId.toLowerCase();
+    for (const [key, val] of this.knownContextWindows) {
+      if (key.toLowerCase() === lower) return val;
+    }
+    const colonIdx = modelId.indexOf(":");
+    if (colonIdx > 0) {
+      const base = modelId.slice(0, colonIdx);
+      const baseDirect = this.knownContextWindows.get(base);
+      if (baseDirect !== undefined) return baseDirect;
+      const baseLower = base.toLowerCase();
+      for (const [key, val] of this.knownContextWindows) {
+        if (key.toLowerCase() === baseLower) return val;
+      }
+    }
+    return null;
   }
 
   onNotification(handler: NotificationHandler): void {
@@ -166,6 +207,10 @@ export class CanonicalSessionRuntime implements CommandConnection {
 
   getSession(sessionId: string): CanonicalSessionState | null {
     return this.sessions.get(sessionId) ?? null;
+  }
+
+  forgetSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
   }
 
   findByExternalSessionId(externalId: string): CanonicalSessionState | null {
@@ -201,7 +246,6 @@ export class CanonicalSessionRuntime implements CommandConnection {
         const sessionId = randomUUID();
         const workspaceRoot = str(params["workspaceRoot"]) ?? process.cwd();
         const approvalMode = isApprovalMode(params["approvalMode"]) ? params["approvalMode"] : "onRequest";
-        const seedModels = descriptorForProvider(this.providerId).fallbackModels;
         const requestedModel = str(params["modelId"]) ?? null;
         const created = await this.hooks.onStartSession?.({
           sessionId,
@@ -211,7 +255,13 @@ export class CanonicalSessionRuntime implements CommandConnection {
         });
         const now = new Date().toISOString();
         const modelId = created && created.modelId !== undefined ? created.modelId : requestedModel;
-        const matchedSeed = seedModels.find((m) => m.modelId === modelId);
+        const contextWindowTokens =
+          this.validWindow(params["contextWindowTokens"]) ??
+          this.validWindow(created?.contextWindowTokens) ??
+          this.resolveKnownContextWindow(modelId);
+        if (contextWindowTokens !== null) {
+          this.rememberContextWindow(modelId, contextWindowTokens);
+        }
         const session: CanonicalSessionState = {
           sessionId,
           externalSessionId: created?.externalSessionId ?? null,
@@ -231,26 +281,41 @@ export class CanonicalSessionRuntime implements CommandConnection {
           pendingApprovals: new Map(),
           pendingUserInputs: new Map(),
           sessionAllowedTools: new Set(),
+          taintedToolCallIds: new Set(),
           cumulativePromptTokens: 0,
           cumulativeOutputTokens: 0,
-          contextWindowTokens: matchedSeed?.contextWindowTokens ?? null,
+          contextWindowTokens,
           lastUsedTokens: 0,
         };
         this.sessions.set(sessionId, session);
         const snap = this.sessionSnapshot(session);
         this.emitDurable(session, "session/started", { session: snap });
+        if (session.contextWindowTokens !== null) {
+          this.emitContextUsage(session, session.lastUsedTokens);
+        }
         return { session: snap };
       }
 
       case "session/resume": {
         const sessionId = this.requireSessionId(params);
         const session = this.ensureHydratedSession(sessionId, params);
+        const prevModel = session.modelId;
         const resumed = await this.hooks.onResumeSession?.(session);
         if (resumed?.externalSessionId) {
           session.externalSessionId = resumed.externalSessionId;
         }
         if (resumed?.modelId) {
           session.modelId = resumed.modelId;
+        }
+        const nextWindow =
+          this.validWindow(resumed?.contextWindowTokens) ??
+          this.validWindow(params["contextWindowTokens"]) ??
+          (resumed?.modelId && resumed.modelId !== prevModel
+            ? this.resolveKnownContextWindow(session.modelId)
+            : (session.contextWindowTokens ?? this.resolveKnownContextWindow(session.modelId)));
+        session.contextWindowTokens = nextWindow;
+        if (nextWindow !== null) {
+          this.rememberContextWindow(session.modelId, nextWindow);
         }
         return {
           session: this.sessionSnapshot(session),
@@ -328,9 +393,11 @@ export class CanonicalSessionRuntime implements CommandConnection {
         }
         session.pendingApprovals.delete(approvalId);
         const allow = choiceId.startsWith("allow") || choiceId.startsWith("approve") || choiceId === "accept" || choiceId === "once" || choiceId === "always";
-        const scope: "once" | "session" = choiceId.includes("session") || choiceId.includes("always") ? "session" : "once";
+        const isForced = pending.request["forcePrompt"] === true;
+        const requestedScope: "once" | "session" = choiceId.includes("session") || choiceId.includes("always") ? "session" : "once";
+        const scope: "once" | "session" = isForced ? "once" : requestedScope;
         const toolKey = str(pending.request["toolName"]);
-        if (allow && scope === "session" && toolKey) {
+        if (allow && scope === "session" && toolKey && !isForced) {
           session.sessionAllowedTools.add(toolKey);
         }
         this.emitDurable(session, "approval/resolved", {
@@ -401,7 +468,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
         const images = this.extractInputImages(params["input"]);
         const displayText = str(params["displayText"]) ?? undefined;
         const effortRaw = params["reasoningEffort"];
-        const effort = isReasoningEffort(effortRaw) ? effortRaw : session.reasoningEffort;
+        const effort = effortRaw === null ? null : isReasoningEffort(effortRaw) ? effortRaw : session.reasoningEffort;
 
         const abortController = new AbortController();
         session.activeTurnId = turnId;
@@ -503,18 +570,25 @@ export class CanonicalSessionRuntime implements CommandConnection {
                 ? m["supportedReasoningEfforts"]
                 : Array.isArray(m["variants"])
                   ? m["variants"]
-                  : undefined;
+                  : Array.isArray(m["reasoningEffortVariants"])
+                    ? m["reasoningEffortVariants"]
+                    : undefined;
+              const ctxWin = this.validWindow(m["contextWindowTokens"]) ?? this.validWindow(m["contextLimit"]);
+              if (ctxWin !== null) {
+                this.rememberContextWindow(str(m["modelId"]), ctxWin);
+              }
               return {
                 ...m,
                 isDefault,
                 isActive: session?.modelId ? m["modelId"] === session.modelId : idx === (defaultIdx >= 0 ? defaultIdx : 0),
-                ...(typeof m["contextWindowTokens"] === "number" && m["contextLimit"] === undefined
-                  ? { contextLimit: m["contextWindowTokens"] }
-                  : {}),
+                ...(ctxWin !== null && m["contextLimit"] === undefined ? { contextLimit: ctxWin } : {}),
+                ...(ctxWin !== null && m["contextWindowTokens"] === undefined ? { contextWindowTokens: ctxWin } : {}),
+                ...(efforts && m["supportedReasoningEfforts"] === undefined ? { supportedReasoningEfforts: efforts } : {}),
                 ...(efforts && m["variants"] === undefined ? { variants: efforts } : {}),
                 ...(efforts && m["reasoningEffortVariants"] === undefined
                   ? { reasoningEffortVariants: efforts }
                   : {}),
+                ...(m["defaultReasoningEffort"] !== undefined ? { defaultReasoningEffort: m["defaultReasoningEffort"] } : {}),
               };
             }),
           };
@@ -523,25 +597,33 @@ export class CanonicalSessionRuntime implements CommandConnection {
         return {
           providerId: this.providerId,
           source: "bundledCatalog",
-          models: seeds.map((seed, idx) => ({
-            modelId: seed.modelId,
-            displayLabel: seed.displayLabel,
-            description: seed.description ?? "",
-            providerId: this.providerId,
-            isDefault: idx === 0,
-            isActive: session?.modelId ? seed.modelId === session.modelId : idx === 0,
-            ...(seed.supportedReasoningEfforts
-              ? {
-                  variants: seed.supportedReasoningEfforts,
-                  supportedReasoningEfforts: seed.supportedReasoningEfforts,
-                  reasoningEffortVariants: seed.supportedReasoningEfforts,
-                }
-              : {}),
-            ...(seed.defaultReasoningEffort ? { defaultReasoningEffort: seed.defaultReasoningEffort } : {}),
-            ...(seed.contextWindowTokens
-              ? { contextWindowTokens: seed.contextWindowTokens, contextLimit: seed.contextWindowTokens }
-              : {}),
-          })),
+          models: seeds.map((seed, idx) => {
+            if (seed.contextWindowTokens) {
+              this.rememberContextWindow(seed.modelId, seed.contextWindowTokens);
+            }
+            return {
+              modelId: seed.modelId,
+              displayLabel: seed.displayLabel,
+              description: seed.description ?? "",
+              providerId: this.providerId,
+              isDefault: idx === 0,
+              isActive: session?.modelId ? seed.modelId === session.modelId : idx === 0,
+              ...(seed.supportedReasoningEfforts
+                ? {
+                    variants: seed.supportedReasoningEfforts,
+                    supportedReasoningEfforts: seed.supportedReasoningEfforts,
+                    reasoningEffortVariants: seed.supportedReasoningEfforts,
+                  }
+                : {}),
+              ...(seed.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: seed.defaultReasoningEffort } : {}),
+              ...(seed.contextWindowTokens
+                ? { contextWindowTokens: seed.contextWindowTokens, contextLimit: seed.contextWindowTokens }
+                : {}),
+              ...(seed.supportsTools !== undefined ? { supportsTools: seed.supportsTools } : {}),
+              ...(seed.isConversational !== undefined ? { isConversational: seed.isConversational } : {}),
+              ...(seed.modelFamily !== undefined ? { modelFamily: seed.modelFamily } : {}),
+            };
+          }),
         };
       }
 
@@ -553,11 +635,37 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (!modelId) {
           throw new Error("modelId is required.");
         }
+        const prevModel = session.modelId;
+        const prevWindow = session.contextWindowTokens;
         await this.hooks.onSetModel?.(session, modelId);
         session.modelId = modelId;
+        const explicitWindow =
+          this.validWindow(params["contextWindowTokens"]) ??
+          this.validWindow(asRecord(rawModel)?.["contextWindowTokens"]) ??
+          this.validWindow(asRecord(rawModel)?.["contextLimit"]);
+        if (explicitWindow !== null) {
+          session.contextWindowTokens = explicitWindow;
+          this.rememberContextWindow(modelId, explicitWindow);
+        } else if (session.contextWindowTokens !== prevWindow && this.validWindow(session.contextWindowTokens) !== null) {
+          this.rememberContextWindow(modelId, session.contextWindowTokens);
+        } else {
+          const resolved = this.resolveKnownContextWindow(modelId);
+          if (resolved !== null) {
+            session.contextWindowTokens = resolved;
+          } else if (prevModel !== modelId) {
+            session.contextWindowTokens = null;
+          }
+        }
         session.updatedAt = new Date().toISOString();
-        this.emitDurable(session, "session/modelChanged", { modelId, source: "user" });
-        return { modelId };
+        this.emitDurable(session, "session/modelChanged", {
+          modelId,
+          source: "user",
+          ...(session.contextWindowTokens !== null ? { contextWindowTokens: session.contextWindowTokens } : {}),
+        });
+        if (session.contextWindowTokens !== null) {
+          this.emitContextUsage(session, session.lastUsedTokens);
+        }
+        return { modelId, ...(session.contextWindowTokens !== null ? { contextWindowTokens: session.contextWindowTokens } : {}) };
       }
 
       case "session/setApprovalMode": {
@@ -580,12 +688,13 @@ export class CanonicalSessionRuntime implements CommandConnection {
         const sessionId = this.requireSessionId(params);
         const session = this.ensureHydratedSession(sessionId, params);
         const effort = params["reasoningEffort"];
-        if (!isReasoningEffort(effort)) {
+        if (!isReasoningEffortOrNull(effort)) {
           throw new Error("Invalid reasoning effort.");
         }
         await this.hooks.onSetReasoningEffort?.(session, effort);
         session.reasoningEffort = effort;
-        this.emitLive(session, "session/reasoningEffortChanged", { reasoningEffort: effort });
+        session.updatedAt = new Date().toISOString();
+        this.emitDurable(session, "session/reasoningEffortChanged", { reasoningEffort: effort, source: "user" });
         return { reasoningEffort: effort };
       }
 
@@ -634,6 +743,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
           pendingApprovals: new Map(),
           pendingUserInputs: new Map(),
           sessionAllowedTools: new Set(source.sessionAllowedTools),
+          taintedToolCallIds: new Set(source.taintedToolCallIds),
           cumulativePromptTokens: source.cumulativePromptTokens,
           cumulativeOutputTokens: source.cumulativeOutputTokens,
           contextWindowTokens: source.contextWindowTokens,
@@ -698,8 +808,52 @@ export class CanonicalSessionRuntime implements CommandConnection {
       return;
     }
     session.modelId = modelId;
+    const resolvedWindow = this.resolveKnownContextWindow(modelId);
+    session.contextWindowTokens = resolvedWindow;
     session.updatedAt = new Date().toISOString();
-    this.emitDurable(session, "session/modelChanged", { modelId, source: "provider" });
+    this.emitDurable(session, "session/modelChanged", {
+      modelId,
+      source: "provider",
+      ...(resolvedWindow !== null ? { contextWindowTokens: resolvedWindow } : {}),
+    });
+    if (resolvedWindow !== null) {
+      this.emitContextUsage(session, session.lastUsedTokens);
+    }
+  }
+
+  markToolCallTainted(session: CanonicalSessionState, itemId: string, taintTag?: string): void {
+    if (!itemId) return;
+    const wasInSet = session.taintedToolCallIds.has(itemId);
+    session.taintedToolCallIds.add(itemId);
+    const existing = session.items.get(itemId);
+    if (existing) {
+      const prevTainted = existing["tainted"] === true;
+      const prevTags = Array.isArray(existing["taintTags"]) ? (existing["taintTags"] as string[]) : [];
+      const hasNewTag = Boolean(taintTag && !prevTags.includes(taintTag));
+      if (!prevTainted || hasNewTag) {
+        const mergedTags = hasNewTag && taintTag ? [...prevTags, taintTag] : prevTags;
+        const nextItem: Record<string, unknown> = {
+          ...existing,
+          tainted: true,
+          ...(mergedTags.length > 0 ? { taintTags: mergedTags } : {}),
+        };
+        if (existing["status"] !== "inProgress") {
+          nextItem["revision"] = Number(existing["revision"] ?? 1) + 1;
+          this.upsertItem(session, nextItem, true);
+        } else {
+          session.items.set(itemId, nextItem);
+        }
+      }
+    } else if (!wasInSet) {
+      this.emitDurable(session, "session/toolCallTainted", {
+        itemId,
+        ...(taintTag ? { taintTag } : {}),
+      });
+    }
+  }
+
+  hasTaintedToolCalls(session: CanonicalSessionState): boolean {
+    return session.taintedToolCallIds.size > 0;
   }
 
   startAgentMessage(session: CanonicalSessionState, turnId: string, itemId = randomUUID()): string {
@@ -804,10 +958,21 @@ export class CanonicalSessionRuntime implements CommandConnection {
       tool: string;
       args?: string;
       commandText?: string;
+      tainted?: boolean;
+      taintTags?: readonly string[];
       extra?: Record<string, unknown>;
     },
   ): string {
     const itemId = options.itemId ?? randomUUID();
+    const extraTainted = options.extra?.["tainted"] === true;
+    const extraTags = Array.isArray(options.extra?.["taintTags"])
+      ? (options.extra["taintTags"] as unknown[]).filter((t): t is string => typeof t === "string" && t.length > 0)
+      : [];
+    const mergedTags = [...new Set([...(options.taintTags ?? []), ...extraTags])];
+    const isTainted = Boolean(options.tainted || extraTainted || mergedTags.length > 0);
+    if (isTainted) {
+      session.taintedToolCallIds.add(itemId);
+    }
     this.upsertItem(
       session,
       {
@@ -820,6 +985,8 @@ export class CanonicalSessionRuntime implements CommandConnection {
         tool: options.tool,
         ...(options.args !== undefined ? { args: options.args } : {}),
         ...(options.commandText !== undefined ? { commandText: options.commandText } : {}),
+        ...(isTainted ? { tainted: true } : {}),
+        ...(mergedTags.length > 0 ? { taintTags: mergedTags } : {}),
         visibleOutput: "",
         recordedAt: new Date().toISOString(),
       },
@@ -852,10 +1019,29 @@ export class CanonicalSessionRuntime implements CommandConnection {
       exitCode?: number | null;
       durationMs?: number;
       failureReason?: string;
+      tainted?: boolean;
+      taintTags?: readonly string[];
       extra?: Record<string, unknown>;
     } = {},
   ): void {
     const existing = session.items.get(itemId);
+    const existingTags = Array.isArray(existing?.["taintTags"])
+      ? (existing["taintTags"] as unknown[]).filter((t): t is string => typeof t === "string" && t.length > 0)
+      : [];
+    const extraTags = Array.isArray(outcome.extra?.["taintTags"])
+      ? (outcome.extra["taintTags"] as unknown[]).filter((t): t is string => typeof t === "string" && t.length > 0)
+      : [];
+    const mergedTags = [...new Set([...existingTags, ...(outcome.taintTags ?? []), ...extraTags])];
+    const isTainted = Boolean(
+      outcome.tainted ||
+        outcome.extra?.["tainted"] === true ||
+        existing?.["tainted"] === true ||
+        session.taintedToolCallIds.has(itemId) ||
+        mergedTags.length > 0,
+    );
+    if (isTainted) {
+      session.taintedToolCallIds.add(itemId);
+    }
     const fullOutput =
       outcome.output !== undefined
         ? outcome.output
@@ -893,6 +1079,8 @@ export class CanonicalSessionRuntime implements CommandConnection {
         revision: Number(existing?.["revision"] ?? 1) + 1,
         visibleOutput,
         truncated,
+        ...(isTainted ? { tainted: true } : {}),
+        ...(mergedTags.length > 0 ? { taintTags: mergedTags } : {}),
         ...(outputRef ? { outputRef } : {}),
         ...(outcome.exitCode !== undefined && outcome.exitCode !== null ? { exitCode: outcome.exitCode } : {}),
         ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
@@ -1025,8 +1213,10 @@ export class CanonicalSessionRuntime implements CommandConnection {
     session.cumulativePromptTokens += promptTokens;
     session.cumulativeOutputTokens += outTokens;
     session.lastUsedTokens = promptTokens + outTokens;
-    if (usage.contextWindowTokens) {
-      session.contextWindowTokens = usage.contextWindowTokens;
+    const validWin = this.validWindow(usage.contextWindowTokens);
+    if (validWin !== null) {
+      session.contextWindowTokens = validWin;
+      this.rememberContextWindow(usage.modelId ?? session.modelId, validWin);
     }
 
     this.emitDurable(session, "session/tokenUsage", {
@@ -1064,6 +1254,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
       itemId?: string;
       toolName: string;
       rawArgs?: string;
+      forcePrompt?: boolean;
       subject: {
         kind: "command" | "fileWrite" | "fileAccess" | "network" | "tool";
         command?: string;
@@ -1074,7 +1265,12 @@ export class CanonicalSessionRuntime implements CommandConnection {
       choices?: { choiceId: string; label: string; decision: "approved" | "approvedForSession" | "denied" | "allow" | "deny"; scope: "once" | "session"; acceptsFeedback?: boolean }[];
     },
   ): Promise<{ allow: boolean; scope: "once" | "session"; choiceId: string; feedback: string | null }> {
-    if (session.approvalMode === "allowAll" || session.sessionAllowedTools.has(spec.toolName)) {
+    const forcePrompt = Boolean(
+      spec.forcePrompt === true ||
+        (spec.itemId && session.taintedToolCallIds.has(spec.itemId)) ||
+        (spec.forcePrompt !== false && session.taintedToolCallIds.size > 0),
+    );
+    if (!forcePrompt && (session.approvalMode === "allowAll" || session.sessionAllowedTools.has(spec.toolName))) {
       return { allow: true, scope: "session", choiceId: "allow_session", feedback: null };
     }
     if (session.approvalMode === "denyUnmatched") {
@@ -1083,16 +1279,24 @@ export class CanonicalSessionRuntime implements CommandConnection {
 
     const approvalId = spec.approvalId ?? randomUUID();
     const requirementId = `req_${approvalId}`;
-    const availableChoices = spec.choices ?? [
-      { choiceId: "allow_once", label: "Allow once", decision: "approved", scope: "once" },
-      { choiceId: "allow_session", label: "Allow for session", decision: "approvedForSession", scope: "session" },
-      { choiceId: "deny_once", label: "Deny", decision: "denied", scope: "once", acceptsFeedback: true },
-    ];
+    const availableChoices =
+      spec.choices ??
+      (forcePrompt
+        ? [
+            { choiceId: "allow_once", label: "Allow once", decision: "approved" as const, scope: "once" as const },
+            { choiceId: "deny_once", label: "Deny", decision: "denied" as const, scope: "once" as const, acceptsFeedback: true },
+          ]
+        : [
+            { choiceId: "allow_once", label: "Allow once", decision: "approved" as const, scope: "once" as const },
+            { choiceId: "allow_session", label: "Allow for session", decision: "approvedForSession" as const, scope: "session" as const },
+            { choiceId: "deny_once", label: "Deny", decision: "denied" as const, scope: "once" as const, acceptsFeedback: true },
+          ]);
     const requestPayload: Record<string, unknown> = {
       approvalId,
       sessionId: session.sessionId,
       turnId,
       ...(spec.itemId ? { itemId: spec.itemId } : {}),
+      ...(forcePrompt ? { forcePrompt: true } : {}),
       toolName: spec.toolName,
       rawArgs: spec.rawArgs ?? "",
       currentRequirementId: requirementId,
@@ -1331,6 +1535,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
       pendingApprovals: new Map(),
       pendingUserInputs: new Map(),
       sessionAllowedTools: new Set(),
+      taintedToolCallIds: new Set(),
       cumulativePromptTokens: 0,
       cumulativeOutputTokens: 0,
       contextWindowTokens: null,
@@ -1345,9 +1550,22 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (snap) {
           session.workspaceRoot = str(snap["workspaceRoot"]) ?? session.workspaceRoot;
           session.modelId = str(snap["modelId"]) ?? session.modelId;
-          session.externalSessionId = str(snap["externalSessionId"]) ?? session.externalSessionId;
+          const snapProvider = str(snap["providerId"]);
+          if (!snapProvider || snapProvider === this.providerId) {
+            session.externalSessionId = str(snap["externalSessionId"]) ?? session.externalSessionId;
+          }
           const mode = asRecord(snap["approvalMode"])?.["mode"];
           if (isApprovalMode(mode)) session.approvalMode = mode;
+          if (isReasoningEffortOrNull(snap["reasoningEffort"])) {
+            session.reasoningEffort = snap["reasoningEffort"];
+          }
+          const snapWin =
+            this.validWindow(snap["contextWindowTokens"]) ??
+            this.validWindow(asRecord(snap["contextUsage"])?.["windowTokens"]) ??
+            this.resolveKnownContextWindow(session.modelId);
+          if (snapWin !== null) {
+            session.contextWindowTokens = snapWin;
+          }
         }
       }
       if (ev.method === "session/workspaceChanged") {
@@ -1355,8 +1573,33 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (nextRoot) {
           session.workspaceRoot = nextRoot;
         }
+      } else if (ev.method === "session/providerChanged") {
+        session.externalSessionId = null;
+        session.contextWindowTokens = null;
+        if (ev.params["modelId"] === null) {
+          session.modelId = null;
+        } else {
+          const nextModel = str(ev.params["modelId"]);
+          if (nextModel) {
+            session.modelId = nextModel;
+          }
+        }
       } else if (ev.method === "session/modelChanged") {
+        const prevModel = session.modelId;
         session.modelId = str(ev.params["modelId"]) ?? session.modelId;
+        const evWin = this.validWindow(ev.params["contextWindowTokens"]);
+        if (evWin !== null) {
+          session.contextWindowTokens = evWin;
+          this.rememberContextWindow(session.modelId, evWin);
+        } else if (prevModel !== session.modelId) {
+          session.contextWindowTokens = this.resolveKnownContextWindow(session.modelId);
+        } else if (session.contextWindowTokens === null && session.modelId) {
+          session.contextWindowTokens = this.resolveKnownContextWindow(session.modelId);
+        }
+      } else if (ev.method === "session/reasoningEffortChanged") {
+        if (isReasoningEffortOrNull(ev.params["reasoningEffort"])) {
+          session.reasoningEffort = ev.params["reasoningEffort"];
+        }
       } else if (ev.method === "session/approvalModeChanged") {
         const mode = ev.params["mode"];
         if (isApprovalMode(mode)) session.approvalMode = mode;
@@ -1366,6 +1609,12 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (item && itemId) {
           session.items.set(itemId, item);
           if (
+            item["kind"] === "toolCall" &&
+            (item["tainted"] === true || (Array.isArray(item["taintTags"]) && item["taintTags"].length > 0))
+          ) {
+            session.taintedToolCallIds.add(itemId);
+          }
+          if (
             ev.method === "item/completed" &&
             item["kind"] === "compaction" &&
             item["outcome"] === "compacted" &&
@@ -1374,6 +1623,11 @@ export class CanonicalSessionRuntime implements CommandConnection {
           ) {
             session.lastUsedTokens = item["tokensAfter"];
           }
+        }
+      } else if (ev.method === "session/toolCallTainted") {
+        const itemId = str(ev.params["itemId"]);
+        if (itemId) {
+          session.taintedToolCallIds.add(itemId);
         }
       } else if (ev.method === "turn/completed") {
         session.turnCount += 1;
@@ -1386,10 +1640,16 @@ export class CanonicalSessionRuntime implements CommandConnection {
         if (typeof ev.params["totalTokens"] === "number" && Number.isFinite(ev.params["totalTokens"])) {
           session.lastUsedTokens = ev.params["totalTokens"];
         }
-        if (typeof ev.params["contextWindowTokens"] === "number" && Number.isFinite(ev.params["contextWindowTokens"])) {
-          session.contextWindowTokens = ev.params["contextWindowTokens"];
+        const evWin = this.validWindow(ev.params["contextWindowTokens"]);
+        if (evWin !== null) {
+          session.contextWindowTokens = evWin;
+          this.rememberContextWindow(str(ev.params["modelId"]) ?? session.modelId, evWin);
         }
       }
+    }
+
+    if (session.contextWindowTokens === null && session.modelId) {
+      session.contextWindowTokens = this.resolveKnownContextWindow(session.modelId);
     }
 
     this.sessions.set(sessionId, session);
@@ -1404,11 +1664,13 @@ export class CanonicalSessionRuntime implements CommandConnection {
       status: session.activeTurnId ? "running" : "idle",
       activeTurnId: session.activeTurnId,
       modelId: session.modelId,
+      reasoningEffort: session.reasoningEffort,
       approvalMode: { mode: session.approvalMode },
       workspaceRoot: session.workspaceRoot,
       turnCount: session.turnCount,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
+      ...(session.contextWindowTokens !== null ? { contextWindowTokens: session.contextWindowTokens } : {}),
       contextUsage: session.contextWindowTokens
         ? {
             usedTokens: session.lastUsedTokens,

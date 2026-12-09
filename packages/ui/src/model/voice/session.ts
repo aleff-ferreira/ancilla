@@ -40,6 +40,7 @@ export interface MicHandle {
 export interface CallIO {
   /** The address of the call's socket, or null where there is none. */
   socketUrl(): string | null;
+  prepareSocket?(): Promise<void> | void;
   openSocket(url: string): SocketLike;
   /** Starts the microphone; `onFrame` gets 32 ms of 16 kHz audio and how loud it was. Rejects when the person says no. */
   startMic(onFrame: (pcm: Int16Array, rms: number, peak?: number) => void): Promise<MicHandle>;
@@ -118,6 +119,7 @@ export class CallSession {
   private player: Player | null = null;
   private reportTimer: ReturnType<typeof setInterval> | null = null;
   private closing = false;
+  private socketEpoch = 0;
   private reconnects = 0;
   private sessionId: string | null = null;
   private micLevel = 0;
@@ -204,7 +206,7 @@ export class CallSession {
         this.micSettled = true;
         this.maybeSendHello();
       });
-    this.open(url);
+    this.prepareAndOpen(url);
     await micReady;
   }
 
@@ -287,6 +289,28 @@ export class CallSession {
       if (socket.bufferedAmount > MAX_BUFFERED) break;
       socket.send(encodeMicFrame(frame));
     }
+  }
+
+  private prepareAndOpen(url: string): void {
+    const epoch = ++this.socketEpoch;
+    let prep: Promise<void> | void;
+    try {
+      prep = this.io.prepareSocket?.();
+    } catch {
+      prep = undefined;
+    }
+    if (prep && typeof (prep as Promise<void>).then === "function") {
+      void (prep as Promise<void>).then(
+        () => {
+          if (!this.closing && this.socketEpoch === epoch) this.open(url);
+        },
+        () => {
+          if (!this.closing && this.socketEpoch === epoch) this.open(url);
+        },
+      );
+      return;
+    }
+    this.open(url);
   }
 
   private open(url: string): void {
@@ -440,7 +464,7 @@ export class CallSession {
       if (url) {
         const backoffMs = Math.min(8_000, 600 * 2 ** (this.reconnects - 1));
         setTimeout(() => {
-          if (!this.closing) this.open(url);
+          if (!this.closing) this.prepareAndOpen(url);
         }, backoffMs);
         return;
       }

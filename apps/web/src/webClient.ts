@@ -17,6 +17,7 @@ import type {
   ApprovalMode,
   AttachmentView,
   CloudRootEntry,
+  CompactResult,
   CompanionFleetSnapshot,
   DirectoryListing,
   EnvironmentStatus,
@@ -32,6 +33,14 @@ import type {
   LocalProviderDiscoveryResult,
   ModelCatalog,
   ModelOption,
+  OrchestratorAgentSelection,
+  OrchestratorCatalogSnapshot,
+  OrchestratorConfigView,
+  OrchestratorRunView,
+  OrchestratorStrategy,
+  OrchestratorTeamBlueprint,
+  OrchestratorVerificationPolicy,
+  OrchestratorWorkspaceAccess,
   OutputRange,
   PlanUsageReport,
   ProjectView,
@@ -136,6 +145,8 @@ function resolveInitialDaemon(): Daemon {
 }
 
 let activeDaemon: Daemon = resolveInitialDaemon();
+let daemonConfigEpoch = 0;
+const daemonChangeListeners = new Set<() => void>();
 
 /** Retrieves the current daemon connection parameters. */
 export function currentDaemon(): Daemon {
@@ -146,7 +157,11 @@ export function currentDaemon(): Daemon {
 export function setDaemon(nextTarget: Daemon): void {
   const trimmedBase = nextTarget.base.replace(/\/+$/, "");
   activeDaemon = { base: trimmedBase, token: nextTarget.token };
+  daemonConfigEpoch += 1;
   writePersistedDaemon(activeDaemon);
+  for (const listener of [...daemonChangeListeners]) {
+    listener();
+  }
 }
 
 /** Generates a full URL for an API route using the active daemon base. */
@@ -236,9 +251,14 @@ export class WebAncillaClient implements AncillaClient {
   private reconnectHandle: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private lastEventId: string | null = null;
-  private isConnecting = false;
+  private connectingEpoch: number | null = null;
   private pendingAuth: Promise<void> | null = null;
   private hasReportedLost = false;
+  private streamEpoch = 0;
+  private lastInstanceId: string | null = null;
+  private authBlocked = false;
+  private seenDaemonEpoch = daemonConfigEpoch;
+  private lifecycleCleanup: (() => void) | null = null;
 
   public probeEnvironment(shouldRefresh = false): Promise<EnvironmentStatus> {
     const query = shouldRefresh ? "?refresh=1" : "";
@@ -472,6 +492,63 @@ export class WebAncillaClient implements AncillaClient {
     return resp.run;
   }
 
+  public async listOrchestratorModels(refresh = false): Promise<OrchestratorCatalogSnapshot> {
+    const query = refresh ? "?refresh=1" : "";
+    return callDaemon<OrchestratorCatalogSnapshot>("GET", `/api/orchestrator/models${query}`, undefined, 30_000);
+  }
+
+  public async compileOrchestratorBlueprint(payload: {
+    orchestrator: OrchestratorAgentSelection;
+    executors: OrchestratorAgentSelection[];
+    strategy?: OrchestratorStrategy;
+    verificationPolicy?: OrchestratorVerificationPolicy;
+    workspaceAccess?: OrchestratorWorkspaceAccess;
+    maxWaves?: number;
+    maxParallel?: number;
+    hasWorkspace?: boolean;
+  }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }> {
+    return callDaemon<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }>(
+      "POST",
+      "/api/orchestrator/blueprint",
+      payload,
+    );
+  }
+
+  public async startOrchestratorRun(
+    sessionKey: string,
+    promptObjective: string,
+    config: Partial<OrchestratorConfigView> & Pick<OrchestratorConfigView, "orchestrator" | "executors">,
+    cmdIdentifier: string,
+  ): Promise<OrchestratorRunView> {
+    const resp = await callDaemon<{ run: OrchestratorRunView }>("POST", "/api/orchestrator/runs", {
+      commandId: cmdIdentifier,
+      sessionId: sessionKey,
+      prompt: promptObjective,
+      config,
+    });
+    return resp.run;
+  }
+
+  public async stopOrchestratorRun(runId: string, writeSynthesis = true): Promise<OrchestratorRunView> {
+    const resp = await callDaemon<{ run: OrchestratorRunView }>("POST", `/api/orchestrator/runs/${uriEncode(runId)}/stop`, {
+      writeSynthesis,
+    });
+    return resp.run;
+  }
+
+  public async listOrchestratorRuns(sessionKey: string): Promise<OrchestratorRunView[]> {
+    const resp = await callDaemon<{ runs: OrchestratorRunView[] }>(
+      "GET",
+      `/api/orchestrator/runs?sessionId=${uriEncode(sessionKey)}`,
+    );
+    return resp.runs;
+  }
+
+  public async getOrchestratorRun(runId: string): Promise<OrchestratorRunView> {
+    const resp = await callDaemon<{ run: OrchestratorRunView }>("GET", `/api/orchestrator/runs/${uriEncode(runId)}`);
+    return resp.run;
+  }
+
   public async exportResearch(researchRunId: string, outFormat: ResearchExportFormat): Promise<ResearchExport> {
     return callDaemon<ResearchExport>("POST", `/api/research/${uriEncode(researchRunId)}/export`, { format: outFormat });
   }
@@ -527,6 +604,11 @@ export class WebAncillaClient implements AncillaClient {
     return callDaemon<T>(verb, "/api/companion" + subRoute, requestPayload);
   }
 
+  public async localRuntime<T>(verb: "GET" | "POST" | "PATCH", subRoute: string, requestPayload?: unknown): Promise<T> {
+    const timeoutMs = subRoute === "/load" || subRoute === "/updates/install" ? 240_000 : REQUEST_TIMEOUT_MS;
+    return callDaemon<T>(verb, "/api/local-runtime" + subRoute, requestPayload, timeoutMs);
+  }
+
   public async browser<T>(verb: "GET" | "POST" | "PATCH" | "DELETE", subRoute: string, requestPayload?: unknown): Promise<T> {
     return callDaemon<T>(verb, `/api/browser${subRoute}`, requestPayload);
   }
@@ -553,6 +635,10 @@ export class WebAncillaClient implements AncillaClient {
     } catch {
       return null;
     }
+  }
+
+  public prepareVoiceSocket(): Promise<void> | void {
+    return this.ensureCookieHandshake();
   }
 
   public async runShellProxy(sessionKey: string, shellCommand: string): Promise<ShellRun> {
@@ -838,15 +924,48 @@ export class WebAncillaClient implements AncillaClient {
     await callDaemon("POST", `/api/sessions/${uriEncode(sessionKey)}/approval-mode`, { mode: chosenMode });
   }
 
-  public async compact(sessionKey: string): Promise<{ noop: boolean; reason: string | null }> {
-    const res = await callDaemon<{ result: { status?: unknown; reason?: unknown } | null }>(
+  public async compact(sessionKey: string): Promise<CompactResult> {
+    const res = await callDaemon<{
+      result: {
+        ok?: unknown;
+        outcome?: unknown;
+        status?: unknown;
+        reason?: unknown;
+        tokensBefore?: unknown;
+        tokensAfter?: unknown;
+      } | null;
+    }>(
       "POST",
       `/api/sessions/${uriEncode(sessionKey)}/compact`,
       {},
     );
-    const noopVal = res.result?.status === "noop";
-    const reasonVal = typeof res.result?.reason === "string" ? res.result.reason : null;
-    return { noop: noopVal, reason: reasonVal };
+    const raw = res.result;
+    const okVal = typeof raw?.ok === "boolean" ? raw.ok : undefined;
+    const rawOutcome = typeof raw?.outcome === "string"
+      ? raw.outcome
+      : typeof raw?.status === "string"
+        ? raw.status
+        : undefined;
+    const outcomeVal: CompactResult["outcome"] =
+      rawOutcome === "compacted" || rawOutcome === "noop" || rawOutcome === "failed"
+        ? rawOutcome
+        : okVal === false
+          ? "failed"
+          : "compacted";
+    const statusVal = typeof raw?.status === "string" ? raw.status : outcomeVal;
+    const noopVal = outcomeVal === "noop";
+    const reasonVal = typeof raw?.reason === "string" ? raw.reason : null;
+    const tokensBefore = typeof raw?.tokensBefore === "number" ? raw.tokensBefore : undefined;
+    const tokensAfter = typeof raw?.tokensAfter === "number" ? raw.tokensAfter : undefined;
+    return {
+      ok: okVal ?? outcomeVal !== "failed",
+      outcome: outcomeVal,
+      status: statusVal,
+      noop: noopVal,
+      reason: reasonVal,
+      ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+      ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+    };
   }
 
   public async runShell(sessionKey: string, commandString: string): Promise<void> {
@@ -879,7 +998,7 @@ export class WebAncillaClient implements AncillaClient {
     await callDaemon("POST", "/api/open", { cwd: workingDirectory, path: fileRelativePath });
   }
 
-  public async setReasoningEffort(sessionKey: string, effortTier: ReasoningEffort): Promise<void> {
+  public async setReasoningEffort(sessionKey: string, effortTier: ReasoningEffort | null): Promise<void> {
     await callDaemon("POST", `/api/sessions/${uriEncode(sessionKey)}/effort`, { reasoningEffort: effortTier });
   }
 
@@ -972,49 +1091,191 @@ export class WebAncillaClient implements AncillaClient {
   }
 
   public subscribe(handlerCallback: EventHandler): () => void {
+    this.syncDaemonEpoch();
     this.subscribers.add(handlerCallback);
+    this.bindLifecycleListeners();
     void this.establishEventStream();
     const unsubscribeFn = () => {
       this.subscribers.delete(handlerCallback);
       if (this.subscribers.size === 0) {
+        this.streamEpoch += 1;
+        this.connectingEpoch = null;
+        this.lifecycleCleanup?.();
+        this.lifecycleCleanup = null;
         this.clearWatchdogTimer();
         this.clearReconnectTimer();
-        this.activeStream?.close();
-        this.activeStream = null;
+        this.teardownStream();
         this.hasReportedLost = false;
       }
     };
     return unsubscribeFn;
   }
 
+  private syncDaemonEpoch(): boolean {
+    if (this.seenDaemonEpoch !== daemonConfigEpoch) {
+      this.seenDaemonEpoch = daemonConfigEpoch;
+      this.authBlocked = false;
+      this.pendingAuth = null;
+      return true;
+    }
+    return false;
+  }
+
+  private teardownStream(): void {
+    this.activeStream?.close();
+    this.activeStream = null;
+  }
+
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleCleanup) return;
+    const cleanups: Array<() => void> = [];
+    const onOnline = () => {
+      this.syncDaemonEpoch();
+      if (this.subscribers.size === 0 || this.authBlocked) return;
+      const openState = typeof EventSource !== "undefined" && typeof EventSource.OPEN === "number" ? EventSource.OPEN : 1;
+      const needsReconnect =
+        this.reconnectHandle !== null ||
+        !this.activeStream ||
+        this.hasReportedLost ||
+        (this.activeStream as { readyState?: number }).readyState !== openState;
+      if (!needsReconnect) return;
+      this.reconnectAttempts = 0;
+      this.clearWatchdogTimer();
+      this.clearReconnectTimer();
+      this.teardownStream();
+      void this.establishEventStream();
+    };
+    const onVisibility = () => {
+      this.syncDaemonEpoch();
+      if (this.subscribers.size === 0 || this.authBlocked) return;
+      if (typeof document !== "undefined" && document.visibilityState && document.visibilityState !== "visible") return;
+      const closedState = typeof EventSource !== "undefined" && typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
+      const streamState = (this.activeStream as { readyState?: number } | null)?.readyState;
+      const needsReconnect =
+        this.reconnectHandle !== null ||
+        !this.activeStream ||
+        streamState === closedState ||
+        this.hasReportedLost;
+      if (!needsReconnect) return;
+      this.reconnectAttempts = 0;
+      this.clearWatchdogTimer();
+      this.clearReconnectTimer();
+      this.teardownStream();
+      void this.establishEventStream();
+    };
+    const onDaemonChange = () => {
+      if (!this.syncDaemonEpoch()) return;
+      this.streamEpoch += 1;
+      this.connectingEpoch = null;
+      this.reconnectAttempts = 0;
+      this.clearWatchdogTimer();
+      this.clearReconnectTimer();
+      this.teardownStream();
+      this.hasReportedLost = false;
+      if (this.subscribers.size > 0 && !this.authBlocked) {
+        void this.establishEventStream();
+      }
+    };
+    daemonChangeListeners.add(onDaemonChange);
+    cleanups.push(() => daemonChangeListeners.delete(onDaemonChange));
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", onOnline);
+      cleanups.push(() => {
+        if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+          window.removeEventListener("online", onOnline);
+        }
+      });
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibility);
+      cleanups.push(() => {
+        if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+          document.removeEventListener("visibilitychange", onVisibility);
+        }
+      });
+    }
+    this.lifecycleCleanup = () => {
+      for (const fn of cleanups) fn();
+    };
+  }
+
+  private stopForUnauthorized(): void {
+    this.authBlocked = true;
+    this.streamEpoch += 1;
+    this.connectingEpoch = null;
+    this.clearWatchdogTimer();
+    this.clearReconnectTimer();
+    this.teardownStream();
+    this.hasReportedLost = true;
+    this.notifySubscribers({ type: "connection", state: "lost", reason: "unauthorized" });
+  }
+
+  private async handleClosedStreamError(epoch: number): Promise<void> {
+    this.clearWatchdogTimer();
+    this.clearReconnectTimer();
+    this.teardownStream();
+    if (epoch !== this.streamEpoch || this.subscribers.size === 0 || this.authBlocked) {
+      return;
+    }
+    try {
+      await callDaemon<EnvironmentStatus>("GET", "/api/env");
+    } catch (err) {
+      if (epoch !== this.streamEpoch || this.subscribers.size === 0) return;
+      if (err instanceof AncillaError && err.status === 401) {
+        this.stopForUnauthorized();
+        return;
+      }
+    }
+    if (epoch !== this.streamEpoch || this.subscribers.size === 0 || this.authBlocked) {
+      return;
+    }
+    this.scheduleFastReconnect();
+  }
+
   private ensureCookieHandshake(): Promise<void> | void {
+    this.syncDaemonEpoch();
     if (!activeDaemon.token) {
       return;
     }
     if (!this.pendingAuth) {
-      this.pendingAuth = callDaemon("POST", "/api/auth", { token: activeDaemon.token, hmacSession: true })
+      const task = callDaemon("POST", "/api/auth", { token: activeDaemon.token, hmacSession: true })
         .then(() => undefined)
         .finally(() => {
-          this.pendingAuth = null;
+          if (this.pendingAuth === task) {
+            this.pendingAuth = null;
+          }
         });
+      this.pendingAuth = task;
     }
     return this.pendingAuth;
   }
 
   private async establishEventStream(): Promise<void> {
-    if (this.activeStream || this.isConnecting) {
+    if (this.syncDaemonEpoch()) {
+      this.connectingEpoch = null;
+    }
+    if (this.activeStream || this.connectingEpoch === this.streamEpoch || this.authBlocked) {
       return;
     }
-    this.isConnecting = true;
+    const epoch = ++this.streamEpoch;
+    this.connectingEpoch = epoch;
     try {
       await this.ensureCookieHandshake();
-    } catch {
-      // Allow connection even if auth handshake fails
+    } catch (err) {
+      if (err instanceof AncillaError && err.status === 401) {
+        if (epoch === this.streamEpoch) {
+          this.stopForUnauthorized();
+        }
+        return;
+      }
+      // Allow connection even if transient auth handshake fails
     } finally {
-      this.isConnecting = false;
+      if (this.connectingEpoch === epoch) {
+        this.connectingEpoch = null;
+      }
     }
 
-    if (this.activeStream || this.subscribers.size === 0) {
+    if (epoch !== this.streamEpoch || this.activeStream || this.subscribers.size === 0 || this.authBlocked) {
       return;
     }
 
@@ -1024,6 +1285,7 @@ export class WebAncillaClient implements AncillaClient {
     });
 
     sseSource.addEventListener("ancilla", (eventMessage) => {
+      if (this.activeStream !== sseSource) return;
       this.pingWatchdog();
       this.reconnectAttempts = 0;
       this.hasReportedLost = false;
@@ -1037,24 +1299,40 @@ export class WebAncillaClient implements AncillaClient {
       } catch {
         return;
       }
+      if (eventPayload.type === "hello") {
+        const nextInstanceId = typeof eventPayload.instanceId === "string" && eventPayload.instanceId.length > 0
+          ? eventPayload.instanceId
+          : null;
+        const instanceChanged =
+          nextInstanceId !== null && this.lastInstanceId !== null && nextInstanceId !== this.lastInstanceId;
+        if (nextInstanceId !== null) {
+          this.lastInstanceId = nextInstanceId;
+        }
+        if (instanceChanged || eventPayload.replayGap === true) {
+          this.lastEventId = null;
+        }
+      }
       this.notifySubscribers(eventPayload);
     });
 
     sseSource.addEventListener("ping", () => {
+      if (this.activeStream !== sseSource) return;
       this.pingWatchdog();
     });
 
     sseSource.addEventListener("open", () => {
+      if (this.activeStream !== sseSource) return;
       this.pingWatchdog();
       this.reconnectAttempts = 0;
       this.hasReportedLost = false;
     });
 
     sseSource.addEventListener("error", () => {
+      if (this.activeStream !== sseSource) return;
       this.broadcastDisconnection();
       const closedState = typeof EventSource !== "undefined" && typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
       if ((sseSource as { readyState?: number }).readyState === closedState) {
-        this.scheduleFastReconnect();
+        void this.handleClosedStreamError(epoch);
       }
     });
 
@@ -1084,14 +1362,13 @@ export class WebAncillaClient implements AncillaClient {
   private scheduleFastReconnect(): void {
     this.clearWatchdogTimer();
     this.clearReconnectTimer();
-    this.activeStream?.close();
-    this.activeStream = null;
-    if (this.subscribers.size === 0) return;
+    this.teardownStream();
+    if (this.subscribers.size === 0 || this.authBlocked) return;
     const delayMs = Math.min(15_000, 500 * 2 ** Math.min(this.reconnectAttempts, 5));
     this.reconnectAttempts += 1;
     this.reconnectHandle = setTimeout(() => {
       this.reconnectHandle = null;
-      if (this.subscribers.size > 0) {
+      if (this.subscribers.size > 0 && !this.authBlocked) {
         void this.establishEventStream();
       }
     }, delayMs);
@@ -1100,10 +1377,9 @@ export class WebAncillaClient implements AncillaClient {
   private reconnectStream(): void {
     this.clearWatchdogTimer();
     this.clearReconnectTimer();
-    this.activeStream?.close();
-    this.activeStream = null;
+    this.teardownStream();
     this.broadcastDisconnection();
-    if (this.subscribers.size > 0) {
+    if (this.subscribers.size > 0 && !this.authBlocked) {
       void this.establishEventStream();
     }
   }

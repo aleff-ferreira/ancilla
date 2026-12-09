@@ -140,6 +140,14 @@ describe("research export: markdown", () => {
     const split = splitReport(parseReport(OLD_REPORT));
     assert.deepEqual(split.sources.map((s) => [s.number, s.title, s.url]), [[1, "Title One", "https://a.example/x"], [2, "https://b.example/y", "https://b.example/y"]]);
   });
+
+  it("validates TRAILING_URL fallback sources and autolinked URLs with safeHttpUrl", () => {
+    const md = `Claim[^1][^2][^3].\n\n[^1]: Bad (https://example.com"onclick="alert(1))\n[^2]: Good (https://example.org/valid)\n[^3]: Malformed (https://[::zzz])\n`;
+    const split = splitReport(parseReport(md));
+    assert.equal(split.sources[0]?.url, null);
+    assert.equal(split.sources[1]?.url, "https://example.org/valid");
+    assert.deepEqual([split.sources[2]?.title, split.sources[2]?.url], ["Malformed", null]);
+  });
 });
 
 // ---------------------------------------------------------------- html
@@ -404,5 +412,62 @@ describe("research export routes", () => {
     const stopped = await send(base, `/api/research/${runId}/export/report.pdf`, { format: "pdf" });
     assert.notEqual(stopped.status, 200, "POST on the download URL is not an export");
     await send(base, `/api/research/${runId}/stop`, { writeReport: false });
+  });
+});
+
+describe("research export URL XSS hardening", () => {
+  it("strips javascript:, data:, and file: links across Markdown parseReport, HTML, DOCX, and PDF exports", async () => {
+    const evilReport = [
+      "# Unsafe Links",
+      "",
+      "Click [xss](javascript:alert(1)) or [data](data:text/html,<script>1</script>) or [ok](https://example.org/safe)[^1].",
+      "",
+      "## Sources",
+      "",
+      "[^1]: [EvilSource](javascript:alert(2))",
+      "[^2]: [GoodSource](https://example.org/good)",
+    ].join("\n");
+
+    const parsed = parseReport(evilReport);
+    const split = splitReport(parsed);
+    assert.equal(split.sources[0]?.url, null);
+    assert.equal(split.sources[1]?.url, "https://example.org/good");
+
+    const html = renderHtml(parsed, { question: "XSS test", endedAt: null });
+    assert.equal(html.includes("javascript:"), false);
+    assert.equal(html.includes("data:text/html"), false);
+    assert.match(html, /<a href="https:\/\/example\.org\/safe">ok<\/a>/);
+    assert.match(html, /<a href="https:\/\/example\.org\/good"[^>]*rel="noopener"/);
+
+    const docx = await renderDocx(parsed, { question: "XSS test", endedAt: null });
+    const docxFiles = unzip(docx);
+    const rels = docxFiles.get("word/_rels/document.xml.rels")?.toString("utf8") ?? "";
+    assert.equal(rels.includes("javascript:"), false);
+    assert.equal(rels.includes("data:text/html"), false);
+    assert.match(rels, /Target="https:\/\/example\.org\/safe"/);
+    assert.match(rels, /Target="https:\/\/example\.org\/good"/);
+
+    const pdf = (await renderPdf(parsed, { question: "XSS test", endedAt: null })).toString("latin1");
+    assert.equal(pdf.includes("javascript:"), false);
+    assert.equal(pdf.includes("data:text/html"), false);
+    assert.ok(pdf.includes("/URI (https://example.org/safe)"));
+    assert.ok(pdf.includes("/URI (https://example.org/good)"));
+  });
+
+  it("blocks javascript:/data: URLs via Markdown linkReference definitions in HTML export while preserving safe references", () => {
+    const refReport = [
+      "# Reference Links",
+      "",
+      "Bad [click][r1] and [data][r2], safe [ok-ref][r3], missing [plain][r4], image ![alt][r1].",
+      "",
+      "[r1]: javascript:alert(2)",
+      "[r2]: data:text/html,<script>alert(3)</script>",
+      "[r3]: https://example.org/ref \"Ref Title\"",
+    ].join("\n");
+
+    const html = renderHtml(parseReport(refReport), { question: "Ref XSS", endedAt: null });
+    assert.equal(html.includes("javascript:"), false);
+    assert.equal(html.includes("data:text/html"), false);
+    assert.match(html, /Bad click and data, safe <a href="https:\/\/example\.org\/ref" title="Ref Title">ok-ref<\/a>, missing \[plain\]\[r4\], image alt\./);
   });
 });

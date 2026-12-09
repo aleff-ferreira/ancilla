@@ -17,6 +17,8 @@ export interface SleepComputePolicy {
   idleDelayMs: number;
   /** Minimum interval between full automatic consolidation sweeps. */
   consolidateIntervalMs: number;
+  /** Minimum interval between background stage passes when idle with no queued work. */
+  stageIntervalMs: number;
 }
 
 export const DEFAULT_SLEEP_POLICY: SleepComputePolicy = {
@@ -25,7 +27,10 @@ export const DEFAULT_SLEEP_POLICY: SleepComputePolicy = {
   maxDailyOutputTokens: 8_000,
   idleDelayMs: 5_000,
   consolidateIntervalMs: 6 * 3_600_000,
+  stageIntervalMs: 5 * 60_000,
 };
+
+export type SleepQueueHandler = (item: QueuedConsolidationItem, ctx: SleepStageContext) => Promise<void> | void;
 
 export type ConsolidationTaskKind = "consolidate" | "ingest" | "scene" | "user_model" | "skill";
 
@@ -110,9 +115,11 @@ export function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> 
 export class SleepWorker {
   private policy: SleepComputePolicy;
   private readonly stages: SleepStage[] = [];
+  private readonly queueHandlers = new Map<ConsolidationTaskKind, SleepQueueHandler>();
   private activeController: AbortController | null = null;
   private inFlight: Promise<SleepPassReport> | null = null;
   private lastUserActivityAt = 0;
+  private lastStagePassAt = 0;
   private closed = false;
   preemptions = 0;
 
@@ -156,6 +163,9 @@ export class SleepWorker {
       ...(typeof patch.consolidateIntervalMs === "number" && patch.consolidateIntervalMs >= 1000
         ? { consolidateIntervalMs: Math.floor(patch.consolidateIntervalMs) }
         : {}),
+      ...(typeof patch.stageIntervalMs === "number" && patch.stageIntervalMs >= 1000
+        ? { stageIntervalMs: Math.floor(patch.stageIntervalMs) }
+        : {}),
     };
     return this.getPolicy();
   }
@@ -164,6 +174,10 @@ export class SleepWorker {
     const idx = this.stages.findIndex((s) => s.name === stage.name);
     if (idx >= 0) this.stages[idx] = stage;
     else this.stages.push(stage);
+  }
+
+  registerQueueHandler(kind: ConsolidationTaskKind, handler: SleepQueueHandler): void {
+    this.queueHandlers.set(kind, handler);
   }
 
   /** Immediately aborts any in-flight sleep pass (`< 1 ms` signal dispatch) and resets the user-idle timer. */
@@ -242,10 +256,12 @@ export class SleepWorker {
     if (!raw) return { day, inputTokens: 0, outputTokens: 0 };
     try {
       const parsed = JSON.parse(raw) as { in?: number; out?: number };
+      const inRaw = Number(parsed.in ?? 0);
+      const outRaw = Number(parsed.out ?? 0);
       return {
         day,
-        inputTokens: Math.max(0, Number(parsed.in ?? 0)),
-        outputTokens: Math.max(0, Number(parsed.out ?? 0)),
+        inputTokens: Number.isFinite(inRaw) ? Math.max(0, Math.floor(inRaw)) : 0,
+        outputTokens: Number.isFinite(outRaw) ? Math.max(0, Math.floor(outRaw)) : 0,
       };
     } catch {
       return { day, inputTokens: 0, outputTokens: 0 };
@@ -253,8 +269,11 @@ export class SleepWorker {
   }
 
   private spendDailyTokens(inputTokens: number, outputTokens: number, now = this.now()): boolean {
-    const inTok = Math.max(0, Math.floor(inputTokens));
-    const outTok = Math.max(0, Math.floor(outputTokens));
+    if (!Number.isFinite(inputTokens) || !Number.isFinite(outputTokens) || inputTokens < 0 || outputTokens < 0) {
+      return false;
+    }
+    const inTok = Math.floor(inputTokens);
+    const outTok = Math.floor(outputTokens);
     const cur = this.dailyUsage(now);
     if (
       cur.inputTokens + inTok > this.policy.maxDailyInputTokens ||
@@ -286,10 +305,16 @@ export class SleepWorker {
     }
     if (!enabled) return null;
 
-    const lastConsolidated = Number(this.store.getMeta("consolidated_at") ?? 0);
+    const lastConsolidatedRaw = Number(this.store.getMeta("consolidated_at") ?? 0);
+    const lastConsolidated = Number.isFinite(lastConsolidatedRaw) ? lastConsolidatedRaw : 0;
     const hasQueuedWork = this.dueQueue(1).length > 0;
     const needsConsolidate = now - lastConsolidated >= this.policy.consolidateIntervalMs;
-    if (!hasQueuedWork && !needsConsolidate && this.stages.length === 0) {
+    const stagesDue =
+      this.stages.length > 0 &&
+      (this.lastStagePassAt === 0 ||
+        this.lastUserActivityAt > this.lastStagePassAt ||
+        now - this.lastStagePassAt >= this.policy.stageIntervalMs);
+    if (!hasQueuedWork && !needsConsolidate && !stagesDue) {
       return null;
     }
     return this.runPass({ force: false });
@@ -302,6 +327,7 @@ export class SleepWorker {
     this.activeController = controller;
     const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
 
+    let runPromise!: Promise<SleepPassReport>;
     const execute = async (): Promise<SleepPassReport> => {
       let merged = 0;
       let expired = 0;
@@ -315,7 +341,21 @@ export class SleepWorker {
         }
       };
 
+      const makeStageCtx = (): SleepStageContext => {
+        const usage = this.dailyUsage(this.now());
+        return {
+          store: this.store,
+          signal,
+          now: this.now(),
+          remainingInputTokens: Math.max(0, this.policy.maxDailyInputTokens - usage.inputTokens),
+          remainingOutputTokens: Math.max(0, this.policy.maxDailyOutputTokens - usage.outputTokens),
+          spendTokens: (inTok, outTok) => this.spendDailyTokens(inTok, outTok, this.now()),
+          checkPreempted,
+        };
+      };
+
       try {
+        await Promise.resolve();
         checkPreempted();
         const profile = this.store.getProfile();
         if (!profile.enabled) {
@@ -323,8 +363,10 @@ export class SleepWorker {
         }
 
         const now = this.now();
-        const lastConsolidated = Number(this.store.getMeta("consolidated_at") ?? 0);
-        if (options.force || now - lastConsolidated >= this.policy.consolidateIntervalMs) {
+        const lastConsolidatedRaw = Number(this.store.getMeta("consolidated_at") ?? 0);
+        const lastConsolidated = Number.isFinite(lastConsolidatedRaw) ? lastConsolidatedRaw : 0;
+        const needsConsolidate = options.force || now - lastConsolidated >= this.policy.consolidateIntervalMs;
+        if (needsConsolidate) {
           checkPreempted();
           const tidied = this.store.consolidate(now);
           merged = tidied.merged;
@@ -334,24 +376,24 @@ export class SleepWorker {
           if (merged + expired + rolledUp > 0) changedMemory = true;
         }
 
-        for (const stage of this.stages) {
-          checkPreempted();
-          // Yield to the event loop between stages so arriving HTTP/WebSocket turns preempt immediately.
-          await raceAbort(new Promise<void>((resolve) => setImmediate(resolve)), signal);
-          checkPreempted();
-          const usage = this.dailyUsage(this.now());
-          const stageCtx: SleepStageContext = {
-            store: this.store,
-            signal,
-            now: this.now(),
-            remainingInputTokens: Math.max(0, this.policy.maxDailyInputTokens - usage.inputTokens),
-            remainingOutputTokens: Math.max(0, this.policy.maxDailyOutputTokens - usage.outputTokens),
-            spendTokens: (inTok, outTok) => this.spendDailyTokens(inTok, outTok, this.now()),
-            checkPreempted,
-          };
-          const out = await raceAbort(Promise.resolve(stage.run(stageCtx)), signal);
-          stagesRun.push(stage.name);
-          if (out && out.changedMemory) changedMemory = true;
+        const stagesDue =
+          options.force ||
+          needsConsolidate ||
+          this.lastStagePassAt === 0 ||
+          this.lastUserActivityAt > this.lastStagePassAt ||
+          now - this.lastStagePassAt >= this.policy.stageIntervalMs;
+
+        if (stagesDue && this.stages.length > 0) {
+          for (const stage of this.stages) {
+            checkPreempted();
+            // Yield to the event loop between stages so arriving HTTP/WebSocket turns preempt immediately.
+            await raceAbort(new Promise<void>((resolve) => setImmediate(resolve)), signal);
+            checkPreempted();
+            const out = await raceAbort(Promise.resolve(stage.run(makeStageCtx())), signal);
+            stagesRun.push(stage.name);
+            if (out && out.changedMemory) changedMemory = true;
+          }
+          this.lastStagePassAt = this.now();
         }
 
         for (const item of this.dueQueue(8)) {
@@ -362,8 +404,23 @@ export class SleepWorker {
             expired += tidied.expired;
             rolledUp += tidied.rolledUp;
             if (tidied.merged + tidied.expired + tidied.rolledUp > 0) changedMemory = true;
+            this.completeQueueItem(item.id, "done");
+            continue;
           }
-          this.completeQueueItem(item.id, "done");
+          const handler = this.queueHandlers.get(item.kind);
+          if (!handler) {
+            this.opts.log?.(`assistant: no sleep queue handler registered for '${item.kind}'`);
+            this.completeQueueItem(item.id, "failed");
+            continue;
+          }
+          try {
+            await raceAbort(Promise.resolve(handler(item, makeStageCtx())), signal);
+            this.completeQueueItem(item.id, "done");
+          } catch (err) {
+            if (err instanceof SleepPreemptedError || signal.aborted) throw err;
+            this.opts.log?.(`assistant: sleep queue '${item.kind}' failed: ${err instanceof Error ? err.message : String(err)}`);
+            this.completeQueueItem(item.id, "failed");
+          }
         }
 
         if (changedMemory) {
@@ -404,11 +461,14 @@ export class SleepWorker {
         if (this.activeController === controller) {
           this.activeController = null;
         }
-        this.inFlight = null;
+        if (this.inFlight === runPromise) {
+          this.inFlight = null;
+        }
       }
     };
 
-    this.inFlight = execute();
-    return this.inFlight;
+    runPromise = execute();
+    this.inFlight = runPromise;
+    return runPromise;
   }
 }

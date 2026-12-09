@@ -5,8 +5,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as pathEngine from "node:path";
 import * as streamPromises from "node:stream/promises";
 import { SANDBOX_CSP } from "./attachments.js";
-const { lstat, open, readdir, realpath, rename, stat, unlink, writeFile } = filePromises;
-const { basename, extname, join, relative, resolve, sep } = pathEngine;
+const { lstat, open, readdir, readlink, realpath, rename, stat, unlink, writeFile } = filePromises;
+const { basename, dirname, extname, join, relative, resolve, sep } = pathEngine;
 const { pipeline } = streamPromises;
 /** Error produced during file system operations with HTTP status and discriminator kind. */
 export class FileError extends Error {
@@ -119,18 +119,108 @@ export async function resolveInRoot(
   const canonicalRoot = await realpath(projectRoot).catch(() => {
     throw new FileError(404, `This project's folder is not there anymore.`);
   });
-  const targetAbsolute = resolve(canonicalRoot, ...segments.filter(Boolean));
+  const rootBoundaryPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : `${canonicalRoot}${sep}`;
+  const isInsideRoot = (candidate: string): boolean =>
+    candidate === canonicalRoot || candidate.startsWith(rootBoundaryPrefix);
+  const cleanSegments = segments.filter(Boolean);
+  const targetAbsolute = resolve(canonicalRoot, ...cleanSegments);
   let canonicalTarget: string;
   try {
     canonicalTarget = await realpath(targetAbsolute);
   } catch {
     if (resolutionOptions.mustExist === false) {
-      return { abs: targetAbsolute, rel: formatRelativePath(canonicalRoot, targetAbsolute) };
+      const MAX_SYMLINK_HOPS = 40;
+      const outsideErr = (): FileError => new FileError(403, `That file is outside this project.`);
+      let cursor = canonicalRoot;
+      const remainingSegments = [...cleanSegments];
+      let hops = 0;
+
+      while (remainingSegments.length > 0) {
+        const segment = remainingSegments.shift()!;
+        if (segment === "" || segment === ".") {
+          continue;
+        }
+        if (segment === "..") {
+          if (cursor === canonicalRoot) {
+            throw outsideErr();
+          }
+          cursor = dirname(cursor);
+          continue;
+        }
+        const next = join(cursor, segment);
+        const segStat = await lstat(next).catch(() => null);
+        if (!segStat) {
+          cursor = next;
+          continue;
+        }
+        if (segStat.isSymbolicLink()) {
+          hops += 1;
+          if (hops > MAX_SYMLINK_HOPS) {
+            throw new FileError(403, `Too many levels of symbolic links.`);
+          }
+          const rawTarget = await readlink(next).catch(() => null);
+          if (!rawTarget) {
+            throw outsideErr();
+          }
+          if (pathEngine.isAbsolute(rawTarget)) {
+            const parsedRoot = pathEngine.parse(rawTarget).root;
+            const absParts = rawTarget
+              .slice(parsedRoot.length)
+              .split(/[/\\]+/)
+              .filter((part) => part.length > 0 && part !== ".");
+            let probe = parsedRoot;
+            let enteredRoot = isInsideRoot(probe);
+            while (absParts.length > 0 && !enteredRoot) {
+              const part = absParts.shift()!;
+              if (part === "..") {
+                probe = dirname(probe);
+                enteredRoot = isInsideRoot(probe);
+                continue;
+              }
+              const candidate = join(probe, part);
+              const partStat = await lstat(candidate).catch(() => null);
+              if (!partStat) {
+                throw outsideErr();
+              }
+              if (partStat.isSymbolicLink()) {
+                hops += 1;
+                if (hops > MAX_SYMLINK_HOPS) {
+                  throw new FileError(403, `Too many levels of symbolic links.`);
+                }
+                const realPart = await realpath(candidate).catch(() => null);
+                if (!realPart) {
+                  throw outsideErr();
+                }
+                probe = realPart;
+              } else {
+                probe = candidate;
+              }
+              enteredRoot = isInsideRoot(probe);
+            }
+            if (!enteredRoot) {
+              throw outsideErr();
+            }
+            cursor = probe;
+            if (absParts.length > 0) {
+              remainingSegments.unshift(...absParts);
+            }
+          } else {
+            const relParts = rawTarget.split(/[/\\]+/).filter((part) => part.length > 0 && part !== ".");
+            remainingSegments.unshift(...relParts);
+          }
+          continue;
+        }
+        cursor = next;
+      }
+
+      if (!isInsideRoot(cursor)) {
+        throw outsideErr();
+      }
+      return { abs: cursor, rel: formatRelativePath(canonicalRoot, cursor) };
     }
     throw new FileError(404, `That file does not exist.`);
   }
-  const rootBoundaryPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : `${canonicalRoot}${sep}`;
-  if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(rootBoundaryPrefix)) {
+  if (!isInsideRoot(canonicalTarget)) {
     throw new FileError(403, `That file is outside this project.`);
   }
   return { abs: canonicalTarget, rel: formatRelativePath(canonicalRoot, canonicalTarget) };
@@ -142,6 +232,10 @@ export async function listFolder(
   userRequestedPath: string,
 ): Promise<FileListing> {
   const { abs: folderAbs, rel: folderRel } = await resolveInRoot(projectRoot, userRequestedPath || ".", displayRoot);
+  const canonicalRoot = await realpath(projectRoot).catch(() => {
+    throw new FileError(404, `This project's folder is not there anymore.`);
+  });
+  const rootBoundaryPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : `${canonicalRoot}${sep}`;
   const directoryStat = await stat(folderAbs);
   if (!directoryStat.isDirectory()) {
     throw new FileError(400, `That is a file, not a folder.`);
@@ -151,6 +245,16 @@ export async function listFolder(
   const boundedNames = childNames.slice(0, MAX_ENTRIES);
   for (const childName of boundedNames) {
     const childPath = join(folderAbs, childName);
+    const linkStat = await lstat(childPath).catch(() => null);
+    if (!linkStat) {
+      continue;
+    }
+    if (linkStat.isSymbolicLink()) {
+      const realChild = await realpath(childPath).catch(() => null);
+      if (!realChild || (realChild !== canonicalRoot && !realChild.startsWith(rootBoundaryPrefix))) {
+        continue;
+      }
+    }
     const itemStat = await stat(childPath).catch(() => null);
     if (!itemStat) {
       continue;
@@ -330,13 +434,45 @@ export async function serveProjectFile(
     if (detectedKind !== "pdf") {
       responseHeaders["content-security-policy"] = SANDBOX_CSP;
     }
-    const rangeHeaderValue = String(incomingReq.headers["range"] ?? "");
-    const parsedRange = /^bytes=(\d*)-(\d*)$/.exec(rangeHeaderValue);
-    if (parsedRange && targetStat.size > 0 && (parsedRange[1] || parsedRange[2])) {
-      let rangeStart = parsedRange[1] ? Number(parsedRange[1]) : Math.max(0, targetStat.size - Number(parsedRange[2]));
-      let rangeEnd = parsedRange[1] && parsedRange[2] ? Number(parsedRange[2]) : targetStat.size - 1;
-      rangeEnd = Math.min(rangeEnd, targetStat.size - 1);
-      rangeStart = Math.min(rangeStart, rangeEnd);
+    const rangeHeaderValue = String(incomingReq.headers["range"] ?? "").trim();
+    const parsedRange = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeaderValue);
+    if (parsedRange && (parsedRange[1] || parsedRange[2])) {
+      const sendRangeNotSatisfiable = (): void => {
+        serverResponse.writeHead(416, {
+          ...responseHeaders,
+          "content-range": `bytes */${targetStat.size}`,
+          "content-length": "0",
+        });
+        serverResponse.end();
+      };
+      if (targetStat.size <= 0) {
+        sendRangeNotSatisfiable();
+        return;
+      }
+      let rangeStart: number;
+      let rangeEnd: number;
+      if (!parsedRange[1]) {
+        const suffixLength = Number(parsedRange[2]);
+        if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+          sendRangeNotSatisfiable();
+          return;
+        }
+        rangeStart = Math.max(0, targetStat.size - suffixLength);
+        rangeEnd = targetStat.size - 1;
+      } else {
+        rangeStart = Number(parsedRange[1]);
+        rangeEnd = parsedRange[2] ? Math.min(Number(parsedRange[2]), targetStat.size - 1) : targetStat.size - 1;
+        if (
+          !Number.isFinite(rangeStart) ||
+          !Number.isFinite(rangeEnd) ||
+          rangeStart < 0 ||
+          rangeStart >= targetStat.size ||
+          rangeStart > rangeEnd
+        ) {
+          sendRangeNotSatisfiable();
+          return;
+        }
+      }
       serverResponse.writeHead(206, {
         ...responseHeaders,
         "content-range": `bytes ${rangeStart}-${rangeEnd}/${targetStat.size}`,
