@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.39.2:** Scales workspace image batches, file reads, output budgets, and context limits up to each model's full specification (`256K`–`1M` tokens, up to `32`–`48` images per call), adds paginated `read_image` directory traversal and `list_folder` browsing, and makes YOLO mode continue autonomously past trailing disclaimers and batch confirmation pauses. [Release notes](docs/CHANGELOG.md#0392).
+> **New in 0.40.0:** Introduces a built-in native local inference runtime (`llama-server` & Transformers with multi-GPU slot pinning and KV-cache checkpoints), synergy-aware **Multi-Model Orchestrator Mode** across frontier, local, and visual models, and an upgraded agent harness featuring token-certainty self-verification, exact `/count_tokens` calibration, SSRF-hardened `web_fetch`, `grep_content`, batched `edit_file` diffs, and full cyber-emerald UI polish alongside `0.39.1`–`0.39.2` workspace image inspection and YOLO continuation. [Release notes](docs/CHANGELOG.md#0400).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

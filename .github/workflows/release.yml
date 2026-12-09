@@ -35,8 +35,10 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.39.2**
-    Scales workspace image batches, file reads, output budgets, and context windows up to each model's full specification (`256K`–`1M` tokens, up to `32`–`48` images per call), adds paginated `read_image` directory inspection and `list_folder` browsing across large folders, and enables autonomous YOLO completion past trailing disclaimers and batch confirmation pauses.
+    **New in 0.40.0**
+    - **Built-in Native Local Runtime (`llama-server` & Transformers):** Run local GGUF and HuggingFace models directly from Ancilla with zero-duplication cache discovery, multi-GPU VRAM layout & slot allocation, native KV-cache save/restore for forked threads, channel-pinned binary management with custom overrides, and cooperative GPU handoff with external visual workers—while remaining fully compatible with external inference servers.
+    - **Multi-Model Orchestrator Mode:** Compose customized multi-model teams (pairing any frontier or local orchestrator with specialized code, reasoning, domain, and visual executors) featuring model-aware synergy synthesis, wave-based planning and execution, artifact chaining, logprob certainty telemetry, verification policies, and the interactive Orchestrator Studio modal and bar.
+    - **Hardened Agent Harness, Provider Parity & Cyber-Emerald UI:** Adds SSRF/DNS-rebinding-protected `web_fetch` with HTML-to-Markdown extraction, `grep_content`, 1-based line-numbered `read_file`, batched `edit_file` with unified diffs, exact `/count_tokens` + EWMA calibration, KV-cache-preserving observation pruning, mathematical token-entropy self-verification gating, PGID-isolated shell timeouts, CaMeL taint controls, and full `0.39.1`–`0.39.2` workspace image inspection and YOLO auto-continuation.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

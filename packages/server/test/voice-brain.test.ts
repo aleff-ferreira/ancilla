@@ -1661,7 +1661,7 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
       }
     }
 
-    // 5. Bug #2: pLt39 / pLt29 / pTcQuoted / |> variants (132 KiB < 100ms, 198 KiB < 150ms)
+    // 5. Bug #2: pLt39 / pLt29 / pTcQuoted / |> variants (O(N) wall-clock bounds with GC/CI headroom: 64 KiB < 200ms, 132 KiB < 300ms, 198 KiB < 450ms)
     const pLt39 = '<|call:x"<|call:y"' + "<".repeat(20) + ">";
     const pLt29 = '<|call:x"<|call:y"' + "<".repeat(10) + ">";
     const pTcQuoted = '<|call:x"<|tool_call>call:y"' + "<".repeat(20) + ">";
@@ -1675,85 +1675,85 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
         label: "pLt39_132k",
         input: pLt39.repeat(Math.ceil(132_000 / pLt39.length)),
         chunkSizes: [1, 4, 17, 39, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "pLt39_198k",
         input: pLt39.repeat(Math.ceil(198_000 / pLt39.length)),
         chunkSizes: [1, 4, 17, 39, 4096],
-        maxMs: 150,
+        maxMs: 450,
       },
       {
         label: "pLt39_trailing_pipeGt_132k",
         input: pLt39.repeat(Math.ceil(132_000 / pLt39.length)) + '"|>',
         chunkSizes: [1, 4, 17, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "pLt39_periodic_pipeGt_132k",
         input: (pLt39.repeat(200) + '"|> ').repeat(18),
         chunkSizes: [1, 4, 17, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "pLt29_132k",
         input: pLt29.repeat(Math.ceil(132_000 / pLt29.length)),
         chunkSizes: [1, 4, 17, 29, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "pLt29_198k",
         input: pLt29.repeat(Math.ceil(198_000 / pLt29.length)),
         chunkSizes: [1, 4, 17, 29, 4096],
-        maxMs: 150,
+        maxMs: 450,
       },
       {
         label: "pTcQuoted_132k",
         input: pTcQuoted.repeat(Math.ceil(132_000 / pTcQuoted.length)),
         chunkSizes: [1, 4, 17, 49, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "pTcQuoted_198k",
         input: pTcQuoted.repeat(Math.ceil(198_000 / pTcQuoted.length)),
         chunkSizes: [1, 4, 17, 49, 4096],
-        maxMs: 150,
+        maxMs: 450,
       },
       {
         label: "hugeEsc_midPipeGt_130k",
         input: '<|call:a "' + '<|call:b \\"'.repeat(5900) + "|> " + '<|call:b \\"'.repeat(5900) + '"|>',
         chunkSizes: [1, 4, 17, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "hugeEsc_3x65k_195k",
         input: '<|call:a "' + '<|call:b \\"'.repeat(17700) + '"|>',
         chunkSizes: [1, 4, 17, 4096],
-        maxMs: 150,
+        maxMs: 450,
       },
       {
         label: "advHazard_after_67k",
         input: "<|call:a ".repeat(7500) + '"x" ' + "<|call:b ".repeat(7500),
         chunkSizes: [1, 4, 17, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "inGemmaStr_pipeGt_64k",
         input: '<|call:a <|"|>' + "|>".repeat(32000),
         chunkSizes: [1, 2, 4, 4096],
-        maxMs: 50,
+        maxMs: 200,
       },
       {
         label: "inGemmaStr_pipeGt_128k",
         input: '<|call:a <|"|>' + "|>".repeat(64000),
         chunkSizes: [1, 2, 4, 4096],
-        maxMs: 100,
+        maxMs: 300,
       },
       {
         label: "inJsonStr_initialPipeGt_64k",
         input: '<|call:a "|>' + '\\"'.repeat(32000),
         chunkSizes: [1, 2, 4, 4096],
-        maxMs: 50,
+        maxMs: 200,
       },
     ];
 

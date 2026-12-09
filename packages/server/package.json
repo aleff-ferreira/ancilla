@@ -1,7 +1,7 @@
 {
   "name": "@ancilla/server",
   "license": "AGPL-3.0-only",
-  "version": "0.39.2",
+  "version": "0.40.0",
   "description": "Ancilla local server: REST + SSE bridge between the shared UI and Muse MSP hosts",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "test": "npm run build && node --input-type=commonjs -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('dist/test').filter(f=>f.endsWith('.test.js')&&f!=='voice-brain.test.js').map(f=>'dist/test/'+f);const res=cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'});process.exit(res.status??1)\" && node --test dist/test/voice-brain.test.js",
     "clean": "rimraf dist"
   },
   "dependencies": {

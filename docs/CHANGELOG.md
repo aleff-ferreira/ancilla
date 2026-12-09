@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.40.0
+
+### New
+
+- **Built-in Native Local Inference Runtime (`packages/server/src/runtime/`).** Ancilla now manages local GGUF and HuggingFace Transformers models directly without requiring an external proxy layer: zero-duplication model discovery across `~/.cache/huggingface/hub/` and local model directories, multi-GPU split and parallel KV-slot allocation, native `/props`, `/slots`, and `/slots/{id}?action=save|restore|erase` KV-cache checkpointing across forked sessions, `/v1/chat/count_tokens` / `/v1/tokenize` exact prompt counting, pinned runtime channels with custom binary overrides, and cooperative idle VRAM unloading (`unloadIdleForExternalVram`) before visual generation or editing workloads (`ancilla-media`).
+- **Multi-Model Orchestrator Mode (`packages/daemon/src/orchestrator/`, `packages/server/src/orchestrator/`, `packages/ui/src/components/orchestrator/`).** Select any orchestrator model and pair it with specialized frontier, local, or visual executor models into customized synergy topologies. Includes capability-profile synthesis (`profile.ts`), structured wave-based planning and artifact chaining (`engine.ts`, `parse.ts`, `prompts.ts`), live server execution with per-wave/per-executor reasoning, token-certainty telemetry, one-shot local thinking budget recovery, verification policies, pure visual upscaler wave guards, and interactive **Orchestrator Studio** composer controls and timeline telemetry.
+- **Hardened Agent Harness, Security & Coding Tools (`localHarness.ts`, `apiAgentHost.ts`, `capabilityGuard.ts`).**
+  - Added workspace `grep_content`, 1-based line-numbered `read_file`, batched atomic `edits[]` in `edit_file` returning compact unified diffs, and CaMeL capability/taint guards with `sanitizeQuarantinedOutput`.
+  - Hardened `web_fetch` against SSRF and DNS rebinding across redirect hops (`validatePublicFetchUrl`, IPv4/IPv6/mapped-IPv4 filtering) with HTML-to-Markdown extraction, and added process-group (`detached`) timeout escalation and `ANCILLA_*` environment scrubbing in `shell`.
+  - Added EWMA token-scale calibration against exact `/count_tokens`, `pruneTargetTokens` low-water KV-cache-preserving observation masking (`pruneStaleToolResults`), unread `[assistant, ...tool]` group protection in `findSafeCompactionSplit`, deterministic token-bounded `preparePrefixForSummarizer`, and mathematical Shannon-entropy / top-1-vs-top-2 margin certainty gating (`computeTokenCertainty`, `evaluateCertaintyGate`) with single-pass self-verification on local endpoints.
+- **Cross-Provider Driver Hardening, Cyber-Emerald UI & E2E Harness Matrix.** Upgraded frontier CLI and ACP driver parity, canonical runtime event handling, working memory packet projection, cyber-emerald UI visual refinements (inline unified diff inspection, Settings local runtime & provider polish), and added the standalone tiered E2E verification harness (`scripts/e2e/`).
+
+### Fixed
+
+- **Muse control sessions and local thinking headroom in orchestrated and coding workflows.** Routed control/orchestration Muse sessions onto isolated voice posture (`hostPosture = "voice"` with clean reminders), increased local thinking output headroom (`10,240` tokens on `>=32K` windows with default `medium` reasoning effort and one-shot `enable_thinking: false` recovery), prevented phantom auto-compaction `noop` timeline entries when prefixes are below `120` tokens, fixed backpressure/abort/413 socket hygiene in the mesh proxy while preserving `96 MiB` payload limits (`mesh.ts`), and preserved all `0.39.1`–`0.39.2` workspace `read_image` and YOLO auto-continuation capabilities cleanly.
+
 ## 0.39.2
 
 ### New
