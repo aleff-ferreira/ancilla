@@ -118,7 +118,7 @@ async function startMeshProxyServer({ upstreamOrigin, backendApiKeys = { unsloth
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
     const handled = await handleMeshRequest(req, res, pathname, {
-      version: "0.40.0",
+      version: "0.41.0",
       backendConfig: () => ({ backendApiKeys }),
       probe,
       cache,

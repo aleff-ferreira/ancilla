@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.41.0
+
+### New
+
+- **Full-spectrum app control (`control_app`) and `ComputerTools`**: Added `packages/server/src/voice/computer-tools.ts` (zero native `.node` addons) and expanded `EXTENDED_CONTROL_ACTIONS` in `packages/server/src/voice/live-controls.ts` with `ancilla`, `fs`, `terminal`, and `computer` sub-gateways covering projects, threads, providers, local runtime management, orchestrator runs, tasks (`create_task`, `extend_task`, `pause_task`, `resume_task`, `retry_task`, `confirm_task`), memory, settings, navigation, interactive POSIX PTY sessions, filesystem operations, and clipboard/browser/desktop automation.
+- **Emergent Convergence Orchestrator strategy**: Added `"emergent-convergence"` in `packages/daemon/src/orchestrator/types.ts` and `engine.ts`, adding `"iterative-reflexion-loop"`, `"dialectical-debate"`, `"certainty-weighted-arbitration"`, `"epistemic-decomposition"`, and `"recursive-refinement"` synergies alongside `OrchestratorHypothesis`, `OrchestratorMissionItem`, `verifying`/`refining`/`debating` phases, and `OrchestratorConvergenceMetrics` (using Page's Diversity Prediction Theorem `diversityScore`, `verificationCoverage`, `agreementScore`, `certaintyScore`, `marginalGain`, and `missionCoverage`).
+- **Spelled-letter normalization and fuzzy project resolution**: Wired `collapseSpelledLetters` and `resolveByFuzzyName` into `ComputerTools` and assistant voice navigation so voice transcripts with spelled-out names or partial matches resolve target projects reliably.
+
+### Fixed
+
+- **Local GPU slot serialization in Orchestrator**: Added `maxGroupParallel` and `serializationReason` on `GpuScheduleGroup` to prevent slot and vision prefill stalls when multiple local executors share a single-slot model.
+- **Voice, host, and mesh stability**: Integrated `ComputerTools` into `AssistantVoiceHostDeps`, added `MeshCache` catalog/info caching in `packages/server/src/companion/mesh.ts`, bounded single and batch workspace image reads in `packages/server/src/providers/apiAgentHost.ts`, and tightened orchestrator executor approval rules in `decideExecutorApproval`.
+
 ## 0.40.0
 
 ### New
