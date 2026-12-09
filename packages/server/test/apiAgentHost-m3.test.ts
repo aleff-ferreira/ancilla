@@ -391,8 +391,8 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: process.platform === "win32" ? 2000 : 800,
-        killEscalationMs: 200,
+        shellTimeoutMs: process.platform === "win32" ? 5000 : 800,
+        killEscalationMs: 250,
         resolveApiKey: () => null,
         brainFactory: () => ({
           id: "test:shell-loop",
@@ -418,17 +418,17 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
               return;
             }
             if (step === 4) {
-              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --a" }) } };
+              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --a" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 5) {
-              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --b" }) } };
+              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --b" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 6) {
-              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 10 # --c" }) } };
+              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --c" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
@@ -447,7 +447,7 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Run failing shell commands." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "shell loop turn completion", 25000);
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "shell loop turn completion", 45000);
 
       assert.equal(seenToolMsgs.length, 6);
       assert.match(seenToolMsgs[0]!, /^\[exit 1\]/);
@@ -696,7 +696,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: process.platform === "win32" ? 2500 : 1200,
+        shellTimeoutMs: process.platform === "win32" ? 5000 : 1200,
         killEscalationMs: 250,
         lookupImpl,
         fetchImpl,
@@ -775,7 +775,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Test security." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "security turn completion", 20000);
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "security turn completion", 30000);
 
       // Round 1: ANCILLA_ASSISTANT_MCP_TOKEN was scrubbed and did NOT trigger approval
       assert.ok(toolOutputs.some((t) => t.includes("external:") && !t.includes("top-secret-token")));

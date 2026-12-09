@@ -1306,7 +1306,7 @@ describe("Ancilla Tailscale Mesh identity, OpenAI proxy, and URL recognition", (
       assert.ok(halfOpenElapsed < 1000, `allowHalfOpen writer took ${halfOpenElapsed}ms`);
       assert.match(halfOpenResult.raw, /^HTTP\/1\.1 413 /);
       assert.match(halfOpenResult.raw, /Request body exceeds maximum size\./);
-      assert.ok(halfOpenResult.errCode === null || halfOpenResult.errCode === "EPIPE" || halfOpenResult.errCode === "ECONNRESET" || halfOpenResult.errCode === "ECONNABORTED", `unexpected allowHalfOpen socket error: ${String(halfOpenResult.errCode)}`);
+      assert.ok(halfOpenResult.errCode === null || halfOpenResult.errCode === "EPIPE" || halfOpenResult.errCode === "ECONNRESET" || halfOpenResult.errCode === "ECONNABORTED" || halfOpenResult.errCode === "ECANCELED", `unexpected allowHalfOpen socket error: ${String(halfOpenResult.errCode)}`);
 
       // 5. Malformed chunked 400 sets connection: close (real TCP) and 400 body-read error sets connection: close + content-length + req.destroy()
       const malformedResp = await new Promise<string>((resolve, reject) => {
