@@ -683,11 +683,13 @@ describe("Tier 1: Feature Coverage", () => {
 
       const spark12Price = listedPrice("muse-spark-1.2");
       assert.deepEqual(spark12Price, { input: 1.25, output: 4.25, cached: 0.15, currency: "USD" });
+
+      const ember10Price = listedPrice("muse-ember-1.0");
+      assert.deepEqual(ember10Price, { input: 0.1, output: 0.5, cached: 0.004, currency: "USD" });
     });
 
     it("F6-T1-03: Unpriced Subscription Tier Models", () => {
       assert.equal(listedPrice("muse-wonder-full-1.0"), null);
-      assert.equal(listedPrice("muse-ember-1.0"), null);
     });
 
     it("F6-T1-04: Model Completions with 5 Models", () => {

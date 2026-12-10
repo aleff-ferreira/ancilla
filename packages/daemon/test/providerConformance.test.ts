@@ -1639,6 +1639,8 @@ describe("Multi-provider quota parsing, live refresh, ACP token accounting, and 
         ["medgemma", "api"],
         ["flux-1-dev", "api"],
         ["kandinsky-imagesr", "api"],
+        ["ancilla-inkling", "api"],
+        ["ancilla-qwen38-nariq-25", "api"],
         ["qwen3:8b", "api"],
         ["qwen3-coder-plus", "qwen"],
         ["muse-wonder-full-1.0", "muse"],

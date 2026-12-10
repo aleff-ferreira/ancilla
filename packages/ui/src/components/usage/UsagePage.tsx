@@ -63,6 +63,7 @@ export function UsagePage() {
   const areSessionsLoaded = useApp((s) => s.sessionsLoaded);
 
   const [dateRangeDays, setDateRangeDays] = useState<number>(30);
+  const [metricChoice, setMetricChoice] = useState<"auto" | "tokens">("auto");
   const [loadPayload, setLoadPayload] = useState<UsageLoad>(NO_LOAD);
   const { report: activeReport, error: loadErrorMessage } = loadPayload;
   const [isRetryingSync, setIsRetryingSync] = useState(false);
@@ -125,9 +126,11 @@ export function UsagePage() {
   }, [executeFetch]);
 
   const reportSummary = useMemo(
-    () => (activeReport ? summarize(activeReport, knownModels) : null),
-    [activeReport, knownModels],
+    () => (activeReport ? summarize(activeReport, knownModels, new Date(), metricChoice === "tokens" ? "tokens" : undefined) : null),
+    [activeReport, knownModels, metricChoice],
   );
+  const hasPricedCloudCalls = reportSummary ? reportSummary.calls > reportSummary.unpriced + reportSummary.localCalls : false;
+  const activeMetric = reportSummary?.metric ?? "tokens";
   const isNavCollapsed = useApp((s) => s.prefs.sidebarCollapsed);
   const prioritizeProviders = useApp(shouldPrioritizeProviderQuotas);
   const windowDragHandlers = useOverlayDragProps();
@@ -172,19 +175,40 @@ export function UsagePage() {
             </div>
             <div className="flex w-full shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 @min-[520px]:ml-auto @min-[520px]:w-auto">
               <UpdatedAge load={loadPayload} now={liveTicker} />
-              <div className="ml-auto flex min-w-0 items-center gap-1 overflow-x-auto rounded-lg bg-sunken p-0.5">
-                {USAGE_RANGES.map((span) => (
-                  <button
-                    key={span.days}
-                    type="button"
-                    onClick={() => setDateRangeDays(span.days)}
-                    aria-pressed={dateRangeDays === span.days}
-                    className={cn(
-                      "h-7 rounded-md px-2.5 text-xs font-medium transition-colors duration-100",
-                      dateRangeDays === span.days ? "selected-control bg-raised text-fg" : "text-muted hover:text-fg",
-                    )}
-                  >{span.label}</button>
-                ))}
+              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                {hasPricedCloudCalls && (
+                  <div role="group" aria-label="Usage metric" className="flex min-w-0 items-center gap-1 rounded-lg bg-sunken p-0.5">
+                    {(["cost", "tokens"] as const).map((kind) => {
+                      const active = activeMetric === kind;
+                      return (
+                        <button
+                          key={kind}
+                          type="button"
+                          onClick={() => setMetricChoice(kind === "tokens" ? "tokens" : "auto")}
+                          aria-pressed={active}
+                          className={cn(
+                            "h-7 rounded-md px-2.5 text-xs font-medium transition-colors duration-100",
+                            active ? "selected-control bg-raised text-fg" : "text-muted hover:text-fg",
+                          )}
+                        >{kind === "cost" ? "Cost" : "Tokens"}</button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="flex min-w-0 items-center gap-1 overflow-x-auto rounded-lg bg-sunken p-0.5">
+                  {USAGE_RANGES.map((span) => (
+                    <button
+                      key={span.days}
+                      type="button"
+                      onClick={() => setDateRangeDays(span.days)}
+                      aria-pressed={dateRangeDays === span.days}
+                      className={cn(
+                        "h-7 rounded-md px-2.5 text-xs font-medium transition-colors duration-100",
+                        dateRangeDays === span.days ? "selected-control bg-raised text-fg" : "text-muted hover:text-fg",
+                      )}
+                    >{span.label}</button>
+                  ))}
+                </div>
               </div>
             </div>
           </section>

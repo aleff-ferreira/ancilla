@@ -197,7 +197,12 @@ function threadRow(thread: UsageThread, models: readonly ModelOption[]): ThreadR
   };
 }
 
-export function summarize(report: UsageReport, models: readonly ModelOption[], now: Date = new Date()): UsageView {
+export function summarize(
+  report: UsageReport,
+  models: readonly ModelOption[],
+  now: Date = new Date(),
+  preferredMetric?: "cost" | "tokens",
+): UsageView {
   const byModel = new Map<string, ModelRow>();
   const byDay = new Map<string, DayRow>();
   let cost = 0;
@@ -299,11 +304,16 @@ export function summarize(report: UsageReport, models: readonly ModelOption[], n
   }
 
   // When no cloud call in the window has a price (all unpriced or local $0), dollars say nothing: draw by tokens.
-  const metric: UsageView["metric"] = calls > 0 && unpriced + localCalls >= calls ? "tokens" : "cost";
-  const modelRows = [...byModel.values()].sort((a, b) => b.cost - a.cost || b.tokens - a.tokens || b.calls - a.calls);
+  const autoMetric: UsageView["metric"] = calls > 0 && unpriced + localCalls >= calls ? "tokens" : "cost";
+  const metric: UsageView["metric"] = preferredMetric === "tokens" ? "tokens" : autoMetric;
+  const sortRows = <T extends { cost: number; tokens: number; calls: number }>(rows: T[]): T[] =>
+    metric === "tokens"
+      ? rows.sort((a, b) => b.tokens - a.tokens || b.calls - a.calls)
+      : rows.sort((a, b) => b.cost - a.cost || b.tokens - a.tokens || b.calls - a.calls);
+  const modelRows = sortRows([...byModel.values()]);
 
   // Cut after every thread is priced, so what the list leaves out is still counted and can be said.
-  const priced = report.threads.map((thread) => threadRow(thread, models)).sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
+  const priced = sortRows(report.threads.map((thread) => threadRow(thread, models)));
   const listed = priced.slice(0, TOP_THREADS);
   const others = priced.slice(TOP_THREADS);
 

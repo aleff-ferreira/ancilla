@@ -268,7 +268,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $signedApp = Join-Path $env:SIGNED_APP_DIR 'ancilla.exe'
-          if (-not (Test-Path -LiteralPath $signedApp)) { throw "Signed ancilla.exe missing at $signedApp" }
+          if (-not (Test-Path -LiteralPath $signedApp -PathType Leaf)) {
+            $match = Get-ChildItem -Path $env:SIGNED_APP_DIR -Filter 'ancilla.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($match) { $signedApp = $match.FullName }
+          }
+          if (-not (Test-Path -LiteralPath $signedApp -PathType Leaf)) {
+            foreach ($zip in (Get-ChildItem -Path $env:SIGNED_APP_DIR -Filter '*.zip' -File -ErrorAction SilentlyContinue)) {
+              Expand-Archive -LiteralPath $zip.FullName -DestinationPath $env:SIGNED_APP_DIR -Force
+            }
+            $match = Get-ChildItem -Path $env:SIGNED_APP_DIR -Filter 'ancilla.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($match) { $signedApp = $match.FullName }
+          }
+          if (-not (Test-Path -LiteralPath $signedApp -PathType Leaf)) { throw "Signed ancilla.exe missing under $($env:SIGNED_APP_DIR)" }
           $sig = Get-AuthenticodeSignature -FilePath $signedApp
           if ($sig.Status -ne 'Valid') {
             throw "Authenticode signature check failed for ancilla.exe ($($sig.Status)): $($sig.StatusMessage)"
@@ -362,10 +373,21 @@ jobs:
           }
           if ($env:SIGNING_MODE -eq 'signpath') {
             $exe = Join-Path $env:SIGNED_DIR $env:INSTALLER_NAME
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              $match = Get-ChildItem -Path $env:SIGNED_DIR -Filter $env:INSTALLER_NAME -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($match) { $exe = $match.FullName }
+            }
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              foreach ($zip in (Get-ChildItem -Path $env:SIGNED_DIR -Filter '*.zip' -File -ErrorAction SilentlyContinue)) {
+                Expand-Archive -LiteralPath $zip.FullName -DestinationPath $env:SIGNED_DIR -Force
+              }
+              $match = Get-ChildItem -Path $env:SIGNED_DIR -Filter $env:INSTALLER_NAME -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($match) { $exe = $match.FullName }
+            }
           } else {
             $exe = Join-Path $env:GITHUB_WORKSPACE $env:INSTALLER_PATH
           }
-          if (-not (Test-Path -LiteralPath $exe)) { throw "Signed installer missing at $exe" }
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Signed installer missing at $exe" }
           $sig = Get-AuthenticodeSignature -FilePath $exe
           if ($sig.Status -ne 'Valid') {
             throw "Authenticode signature check failed ($($sig.Status)): $($sig.StatusMessage)"

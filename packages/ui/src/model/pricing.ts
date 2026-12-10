@@ -25,11 +25,16 @@ const BASE_RATES: Record<string, TokenPrice> = {
   "muse-spark-1.3": { input: 1.25, output: 4.25, cached: 0.15, currency: DEFAULT_CURRENCY },
   "muse-spark-1.2-contributor": { input: 0.1, output: 0.2, cached: 0.002, currency: DEFAULT_CURRENCY },
   "muse-spark-1.3-contributor": { input: 0.1, output: 0.2, cached: 0.002, currency: DEFAULT_CURRENCY },
+  "muse-ember-1.0": { input: 0.1, output: 0.5, cached: 0.004, currency: DEFAULT_CURRENCY },
+  "muse-ember-1.1": { input: 0.07, output: 0.35, cached: 0.002, currency: DEFAULT_CURRENCY },
   "muse-wonder-1.0": { input: 4.0, output: 20.0, cached: 0.2, currency: DEFAULT_CURRENCY },
 };
 
 /** Published API rates for third-party models (USD per million tokens). */
 const EXTERNAL_PROVIDER_RATES: Record<string, TokenPrice> = {
+  "gpt-6.2-astra": { input: 8.0, output: 40.0, cached: 0.4, currency: DEFAULT_CURRENCY },
+  "gpt-6.2-sol": { input: 2.0, output: 10.0, cached: 0.1, currency: DEFAULT_CURRENCY },
+  "gpt-6-astra": { input: 10.0, output: 50.0, cached: 1.0, currency: DEFAULT_CURRENCY },
   "gpt-5.4": { input: 2.5, output: 15.0, cached: 0.25, currency: DEFAULT_CURRENCY },
   "gpt-5.4-mini": { input: 0.75, output: 4.5, cached: 0.075, currency: DEFAULT_CURRENCY },
   "gpt-5.4-nano": { input: 0.2, output: 1.25, cached: 0.02, currency: DEFAULT_CURRENCY },
@@ -56,6 +61,7 @@ const EXTERNAL_PROVIDER_RATES: Record<string, TokenPrice> = {
   "claude-opus-5-5": { input: 5.0, output: 25.0, cached: 0.5, currency: DEFAULT_CURRENCY },
   "claude-sonnet-5-5": { input: 3.0, output: 15.0, cached: 0.3, currency: DEFAULT_CURRENCY },
   "claude-haiku-5-5": { input: 1.0, output: 5.0, cached: 0.1, currency: DEFAULT_CURRENCY },
+  "claude-opus-4-7": { input: 5.0, output: 25.0, cached: 0.5, currency: DEFAULT_CURRENCY },
   "claude-opus-4-6": { input: 5.0, output: 25.0, cached: 0.5, currency: DEFAULT_CURRENCY },
   "claude-sonnet-4-6": { input: 3.0, output: 15.0, cached: 0.3, currency: DEFAULT_CURRENCY },
   "claude-opus-4-5": { input: 5.0, output: 25.0, cached: 0.5, currency: DEFAULT_CURRENCY },
@@ -69,6 +75,9 @@ const EXTERNAL_PROVIDER_RATES: Record<string, TokenPrice> = {
   "claude-3-7-sonnet": { input: 3.0, output: 15.0, cached: 0.3, currency: DEFAULT_CURRENCY },
   "claude-3-5-sonnet": { input: 3.0, output: 15.0, cached: 0.3, currency: DEFAULT_CURRENCY },
   "claude-3-5-haiku": { input: 0.8, output: 4.0, cached: 0.08, currency: DEFAULT_CURRENCY },
+  "gemini-3-pro": { input: 2.0, output: 12.0, cached: 0.2, currency: DEFAULT_CURRENCY },
+  "gemini-3.8-flash": { input: 0.75, output: 3.75, cached: 0.075, currency: DEFAULT_CURRENCY },
+  "gemini-3.6-flash": { input: 0.75, output: 3.75, cached: 0.075, currency: DEFAULT_CURRENCY },
   "gemini-2.5-pro": { input: 1.25, output: 10.0, cached: 0.125, currency: DEFAULT_CURRENCY },
   "gemini-2.5-flash": { input: 0.3, output: 2.5, cached: 0.03, currency: DEFAULT_CURRENCY },
   "gemini-2.5-flash-lite": { input: 0.1, output: 0.4, cached: 0.01, currency: DEFAULT_CURRENCY },
@@ -95,7 +104,7 @@ export function publishedModelIds(): string[] {
 }
 
 const LOCAL_MODEL_ID_RE =
-  /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])|^(?:unsloth|mlx-community|lmstudio-community|bartowski|atomicchat)\//i;
+  /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|qwen38|qwen3\.8|nariq|inkling|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])|^(?:ancilla-|unsloth\/|mlx-community\/|lmstudio-community\/|bartowski\/|atomicchat\/|nari-labs\/|thinkingmachines\/)/i;
 const CLOUD_QWEN3_ID_RE =
   /^(?:(?:alibaba|qwen|dashscope)\/)?qwen3(?:\.\d+)?-(?:max|plus|turbo|flash|coder-plus|coder-flash)(?:$|[-_./:])/i;
 const LOCAL_QWEN3_ID_RE = /(?:^|[-_./:])qwen3(?:$|[-_./:])/i;

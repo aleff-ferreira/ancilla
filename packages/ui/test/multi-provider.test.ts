@@ -154,9 +154,15 @@ describe("multi-provider model scoping and pricing", () => {
     assert.ok(museIds.includes("muse-spark-1.3"));
     assert.ok(!museIds.some((id) => id.startsWith("claude") || id.startsWith("gpt-") || id.startsWith("gemini-")));
 
+    assert.deepEqual(listedPrice("gpt-6.2-astra"), { input: 8, output: 40, cached: 0.4, currency: "USD" });
+    assert.deepEqual(listedPrice("gpt-6.2-sol"), { input: 2, output: 10, cached: 0.1, currency: "USD" });
+    assert.deepEqual(listedPrice("muse-ember-1.0"), { input: 0.1, output: 0.5, cached: 0.004, currency: "USD" });
+    assert.deepEqual(listedPrice("muse-ember-1.1"), { input: 0.07, output: 0.35, cached: 0.002, currency: "USD" });
     assert.ok(listedPrice("gpt-5.4") !== null);
+    assert.ok(listedPrice("claude-opus-4-7") !== null);
     assert.ok(listedPrice("claude-sonnet-4-6") !== null);
     assert.ok(listedPrice("anthropic/claude-sonnet-4.6") !== null);
+    assert.ok(listedPrice("gemini-3-pro") !== null);
     assert.ok(listedPrice("gemini-2.5-pro") !== null);
   });
 });
@@ -694,9 +700,11 @@ describe("provider-aware model selector, IDs, efforts, and sign-in prompts", () 
   it("never blames Meta on turn footer, goal panel, cost panel, or crew KPI for Codex/local/custom models", () => {
     // 1. noPriceReasonFor without providerId never blames Meta for non-muse models
     assert.equal(noPriceReasonFor("muse-wonder-full-1.0"), "Meta publishes no price for this model");
-    assert.equal(noPriceReasonFor("gpt-6.2-sol"), "OpenAI publishes no list price for this model");
+    assert.equal(noPriceReasonFor("gpt-9-unlisted-preview"), "OpenAI publishes no list price for this model");
     assert.equal(noPriceReasonFor("medgemma"), "Local model ($0 API cost)");
     assert.equal(noPriceReasonFor("qwen4"), "Local model ($0 API cost)");
+    assert.equal(noPriceReasonFor("ancilla-inkling"), "Local model ($0 API cost)");
+    assert.equal(noPriceReasonFor("ancilla-qwen38-nariq-25"), "Local model ($0 API cost)");
     assert.equal(noPriceReasonFor("deepseek-v3-custom"), "DeepSeek publishes no list price for this model");
     assert.equal(noPriceReasonFor("custom-org-model"), "No published API price for this model");
 
@@ -716,7 +724,7 @@ describe("provider-aware model selector, IDs, efforts, and sign-in prompts", () 
     };
     codexFold.meta.calls["c2"] = {
       turnId: "t1",
-      modelId: "gpt-6.2-sol",
+      modelId: "gpt-9-unlisted-preview",
       promptTokens: 2000,
       outputTokens: 300,
       inputTokens: 2000,
@@ -785,7 +793,7 @@ describe("provider-aware model selector, IDs, efforts, and sign-in prompts", () 
     assert.match(String(localCell.sub ?? ""), /local model/i);
     assert.doesNotMatch(localCell.title ?? "", /Meta publishes no price/);
 
-    const codexRun = { ...localRun, priceModel: "gpt-6.2-sol" } as unknown as RunVM;
+    const codexRun = { ...localRun, priceModel: "gpt-9-unlisted-preview" } as unknown as RunVM;
     const codexCell = costCell(codexRun);
     assert.equal(codexCell.value, "—");
     assert.match(codexCell.title ?? "", /OpenAI publishes no list price/);
@@ -851,8 +859,14 @@ describe("provider-aware model selector, IDs, efforts, and sign-in prompts", () 
     assert.equal(inferModelVendor("muse-wonder-full-1.0", "muse"), "meta");
     assert.equal(noPriceReasonForProviders([]), GENERIC_NO_PRICE_REASON);
     assert.equal(unpricedWhy({ unpricedModel: false, unknownModel: true }, []), PROVIDER_NO_MODEL_REASON);
-    assert.equal(noPriceReasonFor("gpt-6.2-sol", "muse"), "OpenAI publishes no list price for this model");
+    assert.equal(noPriceReasonFor("gpt-9-unlisted-preview", "muse"), "OpenAI publishes no list price for this model");
     assert.equal(noPriceReasonFor("qwen4", "muse"), "Local model ($0 API cost)");
+    assert.equal(isLocalModel("ancilla-inkling", "muse"), true);
+    assert.equal(isLocalModel("ancilla-qwen38-nariq-25", "muse"), true);
+    assert.equal(isLocalModel("ancilla-nariq", "api"), true);
+    assert.equal(isLocalModel("ancilla-inkling", "api", false), false);
+    assert.equal(noPriceReasonFor("ancilla-inkling", "muse"), "Local model ($0 API cost)");
+    assert.equal(noPriceReasonFor("ancilla-qwen38-nariq-25", "muse"), "Local model ($0 API cost)");
 
     // 2. Broader local-model recognition while keeping cloud qwen3 & explicit localFlag=false non-local
     for (const localId of [

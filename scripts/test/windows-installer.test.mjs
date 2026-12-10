@@ -57,11 +57,20 @@ describe("Windows NSIS installer hygiene and visual assets", () => {
     assert.match(hooks, /WriteRegStr HKCU "Software\\AMAZONIA WORKS\\Ancilla" "" "\$0"/);
   });
 
-  test("CODE_SIGNING_POLICY.md publishes SignPath Foundation policy and required attribution", () => {
+  test("CODE_SIGNING_POLICY.md and README.md publish SignPath Foundation policy and required attribution", () => {
     const policy = readFileSync(join(root, "docs/CODE_SIGNING_POLICY.md"), "utf8");
     assert.match(policy, /SignPath\.io/);
     assert.match(policy, /SignPath Foundation/);
     assert.match(policy, /AGPL-3\.0/);
+    assert.match(policy, /\(\.\.\/LICENSE\)/);
+    assert.match(policy, /\(\.\.\/THIRD_PARTY_NOTICES\.md\)/);
+    assert.match(policy, /will not transfer any information to other networked systems/i);
+
+    const readme = readFileSync(join(root, "README.md"), "utf8");
+    assert.match(readme, /^### Code signing policy$/m);
+    assert.match(readme, /Free code signing provided by \[SignPath\.io\]/);
+    assert.match(readme, /certificate by \[SignPath Foundation\]/);
+    assert.match(readme, /docs\/CODE_SIGNING_POLICY\.md/);
   });
 
   test("NSIS artwork and metadata are wired cleanly in tauri.conf.json with valid 24-bit BMPs", () => {
@@ -184,6 +193,8 @@ describe("Windows NSIS installer hygiene and visual assets", () => {
     assert.doesNotMatch(workflowYml, /cygpath -w/);
     assert.match(workflowYml, /Verify Authenticode signature and re-sign updater artifact/);
     assert.match(workflowYml, /Authenticode signature check failed for ancilla\.exe/);
+    assert.match(workflowYml, /skip-decompress:\s*true/);
+    assert.match(workflowYml, /Expand-Archive/);
   });
 
   test("retain-frontend-assets.cjs saves verified assets across upgrade and prunes stale unreferenced bundles", () => {

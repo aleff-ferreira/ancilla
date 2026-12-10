@@ -7,8 +7,8 @@ This document describes how Ancilla's official Windows binaries are built, revie
 ## Scope and Licensing
 
 - **Repository:** [aleff-ferreira/ancilla](https://github.com/aleff-ferreira/ancilla)
-- **License:** [GNU AGPL v3 (`AGPL-3.0-only`)](LICENSE) — OSI-approved open-source license with no proprietary components bundled in releases.
-- **Software behavior:** Ancilla is strictly free of malware, adware, unwanted installers, telemetry, or hidden network activity. All release installers bundle only Ancilla's own workspace artifacts, open-source dependencies listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and the official Node.js runtime fetched by checksum.
+- **License:** [GNU AGPL v3 (`AGPL-3.0-only`)](../LICENSE) — OSI-approved open-source license with no proprietary components bundled in releases.
+- **Software behavior:** Ancilla is strictly free of malware, adware, unwanted installers, telemetry, or hidden network activity. All release installers bundle only Ancilla's own workspace artifacts, open-source dependencies listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), and the official Node.js runtime fetched by checksum.
 
 ## Roles and Governance
 
@@ -29,7 +29,7 @@ Official Windows binaries (`Ancilla.exe`, bundled helper scripts, uninstaller, a
 
 ## Privacy Policy
 
-- **Application runtime:** Ancilla runs locally on the user's machine and sends zero telemetry, crash analytics, or usage tracking to AMAZONIA WORKS, Microsoft, or SignPath. Prompts and workspace files are transmitted only to the AI CLI, local model server, or API endpoint explicitly selected by the user.
+- **Application runtime:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Ancilla runs locally on the user's machine and sends zero telemetry, crash analytics, or usage tracking to AMAZONIA WORKS, Microsoft, or SignPath. Prompts and workspace files are transmitted only to the AI CLI, local model server, or API endpoint explicitly selected by the user, and automatic GitHub Releases update checks can be paused at any time in **Settings**.
 - **Signing service metadata:** Build artifacts and CI run metadata submitted during release signing are processed strictly for certificate issuance, timestamping, and audit logging under [SignPath's Privacy Policy](https://about.signpath.io/terms/privacy) or Microsoft Azure's privacy statement when Azure Artifact Signing is configured.
 
 ## Verifying Official Downloads

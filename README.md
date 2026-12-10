@@ -424,7 +424,7 @@ The desktop app makes an automatic **update check** soon after launch and every 
 the same release, and its signature is verified before it installs. **Pause updates** in Settings stops the automatic
 checks. The web app has no updater.
 
-### Code signing
+### Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 See [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) for the trusted CI build pipeline, roles, verification command, and privacy policy.

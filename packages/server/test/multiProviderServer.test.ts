@@ -1165,6 +1165,40 @@ describe("multi-provider quota normalization, restart persistence, refresh probe
           atSource: "live",
         });
         seedStore.recordUsage({
+          key: "legacy-muse-inkling",
+          sessionId: "deleted-legacy-inkling",
+          turnId: "t1",
+          modelId: "ancilla-inkling",
+          providerId: "muse",
+          promptTokens: 320,
+          outputTokens: 40,
+          inputTokens: 320,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 120,
+          at,
+          atSource: "live",
+        });
+        seedStore.recordUsage({
+          key: "legacy-muse-nariq",
+          sessionId: "deleted-legacy-nariq",
+          turnId: "t1",
+          modelId: "ancilla-qwen38-nariq-25",
+          providerId: "muse",
+          promptTokens: 340,
+          outputTokens: 45,
+          inputTokens: 340,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 130,
+          at,
+          atSource: "live",
+        });
+        seedStore.recordUsage({
           key: "legacy-muse-codex",
           sessionId: "deleted-legacy-codex",
           turnId: "t1",
@@ -1227,6 +1261,12 @@ describe("multi-provider quota normalization, restart persistence, refresh probe
       const legacyQwen = buckets.find((b) => b.modelId === "qwen4");
       assert.equal(legacyQwen?.providerId, "api");
       assert.equal(legacyQwen?.local, true);
+      const legacyInkling = buckets.find((b) => b.modelId === "ancilla-inkling");
+      assert.equal(legacyInkling?.providerId, "api");
+      assert.equal(legacyInkling?.local, true);
+      const legacyNariq = buckets.find((b) => b.modelId === "ancilla-qwen38-nariq-25");
+      assert.equal(legacyNariq?.providerId, "api");
+      assert.equal(legacyNariq?.local, true);
       const legacyCodex = buckets.find((b) => b.modelId === "gpt-6.2-sol");
       assert.equal(legacyCodex?.providerId, "codex");
       assert.equal(legacyCodex?.local, undefined);

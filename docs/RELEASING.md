@@ -244,9 +244,25 @@ The hook refuses only when the check says so with its own exit status (3). If no
 
 ## Windows Authenticode signing
 
-Unsigned Windows executables and NSIS installers trigger Microsoft Defender SmartScreen ("Unknown publisher") and cloud ML heuristics (`Wacatac` / `Sabsik`). To ensure both the installed `Ancilla.exe` binary and `Ancilla_X.Y.Z_x64-setup.exe` installer pass Windows Defender and SmartScreen cleanly, configure one of the signing backends supported by `.github/workflows/release.yml` (see [Code Signing Policy](CODE_SIGNING_POLICY.md)):
+Unsigned Windows executables and NSIS installers trigger Microsoft Defender SmartScreen ("Unknown publisher") and cloud ML heuristics (`Wacatac` / `Bearfoos` / `Sabsik`). To ensure both the installed `Ancilla.exe` binary and `Ancilla_X.Y.Z_x64-setup.exe` installer pass Windows Defender and SmartScreen cleanly, configure one of the signing backends supported by `.github/workflows/release.yml` (see [Code Signing Policy](CODE_SIGNING_POLICY.md)):
 
-### Option A: Azure Artifact Signing / Microsoft Trusted Signing (fastest SmartScreen reputation)
+### Option A: SignPath Foundation (free for open-source projects worldwide, including Brazil)
+
+Official Windows binaries can be signed free of charge through [SignPath Foundation](https://signpath.org/) (EV-level certificate trust) in GitHub Actions:
+
+1. Ensure the repository is public and open-source under GNU AGPL v3, MFA is enabled on GitHub, and [README.md](../README.md#code-signing-policy) links [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+2. Submit an application at [signpath.org/projects/apply](https://signpath.org/projects/apply/) referencing `docs/CODE_SIGNING_POLICY.md`.
+3. In SignPath, configure a project pointing to `aleff-ferreira/ancilla` with GitHub Actions connector verification for `.github/workflows/release.yml` (`release-signing` policy).
+4. Add these four repository secrets on GitHub (`Settings → Secrets and variables → Actions`):
+   - `SIGNPATH_API_TOKEN`
+   - `SIGNPATH_ORG_ID`
+   - `SIGNPATH_PROJECT_SLUG`
+   - `SIGNPATH_SIGNING_POLICY_SLUG`
+5. Push a new `vX.Y.Z` tag. When all four secrets are set, `desktop-windows` runs a two-stage SignPath signing pipeline: it signs `Ancilla.exe` before NSIS packaging, signs `Ancilla_X.Y.Z_x64-setup.exe` after bundling, verifies `Get-AuthenticodeSignature` is `Valid` on both, re-signs the Tauri `.sig` updater signature, verifies it against the trusted updater key, replaces the Windows installer in the draft release, and passes its SHA-256 digest to `publish`.
+
+### Option B: Azure Artifact Signing / Microsoft Trusted Signing (eligible regions only)
+
+> **Regional eligibility note:** Microsoft Trusted Signing public-trust identity validation does **not** currently support individual developers or organizations based in Brazil (individual identity validation is limited to the US/Canada; organization validation covers selected supported countries). Only use this backend if your Microsoft identity/organization qualifies.
 
 Microsoft Trusted Signing issues short-lived certificates backed by Azure HSMs that receive immediate Windows SmartScreen reputation on first release and sign `Ancilla.exe`, bundled `.ps1` scripts, the NSIS uninstaller, and `Ancilla_X.Y.Z_x64-setup.exe` inline via `scripts/sign-windows.ps1`.
 
@@ -259,22 +275,12 @@ Add these repository secrets on GitHub (`Settings → Secrets and variables → 
 - `AZURE_CLIENT_ID`
 - `AZURE_CLIENT_SECRET`
 
-### Option B: SignPath Foundation (free for open-source projects)
+### Option C: Organization EV/OV PFX or global cloud HSM (Certum Open Source / SSL.com eSigner)
 
-Official Windows binaries can be signed free of charge through [SignPath Foundation](https://signpath.org/) in GitHub Actions:
+If you require your own legal publisher name (available globally including Brazil), obtain a cloud-HSM OV/EV or Open Source certificate (such as Certum Open Source / SimplySign or SSL.com eSigner) or PFX certificate:
 
-1. Ensure the repository is public and open-source under GNU AGPL v3, then submit an application at [signpath.org/projects/apply](https://signpath.org/projects/apply/) referencing `docs/CODE_SIGNING_POLICY.md`.
-2. In SignPath, configure a project pointing to `aleff-ferreira/ancilla` with GitHub Actions connector verification for `.github/workflows/release.yml` (`release-signing` policy).
-3. Add these four repository secrets on GitHub (`Settings → Secrets and variables → Actions`):
-   - `SIGNPATH_API_TOKEN`
-   - `SIGNPATH_ORG_ID`
-   - `SIGNPATH_PROJECT_SLUG`
-   - `SIGNPATH_SIGNING_POLICY_SLUG`
-4. Push a new `vX.Y.Z` tag. When all four secrets are set, `desktop-windows` runs a two-stage SignPath signing pipeline: it signs `Ancilla.exe` before NSIS packaging, signs `Ancilla_X.Y.Z_x64-setup.exe` after bundling, verifies `Get-AuthenticodeSignature` is `Valid` on both, re-signs the Tauri `.sig` updater signature, verifies it against the trusted updater key, replaces the Windows installer in the draft release, and passes its SHA-256 digest to `publish`.
-
-### Option C: Organization EV/OV PFX certificate
-
-Add `WINDOWS_CERTIFICATE_BASE64` (base64-encoded `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` as repository secrets to sign `Ancilla.exe`, bundled `.ps1` scripts, the NSIS uninstaller, and `Ancilla_X.Y.Z_x64-setup.exe` inline via `scripts/sign-windows.ps1`.
+- For PFX-capable tokens/certificates, add `WINDOWS_CERTIFICATE_BASE64` (base64-encoded `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` as repository secrets to sign `Ancilla.exe`, bundled `.ps1` scripts, the NSIS uninstaller, and `Ancilla_X.Y.Z_x64-setup.exe` inline via `scripts/sign-windows.ps1`.
+- Cloud-HSM providers that prohibit PFX export (per CA/Browser Forum hardware key requirements) can be integrated into `.github/workflows/release.yml` / `scripts/sign-windows.ps1` using the vendor's non-interactive signing CLI (`CodeSignTool` / SimplySign) once API credentials are provisioned.
 
 ### Submitting false positives to Microsoft Security Intelligence
 

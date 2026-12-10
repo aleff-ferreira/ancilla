@@ -333,7 +333,7 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
           { ...bucket("qwen4", 188, "2026-09-15"), providerId: "api", local: true },
           { ...bucket("unsloth/Qwen4-35B-A3B-GGUF", 77, "2026-09-15"), providerId: "api", local: true },
           { ...bucket("medgemma", 11, "2026-09-15"), providerId: "api", local: true },
-          { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "codex" },
+          { ...bucket("gpt-9-unlisted-preview", 4, "2026-09-15"), providerId: "codex" },
           { ...bucket(WONDER_FULL, 22, "2026-09-15"), providerId: "muse" },
         ],
         [
@@ -341,9 +341,9 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
             providerId: "api",
             models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 188, promptTokens: 18_800_000, outputTokens: 1_880_000, cachedTokens: 0 }],
           }),
-          thread("t-codex", "gpt-6.2-sol", 4, {
+          thread("t-codex", "gpt-9-unlisted-preview", 4, {
             providerId: "codex",
-            models: [{ modelId: "gpt-6.2-sol", providerId: "codex", calls: 4, promptTokens: 92_927, outputTokens: 8_703, cachedTokens: 0 }],
+            models: [{ modelId: "gpt-9-unlisted-preview", providerId: "codex", calls: 4, promptTokens: 92_927, outputTokens: 8_703, cachedTokens: 0 }],
           }),
           thread("t-muse", WONDER_FULL, 22, {
             providerId: "muse",
@@ -371,7 +371,10 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
     // Verify Meta is NOT blamed on the local or Codex rows
     const qwenSection = modelsHtml.slice(modelsHtml.indexOf("qwen4"), modelsHtml.indexOf("</article>", modelsHtml.indexOf("qwen4")));
     assert.doesNotMatch(qwenSection, /Meta publishes no price/);
-    const codexSection = modelsHtml.slice(modelsHtml.indexOf("gpt-6.2-sol"), modelsHtml.indexOf("</article>", modelsHtml.indexOf("gpt-6.2-sol")));
+    const codexSection = modelsHtml.slice(
+      modelsHtml.indexOf("gpt-9-unlisted-preview"),
+      modelsHtml.indexOf("</article>", modelsHtml.indexOf("gpt-9-unlisted-preview")),
+    );
     assert.doesNotMatch(codexSection, /Meta publishes no price/);
 
     // Local-only report shows $0 API cost and zero Meta wording
@@ -411,9 +414,9 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
                 providerId: "api",
                 models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 4, promptTokens: 4_000, outputTokens: 400, cachedTokens: 0 }],
               })
-            : thread(`t-other-unpriced`, "gpt-6.2-sol", 2, {
+            : thread(`t-other-unpriced`, "gpt-9-unlisted-preview", 2, {
                 providerId: "codex",
-                models: [{ modelId: "gpt-6.2-sol", providerId: "codex", calls: 2, promptTokens: 2_000, outputTokens: 200, cachedTokens: 0 }],
+                models: [{ modelId: "gpt-9-unlisted-preview", providerId: "codex", calls: 2, promptTokens: 2_000, outputTokens: 200, cachedTokens: 0 }],
               }),
     );
 
@@ -424,7 +427,7 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
           { ...bucket("gpt-5.4", 2, "2026-09-14"), providerId: "codex" },
           // Day 2: local calls + unpriced cloud calls, ZERO priced cloud calls -> tooltip must be "—", NOT "≥ $0"
           { ...bucket("qwen4", 10, "2026-09-15"), providerId: "api", local: true },
-          { ...bucket("gpt-6.2-sol", 2, "2026-09-15"), providerId: "codex" },
+          { ...bucket("gpt-9-unlisted-preview", 2, "2026-09-15"), providerId: "codex" },
           // Same modelId on both local and cloud in same day
           { ...bucket("deepseek-chat", 1, "2026-09-14"), providerId: "api", local: true },
           { ...bucket("deepseek-chat", 1, "2026-09-14"), providerId: "api", local: false },
@@ -454,12 +457,12 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
         [
           { ...bucket("qwen4", 10, "2026-09-15"), providerId: "muse" },
           { ...bucket("flux-1-dev", 3, "2026-09-15"), providerId: "muse" },
-          { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "muse" },
+          { ...bucket("gpt-9-unlisted-preview", 4, "2026-09-15"), providerId: "muse" },
         ],
         [
-          thread("t-legacy-codex", "gpt-6.2-sol", 4, {
+          thread("t-legacy-codex", "gpt-9-unlisted-preview", 4, {
             providerId: "muse",
-            models: [{ modelId: "gpt-6.2-sol", providerId: "muse", calls: 4, promptTokens: 40_000, outputTokens: 4_000, cachedTokens: 0 }],
+            models: [{ modelId: "gpt-9-unlisted-preview", providerId: "muse", calls: 4, promptTokens: 40_000, outputTokens: 4_000, cachedTokens: 0 }],
           }),
         ],
       ),
@@ -501,7 +504,7 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
     // Mixed named OpenAI unpriced + unrecorded Muse unknown must keep both specific attributions intact
     const mixedCauses = summarize(
       report([
-        { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "codex" },
+        { ...bucket("gpt-9-unlisted-preview", 4, "2026-09-15"), providerId: "codex" },
         { ...bucket("unknown", 2, "2026-09-15"), providerId: "muse" },
       ]),
       [],
@@ -521,5 +524,59 @@ describe("usage page: multi-provider & local model pricing attribution", () => {
     );
     assert.match(tip, /OpenAI publishes no list price for this model/);
     assert.match(tip, /Muse did not record the model for these calls/);
+  });
+
+  it("prices gpt-6.2-*, marks ancilla voice models as $0 local, leaves only muse-wonder-full-1.0 unpriced under Meta, and supports tokens metric override", () => {
+    const eightModelReport = report(
+      [
+        { ...bucket(SPARK, 299, "2026-09-14"), promptTokens: 50_000_000, cachedTokens: 47_000_000, outputTokens: 187_000, providerId: "muse" },
+        { ...bucket(WONDER_FULL, 913, "2026-09-14"), promptTokens: 93_000_000, cachedTokens: 90_000_000, outputTokens: 505_000, providerId: "muse" },
+        { ...bucket("medgemma", 57, "2026-09-15"), promptTokens: 879_000, cachedTokens: 676_000, outputTokens: 21_000, providerId: "muse" },
+        { ...bucket("qwen4-long", 4, "2026-09-15"), promptTokens: 471_000, cachedTokens: 0, outputTokens: 4_600, providerId: "muse" },
+        { ...bucket("gpt-6.2-astra", 8, "2026-09-15"), promptTokens: 232_000, cachedTokens: 56_000, outputTokens: 1_200, providerId: "muse" },
+        { ...bucket("gpt-6.2-sol", 7, "2026-09-15"), promptTokens: 213_000, cachedTokens: 120_000, outputTokens: 143, providerId: "muse" },
+        { ...bucket("ancilla-inkling", 2, "2026-09-15"), promptTokens: 2_800, cachedTokens: 0, outputTokens: 232, providerId: "muse" },
+        { ...bucket("ancilla-qwen38-nariq-25", 2, "2026-09-15"), promptTokens: 2_700, cachedTokens: 0, outputTokens: 51, providerId: "muse" },
+      ],
+      [
+        thread("t-wonder", WONDER_FULL, 913, {
+          providerId: "muse",
+          models: [{ modelId: WONDER_FULL, providerId: "muse", calls: 913, promptTokens: 93_000_000, outputTokens: 505_000, cachedTokens: 90_000_000 }],
+        }),
+        thread("t-spark", SPARK, 299, {
+          providerId: "muse",
+          models: [{ modelId: SPARK, providerId: "muse", calls: 299, promptTokens: 50_000_000, outputTokens: 187_000, cachedTokens: 47_000_000 }],
+        }),
+        thread("t-astra", "gpt-6.2-astra", 8, {
+          providerId: "codex",
+          models: [{ modelId: "gpt-6.2-astra", providerId: "codex", calls: 8, promptTokens: 232_000, outputTokens: 1_200, cachedTokens: 56_000 }],
+        }),
+      ],
+    );
+
+    const costView = summarize(eightModelReport, [], NOW);
+    assert.equal(costView.metric, "cost");
+    assert.equal(costView.unpriced, 913, "only muse-wonder-full-1.0 lacks a standalone API price");
+    assert.equal(costView.localCalls, 65, "medgemma + qwen4-long + ancilla-inkling + ancilla-qwen38-nariq-25 all count as $0 local");
+    assert.deepEqual(costView.unpricedProviders, ["meta"]);
+
+    const astraRow = costView.models.find((m) => m.modelId === "gpt-6.2-astra");
+    const solRow = costView.models.find((m) => m.modelId === "gpt-6.2-sol");
+    const inklingRow = costView.models.find((m) => m.modelId === "ancilla-inkling");
+    const nariqRow = costView.models.find((m) => m.modelId === "ancilla-qwen38-nariq-25");
+    assert.ok((astraRow?.cost ?? 0) > 1.4 && (astraRow?.cost ?? 0) < 1.55);
+    assert.ok((solRow?.cost ?? 0) > 0.19 && (solRow?.cost ?? 0) < 0.21);
+    assert.equal(inklingRow?.local, true);
+    assert.equal(nariqRow?.local, true);
+
+    const modelsHtml = render(createElement(Models, { view: costView }));
+    assert.match(modelsHtml, /\$8\.00\/M in, \$40\.00\/M out/);
+    assert.match(modelsHtml, /\$2\.00\/M in, \$10\.00\/M out/);
+    assert.equal((modelsHtml.match(/Meta publishes no price for this model/g) ?? []).length, 1, "only muse-wonder-full-1.0 cites Meta no-price");
+
+    const tokensView = summarize(eightModelReport, [], NOW, "tokens");
+    assert.equal(tokensView.metric, "tokens");
+    assert.equal(tokensView.models[0]?.modelId, WONDER_FULL, "tokens metric ranks largest token volume first");
+    assert.equal(tokensView.threads[0]?.sessionId, "t-wonder");
   });
 });

@@ -9890,10 +9890,12 @@ export class AncillaServer {
     const lower = modelId.trim().toLowerCase();
     if (localModelNames.has(lower)) return true;
     if (
-      /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])/i.test(
+      /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|qwen38|qwen3\.8|nariq|inkling|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])/i.test(
         lower,
       ) ||
-      /^(?:unsloth|mlx-community|lmstudio-community|bartowski|atomicchat)\//i.test(lower)
+      /^(?:ancilla-|unsloth\/|mlx-community\/|lmstudio-community\/|bartowski\/|atomicchat\/|nari-labs\/|thinkingmachines\/)/i.test(
+        lower,
+      )
     ) {
       return true;
     }

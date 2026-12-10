@@ -379,7 +379,7 @@ const MIGRATIONS: { table: string; column: string; ddl: string }[] = [
 ];
 
 const LEGACY_LOCAL_MODEL_RE =
-  /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])|^(?:unsloth|mlx-community|lmstudio-community|bartowski|atomicchat)\//i;
+  /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|qwen38|qwen3\.8|nariq|inkling|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])|^(?:ancilla-|unsloth\/|mlx-community\/|lmstudio-community\/|bartowski\/|atomicchat\/|nari-labs\/|thinkingmachines\/)/i;
 const LEGACY_CLOUD_QWEN3_RE =
   /^(?:(?:alibaba|qwen|dashscope)\/)?qwen3(?:\.\d+)?-(?:max|plus|turbo|flash|coder-plus|coder-flash)(?:$|[-_./:])/i;
 const LEGACY_LOCAL_QWEN3_RE = /(?:^|[-_./:])qwen3(?:$|[-_./:])/i;
