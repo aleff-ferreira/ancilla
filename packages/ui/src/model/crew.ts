@@ -1,7 +1,8 @@
 import type {
-  ApprovalRequest, LiveView, ModelOption, MspItem, ResearchPhase, ResearchRunView, ResearchStatus, ResearchWorkerState, ResearchWorkerView,
+  ApprovalRequest, LiveView, ModelOption, MspItem, ProviderId, ProviderView, ResearchPhase, ResearchRunView, ResearchStatus, ResearchWorkerState, ResearchWorkerView,
   SessionSummary, TokenUsage, UserInputRequest, WorkflowChild,
 } from "../types.js";
+import { actorLeadName, actorObjectName, providerActorName, sessionActorName } from "./actor.js";
 import { agentNumbers, type AgentNumbers } from "./agents.js";
 import { uuidTime, type ChildTrace, type RequestTrace, type RunTrace, type TaskTrace, type ThreadFold, type TurnInfo } from "./fold.js";
 import { describeApproval, describeTool, formatClock, formatTokens, lastLine, parseArgs, type ToolDescription } from "./format.js";
@@ -104,6 +105,7 @@ export interface AgentVM {
     look?: Pick<ToolDescription, "kind" | "verb" | "subject" | "mono" | "note">;
   };
   research?: ResearchAgentInfo;
+  actor?: string;
 }
 
 export interface Counts {
@@ -176,6 +178,7 @@ export interface RunVM {
   stale: boolean;
   staleAt: number | null;
   clockAt: number;
+  actor?: string;
 }
 
 export interface SinceYouLeftVM {
@@ -249,6 +252,7 @@ export interface ActivityItemVM {
   startedAt: number | null;
   endedAt: number | null;
   stale: boolean;
+  actor?: string;
 }
 
 export interface ActivityVM {
@@ -276,6 +280,8 @@ export interface CrewOptions {
   models?: readonly ModelOption[];
   numbers?: AgentNumbers;
   researchRuns?: readonly ResearchRunView[];
+  providerId?: ProviderId | null;
+  providers?: readonly ProviderView[] | null;
 }
 
 export type SummaryChip = { kind: "needs" | "failed" | "no-update" | "stale" | "skipped" | "run-failed"; count: number; text: string };
@@ -873,12 +879,12 @@ function sameAgent(a: AgentVM, b: AgentVM): boolean {
     && a.state === b.state && a.pending === b.pending && a.skippedBy === b.skippedBy && a.startedAt === b.startedAt && a.endedAt === b.endedAt
     && a.lastEventAt === b.lastEventAt && a.silenceMs === b.silenceMs && a.runningMs === b.runningMs && a.durationMs === b.durationMs
     && a.approx === b.approx && a.tokens === b.tokens && a.toolCalls === b.toolCalls && a.attempts === b.attempts
-    && a.shareOfLongest === b.shareOfLongest && a.runItemId === b.runItemId && a.workflowRunId === b.workflowRunId
+    && a.shareOfLongest === b.shareOfLongest && a.runItemId === b.runItemId && a.workflowRunId === b.workflowRunId && a.actor === b.actor
     && sameOptional(a.display, b.display) && sameOptional(a.failure, b.failure) && sameOptional(a.task, b.task)
     && sameOptional(a.quiet, b.quiet) && sameOptional(a.needs, b.needs) && sameOptional(a.taskInfo, b.taskInfo) && sameOptional(a.research, b.research);
 }
 
-function attemptEvents(entry: WorkflowChild | undefined, trace: ChildTrace | undefined, outcome: Outcome | null, terminalAt: number | null): AttemptEventVM[] {
+function attemptEvents(entry: WorkflowChild | undefined, trace: ChildTrace | undefined, outcome: Outcome | null, terminalAt: number | null, actor = "Muse"): AttemptEventVM[] {
   const eventsList: AttemptEventVM[] = [];
   const currentStage = entry ? lifecycleState(entry.status) : "working";
   const hasEverStarted = trace?.startedAt !== undefined || (entry !== undefined && currentStage !== "scheduled") || outcome !== null;
@@ -915,7 +921,7 @@ function attemptEvents(entry: WorkflowChild | undefined, trace: ChildTrace | und
     eventsList.push({
       kind: targetKind,
       at: terminalAt,
-      detail: outcome === "unknown" ? "Muse did not report an outcome" : durationDetail,
+      detail: outcome === "unknown" ? `${actor} did not report an outcome` : durationDetail,
     });
   }
 
@@ -926,7 +932,7 @@ function attemptEnd(trace: ChildTrace | undefined): number | null {
   return trace?.terminalAt ?? trace?.completedAt ?? null;
 }
 
-function buildAttempts(durable: DurableChild, runEnded: boolean): AttemptVM[] {
+function buildAttempts(durable: DurableChild, runEnded: boolean, actor = "Muse"): AttemptVM[] {
   const attemptNumbers = [...new Set([...durable.traces.keys(), ...durable.entries.map((e) => e.attempt)])].sort((x, y) => x - y);
   return attemptNumbers.map((attNum) => {
     const matchedEntry = durable.entries.find((it) => it.attempt === attNum);
@@ -940,7 +946,7 @@ function buildAttempts(durable: DurableChild, runEnded: boolean): AttemptVM[] {
     const attemptEndTimestamp = resolvedOutcome === null ? null : attemptEnd(matchedTrace);
     return {
       attempt: attNum,
-      events: attemptEvents(matchedEntry, matchedTrace, resolvedOutcome, attemptEndTimestamp),
+      events: attemptEvents(matchedEntry, matchedTrace, resolvedOutcome, attemptEndTimestamp, actor),
       startedAt: matchedTrace?.startedAt ?? null,
       endedAt: attemptEndTimestamp,
       outcome: resolvedOutcome,
@@ -961,6 +967,7 @@ interface RunContext {
   model: string | null;
   models: readonly ModelOption[];
   numbers: AgentNumbers;
+  actor: string;
 }
 
 function assignPhases(children: DurableChild[]): Map<string, string> {
@@ -1376,11 +1383,11 @@ function runView(item: MspItem, ctx: RunContext): RunVM {
 
     const cachedChild = sessionCache.children.get(durable.childId);
     const traceArray = [...durable.traces.keys()].sort((x, y) => x - y).map((att) => durable.traces.get(att));
-    const versionSig = `${latestEntry.attempt}|${latestEntry.status}|${latestEntry.terminal ?? ""}|${isSettledRun ? 1 : 0}|${durable.entries.length}`;
+    const versionSig = `${latestEntry.attempt}|${latestEntry.status}|${latestEntry.terminal ?? ""}|${isSettledRun ? 1 : 0}|${durable.entries.length}|${ctx.actor}`;
 
     const attemptsList = (cachedChild && cachedChild.signature === versionSig && cachedChild.traces.length === traceArray.length && cachedChild.traces.every((t, i) => t === traceArray[i]))
       ? cachedChild.vm.attempts
-      : buildAttempts(durable, isSettledRun);
+      : buildAttempts(durable, isSettledRun, ctx.actor);
 
     const silenceInterval = isLiveAgent && computedState !== "scheduled" && currentTrace?.lastEventAt != null
       ? Math.max(0, clock - currentTrace.lastEventAt)
@@ -1403,6 +1410,7 @@ function runView(item: MspItem, ctx: RunContext): RunVM {
       name: agentDisplayName,
       label: childLabel,
       display: displayOf(agentDisplayName),
+      actor: ctx.actor,
       phase: phaseNames.get(durable.childId) ?? "Agents",
       kind: "workflow",
       state: computedState,
@@ -1446,6 +1454,7 @@ function runView(item: MspItem, ctx: RunContext): RunVM {
         name: planLabel,
         label: planLabel,
         display: displayOf(planLabel),
+        actor: ctx.actor,
         phase: prefixPhase(planLabel) ?? "Agents",
         kind: "workflow",
         state: "planned",
@@ -1547,6 +1556,7 @@ function runView(item: MspItem, ctx: RunContext): RunVM {
     itemId: item.itemId,
     runId,
     name: text(item.entryId) ?? launch?.name ?? extractScriptSlug(text(item.scriptId)) ?? "Workflow",
+    actor: ctx.actor,
     kind: "workflow",
     research: null,
     status: finalStatus,
@@ -1651,6 +1661,7 @@ function taskView(item: MspItem, trace: TaskTrace | undefined, ctx: RunContext):
     name: commandTitle,
     label: commandTitle,
     display: { prefix: null, short: commandTitle },
+    actor: ctx.actor,
     phase: isBackgroundExecution ? "Background" : "Tools",
     kind: "task",
     sourceTurnId: item.turnId ?? null,
@@ -1723,6 +1734,7 @@ function subagentView(item: MspItem, ctx: RunContext): AgentVM {
     name: resolvedDisplayName,
     label: roleName,
     display: displayOf(resolvedDisplayName),
+    actor: ctx.actor,
     phase: "Subagents",
     kind: "subagent",
     sourceTurnId: item.turnId ?? null,
@@ -1828,6 +1840,7 @@ function spawnView(spawn: MspItem, waits: ReadonlyMap<string, MspItem>, ctx: Run
     name: resolvedName,
     label: roleName,
     display: displayOf(resolvedName),
+    actor: ctx.actor,
     phase: "Subagents",
     kind: "subagent",
     sourceTurnId: spawn.turnId ?? null,
@@ -1957,7 +1970,7 @@ function researchRunView(run: ResearchRunView, ctx: RunContext): RunVM {
     const isWorkerLive = LIVE_STATES.has(state);
     const runningElapsed = isWorkerLive && fact.startedAt !== null ? Math.max(0, clock - fact.startedAt) : null;
     const measurement = fact.durationMs ?? runningElapsed;
-    const workerSig = `${worker.state}|${fact.startedAt ?? ""}|${fact.endedAt ?? ""}`;
+    const workerSig = `${worker.state}|${fact.startedAt ?? ""}|${fact.endedAt ?? ""}|${ctx.actor}`;
     const cachedEntry = runCache.children.get(workerId);
     const attemptsArray = cachedEntry && cachedEntry.signature === workerSig
       ? cachedEntry.vm.attempts
@@ -1969,6 +1982,7 @@ function researchRunView(run: ResearchRunView, ctx: RunContext): RunVM {
       name: workerName,
       label: workerName,
       display: { prefix: null, short: workerName },
+      actor: ctx.actor,
       phase: researchPhaseName(worker.round, run.maxRounds),
       kind: "research",
       state,
@@ -2025,6 +2039,7 @@ function researchRunView(run: ResearchRunView, ctx: RunContext): RunVM {
     itemId: researchItemKey,
     runId: run.runId,
     name: researchThreadTitle(run.question),
+    actor: ctx.actor,
     kind: "research",
     research: {
       runId: run.runId,
@@ -2140,12 +2155,14 @@ function turnRunView(turn: TurnInfo, tools: readonly MspItem[], ctx: RunContext)
 
   const turnDuration = turn.durationMs ?? (startTimestamp === null || (!isTurnLive && finishTimestamp === null) ? null : Math.max(0, (isTurnLive ? clock : finishTimestamp!) - startTimestamp));
 
+  const leadTitle = actorLeadName(ctx.actor);
   const leadAgentVM: AgentVM = {
     id: turnItemId,
     attempt: 1,
-    name: "Muse",
-    label: "Muse",
-    display: { prefix: null, short: "Muse" },
+    name: leadTitle,
+    label: leadTitle,
+    display: { prefix: null, short: leadTitle },
+    actor: ctx.actor,
     phase: "Lead",
     kind: "lead",
     sourceTurnId: turn.turnId,
@@ -2185,6 +2202,7 @@ function turnRunView(turn: TurnInfo, tools: readonly MspItem[], ctx: RunContext)
     itemId: turnItemId,
     runId: turn.turnId,
     name: "Thread activity",
+    actor: ctx.actor,
     kind: "turn",
     research: null,
     status: turnRunStatus,
@@ -2248,6 +2266,20 @@ export function crewView(fold: ThreadFold, session: SessionSummary | null, now: 
   const sessionId = session?.sessionId ?? null;
   const isStale = opts.stale === true;
   const resolvedStaleAt = isStale ? opts.staleAt ?? lastKnownAt(fold) : null;
+  const explicitProviderId =
+    opts.providerId ??
+    session?.providerId ??
+    (session?.modelId?.toLowerCase().startsWith("muse") ? "muse" : null) ??
+    (fold.meta.modelId?.toLowerCase().startsWith("muse") ? "muse" : null);
+  const hasNonMuseModel =
+    (Boolean(session?.modelId) && !session!.modelId!.toLowerCase().startsWith("muse")) ||
+    (Boolean(fold.meta.modelId) && !fold.meta.modelId!.toLowerCase().startsWith("muse"));
+  const actor =
+    explicitProviderId !== null
+      ? providerActorName(explicitProviderId, opts.providers)
+      : hasNonMuseModel
+        ? "The agent"
+        : "Muse";
 
   const runContext: RunContext = {
     fold,
@@ -2262,6 +2294,7 @@ export function crewView(fold: ThreadFold, session: SessionSummary | null, now: 
     model: fold.meta.modelId ?? session?.modelId ?? null,
     models: opts.models ?? [],
     numbers: opts.numbers ?? (sessionId ? agentNumbers(sessionId) : new Map()),
+    actor,
   };
 
   const runsOutput: RunVM[] = [];
@@ -2318,7 +2351,11 @@ export function crewView(fold: ThreadFold, session: SessionSummary | null, now: 
   }
   tasksOutput.sort((x, y) => Number(LIVE_STATES.has(y.state)) - Number(LIVE_STATES.has(x.state)) || (x.startedAt ?? 0) - (y.startedAt ?? 0));
 
-  return { runs: runsOutput, tasks: tasksOutput, subagents: subagentsOutput };
+  return {
+    runs: runsOutput,
+    tasks: tasksOutput,
+    subagents: subagentsOutput,
+  };
 }
 
 export function runLive(run: Pick<RunVM, "status">): boolean {
@@ -2464,6 +2501,8 @@ export function headline(counts: Counts, status: RunStatus, elapsedMs: number | 
 }
 
 function factLine(run: RunVM): string {
+  const runActor = run.actor ?? "Muse";
+  const runActorObj = actorObjectName(runActor);
   const gatheredFacts: string[] = [];
   const skippedList = run.agents.filter((a) => a.state === "skipped");
   const failedList = run.agents.filter((a) => a.state === "failed");
@@ -2475,7 +2514,7 @@ function factLine(run: RunVM): string {
   } else if (run.status === "stopped") {
     gatheredFacts.push(unknownList.length > 0 ? `${plural(unknownList.length, "agent was", "agents were")} still working` : "Nothing was still working");
   } else if (run.status === "failed") {
-    gatheredFacts.push(run.report?.failure ?? "Muse has not reported a reason");
+    gatheredFacts.push(run.report?.failure ?? `${runActor} has not reported a reason`);
   } else if (run.research?.noCitableSources) {
     gatheredFacts.push("No source could be cited for this report");
   } else if (run.research && run.status === "finished-with-failures") {
@@ -2485,7 +2524,7 @@ function factLine(run: RunVM): string {
   }
 
   for (const ag of skippedList) {
-    const actor = ag.skippedBy === "you" ? "skipped by you" : ag.skippedBy === "run" ? "stopped with the run" : "cancelled by Muse";
+    const actor = ag.skippedBy === "you" ? "skipped by you" : ag.skippedBy === "run" ? "stopped with the run" : `cancelled by ${runActorObj}`;
     const retryNote = ag.attempt > 1 ? ` ${attemptsDescription(ag)}` : "";
     gatheredFacts.push(`${ag.name} was ${actor}${retryNote}`);
   }
@@ -2495,7 +2534,7 @@ function factLine(run: RunVM): string {
   }
 
   if (unknownList.length > 0 && run.status !== "stopped") {
-    gatheredFacts.push(`Muse did not report an outcome for ${plural(unknownList.length, "agent")}`);
+    gatheredFacts.push(`${runActor} did not report an outcome for ${plural(unknownList.length, "agent")}`);
   }
 
   const retriedDoneAgents = run.agents.filter((a) => a.attempt > 1 && a.state === "done");
@@ -2720,6 +2759,7 @@ export function completionView(run: RunVM): CompletionVM | null {
   if (runLive(run)) return null;
   const nonPlannedTotal = run.counts.total - run.counts.planned;
 
+  const runActorObj = actorObjectName(run.actor ?? "Muse");
   const statEntries: StatVM[] = [
     {
       value: String(run.kind === "turn" ? run.agents.filter((a) => a.kind === "task").length : nonPlannedTotal),
@@ -2732,7 +2772,7 @@ export function completionView(run: RunVM): CompletionVM | null {
     run.tokens
       ? {
           value: formatTokens(run.tokens.total),
-          label: run.research ? "tokens, the run's own count" : `tokens, reported by Muse${run.retried > 0 ? RETRIED_TOKENS_NOTE : ""}`,
+          label: run.research ? "tokens, the run's own count" : `tokens, reported by ${runActorObj}${run.retried > 0 ? RETRIED_TOKENS_NOTE : ""}`,
         }
       : { value: "—", label: "tokens not reported" },
   ];
@@ -2998,7 +3038,8 @@ export function activityView(state: AppState, now: number): ActivityVM {
 
   for (const sess of sortedSessions) {
     const prjName = projectForCwd(state.projects, sess.cwd)?.displayName ?? sess.cwd;
-    const itemBase = { sessionId: sess.sessionId, project: prjName, thread: sess.title };
+    const sessionActor = sessionActorName(sess, state.threadProvider.providerId, state.providers);
+    const itemBase = { sessionId: sess.sessionId, project: prjName, thread: sess.title, actor: sessionActor };
     const threadStateObj = state.threads[sess.sessionId];
 
     if (!threadStateObj || !foldIsLive(state, threadStateObj, sess)) {
@@ -3046,7 +3087,7 @@ export function activityView(state: AppState, now: number): ActivityVM {
         itemId: inputReq.itemId ?? null,
         agentId: null,
         kind: "request",
-        text: "Muse asked a question",
+        text: `${sessionActor} asked a question`,
         sub: inputReq.questions?.[0]?.question ?? null,
         state: "request",
         startedAt: currentFold.crew?.requests[inputReq.userInputId]?.askedAt ?? null,
@@ -3062,6 +3103,8 @@ export function activityView(state: AppState, now: number): ActivityVM {
       skipped: state.crew.skipped,
       models: state.models,
       researchRuns: threadStateObj.researchRuns,
+      providerId: sess.providerId ?? (sess.modelId?.toLowerCase().startsWith("muse") ? "muse" : state.threadProvider.providerId),
+      providers: state.providers,
     });
 
     let runningRunsCount = 0;

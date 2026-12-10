@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
   <key>NSDocumentsFolderUsageDescription</key>
-  <string>Ancilla runs Muse Code in the project folders you add, and shows their files.</string>
+  <string>Ancilla runs AI agents in the project folders you add, and shows their files.</string>
   <key>NSDesktopFolderUsageDescription</key>
-  <string>Ancilla runs Muse Code in the project folders you add, and shows their files.</string>
+  <string>Ancilla runs AI agents in the project folders you add, and shows their files.</string>
   <key>NSDownloadsFolderUsageDescription</key>
-  <string>Ancilla runs Muse Code in the project folders you add, and shows their files.</string>
+  <string>Ancilla runs AI agents in the project folders you add, and shows their files.</string>
   <key>NSRemovableVolumesUsageDescription</key>
-  <string>Ancilla runs Muse Code in the project folders you add, and shows their files.</string>
+  <string>Ancilla runs AI agents in the project folders you add, and shows their files.</string>
   <key>NSNetworkVolumesUsageDescription</key>
-  <string>Ancilla runs Muse Code in the project folders you add, and shows their files.</string>
+  <string>Ancilla runs AI agents in the project folders you add, and shows their files.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Ancilla uses your microphone during voice calls with your assistant.</string>
 </dict>

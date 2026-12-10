@@ -4,7 +4,7 @@ import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { fileTarget } from "../../model/files.js";
 import { basename, describeTool, diffLines, diffStats, extractDiff, formatDuration, formatTokens, humanize, lastLine, mergeDiffLines, parseArgs, withoutDiffEcho, withoutEmbeddedUnifiedDiff, type DiffLine, type DiffView, type ToolKind } from "../../model/format.js";
-import { providerBadgeName } from "../../model/models.js";
+import { sessionProviderDisplayName } from "../../model/models.js";
 import type { MspItem, OutputRef, SubagentAction, UserInputAnswer } from "../../types.js";
 import { CodeBlock, Markdown, highlightCode, languageFromPath } from "../ui/Markdown.js";
 import { Button, IconButton, Shimmer, Spinner, cn } from "../ui/primitives.js";
@@ -339,11 +339,14 @@ function RequestAgentExecutionButton({ sessionId, command, providerLabel }: { se
 }
 
 export const ShellRow = memo(function ShellRow({ item, sessionId }: { item: MspItem; sessionId?: string }) {
-  const providerLabel = useApp((s) => {
-    const pid = sessionId ? s.sessions[sessionId]?.providerId : undefined;
-    if (!pid || pid === "muse") return "Muse";
-    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
-  });
+  const providerLabel = useApp((s) =>
+    sessionProviderDisplayName(
+      sessionId ? s.sessions[sessionId] : null,
+      s.threadProvider.providerId,
+      s.providers,
+      s.providerAccounts,
+    ),
+  );
   const inProgress = item.status === "inProgress";
   const returnCode = item.exitCode;
   const executionFailed = (returnCode !== undefined && returnCode !== 0) || FAILURE_STATUS_KEYS.has(item.status);

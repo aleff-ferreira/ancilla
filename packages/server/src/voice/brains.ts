@@ -265,7 +265,7 @@ export function makeBrowseBrain(settings: VoiceSettings, deps: BrowseBrainDeps):
     const who = deps.providerName?.(choice.providerId, choice.accountId) ?? choice.providerId;
     return {
       brain: new StaticBrain(`${who} cannot browse untrusted web pages without a sandboxed text-only mode.`),
-      problem: `${who} answers voice calls, while web browsing needs Muse, an API provider, or a custom endpoint.`,
+      problem: `${who} answers voice calls, while web browsing needs an API provider, a custom endpoint, or Muse.`,
     };
   }
   return { brain: new StaticBrain("No model is set up yet."), problem: "No model is chosen for the assistant. Open the voice settings and choose one." };

@@ -1621,6 +1621,12 @@ export class AncillaStore {
     return { providerId: normalizeProviderId(row?.default_provider_id), accountId: typeof row?.default_account_id === "string" ? row.default_account_id : null };
   }
 
+  /** Whether the user has explicitly selected a global new-thread provider rather than relying on the initial DB default. */
+  hasExplicitThreadProvider(): boolean {
+    const row = this.db.prepare("SELECT provider_override FROM projects WHERE cwd = ''").get();
+    return Boolean(row && Number(row["provider_override"]) === 1);
+  }
+
   inheritThreadProvider(cwd: string): void {
     this.db.prepare("UPDATE projects SET provider_override = 0, default_provider_id = 'muse', default_account_id = NULL WHERE cwd = ? AND cwd != ''").run(cwd);
   }
@@ -1747,12 +1753,18 @@ export class AncillaStore {
     if (Number(result.changes) > 0) {
       if (
         existing &&
-        (existing.providerId === "api" || existing.providerId === "acp-custom" || existing.providerId.startsWith("acp:")) &&
-        this.listProviderAccounts(existing.providerId).length === 0
+        (existing.providerId === "api" || existing.providerId === "acp-custom" || existing.providerId.startsWith("acp:"))
       ) {
-        this.db
-          .prepare(`UPDATE projects SET default_provider_id = 'muse', default_account_id = NULL WHERE default_account_id = ?`)
-          .run(id);
+        const remaining = this.listProviderAccounts(existing.providerId);
+        if (remaining.length === 0) {
+          this.db
+            .prepare(`UPDATE projects SET provider_override = 0, default_provider_id = 'muse', default_account_id = NULL WHERE default_account_id = ?`)
+            .run(id);
+        } else {
+          this.db
+            .prepare(`UPDATE projects SET default_account_id = ?, updated_at = ? WHERE default_account_id = ?`)
+            .run(remaining[0]!.id, nowIso(), id);
+        }
       } else {
         this.clearDefaultAccount(id);
       }

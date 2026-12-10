@@ -30,7 +30,8 @@ import {
   CONTRIBUTOR_NOTE, MODEL_COPY, anyWorkRunning, effectiveEffort, effortLabel, familyOf,
   findModel, isLimitedCatalog, isModelId, isPlanCatalog, isStale, knownModels, literalModelId,
   modelIdError, modelMatches, modelStub, modelsFor, modelsKey, modelsNeedSignIn, modelsShown,
-  modelsStanding, providerBadgeName, publishedStubs, trustedModel, type ModelsScope,
+  modelsStanding, providerActorName, providerBadgeName, publishedStubs, scopeProviderLabel,
+  sessionProviderDisplayName, subjectProviderLabel, trustedModel, type ModelsScope,
 } from "./models.js";
 import { INIT_PROMPT, parseEffort, parseMode, parseSlash, resolveSlash, skillTurn, slashCommands, type ParsedSlash } from "./slash.js";
 import { addEcho, applyEvents, emptyFold, foldFromLoad, promptIds, promptLanded, removeEcho, updateEcho, type EchoAttachment, type LocalEcho, type ThreadFold } from "./fold.js";
@@ -923,7 +924,7 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       }
     } catch (err) {
       if (!silent) {
-        this.toast("error", "Could not refresh threads from Muse", errorMessage(err));
+        this.toast("error", "Could not refresh threads", errorMessage(err));
       }
     } finally { this.update((st) => ({ ...st, discovering: false })); }
   }
@@ -934,6 +935,7 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       const threadProvider = await this.client.setThreadProvider({ providerId, accountId });
       this.update(st => ({ ...st, threadProvider }));
       await this.refresh();
+      this.refreshModelsInUse(false);
     } catch (error) {
       this.toast("error", "Could not save the new-thread provider", errorMessage(error));
     } finally {
@@ -946,6 +948,7 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       if (!this.client.inheritThreadProvider) return;
       await this.client.inheritThreadProvider(cwd);
       await this.refresh();
+      this.refreshModelsInUse(false);
     } catch (error) {
       this.toast("error", "Could not update the project provider", errorMessage(error));
     }
@@ -954,21 +957,40 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
   modelsScope(): ModelsScope {
     const route = this.state.route;
     if (route.kind === "thread") {
-      const sessionProvider = this.state.sessions[route.sessionId]?.providerId;
+      const session = this.state.sessions[route.sessionId];
+      const sessionProvider = session?.providerId;
       return sessionProvider && sessionProvider !== "muse"
-        ? { sessionId: route.sessionId, providerId: sessionProvider }
+        ? { sessionId: route.sessionId, providerId: sessionProvider, accountId: session?.accountId ?? null }
         : { sessionId: route.sessionId };
     }
     if (route.kind === "new" || route.kind === "home") {
       const { providerId, accountId } = draftProvider(this.state, this.composerCwd());
       return providerId === "muse" ? { accountId } : { providerId, accountId };
     }
+    if (route.kind === "settings") {
+      const { providerId, accountId } = this.state.threadProvider;
+      return providerId === "muse" ? (accountId ? { accountId } : {}) : { providerId, accountId };
+    }
     return {};
+  }
+
+  private resolveModelsScope(scopeOverride?: ModelsScope): ModelsScope {
+    const scope = scopeOverride ?? this.modelsScope();
+    if (scope.sessionId && scope.accountId === undefined) {
+      const session = this.state.sessions[scope.sessionId];
+      const providerId = scope.providerId ?? session?.providerId;
+      if (providerId && providerId !== "muse") {
+        return { ...scope, providerId, accountId: session?.accountId ?? null };
+      }
+    }
+    return scope;
   }
 
   /** The account whose login a scope's host runs as: a thread's record names it, an account scope is it. */
   private modelsAccount(scope: ModelsScope): string | null {
-    return scope.sessionId ? (this.state.sessions[scope.sessionId]?.accountId ?? null) : (scope.accountId ?? null);
+    return scope.sessionId
+      ? (scope.accountId ?? this.state.sessions[scope.sessionId]?.accountId ?? null)
+      : (scope.accountId ?? null);
   }
 
   /**
@@ -1074,7 +1096,7 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
 
   private fetchModelCatalog(scope: ModelsScope, explicitForce = false): Promise<ModelCatalog> {
     const sessionId = scope.sessionId ?? undefined;
-    const accountId = scope.accountId ?? undefined;
+    const accountId = sessionId ? undefined : (scope.accountId ?? undefined);
     const providerId = scope.providerId && scope.providerId !== "muse" ? scope.providerId : undefined;
     const options = explicitForce ? { refresh: true } : undefined;
     if (this.client.listModelCatalog) {
@@ -1240,7 +1262,9 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       }
       return changed ? { ...s, modelsStatus } : s;
     });
-    this.readAfterHostChange({});
+    if (this.state.env?.museFound !== false) {
+      this.readAfterHostChange({});
+    }
     if (here !== "default") {
       this.readAfterHostChange(scope);
     }
@@ -1283,12 +1307,18 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
    * closed under work this client can see (a turn, a workflow run, a subagent, a background task, a research run);
    * the server refuses while a turn, approval or research run is open, and that refusal is the toast.
    */
-  async restartMuse(): Promise<boolean> {
+  async restartMuse(providerOverride?: ProviderId | null): Promise<boolean> {
     if (!this.client.restartHosts || this.state.busy["models:restart"]) {
       return false;
     }
+    const activeScope = this.modelsScope();
+    const targetProvider = providerOverride ?? activeScope.providerId ?? this.state.threadProvider.providerId;
+    const targetLabel =
+      targetProvider === "muse"
+        ? "Muse"
+        : (this.state.providers?.find((p) => p.id === targetProvider)?.displayName ?? providerBadgeName(targetProvider));
     if (anyWorkRunning(this.state)) {
-      this.toast("info", MODEL_COPY.restartRunning, "Restart Muse once it has finished.");
+      this.toast("info", MODEL_COPY.restartRunning, `Restart ${targetLabel} once it has finished.`);
       return false;
     }
     this.setBusy("models:restart", true);
@@ -1297,7 +1327,7 @@ await Promise.all([this.refresh(), this.loadPlanUsage()]);
       this.modelsHostChanged();
       return true;
     } catch (error) {
-      this.toast("error", "Could not restart Muse", errorMessage(error));
+      this.toast("error", `Could not restart ${targetLabel}`, errorMessage(error));
       return false;
     } finally {
       this.setBusy("models:restart", false);
@@ -1534,7 +1564,7 @@ if (rev === this.yoloSettingsRev) {
       }
       this.refreshModelsInUse();
     } else if (targetRoute.kind === "settings") {
-      void this.refreshModels({ navigation: true });
+      this.refreshModelsInUse(true);
       void this.refreshLinuxSetup();
       void this.refreshLinuxDesktop();
       if (this.state.titleSettings === null) void this.loadTitleSettings();
@@ -2185,16 +2215,27 @@ if (rev === this.yoloSettingsRev) {
         break;
       }
       case "host": {
+        const hostLabel =
+          event.providerName ??
+          (event.providerId
+            ? (event.providerId === "muse"
+                ? "Muse"
+                : (this.state.providers?.find((p) => p.id === event.providerId)?.displayName ?? providerBadgeName(event.providerId)))
+            : null) ??
+          (this.state.threadProvider.providerId !== "muse" || this.state.env?.museFound === false
+            ? "Provider"
+            : "Muse");
         if (event.state === "failed" || event.state === "exited") {
-          this.update((st) => ({ ...st, hostError: event.message }));
-          const headline = event.state === "failed" ? "Muse could not start" : "Muse stopped unexpectedly";
+          this.update((st) => ({ ...st, hostError: event.message, hostErrorProviderId: event.providerId ?? null }));
+          const headline = event.state === "failed" ? `${hostLabel} could not start` : `${hostLabel} stopped unexpectedly`;
           this.toast("error", headline, event.message);
           if (event.state === "exited") {
             this.modelsHostExited();
           }
         } else if (event.state === "restarted") {
-          this.update((st) => ({ ...st, hostError: null }));
-          this.toast("info", "Muse hosts restarted", event.message);
+          this.update((st) => ({ ...st, hostError: null, hostErrorProviderId: null }));
+          const restartHeadline = hostLabel === "Muse" ? "Muse hosts restarted" : `${hostLabel} hosts restarted`;
+          this.toast("info", restartHeadline, event.message);
           void this.loadYoloSettings();
           void this.loadSandboxSettings();
           this.modelsHostChanged();
@@ -3221,21 +3262,23 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
   private liveEdges(sessionId: string, thread: string, before: SessionSummary["live"] | undefined, after: SessionSummary["live"] | undefined,): NotifyEvent[] {
     if (!after) return [];
     const notes: NotifyEvent[] = [];
+    const sess = this.state.sessions[sessionId];
+    const actor = providerActorName(sess?.providerId ?? this.state.threadProvider.providerId, this.state.providers);
 
     const hasNewPendingApprovals = (after.pendingApprovals ?? 0) > 0 && (before?.pendingApprovals ?? 0) === 0;
     const shouldAnnounceApproval = !this.bypassArmed(sessionId) || this.hasUnanswerableApproval(sessionId);
 
     if (hasNewPendingApprovals && shouldAnnounceApproval) {
-      notes.push({ kind: "approval", sessionId, thread });
+      notes.push({ kind: "approval", sessionId, thread, actor });
     }
 
     if ((after.pendingInputs ?? 0) > 0 && (before?.pendingInputs ?? 0) === 0) {
-      notes.push({ kind: "question", sessionId, thread });
+      notes.push({ kind: "question", sessionId, thread, actor });
     }
 
     if (after.activeTurnId === null && before?.activeTurnId != null && after.lastTerminal) {
       const isFailedOutcome = Boolean(after.lastError) || after.lastTerminal === "failed";
-      notes.push({ kind: "finished", sessionId, thread, failed: isFailedOutcome });
+      notes.push({ kind: "finished", sessionId, thread, failed: isFailedOutcome, actor });
     }
 
     const currentGoalStatus = after.goal?.status ?? null;
@@ -3387,16 +3430,17 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
   public clarify(request: UserInputRequest, content: string): Promise<void> { return this.settleInput(request, () => this.client.clarifyUserInput(request.sessionId, request.userInputId, content), "Reply not sent"); }
 
   setDefaultModelForScope(scope: ModelsScope | string, modelId: string | null, options: { typed?: boolean } = {},): void {
+    const effectiveScope = typeof scope === "string" ? scope : this.resolveModelsScope(scope);
     if (modelId === null || modelId === "") {
-      this.setPrefs(patchDefaultModelForScope(this.state.prefs, scope, null, false));
+      this.setPrefs(patchDefaultModelForScope(this.state.prefs, effectiveScope, null, false));
       return;
     }
     const cleanId = modelId.trim();
     if (!cleanId) {
-      this.setPrefs(patchDefaultModelForScope(this.state.prefs, scope, null, false));
+      this.setPrefs(patchDefaultModelForScope(this.state.prefs, effectiveScope, null, false));
       return;
     }
-    const availableModels = modelsFor(this.state, scope);
+    const availableModels = modelsFor(this.state, effectiveScope);
     const catalogMatch = availableModels.find((m) => m.modelId === cleanId);
     const isUnlistedAttempt = !catalogMatch && (options.typed ?? true);
 
@@ -3404,12 +3448,12 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
       this.toast("info", "That is not a model id", modelIdError(cleanId) ?? undefined); return;
     }
     this.noteContributorPick(cleanId, catalogMatch);
-    this.setPrefs(patchDefaultModelForScope(this.state.prefs, scope, cleanId, isUnlistedAttempt));
+    this.setPrefs(patchDefaultModelForScope(this.state.prefs, effectiveScope, cleanId, isUnlistedAttempt));
   }
 
   async setModel(modelId: string, options: { typed?: boolean; scope?: ModelsScope } = {}): Promise<boolean> {
     const cleanId = modelId.trim();
-    const effectiveScope = options.scope ?? this.modelsScope();
+    const effectiveScope = this.resolveModelsScope(options.scope);
     const { models: candidates, fallback: isFallbackList } = modelsShown(this.state, effectiveScope);
     const catalogHit = candidates.find((m) => m.modelId === cleanId);
 
@@ -3458,9 +3502,25 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
       return null;
     }
     if (scope.providerId && scope.providerId !== "muse") {
-      return this.state.providerAccounts.find((account) => account.id === accountId)?.name ?? accountId;
+      const fromAccounts = this.state.providerAccounts.find((account) => account.id === accountId)?.name?.trim();
+      if (fromAccounts) return fromAccounts;
+      const fromProviders = this.state.providers
+        ?.find((p) => p.id === scope.providerId)
+        ?.accounts.find((a): a is ProviderAccountView => "providerId" in a && a.id === accountId)
+        ?.name?.trim();
+      if (fromProviders) return fromProviders;
+      return accountId;
     }
-    return this.state.accounts?.find((account) => account.id === accountId)?.name ?? accountId;
+    return this.state.accounts?.find((account) => account.id === accountId)?.name?.trim() || accountId;
+  }
+
+  private scopeProviderLabel(scope: ModelsScope): string {
+    return scopeProviderLabel(
+      scope.providerId,
+      this.modelsAccount(scope),
+      this.state.providers,
+      this.state.providerAccounts,
+    );
   }
 
   /** The notice every Contributor model carries, once a switch to one has taken: a refused switch leaves it unsaid and unspent. */
@@ -3474,15 +3534,21 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
    * did not load (`standIn`) has not confirmed it, and what the new model does with the effort.
    */
   private settleModel(id: string, unlisted: boolean, standIn: string | null, scopeOverride?: ModelsScope): void {
-    const scope = scopeOverride ?? this.modelsScope();
-    const providerLabel = scope.providerId && scope.providerId !== "muse" ? providerBadgeName(scope.providerId) : "Muse";
+    const scope = this.resolveModelsScope(scopeOverride);
+    const isMuse = !scope.providerId || scope.providerId === "muse";
+    const providerLabel = this.scopeProviderLabel(scope);
+    const subjectLabel = subjectProviderLabel(providerLabel);
     if (standIn !== null) {
-      this.toast("info", MODEL_COPY.unconfirmed(id, standIn), MODEL_COPY.unconfirmedDetail);
+      const unconfirmedDetail =
+        isMuse
+          ? MODEL_COPY.unconfirmedDetail
+          : `Its model list did not load. ${subjectLabel} checks access when you send a prompt.`;
+      this.toast("info", MODEL_COPY.unconfirmed(id, standIn), unconfirmedDetail);
     } else if (unlisted) {
       this.toast(
         "info",
-        providerLabel === "Muse" ? `Using ${id}, which your Muse did not list` : `Using ${id}, which ${providerLabel} did not list`,
-        `${providerLabel} checks access when you send a prompt.`,
+        isMuse ? `Using ${id}, which your Muse did not list` : `Using ${id}, which ${providerLabel} did not list`,
+        `${subjectLabel} checks access when you send a prompt.`,
       );
     }
     // A new model starts the effort notes over: the level wished for may be one it does not have.
@@ -3500,7 +3566,8 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
    * it again when new threads already follow Muse changes nothing, so it says nothing either.
    */
   clearModelPref(scopeOverride?: ModelsScope): void {
-    const scope = scopeOverride ?? this.modelsScope();
+    const scope = this.resolveModelsScope(scopeOverride);
+    const isMuse = !scope.providerId || scope.providerId === "muse";
     const pref = defaultModelForScope(this.state.prefs, scope);
     if (pref.modelId === null) {
       return;
@@ -3508,10 +3575,10 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
     this.setPrefs(patchDefaultModelForScope(this.state.prefs, scope, null, false));
     const { models } = modelsShown(this.state, scope);
     const followed = models.find((m) => m.isDefault);
-    const noticed = this.noteDefaultContributor(followed);
+    const noticed = isMuse ? this.noteDefaultContributor(followed) : false;
     const route = this.state.route;    if (route.kind === "thread" && !noticed) {
       const current = this.state.threads[route.sessionId]?.fold.meta.modelId;
-      const providerLabel = scope.providerId && scope.providerId !== "muse" ? providerBadgeName(scope.providerId) : "Muse";
+      const providerLabel = this.scopeProviderLabel(scope);
       this.toast("info", `New threads will use ${providerLabel}'s default`, current ? `This thread stays on ${modelDisplayName(current)}.` : undefined);
     }
   }
@@ -3592,13 +3659,13 @@ this.patchFold(sessionId, (f) => removeEcho(f, echo.localId));
   }
 
   private sessionProviderId(sessionId: string): ProviderId {
-    return this.state.sessions[sessionId]?.providerId ?? "muse";
+    const sess = this.state.sessions[sessionId];
+    return sess?.providerId ?? (sess?.modelId?.toLowerCase().startsWith("muse") ? "muse" : this.state.threadProvider.providerId);
   }
 
   private sessionProviderLabel(sessionId?: string | null): string {
-    const providerId = sessionId ? this.sessionProviderId(sessionId) : "muse";
-    if (providerId === "muse") return "Muse";
-    return this.state.providers?.find((p) => p.id === providerId)?.displayName ?? providerBadgeName(providerId);
+    const sess = sessionId ? this.state.sessions[sessionId] : null;
+    return sessionProviderDisplayName(sess, this.state.threadProvider.providerId, this.state.providers, this.state.providerAccounts);
   }
 
   private sessionCapabilities(sessionId: string): ProviderCapabilities | null {
@@ -4458,7 +4525,7 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
       const saved = id === null
         ? await this.client.createProviderAccount!(input)
         : await this.client.updateProviderAccount!(id, input);
-      await Promise.all([this.loadProviders(true), this.loadPlanUsage({ background: true })]);
+      await Promise.all([this.loadProviders(true), this.refresh(), this.loadPlanUsage({ background: true })]);
       void this.refreshModels({ providerId: saved.providerId, accountId: saved.id, force: true });
       this.toast("success", id === null ? `Added ${saved.name}` : `Saved ${saved.name}`);
       return saved;
@@ -5161,7 +5228,7 @@ if (updated) {
       await this.refresh();
       this.setAddProjectOpen(false);
 
-      const msgDetail = cloneResult.warning ? `Muse could not list its threads yet: ${cloneResult.warning}` : cloneResult.cwd;
+      const msgDetail = cloneResult.warning ? `Could not list existing threads yet: ${cloneResult.warning}` : cloneResult.cwd;
       this.toast(
         "info",
         moveSessionId
@@ -5193,7 +5260,7 @@ await this.refresh();
       this.setAddProjectOpen(false);
 
       if (addedProject.warning) {
-        this.toast("info", "Project added", `Muse could not list its threads yet: ${addedProject.warning}`);
+        this.toast("info", "Project added", `Could not list existing threads yet: ${addedProject.warning}`);
       }
       this.newThread(addedProject.cwd);
       return true;
@@ -5533,7 +5600,7 @@ this.setSkills(cwd, {
     const executeShellInSession = async (sessionId: string): Promise<boolean> => {
       const threadState = this.state.threads[sessionId];
       if (threadState?.readOnly) {
-        this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another Muse session has it open."); return false;
+        this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another session has it open."); return false;
       }
 
       const operationKey = `shell:${sessionId}`;
@@ -6354,7 +6421,7 @@ ${codeFence}`;
   private async setGoal(sessionId: string, objective: string, typed: string, options: TurnDelivery): Promise<boolean> {
     const threadState = this.state.threads[sessionId];
     if (threadState?.readOnly) {
-      this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another Muse session has it open."); return false;
+      this.toast("info", "This thread is read-only here", threadState.readOnlyReason ?? "Another session has it open."); return false;
     }
 
     try { await this.client.goal(sessionId, "set", objective);
@@ -6739,7 +6806,11 @@ this.upsertSession(forkedSession);
       const parsedTurnId = turnIdOf(targetAgentId);
 
       if (parsedTurnId === null && !workflowAttemptInfo && !itemDirect && cachedNativeStates === null) {
-        const projection = crewView(fold, this.state.sessions[sessionId] ?? null, this.platform.now());
+        const sess = this.state.sessions[sessionId] ?? null;
+        const projection = crewView(fold, sess, this.platform.now(), {
+          providerId: sess?.providerId ?? (sess?.modelId?.toLowerCase().startsWith("muse") ? "muse" : this.state.threadProvider.providerId),
+          providers: this.state.providers,
+        });
         cachedNativeStates = new Map(projection.subagents.map((agent) => [agent.id, agent.state]));
       }
 
@@ -6811,6 +6882,8 @@ return true;
       skipped: this.state.crew.skipped,
       models: this.state.models,
       researchRuns: thread.researchRuns,
+      providerId: session?.providerId ?? (session?.modelId?.toLowerCase().startsWith("muse") ? "muse" : this.state.threadProvider.providerId),
+      providers: this.state.providers,
     });
     const liveRuns = currentCrew.runs.filter((r) => runLive(r) && r.runId !== null);
     const liveTasks = currentCrew.tasks.filter((t) => t.state === "working" || t.state === "no-update" || t.state === "waiting-on-you");

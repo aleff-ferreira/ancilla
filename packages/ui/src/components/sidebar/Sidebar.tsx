@@ -55,8 +55,8 @@ export const REORDER_SLOP = DRAG_CONFIG.reorderSlopThreshold;
 const COPY_CONSTS = {
   autoUpdateDesc: "Download new versions in the background and install them when Ancilla closes",
   emptyHeading: "No projects yet",
-  emptyDesc: "Add a folder to start a thread. Threads you ran from the Muse terminal show up here on their own.",
-  searchingThreads: "Looking for Muse threads",
+  emptyDesc: "Add a folder to start a thread. Threads started from supported CLIs appear here automatically.",
+  searchingThreads: "Looking for threads",
   macReveal: "Reveal in Finder",
   winReveal: "Open in File Explorer",
   otherReveal: "Open folder",
@@ -1639,6 +1639,10 @@ function SidebarBottomBar() {
   const connectionReason = useApp((s) => s.connectionReason);
   const scanningForThreads = useApp((s) => s.discovering);
   const daemonIssue = useApp((s) => s.hostError);
+  const daemonIssueProviderId = useApp((s) => s.hostErrorProviderId ?? null);
+
+  const threadProvider = useApp((s) => s.threadProvider);
+  const providers = useApp((s) => s.providers);
 
   const hasAltProviderAvailable = useApp((s) => {
     const customAccts = s.providerAccounts ?? [];
@@ -1651,19 +1655,50 @@ function SidebarBottomBar() {
     );
   });
 
+  const activeProviderLabel =
+    threadProvider.providerId === "muse"
+      ? (hostEnv?.museFound === false ? null : "Muse")
+      : (providers?.find((p) => p.id === threadProvider.providerId)?.displayName ?? providerBadgeName(threadProvider.providerId));
+
+  const readyMessage =
+    threadProvider.providerId !== "muse"
+      ? `${activeProviderLabel ?? "Provider"} ready`
+      : hasAltProviderAvailable && hostEnv?.museFound === false
+        ? "Providers ready"
+        : hostEnv?.platform === "win32" && hostEnv.runtime !== "native" && hostEnv.museFound
+          ? `Muse in WSL (${hostEnv.defaultDistro ?? "Ubuntu"})`
+          : hostEnv?.museFound === false
+            ? "Providers ready"
+            : hasAltProviderAvailable
+              ? "Providers ready"
+              : "Muse ready";
+
+  const ignoreMuseIssue =
+    (daemonIssueProviderId === "muse" || daemonIssueProviderId === null) &&
+    hasAltProviderAvailable &&
+    threadProvider.providerId !== "muse";
+  const issueProviderLabel =
+    daemonIssueProviderId !== null
+      ? daemonIssueProviderId === "muse"
+        ? "Muse"
+        : (providers?.find((p) => p.id === daemonIssueProviderId)?.displayName ?? providerBadgeName(daemonIssueProviderId))
+      : activeProviderLabel;
+
   const connectionBanner = serverConnection === "lost"
     ? connectionReason === "unauthorized"
       ? { dotClass: "bg-danger", message: "Sign in required" }
       : { dotClass: "bg-warn", message: "Reconnecting to Ancilla" }
     : daemonIssue
-      ? hasAltProviderAvailable
-        ? { dotClass: "bg-ok", message: "Providers ready" }
-        : { dotClass: "bg-danger", message: "Muse needs attention" }
-      : hostEnv?.platform === "win32" && hostEnv.runtime !== "native"
-        ? { dotClass: "bg-ok", message: `Muse in WSL (${hostEnv.defaultDistro ?? "Ubuntu"})` }
-        : { dotClass: "bg-ok", message: "Muse ready" };
+      ? ignoreMuseIssue
+        ? { dotClass: "bg-ok", message: readyMessage }
+        : { dotClass: "bg-danger", message: `${issueProviderLabel ?? "Provider"} needs attention` }
+      : { dotClass: "bg-ok", message: readyMessage };
 
-  const footerHoverText = daemonIssue ?? (hostEnv?.musePath ? `${hostEnv.musePath}  |  Ancilla ${hostEnv.version}` : `Ancilla ${hostEnv?.version ?? ""}`);
+  const footerHoverText =
+    (daemonIssue && !ignoreMuseIssue ? daemonIssue : null) ??
+    (threadProvider.providerId === "muse" && hostEnv?.musePath
+      ? `${hostEnv.musePath}  |  Ancilla ${hostEnv.version}`
+      : `Ancilla ${hostEnv?.version ?? ""}`.trim());
 
   const bottomNavButtons = [
     hideAssistantChip || !hasAssistantGlance ? { id: "asst", tip: "Assistant: memory and tasks", label: "Assistant", icon: <BrainIcon size={14} />, dest: { kind: "assistant" as const } } : null,
@@ -1688,8 +1723,8 @@ function SidebarBottomBar() {
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1">
           <TipIconButton
-            tip="Refresh threads from Muse"
-            label="Refresh threads from Muse"
+            tip="Refresh threads"
+            label="Refresh threads"
             icon={<ArrowsClockwiseIcon size={14} className={cn(scanningForThreads && "animate-spin")} />}
             onClick={() => void ctrl.discoverAll()}
             disabled={scanningForThreads}

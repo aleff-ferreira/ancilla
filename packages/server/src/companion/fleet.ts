@@ -30,13 +30,57 @@ export function isLocalOrTailscaleUrl(url: string | null | undefined): boolean {
   try {
     const parsed = new URL(url.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const host = rawHost.endsWith(".") ? rawHost.slice(0, -1) : rawHost;
     if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
-    if (host.endsWith(".ts.net")) return true;
-    const cgnat = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
+    if (host.length > 7 && host.endsWith(".ts.net") && !host.startsWith(".") && !host.includes("..")) return true;
+    const cgnat = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
     if (cgnat) {
       const octet2 = Number(cgnat[1]);
-      return octet2 >= 64 && octet2 <= 127;
+      const octet3 = Number(cgnat[2]);
+      const octet4 = Number(cgnat[3]);
+      return octet2 >= 64 && octet2 <= 127 && octet3 <= 255 && octet4 <= 255;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true for self-hosted model endpoint URLs on loopback, Tailscale, private LAN RFC 1918
+ * IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), mDNS `*.local`, or private IPv6 ULA /
+ * link-local ranges. Rejects public domains that merely start with numeric labels (e.g. `10.evil.com`).
+ *
+ * NOTE: Keep `isLocalOrTailscaleUrl` (loopback + Tailscale only) for fail-closed Tailscale mesh
+ * peer origin filtering in `companion/mesh.ts`.
+ */
+export function isLocalOrPrivateNetworkUrl(url: string | null | undefined): boolean {
+  if (isLocalOrTailscaleUrl(url)) return true;
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const host = rawHost.endsWith(".") ? rawHost.slice(0, -1) : rawHost;
+    if (host.length > 6 && host.endsWith(".local") && !host.startsWith(".") && !host.includes("..")) {
+      return true;
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      const c = Number(ipv4[3]);
+      const d = Number(ipv4[4]);
+      if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        if (a === 10) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+      }
+      return false;
+    }
+    if (host.includes(":") && /^(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/i.test(host)) {
+      return true;
     }
     return false;
   } catch {

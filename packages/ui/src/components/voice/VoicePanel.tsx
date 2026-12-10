@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
+import { providerBadgeName } from "../../model/models.js";
 import type { ProviderId, VoiceBrainSetting, VoiceConversationView, VoiceSettingsView, VoiceStatusView } from "../../types.js";
 import { Chip, Notice } from "../assistant/parts.js";
 import { ModelPick, Pick, Row, Section, buildProviderAccountOptions, voiceProviderKey } from "../settings/layout.js";
@@ -71,7 +72,7 @@ const DEFAULT_VOICE_STATUS: VoiceStatusView = {
     speed: 1,
     refine: true,
     ttsSteps: 4,
-    brain: { kind: "muse", model: null, accountId: null },
+    brain: { kind: "assistant" },
     speech: { kind: "local" },
     proactive: false,
     interruptPilot: false,
@@ -82,7 +83,7 @@ const DEFAULT_VOICE_STATUS: VoiceStatusView = {
     hasKey: false,
     hasSpeechKey: false,
   },
-  brain: { label: "Muse", local: false, problem: null },
+  brain: { label: "Assistant", local: false, problem: null },
   voices: [],
   latency: { turns: 0, firstAudio: { n: 0, p50: null, p95: null }, endpoint: { n: 0, p50: null, p95: null } },
 };
@@ -422,6 +423,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
   const controller = useController();
   const accounts = useApp((s) => s.accounts);
   const providers = useApp((s) => s.providers);
+  const threadProvider = useApp((s) => s.threadProvider);
 
   useEffect(() => {
     if (typeof controller.loadAccounts === "function") {
@@ -435,6 +437,7 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
   const { settings } = props;
   const brain = settings.brain;
   const isCustom = brain.kind === "openai" || brain.kind === "anthropic" || brain.kind === "google";
+  const voiceKey = voiceProviderKey(brain);
 
   const voiceProviderOptions = useMemo(
     () =>
@@ -443,13 +446,19 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
         includeCustom: true,
         includeNone: true,
         customLabel: "Custom endpoint",
+        currentValue: voiceKey,
       }),
-    [accounts, providers],
+    [accounts, providers, voiceKey],
   );
 
-  const voiceKey = voiceProviderKey(brain);
-  const explicitBrain = brain.kind === "provider" ? brain : brain.kind === "muse"
-    ? { kind: "provider" as const, providerId: "muse" as const, accountId: brain.accountId ?? null, model: brain.model } : null;
+  const explicitBrain =
+    voiceKey === "assistant"
+      ? null
+      : brain.kind === "provider"
+        ? brain
+        : brain.kind === "muse"
+          ? { kind: "provider" as const, providerId: "muse" as const, accountId: brain.accountId ?? null, model: brain.model }
+          : null;
 
   const [draft, setDraft] = useState<{ kind: "openai" | "anthropic" | "google"; baseUrl: string; model: string; apiKey: string; local: boolean; apiKeyEnv: string }>({
     kind: brain.kind === "anthropic" || brain.kind === "google" ? brain.kind : "openai",
@@ -486,17 +495,13 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
   }, [controller, isCustom, rescan]);
 
   useEffect(() => {
-    if (typeof controller.refreshModels !== "function") return;
-    if (brain.kind === "muse") {
-      void controller.refreshModels({ navigation: true, accountId: brain.accountId ?? null });
-    } else if (brain.kind === "provider") {
-      void controller.refreshModels({
-        navigation: true,
-        providerId: brain.providerId,
-        accountId: brain.accountId ?? null,
-      });
-    }
-  }, [controller, brain]);
+    if (typeof controller.refreshModels !== "function" || voiceKey === "assistant" || !explicitBrain) return;
+    void controller.refreshModels({
+      navigation: true,
+      ...(explicitBrain.providerId !== "muse" ? { providerId: explicitBrain.providerId } : {}),
+      accountId: explicitBrain.accountId ?? null,
+    });
+  }, [controller, voiceKey, explicitBrain?.providerId, explicitBrain?.accountId]);
 
   const choose = (key: string) => {
     setTest(null);
@@ -670,28 +675,40 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
           </Row>
         </>
       ) : null}
-      {brain.kind !== "none" ? (
-        <Row
-          label="Try it"
-          description={
-            props.status.brain.problem ??
-            (test
-              ? test.text
-              : brain.kind === "muse" || (brain.kind === "provider" && brain.providerId !== "api")
-                ? `${brain.kind === "muse" ? "Muse" : "CLI"} is tried by starting a call.`
-                : "Sends one short message and times the answer.")
-          }
-        >
-          {isCustom || (brain.kind === "provider" && brain.providerId === "api") ? (
-            <div className="flex items-center gap-2">
-              {test ? <Chip tone={test.ok ? "ok" : "danger"}>{test.ok ? "Works" : "Failed"}</Chip> : null}
-              <Button size="sm" variant="secondary" loading={testing} onClick={() => void runTest()}>
-                Test
-              </Button>
-            </div>
-          ) : null}
-        </Row>
-      ) : null}
+      {brain.kind !== "none" ? (() => {
+        const followingApi = voiceKey === "assistant" && (props.status.brain.local || threadProvider.providerId === "api");
+        const canRunDirectTest = isCustom || (explicitBrain !== null && explicitBrain.providerId === "api") || followingApi;
+        const callOnlyLabel =
+          voiceKey === "assistant"
+            ? (props.status.brain.label || "The active provider")
+            : explicitBrain?.providerId === "muse"
+              ? "Muse"
+              : explicitBrain
+                ? (providers?.find((p) => p.id === explicitBrain.providerId)?.displayName ?? providerBadgeName(explicitBrain.providerId))
+                : "The active provider";
+        return (
+          <Row
+            label="Try it"
+            description={
+              props.status.brain.problem ??
+              (test
+                ? test.text
+                : !canRunDirectTest
+                  ? `${callOnlyLabel} is tried by starting a call.`
+                  : "Sends one short message and times the answer.")
+            }
+          >
+            {canRunDirectTest ? (
+              <div className="flex items-center gap-2">
+                {test ? <Chip tone={test.ok ? "ok" : "danger"}>{test.ok ? "Works" : "Failed"}</Chip> : null}
+                <Button size="sm" variant="secondary" loading={testing} onClick={() => void runTest()}>
+                  Test
+                </Button>
+              </div>
+            ) : null}
+          </Row>
+        );
+      })() : null}
     </Section>
   );
 }

@@ -139,7 +139,8 @@ export function BackgroundTaskRow(props: BackgroundTaskRowProps) {
   const taskDetails = task.taskInfo ?? null;
   const commandLabel = taskDetails?.command ?? task.name;
   const isStopping = task.pending === "stop";
-  const initiatorLabel = initiatorText(taskDetails?.initiator ?? null);
+  const actor = task.actor ?? "Muse";
+  const initiatorLabel = initiatorText(taskDetails?.initiator ?? null, actor);
   const tailOutput = taskDetails?.tail ?? null;
   const runDuration = isLive ? task.runningMs : task.durationMs;
 
@@ -239,7 +240,7 @@ export function BackgroundTaskRow(props: BackgroundTaskRowProps) {
           </Button>
         ) : null}
         {hasFailed ? (
-          <Tip label="Muse does not offer running a background task again">
+          <Tip label={`${actor} does not offer running a background task again`}>
             <Button size="xs" variant="ghost" disabled aria-label={`Run ${commandLabel} again`}>
               <ArrowClockwiseIcon size={12} />
               <span className="lbl">Run again</span>

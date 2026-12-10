@@ -9,7 +9,7 @@ import { shallowEqual, useApp, useController } from "../../app/context.js";
 import { useSampled } from "../../app/sampled.js";
 import { loadDraft, saveDraft } from "../../model/controller.js";
 import { basename, formatDuration, formatSpeed, formatTokens } from "../../model/format.js";
-import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelsKey, modelsStanding, providerBadgeName, restartAction, selectedValue, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
+import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, isLocalOrPrivateEndpointUrl, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelsKey, modelsStanding, providerBadgeName, restartAction, scopeProviderLabel, selectedValue, sessionProviderDisplayName, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
 import { planAccount } from "../../model/plan.js";
 import { publishedModelIds } from "../../model/pricing.js";
 import { matchSlash, parseSlash, resolveSlash, slashCommands, type SlashCommand } from "../../model/slash.js";
@@ -66,25 +66,6 @@ function useDraft(storageKey: string): [string, (nextVal: string) => void] {
   }, [storageKey]);
 
   return [draftValue, updateDraft];
-}
-
-function isLocalOrTailscaleEndpointUrl(url: string | null | undefined): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
-    if (host.endsWith(".ts.net")) return true;
-    const cgnat = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
-    if (cgnat) {
-      const octet2 = Number(cgnat[1]);
-      return octet2 >= 64 && octet2 <= 127;
-    }
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 /** Slash menu state payload paired with its input prefix string. */
@@ -186,7 +167,7 @@ function useModelsScope(sessionId: string | null, cwd: string | null): {
 
   const scope = useMemo<ModelsScope>(() => {
     if (sessionId) {
-      return providerId !== "muse" ? { sessionId, providerId } : { sessionId };
+      return providerId !== "muse" ? { sessionId, providerId, accountId } : { sessionId };
     }
     return providerId !== "muse" ? { providerId, accountId } : { accountId };
   }, [sessionId, accountId, providerId]);
@@ -223,10 +204,11 @@ function useModelSource() {
   const defaultLogin = useApp((st) => st.defaultLogin);
   const planUsageAccounts = useApp((st) => st.planUsageAccounts);
   const providers = useApp((st) => st.providers);
+  const providerAccounts = useApp((st) => st.providerAccounts);
 
   return useMemo(
-    () => ({ models, accountModels, modelsStatus, accounts, defaultLogin, planUsageAccounts, providers }),
-    [models, accountModels, modelsStatus, accounts, defaultLogin, planUsageAccounts, providers],
+    () => ({ models, accountModels, modelsStatus, accounts, defaultLogin, planUsageAccounts, providers, providerAccounts }),
+    [models, accountModels, modelsStatus, accounts, defaultLogin, planUsageAccounts, providers, providerAccounts],
   );
 }
 
@@ -437,11 +419,15 @@ export function Composer(props: ComposerProps) {
     [projectSkills?.skills, props.sessionId],
   );
 
-  const { scope: activeScope, providerId: activeProviderId } = useModelsScope(props.sessionId, props.cwd);
-  const activeProviderLabel = useApp((st) => {
-    if (activeProviderId === "muse") return "Muse";
-    return st.providers?.find((p) => p.id === activeProviderId)?.displayName ?? providerBadgeName(activeProviderId);
-  });
+  const { scope: activeScope, providerId: activeProviderId, accountId: activeAccountId } = useModelsScope(props.sessionId, props.cwd);
+  const activeProviderLabel = useApp((st) =>
+    sessionProviderDisplayName(
+      { providerId: activeProviderId, accountId: activeAccountId, modelId: null },
+      activeProviderId,
+      st.providers,
+      st.providerAccounts,
+    ),
+  );
   const catalogSource = useModelSource();
   const isModelSlash = isSlashActive && /^\/models?\s/i.test(composerText);
 
@@ -819,6 +805,7 @@ export function ModelIdForm(props: {
   onDone?: () => void;
   onCancel?: () => void;
   label?: string;
+  placeholder?: string;
 }) {
   const [candidateText, setCandidateText] = useState("");
   const [submissionActive, setSubmissionActive] = useState(false);
@@ -855,7 +842,7 @@ export function ModelIdForm(props: {
           type="text"
           value={candidateText}
           onChange={(e) => setCandidateText(e.currentTarget.value)}
-          placeholder={publishedModelIds()[0] ?? "model-id"}
+          placeholder={props.placeholder ?? "model-id"}
           spellCheck={false}
           autoComplete="off"
           aria-invalid={formatError !== null}
@@ -965,9 +952,16 @@ function ModelMenuBody(props: { menu: ModelMenu; scope: ModelsScope; onOther: ()
           {MODEL_COPY.refresh}
         </MenuItem>
       ) : null}
-      {(!props.scope.providerId || props.scope.providerId === "muse") && controller.client.restartHosts ? (
-        <MenuItem icon={<ArrowClockwiseIcon size={14} />} keepOpen disabled={restart.disabled} hint={restart.hint ?? undefined} onSelect={() => void controller.restartMuse()}>
-          {MODEL_COPY.restart}
+      {controller.client.restartHosts && props.scope.providerId !== "api" ? (
+        <MenuItem
+          icon={<ArrowClockwiseIcon size={14} />}
+          keepOpen
+          disabled={restart.disabled}
+          hint={restart.hint ?? undefined}
+          onSelect={() => void controller.restartMuse(props.scope.providerId ?? "muse")}>
+          {!props.scope.providerId || props.scope.providerId === "muse"
+            ? MODEL_COPY.restart
+            : `Restart ${providerBadgeName(props.scope.providerId)}`}
         </MenuItem>
       ) : null}
       {menu.footer.line || menu.footer.builtIn || menu.footer.hint ? (
@@ -1066,6 +1060,7 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
         description="Type any model id. Ancilla will verify that the provider accepts it.">
         <ModelIdForm
           label="Model id"
+          placeholder={isMuse ? (publishedModelIds()[0] ?? "model-id") : "model-id"}
           onUse={handleCustomModelSubmission}
           onDone={() => setModalActive(false)}
           onCancel={() => setModalActive(false)} />
@@ -1208,7 +1203,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
                     label={prov.id === "api" ? `API · ${acct.name}` : `${providerBadgeName(prov.id)} · ${acct.name}`}
                     description={
                       prov.id === "api"
-                        ? (!acct.hasApiKey && !isLocalOrTailscaleEndpointUrl(acct.apiBaseUrl)
+                        ? (!acct.hasApiKey && acct.id !== "api-mesh-local" && !isLocalOrPrivateEndpointUrl(acct.apiBaseUrl)
                             ? "Missing API key — edit in Settings"
                             : (acct.apiBaseUrl ?? acct.apiKind ?? "Direct API"))
                         : (acct.auth?.summary ?? (acct.auth?.state === "authenticated" ? "Signed in" : "Sign in in Settings"))
@@ -1504,7 +1499,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
 
   const { modelId: preferred, tried } = useApp((st) => defaultModelForScope(st.prefs, scope), shallowEqual);
   const isMuse = providerId === "muse";
-  const providerName = providerBadgeName(providerId);
+  const providerName = scopeProviderLabel(providerId, accountId, catalogStore.providers, catalogStore.providerAccounts);
 
   const scopedPref = isMuse
     ? preferred
@@ -1687,7 +1682,7 @@ function YoloConfirmationModal({
       open={isOpen}
       onOpenChange={onOpenChange}
       title="Turn on YOLO mode?"
-      description="Like muse --yolo: nothing asks for approval in any thread, new threads run without sandbox confinement, and workspaces are trusted. The running Muse hosts restart, interrupting their turns, and threads already open keep the sandbox posture they started with. This stays on until you switch it off.">
+      description="Nothing asks for approval in any thread, new threads run without sandbox confinement where supported, and workspaces are trusted. Running provider hosts restart, interrupting their turns, and threads already open keep the sandbox posture they started with. This stays on until you switch it off.">
       <div className="mt-6 flex justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>
           Keep asking

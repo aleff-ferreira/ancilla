@@ -6,7 +6,7 @@ import { useSampled } from "../../app/sampled.js";
 import type { AncillaController } from "../../model/controller.js";
 import { buildTurns, type EchoAttachment, type LocalEcho, type ThreadFold, type TurnView } from "../../model/fold.js";
 import { describeTool, formatClock, formatDuration, formatFullDate, formatSpeed, formatTokens, parseArgs, toolKind } from "../../model/format.js";
-import { providerBadgeName } from "../../model/models.js";
+import { sessionProviderDisplayName } from "../../model/models.js";
 import { sessionLocalFlag } from "../../model/plan.js";
 import { streamingSpeed, turnCosts, turnSpeeds, type TurnCost, type TurnSpeed } from "../../model/usage.js";
 import { turnCostLabel, turnCostTip } from "../../model/usage-labels.js";
@@ -271,11 +271,14 @@ function UserPromptBubble({ item, sentAt, files = [], sessionId, running, readOn
 }
 
 function useSessionProviderLabel(sessionId?: string | null): string {
-  return useApp((s) => {
-    const pid = sessionId ? s.sessions[sessionId]?.providerId : undefined;
-    if (!pid || pid === "muse") return "Muse";
-    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
-  });
+  return useApp((s) =>
+    sessionProviderDisplayName(
+      sessionId ? s.sessions[sessionId] : null,
+      s.threadProvider.providerId,
+      s.providers,
+      s.providerAccounts,
+    ),
+  );
 }
 
 function LocalShellExecutionRow({ run, sessionId }: { run: ShellRun; sessionId: string }) {

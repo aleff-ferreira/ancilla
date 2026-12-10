@@ -145,7 +145,7 @@ async function handleWork(service: AssistantService, sub: string, req: Assistant
   const mine = ["/tasks", "/suggestions", "/schedules", "/browse"].some((p) => sub === p || sub.startsWith(`${p}/`));
   if (!mine) return null;
   const exec = service.executive;
-  if (!exec) return { status: 503, body: { error: "Tasks need a Muse host, and this server was not given one.", kind: "tasks_unavailable" } };
+  if (!exec) return { status: 503, body: { error: "Tasks need an agent host, and this server was not given one.", kind: "tasks_unavailable" } };
   const store = service.store;
   const tasks = service.tasks;
   const profile = store.getProfile();

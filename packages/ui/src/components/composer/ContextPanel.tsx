@@ -3,7 +3,7 @@ import { Popover } from "radix-ui";
 import { useMemo, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { formatDuration, formatTokens, modelDisplayName } from "../../model/format.js";
-import { providerBadgeName } from "../../model/models.js";
+import { sessionProviderDisplayName } from "../../model/models.js";
 import { sessionLocalFlag } from "../../model/plan.js";
 import { formatCost } from "../../model/pricing.js";
 import { contextBreakdown, contextUsageOf, sessionUsage, type ContextBreakdown, type SessionUsage, type SliceKey } from "../../model/usage.js";
@@ -63,15 +63,15 @@ export function ContextPanel({ sessionId }: { sessionId: string }) {
   const threadState = useApp((s) => s.threads[sessionId] ?? null);
   const session = useApp((s) => s.sessions[sessionId] ?? null);
   const providers = useApp((s) => s.providers);
+  const providerAccounts = useApp((s) => s.providerAccounts);
+  const defaultProviderId = useApp((s) => s.threadProvider.providerId);
   const catalog = useApp((s) => s.models);
 
   const fold = threadState?.fold ?? null;
   const isReadOnly = Boolean(threadState?.readOnly);
   const isTruncated = threadState?.truncated ?? false;
   const providerId = session?.providerId ?? null;
-  const providerName = !providerId || providerId === "muse"
-    ? "Muse"
-    : (providers?.find((p) => p.id === providerId)?.displayName ?? providerBadgeName(providerId));
+  const providerName = sessionProviderDisplayName(session, defaultProviderId, providers, providerAccounts);
   const supportsCompact = session?.capabilities?.supportsCompact
     ?? (providerId && providerId !== "muse" ? providers?.find((p) => p.id === providerId)?.capabilities.supportsCompact : undefined)
     ?? true;

@@ -23,7 +23,7 @@ import {
   type SessionJournal,
 } from "@ancilla/daemon";
 import { isProtectedProjectPath } from "../assistant/brain-step.js";
-import { extractModelMetadataFromOpenAiPayload, isLocalOrTailscaleUrl, type FleetModelDetails } from "../companion/fleet.js";
+import { extractModelMetadataFromOpenAiPayload, isLocalOrPrivateNetworkUrl, type FleetModelDetails } from "../companion/fleet.js";
 import { FileError, listFolder, readProjectFile, resolveInRoot, searchProjectFiles, writeProjectFile } from "../files.js";
 import {
   AnthropicProvider,
@@ -1550,7 +1550,7 @@ export class ApiAgentHost implements AgentHost {
     }
     const apiKey = this.config.resolveApiKey();
     const baseUrl = this.config.baseUrl;
-    const local = this.config.local ?? isLocalOrTailscaleUrl(baseUrl);
+    const local = this.config.local ?? isLocalOrPrivateNetworkUrl(baseUrl);
     const meta = modelMeta ?? this.resolveModelMeta(modelId, this.cachedRemoteModels?.models ?? null);
     const supportsThinking = meta?.supportedReasoningEfforts ? meta.supportedReasoningEfforts.length > 0 : true;
     const clampedEffort: ReasoningEffort | null = !supportsThinking
@@ -1849,7 +1849,7 @@ export class ApiAgentHost implements AgentHost {
     }
     const apiKey = this.config.resolveApiKey();
     const baseUrl = this.config.baseUrl.replace(/\/+$/, "");
-    const local = this.config.local ?? isLocalOrTailscaleUrl(baseUrl);
+    const local = this.config.local ?? isLocalOrPrivateNetworkUrl(baseUrl);
     if (!apiKey && !local) {
       return null;
     }
@@ -2088,7 +2088,7 @@ export class ApiAgentHost implements AgentHost {
       targetModel &&
       this.config.apiKind === "openai" &&
       !this.config.brainFactory &&
-      (this.config.local ?? isLocalOrTailscaleUrl(this.config.baseUrl))
+      (this.config.local ?? isLocalOrPrivateNetworkUrl(this.config.baseUrl))
     ) {
       const rawBase = this.config.baseUrl.replace(/\/+$/, "");
       if (/\/api\/mesh\/v1$/i.test(rawBase)) {
@@ -2492,7 +2492,7 @@ export class ApiAgentHost implements AgentHost {
       }
     }
 
-    const isLocalEndpoint = this.config.local ?? isLocalOrTailscaleUrl(this.config.baseUrl);
+    const isLocalEndpoint = this.config.local ?? isLocalOrPrivateNetworkUrl(this.config.baseUrl);
     if (isLocalEndpoint && effectiveTokens >= Math.floor(params.budget.compactTriggerTokens * 0.9)) {
       const exactMsgTokens = await this.countTokensExact(
         params.modelId,
@@ -2850,7 +2850,7 @@ export class ApiAgentHost implements AgentHost {
     const { session, turnId, prompt, images, signal } = ctx;
     if (!this.config.brainFactory) {
       const configuredKey = this.config.resolveApiKey();
-      const isLocalEndpoint = this.config.local ?? isLocalOrTailscaleUrl(this.config.baseUrl);
+      const isLocalEndpoint = this.config.local ?? isLocalOrPrivateNetworkUrl(this.config.baseUrl);
       if (!configuredKey && !isLocalEndpoint) {
         throw new Error(
           `No API key is saved for "${this.config.accountName ?? "Direct API"}". Open Settings -> Providers -> Edit to save your API key.`,
@@ -3016,7 +3016,7 @@ export class ApiAgentHost implements AgentHost {
     let executedAnyTools = false;
     let didFinishWithoutTools = false;
     const isLocalOpenAi =
-      (this.config.local ?? isLocalOrTailscaleUrl(this.config.baseUrl)) &&
+      (this.config.local ?? isLocalOrPrivateNetworkUrl(this.config.baseUrl)) &&
       this.config.apiKind === "openai" &&
       !this.config.brainFactory;
     const isLocalMeshBase = isLocalOpenAi && /\/api\/mesh\/v1$/i.test(this.config.baseUrl.replace(/\/+$/, ""));

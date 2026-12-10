@@ -7,7 +7,7 @@ import type {
   LocalRuntimeStatusView,
   LocalRuntimeUpdateCheckView,
 } from "../../client.js";
-import { providerBadgeName } from "../../model/models.js";
+import { classifyEndpointLocality, providerBadgeName } from "../../model/models.js";
 import { projectForCwd } from "../../model/status.js";
 import type { AccountView, ApiProviderKind, ProviderAccountView, ProviderAuthStatus, ProviderId, ProviderView } from "../../types.js";
 import { ArrowSquareOutIcon, ArrowsClockwiseIcon, CheckCircleIcon, PencilSimpleIcon, PlusIcon, SignInIcon, TrashIcon, WarningIcon } from "../ui/icons.js";
@@ -130,26 +130,6 @@ function StatusPill(props: { tone: "ok" | "warn" | "neutral"; children: string }
 
 function isProviderAccount(a: ProviderAccountView | AccountView): a is ProviderAccountView {
   return "providerId" in a;
-}
-
-function isLocalEndpointUrl(url: string | null | undefined): boolean {
-  return Boolean(url && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url));
-}
-
-function isTailscaleEndpointUrl(url: string | null | undefined): boolean {
-  if (!url) return false;
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    if (host.endsWith(".ts.net")) return true;
-    const m = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
-    if (m) {
-      const octet2 = Number(m[1]);
-      return octet2 >= 64 && octet2 <= 127;
-    }
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 function authBadge(auth: ProviderAuthStatus | null | undefined, binaryAvailable: boolean): { tone: "ok" | "warn" | "neutral"; label: string } {
@@ -1459,7 +1439,7 @@ export function ProvidersSettings() {
       <Section title="AI subscriptions">
         <Row
           label="Official subscription CLIs"
-          description="Use ChatGPT Plus/Pro, Claude Pro/Max, Google AI Pro/Ultra, GitHub Copilot, Kimi, Qwen, or OpenCode alongside Muse. Ancilla invokes each vendor's unmodified official CLI over stdio and never reads or copies OAuth tokens."
+          description="Use ChatGPT Plus/Pro, Claude Pro/Max, Google AI Pro/Ultra, GitHub Copilot, Kimi, Qwen, OpenCode, or Meta Muse. Ancilla invokes each vendor's unmodified official CLI over stdio and never reads or copies OAuth tokens."
         >
           <Button size="sm" variant="secondary" onClick={() => void controller.loadProviders(true)}>
             <ArrowsClockwiseIcon size={13} /> Refresh CLIs
@@ -1682,8 +1662,7 @@ export function ProvidersSettings() {
           </Button>
         </Row>
         {(apiProvider?.accounts ?? []).filter(isProviderAccount).map((acct) => {
-          const isLocal = isLocalEndpointUrl(acct.apiBaseUrl);
-          const isTailnet = !isLocal && isTailscaleEndpointUrl(acct.apiBaseUrl);
+          const locality = acct.id === "api-mesh-local" ? "local" : classifyEndpointLocality(acct.apiBaseUrl);
           const isActiveForProject =
             Boolean(activeProject) &&
             activeProject?.defaultProviderId === "api" &&
@@ -1697,9 +1676,11 @@ export function ProvidersSettings() {
                   <StatusPill tone="ok">{acct.apiKind ?? "openai"}</StatusPill>
                   {acct.hasApiKey ? (
                     <StatusPill tone="neutral">Key saved</StatusPill>
-                  ) : isLocal ? (
+                  ) : locality === "local" ? (
                     <StatusPill tone="neutral">Local</StatusPill>
-                  ) : isTailnet ? (
+                  ) : locality === "lan" ? (
+                    <StatusPill tone="neutral">LAN</StatusPill>
+                  ) : locality === "tailnet" ? (
                     <StatusPill tone="neutral">Tailnet</StatusPill>
                   ) : (
                     <StatusPill tone="warn">Missing API key</StatusPill>

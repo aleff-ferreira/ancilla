@@ -160,10 +160,11 @@ function RequestContent({ item }: { item: ActivityItemVM }) {
     );
   }
 
-  if (item.text === QUESTION_PROMPT_COPY) {
+  const actor = item.actor ?? "Muse";
+  if (item.text === QUESTION_PROMPT_COPY || item.text.endsWith(" asked a question")) {
     return (
       <span className={cn("min-w-0 truncate")}>
-        <b className="font-medium text-fg">Muse asks</b>
+        <b className="font-medium text-fg">{actor} asks</b>
         {item.sub && ` · “${item.sub}”`}
       </span>
     );
@@ -173,7 +174,7 @@ function RequestContent({ item }: { item: ActivityItemVM }) {
   return (
     <>
       <span className={cn("shrink-0")}>
-        <b className="font-medium text-fg">Muse wants to {promptAction}</b>
+        <b className="font-medium text-fg">{actor} wants to {promptAction}</b>
       </span>
       {item.sub && (
         <code className="min-w-0 truncate rounded-[5px] bg-sunken px-1.5 py-px font-mono text-[11.5px] text-fg shadow-[0_0_0_1px_var(--border)]">

@@ -247,12 +247,13 @@ export function NewThread(props: { cwd: string | null }) {
       .slice(0, 5);
   }, [activeSessions, matchedProject]);
 
-  const quotaHint = useMemo(() => {
-    return matchedProject ? nearCapHint(matchedProject, userAccounts, quotaAccounts, clockTick) : null;
-  }, [matchedProject, userAccounts, quotaAccounts, clockTick]);
-
   const providerId = useApp(s => draftProvider(s, props.cwd).providerId);
   const accountId = useApp(s => draftProvider(s, props.cwd).accountId);
+
+  const quotaHint = useMemo(() => {
+    return matchedProject && providerId === "muse" ? nearCapHint(matchedProject, userAccounts, quotaAccounts, clockTick) : null;
+  }, [matchedProject, providerId, userAccounts, quotaAccounts, clockTick]);
+
   const effectiveCwd = targetFolder;
   const shouldShowSignIn = isAuthMissing && providerId === "muse" && accountId === null;
   if (props.cwd && !matchedProject) {
@@ -316,6 +317,9 @@ export function Welcome() {
   const isOperationBusy = useApp((s) => Boolean(s.busy["addProject"]));
   const isPlatformWindows = useApp((s) => s.env?.platform === "win32");
   const isPlatformLinux = useApp((s) => s.env?.platform === "linux");
+  const activeProviderId = useApp((s) => s.threadProvider.providerId);
+  const museFound = useApp((s) => s.env?.museFound);
+  const showMuseCards = activeProviderId === "muse" && museFound !== false;
   const [folderInputVal, setFolderInputVal] = useState("");
   const inputElemRef = useRef<HTMLInputElement>(null);
 
@@ -337,15 +341,17 @@ export function Welcome() {
 
           <Button className="mt-4" onClick={() => ctrl.newThread()}>Start a general conversation</Button>
 
-          {isPlatformLinux ? (
-            <section className="mt-6">
-              <LinuxSetupCard firstRun showSubscription />
-            </section>
-          ) : (
-            <section className="mt-6 rounded-xl border border-line bg-raised p-4">
-              <MuseSubscriptionCard />
-            </section>
-          )}
+          {showMuseCards ? (
+            isPlatformLinux ? (
+              <section className="mt-6">
+                <LinuxSetupCard firstRun showSubscription />
+              </section>
+            ) : (
+              <section className="mt-6 rounded-xl border border-line bg-raised p-4">
+                <MuseSubscriptionCard />
+              </section>
+            )
+          ) : null}
 
           {isPlatformLinux && (
             <div className="mt-6">
@@ -381,9 +387,9 @@ export function Welcome() {
 
           <footer className="mt-3 flex items-center gap-2 text-xs text-subtle">
             {isDiscovering ? (
-              <span className="inline-flex items-center gap-1.5"><Spinner size={10} /> Checking Muse for threads you started in the terminal</span>
+              <span className="inline-flex items-center gap-1.5"><Spinner size={10} /> Checking for terminal threads</span>
             ) : (
-              <span>Threads you start from the Muse terminal show up here on their own.</span>
+              <span>Threads started from supported CLIs appear here automatically.</span>
             )}
           </footer>
         </article>
@@ -406,6 +412,20 @@ export function Onboarding() {
 
   if (!hostEnv) return null;
 
+  const providerSetupCard = (
+    <section aria-label="Connect an AI provider" className="rounded-xl border border-line bg-raised p-4">
+      <h2 className="text-sm font-medium text-fg">Use any AI subscription, API key, or local model</h2>
+      <p className="mt-1.5 text-sm leading-relaxed text-muted">
+        Connect OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot, Kimi, Qwen, OpenCode, ACP agents, Direct API keys, or local model servers.
+      </p>
+      <div className="mt-4">
+        <Button variant="primary" onClick={() => void ctrl.openProvidersWithoutMuse()}>
+          Configure AI providers &amp; API keys
+        </Button>
+      </div>
+    </section>
+  );
+
   if (hostEnv.platform === "linux") {
     return (
       <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-6 py-10">
@@ -413,15 +433,13 @@ export function Onboarding() {
           <Logo size={40} />
           <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
           <p className="mt-3 text-md leading-relaxed text-muted">
-            Install Muse, connect your Meta subscription, then choose a project. Ancilla guides you through each step here.
+            Connect any supported AI provider, Direct API key, or local model — or install Meta Muse Code below.
           </p>
           <div className="mt-7">
-            <LinuxSetupCard firstRun showSubscription />
+            {providerSetupCard}
           </div>
           <div className="mt-5">
-            <Button variant="ghost" onClick={() => void ctrl.openProvidersWithoutMuse()}>
-              Use another AI subscription or API key
-            </Button>
+            <LinuxSetupCard firstRun showSubscription />
           </div>
         </main>
       </div>
@@ -482,12 +500,17 @@ export function Onboarding() {
     <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-6 py-10">
       <main className="my-auto w-full max-w-[560px]">
         <Logo size={40} />
-        <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Connect Ancilla to Muse Code</h1>
+        <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
         <p className="mt-3 text-md leading-relaxed text-muted">
-          Install Muse once on this computer, then connect your Meta account. Ancilla uses your Muse Code subscription.
+          Connect any supported AI provider, Direct API key, or local model — or install Meta Muse Code below.
         </p>
 
-        <ol className="mt-8 flex flex-col gap-2.5 list-none p-0">
+        <div className="mt-7">
+          {providerSetupCard}
+        </div>
+
+        <h2 className="mt-7 text-xs font-medium tracking-wide text-subtle uppercase">Or install Meta Muse Code</h2>
+        <ol className="mt-3 flex flex-col gap-2.5 list-none p-0">
           {stepItems.map((step, idx) => (
             <li
               key={step.heading}
@@ -514,15 +537,12 @@ export function Onboarding() {
         </ol>
 
         <div className="mt-6 flex flex-wrap items-center gap-2.5">
-          <Button variant="primary" onClick={() => ctrl.retryBoot()} loading={isBootChecking}>
+          <Button variant="secondary" onClick={() => ctrl.retryBoot()} loading={isBootChecking}>
             <ArrowsClockwiseIcon size={14} /> Check installation
-          </Button>
-          <Button variant="ghost" onClick={() => void ctrl.openProvidersWithoutMuse()}>
-            Use another AI subscription or API key
           </Button>
         </div>
         <p className="mt-3 text-xs leading-relaxed text-subtle">
-          If Muse is still not found after installation, close and reopen Ancilla so it can pick up the updated command path.
+          If a newly installed CLI is still not found, close and reopen Ancilla so it can pick up the updated command path.
         </p>
       </main>
     </div>

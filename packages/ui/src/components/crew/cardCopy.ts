@@ -1,3 +1,4 @@
+import { actorObjectName } from "../../model/actor.js";
 import { durationText, researchCounters, type AgentState, type AgentVM, type RunNeedVM, type RunVM } from "../../model/crew.js";
 
 /**
@@ -38,8 +39,18 @@ export function runKindWord(run: Pick<RunVM, "kind">): string {
   return "Workflow";
 }
 
-export function noReason(agent: Pick<AgentVM, "kind">): string {
-  return agent.kind === "research" ? RESEARCH_NO_REASON : NO_REASON;
+export function noReason(agent: Pick<AgentVM, "kind" | "actor">): string {
+  if (agent.kind === "research") return RESEARCH_NO_REASON;
+  const actor = agent.actor ?? "Muse";
+  return `${actor} has not reported a reason yet. The run's report may explain it when it finishes.`;
+}
+
+export function notAttributedText(actor = "Muse"): string {
+  return `${actor} does not say which agent asked.`;
+}
+
+export function notConfirmedText(actor = "Muse"): string {
+  return `${actor} has not confirmed yet.`;
 }
 
 export function agoText(elapsedMs: number): string {
@@ -57,11 +68,11 @@ export function agoShort(elapsedMs: number): string {
   return `${totalHrs}h ${remainingMins}m ago`;
 }
 
-export function skippedWord(agent: Pick<AgentVM, "skippedBy">): string {
+export function skippedWord(agent: Pick<AgentVM, "skippedBy" | "actor">): string {
   const initiator = agent.skippedBy;
   if (initiator === "you") return "Skipped by you";
   if (initiator === "run") return "Stopped with the run";
-  return "Cancelled by Muse";
+  return `Cancelled by ${actorObjectName(agent.actor ?? "Muse")}`;
 }
 
 export type Tone = "fail" | "need" | "work" | null;
@@ -138,23 +149,24 @@ export function stateSentence(agent: AgentVM, isStale = false): string {
   return info.dim !== null ? `${info.text} ${info.dim}` : info.text;
 }
 
-export function runNeedLine(need: RunNeedVM, currentClock: number): string {
+export function runNeedLine(need: RunNeedVM, currentClock: number, actor = "Muse"): string {
+  const notAttr = notAttributedText(actor);
   const timestamp = need.askedAt !== null ? `Asked ${agoText(currentClock - need.askedAt)}` : null;
   const phaseContext = need.phase;
   if (timestamp && phaseContext) {
-    return `${timestamp}, during ${phaseContext}. ${NOT_ATTRIBUTED}`;
+    return `${timestamp}, during ${phaseContext}. ${notAttr}`;
   }
   if (timestamp) {
-    return `${timestamp}. ${NOT_ATTRIBUTED}`;
+    return `${timestamp}. ${notAttr}`;
   }
   if (phaseContext) {
-    return `Asked during ${phaseContext}. ${NOT_ATTRIBUTED}`;
+    return `Asked during ${phaseContext}. ${notAttr}`;
   }
-  return NOT_ATTRIBUTED;
+  return notAttr;
 }
 
-export function initiatorText(source: "user" | "timeout" | null): string | null {
+export function initiatorText(source: "user" | "timeout" | null, actor = "Muse"): string | null {
   if (source === "user") return "You sent it to the background";
-  if (source === "timeout") return "Muse backgrounded it after a timeout";
+  if (source === "timeout") return `${actor} backgrounded it after a timeout`;
   return null;
 }

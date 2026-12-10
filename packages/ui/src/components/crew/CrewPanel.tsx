@@ -25,6 +25,7 @@ import {
 } from "../ui/icons.js";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
+import { actorObjectName, sessionActorName } from "../../model/actor.js";
 import { emptyCrewPanel, type CrewFilter } from "../../model/store.js";
 import {
   canStopAgent,
@@ -565,7 +566,7 @@ function StopConfirmationDialog({
   const isTurn = run.kind === "turn";
   const modalDialogTitle = isTurn ? "Stop this turn?" : `Stop the run ${run.name}?`;
 
-  let descriptionMsg = "Muse stops working on your prompt. Finished work stays.";
+  let descriptionMsg = `${run.actor ?? "Muse"} stops working on your prompt. Finished work stays.`;
   if (!isTurn) {
     const agentCount = activeWorkingNames.length;
     const workingSuffix = agentCount === 0
@@ -616,6 +617,9 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
   const pendingActionsMap = useApp((state) => state.crew.pending);
   const skippedList = useApp((state) => state.crew.skipped);
   const availableModels = useApp((state) => state.models);
+  const providersList = useApp((state) => state.providers);
+  const defaultProviderId = useApp((state) => state.threadProvider.providerId);
+  const panelActor = sessionActorName(currentSession, defaultProviderId, providersList);
 
   const sessionFold = activeThread?.fold ?? null;
   const isFeedStale = serverConnection !== "open" || Boolean(
@@ -639,6 +643,8 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
       skipped: skippedList,
       models: availableModels,
       researchRuns: threadResearchRuns,
+      providerId: currentSession?.providerId ?? (currentSession?.modelId?.toLowerCase().startsWith("muse") ? "muse" : defaultProviderId),
+      providers: providersList,
     }) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -651,7 +657,10 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
       sessionFold?.meta.calls,
       crewTurnKey(sessionFold),
       currentSession?.sessionId,
+      currentSession?.providerId,
       designatedModelId,
+      defaultProviderId,
+      providersList,
       currentWallTime,
       isFeedStale,
       activeThread?.truncated,
@@ -1204,7 +1213,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
         <SquaresFourIcon size={22} className="text-subtle" />
         <p className="m-0 text-sm font-medium text-fg">No agents in this thread</p>
         <p className="m-0 max-w-[36ch] text-xs text-pretty text-muted">
-          Send a prompt to follow Muse, its tools, delegated agents and background tasks here.
+          Send a prompt to follow {actorObjectName(panelActor)}, its tools, delegated agents and background tasks here.
         </p>
       </div>
     );

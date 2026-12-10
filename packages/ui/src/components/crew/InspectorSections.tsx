@@ -11,6 +11,7 @@ import {
   StopCircleIcon,
   WarningCircleIcon,
 } from "../ui/icons.js";
+import { actorObjectName } from "../../model/actor.js";
 import { formatTokens } from "../../model/format.js";
 import {
   canStopAgent,
@@ -163,11 +164,12 @@ function produceNonWorkflowLifeItems(agent: AgentVM): LifeItem[] {
   const resultList: LifeItem[] = [];
   const info = agent.taskInfo;
   const isForeground = info?.background === false;
+  const actor = agent.actor ?? "Muse";
 
   let provenanceNote: string | null = null;
   if (!isForeground) {
     if (info?.initiator === "timeout") {
-      provenanceNote = "Muse backgrounded it after a timeout";
+      provenanceNote = `${actor} backgrounded it after a timeout`;
     } else if (info?.initiator === "user") {
       provenanceNote = "You sent it to the background";
     }
@@ -224,7 +226,7 @@ function produceNonWorkflowLifeItems(agent: AgentVM): LifeItem[] {
       key: "end",
       glyph: "failed",
       title: "Failed",
-      sub: agent.failure?.text ?? "Muse has not reported a reason yet",
+      sub: agent.failure?.text ?? `${actor} has not reported a reason yet`,
       at: agent.endedAt,
       approx: false,
       mute: false,
@@ -281,7 +283,7 @@ function produceNonWorkflowLifeItems(agent: AgentVM): LifeItem[] {
       key: "pending",
       glyph: "working",
       title: "Stopping…",
-      sub: "Muse has not confirmed yet",
+      sub: `${actor} has not confirmed yet`,
       at: "now",
       approx: false,
       mute: true,
@@ -365,7 +367,7 @@ function processWorkflowAttemptEvent(
       const failureTitle = `${baseFailTitle}${event.detail ? ` ${event.detail}` : ""}`;
       let failureReason: string | null = null;
       if (isTerminalAttempt) {
-        failureReason = agent.failure?.text ?? "Muse has not reported a reason yet";
+        failureReason = agent.failure?.text ?? `${agent.actor ?? "Muse"} has not reported a reason yet`;
       } else if (subsequentAttempt) {
         failureReason = `Retried as attempt ${subsequentAttempt.attempt}`;
       }
@@ -459,6 +461,8 @@ export function lifecycleItems(agent: AgentVM, run: RunVM | null): LifeItem[] {
     }
   });
 
+  const actor = agent.actor ?? run?.actor ?? "Muse";
+  const actorObj = actorObjectName(actor);
   if (agent.pending === "retry") {
     generatedSteps.push({
       key: "pending",
@@ -468,7 +472,7 @@ export function lifecycleItems(agent: AgentVM, run: RunVM | null): LifeItem[] {
       approx: false,
       mute: false,
       title: `Retrying · attempt ${agent.attempt + 1} starting`,
-      sub: "Muse has not confirmed yet",
+      sub: `${actor} has not confirmed yet`,
     });
   } else if (agent.pending === "stop") {
     generatedSteps.push({
@@ -479,7 +483,7 @@ export function lifecycleItems(agent: AgentVM, run: RunVM | null): LifeItem[] {
       approx: false,
       mute: false,
       title: "Stopping…",
-      sub: "Muse has not confirmed yet",
+      sub: `${actor} has not confirmed yet`,
     });
   } else if (agent.state === "working" || agent.state === "no-update") {
     generatedSteps.push({
@@ -489,8 +493,8 @@ export function lifecycleItems(agent: AgentVM, run: RunVM | null): LifeItem[] {
       at: "now",
       approx: false,
       mute: true,
-      title: "No revision from Muse since",
-      sub: "Muse only reports lifecycle changes for workflow agents",
+      title: `No revision from ${actorObj} since`,
+      sub: `${actor} only reports lifecycle changes for workflow agents`,
     });
   } else if (agent.state === "scheduled") {
     generatedSteps.push({
@@ -703,7 +707,7 @@ function appendTaskInitiatorFacts(agent: AgentVM, catalog: Fact[]): void {
     } else {
       let initiatorDesc = "Not reported";
       if (agent.taskInfo.initiator === "timeout") {
-        initiatorDesc = "Muse, after a timeout";
+        initiatorDesc = `${agent.actor ?? "Muse"}, after a timeout`;
       } else if (agent.taskInfo.initiator === "user") {
         initiatorDesc = "You";
       }
@@ -1092,6 +1096,7 @@ function PendingStateCallout({
 }: {
   readonly agent: AgentVM;
 }): ReactElement {
+  const actor = agent.actor ?? "Muse";
   if (agent.pending === "retry") {
     return (
       <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-[inset_0_0_0_1px_var(--border)]")} role="status">
@@ -1099,7 +1104,7 @@ function PendingStateCallout({
           <ArrowCounterClockwiseIcon size={14} className="text-accent-text" />
           Retrying · attempt {agent.attempt + 1} starting
         </div>
-        <p className="m-0 mt-1 text-fg">Muse has not confirmed yet.</p>
+        <p className="m-0 mt-1 text-fg">{actor} has not confirmed yet.</p>
       </div>
     );
   }
@@ -1109,7 +1114,7 @@ function PendingStateCallout({
         <StopCircleIcon size={14} className="text-subtle" />
         Stopping…
       </div>
-      <p className="m-0 mt-1 text-fg">Muse has not confirmed yet.</p>
+      <p className="m-0 mt-1 text-fg">{actor} has not confirmed yet.</p>
     </div>
   );
 }
@@ -1145,15 +1150,16 @@ function FailureStateCallout({
   const isCurrentlyConfirming = confirm?.id === agent.id ? confirm.kind : null;
   const canInteract = isWorkflow && !readOnly && run && runLive(run);
 
-  let fallbackMessage = "Muse has not reported a reason yet.";
+  const actor = agent.actor ?? run?.actor ?? "Muse";
+  let fallbackMessage = `${actor} has not reported a reason yet.`;
   if (isWorkflow) {
-    fallbackMessage = "Muse has not reported a reason yet. Workflow agents report reasons only in the run's final report, if at all.";
+    fallbackMessage = `${actor} has not reported a reason yet. Workflow agents report reasons only in the run's final report, if at all.`;
   } else if (isResearch) {
     fallbackMessage = RESEARCH_NO_REASON;
   }
 
   const timePreamble = agent.failure?.at !== null && agent.failure?.at !== undefined
-    ? `Muse reported this at ${clockSeconds(agent.failure.at)}. `
+    ? `${actor} reported this at ${clockSeconds(agent.failure.at)}. `
     : "";
 
   return (
@@ -1228,14 +1234,15 @@ function SilenceStateCallout({
   const longestMs = agent.quiet?.longestFinishedMs ?? null;
   const isCurrentlyConfirming = confirm?.id === agent.id ? confirm.kind : null;
 
-  let silenceExplanation = `Running for ${durationText(agent.runningMs ?? 0)}. Muse has not reported another update.`;
+  const actor = agent.actor ?? "Muse";
+  let silenceExplanation = `Running for ${durationText(agent.runningMs ?? 0)}. ${actor} has not reported another update.`;
   if (isTask) {
-    silenceExplanation = "The task is still running but has printed nothing in that time. Muse does not say what it is doing.";
+    silenceExplanation = `The task is still running but has printed nothing in that time. ${actor} does not say what it is doing.`;
   } else if (agent.kind === "workflow") {
     const comparisonPhrase = longestMs !== null
       ? `longer than any finished agent (${durationText(longestMs)})`
       : "with no finished agent to compare with";
-    silenceExplanation = `Running for ${durationText(agent.runningMs ?? 0)}, ${comparisonPhrase}. Muse does not report what a workflow agent is doing between its start and its result, so this is a fact, not a verdict.`;
+    silenceExplanation = `Running for ${durationText(agent.runningMs ?? 0)}, ${comparisonPhrase}. ${actor} does not report what a workflow agent is doing between its start and its result, so this is a fact, not a verdict.`;
   }
 
   const stopButtonText = isTask ? "Stop task" : "Stop agent";
@@ -1287,10 +1294,11 @@ function WaitingPromptCallout({
   readonly agent: AgentVM;
   readonly onAction: (agent: AgentVM, action: RowAction) => void;
 }): ReactElement {
+  const actor = agent.actor ?? "Muse";
   const isInputQuery = agent.needs?.kind === "input";
   const queryDescription = isInputQuery
-    ? "Muse asks a question before this can go on."
-    : "Muse wants to run a command before this can go on.";
+    ? `${actor} asks a question before this can go on.`
+    : `${actor} wants to run a command before this can go on.`;
   const actionButtonText = isInputQuery ? "Answer" : "Review request";
 
   return (
@@ -1359,7 +1367,9 @@ export function TaskSection(props: { agent: AgentVM }): ReactElement | null {
     return null;
   }
 
-  let sourceLabel = "the objective Muse gave it";
+  const actor = activeAgent.actor ?? "Muse";
+  const actorObj = actorObjectName(actor);
+  let sourceLabel = `the objective ${actorObj} gave it`;
   if (activeAgent.task?.source === "script") {
     sourceLabel = "from the workflow script";
   } else if (activeAgent.kind === "research") {
@@ -1373,7 +1383,7 @@ export function TaskSection(props: { agent: AgentVM }): ReactElement | null {
     </>
   ) : null;
 
-  let taskBody = "Muse did not share this agent's task.";
+  let taskBody = `${actor} did not share this agent's task.`;
   if (activeAgent.task?.text) {
     taskBody = activeAgent.task.text;
   } else if (activeAgent.kind === "lead") {
@@ -1481,18 +1491,19 @@ export function Compared(props: { agent: AgentVM; run: RunVM }): ReactElement | 
 // ============================================================================
 
 export function HonestyNote(props: {
-  agent: Pick<AgentVM, "kind" | "taskInfo">;
+  agent: Pick<AgentVM, "kind" | "taskInfo" | "actor">;
 }): ReactElement {
-  let disclosureMessage = "What Muse does not stream: a workflow agent's tool calls, transcript or result. Tool-call counts arrive when the run ends.";
+  const actorObj = actorObjectName(props.agent.actor ?? "Muse");
+  let disclosureMessage = `What ${actorObj} does not stream: a workflow agent's tool calls, transcript or result. Tool-call counts arrive when the run ends.`;
   if (props.agent.kind === "task") {
     const toolTarget = props.agent.taskInfo?.background === false ? "this tool" : "a background task";
-    disclosureMessage = `What Muse reports for ${toolTarget}: its status and available output. Exit code or signal is shown when reported.`;
+    disclosureMessage = `What ${actorObj} reports for ${toolTarget}: its status and available output. Exit code or signal is shown when reported.`;
   } else if (props.agent.kind === "subagent") {
-    disclosureMessage = "What Muse does not stream: a subagent's tool calls or transcript. Its summary arrives when the lead waits on it.";
+    disclosureMessage = `What ${actorObj} does not stream: a subagent's tool calls or transcript. Its summary arrives when the lead waits on it.`;
   } else if (props.agent.kind === "research") {
     disclosureMessage = "What the run reports for a worker: its state and its counters. Its findings and its tokens go into the run's report and the run's own usage.";
   } else if (props.agent.kind === "lead") {
-    disclosureMessage = "What Muse reports: this turn's status, tool activity and usage. Its messages and response appear in the transcript.";
+    disclosureMessage = `What ${actorObj} reports: this turn's status, tool activity and usage. Its messages and response appear in the transcript.`;
   }
 
   const [headerTitle, ...remainderParts] = disclosureMessage.split(": ");
@@ -1557,10 +1568,11 @@ export function ResultTab(props: {
     );
   }
 
+  const actor = currentAgent.actor ?? props.run?.actor ?? "Muse";
   if (currentAgent.kind === "subagent") {
-    let summaryResultText = currentAgent.failure?.text ?? "Muse has not shared a result for this subagent.";
+    let summaryResultText = currentAgent.failure?.text ?? `${actor} has not shared a result for this subagent.`;
     if (currentAgent.state === "done") {
-      summaryResultText = "Muse reports the summary to the lead when it waits on this subagent; the transcript shows it there.";
+      summaryResultText = `${actor} reports the summary to the lead when it waits on this subagent; the transcript shows it there.`;
     }
     return (
       <Section title="Result">
@@ -1591,7 +1603,7 @@ export function ResultTab(props: {
   return (
     <Section title="Result">
       <p className="m-0 text-sm leading-5 text-subtle">
-        Muse does not share a workflow agent's result. The run's report cites it.
+        {actor} does not share a workflow agent's result. The run's report cites it.
       </p>
       {isParentRunSettled ? (
         <p className="m-0 mt-1 text-sm leading-5 text-muted">The run's report is in the transcript.</p>

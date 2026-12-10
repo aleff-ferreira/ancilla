@@ -169,7 +169,7 @@ import {
   discoverProvidersSnapshot,
   discoverTailnetFleet,
   extractModelMetadataFromOpenAiPayload,
-  isLocalOrTailscaleUrl,
+  isLocalOrPrivateNetworkUrl,
   type FleetSnapshot,
 } from "./companion/fleet.js";
 import {
@@ -1272,6 +1272,7 @@ export class AncillaServer {
   private readonly hasCustomExec: boolean;
   private readonly readCodexQuotaFn?: (accountId: string | null) => Promise<SubscriptionUsage | null>;
   private readonly museCliAuthCache = new Map<string, { at: number; ok: boolean }>();
+  private resolvedAutoProvider: { providerId: ProviderId; accountId: string | null } | null = null;
   private voiceExtraFlagsUnsupported = false;
 
   constructor(serverOpts: ServerOptions = {}) {
@@ -1597,7 +1598,7 @@ export class AncillaServer {
         const account = session.accountId ? this.store.getProviderAccount(session.accountId) : null;
         if (!account || account.providerId !== "api") continue;
         const baseUrl = account.apiBaseUrl ?? "";
-        if (!baseUrl || !isLocalOrTailscaleUrl(baseUrl)) continue;
+        if (!baseUrl || !this.isLocalApiAccount(account)) continue;
         const modelId = session.modelId!;
         const win =
           extractModelMetadataFromOpenAiPayload(JSON.stringify({ object: "list", data: [{ id: modelId }] })).modelDetails[
@@ -1979,7 +1980,7 @@ export class AncillaServer {
           throw Object.assign(new Error(info.message), { kind: info.kind });
         }
         if (!ack.turnId) {
-          throw new AmbiguousStartError("Muse accepted the prompt but named no turn");
+          throw new AmbiguousStartError(`${this.hostProviderName(managed.providerId)} accepted the prompt but named no turn`);
         }
         this.afterTurnAccepted(sessionId, managed, ack, live, sentAtRevision);
         return { turnId: ack.turnId };
@@ -2068,7 +2069,7 @@ export class AncillaServer {
             apiKey: this.resolveAccountApiKey(account),
             defaultModelId: account.defaultModelId,
             label: account.name || "API",
-            local: isLocalOrTailscaleUrl(baseUrl),
+            local: this.isLocalApiAccount(account),
           };
         },
         providerName: (rawProviderId, accountId) => {
@@ -2083,6 +2084,14 @@ export class AncillaServer {
           return base;
         },
         projectDefault: (cwd) => ({ ...this.threadProvider(cwd), modelId: null }),
+        museAvailable: () => {
+          if (this.hasCustomHostFactory) return true;
+          if ([...this.hosts.values()].some((h) => h.providerId === "muse")) return true;
+          return this.envCache ? this.envCache.value.museFound : null;
+        },
+        ensureProviderReady: async () => {
+          await this.resolveDefaultThreadProvider();
+        },
         browse: this.browseRunnerFor(),
         // The accounts the call may read: only those connected and switched on are named to it.
         connectors: {
@@ -2183,7 +2192,8 @@ export class AncillaServer {
               break;
             }
           }
-          if (!options?.diskOnly && (hasMuse1415Host || !this.hasCustomHostFactory)) {
+          const museKnownAbsent = this.envCache?.value.museFound === false && !hasMuse1415Host;
+          if (!options?.diskOnly && !museKnownAbsent && (hasMuse1415Host || !this.hasCustomHostFactory)) {
             pushAll(META_MUSE_CODE_MODEL_IDS);
           }
           return out;
@@ -2278,9 +2288,12 @@ export class AncillaServer {
       globalWorkerCap: this.researchMaxWorkers,
       // `muse exec` while the prompt fits the command line for Muse threads, or a turn in the run's control session for non-Muse providers and oversized prompts.
       createModelClient: (run, thread) => {
+        const threadProviderId = this.normalizeProviderId(thread.providerId);
+        const safeModels = this.sanitizeResearchModels(run.config.models, threadProviderId);
+        const safeFallbackModel = this.sanitizeModelForProvider(thread.modelId, threadProviderId);
         const account = thread.accountId ? this.store.getProviderAccount(thread.accountId) : null;
         const directEndpoint =
-          (thread.providerId === "api" || account?.providerId === "api") &&
+          (threadProviderId === "api" || account?.providerId === "api") &&
           account &&
           (account.apiKind ?? "openai") === "openai"
             ? (() => {
@@ -2289,7 +2302,7 @@ export class AncillaServer {
                 return {
                   baseUrl: v1Base,
                   apiKey: this.resolveAccountApiKey(account),
-                  local: isLocalOrTailscaleUrl(rawBase),
+                  local: this.isLocalApiAccount(account),
                 };
               })()
             : null;
@@ -2299,20 +2312,20 @@ export class AncillaServer {
             subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
             log: (message) => this.log(message),
           },
-          models: run.config.models,
-          fallbackModelId: thread.modelId,
+          models: safeModels,
+          fallbackModelId: safeFallbackModel,
           startupMs: () => this.researchStartupMs(),
           ...(directEndpoint ? { directEndpoint } : {}),
         });
-        if (thread.providerId && thread.providerId !== "muse") {
+        if (threadProviderId !== "muse") {
           return sessionClient;
         }
         return new MuseModelClient({
           exec: new MuseExecModelClient({
             exec: this.options.exec,
             plan: (args) => this.planMuseExec(args, thread.accountId),
-            models: run.config.models,
-            fallbackModelId: thread.modelId,
+            models: safeModels,
+            fallbackModelId: safeFallbackModel,
             platform: this.options.platform,
             log: (message) => this.log(message),
           }),
@@ -2321,18 +2334,20 @@ export class AncillaServer {
           log: (message) => this.log(message),
         });
       },
-      createWorkerRunner: (run, thread, onWorkerUpdate) =>
-        new MuseSessionWorkerRunner({
+      createWorkerRunner: (run, thread, onWorkerUpdate) => {
+        const threadProviderId = this.normalizeProviderId(thread.providerId);
+        return new MuseSessionWorkerRunner({
           host: {
             startWorkerSession: (task, modelId, giveUp) => this.startResearchSession(thread, `Research worker A${task.agentId}`, modelId, giveUp),
             subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
             onWorkerUpdate,
             log: (message) => this.log(message),
           },
-          models: run.config.models,
-          fallbackModelId: thread.modelId,
+          models: this.sanitizeResearchModels(run.config.models, threadProviderId),
+          fallbackModelId: this.sanitizeModelForProvider(thread.modelId, threadProviderId),
           startupMs: () => this.researchStartupMs(),
-        }),
+        });
+      },
       broadcast: (run) => this.emit("ancilla", { type: "research-run", sessionId: run.sessionId, run }),
       writeReport: (thread, run, report, state) => this.writeResearchReport(thread, run, report, state),
       log: (message) => this.log(message),
@@ -3488,7 +3503,7 @@ export class AncillaServer {
               }
               return await requireAuthForDestructive(
                 "Restart Ancilla provider hosts",
-                "Restarts idle Muse/CLI hosts to reload fresh model lists and runtime settings.",
+                "Restarts idle provider hosts to reload fresh model lists and runtime settings.",
                 context.turn,
                 context.isPreAuthorized,
                 async () => {
@@ -4305,7 +4320,10 @@ export class AncillaServer {
       const defaults = profile?.providerId
         ? { providerId: this.normalizeProviderId(profile.providerId), accountId: profile.accountId }
         : this.threadProvider(cwd);
-      return { ...defaults, accountId: account ?? defaults.accountId, modelId: profile?.modelId };
+      const modelId = profile?.providerId
+        ? profile.modelId
+        : this.sanitizeModelForProvider(profile?.modelId, defaults.providerId);
+      return { ...defaults, accountId: account ?? defaults.accountId, modelId };
     };
     const describeTaskApproval = (sessionId: string, params: Record<string, unknown>): { title: string; detail: string; allowLabel: string } => {
       const threadTitle = this.store.findSession(sessionId)?.session.title?.trim() ?? "";
@@ -4327,9 +4345,16 @@ export class AncillaServer {
     return {
       now: () => Date.now(),
       projectKey: (cwd) => normalizeCwd(cwd),
+      providerLabel: (cwd, account, worker) => {
+        const selection = taskProvider(cwd ? normalizeCwd(cwd) : "", account ?? null, worker);
+        return this.hostProviderName(selection.providerId);
+      },
       hostAvailable: async (cwd, account, worker) => {
         try {
           const norm = normalizeCwd(cwd);
+          if (!worker && !this.assistantFor(false)?.store.getProfile().model?.providerId) {
+            await this.resolveDefaultThreadProvider();
+          }
           const selection = taskProvider(norm, account, worker);
           if (worker) {
             await this.validateProviderAccount(worker.providerId, worker.accountId);
@@ -4353,9 +4378,13 @@ export class AncillaServer {
       },
       startSession: async ({ cwd, account, title, modelId, worker, allowWrites }) => {
         const norm = normalizeCwd(cwd);
+        if (!worker && !this.assistantFor(false)?.store.getProfile().model?.providerId) {
+          await this.resolveDefaultThreadProvider();
+        }
         const selection = taskProvider(norm, account, worker);
+        const safeModelId = this.sanitizeModelForProvider(modelId ?? selection.modelId, selection.providerId);
         const approvalMode = worker?.providerId === "api" && !allowWrites ? "denyUnmatched" : yolo() ? "allowAll" : undefined;
-        const created = await this.startSession(norm, approvalMode, modelId ?? selection.modelId ?? undefined, selection.accountId, selection.providerId);
+        const created = await this.startSession(norm, approvalMode, safeModelId ?? undefined, selection.accountId, selection.providerId);
         const sessionId = String(created["sessionId"]);
         try {
           this.store.updateSession(sessionId, { title, titleSource: "user" });
@@ -4431,7 +4460,7 @@ export class AncillaServer {
           throw Object.assign(new Error(info.message), { kind: info.kind });
         }
         if (!ack.turnId) {
-          throw new AmbiguousStartError("Muse accepted the prompt but named no turn");
+          throw new AmbiguousStartError(`${this.hostProviderName(managed.providerId)} accepted the prompt but named no turn`);
         }
         this.afterTurnAccepted(sessionId, managed, ack, live, sentAtRevision);
         return { turnId: ack.turnId };
@@ -6234,6 +6263,7 @@ export class AncillaServer {
 
     if (path === "/api/projects" && method === "GET") {
       await this.reconcileDuplicateProjects();
+      await this.resolveDefaultThreadProvider();
       const activeProjects = this.store.listProjects().map((p) => this.projectView(p));
       this.json(res, 200, { projects: activeProjects });
       return (true);
@@ -6754,6 +6784,9 @@ export class AncillaServer {
       }
       const normalizedWorkspaceCwd = normalizeCwd(rawCwd);
       if (normalizedWorkspaceCwd) this.assertWorkspaceAllowed(normalizedWorkspaceCwd);
+      if (providerCandidate === undefined || providerCandidate === null || createSessionPayload["useThreadDefault"] === true) {
+        await this.resolveDefaultThreadProvider();
+      }
       const defaults = this.threadProvider(normalizedWorkspaceCwd);
       if (createSessionPayload["useThreadDefault"] === true &&
           (providerCandidate !== defaults.providerId || accountCandidate !== defaults.accountId)) {
@@ -7469,6 +7502,7 @@ export class AncillaServer {
       return true;
     }
     if (isVoicePath(path)) {
+      await this.resolveDefaultThreadProvider();
       this.sendAssistant(res, await handleVoice(this.voiceFor(), { method, path, query: url.searchParams, body: () => this.readBody(req) }));
       return true;
     }
@@ -7649,7 +7683,7 @@ export class AncillaServer {
 
     if (method === "POST" && path === "/api/hosts/restart") {
       const busyWarningMessage =
-        "A turn, approval, research run, compaction, fork or Muse host start is still open. Let it finish or stop it, then restart Muse.";
+        "A turn, approval, research run, compaction, fork or provider host start is still open. Let it finish or stop it, then restart hosts.";
       if (this.anythingRunning()) {
         throw new HttpError(409, busyWarningMessage);
       }
@@ -7659,7 +7693,7 @@ export class AncillaServer {
           wasRefused = true;
           return;
         }
-        await this.restartHosts("The Muse host restarted to read a fresh model list.");
+        await this.restartHosts((providerName) => `The ${providerName} host restarted to read a fresh model list.`);
       });
       this.restartChain = restartOp.catch(() => undefined);
       await restartOp;
@@ -7975,9 +8009,12 @@ export class AncillaServer {
           this.store.upsertProject("");
           this.store.setDefaultProvider("", provider, account);
         });
+        this.resolvedAutoProvider = null;
         this.notifySessionsChange();
+        this.json(res, 200, this.store.threadProvider());
+        return true;
       }
-      this.json(res, 200, this.store.threadProvider());
+      this.json(res, 200, await this.resolveDefaultThreadProvider());
       return true;
     }
 
@@ -8002,6 +8039,7 @@ export class AncillaServer {
       const parsedAccountId = typeof rawAccount === "string" && rawAccount.length > 0 ? rawAccount : null;
       if (!normalizedPath) throw new HttpError(400, "cwd is required.");
       this.assertWorkspaceAllowed(normalizedPath);
+      await this.resolveDefaultThreadProvider();
       if (defaultAccountBody["inherit"] === true) {
         this.store.inheritThreadProvider(normalizedPath);
       } else {
@@ -8018,9 +8056,12 @@ export class AncillaServer {
       }
       this.notifySessionsChange();
       const refreshedProject = this.store.getProject(normalizedPath);
+      const effectiveProvider = refreshedProject
+        ? (refreshedProject.inheritsThreadProvider ? this.threadProvider(null) : { providerId: refreshedProject.defaultProviderId, accountId: refreshedProject.defaultAccountId })
+        : this.threadProvider(null);
       this.json(res, 200, {
-        defaultProviderId: refreshedProject?.defaultProviderId ?? "muse",
-        defaultAccountId: refreshedProject?.defaultAccountId ?? parsedAccountId,
+        defaultProviderId: effectiveProvider.providerId,
+        defaultAccountId: refreshedProject ? effectiveProvider.accountId : parsedAccountId,
       });
       return (true);
     }
@@ -8247,7 +8288,6 @@ export class AncillaServer {
         const unknownProvErr = "Unknown providerId.";
         throw new HttpError(400, unknownProvErr);
       }
-      const providerId: ProviderId = providerParam ? providerParam : "muse";
       if (targetSessionParam) {
         const host = await this.hostForSession(targetSessionParam);
         if (refresh && host.handle instanceof ApiAgentHost) {
@@ -8273,7 +8313,10 @@ export class AncillaServer {
         this.json(res, 200, { models: listed, hostVersion: host.serverVersion });
         return (true);
       }
-      const catalogReply = await this.resolveLiveModelCatalog(providerId, accountId, refresh);
+      const fallbackProvider = !providerParam && !accountId ? await this.resolveDefaultThreadProvider() : null;
+      const providerId: ProviderId = providerParam ? providerParam : (fallbackProvider?.providerId ?? "muse");
+      const effectiveAccountId = providerParam || accountId ? accountId : (fallbackProvider?.accountId ?? null);
+      const catalogReply = await this.resolveLiveModelCatalog(providerId, effectiveAccountId, refresh);
       this.json(res, 200, catalogReply);
       return (true);
     }
@@ -9080,6 +9123,7 @@ export class AncillaServer {
       };
     });
     const primaryCloud = foldersWithCloud[0]?.cloud ?? readCloudFolderMeta(this.syncLocalRootFor(projectRecord.cwd));
+    const inheritedProvider = projectRecord.inheritsThreadProvider ? this.threadProvider(null) : null;
     const viewRecord: Record<string, unknown> = {
       cwd: projectRecord.cwd,
       displayName: projectRecord.displayName,
@@ -9088,8 +9132,8 @@ export class AncillaServer {
       pinned: projectRecord.pinned,
       activityAt: projectRecord.activityAt,
       inheritsThreadProvider: projectRecord.inheritsThreadProvider,
-      defaultProviderId: projectRecord.defaultProviderId,
-      defaultAccountId: projectRecord.defaultAccountId,
+      defaultProviderId: inheritedProvider ? inheritedProvider.providerId : projectRecord.defaultProviderId,
+      defaultAccountId: inheritedProvider ? inheritedProvider.accountId : projectRecord.defaultAccountId,
       folders: foldersWithCloud,
     };
     return (viewRecord);
@@ -9325,9 +9369,34 @@ export class AncillaServer {
   }
 
   private async listSkills(workspaceCwd: string, sessionIdentifier?: string | null): Promise<SkillListing> {
-    const cliListing = await this.listCliSkills(workspaceCwd);
     const hostKey = sessionIdentifier ? this.sessionHosts.get(sessionIdentifier) : undefined;
     const managedHost = hostKey ? this.hosts.get(hostKey) : undefined;
+    const sessionRow = sessionIdentifier ? this.store.findSession(sessionIdentifier)?.session ?? null : null;
+    const providerId = sessionRow
+      ? this.normalizeProviderId(sessionRow.providerId)
+      : (managedHost?.providerId ?? (await this.resolveDefaultThreadProvider(), this.threadProvider(workspaceCwd).providerId));
+
+    if (providerId !== "muse") {
+      const emptyListing: SkillListing = { at: Date.now(), skills: [], paths: new Map(), error: null };
+      if (!sessionIdentifier || !managedHost || !capabilitiesForProvider(providerId).supportsSkills) {
+        return emptyListing;
+      }
+      try {
+        const liveSessionSkills = await managedHost.manager.listSessionSkills(sessionIdentifier);
+        return { ...emptyListing, skills: mergeSessionSkills(liveSessionSkills, []) };
+      } catch {
+        return emptyListing;
+      }
+    }
+
+    if (!this.hasCustomHostFactory && !this.hasCustomExec) {
+      const env = await this.environment(false);
+      if (!env.museFound) {
+        return { at: Date.now(), skills: [], paths: new Map(), error: null };
+      }
+    }
+
+    const cliListing = await this.listCliSkills(workspaceCwd);
     if (!sessionIdentifier || !managedHost) {
       return cliListing;
     }
@@ -9549,7 +9618,8 @@ export class AncillaServer {
       this.voiceService?.onMuseSessionModelChanged(sessionId, modelId);
       if (trial) {
         // The id comes off the wire: quoted, so a line break in it cannot split the record.
-        this.log(`${sessionId} tries ${JSON.stringify(modelId)}, which ${source ? `Muse's ${source} list` : "Muse's list"} does not name; kept for this session only`);
+        const providerName = this.hostProviderName(manager.providerId);
+        this.log(`${sessionId} tries ${JSON.stringify(modelId)}, which ${source ? `${providerName}'s ${source} list` : `${providerName}'s list`} does not name; kept for this session only`);
       }
     }
   }
@@ -9576,9 +9646,111 @@ export class AncillaServer {
     }
   }
 
+  private hostProviderName(providerId: ProviderId): string {
+    return providerId === "muse" ? "Muse" : descriptorForProvider(providerId).displayName;
+  }
+
+  private sanitizeModelForProvider(modelId: string | null | undefined, providerId: ProviderId): string | null {
+    const trimmed = typeof modelId === "string" ? modelId.trim() : "";
+    if (!trimmed) return null;
+    if (providerId !== "muse" && /^muse-/i.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  private sanitizeResearchModels(models: ResearchConfig["models"], providerId: ProviderId): ResearchConfig["models"] {
+    if (providerId === "muse") return models;
+    return {
+      supervisor: this.sanitizeModelForProvider(models.supervisor, providerId),
+      worker: this.sanitizeModelForProvider(models.worker, providerId),
+      writer: this.sanitizeModelForProvider(models.writer, providerId),
+    };
+  }
+
   private threadProvider(cwd: string | null): { providerId: ProviderId; accountId: string | null } {
     const project = cwd ? this.store.projectForFolder(cwd) : null;
-    return project ? { providerId: project.defaultProviderId, accountId: project.defaultAccountId } : this.store.threadProvider();
+    if (project && !project.inheritsThreadProvider) {
+      return { providerId: project.defaultProviderId, accountId: project.defaultAccountId };
+    }
+    if (!this.store.hasExplicitThreadProvider() && this.resolvedAutoProvider) {
+      return this.resolvedAutoProvider;
+    }
+    return this.store.threadProvider();
+  }
+
+  /**
+   * Resolves the global default provider for new threads. Honors explicit user selection and
+   * preserves Muse when installed or injected via a custom host factory; otherwise selects the
+   * best available configured non-Muse provider (authenticated CLI, configured API/ACP endpoint,
+   * or installed CLI) so non-Muse setups work out of the box without hitting a missing Muse CLI.
+   */
+  private async resolveDefaultThreadProvider(refresh = false): Promise<{ providerId: ProviderId; accountId: string | null }> {
+    if (this.store.hasExplicitThreadProvider() || this.hasCustomHostFactory) {
+      this.resolvedAutoProvider = null;
+      return this.store.threadProvider();
+    }
+    const configuredMusePath = this.options.musePath;
+    if (configuredMusePath && configuredMusePath !== "muse" && existsSync(configuredMusePath)) {
+      this.resolvedAutoProvider = null;
+      return this.store.threadProvider();
+    }
+    const env = await this.environment(false);
+    if (env.museFound) {
+      this.resolvedAutoProvider = null;
+      return this.store.threadProvider();
+    }
+    const probes = await this.probeProvidersCached(refresh);
+    const isolator = this.profilesFor();
+    const cliCandidates = BUILTIN_PROVIDER_IDS.filter(
+      (id) => id !== "muse" && id !== "api" && id !== "acp-custom" && probes[id]?.available,
+    );
+    for (const providerId of cliCandidates) {
+      const probe = probes[providerId]!;
+      const auth = await isolator
+        .probeAuthStatus({
+          providerId,
+          accountId: null,
+          account: null,
+          binaryAvailable: probe.available,
+          binaryPath: probe.binaryPath,
+          runtime: probe.runtime,
+          distro: probe.distro,
+          platform: this.options.platform,
+          exec: this.options.exec,
+        })
+        .catch(() => null);
+      if (auth?.state === "authenticated") {
+        const picked = { providerId, accountId: null };
+        this.resolvedAutoProvider = picked;
+        return picked;
+      }
+    }
+    const storedAccounts = this.store.listProviderAccounts();
+    const usableAccount = storedAccounts.find((acc) => {
+      if (acc.providerId === "api") {
+        return Boolean(this.resolveAccountApiKey(acc) || this.isLocalApiAccount(acc));
+      }
+      return acc.providerId === "acp-custom" || acc.providerId.startsWith("acp:");
+    });
+    if (usableAccount) {
+      const picked = { providerId: usableAccount.providerId, accountId: usableAccount.id };
+      this.resolvedAutoProvider = picked;
+      return picked;
+    }
+    if (cliCandidates.length > 0) {
+      const picked = { providerId: cliCandidates[0]!, accountId: null };
+      this.resolvedAutoProvider = picked;
+      return picked;
+    }
+    const anyStoredAccount = storedAccounts.find(
+      (acc) => acc.providerId === "api" || acc.providerId === "acp-custom" || acc.providerId.startsWith("acp:"),
+    );
+    if (anyStoredAccount) {
+      const picked = { providerId: anyStoredAccount.providerId, accountId: anyStoredAccount.id };
+      this.resolvedAutoProvider = picked;
+      return picked;
+    }
+    this.resolvedAutoProvider = null;
+    return this.store.threadProvider();
   }
 
   private async validateProviderAccount(provider: ProviderId, account: string | null, status = 400): Promise<void> {
@@ -9850,21 +10022,7 @@ export class AncillaServer {
   private isLocalApiAccount(account: ProviderAccountRecord | null | undefined): boolean {
     if (!account || account.providerId !== "api") return false;
     if (account.id === "api-mesh-local") return true;
-    if (!account.apiBaseUrl) return false;
-    if (isLocalOrTailscaleUrl(account.apiBaseUrl)) return true;
-    try {
-      const parsed = new URL(account.apiBaseUrl.trim());
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-      return (
-        host.endsWith(".local") ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-      );
-    } catch {
-      return false;
-    }
+    return isLocalOrPrivateNetworkUrl(account.apiBaseUrl);
   }
 
   /**
@@ -10239,7 +10397,8 @@ export class AncillaServer {
       } catch (resumeError) {
         const errDetails = errorInfo(resumeError);
         if (errDetails.kind === "sessionInUse") {
-          const lockMessage = errDetails.message.trim() || "Another Muse session has this thread open.";
+          const providerName = this.hostProviderName(activeHost.providerId);
+          const lockMessage = errDetails.message.trim() || `Another ${providerName} session has this thread open.`;
           this.liveFor(sessionId).readOnlyReason = lockMessage;
           if (this.sessionHosts.get(sessionId) === activeHost.key) {
             this.sessionHosts.delete(sessionId);
@@ -10519,6 +10678,12 @@ export class AncillaServer {
   }
 
   private async discover(searchDir?: string): Promise<Record<string, unknown>[]> {
+    if (!this.hasCustomHostFactory) {
+      const env = await this.environment(false);
+      if (!env.museFound) {
+        return [];
+      }
+    }
     const targetHost = await this.hostFor(searchDir ?? "");
     const gatheredSessions: unknown[] = [];
     let pageCursor: string | null = null;
@@ -10898,9 +11063,10 @@ export class AncillaServer {
     }
     const providerId = this.normalizeProviderId(thread.providerId);
     const key = this.hostKey(thread.cwd, thread.accountId, providerId);
+    const providerName = this.hostProviderName(providerId);
     // A host that has not answered the starts earlier runs gave up on is sent no more until it does; the wait is
     // bounded by the same allowance as the start itself, which the caller's give-up signal ends.
-    await this.waitForStartSlot(key, giveUp);
+    await this.waitForStartSlot(key, giveUp, providerName);
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
     }
@@ -10941,14 +11107,14 @@ export class AncillaServer {
    * when the host answers one of them or when its caller gives up (`giveUp`), whichever comes first; it is not sent
    * meanwhile. Callers always pass the signal, so a call without one is refused instead of waiting without end.
    */
-  private async waitForStartSlot(key: string, giveUp: AbortSignal | undefined): Promise<void> {
+  private async waitForStartSlot(key: string, giveUp: AbortSignal | undefined, providerName = "The provider host"): Promise<void> {
     while ((this.abandonedStarts.get(key) ?? 0) >= MAX_ABANDONED_RESEARCH_STARTS) {
       const outstanding = this.abandonedStarts.get(key) ?? 0;
       if (this.closed) {
         throw new Error("Ancilla is shutting down.");
       }
       if (!giveUp || giveUp.aborted) {
-        throw new Error(`Muse is still waiting on ${outstanding} earlier session starts on this host and has not answered them; not sending another.`);
+        throw new Error(`${providerName} is still waiting on ${outstanding} earlier session starts on this host and has not answered them; not sending another.`);
       }
       await new Promise<void>((resolve, reject) => {
         const release = (): void => {
@@ -10958,7 +11124,7 @@ export class AncillaServer {
         };
         const onAbort = (): void => {
           this.startWaiters.delete(release);
-          reject(new Error(`Muse is still waiting on ${outstanding} earlier session starts on this host and has not answered them; not sending another.`));
+          reject(new Error(`${providerName} is still waiting on ${outstanding} earlier session starts on this host and has not answered them; not sending another.`));
         };
         this.startWaiters.add(release);
         giveUp.addEventListener("abort", onAbort, { once: true });
@@ -10975,6 +11141,7 @@ export class AncillaServer {
 
   private async openResearchSession(thread: ResearchThread, title: string, modelId: string | null, giveUp?: AbortSignal): Promise<WorkerSessionHandle & TurnSession> {
     const providerId = this.normalizeProviderId(thread.providerId);
+    const safeModelId = this.sanitizeModelForProvider(modelId, providerId);
     const host = await this.hostFor(thread.cwd, thread.accountId, providerId);
     // A start the host answers after the server began closing must not touch a store that is about to be closed.
     if (this.closed) {
@@ -10992,7 +11159,7 @@ export class AncillaServer {
           : this.cliHostPathFor(thread.cwd, providerId);
     const started = await host.manager.startSession({
       workspaceRoot,
-      ...(modelId ? { modelId } : {}),
+      ...(safeModelId ? { modelId: safeModelId } : {}),
     });
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
@@ -11008,7 +11175,7 @@ export class AncillaServer {
       titleSource: "auto",
       origin: "research-worker",
       modelId: raw ? str(raw["modelId"]) : null,
-      chosenModelId: modelId,
+      chosenModelId: safeModelId,
       createdAt: normalizeIso(raw?.["createdAt"]),
       sandboxDisabled: providerId === "muse" ? host.target.args.includes("--disable-sandbox") : null,
       providerId,
@@ -12024,7 +12191,7 @@ export class AncillaServer {
       quotaScopeVal = await this.quotaCacheScope(profileAccountId);
     }
 
-    this.assertStartWanted(startTokenObj);
+    this.assertStartWanted(startTokenObj, "Muse");
     let hostProcessHandle = this.options.hostFactory(serveTargetConfig);
     startTokenObj.handle = hostProcessHandle;
 
@@ -12045,7 +12212,7 @@ export class AncillaServer {
         this.log(`voice host rejected extended CLI flags (${errMsg}); retrying with degraded voice flags`);
 
         serveTargetConfig = await this.serveTargetFor(workspaceCwd, profileAccountId, hostPosture, true);
-        this.assertStartWanted(startTokenObj);
+        this.assertStartWanted(startTokenObj, "Muse");
         hostProcessHandle = this.options.hostFactory(serveTargetConfig);
         startTokenObj.handle = hostProcessHandle;
         try {
@@ -12056,9 +12223,9 @@ export class AncillaServer {
             startTokenObj.closing = true;
             closeInBackground(hostProcessHandle);
           }
-          this.assertStartWanted(startTokenObj);
+          this.assertStartWanted(startTokenObj, "Muse");
           this.lastHostError = degradedErr instanceof Error ? degradedErr.message : String(degradedErr);
-          this.emit("ancilla", { type: "host", key: hostKeyStr, state: "failed", message: this.lastHostError });
+          this.emit("ancilla", { type: "host", key: hostKeyStr, providerId: "muse", providerName: "Muse", state: "failed", message: this.lastHostError });
           if (degradedErr instanceof HostStartTimeoutError) {
             throw new HttpError(
               504,
@@ -12068,9 +12235,9 @@ export class AncillaServer {
           throw new HttpError(502, `Could not start Muse: ${this.lastHostError}`);
         }
       } else {
-        this.assertStartWanted(startTokenObj);
+        this.assertStartWanted(startTokenObj, "Muse");
         this.lastHostError = startErr instanceof Error ? startErr.message : String(startErr);
-        this.emit("ancilla", { type: "host", key: hostKeyStr, state: "failed", message: this.lastHostError });
+        this.emit("ancilla", { type: "host", key: hostKeyStr, providerId: "muse", providerName: "Muse", state: "failed", message: this.lastHostError });
         if (startErr instanceof HostStartTimeoutError) {
           throw new HttpError(
             504,
@@ -12086,7 +12253,7 @@ export class AncillaServer {
         startTokenObj.closing = true;
         closeInBackground(hostProcessHandle);
       }
-      this.assertStartWanted(startTokenObj);
+      this.assertStartWanted(startTokenObj, "Muse");
     }
 
     this.lastHostError = null;
@@ -12134,12 +12301,12 @@ export class AncillaServer {
     return managedHostRecord;
   }
 
-  private assertStartWanted(tokenCandidate: StartToken): void {
+  private assertStartWanted(tokenCandidate: StartToken, providerLabel = "provider"): void {
     if (this.closed) {
       throw new HttpError(503, "Ancilla is shutting down.");
     }
     if (tokenCandidate.abandoned) {
-      throw new HttpError(503, "The Muse host was restarted while it was starting. Try again.");
+      throw new HttpError(503, `The ${providerLabel} host was restarted while it was starting. Try again.`);
     }
   }
 
@@ -12147,8 +12314,7 @@ export class AncillaServer {
     if (this.hosts.get(managedHostInst.key) !== managedHostInst) {
       return;
     }
-    const providerName =
-      managedHostInst.providerId === "muse" ? "Muse" : descriptorForProvider(managedHostInst.providerId).displayName;
+    const providerName = this.hostProviderName(managedHostInst.providerId);
     const stderrTail = managedHostInst.handle.recentStderr?.trim();
     const exitMsg =
       exitInfo.reason === "connection-ended"
@@ -12158,7 +12324,14 @@ export class AncillaServer {
     this.hostExits += 1;
     this.lastHostExitAt = nowIso();
     this.lastHostError = exitMsg;
-    this.emit("ancilla", { type: "host", key: managedHostInst.key, state: "exited", message: exitMsg });
+    this.emit("ancilla", {
+      type: "host",
+      key: managedHostInst.key,
+      providerId: managedHostInst.providerId,
+      providerName,
+      state: "exited",
+      message: exitMsg,
+    });
     this.forgetHost(managedHostInst, exitMsg);
   }
 
@@ -12229,13 +12402,27 @@ export class AncillaServer {
     }
   }
 
-  private async restartHosts(notificationMessage = "The Muse host restarted to apply a settings change."): Promise<void> {
+  private async restartHosts(
+    notificationMessage?: string | ((providerName: string) => string),
+  ): Promise<void> {
     await this.settleStarts();
     await Promise.all(
       [...this.hosts.values()].map(async (managed) => {
+        const providerName = this.hostProviderName(managed.providerId);
+        const message =
+          typeof notificationMessage === "function"
+            ? notificationMessage(providerName)
+            : (notificationMessage ?? `The ${providerName} host restarted to apply a settings change.`);
         await this.closeHost(managed);
-        this.forgetHost(managed, notificationMessage);
-        this.emit("ancilla", { type: "host", key: managed.key, state: "restarted", message: notificationMessage });
+        this.forgetHost(managed, message);
+        this.emit("ancilla", {
+          type: "host",
+          key: managed.key,
+          providerId: managed.providerId,
+          providerName,
+          state: "restarted",
+          message,
+        });
       }),
     );
   }
@@ -13373,7 +13560,11 @@ export class AncillaServer {
         this.observeUsage(usage, managed.accountId, "runtime", managed.quotaCacheScope);
       } catch { failed += 1; }
     });
-    const directReads = [...sources].map(async (accountId) => {
+    const skipDirectMuseReads =
+      !this.hasCustomHostFactory && !this.hasCustomExec && !(await this.environment(false).catch(() => ({ museFound: true }))).museFound;
+    const directReads = skipDirectMuseReads
+      ? []
+      : [...sources].map(async (accountId) => {
       const direct = async () => {
         try {
           const path = await this.quotaAuthPath(accountId);
@@ -13807,6 +13998,8 @@ export class AncillaServer {
     if (existing) {
       await this.closeProviderAccountHosts(providerId, id, "Provider account configuration changed.");
     }
+    await this.resolveDefaultThreadProvider();
+    this.notifySessionsChange();
 
     return this.providerAccountView(saved);
   }
@@ -13827,6 +14020,8 @@ export class AncillaServer {
     this.store.deleteProviderAccount(accountId);
     this.providerUsageByKey.delete(`${existing.providerId}::${accountId}`);
     await this.closeProviderAccountHosts(existing.providerId, accountId, "Provider account was removed.");
+    await this.resolveDefaultThreadProvider();
+    this.notifySessionsChange();
   }
 
   private async probeProvidersCached(refresh: boolean): Promise<Record<string, ProviderBinaryProbe>> {
@@ -13841,20 +14036,19 @@ export class AncillaServer {
       distro: this.options.distro,
     });
     const probes: Record<string, ProviderBinaryProbe> = { ...builtins };
-    // Preserve Muse path discovery when configured explicitly via options.musePath
-    if (this.options.musePath) {
-      const museRuntime = await this.museRuntime().catch(() => "posix" as MuseRuntime);
-      const musePath = await this.cliMusePath().catch(() => this.options.musePath ?? null);
-      if (musePath) {
-        probes["muse"] = {
-          providerId: "muse",
-          available: true,
-          runtime: museRuntime,
-          binaryPath: musePath,
-          distro: museRuntime === "wsl" ? this.wslDistro() : null,
-          version: probes["muse"]?.version ?? null,
-        };
-      }
+    // Align Muse availability with `environment()` so explicit missing `--muse` paths never report available,
+    // while managed Linux installs (`~/.local/bin/muse`) outside PATH are still discovered consistently.
+    const env = await this.environment(refresh).catch(() => null);
+    if (env) {
+      const museRuntime: MuseRuntime = env.runtime === "native" || env.runtime === "wsl" ? env.runtime : "posix";
+      probes["muse"] = {
+        providerId: "muse",
+        available: env.museFound,
+        runtime: museRuntime,
+        binaryPath: env.museFound ? env.musePath : null,
+        distro: museRuntime === "wsl" ? env.defaultDistro : null,
+        version: env.museFound ? (probes["muse"]?.version ?? null) : null,
+      };
     }
     this.providerProbeCache = { at: now, probes };
     return probes;
@@ -14176,6 +14370,12 @@ export class AncillaServer {
     };
 
     if (providerId === "muse") {
+      if (!this.hasCustomHostFactory) {
+        const env = await this.environment(false);
+        if (!env.museFound) {
+          return { models: this.staticModelCatalog("muse", accountId), hostVersion: null };
+        }
+      }
       if (force) {
         this.museCliAuthCache.delete(accountId ?? "__default__");
       }
@@ -14400,7 +14600,7 @@ export class AncillaServer {
         args: [account?.apiKind ?? "openai", effectiveUrl],
         cwd: cwd || process.cwd(),
       };
-      this.assertStartWanted(token);
+      this.assertStartWanted(token, label);
       if (this.providerHostFactory) {
         handle = this.providerHostFactory({ providerId, accountId: account?.id ?? accountId, cwd, target });
       }
@@ -14412,6 +14612,7 @@ export class AncillaServer {
           accountName: account.name,
           apiKind: account.apiKind ?? "openai",
           baseUrl: effectiveUrl,
+          local: this.isLocalApiAccount(account),
           resolveApiKey: () => this.resolveAccountApiKey(account),
           defaultModelId: account.defaultModelId,
           customModels: account.customModels,
@@ -14491,7 +14692,7 @@ export class AncillaServer {
           ...mcpEnv,
         },
       };
-      this.assertStartWanted(token);
+      this.assertStartWanted(token, label);
       if (this.providerHostFactory) {
         handle = this.providerHostFactory({ providerId, accountId, cwd, target });
       }
@@ -14516,9 +14717,9 @@ export class AncillaServer {
     try {
       started = (await handle.start(ANCILLA_VERSION)) as typeof started;
     } catch (error) {
-      this.assertStartWanted(token);
+      this.assertStartWanted(token, label);
       this.lastHostError = error instanceof Error ? error.message : String(error);
-      this.emit("ancilla", { type: "host", key, state: "failed", message: this.lastHostError });
+      this.emit("ancilla", { type: "host", key, providerId, providerName: label, state: "failed", message: this.lastHostError });
       if (error instanceof HostStartTimeoutError) {
         throw new HttpError(504, `Could not start ${label}: ${this.lastHostError}`);
       }
@@ -14529,7 +14730,7 @@ export class AncillaServer {
         token.closing = true;
         closeInBackground(handle);
       }
-      this.assertStartWanted(token);
+      this.assertStartWanted(token, label);
     }
     this.lastHostError = null;
     this.fingerprints.set(key, started?.fingerprintWarning ?? null);
@@ -14865,16 +15066,18 @@ export class AncillaServer {
     if (account?.providerId !== "api") return null;
     const apiKey = this.resolveAccountApiKey(account);
     const baseUrl = account.apiBaseUrl ?? "https://api.openai.com/v1";
-    const local = isLocalOrTailscaleUrl(baseUrl);
+    const local = this.isLocalApiAccount(account);
     if (!apiKey && !local) return null;
     const kind = account.apiKind ?? "openai";
     const resident = local ? this.resolveActiveResidentLocalModel() : null;
+    const safeOverride = this.sanitizeModelForProvider(modelOverride, "api");
     const model =
       (local && resident?.modelId) ||
-      modelOverride ||
-      session.modelId ||
-      account.defaultModelId ||
-      "gpt-5.3-codex";
+      safeOverride ||
+      this.sanitizeModelForProvider(session.modelId, "api") ||
+      this.sanitizeModelForProvider(account.defaultModelId, "api") ||
+      (kind === "openai" ? "gpt-5.3-codex" : null);
+    if (!model) return null;
     // Skip LLM auto-titling for non-conversational specialist models (e.g. CellGemma gene-expression models).
     if (
       extractKnownModelMeta(model)?.isConversational === false ||

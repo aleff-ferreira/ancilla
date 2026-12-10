@@ -16,6 +16,7 @@ export interface AttentionListProps {
   clockAt: number;
   readOnly: boolean;
   runNeeds: readonly RunNeedVM[];
+  actor?: string;
   stale?: boolean;
   selectedId: string | null;
   confirming?: { id: string; action: ConfirmAction } | null;
@@ -31,10 +32,10 @@ export function needRowId(need: RunNeedVM): string {
   return `need:${identifier}`;
 }
 
-function computeNeedAria(isPrompt: boolean, cmdString: string | null, secondLine: string): string {
+function computeNeedAria(isPrompt: boolean, cmdString: string | null, secondLine: string, actor = "Muse"): string {
   const headlineNotice = isPrompt
-    ? `Muse asks ${cmdString ?? "a question"}`
-    : `Muse wants to run ${cmdString ?? "a command"}`;
+    ? `${actor} asks ${cmdString ?? "a question"}`
+    : `${actor} wants to run ${cmdString ?? "a command"}`;
   return `Waiting for you: ${headlineNotice}. ${secondLine}`;
 }
 
@@ -51,7 +52,7 @@ function NeedIconMarker({ isInput }: { isInput: boolean }) {
   );
 }
 
-function NeedPrimaryLine({ isInput, command }: { isInput: boolean; command: string | null }) {
+function NeedPrimaryLine({ isInput, command, actor = "Muse" }: { isInput: boolean; command: string | null; actor?: string }) {
   const boldPrefix = <b>Waiting for you</b>;
 
   if (isInput) {
@@ -59,13 +60,13 @@ function NeedPrimaryLine({ isInput, command }: { isInput: boolean; command: stri
     return (
       <div className="l1">
         <span className="what need">
-          {boldPrefix} · Muse asks{trailingQuote}
+          {boldPrefix} · {actor} asks{trailingQuote}
         </span>
       </div>
     );
   }
 
-  const optText = <span className="opt"> · Muse wants to run</span>;
+  const optText = <span className="opt"> · {actor} wants to run</span>;
   const chipElement = command ? <span className="chipm">{command}</span> : null;
   return (
     <div className="l1">
@@ -121,15 +122,17 @@ export function RunNeedRow(props: {
   need: RunNeedVM;
   clockAt: number;
   selected: boolean;
+  actor?: string;
   onReview: () => void;
   onSelect?: () => void;
 }) {
   const item = props.need;
+  const actor = props.actor ?? "Muse";
   const isInput = item.kind === "input";
   const verb = isInput ? "Answer" : "Review";
-  const secondaryDetail = runNeedLine(item, props.clockAt);
+  const secondaryDetail = runNeedLine(item, props.clockAt, actor);
   const compositeId = needRowId(item);
-  const computedLabel = computeNeedAria(isInput, item.command, secondaryDetail);
+  const computedLabel = computeNeedAria(isInput, item.command, secondaryDetail, actor);
 
   const containerProps = {
     role: "row" as const,
@@ -148,7 +151,7 @@ export function RunNeedRow(props: {
   return (
     <div {...containerProps}>
       <NeedIconMarker isInput={isInput} />
-      <NeedPrimaryLine isInput={isInput} command={item.command} />
+      <NeedPrimaryLine isInput={isInput} command={item.command} actor={actor} />
       <span className="l2" title={secondaryDetail}>{secondaryDetail}</span>
       <NeedButtonTray
         isInput={isInput}
@@ -205,6 +208,7 @@ export function AttentionList(props: AttentionListProps) {
         need={needVM}
         clockAt={clockAt}
         selected={isSelected}
+        actor={props.actor}
         onReview={() => onReview(key)}
         onSelect={selectHandler}
       />

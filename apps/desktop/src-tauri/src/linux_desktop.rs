@@ -204,7 +204,7 @@ fn launcher(binary: &Path, icon: &Path, extract_and_run: bool) -> Result<String,
     } else {
         ""
     };
-    Ok(format!("[Desktop Entry]\nType=Application\nName=Ancilla\nComment=Deep Research and agent monitoring\nExec={exec}{args}\nIcon={icon}\nTerminal=false\nCategories=Development;\nStartupWMClass=ancilla\nKeywords=Muse;Research;Agents;\n{MARKER}\n"))
+    Ok(format!("[Desktop Entry]\nType=Application\nName=Ancilla\nComment=Deep Research and agent monitoring\nExec={exec}{args}\nIcon={icon}\nTerminal=false\nCategories=Development;\nStartupWMClass=ancilla\nKeywords=AI;Companion;Research;Agents;\n{MARKER}\n"))
 }
 
 fn managed_launcher(path: &Path) -> bool {

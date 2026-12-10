@@ -229,7 +229,7 @@ export function CommandPalette() {
     },
     {
       id: "action-refresh-threads",
-      title: "Refresh threads from Muse",
+      title: "Refresh threads",
       icon: <ArrowsClockwiseIcon size={15} />,
       execute: () => void controller.discoverAll(),
     },

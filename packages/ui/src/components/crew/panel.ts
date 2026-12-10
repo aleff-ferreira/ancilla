@@ -1,3 +1,4 @@
+import { actorLeadName, actorObjectName } from "../../model/actor.js";
 import { formatClock, formatTokens } from "../../model/format.js";
 import { phaseLine } from "../../model/research.js";
 import { initiatorText, plural } from "./cardCopy.js";
@@ -318,14 +319,14 @@ export function silenceText(agent: Pick<AgentVM, "silenceMs">): string {
   return durationText(silenceSpan);
 }
 
-export function skippedWord(agent: Pick<AgentVM, "skippedBy">): string {
+export function skippedWord(agent: Pick<AgentVM, "skippedBy" | "actor">): string {
   const cause = agent.skippedBy;
   if (cause === "you") return "Skipped by you";
   if (cause === "run") return "Stopped with the run";
-  return "Cancelled by Muse";
+  return `Cancelled by ${actorObjectName(agent.actor ?? "Muse")}`;
 }
 
-export function stateWord(agent: Pick<AgentVM, "state" | "pending" | "silenceMs" | "skippedBy" | "attempt" | "kind" | "taskInfo">): string {
+export function stateWord(agent: Pick<AgentVM, "state" | "pending" | "silenceMs" | "skippedBy" | "attempt" | "kind" | "taskInfo" | "actor">): string {
   if (agent.pending === "retry") return `Retrying · attempt ${agent.attempt + 1} starting`;
   if (agent.pending === "stop") return "Stopping…";
 
@@ -385,14 +386,15 @@ function formatResearchWorkerSubline(agent: AgentVM): Subline | null {
   return null;
 }
 
-export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFinishedMs"> | null): Subline | null {
+export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFinishedMs" | "actor"> | null): Subline | null {
   const clockReference = run?.clockAt ?? agent.lastEventAt ?? 0;
+  const actor = agent.actor ?? run?.actor ?? "Muse";
 
   if (agent.pending === "retry") {
-    return { word: "Retrying", tone: "work", rest: [`attempt ${agent.attempt + 1} starting`, "Muse has not confirmed yet"] };
+    return { word: "Retrying", tone: "work", rest: [`attempt ${agent.attempt + 1} starting`, `${actor} has not confirmed yet`] };
   }
   if (agent.pending === "stop") {
-    return { word: "Stopping…", tone: "work", rest: ["Muse has not confirmed yet"] };
+    return { word: "Stopping…", tone: "work", rest: [`${actor} has not confirmed yet`] };
   }
 
   if (agent.research) {
@@ -405,7 +407,7 @@ export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFin
     if (agent.failure?.text) {
       return { word: "Failed", tone: "fail", rest: [attemptDescriptor, agent.failure.text], mono: true };
     }
-    return { word: "Failed", tone: "fail", rest: [attemptDescriptor, "Muse has not reported a reason yet"] };
+    return { word: "Failed", tone: "fail", rest: [attemptDescriptor, `${actor} has not reported a reason yet`] };
   }
 
   if (st === "no-update") {
@@ -438,7 +440,7 @@ export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFin
 
   if (st === "working") {
     if (agent.kind === "task") {
-      const initiatorNotice = agent.taskInfo?.background === false ? null : initiatorText(agent.taskInfo?.initiator ?? null);
+      const initiatorNotice = agent.taskInfo?.background === false ? null : initiatorText(agent.taskInfo?.initiator ?? null, actor);
       const trailingOutput = agent.taskInfo?.tail;
       const subParts: string[] = [];
       if (initiatorNotice) subParts.push(initiatorNotice);
@@ -543,7 +545,8 @@ export function summaryParts(run: RunVM): SummaryPart[] {
   if (runStatus === "running") {
     if (run.kind === "turn") {
       const leadState = run.agents[0]?.state;
-      const statusTitle = leadState === "waiting-on-you" ? "Waiting for you" : leadState === "working" ? "Muse working" : "Work continues";
+      const leadLabel = actorLeadName(run.actor ?? "Muse");
+      const statusTitle = leadState === "waiting-on-you" ? "Waiting for you" : leadState === "working" ? `${leadLabel} working` : "Work continues";
       const finishedToolsCount = run.agents.filter((a) => a.kind === "task" && a.state === "done").length;
       segments.push({ text: statusTitle, strong: true }, { text: `${plural(finishedToolsCount, "tool")} completed` });
     } else if (run.research) {

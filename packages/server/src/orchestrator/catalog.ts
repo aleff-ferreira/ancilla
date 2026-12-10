@@ -9,7 +9,7 @@ import {
   type ProviderId,
   type ReasoningEffort,
 } from "@ancilla/daemon";
-import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
+import { isLocalOrPrivateNetworkUrl, isLocalOrTailscaleUrl } from "../companion/fleet.js";
 import { estimateModelVramMiB, type LocalRuntimeManager, type LocalRuntimeStatusSnapshot } from "../runtime/manager.js";
 
 const PROVIDER_CATALOG_TIMEOUT_MS = 6_000;
@@ -86,6 +86,7 @@ function classifyLocality(providerId: ProviderId, accountId: string | null, apiB
     const host = new URL(apiBaseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
     if (host === "localhost" || host === "127.0.0.1" || host === "::1") return "local";
     if (isLocalOrTailscaleUrl(apiBaseUrl)) return "tailnet";
+    if (isLocalOrPrivateNetworkUrl(apiBaseUrl)) return "local";
   } catch {
     // default cloud
   }
@@ -142,7 +143,7 @@ function collectCatalogTargets(providers: readonly ProviderSummaryEntry[]): Cata
     if (prov.id === "api") {
       for (const acct of accounts) {
         const locality = classifyLocality("api", acct.id, acct.apiBaseUrl);
-        const needsKey = !acct.hasApiKey && !isLocalOrTailscaleUrl(acct.apiBaseUrl ?? "");
+        const needsKey = !acct.hasApiKey && acct.id !== "api-mesh-local" && !isLocalOrPrivateNetworkUrl(acct.apiBaseUrl ?? "");
         const fallbackCustom = [
           ...(acct.defaultModelId ? [acct.defaultModelId] : []),
           ...(acct.customModels ?? []),

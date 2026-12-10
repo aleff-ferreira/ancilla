@@ -3,7 +3,7 @@
   "bundle": {
     "targets": ["deb", "rpm", "appimage"],
     "category": "DeveloperTool",
-    "shortDescription": "Deep Research and agent monitoring with Muse Code",
+    "shortDescription": "Provider-agnostic AI companion, Deep Research, and agent workspace",
     "homepage": "https://github.com/aleff-ferreira/ancilla",
     "externalBin": [],
     "resources": ["resources/server.cjs", "resources/asr-worker.cjs", "resources/frontend", "resources/legal", "resources/node"],

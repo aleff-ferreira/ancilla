@@ -602,7 +602,7 @@ export class MuseSessionWorkerRunner implements WorkerRunner {
     }
     if (opened.kind === "timed_out") {
       log(`session did not open within ${describeMs(allowance)}; giving up on it.`);
-      return failed("unavailable", `could not start a worker session: Muse did not open it within ${describeMs(allowance)}.`);
+      return failed("unavailable", `could not start a worker session: the provider host did not open it within ${describeMs(allowance)}.`);
     }
     if (opened.kind === "failed") {
       const message = opened.error instanceof Error ? opened.error.message : String(opened.error);

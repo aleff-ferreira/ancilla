@@ -254,8 +254,12 @@ export class MuseThreadBrain implements BrainProvider {
     this.modelSet = !this.model;
   }
 
+  private get providerLabel(): string {
+    return this.options.providerLabel ?? (this.options.providerId && this.options.providerId !== "muse" ? this.options.providerId : "Muse");
+  }
+
   get label(): string {
-    const who = this.options.providerLabel ?? "Muse";
+    const who = this.providerLabel;
     const shownModel = this.model ?? this.confirmedModel;
     return shownModel ? `${who} (${shownModel})` : who;
   }
@@ -284,7 +288,7 @@ export class MuseThreadBrain implements BrainProvider {
   switchModel(nextModel: string | null): void {
     const normalized = nextModel?.trim() ? nextModel.trim() : null;
     if (normalized === this.model) return;
-    const who = this.options.providerLabel ?? "Muse";
+    const who = this.providerLabel;
     if (normalized === null) {
       this.model = null;
       this.confirmedModel = null;
@@ -309,7 +313,7 @@ export class MuseThreadBrain implements BrainProvider {
     const normalized = modelId.trim();
     if (!normalized || this.sessionId !== sessionId) return;
     if (normalized === this.confirmedModel && normalized === this.model) return;
-    const who = this.options.providerLabel ?? "Muse";
+    const who = this.providerLabel;
     this.model = normalized;
     this.confirmedModel = normalized;
     this.modelSet = true;
@@ -337,7 +341,7 @@ export class MuseThreadBrain implements BrainProvider {
 
   private async resolveSession(): Promise<string> {
     const { host } = this.options;
-    const who = this.options.providerLabel ?? "Muse";
+    const who = this.providerLabel;
     if (this.rotateOnNextTurn && this.sessionId !== null) {
       this.rotateOnNextTurn = false;
       this.lingeringTurn?.cancel();
@@ -422,7 +426,7 @@ export class MuseThreadBrain implements BrainProvider {
   } | null {
     const fresh = freshMessages(messages);
     if (fresh.length === 0) return null;
-    const who = this.options.providerLabel ?? "Muse";
+    const who = this.providerLabel;
     const parts: string[] = [];
     if (this.switchedToModel !== null) {
       parts.push(
@@ -562,8 +566,9 @@ export class MuseThreadBrain implements BrainProvider {
 
   async *stream(request: BrainRequest): AsyncGenerator<BrainEvent> {
     const { host } = this.options;
+    const who = this.providerLabel;
     if (freshMessages(request.messages).length === 0) {
-      yield { type: "error", message: "There was nothing to say to Muse.", retryable: false };
+      yield { type: "error", message: `There was nothing to say to ${who}.`, retryable: false };
       return;
     }
     if (this.lingeringTurn) {
@@ -595,7 +600,7 @@ export class MuseThreadBrain implements BrainProvider {
     try {
       sessionId = await this.session();
     } catch (error) {
-      yield { type: "error", message: `Muse could not be reached: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
+      yield { type: "error", message: `${who} could not be reached: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
       return;
     }
     if (this.notice !== null) {
@@ -621,7 +626,7 @@ export class MuseThreadBrain implements BrainProvider {
       if (interrupted || !turnId) return;
       interrupted = true;
       host.interruptTurn(sessionId, turnId).catch((error: unknown) =>
-        host.log(`voice: Muse's turn could not be interrupted: ${error instanceof Error ? error.message : String(error)}`),
+        host.log(`voice: ${who}'s turn could not be interrupted: ${error instanceof Error ? error.message : String(error)}`),
       );
     };
     const onAbort = (): void => {
@@ -653,7 +658,7 @@ export class MuseThreadBrain implements BrainProvider {
         for (const name of prompt.toolNames) this.toldToolNames.add(name);
         this.switchedToModel = null;
       } catch (error) {
-        yield { type: "error", message: `Muse did not take that: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
+        yield { type: "error", message: `${who} did not take that: ${error instanceof Error ? error.message : String(error)}`, retryable: true };
         return;
       }
       if (request.signal.aborted) {
@@ -763,7 +768,7 @@ export class MuseThreadBrain implements BrainProvider {
                   interrupt();
                   yield {
                     type: "error",
-                    message: "Muse wants to do something that needs your approval, which a call cannot give. It is waiting on the screen.",
+                    message: `${who} wants to do something that needs your approval, which a call cannot give. It is waiting on the screen.`,
                     retryable: false,
                   };
                   return;
@@ -793,7 +798,7 @@ export class MuseThreadBrain implements BrainProvider {
               interrupt();
               yield {
                 type: "error",
-                message: "Muse asked for an approval, which a call cannot give. It is waiting on the screen.",
+                message: `${who} asked for an approval, which a call cannot give. It is waiting on the screen.`,
                 retryable: false,
               };
               return;
@@ -825,7 +830,7 @@ export class MuseThreadBrain implements BrainProvider {
               held.clear();
               if (dropped.size > 0 && !saidAny) {
                 // The turn ended on nothing but the harness's own note: there is no answer to speak, and a silent call is worse than a failed one.
-                yield { type: "error", message: "Muse ended its turn without an answer.", retryable: true };
+                yield { type: "error", message: `${who} ended its turn without an answer.`, retryable: true };
               } else {
                 yield { type: "done", reason: "stop" };
               }
@@ -835,7 +840,7 @@ export class MuseThreadBrain implements BrainProvider {
               const error = params["error"] as { message?: unknown } | undefined;
               yield {
                 type: "error",
-                message: typeof error?.message === "string" && error.message !== "" ? error.message : `Muse's turn ended early (${terminal}).`,
+                message: typeof error?.message === "string" && error.message !== "" ? error.message : `${who}'s turn ended early (${terminal}).`,
                 retryable: terminal === "failed",
               };
             }
@@ -864,7 +869,7 @@ export class MuseThreadBrain implements BrainProvider {
           }
           if (Date.now() - lastWordAt > idleMs) {
             interrupt();
-            yield { type: "error", message: "Muse took too long to answer.", retryable: true };
+            yield { type: "error", message: `${who} took too long to answer.`, retryable: true };
             return;
           }
         }

@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import { shallowEqual, useApp, useController, useNow } from "../../app/context.js";
 import { formatDuration, relativeTime } from "../../model/format.js";
 import { goalView, type GoalTone, type GoalView } from "../../model/goal.js";
-import { providerBadgeName } from "../../model/models.js";
+import { sessionProviderDisplayName } from "../../model/models.js";
 import { sessionLocalFlag } from "../../model/plan.js";
 import { turnsCost } from "../../model/usage.js";
 import { goalCostTip, goalCostValue, goalTokensTip, goalTokensValue } from "../../model/usage-labels.js";
@@ -136,11 +136,9 @@ function GoalCardBody(props: {
   const modelCatalog = useApp((state) => state.models);
   const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
   const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
-  const providerName = useApp((s) => {
-    const pid = s.sessions[sessionId]?.providerId ?? "muse";
-    if (pid === "muse") return "Muse";
-    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
-  });
+  const providerName = useApp((s) =>
+    sessionProviderDisplayName(s.sessions[sessionId], s.threadProvider.providerId, s.providers, s.providerAccounts),
+  );
   const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
 
   const goalSpend = useMemo(() => {

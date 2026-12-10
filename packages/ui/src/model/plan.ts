@@ -500,11 +500,20 @@ export function contextualProviderSelection(state: AppState): { providerId: Prov
   if (state.route.kind === "thread") {
     const session = state.sessions[state.route.sessionId];
     return {
-      providerId: session?.providerId ?? "muse",
-      accountId: session?.accountId ?? null,
+      providerId: session?.providerId ?? (session ? "muse" : state.threadProvider.providerId),
+      accountId: session?.accountId ?? (session ? null : state.threadProvider.accountId),
     };
   }
   if (state.route.kind === "usage" || state.route.kind === "settings") {
+    if (state.threadProvider.providerId !== "muse") {
+      return { providerId: state.threadProvider.providerId, accountId: state.threadProvider.accountId };
+    }
+    if (shouldPrioritizeProviderQuotas(state)) {
+      const firstActive = sortProviderQuotas(state.providerQuotas)[0];
+      if (firstActive) {
+        return { providerId: firstActive.providerId, accountId: firstActive.accountId };
+      }
+    }
     return { providerId: "muse", accountId: state.planUsageSelectedAccountId };
   }
   return draftProvider(state, state.route.kind === "new" ? state.route.cwd : null);

@@ -458,12 +458,15 @@ export interface ActivityModel {
 function crewOf(state: AppState, sessionId: string, now: number) {
   const currentThread = state.threads[sessionId];
   if (!currentThread) return null;
-  return crewView(currentThread.fold, state.sessions[sessionId] ?? null, now, {
+  const sess = state.sessions[sessionId] ?? null;
+  return crewView(currentThread.fold, sess, now, {
     partialHistory: currentThread.truncated,
     pending: state.crew.pending,
     skipped: state.crew.skipped,
     models: (state as AppState).models,
     researchRuns: currentThread.researchRuns,
+    providerId: sess?.providerId ?? (sess?.modelId?.toLowerCase().startsWith("muse") ? "muse" : state.threadProvider.providerId),
+    providers: state.providers,
   });
 }
 

@@ -75,7 +75,7 @@ function LinuxDesktopSetup(props: { firstRun: boolean }) {
 }
 
 /** Home shows only unfinished setup; Settings always exposes the same recovery controls. */
-export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: boolean; compact?: boolean }) {
+export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: boolean; compact?: boolean; includeMuse?: boolean }) {
   const controller = useController();
   const env = useApp((s) => s.env);
   const setup = useApp((s) => s.linuxSetup);
@@ -86,13 +86,16 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
   const accounts = useApp((s) => s.accounts);
   const busy = useApp((s) => s.busy);
   if (env?.platform !== "linux") return null;
+  const includeMuse = props.includeMuse !== false;
   const installing = setup?.installation.status === "installing";
   const failed = setup?.installation.status === "error" || setup?.installation.status === "cancelled";
   const found = (env.museFound || setup?.museFound) && !installing && !failed;
   const storage = setup?.storage;
   const storageIssue = storage && storage.status !== "ready";
   const integrationNeeded = desktop?.kind === "appimage" && (!desktop.menuInstalled || desktop.restartRequired);
-  const needsAttention = installing || !found || storageIssue || error || desktopError || integrationNeeded;
+  const hasDesktopSection = Boolean((desktop || desktopError) && desktop?.kind !== "development");
+  if (!includeMuse && !hasDesktopSection) return null;
+  const needsAttention = (includeMuse && (installing || !found || storageIssue || error)) || desktopError || integrationNeeded;
   if (props.compact && !needsAttention) return null;
   const mutation = Boolean(busy["linux-setup:install"] || busy["linux-setup:cancel"] || busy["linux-setup:repair"]);
   const accountName = accountId ? accounts?.find((account) => account.id === accountId)?.name ?? accountId : "Default login";
@@ -106,7 +109,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
         }}><ArrowsClockwiseIcon size={13} /> Check again</Button>
       </div>
       <LinuxDesktopSetup firstRun={props.firstRun === true} />
-      {!props.compact || !found || installing ? (
+      {includeMuse && (!props.compact || !found || installing) ? (
         <SetupSection title={found && !installing ? "Muse Code is installed" : "Install Muse Code"} ready={found && !installing}>
           {installing ? (
             <>
@@ -143,7 +146,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
           )}
         </SetupSection>
       ) : null}
-      {storage && (!props.compact || storageIssue) ? (
+      {includeMuse && storage && (!props.compact || storageIssue) ? (
         <SetupSection title={storage.status === "ready" ? "Muse storage is ready" : "Prepare Muse storage"} ready={storage.status === "ready"}>
           {accounts?.length ? (
             <label className="flex flex-wrap items-center gap-2 text-xs text-subtle">Storage for
@@ -160,8 +163,8 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
           ) : null}
         </SetupSection>
       ) : null}
-      {error ? <p role="alert" className="mt-3 flex items-start gap-2 text-sm text-warn-text"><WarningIcon size={15} className="mt-0.5 shrink-0" /> {error}</p> : null}
-      {props.showSubscription ? (
+      {includeMuse && error ? <p role="alert" className="mt-3 flex items-start gap-2 text-sm text-warn-text"><WarningIcon size={15} className="mt-0.5 shrink-0" /> {error}</p> : null}
+      {includeMuse && props.showSubscription ? (
         <div className="mt-4 border-t border-line pt-4">
           {found ? <MuseSubscriptionCard /> : <><h3 className="text-sm font-medium text-fg">Next: Sign in with Meta</h3><p className="mt-1 text-sm leading-relaxed text-muted">Once Muse is installed, connect your Muse Code subscription here, then choose a project folder. No API key is needed.</p></>}
         </div>

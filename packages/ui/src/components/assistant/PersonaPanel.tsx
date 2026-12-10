@@ -251,7 +251,7 @@ export function PersonaPanel(props: { profile: AssistantProfileView; changed: ()
       </Section>
 
       <p className="mt-6 text-xs text-muted text-pretty">
-        It is an AI assistant. The character changes how it looks and sounds, never what it may do and never what is true, and it will say what it is if you ask. Nothing here gives it permission: that is in Settings and in Muse&apos;s approvals.
+        It is an AI assistant. The character changes how it looks and sounds, never what it may do and never what is true, and it will say what it is if you ask. Nothing here gives it permission: that is in Settings and in your provider&apos;s approvals.
       </p>
     </div>
   );

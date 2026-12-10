@@ -138,7 +138,7 @@ export async function handleConnectors(deps: ConnectorRouteDeps, req: AssistantR
       if (goal.length < 3) throw new ValidationError("goal", "goal must say what to find out");
       const assistant = deps.assistant();
       const exec = assistant?.executive;
-      if (!assistant || !exec) return { status: 503, body: { error: "Tasks need a Muse host, and this server was not given one.", kind: "tasks_unavailable" } };
+      if (!assistant || !exec) return { status: 503, body: { error: "Tasks need an agent host, and this server was not given one.", kind: "tasks_unavailable" } };
       const ready = await exec.connectorAvailable(connector);
       if (!ready.ok) return { status: 409, body: { error: ready.reason ?? "That account cannot be used right now.", kind: "connector_unavailable" } };
       const spec = parseTaskSpec({ goal, cwd: deps.project(), ...(title ? { title } : {}) }, assistant.store.getProfile(), (c) => assistant.projectKey(c), { allowGeneral: true });

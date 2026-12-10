@@ -91,7 +91,9 @@ function newerPrompt(fold: ThreadFold, sourceTurn: string | null, since: number 
  * The task plan and its execution context. An ended turn does not prove an unfinished step succeeded; an
  * unrelated new prompt does not resume the old plan. Keep the reported work visible and explain the difference.
  */
-export function taskPlanView(fold: ThreadFold, options: { stale?: boolean; crew?: CrewVM | null } = {}): TaskPlanView | null {
+export function taskPlanView(fold: ThreadFold, options: { stale?: boolean; crew?: CrewVM | null; actor?: string } = {}): TaskPlanView | null {
+  const actor = options.actor ?? "The agent";
+  const actorObj = actor === "The agent" ? "the agent" : actor;
   const items = taskPlanItems(fold.meta.todoList);
   if (items.length === 0) return null;
   const done = items.filter((item) => item.status === "completed").length;
@@ -121,15 +123,15 @@ export function taskPlanView(fold: ThreadFold, options: { stale?: boolean; crew?
     // Settled for an earlier prompt: it is not this prompt's work, and it is not shown as if it were (see planPlace).
     state = "previous";
     label = "Previous plan";
-    detail = cancelled > 0 ? `${done} completed · ${cancelled} cancelled, for an earlier prompt.` : "Muse marked every step complete, for an earlier prompt.";
+    detail = cancelled > 0 ? `${done} completed · ${cancelled} cancelled, for an earlier prompt.` : `${actor} marked every step complete, for an earlier prompt.`;
   } else if (remaining === 0) {
     state = "complete";
     label = cancelled > 0 ? "Settled" : "Complete";
-    detail = cancelled > 0 ? `${done} completed · ${cancelled} cancelled` : "Muse marked every step complete.";
+    detail = cancelled > 0 ? `${done} completed · ${cancelled} cancelled` : `${actor} marked every step complete.`;
   } else if (options.stale || fold.closed) {
     state = "stale";
     label = "Last known";
-    detail = "Live progress is unavailable. These are the last step statuses Muse reported.";
+    detail = `Live progress is unavailable. These are the last step statuses ${actorObj} reported.`;
   } else if ((current || workers) && pendingRequest) {
     state = "waiting";
     label = "Waiting for you";
@@ -137,11 +139,11 @@ export function taskPlanView(fold: ThreadFold, options: { stale?: boolean; crew?
   } else if (current || workers) {
     state = "working";
     label = current ? "Working" : "Workers running";
-    detail = activeIndex >= 0 ? "Step statuses update when Muse reports a plan change." : "Muse is working; no plan step is marked active yet.";
+    detail = activeIndex >= 0 ? `Step statuses update when ${actorObj} reports a plan change.` : `${actor} is working; no plan step is marked active yet.`;
   } else if (fold.activeTurnId) {
     state = "previous";
     label = "Previous plan";
-    detail = "A newer turn is running. Muse has not updated this plan for it.";
+    detail = `A newer turn is running. ${actor} has not updated this plan for it.`;
   } else if (turn?.terminal && ["failed", "cancelled", "canceled", "interrupted", "stopped"].includes(turn.terminal)) {
     state = "stopped";
     label = turn.terminal === "failed" ? "Turn failed" : "Stopped";
@@ -149,7 +151,7 @@ export function taskPlanView(fold: ThreadFold, options: { stale?: boolean; crew?
   } else {
     state = "idle";
     label = turn?.terminal && turn.terminal !== "unknown" ? "Turn finished" : "Not running";
-    detail = `${count}. Muse has not marked them complete.`;
+    detail = `${count}. ${actor} has not marked them complete.`;
   }
   return { items, done, cancelled, remaining, activeIndex, state, label, detail, animate: state === "working", updatedAt, turnId: sourceTurn, superseded };
 }

@@ -381,7 +381,7 @@ function Main(): ReactElement | null {
   const { route, sessionsLoaded, showWelcome } = useApp((s) => ({
     route: s.route,
     sessionsLoaded: s.sessionsLoaded,
-    showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId,
+    showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId && s.env?.museFound !== false,
   }));
 
   if (!sessionsLoaded) return null;

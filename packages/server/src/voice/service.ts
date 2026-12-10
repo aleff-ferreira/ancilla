@@ -96,6 +96,10 @@ export interface VoiceServiceDeps {
   providerName?: (providerId: string, accountId: string | null) => string;
   /** Default provider/account configured on a project folder when the assistant is set to Follow project. */
   projectDefault?: (cwd: string | null) => { providerId: string; accountId: string | null; modelId: string | null } | null;
+  /** Whether Meta Muse CLI is confirmed available (`true`), confirmed absent (`false`), or not yet probed (`null`). */
+  museAvailable?: () => boolean | null;
+  /** Ensures auto-resolved default thread provider is computed before opening calls or handling connected turns. */
+  ensureProviderReady?: () => Promise<void>;
   /** Cached Muse model IDs (`<museHome>/model-catalog/*.json` plus optional static Muse 1.4.15+ IDs unless `diskOnly` is set). */
   museCatalogModels?: (accountId?: string | null, options?: { diskOnly?: boolean }) => readonly string[];
   /** The assistant's own browser, which the `browse` tool starts web tasks on; without it the tool is not offered. */
@@ -291,8 +295,18 @@ export class VoiceService {
         profile !== null &&
         profile.model.providerId !== null &&
         age.loadedFromDiskAt + 50 < profile.updatedAt;
+      const museAbsentOnDisk =
+        !raw.brain.accountId &&
+        !age.updatedAtRuntime &&
+        age.loadedFromDiskAt !== null &&
+        this.deps.museAvailable?.() === false;
       if (invalidInCatalog || staleDiskFile) {
         raw = { ...raw, brain: { kind: "assistant" } };
+      } else if (museAbsentOnDisk) {
+        const candidate = this.resolveAssistantBrain(raw, profile, projectHint);
+        if (candidate && candidate.kind !== "muse") {
+          raw = { ...raw, brain: { kind: "assistant" } };
+        }
       }
     }
     if (
@@ -633,6 +647,7 @@ export class VoiceService {
             ? latest.id
             : store.create(requestedProject);
     const project = store.get(conversation)?.project ?? null;
+    await this.deps.ensureProviderReady?.();
     let activeSettings = this.effectiveSettings(project);
     let activeSig = JSON.stringify(activeSettings.brain);
     let recentSwitchLabel: string | null = null;
@@ -1012,6 +1027,7 @@ export class VoiceService {
     const conv = store.get(input.conversationId);
     const effectiveProject = conv?.project ?? null;
 
+    await this.deps.ensureProviderReady?.();
     const activeSettings = this.effectiveSettings(effectiveProject);
     const chosen = makeBrain(
       activeSettings,

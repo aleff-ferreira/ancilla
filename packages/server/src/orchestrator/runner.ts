@@ -14,7 +14,7 @@ import {
   type ReasoningEffort,
   type TokenUsage,
 } from "@ancilla/daemon";
-import { isLocalOrTailscaleUrl } from "../companion/fleet.js";
+import { isLocalOrPrivateNetworkUrl } from "../companion/fleet.js";
 import { computeTokenCertainty, evaluateCertaintyGate } from "../providers/localHarness.js";
 import { describeMs, raceStartup } from "../research/startup.js";
 import { approvalSubjectOf, planApproval, recordOf, runTurn, type SessionNotificationHandler, type TurnClock, type TurnSession } from "../research/turn.js";
@@ -1378,6 +1378,6 @@ export function directEndpointFromAccount(
   return {
     baseUrl,
     apiKey,
-    local: isLocalOrTailscaleUrl(baseUrl),
+    local: account.id === "api-mesh-local" || isLocalOrPrivateNetworkUrl(baseUrl),
   };
 }

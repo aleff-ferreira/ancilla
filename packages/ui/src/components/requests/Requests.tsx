@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useId, type FormEvent, type ReactNode } from "react";
 import { useApp, useController, useOptionalController } from "../../app/context.js";
 import { describeApproval, formatFullDate } from "../../model/format.js";
-import { providerBadgeName } from "../../model/models.js";
+import { sessionProviderDisplayName } from "../../model/models.js";
 import { stepSegs, type Glyph } from "../../model/runCard.js";
 import type { TaskPlanView } from "../../model/taskPlan.js";
 import type { LocalEcho } from "../../model/fold.js";
@@ -63,11 +63,9 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
   const req = props.request;
   const isOperationBusy = useApp((st) => Boolean(st.busy[`approval:${req.approvalId}`]));
   const isThreadArmed = useApp((st) => st.bypassAll || st.bypassThreads.includes(req.sessionId));
-  const actorName = useApp((st) => {
-    const pid = st.sessions[req.sessionId]?.providerId;
-    if (!pid || pid === "muse") return "Muse";
-    return st.providers?.find((p) => p.id === pid)?.displayName ?? pid;
-  });
+  const actorName = useApp((st) =>
+    sessionProviderDisplayName(st.sessions[req.sessionId], st.threadProvider.providerId, st.providers, st.providerAccounts),
+  );
   const desc = describeApproval(req);
   const choiceList = req.availableChoices ?? [];
   const primaryApprovedChoice = choiceList.find((c) => c.decision === "approved") ?? choiceList[0];
@@ -345,11 +343,9 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
   const ctrl = useController();
   const req = props.request;
   const isInputBusy = useApp((st) => Boolean(st.busy[`input:${req.userInputId}`]));
-  const questionActorName = useApp((st) => {
-    const pid = st.sessions[req.sessionId]?.providerId;
-    if (!pid || pid === "muse") return "Muse";
-    return st.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
-  });
+  const questionActorName = useApp((st) =>
+    sessionProviderDisplayName(st.sessions[req.sessionId], st.threadProvider.providerId, st.providers, st.providerAccounts),
+  );
   const questionSeries = req.questions ?? [];
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
   const [chosenSelections, setChosenSelections] = useState<UserSelectionsMap>({});
@@ -696,9 +692,8 @@ export function StalledNotice({ historySync, busy, onRetry, providerName }: Stal
     if (!optCtrl) return "Muse";
     const st = optCtrl.store.get();
     const sid = st.route.kind === "thread" ? st.route.sessionId : null;
-    const pid = sid ? st.sessions[sid]?.providerId : null;
-    if (!pid || pid === "muse") return "Muse";
-    return st.providers?.find((p) => p.id === pid)?.displayName ?? pid;
+    const sess = sid ? st.sessions[sid] : null;
+    return sessionProviderDisplayName(sess, st.threadProvider.providerId, st.providers, st.providerAccounts);
   })();
 
   return (

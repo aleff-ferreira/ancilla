@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
+import { actorLeadName } from "../../model/actor.js";
 import { formatClock, formatTokens } from "../../model/format.js";
 import type { AncillaController } from "../../model/controller.js";
 import { formatCost } from "../../model/pricing.js";
@@ -137,7 +138,7 @@ export function headSub(run: RunVM): { text: string } {
 
   if (run.kind === "turn") {
     const totalTools = run.agents.filter((ag) => ag.kind === "task").length;
-    parts.push(`Muse · ${plural(totalTools, "tool")}`);
+    parts.push(`${actorLeadName(run.actor ?? "Muse")} · ${plural(totalTools, "tool")}`);
   } else {
     const plannedAnnotation = run.counts.planned > 0 ? ` · ${run.counts.planned} planned` : "";
     parts.push(`${plural(nonPlannedCount, "agent")}${plannedAnnotation}`);
@@ -521,11 +522,12 @@ interface StaleOrPartialNoticeProps {
 function CardNoticeBanner({ stale, run }: StaleOrPartialNoticeProps): ReactElement | null {
   if (stale) {
     const staleTimeSuffix = run.staleAt !== null ? ` at ${formatClock(run.staleAt, run.clockAt)}` : "";
+    const actor = run.actor ?? "Muse";
     return (
       <div className="crew-note">
         <ClockCounterClockwiseIcon size={13} />
         <span>
-          <b>Last known{staleTimeSuffix}</b> · Muse is not reachable, nothing has been lost
+          <b>Last known{staleTimeSuffix}</b> · {actor} is not reachable, nothing has been lost
         </span>
       </div>
     );
@@ -616,7 +618,7 @@ function StopRunConfirmationModal({
   const isTurn = run.kind === "turn";
   const modalTitle = isTurn ? "Stop this turn?" : `Stop the run ${run.name}?`;
   const modalDesc = isTurn
-    ? "Muse stops working on your prompt. Finished work stays."
+    ? `${run.actor ?? "Muse"} stops working on your prompt. Finished work stays.`
     : `${plural(activeCount, "working agent")} will be cancelled. Finished work stays.`;
 
   return (
@@ -948,6 +950,7 @@ function TaskSectionHeading({
                 readOnly={readOnly}
                 selectedId={props.selectedId}
                 runNeeds={run.runNeeds}
+                actor={run.actor}
                 confirming={activeConfirmation}
                 clockAt={run.clockAt}
                 items={attentionAgentsList}

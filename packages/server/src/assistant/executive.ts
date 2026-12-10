@@ -76,7 +76,9 @@ export interface ExecutiveHost {
   now(): number;
   /** The key a folder is known by in memory scopes. */
   projectKey(cwd: string): string;
-  /** Whether a Muse host can be reached for this folder and account now. */
+  /** Human-readable name of the provider host used for this task or step. */
+  providerLabel?(cwd?: string, account?: string | null, worker?: TaskWorker | null): string;
+  /** Whether an agent host can be reached for this folder and account now. */
   hostAvailable(cwd: string, account: string | null, worker?: TaskWorker | null): Promise<{ ok: boolean; reason?: string }>;
   /** `modelId` is the model the thread starts on; absent leaves it to Muse. */
   startSession(input: { cwd: string; account: string | null; title: string; modelId?: string | null; allowWrites?: boolean; worker?: TaskWorker }): Promise<{ sessionId: string }>;
@@ -800,7 +802,8 @@ export class Executive {
         void this.runFallbackWriteStep(task, step, attempt, notes ? `${notes}\n\n${prompt}` : prompt, abort);
         return;
       }
-      this.wait(task, `Muse is not reachable${reach.reason ? `: ${reach.reason}` : ""}. Trying again shortly.`);
+      const hostLabel = this.host.providerLabel?.(task.cwd, task.account, step.worker) ?? "The agent host";
+      this.wait(task, `${hostLabel} is not reachable${reach.reason ? `: ${reach.reason}` : ""}. Trying again shortly.`);
       return;
     }
     let sessionId = step.worker ? step.workerSessionId : task.sessionId;
@@ -912,19 +915,20 @@ export class Executive {
 
   private startFailed(task: Task, step: TaskStep, attempt: TaskAttempt, error: unknown, consumedApprovalHash = ""): void {
     const message = error instanceof Error ? error.message : String(error);
+    const hostLabel = this.host.providerLabel?.(task.cwd, task.account, step.worker) ?? "The agent host";
     if (error instanceof AmbiguousStartError) {
-      // The prompt may have reached Muse. A step that only reads can be asked again; one that can change things cannot.
+      // The prompt may have reached the host. A step that only reads can be asked again; one that can change things cannot.
       this.tasks.finishAttempt(attempt.id, "unknown", message);
       if (step.effect === "read") {
         this.tasks.updateStep(step.id, { status: "pending" });
         this.wait(this.tasks.require(task.id), `Not sure the step started (${message}). It only reads, so it will be tried again.`);
       } else {
-        this.tasks.updateStep(step.id, { status: "unknown", evidence: `Muse may have started it: ${message}` });
+        this.tasks.updateStep(step.id, { status: "unknown", evidence: `${hostLabel} may have started it: ${message}` });
         this.block(this.tasks.require(task.id), `Step ${step.ord + 1} may have started: ${message}. Check the thread, then say whether it ran.`);
       }
       return;
     }
-    // Muse did not take the prompt, so nothing ran: the step goes back, and the turn and capability grant it did not use are not charged.
+    // The host did not take the prompt, so nothing ran: the step goes back, and the turn and capability grant it did not use are not charged.
     this.tasks.finishAttempt(attempt.id, "failed", message);
     this.tasks.updateStep(step.id, { status: "pending" });
     this.tasks.refundTurn(task.id);
@@ -932,7 +936,7 @@ export class Executive {
       this.tasks.grantCapabilityApproval(task.id, step.id, consumedApprovalHash);
     }
     const fresh = this.tasks.require(task.id);
-    if (fresh.failures + 1 >= 5) this.block(fresh, `Muse refused the step five times: ${message}`);
+    if (fresh.failures + 1 >= 5) this.block(fresh, `${hostLabel} refused the step five times: ${message}`);
     else this.wait(fresh, `Could not start the step: ${message}`);
   }
 
@@ -1474,7 +1478,8 @@ export class Executive {
         continue;
       }
       if (task.status === "running") continue;
-      this.tasks.finishAttempt(attempt.id, "unknown", "Ancilla restarted before Muse answered the start.");
+      const hostLabel = this.host.providerLabel?.(task.cwd, task.account) ?? "the agent host";
+      this.tasks.finishAttempt(attempt.id, "unknown", `Ancilla restarted before ${hostLabel} answered the start.`);
     }
     this.opts.changed(null);
     this.kick();

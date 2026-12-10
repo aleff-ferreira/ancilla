@@ -19,6 +19,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { CaptionSpacer, useOverlayDragProps } from "../../app/frame.js";
+import { sessionActorName } from "../../model/actor.js";
 import { basename, shortenPath } from "../../model/format.js";
 import { goalView } from "../../model/goal.js";
 import { projectForCwd } from "../../model/status.js";
@@ -86,6 +87,9 @@ function useThreadViewState(targetSessionId: string) {
 
   const hasLoadedHistory = !currentThread || currentThread.fold.order.length > 0 || currentThread.load === "ready";
 
+  const providersList = useApp((st) => st.providers);
+  const defaultProviderId = useApp((st) => st.threadProvider.providerId);
+
   const evaluatedCrew = useMemo<CrewVM | null>(() => {
     if (!activeFold || !hasLoadedHistory) return null;
     return crewView(activeFold, currentSession, currentTimestamp, {
@@ -96,6 +100,8 @@ function useThreadViewState(targetSessionId: string) {
       models: modelCatalog,
       numbers: agentNumbers(targetSessionId),
       researchRuns: threadResearchRuns,
+      providerId: currentSession?.providerId ?? (currentSession?.modelId?.toLowerCase().startsWith("muse") ? "muse" : defaultProviderId),
+      providers: providersList,
     });
   }, [
     feedItems,
@@ -115,6 +121,8 @@ function useThreadViewState(targetSessionId: string) {
     hasLoadedHistory,
     targetSessionId,
     threadResearchRuns,
+    defaultProviderId,
+    providersList,
   ]);
 
   const isTurnRunning = currentThread
@@ -619,7 +627,10 @@ function Dock(props: {
   const userInputList = fold ? Object.values(fold.userInputs) : [];
   const queuedEchoes = fold ? fold.echoes.filter((e) => e.disposition === "queued") : [];
 
-  const derivedPlan = fold ? taskPlanView(fold, { stale: props.crewStale, crew: props.crew }) : null;
+  const providersList = useApp((st) => st.providers);
+  const defaultProviderId = useApp((st) => st.threadProvider.providerId);
+  const planActor = sessionActorName(session, defaultProviderId, providersList);
+  const derivedPlan = fold ? taskPlanView(fold, { stale: props.crewStale, crew: props.crew, actor: planActor }) : null;
   const isPlanSuppressed = useApp((st) => st.prefs.hiddenCards.includes(`plan:${session.sessionId}`));
   const dismissedReportsList = useApp((st) => st.crew.dismissedReports);
 

@@ -38,7 +38,7 @@ const COMPLETION_AGENT_TOKENS: Record<string, number> = {
 
 const DEMO_STANDARD_REPLY = [
   "This is Ancilla's demo mode: the real interface running on sample data, so nothing ran and no model was called.",
-  "In your own project this thread would stream from `muse serve`, with every tool call, diff and approval shown right here.",
+  "In your own project this thread streams from your configured AI provider or local model, with every tool call, diff and approval shown right here.",
 ].join(" ");
 
 type ScheduledTimerHandle = ReturnType<typeof setTimeout>;

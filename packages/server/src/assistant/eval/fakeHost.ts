@@ -17,6 +17,7 @@ export class FakeHost implements ExecutiveHost {
   needs = new Set<string>();
   handlers = new Map<string, (method: string, params: Record<string, unknown>) => void>();
   logs: string[] = [];
+  label = "Muse";
   /** Runs inside startTurn, before it answers: a completion that beats the answer. */
   duringStart: ((turnId: string, sessionId: string) => void) | null = null;
   private counter = 0;
@@ -32,6 +33,9 @@ export class FakeHost implements ExecutiveHost {
   }
   projectKey(cwd: string): string {
     return cwd;
+  }
+  providerLabel(): string {
+    return this.label;
   }
   async hostAvailable(): Promise<{ ok: boolean; reason?: string }> {
     return this.reachable;

@@ -221,7 +221,7 @@ function ReportHighlightsSection({ highlightItems }: { highlightItems: readonly 
   );
 }
 
-function ReportExcerptBlock({ excerptText, onOpenTranscript }: { excerptText?: string | null; onOpenTranscript?: () => void }) {
+function ReportExcerptBlock({ excerptText, actor = "Muse", onOpenTranscript }: { excerptText?: string | null; actor?: string; onOpenTranscript?: () => void }) {
   const transcriptLink = onOpenTranscript ? (
     <button type="button" className="lnk" onClick={onOpenTranscript}>
       <ArrowSquareOutIcon size={11} /> Open in transcript
@@ -239,7 +239,7 @@ function ReportExcerptBlock({ excerptText, onOpenTranscript }: { excerptText?: s
         <div className="src">
           <FileTextIcon size={12} /> final summary · first lines
         </div>
-        {excerptText ? <Markdown text={excerptText} /> : <span className="text-muted">Muse did not attach a report.</span>}
+        {excerptText ? <Markdown text={excerptText} /> : <span className="text-muted">{actor} did not attach a report.</span>}
       </div>
     </>
   );
@@ -391,6 +391,7 @@ export function CompletionReport(props: CompletionReportProps) {
           ) : null}
           <ReportExcerptBlock
             excerptText={completion.excerpt}
+            actor={run.actor}
             onOpenTranscript={props.onOpenTranscript}
           />
           <ReportHandoffsSection handoffItems={run.report?.handoffs} />

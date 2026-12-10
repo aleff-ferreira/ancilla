@@ -20,6 +20,7 @@ export function ProfilePanel(props: { profile: AssistantProfileView; changed: ()
   const controller = useController();
   const accounts = useApp((s) => s.accounts);
   const providers = useApp((s) => s.providers);
+  const museFound = useApp((s) => s.env?.museFound);
 
   useEffect(() => {
     if (typeof controller.loadAccounts === "function") {
@@ -54,6 +55,16 @@ export function ProfilePanel(props: { profile: AssistantProfileView; changed: ()
     const accountId = sep >= 0 ? taskKey.slice(sep + 2) || null : null;
     return { providerId, accountId };
   }, [taskKey]);
+
+  useEffect(() => {
+    if (typeof controller.refreshModels !== "function" || taskKey === "project" || !taskScope.providerId) return;
+    if (taskScope.providerId === "muse" && museFound === false) return;
+    void controller.refreshModels({
+      navigation: true,
+      ...(taskScope.providerId !== "muse" ? { providerId: taskScope.providerId } : {}),
+      accountId: taskScope.accountId ?? null,
+    });
+  }, [controller, taskKey, taskScope.providerId, taskScope.accountId, museFound]);
 
   const taskProviderOptions = useMemo(() => {
     const list = buildProviderAccountOptions(accounts, providers, {

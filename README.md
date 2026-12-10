@@ -34,9 +34,8 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 
 ## Deep Research
 
-Ask a question, set a research window, and let Muse workers investigate in parallel. Ancilla coordinates the brief,
-research rounds and final writer, then puts the report back in the same thread. Model calls, web searches and page
-reads run through Muse; no separate model or search API key is needed.
+Ask a question, set a research window, and let parallel research workers investigate on the web. Ancilla coordinates the brief,
+research rounds and final writer, then puts the report back in the same thread using your configured provider or endpoint.
 
 ![A Deep Research run with its research phase, worker progress and source counts visible in the thread](docs/assets/research.png)
 
@@ -80,7 +79,7 @@ tools, Muse workflows, native subagents, Deep Research workers and background sh
 surfaces. Research mode is not required.
 
 Each prompt gets a calm card above the composer. It rests shut with one line of what is happening and opens to the plan
-and the latest calls; its progress moves only when Muse reports, with no clock-driven estimate.
+and the latest calls; its progress moves only when the provider reports, with no clock-driven estimate.
 
 ![A running prompt's card opened to its plan: the steps tick off as Muse reports them, the turn finishes, and the assistant's face says so beside the composer](docs/assets/run-card.gif)
 
@@ -94,20 +93,20 @@ and the latest calls; its progress moves only when Muse reports, with no clock-d
 | **Activity drawer** | Pending requests across threads, plus lead turns, runs and tasks from threads this window has opened. Open with `Ctrl/Cmd+Shift+A`. |
 | **Sidebar** | Small phase and progress indicators alongside each tracked thread, so you can switch context without losing the overview. |
 
-Review approvals, inspect a failure, and retry, skip or stop work where Muse exposes those controls. Research workers
+Review approvals, inspect a failure, and retry, skip or stop work where the active provider exposes those controls. Research workers
 show their search, read and saved-source counts; research runs use their own stop and report controls.
 
 The display stays explicit about what is known. Missing token counts remain unreported, elapsed silence is shown as
 **No update** rather than a guessed failure, and a disconnected feed is marked **Last known**. Workflow requests stay
-at run level when Muse does not identify the requesting agent. Cost figures are list-price estimates.
-See [Agents and tasks](docs/agent-activity.md) for the full interaction model and Muse's reporting limits.
+at run level when the provider does not identify the requesting agent. Cost figures are list-price estimates.
+See [Agents and tasks](docs/agent-activity.md) for the full interaction model and reporting limits.
 
 ## An assistant that remembers, and works on what you approve
 
 Switch on the **Assistant** page (the brain icon in the sidebar footer) and threads stop starting from nothing. It reads
 what you type, keeps rules, preferences, decisions, deadlines and facts with your exact words and where each came from,
-and puts the notes that bear on a message in front of the prompt. It adds no model of its own and costs no extra: Muse
-still does the thinking, on your plan, unless you choose otherwise for a call. Voice calls and finding notes by meaning
+and puts the notes that bear on a message in front of the prompt. It adds no model of its own and costs no extra: your
+configured AI provider still does the thinking, unless you choose a different model for a call. Voice calls and finding notes by meaning
 are optional extras that use models you choose, and send nothing anywhere until you set them up. The assistant is **off
 until you switch it on**.
 
@@ -117,10 +116,10 @@ until you switch it on**.
 | --- | --- |
 | **Memory you can read** | Every note shows who said it and when, with its earlier versions. Correct it, pin it, confirm it, settle a dispute, export everything, pause remembering, or erase a note, and the same old words are not learned again. |
 | **Honest about what it knows** | A guess never replaces what you said, a note that may be out of date says so, and when nothing saved answers a question it says that. Passwords, keys and ID numbers are never kept. |
-| **Tasks** | Give it work and it runs through Muse in a thread you can open, one step at a time, inside limits you set. It is marked done only when a check that reads a file passed. A step that may already have changed files is not run again after a restart. |
-| **Talk to it** | An optional voice call. It listens while you talk and works out when you have finished, answers a sentence at a time, can be cut off in the middle of a word and goes on from what you heard, remembers the conversation, and starts read-only work in the background while you keep talking. The speech recognition and the voice run on your computer (a download of about 0.6 GB that you start yourself); the model that answers is your choice: your Muse plan, or any server that speaks the common chat protocol, including one on your own machine. English and Brazilian Portuguese. Actions that change files, launch processes, or inspect new sites show an authorization card on the call dock and in Tasks unless pre-authorized (such as YOLO mode), requiring a click on screen or an explicit confirmation on a subsequent turn when microphone echo cancellation is active. [How it works and what was measured](docs/assistant-voice.md). |
+| **Tasks** | Give it work and it runs through your configured provider in a thread you can open, one step at a time, inside limits you set. It is marked done only when a check that reads a file passed. A step that may already have changed files is not run again after a restart. |
+| **Talk to it** | An optional voice call. It listens while you talk and works out when you have finished, answers a sentence at a time, can be cut off in the middle of a word and goes on from what you heard, remembers the conversation, and starts read-only work in the background while you keep talking. The speech recognition and the voice run on your computer (a download of about 0.6 GB that you start yourself); the model that answers is your choice: any connected CLI subscription, Direct API endpoint, or local model server on your own machine. English and Brazilian Portuguese. Actions that change files, launch processes, or inspect new sites show an authorization card on the call dock and in Tasks unless pre-authorized (such as YOLO mode), requiring a click on screen or an explicit confirmation on a subsequent turn when microphone echo cancellation is active. [How it works and what was measured](docs/assistant-voice.md). |
 | **Finds notes by meaning** | Optional. Name an embedding model (one running on your computer works) and a question that shares no word with a note, such as "which car do I own?" against "drives a Subaru", can still find it. Measured on the evaluation's questions: at least twice as many paraphrases found, for about one point of precision. Nothing is sent anywhere until you name a model, and then only to it. |
-| **Initiative, within limits** | Ask first, suggest, or act on its own for work that only reads, a couple of times a day at most. Memory never grants permission: settings and Muse's approvals do. |
+| **Initiative, within limits** | Ask first, suggest, or act on its own for work that only reads, a couple of times a day at most. Memory never grants permission: settings and your provider's approvals do. |
 | **A character of your own** | A short first meeting, or the Persona tab later, gives it a name, a face, a voice (eight temperaments and five dials) and up to four habits. The face is one of twelve studio-rendered 3D companions or three geometric forms of light, pixel art you draw, or a picture, sprite sheet or desktop-pet `.zip` package you bring, with customizable stage lighting. Its face is in the sidebar, on the Home tab and beside the composer, where it works while a turn runs, wants you when something waits and is pleased when it finishes. It changes how it sounds, never what it may do or what is true, and it says it is an AI if you ask. |
 | **What you have shared** | Days together, what it remembers, what you finished together and a few round numbers, read from what is stored. No streaks and nothing that counts the days you were away, and you can hide it. |
 

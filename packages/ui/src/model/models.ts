@@ -16,34 +16,30 @@ import type { ThreadFold } from "./fold.js";
 import { formatTokens, modelDisplayName } from "./format.js";
 import { publishedModelIds } from "./pricing.js";
 
-export function providerBadgeName(providerId: ProviderId | string | null | undefined): string {
-  switch (providerId ?? "muse") {
-    case "muse":
-      return "Muse";
-    case "codex":
-      return "Codex";
-    case "claude":
-      return "Claude";
-    case "gemini":
-      return "Gemini";
-    case "copilot":
-      return "Copilot";
-    case "kimi":
-      return "Kimi";
-    case "qwen":
-      return "Qwen";
-    case "opencode":
-      return "OpenCode";
-    case "api":
-      return "API";
-    case "acp-custom":
-      return "ACP";
-    default:
-      return typeof providerId === "string" && providerId.startsWith("acp:")
-        ? providerId.slice("acp:".length)
-        : String(providerId);
-  }
-}
+import {
+  actorLeadName,
+  actorObjectName,
+  classifyEndpointLocality,
+  isLocalOrPrivateEndpointUrl,
+  providerActorName,
+  providerBadgeName,
+  scopeProviderLabel,
+  sessionActorName,
+  sessionProviderDisplayName,
+  subjectProviderLabel,
+} from "./actor.js";
+export {
+  actorLeadName,
+  actorObjectName,
+  classifyEndpointLocality,
+  isLocalOrPrivateEndpointUrl,
+  providerActorName,
+  providerBadgeName,
+  scopeProviderLabel,
+  sessionActorName,
+  sessionProviderDisplayName,
+  subjectProviderLabel,
+};
 
 /**
  * The model picker's vocabulary: which catalog a list came from, how a menu reads its load, the rows it shows, how
@@ -101,6 +97,15 @@ export function modelsShown(
   if (own.length > 0 || key === "default" || key.startsWith("prov:") || state.modelsStatus[key]?.status !== "error") {
     return { models: own, fallback: false };
   }
+  if (typeof scope !== "string" && scope.providerId && scope.providerId !== "muse") {
+    // Non-Muse scopes must never fall back to Muse's default catalog. A failed thread scope
+    // may stand in only with its own provider/account cached catalog if available.
+    if (scope.sessionId) {
+      const providerFallback = modelsFor(state, { providerId: scope.providerId, accountId: scope.accountId ?? null });
+      return { models: providerFallback, fallback: providerFallback.length > 0 };
+    }
+    return { models: [], fallback: false };
+  }
   const base = modelsFor(state, "default");
   return { models: base, fallback: base.length > 0 };
 }
@@ -116,14 +121,18 @@ export interface ModelsStanding {
   judged: boolean;
 }
 
-/** `modelsShown` with the catalog's verdict on the rows it shows: a stand-in list is judged by the default login's catalog. */
+/** `modelsShown` with the catalog's verdict on the rows it shows: a stand-in list is judged by the fallback scope's catalog. */
 export function modelsStanding(
   state: Pick<ModelsState, "models" | "accountModels" | "modelsStatus">,
   scope: string | ModelsScope,
 ): ModelsStanding {
   const key = typeof scope === "string" ? scope : modelsKey(scope);
-  const { models, fallback } = modelsShown(state, key);
-  const info = (fallback ? state.modelsStatus["default"] : state.modelsStatus[key])?.catalog;
+  const { models, fallback } = modelsShown(state, scope);
+  const fallbackKey =
+    typeof scope !== "string" && scope.providerId && scope.providerId !== "muse" && scope.sessionId
+      ? modelsKey({ providerId: scope.providerId, accountId: scope.accountId ?? null })
+      : "default";
+  const info = (fallback ? state.modelsStatus[fallbackKey] : state.modelsStatus[key])?.catalog;
   return { models, fallback, limited: isLimitedCatalog(info), judged: !fallback && isPlanCatalog(info) };
 }
 
@@ -486,17 +495,19 @@ export function modelChoices(
   const rows: ModelChoice[] = [];
   const followed = fallback ? modelDisplayName(fallback.modelId) : null;
   const providerName = context.providerName && context.providerName !== "Muse" ? context.providerName : "Muse";
+  const subjectName = subjectProviderLabel(providerName);
+  const defaultLabel = providerName === "the active endpoint" ? "Endpoint default" : `${providerName} default`;
   // On a thread the row switches nothing: it only sets what new threads start on, and says so.
   const lead = onThread ? `New threads follow ${providerName}'s default, currently` : "Currently";
   rows.push({
     kind: "default",
     id: null,
-    label: `${providerName} default`,
+    label: defaultLabel,
     displayLabel: null,
     description: !followed
       ? onThread
         ? `New threads follow ${providerName}'s default`
-        : `${providerName} chooses the model`
+        : `${subjectName} chooses the model`
       : fallback?.contributor
         ? `${lead} ${followed}, a Contributor model. ${CONTRIBUTOR_NOTE}`
         : `${lead} ${followed}`,
@@ -567,7 +578,8 @@ export function modelTrigger(
         : "unavailable"
       : null;
   const rawName = modelDisplayName(id);
-  const name = !id && context.providerName && context.providerName !== "Muse" ? `${context.providerName} default` : rawName;
+  const defaultTriggerName = context.providerName === "the active endpoint" ? "Endpoint default" : `${context.providerName} default`;
+  const name = !id && context.providerName && context.providerName !== "Muse" ? defaultTriggerName : rawName;
   return {
     id,
     name,
@@ -620,6 +632,7 @@ export interface ModelMenuSource extends ModelsState {
   defaultLogin?: DefaultLoginIdentity | null;
   planUsageAccounts?: readonly Pick<PlanAccountUsage, "accountId" | "status">[];
   providers?: readonly ProviderView[] | null;
+  providerAccounts?: readonly ProviderAccountView[] | null;
 }
 
 export interface ModelMenuOptions {
@@ -683,19 +696,27 @@ export interface ModelMenu {
  * model is missing, a Muse that is out of date.
  */
 export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): ModelMenu {
-  const key = modelsKey(options.scope);
+  const effectiveAccountId = options.accountId ?? options.scope.accountId ?? null;
+  const effectiveScope: ModelsScope =
+    options.scope.accountId === undefined && effectiveAccountId !== null
+      ? { ...options.scope, accountId: effectiveAccountId }
+      : options.scope;
+  const key = modelsKey(effectiveScope);
   const status = source.modelsStatus[key];
   const own = modelsFor(source, key);
-  // A stand-in list is the default login's, so what it says about itself is that list's, not this scope's.
-  const { models, fallback, limited, judged } = modelsStanding(source, key);
-  const scopeProvider = options.scope.providerId ?? "muse";
+  // A stand-in list is the fallback scope's, so what it says about itself is that list's, not this scope's.
+  const { models, fallback, limited, judged } = modelsStanding(source, effectiveScope);
+  const scopeProvider = effectiveScope.providerId ?? "muse";
   const isMuse = scopeProvider === "muse";
-  const providerName = isMuse ? "Muse" : providerBadgeName(scopeProvider);
+  const providerName = isMuse
+    ? "Muse"
+    : scopeProviderLabel(scopeProvider, effectiveAccountId, source.providers, source.providerAccounts);
+  const subjectName = subjectProviderLabel(providerName);
   const providerView = !isMuse ? source.providers?.find((p) => p.id === scopeProvider) : undefined;
-  const providerAccount = !isMuse && options.accountId
-    ? providerView?.accounts.find((a): a is ProviderAccountView => "providerId" in a && a.id === options.accountId)
+  const providerAccount = !isMuse && effectiveAccountId
+    ? providerView?.accounts.find((a): a is ProviderAccountView => "providerId" in a && a.id === effectiveAccountId)
     : undefined;
-  const providerAuth = !isMuse ? (options.accountId ? providerAccount?.auth : providerView?.defaultAuth) : undefined;
+  const providerAuth = !isMuse ? (effectiveAccountId ? providerAccount?.auth : providerView?.defaultAuth) : undefined;
   const providerUnauthed = Boolean(
     !isMuse &&
     scopeProvider !== "api" &&
@@ -703,15 +724,15 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
     providerView.loginArgs &&
     providerAuth?.state === "unauthenticated",
   );
-  const account = isMuse && options.accountId
-    ? source.accounts?.find((a) => a.id === options.accountId)
+  const account = isMuse && effectiveAccountId
+    ? source.accounts?.find((a) => a.id === effectiveAccountId)
     : undefined;
-  const namedMuseSignIn = modelsNeedSignIn(source.accounts, options.accountId, options.scope.providerId) && account
+  const namedMuseSignIn = modelsNeedSignIn(source.accounts, effectiveAccountId, effectiveScope.providerId) && account
     ? { id: account.id, name: account.name }
     : null;
   const defaultMuseNeedsSignIn =
     isMuse &&
-    !options.accountId &&
+    !effectiveAccountId &&
     (own.length === 0 || limited) &&
     (source.defaultLogin?.hasLogin === false ||
       source.planUsageAccounts?.some((entry) => entry.accountId === null && entry.status === "login-required") === true);
@@ -721,7 +742,7 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
       ? { id: null, name: "Muse" }
       : providerUnauthed && (own.length === 0 || limited)
         ? {
-            id: options.accountId,
+            id: effectiveAccountId,
             name: providerAccount ? `${providerName} · ${providerAccount.name}` : (providerView?.displayName ?? providerName),
             providerId: scopeProvider,
             actionLabel: `Sign in to ${providerView?.displayName ?? providerName}`,
@@ -741,7 +762,13 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
   const picked = rows.find((row) => row.kind === "pin")?.id ?? null;
   const notes: string[] = [];
   if (fallback) {
-    notes.push(MODEL_COPY.fallback);
+    notes.push(
+      isMuse
+        ? MODEL_COPY.fallback
+        : providerName === "the active endpoint"
+          ? "Showing cached models for the active endpoint"
+          : `Showing ${providerName}'s cached models`,
+    );
   } else if (mode === "error" && own.length > 0) {
     notes.push(isMuse ? MODEL_COPY.kept : `Showing the last list ${providerName} sent`);
   }
@@ -750,12 +777,15 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
       notes.push(MODEL_COPY.limited);
     } else if (providerUnauthed) {
       notes.push(`Sign in to ${providerView?.displayName ?? providerName} to load your subscription's live model list.`);
+    } else if (scopeProvider === "api") {
+      notes.push(`${subjectName} sent its built-in fallback model list. Refresh to load live models.`);
     } else {
-      notes.push(`${providerName} sent its built-in fallback model list. Refresh after signing in to load live models.`);
+      notes.push(`${subjectName} sent its built-in fallback model list. Refresh after signing in to load live models.`);
     }
   }
   const version = fallback ? null : status?.catalog?.hostVersion;
   const nonMuseVersion = !isMuse ? (version ?? providerView?.binary.version ?? null) : null;
+  const footerProviderName = providerName === "the active endpoint" ? "Endpoint" : providerName;
   return {
     key,
     mode,
@@ -766,7 +796,7 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
       : mode === "error" ? MODEL_COPY.failed(status?.error ?? null)
       : defaultMuseNeedsSignIn ? "Sign in with Meta to load your plan's models."
       : mode === "empty" && limited ? null
-      : mode === "empty" ? (isMuse ? MODEL_COPY.empty : signIn ? MODEL_COPY.signIn(signIn.name) : `${providerName} listed no models. Refresh to ask again.`)
+      : mode === "empty" ? (isMuse ? MODEL_COPY.empty : signIn ? MODEL_COPY.signIn(signIn.name) : `${subjectName} listed no models. Refresh to ask again.`)
       : null,
     notes,
     rows,
@@ -789,7 +819,7 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
           hint: limited ? null : MODEL_COPY.missing,
         }
       : {
-          line: [nonMuseVersion ? `${providerName} ${nonMuseVersion}` : null, options.plan].filter(Boolean).join(" · ") || null,
+          line: [nonMuseVersion ? `${footerProviderName} ${nonMuseVersion}` : null, options.plan].filter(Boolean).join(" · ") || null,
           builtIn: null,
           hint: null,
         },
@@ -819,17 +849,18 @@ export function choiceDetail(choice: ModelChoice): string | null {
     return choice.description;
   }
   if (choice.kind === "pin") {
+    const subjectName = choice.providerName ? subjectProviderLabel(choice.providerName) : null;
     // A built-in list names few models: that it lacks the one a thread runs on is not news. Another account's list may offer it.
     if (choice.unlisted === "limited") {
       return choice.providerName && choice.providerName !== "Muse"
-        ? `${choice.providerName}'s built-in list does not name it`
+        ? `${subjectName}'s built-in list does not name it`
         : MODEL_COPY.notNamed;
     }
     if (choice.unlisted === "elsewhere") {
       return MODEL_COPY.elsewhere;
     }
     return choice.providerName && choice.providerName !== "Muse"
-      ? `Not in ${choice.providerName}'s list. ${choice.providerName} checks access when you send a prompt.`
+      ? `Not in ${choice.providerName}'s list. ${subjectName} checks access when you send a prompt.`
       : MODEL_COPY.notListed;
   }
   if (choice.contributor) {

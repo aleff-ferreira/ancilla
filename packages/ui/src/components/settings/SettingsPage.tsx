@@ -107,16 +107,19 @@ export {
   type ProviderAccountOption,
 };
 
-function ResearchRows({ config, controller }: { config: ResearchConfig; controller: AncillaController }) {
+function ResearchRows({ config, scope, controller }: { config: ResearchConfig; scope: ModelsScope; controller: AncillaController }) {
   const applyConfigPatch = (patch: Partial<ResearchConfig>) => {
     void controller.setResearchSettings({ config: patch });
   };
   const bounds = RESEARCH_LIMITS;
+  const isMuseScope = !scope.providerId || scope.providerId === "muse";
 
   const buildModelRow = (role: keyof ResearchModelIds, title: string, explanation: string) => (
     <Row label={title} description={explanation}>
       <ModelPick
         value={config.models[role]}
+        scope={scope}
+        museDefault={isMuseScope}
         onChange={(chosenId) => applyConfigPatch({ models: { ...config.models, [role]: chosenId } })}
       />
     </Row>
@@ -155,7 +158,7 @@ function ResearchRows({ config, controller }: { config: ResearchConfig; controll
       </Row>
       <Row
         label="Parallel workers"
-        description={`How many Muse sessions research at once, up to ${bounds.parallel.max}. Each is a session on your plan.`}
+        description={`How many research sessions run at once, up to ${bounds.parallel.max}. Each worker runs as a session on the active provider.`}
       >
         <Num
           value={config.maxParallel}
@@ -210,7 +213,7 @@ function ResearchRows({ config, controller }: { config: ResearchConfig; controll
           />
         </div>
       </Row>
-      {buildModelRow("supervisor", "Supervisor model", "Scopes the question and decides what to send the workers after. Muse default lets the CLI choose.")}
+      {buildModelRow("supervisor", "Supervisor model", "Scopes the question and decides what to send the workers after. Default lets the active provider choose.")}
       {buildModelRow("worker", "Worker model", "Runs the searches and reads the pages.")}
       {buildModelRow("writer", "Writer model", "Turns the workers' notes into the report.")}
     </>
@@ -450,7 +453,7 @@ function ConfirmYoloModal({
       open={open}
       onOpenChange={onOpenChange}
       title="Turn on YOLO mode?"
-      description="Like muse --yolo: nothing asks for approval in any thread, new threads run without sandbox confinement, and workspaces are trusted. The running Muse hosts restart, interrupting their turns, and threads already open keep the sandbox posture they started with. This stays on until you switch it off."
+      description="Nothing asks for approval in any thread, new threads run without sandbox confinement where supported, and workspaces are trusted. Running provider hosts restart, interrupting their turns, and threads already open keep the sandbox posture they started with. This stays on until you switch it off."
     >
       <div className="mt-6 flex items-center justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>Keep asking</Button>
@@ -477,8 +480,8 @@ function ConfirmSandboxModal({
     <Modal
       open={open}
       onOpenChange={onOpenChange}
-      title="Disable Muse's sandbox?"
-      description="New threads' shells will run without filesystem or network confinement, and the running Muse hosts restart, interrupting their turns. Threads already open keep their current confinement. Only do this in a disposable environment."
+      title="Disable shell sandboxing?"
+      description="New threads' shells will run without filesystem or network confinement where supported, and running provider hosts restart, interrupting their turns. Threads already open keep their current confinement. Only do this in a disposable environment."
     >
       <div className="mt-6 flex items-center justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>Keep the sandbox</Button>
@@ -547,6 +550,8 @@ function NewThreadsSection({
   newThreadsScope,
   setNewThreadsScope,
   selectedChatScope,
+  museFound,
+  providerAccounts,
   prefs,
   controller,
   yoloSettings,
@@ -559,6 +564,8 @@ function NewThreadsSection({
   newThreadsScope: string;
   setNewThreadsScope: (val: string) => void;
   selectedChatScope: ModelsScope;
+  museFound: boolean | undefined;
+  providerAccounts: readonly import("../../types.js").ProviderAccountView[];
   prefs: { defaultMode: ApprovalMode; defaultModelTried?: boolean };
   controller: AncillaController;
   yoloSettings: { enabled: boolean } | null;
@@ -566,11 +573,25 @@ function NewThreadsSection({
   effortHint: string | null;
   supportsReasoning: boolean;
 }) {
-  const providerName = selectedChatScope.providerId && selectedChatScope.providerId !== "muse"
-    ? providerBadgeName(selectedChatScope.providerId)
-    : "Muse";
+  const pid = selectedChatScope.providerId;
+  const apiAccountName =
+    pid === "api" && selectedChatScope.accountId
+      ? (providerAccounts.find((a) => a.id === selectedChatScope.accountId)?.name ?? null)
+      : null;
+  const providerName =
+    pid === "api"
+      ? (apiAccountName ?? "the active endpoint")
+      : pid && pid !== "muse"
+        ? providerBadgeName(pid)
+        : museFound === false
+          ? "the active provider"
+          : "Muse";
+  const isGenericProviderName = providerName === "the active provider" || providerName === "the active endpoint";
   const PERMISSIONS_NOTE = `What ${providerName} may do before asking you.`;
   const REASONING_NOTE = `How long the model thinks before answering. Auto lets ${providerName} choose per turn.`;
+  const MODEL_NOTE = isGenericProviderName
+    ? `What a new thread starts on. Default follows whatever ${providerName} picks. Changing it here leaves running threads alone.`
+    : `What a new thread starts on. ${providerName} default follows whatever ${providerName} picks. Changing it here leaves running threads alone.`;
 
   return (
     <Section title="New threads">
@@ -587,7 +608,7 @@ function NewThreadsSection({
           />
         </Row>
       ) : null}
-      <Row label="Model" description={`What a new thread starts on. ${providerName} default follows whatever ${providerName} picks. Changing it here leaves running threads alone.`}>
+      <Row label="Model" description={MODEL_NOTE}>
         <ModelPick
           full
           scope={selectedChatScope}
@@ -781,9 +802,9 @@ function AccountsSection({
   controller: AncillaController;
 }) {
   return (
-    <Section title="Accounts">
+    <Section title="Meta Muse">
       <div className="p-4"><MuseSubscriptionCard /></div>
-      <Row label="Additional accounts" description="Optional: keep work, personal or client logins separate. Choose an account beside the model picker for new threads.">
+      <Row label="Additional Muse accounts" description="Optional: keep work, personal or client Meta Muse logins separate. Choose an account beside the model picker for new threads.">
         {accounts === null ? (
           <span className="text-xs text-subtle">Loading…</span>
         ) : (
@@ -805,13 +826,16 @@ function AccountsSection({
 
 function ThreadTitlesSection({
   titleSettings,
+  scope,
   controller,
 }: {
   titleSettings: { enabled: boolean; modelId: string | null } | null;
+  scope: ModelsScope;
   controller: AncillaController;
 }) {
-  const TITLE_GEN_NOTE = "Name new threads with one cheap model call instead of echoing the first prompt, and rename up to 30 recent threads that still echo. The calls run on your Muse Code plan. Off keeps the echo and makes no calls at all.";
-  const TITLE_MODEL_NOTE = "Which model writes the titles. Muse default lets the CLI choose.";
+  const isMuseScope = !scope.providerId || scope.providerId === "muse";
+  const TITLE_GEN_NOTE = "Name new threads with one lightweight model call instead of echoing the first prompt, and rename up to 30 recent threads that still echo. Off keeps the echo and makes no calls at all.";
+  const TITLE_MODEL_NOTE = "Which model writes the titles. Default lets the active provider choose.";
 
   return (
     <Section title="Thread titles">
@@ -828,7 +852,12 @@ function ThreadTitlesSection({
       </Row>
       {titleSettings?.enabled ? (
         <Row label="Title model" description={TITLE_MODEL_NOTE}>
-          <ModelPick value={titleSettings.modelId} onChange={(m) => void controller.setTitleModel(m)} />
+          <ModelPick
+            value={titleSettings.modelId}
+            scope={scope}
+            museDefault={isMuseScope}
+            onChange={(m) => void controller.setTitleModel(m)}
+          />
         </Row>
       ) : null}
     </Section>
@@ -850,7 +879,7 @@ function ApprovalsSection({
 }) {
   const approvalHint = bypassAll
     ? "Every request is allowed once, in every thread, without showing you the command. Off when Ancilla closes."
-    : "Muse asks whenever it cannot resolve a command, whatever its permission mode. This answers those for you, until Ancilla closes.";
+    : "The active provider asks whenever it cannot resolve a command, whatever its permission mode. This answers those for you, until Ancilla closes.";
   const ARMED_TITLE = `${armedThreads} thread${armedThreads === 1 ? "" : "s"} answering on their own`;
   const ARMED_NOTE = "Armed from an approval card.";
 
@@ -881,7 +910,7 @@ function YoloSection({
   onRequestYolo: () => void;
   onDisableYolo: () => void;
 }) {
-  const YOLO_NOTE = "Like muse --yolo: nothing asks for approval in any thread, new threads run without sandbox confinement, and workspaces are trusted. Existing threads keep the sandbox posture they started with. Flipping it restarts the running Muse hosts, interrupting their turns.";
+  const YOLO_NOTE = "Nothing asks for approval in any thread, new threads run without sandbox confinement where supported, and workspaces are trusted. Existing threads keep the sandbox posture they started with. Flipping it restarts running provider hosts, interrupting their turns.";
   return (
     <Section title="YOLO mode">
       <Row label="YOLO mode" description={YOLO_NOTE}>
@@ -912,7 +941,7 @@ function SandboxSection({
 }) {
   const sandboxExplanation = isYoloEnabled
     ? "Off because YOLO mode is on: YOLO already runs new threads without sandbox confinement. Switch YOLO off to control this separately."
-    : "Muse's shells run sandboxed: filesystem and network access is confined. Switching this off lifts that confinement for new threads; existing threads keep the posture they started with. Flipping it restarts the running Muse hosts, interrupting their turns.";
+    : "Supported provider shells run sandboxed with confined filesystem and network access. Switching this off lifts that confinement for new threads; existing threads keep the posture they started with. Flipping it restarts running provider hosts, interrupting their turns.";
 
   return (
     <Section title="Sandbox">
@@ -973,13 +1002,18 @@ function UpdatesSection({
 
 function EnvironmentSection({
   env,
+  providers,
   onOpenWhatsNew,
 }: {
   env: EnvironmentStatus | null;
+  providers: ProviderView[] | null;
   onOpenWhatsNew: () => void;
 }) {
   const wslDistroDetails = env?.wslAvailable && env.defaultDistro ? ` (${env.defaultDistro})` : "";
   const runtimeExplanation = env?.runtime === "native" ? "Natively on Windows" : `In WSL${wslDistroDetails}`;
+  const availableProviders = (providers ?? [])
+    .filter((p) => (p.id === "api" ? p.accounts.length > 0 : p.binary.available || p.accounts.length > 0))
+    .map((p) => p.displayName);
 
   return (
     <Section title="Environment">
@@ -988,9 +1022,10 @@ function EnvironmentSection({
       </Row>
       <Fact label="Platform" value={env?.platform ?? "Unknown"} />
       <Fact label="Ancilla" value={env?.version ?? "Unknown"} />
-      {env?.platform === "win32" ? <Fact label="Muse runs" value={runtimeExplanation} /> : null}
+      {env?.platform === "win32" ? <Fact label="CLI runtime" value={runtimeExplanation} /> : null}
       <Fact label="Sessions" value={env?.persistent ? "Kept on disk" : "In memory only"} />
-      <Fact label="Muse" value={env?.musePath ?? (env?.museFound ? "Found" : "Not found")} />
+      {availableProviders.length > 0 ? <Fact label="Providers" value={availableProviders.join(", ")} /> : null}
+      {env?.museFound || env?.musePath ? <Fact label="Meta Muse" value={env?.musePath ?? "Found"} /> : null}
     </Section>
   );
 }
@@ -1029,7 +1064,7 @@ function SettingsHeader({
         <Button size="sm" variant="ghost" onClick={onGoBack}><ArrowLeftIcon size={14} /> Back</Button>
         <div className="min-w-0 flex-1">
           <h1 className="text-lg font-semibold text-fg">Settings</h1>
-          <p className="text-xs text-muted">Kept on this device. Most settings leave running threads alone; the sandbox and YOLO switches restart Muse hosts at once.</p>
+          <p className="text-xs text-muted">Kept on this device. Most settings leave running threads alone; the sandbox and YOLO switches restart running provider hosts at once.</p>
         </div>
       </header>
     </div>
@@ -1045,6 +1080,7 @@ export function SettingsPage() {
   const modelsStatus = useApp((s) => s.modelsStatus);
   const accounts = useApp((s) => s.accounts);
   const providers = useApp((s) => s.providers);
+  const providerAccounts = useApp((s) => s.providerAccounts);
 
   const [assistantProfile, setAssistantProfile] = useState<AssistantProfileView | null>(null);
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettingsView | null>(null);
@@ -1082,24 +1118,13 @@ export function SettingsPage() {
     };
   }, [controller]);
 
-  const altProvidersList = useMemo(
-    () =>
-      (providers ?? []).filter(
-        (p) =>
-          p.id !== "muse" &&
-          (p.id === "api" ? p.accounts.length > 0 : p.binary.available || p.accounts.length > 0),
-      ),
-    [providers],
-  );
-
-  const hasMultipleChatProviders = Boolean((accounts && accounts.length > 0) || altProvidersList.length > 0);
-  const chatProviderOptions = useMemo(
-    () => buildProviderAccountOptions(accounts, providers),
-    [accounts, providers],
-  );
-
   const threadProvider = useApp(s => s.threadProvider);
   const newThreadsScope = `${threadProvider.providerId}::${threadProvider.accountId ?? ""}`;
+  const chatProviderOptions = useMemo(
+    () => buildProviderAccountOptions(accounts, providers, { currentValue: newThreadsScope }),
+    [accounts, providers, newThreadsScope],
+  );
+  const hasMultipleChatProviders = chatProviderOptions.length > 1;
   const setNewThreadsScope = (key: string) => {
     const [id, accountId] = key.split("::");
     void controller.setThreadProvider(id as ProviderId, accountId || null);
@@ -1112,11 +1137,6 @@ export function SettingsPage() {
     return { providerId: provId, accountId: acctId };
   }, [newThreadsScope]);
 
-  const taskProviderOptions = useMemo(
-    () => buildProviderAccountOptions(accounts, providers, { includeFollowProject: true }),
-    [accounts, providers],
-  );
-
   const currentTaskKey = useMemo(() => {
     const profileModel = assistantProfile?.model;
     if (!profileModel || profileModel.providerId === null) return "project";
@@ -1124,6 +1144,11 @@ export function SettingsPage() {
   }, [assistantProfile?.model]);
 
   const taskKey = currentTaskKey;
+
+  const taskProviderOptions = useMemo(
+    () => buildProviderAccountOptions(accounts, providers, { includeFollowProject: true, currentValue: taskKey }),
+    [accounts, providers, taskKey],
+  );
 
   const taskScope = useMemo<ModelsScope>(() => {
     if (taskKey === "project") return {};
@@ -1173,17 +1198,18 @@ export function SettingsPage() {
     }
   };
 
+  const voiceKey = voiceProviderKey(voiceSettings?.brain);
+
   const voiceProviderOptions = useMemo(
     () =>
       buildProviderAccountOptions(accounts, providers, {
         includeFollowAssistant: true,
         includeCustom: true,
         includeNone: true,
+        currentValue: voiceKey,
       }),
-    [accounts, providers],
+    [accounts, providers, voiceKey],
   );
-
-  const voiceKey = voiceProviderKey(voiceSettings?.brain);
 
   const voiceScope = useMemo<ModelsScope>(() => {
     if (voiceKey === "none" || voiceKey === "custom" || voiceKey === "assistant") return {};
@@ -1251,6 +1277,34 @@ export function SettingsPage() {
   const sandboxSettings = useApp((s) => s.sandboxSettings);
   const env = useApp((s) => s.env);
   const remoteDeployment = useApp((s) => s.remoteDeployment);
+
+  useEffect(() => {
+    if (typeof controller.refreshModels !== "function" || taskKey === "project" || !taskScope.providerId) return;
+    if (taskScope.providerId === "muse" && env?.museFound === false) return;
+    void controller.refreshModels({
+      navigation: true,
+      ...(taskScope.providerId !== "muse" ? { providerId: taskScope.providerId } : {}),
+      accountId: taskScope.accountId ?? null,
+    });
+  }, [controller, taskKey, taskScope.providerId, taskScope.accountId, env?.museFound]);
+
+  useEffect(() => {
+    if (
+      typeof controller.refreshModels !== "function" ||
+      voiceKey === "none" ||
+      voiceKey === "custom" ||
+      voiceKey === "assistant" ||
+      !voiceScope.providerId
+    ) {
+      return;
+    }
+    if (voiceScope.providerId === "muse" && env?.museFound === false) return;
+    void controller.refreshModels({
+      navigation: true,
+      ...(voiceScope.providerId !== "muse" ? { providerId: voiceScope.providerId } : {}),
+      accountId: voiceScope.accountId ?? null,
+    });
+  }, [controller, voiceKey, voiceScope.providerId, voiceScope.accountId, env?.museFound]);
   const sourceOfferUrl = useApp((s) => s.sourceOfferUrl);
   const updates = useApp((s) => s.updates);
   const bypassAll = useApp((s) => s.bypassAll);
@@ -1282,8 +1336,8 @@ export function SettingsPage() {
 
         <div className="mx-auto w-full min-w-0 max-w-[720px] px-4 pb-16 @min-[520px]:px-6">
           {env?.platform === "linux" ? (
-            <div className="mt-6">
-              <LinuxSetupCard />
+            <div className="mt-6 empty:hidden">
+              <LinuxSetupCard includeMuse={env.museFound || threadProvider.providerId === "muse" || Boolean(accounts?.length)} />
             </div>
           ) : null}
 
@@ -1297,6 +1351,8 @@ export function SettingsPage() {
             newThreadsScope={newThreadsScope}
             setNewThreadsScope={setNewThreadsScope}
             selectedChatScope={selectedChatScope}
+            museFound={env?.museFound}
+            providerAccounts={providerAccounts}
             prefs={prefs}
             controller={controller}
             yoloSettings={yoloSettings}
@@ -1323,15 +1379,17 @@ export function SettingsPage() {
 
           <DesktopSection />
 
-          <AccountsSection
-            accounts={accounts}
-            onAddAccount={() => setAddOpen(true)}
-            onRenameAccount={(acct) => setRenaming(acct)}
-            onRemoveAccount={(acct) => setRemoving(acct)}
-            controller={controller}
-          />
-
           <ProvidersSettings />
+
+          {env?.museFound !== false || threadProvider.providerId === "muse" || Boolean(accounts?.length) ? (
+            <AccountsSection
+              accounts={accounts}
+              onAddAccount={() => setAddOpen(true)}
+              onRenameAccount={(acct) => setRenaming(acct)}
+              onRemoveAccount={(acct) => setRemoving(acct)}
+              controller={controller}
+            />
+          ) : null}
 
           <Section title="Threads list">
             <Row label="Group by" description="How the sidebar arranges threads.">
@@ -1339,7 +1397,7 @@ export function SettingsPage() {
             </Row>
           </Section>
 
-          <ThreadTitlesSection titleSettings={titleSettings} controller={controller} />
+          <ThreadTitlesSection titleSettings={titleSettings} scope={selectedChatScope} controller={controller} />
 
           <Section title="Deep research">
             <Row
@@ -1356,7 +1414,7 @@ export function SettingsPage() {
                 <span className="text-xs text-subtle">Loading…</span>
               )}
             </Row>
-            {researchSettings?.enabled ? <ResearchRows config={researchSettings.config} controller={controller} /> : null}
+            {researchSettings?.enabled ? <ResearchRows config={researchSettings.config} scope={selectedChatScope} controller={controller} /> : null}
           </Section>
 
           <ApprovalsSection
@@ -1393,7 +1451,7 @@ export function SettingsPage() {
             />
           ) : null}
 
-          <EnvironmentSection env={env} onOpenWhatsNew={() => controller.setWhatsNewOpen(true)} />
+          <EnvironmentSection env={env} providers={providers} onOpenWhatsNew={() => controller.setWhatsNewOpen(true)} />
 
           <Section title="About">
             <About version={env?.version ?? null} remoteDeployment={remoteDeployment} sourceOfferUrl={sourceOfferUrl} />

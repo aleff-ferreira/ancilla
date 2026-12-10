@@ -236,7 +236,7 @@ export class AssistantVoiceHost implements VoiceHost {
     add("Ancilla");
     add(p.name);
     add(p.callsUser);
-    for (const m of ["muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3", ...(this.deps.knownModels?.() ?? [])]) {
+    for (const m of this.deps.knownModels?.() ?? []) {
       add(m);
     }
     const cwd = this.deps.project();

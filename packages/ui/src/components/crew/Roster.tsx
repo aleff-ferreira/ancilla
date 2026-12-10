@@ -404,6 +404,7 @@ export function Roster(props: RosterProps) {
             need={entryItem.need}
             clock={snapshotClock}
             focused={props.focusId === entryItem.id}
+            actor={props.run?.actor}
             onFocus={props.onFocus}
             onReview={props.onReview}
             style={layoutStyle}

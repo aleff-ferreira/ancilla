@@ -13,10 +13,10 @@ import { Button, cn } from "../ui/primitives.js";
 import { AgentName } from "./AgentName.js";
 import {
   NOTHING_TO_COMPARE,
-  NOT_CONFIRMED,
   agoText,
   compactState,
   noReason,
+  notConfirmedText,
   plural,
   stateSentence,
 } from "./cardCopy.js";
@@ -87,12 +87,13 @@ function preventRowBubbling(e: MouseEvent | KeyboardEvent): void {
 }
 
 function resolvePendingNarrative(agent: AgentVM): AttentionNarrative | null {
+  const notConfirmed = notConfirmedText(agent.actor);
   if (agent.pending === "retry") {
     const nextAttempt = agent.attempt + 1;
     return {
       l1: <><b>Retrying</b> · attempt {nextAttempt} starting</>,
       tone: "work",
-      l2: NOT_CONFIRMED,
+      l2: notConfirmed,
       mono: false,
       actions: [],
     };
@@ -102,7 +103,7 @@ function resolvePendingNarrative(agent: AgentVM): AttentionNarrative | null {
     return {
       l1: <><b>Stopping…</b>{ranClause}</>,
       tone: "",
-      l2: NOT_CONFIRMED,
+      l2: notConfirmed,
       mono: false,
       actions: [],
     };
@@ -114,13 +115,14 @@ function resolveWaitingNarrative(agent: AgentVM, clockAt: number | undefined): A
   const req = agent.needs;
   const elapsedNotice = (req?.askedAt != null && clockAt !== undefined) ? `asked ${agoText(clockAt - req.askedAt)}` : null;
   const isInput = req?.kind === "input";
+  const actor = agent.actor ?? "Muse";
 
   if (isInput) {
     const cmdSnippet = req.command ? <> · {req.command}</> : null;
     return {
       l1: <><b>Asks you</b>{cmdSnippet}</>,
       tone: "need",
-      l2: elapsedNotice ?? "Muse is waiting for an answer.",
+      l2: elapsedNotice ?? `${actor} is waiting for an answer.`,
       mono: false,
       actions: ["answer"],
     };
@@ -167,8 +169,9 @@ function resolveSilenceNarrative(agent: AgentVM): AttentionNarrative {
   const matchedRun = agent.runningMs === null || Math.abs(agent.runningMs - quietMs) < 1500;
   const originTag = matchedRun ? "since it started" : `running ${durationText(agent.runningMs ?? 0)}`;
   const ceiling = agent.quiet?.longestFinishedMs ?? null;
+  const actor = agent.actor ?? "Muse";
   const detail = ceiling !== null
-    ? `Longer than any finished agent (${durationText(ceiling)}). Muse does not report what it is doing.`
+    ? `Longer than any finished agent (${durationText(ceiling)}). ${actor} does not report what it is doing.`
     : NOTHING_TO_COMPARE;
   const stopAllowed = canStopAgent(agent) ? (["stop"] as RowAction[]) : [];
 

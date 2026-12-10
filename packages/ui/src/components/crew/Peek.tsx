@@ -70,10 +70,11 @@ export function Peek({ agent, run, stale = false }: PeekProps) {
   const descriptorParts = [agent.phase, attemptPhrase, sentenceSummary].filter((item): item is string => Boolean(item));
   const fullSubTitle = descriptorParts.join(" · ");
 
+  const actor = agent.actor ?? run?.actor ?? "Muse";
   const promptBlock = agent.task ? (
     <div className="task">{agent.task.text}</div>
   ) : (
-    <div className="task text-subtle">Muse did not share this agent's task.</div>
+    <div className="task text-subtle">{actor} did not share this agent's task.</div>
   );
 
   return (

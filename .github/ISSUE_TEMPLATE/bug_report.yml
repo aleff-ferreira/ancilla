@@ -62,18 +62,22 @@ body:
     attributes:
       label: Agent Host & Provider
       options:
+        - OpenAI Codex
+        - Anthropic Claude Code
+        - Google Gemini CLI
+        - GitHub Copilot CLI
+        - Kimi / Qwen / OpenCode
         - Meta Muse (Native Windows)
         - Meta Muse (WSL2 Ubuntu)
         - Meta Muse (Linux)
-        - Anthropic Claude Code
-        - OpenAI Codex
+        - Direct API / Local Model Server
         - Agent Client Protocol (ACP)
         - Ancilla Standalone Assistant
   - type: input
     id: provider-version
     attributes:
       label: CLI / Provider Version
-      description: The output of your agent CLI version check (e.g., `muse --version` or `claude --version`).
+      description: The output of your agent CLI version check (e.g., `codex --version`, `claude --version`, or `muse --version`).
   - type: textarea
     id: diagnostic-logs
     attributes:

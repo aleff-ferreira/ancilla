@@ -437,10 +437,12 @@ export interface NeedRowProps {
   focused: boolean;
   clock: number;
   need: RunNeedVM;
+  actor?: string;
 }
 
 export const NeedRow = forwardRef<HTMLDivElement, NeedRowProps>(function NeedRow(props, ref) {
   const { need, clock, focused, onFocus, onReview, style } = props;
+  const actor = props.actor ?? "Muse";
   const requestIdKey = `need:${need.requestId}`;
   const elapsedPeriod = Math.max(0, clock - (need.askedAt ?? clock));
   const timestampText = need.askedAt !== null
@@ -448,7 +450,7 @@ export const NeedRow = forwardRef<HTMLDivElement, NeedRowProps>(function NeedRow
     : "Asked during the run.";
   const isInputQuery = need.kind === "input";
 
-  const accessibilityNarrative = `Waiting for you, ${isInputQuery ? "Muse asks a question" : "Muse wants to run a command"}${need.command ? `: ${need.command}` : ""}. ${timestampText} Muse does not say which agent asked.`;
+  const accessibilityNarrative = `Waiting for you, ${isInputQuery ? `${actor} asks a question` : `${actor} wants to run a command`}${need.command ? `: ${need.command}` : ""}. ${timestampText} ${actor} does not say which agent asked.`;
 
   const focusClasses = focused
     ? "bg-active before:absolute before:top-1 before:bottom-1 before:left-0 before:w-0.5 before:rounded-sm before:bg-focus before:content-['']"
@@ -484,7 +486,7 @@ export const NeedRow = forwardRef<HTMLDivElement, NeedRowProps>(function NeedRow
         className="col-start-3 col-end-12 row-start-1 flex min-w-0 items-center gap-2 text-sm leading-[18px] whitespace-nowrap"
       >
         <span className="font-medium text-warn-text">Waiting for you</span>
-        <span className="truncate text-muted">{isInputQuery ? "Muse asks" : "Muse wants to run"}</span>
+        <span className="truncate text-muted">{isInputQuery ? `${actor} asks` : `${actor} wants to run`}</span>
         {need.command ? (
           <span
             className={cn(
@@ -497,7 +499,7 @@ export const NeedRow = forwardRef<HTMLDivElement, NeedRowProps>(function NeedRow
         ) : null}
       </span>
       <span className="col-start-3 col-end-12 row-start-2 truncate text-xs leading-4 text-subtle">
-        {timestampText} Muse does not say which agent asked.
+        {timestampText} {actor} does not say which agent asked.
       </span>
       {focused ? (
         <span className="absolute top-[3px] right-3 z-[1] inline-flex items-center gap-0.5 rounded-md bg-raised p-px shadow-btn">

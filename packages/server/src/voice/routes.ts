@@ -89,7 +89,7 @@ async function route(service: VoiceService, req: AssistantRequest): Promise<Assi
     const settings = service.effectiveSettings();
     const chosen = service.brainFor(null);
     if (settings.brain.kind === "muse" || (settings.brain.kind === "provider" && settings.brain.providerId !== "api")) {
-      const who = chosen.brain.label || "Muse";
+      const who = chosen.brain.label || "The active provider";
       return { status: 200, body: { ok: true, skipped: true, text: `${who} answers through a thread; it is tried by starting a call.` } };
     }
     if (chosen.problem) return { status: 200, body: { ok: false, error: chosen.problem } };

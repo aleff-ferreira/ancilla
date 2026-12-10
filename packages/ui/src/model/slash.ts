@@ -51,17 +51,17 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = Object.freeze([
   defineActionCommand("compact", "compact", "Summarize the conversation to free up context", { inThreadOnly: true }),
   defineActionCommand("model", "model", "Choose the model", { aliases: ["models"], hint: "[model]" }),
   defineActionCommand("effort", "effort", "Set how long the model thinks: off, low, medium, high, xhigh, max or auto", { hint: "[level]" }),
-  defineActionCommand("permissions", "permissions", "Choose what Muse can do without asking: ask, unlisted, deny or full", { hint: "[mode]" }),
+  defineActionCommand("permissions", "permissions", "Choose what the agent can do without asking: ask, unlisted, deny or full", { hint: "[mode]" }),
   defineActionCommand("fork", "fork", "Branch this thread into a new one", { inThreadOnly: true }),
   defineActionCommand("new", "new", "Start a new thread in this project", { aliases: ["clear"] }),
   defineActionCommand("resume", "resume", "Open an earlier thread"),
   defineActionCommand("init", "init", "Explore the workspace and create or improve AGENTS.md"),
-  defineActionCommand("goal", "goal", "Set a goal Muse keeps working toward across turns, or pause, resume or clear it", {
+  defineActionCommand("goal", "goal", "Set a goal the agent keeps working toward across turns, or pause, resume or clear it", {
     hint: "<objective> | pause | resume | clear",
     canRunBare: false,
   }),
   defineActionCommand("skill", "skill", "Run a skill by name", { hint: "<skill> [request]", canRunBare: false }),
-  defineActionCommand("research", "research", "Research a question on the web with parallel Muse workers and write a cited report into this thread", {
+  defineActionCommand("research", "research", "Research a question on the web with parallel workers and write a cited report into this thread", {
     hint: "<question>",
     canRunBare: false,
   }),
@@ -71,7 +71,7 @@ export const INIT_PROMPT =
   "Explore this workspace and create or improve its AGENTS.md: what the project is, how to build, run and test it, how the code is organized, and the conventions a coding agent should follow here.";
 
 export const SKILL_PREAMBLE =
-  "Muse Code loaded the full instructions for an explicitly invoked skill. Apply these instructions only to the current user turn.";
+  "Ancilla loaded the full instructions for an explicitly invoked skill. Apply these instructions only to the current user turn.";
 
 export function shortName(skill: SkillEntry): string {
   const segments = skill.name.split(":");

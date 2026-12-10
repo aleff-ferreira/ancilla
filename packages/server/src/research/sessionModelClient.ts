@@ -257,7 +257,7 @@ export class MuseSessionModelClient implements ModelClient {
     }
     if (opened.kind === "timed_out") {
       log(`research: control (${request.role}) session did not open within ${describeMs(allowance)}; giving up on it.`);
-      throw new ResearchFailure("unavailable", `could not start the research control session: Muse did not open it within ${describeMs(allowance)}.`);
+      throw new ResearchFailure("unavailable", `could not start the research control session: the provider host did not open it within ${describeMs(allowance)}.`);
     }
     if (opened.kind === "failed") {
       const message = opened.error instanceof Error ? opened.error.message : String(opened.error);

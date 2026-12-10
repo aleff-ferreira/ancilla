@@ -20,9 +20,9 @@ export interface NotifySettings {
 }
 
 export type NotifyEvent =
-  | { kind: "approval"; sessionId: string; thread: string }
-  | { kind: "question"; sessionId: string; thread: string }
-  | { kind: "finished"; sessionId: string; thread: string; failed: boolean }
+  | { kind: "approval"; sessionId: string; thread: string; actor?: string }
+  | { kind: "question"; sessionId: string; thread: string; actor?: string }
+  | { kind: "finished"; sessionId: string; thread: string; failed: boolean; actor?: string }
   | { kind: "goal"; sessionId: string; thread: string; status: string }
   | { kind: "finishedMany"; count: number; failed: number }
   | { kind: "task"; taskId: string; cause: AssistantWaitingView["cause"]; title: string }
@@ -101,14 +101,20 @@ function buildNotificationPayload(ev: NotifyEvent): { title: string; body: strin
       return desktopPayload(ev);
     case "task":
       return resolveTaskNotification(ev.cause, formatQuotedTitle(ev.title));
-    case "approval":
-      return { title: "Muse is waiting on you", body: `${ev.thread} wants to run something.` };
-    case "question":
-      return { title: "Muse asked a question", body: `${ev.thread} is waiting for an answer.` };
-    case "finished":
+    case "approval": {
+      const actor = ev.actor ?? "The agent";
+      return { title: `${actor} is waiting on you`, body: `${ev.thread} wants to run something.` };
+    }
+    case "question": {
+      const actor = ev.actor ?? "The agent";
+      return { title: `${actor} asked a question`, body: `${ev.thread} is waiting for an answer.` };
+    }
+    case "finished": {
+      const actor = ev.actor ?? "The agent";
       return ev.failed
         ? { title: "A turn failed", body: `${ev.thread} stopped with an error.` }
-        : { title: "Muse finished", body: `${ev.thread} is done.` };
+        : { title: `${actor} finished`, body: `${ev.thread} is done.` };
+    }
     case "goal":
       return ev.status === "complete"
         ? { title: "Goal complete", body: `${ev.thread} reached its goal.` }
@@ -116,7 +122,7 @@ function buildNotificationPayload(ev: NotifyEvent): { title: string; body: strin
     case "finishedMany":
       return ev.failed > 0
         ? { title: "Threads finished", body: `${ev.count} threads ended, ${ev.failed} with an error.` }
-        : { title: "Muse finished", body: `${ev.count} threads are done.` };
+        : { title: "Threads finished", body: `${ev.count} threads are done.` };
   }
 }
 

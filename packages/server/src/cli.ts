@@ -12,7 +12,7 @@ const { homedir } = systemOs;
 const { join } = pathUtils;
 function formatCliUsage(): string {
   const usageLines = [
-    `ancilla-server: local bridge between the Ancilla UI and Muse MSP hosts.`,
+    `ancilla-server: local bridge between the Ancilla UI and AI provider hosts.`,
     ``,
     `Options:`,
     `  --port <n>        HTTP port (default 3127, 0 picks a free port)`,
@@ -22,9 +22,9 @@ function formatCliUsage(): string {
     `  --token <value>   require this token on every request (needed to listen beyond this machine)`,
     `  --allow-origin <o>  browser origin allowed to connect from another site (repeatable)`,
     `  --allow-host <name>  host name this server may be reached by, for a proxy or tunnel (repeatable)`,
-    `  --distro <name>   WSL distro for muse on Windows (default: WSL's default distro, else Ubuntu)`,
-    `  --runtime <mode>  Windows only: native, wsl, or auto (default; native Muse once installed)`,
-    `  --muse <path>     explicit muse binary path`,
+    `  --distro <name>   WSL distro for CLI providers on Windows (default: WSL's default distro, else Ubuntu)`,
+    `  --runtime <mode>  Windows only: native, wsl, or auto (default; native CLI when installed)`,
+    `  --muse <path>     explicit Meta Muse CLI binary path (optional)`,
     `  --token-file <f>  read bearer token from file <f> (and advertise in ancilla.owner for resident attach)`,
     `  --master-key-fd <n>  read 32-byte AES-256-GCM master key from inherited file descriptor <n>`,
     `  --master-key-file <f>  read one-time 32-byte master key from <f>, zero-wipe and unlink immediately`,

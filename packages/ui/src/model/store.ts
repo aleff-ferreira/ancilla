@@ -7,7 +7,7 @@ import type {
   ApprovalMode, AssistantCharacterView, AttachmentView, EnvironmentStatus,
   ModelOption, ModelsStatus, OutgoingAttachment, PlanUsage,
   OrchestratorCatalogSnapshot, OrchestratorRunView, OrchestratorTeamBlueprint,
-  ProjectView, ReasoningEffort, SandboxSettings, SessionSummary,
+  ProjectView, ProviderId, ReasoningEffort, SandboxSettings, SessionSummary,
   ResearchRunView, ResearchSettings, ShellRun, SkillEntry,
   TitleSettings, YoloSettings,
 } from "../types.js";
@@ -317,6 +317,7 @@ export interface AppState {
   readonly bypassAll: boolean;
   readonly bypassThreads: string[];
   readonly hostError: string | null;
+  readonly hostErrorProviderId?: ProviderId | null;
   readonly draftHandoff: { key: string; text: string; attachments?: OutgoingAttachment[]; previews?: EchoAttachment[] } | null;
   readonly updates: UpdateState | null;
   readonly skills: Record<string, SkillsState>;
@@ -438,6 +439,7 @@ export function initialState(prefs: Prefs): AppState {
     bypassAll: Boolean(false),
     bypassThreads: [],
     hostError: null,
+    hostErrorProviderId: null,
     planUsage: null,
     planUsageAccountId: null,
     planUsageSaved: false,

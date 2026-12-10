@@ -133,6 +133,14 @@ export function UsagePage() {
   const activeMetric = reportSummary?.metric ?? "tokens";
   const isNavCollapsed = useApp((s) => s.prefs.sidebarCollapsed);
   const prioritizeProviders = useApp(shouldPrioritizeProviderQuotas);
+  const showMusePlanMeter = useApp(
+    (s) =>
+      s.env?.museFound !== false ||
+      s.threadProvider.providerId === "muse" ||
+      (s.accounts?.length ?? 0) > 0 ||
+      s.planUsage !== null ||
+      s.planUsageAccounts.some((entry) => entry.usage !== null),
+  );
   const windowDragHandlers = useOverlayDragProps();
 
   return (
@@ -155,12 +163,12 @@ export function UsagePage() {
           {prioritizeProviders ? (
             <>
               <ProviderQuotasSection prominent />
-              <div className="mb-6 border-t border-line pt-5"><PlanMeter /></div>
+              {showMusePlanMeter ? <div className="mb-6 border-t border-line pt-5"><PlanMeter /></div> : null}
               <AccountMeters />
             </>
           ) : (
             <>
-              <div className="mb-6"><PlanMeter /></div>
+              {showMusePlanMeter ? <div className="mb-6"><PlanMeter /></div> : null}
               <AccountMeters />
               <ProviderQuotasSection />
             </>

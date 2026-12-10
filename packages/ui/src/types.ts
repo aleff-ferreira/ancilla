@@ -2051,6 +2051,8 @@ export interface ServerLoginCompletedEvent {
 export interface ServerHostEvent {
   type: "host";
   key: string;
+  providerId?: ProviderId;
+  providerName?: string;
   state: string;
   message: string;
 }

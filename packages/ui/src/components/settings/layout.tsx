@@ -13,6 +13,7 @@ import {
   type ModelsScope,
 } from "../../model/models.js";
 import { clampResearchNumber } from "../../model/research.js";
+import { publishedModelIds } from "../../model/pricing.js";
 import { defaultModelForScope } from "../../model/store.js";
 import type { AccountView, ModelOption, ModelsStatus, ProviderView } from "../../types.js";
 import { ModelIdForm } from "../composer/Composer.js";
@@ -129,6 +130,7 @@ export function ModelPick({
   const modelsStatus = useApp((s) => s.modelsStatus);
   const accounts = useApp((s) => s.accounts);
   const providers = useApp((s) => s.providers);
+  const providerAccounts = useApp((s) => s.providerAccounts);
 
   const activeScope = scope ?? {};
   const currentAccountId = activeScope.accountId ?? null;
@@ -168,7 +170,7 @@ export function ModelPick({
   }, [modelsStatus]);
 
   const menu = modelMenu(
-    { models, accountModels: resolvedAccountModels, modelsStatus: resolvedModelsStatus, accounts, providers },
+    { models, accountModels: resolvedAccountModels, modelsStatus: resolvedModelsStatus, accounts, providers, providerAccounts },
     { scope: activeScope, accountId: currentAccountId, current: null, pref: value, plan: null, tried: hasTried, elsewhere: true },
   );
 
@@ -291,6 +293,7 @@ export function ModelPick({
           <div className="w-full @min-[520px]:w-72">
             <ModelIdForm
               label="Other model id"
+              placeholder={isMuseProvider ? (publishedModelIds()[0] ?? "model-id") : "model-id"}
               onUse={(customId) => {
                 if (onTyped) return onTyped(customId);
                 if (activeScope && (activeScope.providerId || activeScope.accountId)) {
@@ -388,6 +391,7 @@ export function buildProviderAccountOptions(
     includeNone?: boolean;
     defaultMuseLabel?: string;
     customLabel?: string;
+    currentValue?: string;
   } = {},
 ): ProviderAccountOption[] {
   const optionsList: ProviderAccountOption[] = [];
@@ -413,12 +417,23 @@ export function buildProviderAccountOptions(
     return item.id === "api" ? item.accounts.length > 0 : item.binary.available || item.accounts.length > 0;
   });
 
-  const museFallbackLabel = cfg.defaultMuseLabel ?? (alternativeProviders.length > 0 ? "Meta Muse · Default login" : "Meta Muse");
-  optionsList.push({
-    value: "muse::",
-    label: museFallbackLabel,
-    hint: "Your Muse subscription",
-  });
+  const museProvider = (providers ?? []).find((item) => item.id === "muse") ?? null;
+  const includeMuse =
+    providers === null ||
+    museProvider === null ||
+    museProvider.binary.available ||
+    (accounts?.length ?? 0) > 0 ||
+    alternativeProviders.length === 0 ||
+    cfg.currentValue === "muse::";
+
+  if (includeMuse) {
+    const museFallbackLabel = cfg.defaultMuseLabel ?? (alternativeProviders.length > 0 ? "Meta Muse · Default login" : "Meta Muse");
+    optionsList.push({
+      value: "muse::",
+      label: museFallbackLabel,
+      hint: "Your Muse subscription",
+    });
+  }
 
   for (const acct of accounts ?? []) {
     optionsList.push({
