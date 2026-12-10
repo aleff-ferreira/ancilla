@@ -895,10 +895,16 @@ describe("multi-provider quota normalization, restart persistence, refresh probe
 
     // 1. Authenticode signature block on windows-private-wifi.ps1 preserves exact SHA-256 digest while rejecting tampering
     const rawWifi = readFileSync(join(process.cwd(), "sidecars/windows-private-wifi.ps1"), "utf8");
+    const crlfWifi = rawWifi.replace(/\r?\n/g, "\r\n");
     const unsignedHash = createHash("sha256").update(stripAuthenticodeSignatureBlock(rawWifi)).digest("hex");
+    assert.equal(
+      createHash("sha256").update(stripAuthenticodeSignatureBlock(crlfWifi)).digest("hex"),
+      unsignedHash,
+      "CRLF checkout must preserve SHA-256 of script body",
+    );
     const signedWifi =
       "\uFEFF" +
-      rawWifi.replace(/\n/g, "\r\n") +
+      crlfWifi +
       "\r\n# SIG # Begin signature block\r\n# MIIF/AYJKoZIhvcNAQcCoIIF7TCCBekCAQExDzANBglghkgBZQMEAgEFADB5Bgor\r\n# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG\r\n# SIG # End signature block\r\n";
     assert.equal(
       createHash("sha256").update(stripAuthenticodeSignatureBlock(signedWifi)).digest("hex"),
