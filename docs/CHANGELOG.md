@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.43.0
+
+### New
+
+- **Provider- and model-agnostic companion architecture (`packages/ui/src/model/actor.ts` & static hygiene CI).** Extracted shared provider/actor/endpoint display helpers (`providerActorName`, `actorObjectName`, `actorLeadName`, `sessionActorName`, `sessionProviderDisplayName`, `providerBadgeName`, `classifyEndpointLocality`, `isLocalOrPrivateEndpointUrl`, `scopeProviderLabel`, `subjectProviderLabel`) and added server, UI, and static hygiene regression suites (`packages/server/test/provider-agnostic.test.ts`, `packages/ui/test/provider-agnostic.test.ts`, `scripts/test/provider-agnostic-hygiene.test.mjs`) to prevent legacy single-provider regressions while keeping intentionally Muse-specific modules cleanly isolated.
+- **Unified private-LAN endpoint classification (`isLocalOrPrivateNetworkUrl`).** Separated Tailscale mesh filtering (`isLocalOrTailscaleUrl`) from private-LAN keyless endpoint checks (`packages/server/src/companion/fleet.ts`), validating RFC 1918 IPv4 addresses, `*.local` hostnames, and IPv6 ULA/link-local addresses while rejecting spoofed hostnames (`10.evil.com`, `192.168.evil.com`, `172.16.evil.com`, `10.0.0.1.nip.io`, `.local`).
+- **Usage Cost | Tokens toggle & SignPath CI readiness.** Added a `Cost | Tokens` segmented metric toggle with `summarize()` `preferredMetric` ranking in `UsagePage`, added published API rates for Ember 1.0/1.1 and frontier models while keeping subscription-only `muse-wonder-full-1.0` unpriced under Meta, classified `ancilla-inkling`, `ancilla-qwen38-nariq-25`, `nariq`, `nari-labs/*`, and `thinkingmachines/*` as `$0` local models across UI pricing, SQLite inference, and `/api/usage`, and refined SignPath Foundation release signing documentation and zip/recursive artifact resolution in `.github/workflows/release.yml`.
+
+### Fixed
+
+- **Server default provider routing and process spawning hygiene (`packages/server`, `packages/daemon`).** Synced `/api/providers` with `environment().museFound`, routed `GET /api/models` (when `providerId` is omitted) through `resolveDefaultThreadProvider()`, avoided spawning missing `muse serve` processes on discovery/model/skill/quota probes, awaited `resolveDefaultThreadProvider()` on cold async paths (`PATCH /api/projects/default-account`, `assistantHost()`, `VoiceService`), sanitized `muse-*` model IDs on non-Muse research/assistant/title paths, stopped Anthropic and Google title generation from falling back to `"gpt-5.3-codex"`, and healed legacy `voice.json` `{ kind: "muse" }` configs when Muse is unavailable.
+- **UI thread scoping, fallback isolation, and provider-neutral copy (`packages/ui`, desktop metadata).** Preserved `accountId` on non-Muse thread scopes in `modelsScope()` and `useModelsScope()`, prevented failed non-Muse threads from falling back to Muse's `"default"` catalog, enabled `Restart <Provider>` across non-API providers, added neutral `ModelIdForm` placeholders and `LAN`/named endpoint badges, and updated Approvals (`"The active provider asks whenever it cannot resolve a command..."`), YOLO, Sandbox, New threads, Onboarding/Welcome, Usage (`showMusePlanMeter`), Voice (`"Follow assistant"`), Sidebar footer, docs, and macOS/Linux desktop metadata to reflect the active provider.
+
 ## 0.42.0
 
 ### New
