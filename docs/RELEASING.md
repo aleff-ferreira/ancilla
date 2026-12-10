@@ -251,7 +251,7 @@ Unsigned Windows executables and NSIS installers trigger Microsoft Defender Smar
 Official Windows binaries can be signed free of charge through [SignPath Foundation](https://signpath.org/) (EV-level certificate trust) in GitHub Actions:
 
 1. Ensure the repository is public and open-source under GNU AGPL v3, MFA is enabled on GitHub, and [README.md](../README.md#code-signing-policy) links [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
-2. Submit an application at [signpath.org/projects/apply](https://signpath.org/projects/apply/) referencing `docs/CODE_SIGNING_POLICY.md`.
+2. Submit an application at [signpath.org/apply](https://signpath.org/apply) referencing `docs/CODE_SIGNING_POLICY.md`.
 3. In SignPath, configure a project pointing to `aleff-ferreira/ancilla` with GitHub Actions connector verification for `.github/workflows/release.yml` (`release-signing` policy).
 4. Add these four repository secrets on GitHub (`Settings → Secrets and variables → Actions`):
    - `SIGNPATH_API_TOKEN`
