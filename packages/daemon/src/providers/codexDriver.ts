@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
-import { REASONING_EFFORTS, type ApprovalMode, type CommandConnection, type ReasoningEffort, type SubscriptionUsage } from "../sessions.js";
+import {
+  REASONING_EFFORTS,
+  type ApprovalMode,
+  type CommandConnection,
+  type ReasoningEffort,
+  type SubscriptionExtraLimit,
+  type SubscriptionUsage,
+  type UsageWindow,
+} from "../sessions.js";
 import {
   CanonicalSessionRuntime,
   type CanonicalSessionState,
@@ -92,6 +100,7 @@ export class CodexAppServerHost implements AgentHost {
       onListModels: () => this.handleListModels(),
       onCompactSession: (session) => this.handleCompactSession(session),
       onForkSession: (source) => this.handleForkSession(source),
+      onReadUsage: () => this.refreshRateLimits(),
     });
 
     this.peer.onProtocolError((err) => this.runtime.reportProtocolError(err));
@@ -443,7 +452,8 @@ export class CodexAppServerHost implements AgentHost {
     const params = asRecord(rawParams) ?? {};
 
     if (method === "account/rateLimits/updated") {
-      const parsed = this.parseRateLimits(params["rateLimits"] ?? params);
+      // Pass full params so `rateLimitsByLimitId` fallbacks and extra model-specific buckets are preserved.
+      const parsed = this.parseRateLimits(params);
       if (parsed) {
         this.runtime.updateSubscriptionUsage(parsed);
       }
@@ -624,11 +634,22 @@ export class CodexAppServerHost implements AgentHost {
         const tokenUsage = asRecord(params["tokenUsage"]);
         const last = asRecord(tokenUsage?.["last"]) ?? tokenUsage;
         if (last) {
-          const inTok = num(last["inputTokens"]) ?? 0;
-          const outTok = num(last["outputTokens"]) ?? 0;
-          const cachedTok = num(last["cachedInputTokens"]) ?? 0;
-          const reasoningTok = num(last["reasoningOutputTokens"]) ?? 0;
-          const windowTok = num(tokenUsage?.["modelContextWindow"]);
+          const inTok = num(last["inputTokens"]) ?? num(last["input_tokens"]) ?? 0;
+          const outTok = num(last["outputTokens"]) ?? num(last["output_tokens"]) ?? 0;
+          const rawCached =
+            num(last["cachedInputTokens"]) ??
+            num(last["cached_input_tokens"]) ??
+            num(last["cacheReadTokens"]) ??
+            0;
+          const cachedTok = Math.max(0, Math.min(inTok, rawCached));
+          const reasoningTok =
+            num(last["reasoningOutputTokens"]) ??
+            num(last["reasoning_output_tokens"]) ??
+            num(last["reasoningTokens"]) ??
+            0;
+          const windowTok =
+            num(tokenUsage?.["modelContextWindow"]) ??
+            num(tokenUsage?.["model_context_window"]);
           if (inTok > 0 || outTok > 0) {
             const now = Date.now();
             const deltaMs = active ? Math.max(0, now - active.lastUsageAtMs) : null;
@@ -651,6 +672,7 @@ export class CodexAppServerHost implements AgentHost {
       case "turn/completed": {
         const turnObj = asRecord(params["turn"]);
         const status = str(turnObj?.["status"]) ?? "completed";
+        void this.refreshRateLimits();
         if (active) {
           if (status === "failed") {
             const errMsg = str(asRecord(turnObj?.["error"])?.["message"]) ?? "Codex turn failed.";
@@ -733,53 +755,190 @@ export class CodexAppServerHost implements AgentHost {
     throw new Error(`Unsupported Codex server request: ${method}`);
   }
 
-  private async refreshRateLimits(): Promise<void> {
+  private async refreshRateLimits(): Promise<SubscriptionUsage | null> {
     try {
       const res = asRecord(await this.peer.request("account/rateLimits/read", {}));
-      const parsed = this.parseRateLimits(res?.["rateLimits"] ?? res);
+      const parsed = parseCodexRateLimits(res);
       if (parsed) {
         this.runtime.updateSubscriptionUsage(parsed);
       }
+      return parsed;
     } catch {
       /* Not all Codex auth modes expose rate limits */
+      return null;
     }
   }
 
   private parseRateLimits(raw: unknown): SubscriptionUsage | null {
-    const r = asRecord(raw);
-    if (!r) return null;
-    const primary = asRecord(r["primary"]);
-    const secondary = asRecord(r["secondary"]) ?? primary;
-    if (!primary || !secondary) return null;
-
-    const toMs = (val: unknown): number | null => {
-      const n = num(val);
-      if (n === null) return null;
-      return n < 10_000_000_000 ? n * 1000 : n;
-    };
-
-    const pUsed = num(primary["usedPercent"]);
-    const pReset = toMs(primary["resetsAt"]) ?? toMs(primary["resetsAtMs"]);
-    const sUsed = num(secondary["usedPercent"]);
-    const sReset = toMs(secondary["resetsAt"]) ?? toMs(secondary["resetsAtMs"]);
-    if (pUsed === null || pReset === null || sUsed === null || sReset === null) {
-      return null;
-    }
-
-    const tier = str(r["planType"]) ?? str(r["limitName"]) ?? "chatgpt";
-    return {
-      tier,
-      observedAtMs: Date.now(),
-      window: {
-        usedPercent: pUsed,
-        resetsAtMs: pReset,
-        windowDurationMins: num(primary["windowDurationMins"]) ?? 300,
-      },
-      weekly: {
-        usedPercent: sUsed,
-        resetsAtMs: sReset,
-        windowDurationMins: null,
-      },
-    };
+    return parseCodexRateLimits(raw);
   }
+}
+
+interface ParsedCodexBucket {
+  limitId: string | null;
+  limitName: string | null;
+  tier: string;
+  window: UsageWindow;
+  weekly: UsageWindow;
+  dualWindow: boolean;
+}
+
+function parseCodexWindow(raw: unknown): { usedPercent: number; resetsAtMs: number; durationMins: number | null } | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const used = num(rec["usedPercent"]) ?? num(rec["used_percent"]);
+  const rawReset =
+    num(rec["resetsAt"]) ??
+    num(rec["resets_at"]) ??
+    num(rec["resetsAtMs"]) ??
+    num(rec["resets_at_ms"]);
+  if (used === null || rawReset === null) return null;
+  const resetsAtMs = rawReset < 10_000_000_000 ? rawReset * 1000 : rawReset;
+  const rawDur = num(rec["windowDurationMins"]) ?? num(rec["window_duration_mins"]);
+  const durationMins = rawDur !== null && rawDur > 0 ? rawDur : null;
+  return { usedPercent: used, resetsAtMs, durationMins };
+}
+
+function parseCodexBucket(
+  raw: unknown,
+  keyHint: string | null,
+  fallbackTier: string | null,
+): ParsedCodexBucket | null {
+  const r = asRecord(raw);
+  if (!r) return null;
+
+  const p = parseCodexWindow(r["primary"]);
+  const s = parseCodexWindow(r["secondary"]);
+  if (!p && !s) return null;
+
+  const dualWindow = p !== null && s !== null;
+  let first = p ?? s!;
+  let second = s ?? p!;
+
+  if (dualWindow && first.durationMins !== null && second.durationMins !== null && first.durationMins > second.durationMins) {
+    const tmp = first;
+    first = second;
+    second = tmp;
+  }
+
+  const singleSecondaryDefault = !dualWindow && p === null && s !== null ? 10_080 : null;
+  const primaryDuration = first.durationMins ?? (dualWindow ? 300 : singleSecondaryDefault);
+  const secondaryDuration = dualWindow ? second.durationMins : primaryDuration;
+
+  const limitId = str(r["limitId"]) ?? str(r["limit_id"]) ?? keyHint;
+  const limitName = str(r["limitName"]) ?? str(r["limit_name"]) ?? null;
+  const tier = str(r["planType"]) ?? str(r["plan_type"]) ?? fallbackTier ?? limitName ?? "chatgpt";
+
+  return {
+    limitId,
+    limitName,
+    tier,
+    dualWindow,
+    window: {
+      usedPercent: first.usedPercent,
+      resetsAtMs: first.resetsAtMs,
+      windowDurationMins: primaryDuration,
+    },
+    weekly: {
+      usedPercent: second.usedPercent,
+      resetsAtMs: second.resetsAtMs,
+      windowDurationMins: secondaryDuration,
+    },
+  };
+}
+
+function sameBucketWindows(a: ParsedCodexBucket, b: ParsedCodexBucket): boolean {
+  return (
+    a.window.usedPercent === b.window.usedPercent &&
+    a.window.resetsAtMs === b.window.resetsAtMs &&
+    a.window.windowDurationMins === b.window.windowDurationMins &&
+    a.weekly.usedPercent === b.weekly.usedPercent &&
+    a.weekly.resetsAtMs === b.weekly.resetsAtMs &&
+    a.weekly.windowDurationMins === b.weekly.windowDurationMins
+  );
+}
+
+/**
+ * Parses Codex `account/rateLimits/read` and `account/rateLimits/updated` payloads into
+ * canonical `SubscriptionUsage`, preserving exact `windowDurationMins` on both single-window
+ * (e.g. `prolite` 7-day-only) and dual-window (5-hour + weekly) ChatGPT plans as well as
+ * multi-limit `rateLimitsByLimitId` payloads (including model-specific buckets).
+ */
+export function parseCodexRateLimits(raw: unknown, nowMs: number = Date.now()): SubscriptionUsage | null {
+  const outer = asRecord(raw);
+  if (!outer) return null;
+
+  const outerRateLimits = asRecord(outer["rateLimits"]) ?? asRecord(outer["rate_limits"]);
+  const byId = asRecord(outer["rateLimitsByLimitId"]) ?? asRecord(outer["rate_limits_by_limit_id"]);
+  const fallbackTier =
+    str(outerRateLimits?.["planType"]) ??
+    str(outerRateLimits?.["plan_type"]) ??
+    str(outer["planType"]) ??
+    str(outer["plan_type"]) ??
+    null;
+
+  const parsedOuter = outerRateLimits ? parseCodexBucket(outerRateLimits, null, fallbackTier) : null;
+  const parsedById: Array<{ key: string; bucket: ParsedCodexBucket }> = [];
+  if (byId) {
+    for (const [key, value] of Object.entries(byId)) {
+      const bucket = parseCodexBucket(value, key, fallbackTier);
+      if (bucket) {
+        parsedById.push({ key, bucket });
+      }
+    }
+  }
+
+  let chosen: ParsedCodexBucket | null = parsedOuter;
+  let chosenKey: string | null = parsedOuter?.limitId ?? null;
+
+  if (!chosen && parsedById.length > 0) {
+    const codexEntry = parsedById.find((e) => e.key === "codex" || e.bucket.limitId === "codex");
+    if (codexEntry) {
+      chosen = codexEntry.bucket;
+      chosenKey = codexEntry.key;
+    } else {
+      const ranked = [...parsedById].sort((a, b) => {
+        if (a.bucket.dualWindow !== b.bucket.dualWindow) return a.bucket.dualWindow ? -1 : 1;
+        const aMax = Math.max(a.bucket.window.usedPercent, a.bucket.weekly.usedPercent);
+        const bMax = Math.max(b.bucket.window.usedPercent, b.bucket.weekly.usedPercent);
+        return bMax - aMax;
+      });
+      chosen = ranked[0]!.bucket;
+      chosenKey = ranked[0]!.key;
+    }
+  }
+
+  if (!chosen) {
+    chosen = parseCodexBucket(outer, null, fallbackTier);
+  }
+  if (!chosen) return null;
+
+  const extraLimits: SubscriptionExtraLimit[] = [];
+  const seenExtra = new Set<string>();
+  for (const { key, bucket } of parsedById) {
+    const id = bucket.limitId ?? key;
+    if (chosenKey && (key === chosenKey || id === chosenKey)) continue;
+    if (
+      sameBucketWindows(chosen, bucket) &&
+      (!bucket.limitName || bucket.limitName === chosen.limitName || key === "codex" || key === "default")
+    ) {
+      continue;
+    }
+    if (seenExtra.has(id)) continue;
+    seenExtra.add(id);
+    extraLimits.push({
+      id,
+      name: bucket.limitName ?? id,
+      window: bucket.window,
+      weekly: bucket.weekly,
+    });
+  }
+
+  return {
+    tier: chosen.tier,
+    observedAtMs: nowMs,
+    window: chosen.window,
+    weekly: chosen.weekly,
+    ...(extraLimits.length > 0 ? { extraLimits } : {}),
+  };
 }

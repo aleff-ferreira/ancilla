@@ -60,12 +60,14 @@ import {
   type TurnImage,
   BUILTIN_PROVIDER_IDS,
   PROVIDER_CATALOG,
+  StdioJsonRpcPeer,
   UnsupportedCapabilityError,
   capabilitiesForProvider,
   createCliAgentHost,
   descriptorForProvider,
   isProviderId,
   normalizeProviderId as normalizeProviderIdValue,
+  parseCodexRateLimits,
   planProviderCli,
   planProviderServe,
   probeAllBuiltinProviders,
@@ -378,6 +380,7 @@ export interface ServerOptions {
   workspaceRoots?: string[];
   backupDir?: string;
   localRuntime?: LocalRuntimeManager | null;
+  readCodexQuota?: (accountId: string | null) => Promise<SubscriptionUsage | null>;
 }
 
 interface StartToken {
@@ -824,8 +827,6 @@ export function defaultOpener(currentPlatform: string): Opener {
           shellArgs = [
             "-NoProfile",
             "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
             "-Command",
             "& code $env:ANCILLA_OPEN_PATH",
           ];
@@ -842,8 +843,6 @@ export function defaultOpener(currentPlatform: string): Opener {
           shellArgs = [
             "-NoProfile",
             "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
             "-Command",
             isFile
               ? "Start-Process explorer.exe -ArgumentList ('/select,\"' + $env:ANCILLA_OPEN_PATH + '\"')"
@@ -1183,6 +1182,7 @@ export class AncillaServer {
       | "workspaceRoots"
       | "backupDir"
       | "localRuntime"
+      | "readCodexQuota"
     >
   > &
     Pick<
@@ -1265,13 +1265,19 @@ export class AncillaServer {
   private profileIsolator: ProfileIsolator | null = null;
   private providerProbeCache: { at: number; probes: Record<string, ProviderBinaryProbe> } | null = null;
   private readonly providerUsageByKey = new Map<string, SubscriptionUsage>();
+  private readonly codexQuotaProbeCache = new Map<string, { at: number; usage: SubscriptionUsage | null }>();
+  private readonly codexQuotaProbeInFlight = new Map<string, Promise<SubscriptionUsage | null>>();
   private readonly staleAfterLoginHosts = new WeakSet<ManagedHost>();
   private readonly hasCustomHostFactory: boolean;
+  private readonly hasCustomExec: boolean;
+  private readonly readCodexQuotaFn?: (accountId: string | null) => Promise<SubscriptionUsage | null>;
   private readonly museCliAuthCache = new Map<string, { at: number; ok: boolean }>();
   private voiceExtraFlagsUnsupported = false;
 
   constructor(serverOpts: ServerOptions = {}) {
     this.hasCustomHostFactory = serverOpts.hostFactory !== undefined;
+    this.hasCustomExec = serverOpts.exec !== undefined;
+    this.readCodexQuotaFn = serverOpts.readCodexQuota;
     this.providerHostFactory = serverOpts.providerHostFactory;
     this.masterKey = serverOpts.masterKey ?? null;
 
@@ -2376,6 +2382,30 @@ export class AncillaServer {
             return `http://${host}:${port}`;
           },
           localServerAuthToken: () => this.options.token ?? null,
+          recordDirectUsage: (entry) => {
+            const promptTokens = Math.max(0, Math.round(entry.usage.inputTokens));
+            const outputTokens = Math.max(0, Math.round(entry.usage.outputTokens));
+            const cachedTokens = Math.max(0, Math.min(promptTokens, Math.round(entry.usage.cachedInputTokens)));
+            if (promptTokens === 0 && outputTokens === 0) return;
+            const encodedAccount = entry.accountId ? encodeURIComponent(entry.accountId) : "";
+            this.store.recordUsage({
+              key: `orch-direct:${encodedAccount}:${randomUUID()}`,
+              sessionId: thread.sessionId,
+              turnId: null,
+              modelId: entry.modelId,
+              providerId: entry.providerId,
+              promptTokens,
+              outputTokens,
+              inputTokens: Math.max(0, promptTokens - cachedTokens),
+              cachedTokens,
+              cacheReadTokens: cachedTokens,
+              cacheWriteTokens: 0,
+              reasoningTokens: 0,
+              durationMs: entry.durationMs,
+              at: new Date().toISOString(),
+              atSource: "live",
+            });
+          },
           log: (message) => this.log(message),
         }),
       broadcast: (run) => this.emit("ancilla", { type: "orchestrator-run", sessionId: run.sessionId, run }),
@@ -7202,7 +7232,8 @@ export class AncillaServer {
     }
 
     if (path === "/api/plan-usage" && method === "GET") {
-      const planUsageData = await this.readPlanUsage();
+      const forceRefresh = url.searchParams.get("refresh") === "1";
+      const planUsageData = await this.readPlanUsage(forceRefresh);
       this.json(res, 200, planUsageData);
       return (true);
     }
@@ -9750,6 +9781,7 @@ export class AncillaServer {
     sessionId: string,
     params: Record<string, unknown>,
     replayed?: { at: string; source: "replay" | "estimate" },
+    hostProviderId?: ProviderId,
   ): void {
     const rawUsageRec = asRecord(params["usage"]) ?? {};
     const recordedPromptTokens = num(params["promptTokens"]) ?? num(rawUsageRec["inputTokens"]) ?? 0;
@@ -9764,7 +9796,7 @@ export class AncillaServer {
       sessionId,
       turnId: str(params["turnId"]),
       modelId: str(params["modelId"]),
-      providerId: sessionRecord?.providerId ?? "muse",
+      providerId: sessionRecord?.providerId ?? hostProviderId ?? "muse",
       promptTokens: recordedPromptTokens,
       outputTokens: recordedOutputTokens,
       inputTokens: num(rawUsageRec["inputTokens"]) ?? 0,
@@ -9815,22 +9847,128 @@ export class AncillaServer {
     }
   }
 
+  private isLocalApiAccount(account: ProviderAccountRecord | null | undefined): boolean {
+    if (!account || account.providerId !== "api") return false;
+    if (account.id === "api-mesh-local") return true;
+    if (!account.apiBaseUrl) return false;
+    if (isLocalOrTailscaleUrl(account.apiBaseUrl)) return true;
+    try {
+      const parsed = new URL(account.apiBaseUrl.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return (
+        host.endsWith(".local") ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Tri-state local classification for a usage row:
+   * - `true`: confirmed local / Tailnet / LAN self-hosted call ($0 API cost).
+   * - `false`: confirmed non-local cloud API account (prevents UI model-ID regexes from overriding to local).
+   * - `undefined`: non-API provider or unlinked orphan row with no local match.
+   */
+  private classifyUsageRowLocal(
+    providerId: ProviderId,
+    accountId: string | null,
+    modelId: string,
+    accountsById: Map<string, ProviderAccountRecord>,
+    localModelNames: Set<string>,
+  ): boolean | undefined {
+    if (providerId !== "api") return undefined;
+    if (accountId) {
+      const account = accountsById.get(accountId);
+      if (account) return this.isLocalApiAccount(account);
+      if (accountId === "api-mesh-local") return true;
+    }
+    if (this.localRuntime?.resolveCatalogModel(modelId)) return true;
+    const lower = modelId.trim().toLowerCase();
+    if (localModelNames.has(lower)) return true;
+    if (
+      /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])/i.test(
+        lower,
+      ) ||
+      /^(?:unsloth|mlx-community|lmstudio-community|bartowski|atomicchat)\//i.test(lower)
+    ) {
+      return true;
+    }
+    if (
+      /(?:^|[-_./:])qwen3(?:$|[-_./:])/i.test(lower) &&
+      !/^(?:(?:alibaba|qwen|dashscope)\/)?qwen3(?:\.\d+)?-(?:max|plus|turbo|flash|coder-plus|coder-flash)(?:$|[-_./:])/i.test(
+        lower,
+      )
+    ) {
+      return true;
+    }
+    return undefined;
+  }
+
   private usageReport(days: number, tz: string | null = null): Record<string, unknown> {
     const reportWindow = usageWindow(days, tz);
     const dayOf = dayBucketer(reportWindow.tz);
     const rows = this.store.listUsage(reportWindow.since);
+    const accountsById = new Map<string, ProviderAccountRecord>();
+    const localModelNames = new Set<string>();
+    for (const acc of this.store.listProviderAccounts()) {
+      accountsById.set(acc.id, acc);
+      if (this.isLocalApiAccount(acc)) {
+        if (acc.defaultModelId) localModelNames.add(acc.defaultModelId.trim().toLowerCase());
+        for (const m of acc.customModels) {
+          if (m.trim()) localModelNames.add(m.trim().toLowerCase());
+        }
+      }
+    }
+    for (const m of this.meshCache.knownModelIds()) {
+      if (m.trim()) localModelNames.add(m.trim().toLowerCase());
+    }
+    if (this.fleetCache?.value.machines) {
+      for (const machine of this.fleetCache.value.machines) {
+        for (const srv of machine.modelServers) {
+          for (const m of srv.models) {
+            if (m.trim()) localModelNames.add(m.trim().toLowerCase());
+          }
+        }
+      }
+    }
     const bucketsMap = new Map<string, Record<string, unknown>>();
     const threadsMap = new Map<string, Record<string, unknown>>();
     for (const usageRow of rows) {
       const day = dayOf(usageRow.at);
       const usageModelId = usageRow.modelId ?? "unknown";
       const usageProviderId = usageRow.providerId ?? "muse";
+      let effectiveAccountId = usageRow.accountId;
+      if (usageRow.key.startsWith("orch-direct:")) {
+        const rest = usageRow.key.slice("orch-direct:".length);
+        const sep = rest.indexOf(":");
+        if (sep >= 0) {
+          const rawAcc = rest.slice(0, sep);
+          try {
+            effectiveAccountId = rawAcc ? decodeURIComponent(rawAcc) : null;
+          } catch {
+            effectiveAccountId = rawAcc || null;
+          }
+        }
+      }
+      const localState = this.classifyUsageRowLocal(
+        usageProviderId,
+        effectiveAccountId,
+        usageModelId,
+        accountsById,
+        localModelNames,
+      );
+      const isLocal = localState === true;
       const computedCachedTokens = Math.min(usageRow.promptTokens, usageRow.cacheReadTokens || usageRow.cachedTokens);
-      const bucketKey = `${day}|${usageProviderId}|${usageModelId}`;
+      const bucketKey = `${day}|${usageProviderId}|${usageModelId}|${isLocal ? "1" : "0"}`;
       const bucket = bucketsMap.get(bucketKey) ?? {
         day,
         providerId: usageProviderId,
         modelId: usageModelId,
+        ...(localState !== undefined ? { local: localState } : {}),
         calls: 0,
         promptTokens: 0,
         outputTokens: 0,
@@ -9840,6 +9978,9 @@ export class AncillaServer {
         reasoningTokens: 0,
         durationMs: 0,
       };
+      if (localState === false) {
+        bucket["local"] = false;
+      }
       bucket["calls"] = (bucket["calls"] as number) + 1;
       bucket["promptTokens"] = (bucket["promptTokens"] as number) + usageRow.promptTokens;
       bucket["outputTokens"] = (bucket["outputTokens"] as number) + usageRow.outputTokens;
@@ -9878,8 +10019,16 @@ export class AncillaServer {
         modelIdList.push(usageModelId);
       }
       const perModelList = thread["models"] as Record<string, unknown>[];
-      const modelShare = perModelList.find((entry) => entry["modelId"] === usageModelId);
+      const modelShare = perModelList.find(
+        (entry) =>
+          entry["modelId"] === usageModelId &&
+          (entry["providerId"] ?? thread["providerId"]) === usageProviderId &&
+          Boolean(entry["local"]) === isLocal,
+      );
       if (modelShare) {
+        if (localState === false) {
+          modelShare["local"] = false;
+        }
         modelShare["calls"] = (modelShare["calls"] as number) + 1;
         modelShare["promptTokens"] = (modelShare["promptTokens"] as number) + usageRow.promptTokens;
         modelShare["outputTokens"] = (modelShare["outputTokens"] as number) + usageRow.outputTokens;
@@ -9887,6 +10036,8 @@ export class AncillaServer {
       } else {
         perModelList.push({
           modelId: usageModelId,
+          providerId: usageProviderId,
+          ...(localState !== undefined ? { local: localState } : {}),
           calls: 1,
           promptTokens: usageRow.promptTokens,
           outputTokens: usageRow.outputTokens,
@@ -12390,7 +12541,7 @@ export class AncillaServer {
       if (!museBinaryPath) {
         throw new HttpError(
           503,
-          "Muse for Windows is not installed. Install it from PowerShell: irm https://dev.meta.ai/install.ps1 | iex",
+          "Muse for Windows is not installed. Install it using the official instructions at https://dev.meta.ai/.",
         );
       }
       const releaseInfoString = this.releaseInfoFor(museBinaryPath);
@@ -12459,16 +12610,19 @@ export class AncillaServer {
         if (hostEntry.providerId !== "muse") {
           if (parsedUsage) {
             const providerCompositeKey = `${hostEntry.providerId}::${hostEntry.accountId ?? "default"}`;
-            this.providerUsageByKey.set(providerCompositeKey, parsedUsage);
-            if (hostEntry.quotaCacheScope) {
-              this.store.setSubscriptionUsage(hostEntry.quotaCacheScope, parsedUsage);
+            const prev = this.providerUsageByKey.get(providerCompositeKey);
+            if (!prev || parsedUsage.observedAtMs >= prev.observedAtMs) {
+              this.providerUsageByKey.set(providerCompositeKey, parsedUsage);
+              if (hostEntry.quotaCacheScope) {
+                this.store.setSubscriptionUsage(hostEntry.quotaCacheScope, parsedUsage);
+              }
+              this.emit("ancilla", {
+                type: "provider-usage",
+                providerId: hostEntry.providerId,
+                accountId: hostEntry.accountId,
+                usage: parsedUsage,
+              });
             }
-            this.emit("ancilla", {
-              type: "provider-usage",
-              providerId: hostEntry.providerId,
-              accountId: hostEntry.accountId,
-              usage: parsedUsage,
-            });
           }
           return;
         }
@@ -12763,7 +12917,12 @@ export class AncillaServer {
       }
 
       case "session/tokenUsage": {
-        this.recordUsage(sessionIdentifier, payload);
+        this.recordUsage(
+          sessionIdentifier,
+          payload,
+          undefined,
+          hostIdentifier ? this.hosts.get(hostIdentifier)?.providerId : undefined,
+        );
         break;
       }
 
@@ -13173,7 +13332,7 @@ export class AncillaServer {
   }
 
   /** Reads Meta's subscription snapshot plus host observations; never launches a session or model call. */
-  private async readPlanUsage(): Promise<{
+  private async readPlanUsage(forceRefresh = false): Promise<{
     usage: SubscriptionUsage | null; byAccount: Record<string, SubscriptionUsage>; accountId: string | null;
     saved: boolean; savedAccountIds: string[]; status: "ready" | "no-host" | "unobserved" | "unavailable";
     accounts: PlanAccountUsage[];
@@ -13243,16 +13402,49 @@ export class AncillaServer {
         try {
           const usage = await this.readHostQuota(managed);
           if (usage && this.hosts.get(managed.key) === managed) {
-            this.providerUsageByKey.set(`${managed.providerId}::${managed.accountId ?? "default"}`, usage);
-            if (managed.quotaCacheScope) {
-              this.store.setSubscriptionUsage(managed.quotaCacheScope, usage);
+            const pKey = `${managed.providerId}::${managed.accountId ?? "default"}`;
+            const prev = this.providerUsageByKey.get(pKey);
+            if (!prev || usage.observedAtMs >= prev.observedAtMs) {
+              this.providerUsageByKey.set(pKey, usage);
+              if (managed.quotaCacheScope) {
+                this.store.setSubscriptionUsage(managed.quotaCacheScope, usage);
+              }
             }
           }
         } catch {
           /* ignore unsupported or timed-out non-Muse quota checks */
         }
       });
-    await Promise.all([...hostReads, ...directReads, ...otherHostReads]);
+    const activeCodexAccounts = new Set<string | null>(
+      [...this.hosts.values()].filter((h) => h.providerId === "codex").map((h) => h.accountId),
+    );
+    const codexTargets = new Set<string | null>(
+      this.store.listProviderAccounts("codex").map((acc) => acc.id),
+    );
+    const canProbeDefaultCodex =
+      Boolean(this.readCodexQuotaFn) ||
+      (!this.hasCustomHostFactory && !this.providerHostFactory && !this.hasCustomExec);
+    if (canProbeDefaultCodex) {
+      codexTargets.add(null);
+    }
+    const codexDirectReads = [...codexTargets]
+      .filter((accId) => !activeCodexAccounts.has(accId))
+      .map(async (accId) => {
+        try {
+          const usage = await this.probeCodexQuotaOnce(accId, forceRefresh);
+          if (usage && !this.closed) {
+            const pKey = `codex::${accId ?? "default"}`;
+            const prev = this.providerUsageByKey.get(pKey);
+            if (!prev || usage.observedAtMs >= prev.observedAtMs) {
+              this.providerUsageByKey.set(pKey, usage);
+              this.store.setSubscriptionUsage(`provider-quota:codex:${accId ?? "default"}`, usage);
+            }
+          }
+        } catch {
+          /* ignore transient Codex quota probe failure */
+        }
+      });
+    await Promise.all([...hostReads, ...directReads, ...otherHostReads, ...codexDirectReads]);
     const accounts: PlanAccountUsage[] = [null, ...profiles.map((profile: ProfileRecord) => profile.id)]
       .filter((id) => id === null || !this.removedQuotaAccounts.has(id))
       .map((accountId) => {
@@ -13714,7 +13906,10 @@ export class AncillaServer {
             loginArgs: descriptor.loginArgs,
             installDocsUrl: descriptor.installDocsUrl,
             usageDashboardUrl: descriptor.usageDashboardUrl,
-            capabilities: descriptor.capabilities,
+            capabilities: {
+              ...descriptor.capabilities,
+              quotaSupport: mapQuotaSupportForUi(descriptor.capabilities.quotaSupport),
+            },
             binary: probe,
             ambientKeyOverrides: ambient,
             defaultAuth: {
@@ -13781,7 +13976,10 @@ export class AncillaServer {
           loginArgs: descriptor.loginArgs,
           installDocsUrl: descriptor.installDocsUrl,
           usageDashboardUrl: descriptor.usageDashboardUrl,
-          capabilities: descriptor.capabilities,
+          capabilities: {
+            ...descriptor.capabilities,
+            quotaSupport: mapQuotaSupportForUi(descriptor.capabilities.quotaSupport),
+          },
           binary: probe,
           ambientKeyOverrides: ambient,
           defaultAuth,
@@ -14715,10 +14913,125 @@ export class AncillaServer {
     }
   }
 
+  private async probeCodexQuotaOnce(accountId: string | null, forceRefresh = false): Promise<SubscriptionUsage | null> {
+    if (this.closed) return null;
+    const cacheKey = accountId ?? "default";
+    const now = Date.now();
+    const cached = this.codexQuotaProbeCache.get(cacheKey);
+    if (!forceRefresh && cached && now - cached.at < 30_000) {
+      return cached.usage;
+    }
+    const existing = this.codexQuotaProbeInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const run = (async (): Promise<SubscriptionUsage | null> => {
+      if (this.readCodexQuotaFn) {
+        const usage = await this.readCodexQuotaFn(accountId).catch(() => null);
+        this.codexQuotaProbeCache.set(cacheKey, { at: Date.now(), usage });
+        return usage;
+      }
+      if (this.hasCustomHostFactory || this.providerHostFactory || this.hasCustomExec) {
+        return null;
+      }
+      const account = accountId ? this.store.getProviderAccount(accountId) : null;
+      const probes = await this.probeProvidersCached(false).catch(() => ({} as Record<string, ProviderBinaryProbe>));
+      const probe = probes["codex"];
+      if (!probe?.available && !account?.binaryPath) {
+        this.codexQuotaProbeCache.set(cacheKey, { at: Date.now(), usage: null });
+        return null;
+      }
+      const runtime =
+        (account?.runtimeOverride as MuseRuntime | null) ??
+        (probe && probe.runtime !== "builtin"
+          ? probe.runtime
+          : this.options.platform === "win32"
+            ? "native"
+            : "posix");
+      const plan = planProviderServe({
+        providerId: "codex",
+        platform: this.options.platform,
+        runtime,
+        distro: probe?.distro ?? this.wslDistro(),
+        binaryPath: account?.binaryPath ?? probe?.binaryPath ?? null,
+        customArgs: account && account.customArgs.length > 0 ? account.customArgs : null,
+        cwd: this.options.dataDir,
+      });
+      const env = this.profilesFor().buildCliEnv({
+        providerId: "codex",
+        accountId,
+        account,
+        viaWsl: plan.viaWsl,
+      });
+      const cleanEnv = Object.fromEntries(
+        Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      );
+      const peer = new StdioJsonRpcPeer(
+        {
+          command: plan.command,
+          args: plan.args,
+          cwd: this.options.dataDir,
+          env: cleanEnv,
+        },
+        { startTimeoutMs: 3_500 },
+      );
+      try {
+        peer.spawn();
+        await peer.request(
+          "initialize",
+          {
+            clientInfo: { name: "ancilla", title: "Ancilla", version: ANCILLA_VERSION },
+            capabilities: { experimentalApi: true },
+          },
+          3_000,
+        );
+        peer.notify("initialized", {});
+        const raw = await peer.request("account/rateLimits/read", {}, 3_000);
+        const parsed = parseCodexRateLimits(raw);
+        this.codexQuotaProbeCache.set(cacheKey, { at: Date.now(), usage: parsed });
+        return parsed;
+      } catch {
+        this.codexQuotaProbeCache.set(cacheKey, { at: Date.now(), usage: null });
+        return null;
+      } finally {
+        await peer.close().catch(() => undefined);
+      }
+    })().finally(() => {
+      this.codexQuotaProbeInFlight.delete(cacheKey);
+    });
+
+    this.codexQuotaProbeInFlight.set(cacheKey, run);
+    return run;
+  }
+
   private providerQuotasView(): Record<string, unknown>[] {
+    // Hydrate any persisted non-Muse provider quota snapshots from SQLite (survives server restarts).
+    for (const saved of this.store.listSubscriptionUsage("provider-quota:")) {
+      const rest = saved.scope.slice("provider-quota:".length);
+      const sepIdx = rest.indexOf(":");
+      if (sepIdx <= 0) continue;
+      const providerId = this.normalizeProviderId(rest.slice(0, sepIdx));
+      if (providerId === "muse") continue;
+      const accRaw = rest.slice(sepIdx + 1) || "default";
+      const pKey = `${providerId}::${accRaw}`;
+      const existing = this.providerUsageByKey.get(pKey);
+      if (!existing || saved.usage.observedAtMs > existing.observedAtMs) {
+        this.providerUsageByKey.set(pKey, saved.usage);
+      }
+    }
+
     const out: Record<string, unknown>[] = [];
     const seen = new Set<string>();
-    const addEntry = (providerId: ProviderId, accountId: string | null, accountName: string | null) => {
+    const accountsById = new Map<string, ProviderAccountRecord>();
+    for (const acc of this.store.listProviderAccounts()) {
+      accountsById.set(acc.id, acc);
+    }
+
+    const addEntry = (
+      providerId: ProviderId,
+      accountId: string | null,
+      accountName: string | null,
+      account?: ProviderAccountRecord | null,
+    ) => {
       if (providerId === "muse") return;
       const pKey = `${providerId}::${accountId ?? "default"}`;
       if (seen.has(pKey)) return;
@@ -14729,25 +15042,30 @@ export class AncillaServer {
       if (usage && !this.providerUsageByKey.has(pKey)) {
         this.providerUsageByKey.set(pKey, usage);
       }
+      const resolvedAccount = account ?? (accountId ? accountsById.get(accountId) ?? null : null);
+      const local =
+        providerId === "api" &&
+        (this.isLocalApiAccount(resolvedAccount) || accountId === "api-mesh-local");
       out.push({
         providerId,
         displayName: descriptor.displayName,
         accountId,
-        accountName,
-        quotaSupport: descriptor.capabilities.quotaSupport,
+        accountName: accountName ?? resolvedAccount?.name ?? null,
+        quotaSupport: mapQuotaSupportForUi(descriptor.capabilities.quotaSupport),
         usageDashboardUrl: descriptor.usageDashboardUrl,
+        ...(local ? { local: true } : {}),
         usage: usage ?? null,
       });
     };
 
     for (const host of this.hosts.values()) {
       if (host.providerId !== "muse") {
-        const acc = host.accountId ? this.store.getProviderAccount(host.accountId) : null;
-        addEntry(host.providerId, host.accountId, acc?.name ?? null);
+        const acc = host.accountId ? accountsById.get(host.accountId) ?? null : null;
+        addEntry(host.providerId, host.accountId, acc?.name ?? null, acc);
       }
     }
-    for (const acc of this.store.listProviderAccounts()) {
-      addEntry(acc.providerId, acc.id, acc.name);
+    for (const acc of accountsById.values()) {
+      addEntry(acc.providerId, acc.id, acc.name, acc);
     }
     for (const [pKey] of this.providerUsageByKey) {
       const idx = pKey.indexOf("::");
@@ -14755,11 +15073,33 @@ export class AncillaServer {
         const providerId = this.normalizeProviderId(pKey.slice(0, idx));
         const rawAcc = pKey.slice(idx + 2);
         const accountId = rawAcc === "default" ? null : rawAcc;
-        const acc = accountId ? this.store.getProviderAccount(accountId) : null;
-        addEntry(providerId, accountId, acc?.name ?? null);
+        const acc = accountId ? accountsById.get(accountId) ?? null : null;
+        addEntry(providerId, accountId, acc?.name ?? null, acc);
       }
     }
+    for (const used of this.store.listUsedProviderAccounts()) {
+      if (used.providerId === "api" && !used.accountId) continue;
+      const acc = used.accountId ? accountsById.get(used.accountId) ?? null : null;
+      addEntry(used.providerId, used.accountId, acc?.name ?? null, acc);
+    }
     return out;
+  }
+}
+
+function mapQuotaSupportForUi(
+  raw: ProviderCapabilities["quotaSupport"],
+): "windows" | "tier-only" | "ledger-only" | "none" {
+  switch (raw) {
+    case "cli-direct":
+    case "runtime-push":
+      return "windows";
+    case "tier-only":
+      return "tier-only";
+    case "api-ledger":
+      return "ledger-only";
+    case "none":
+    default:
+      return "none";
   }
 }
 

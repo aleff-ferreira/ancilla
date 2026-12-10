@@ -6,6 +6,9 @@ export interface FakeClaudeOptions {
   models?: Record<string, unknown>[];
   tokenSource?: string;
   version?: string;
+  initModel?: string | null;
+  resultUsage?: Record<string, unknown>;
+  resultModelUsage?: Record<string, Record<string, unknown>>;
 }
 
 export function createFakeClaudeSpawn(options: FakeClaudeOptions = {}): SpawnStdioFn {
@@ -59,7 +62,7 @@ export function createFakeClaudeSpawn(options: FakeClaudeOptions = {}): SpawnStd
           type: "system",
           subtype: "init",
           session_id: claudeSessionId,
-          model: "claude-sonnet-4-6",
+          ...(options.initModel === null ? {} : { model: options.initModel ?? "claude-sonnet-4-6" }),
         });
 
         if (options.requireApprovalOnPrompt && promptText.includes(options.requireApprovalOnPrompt)) {
@@ -151,12 +154,13 @@ export function createFakeClaudeSpawn(options: FakeClaudeOptions = {}): SpawnStd
           is_error: false,
           session_id: claudeSessionId,
           duration_ms: 95,
-          usage: {
+          usage: options.resultUsage ?? {
             input_tokens: 80,
             output_tokens: 32,
             cache_read_input_tokens: 16,
             cache_creation_input_tokens: 4,
           },
+          ...(options.resultModelUsage ? { modelUsage: options.resultModelUsage } : {}),
         });
       })();
     });

@@ -154,7 +154,7 @@ export function refreshNativeMuse(muse: NativeMuse, env: NodeJS.ProcessEnv = pro
 
     const subprocess = spawn(
       powershell,
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", muse.launcher],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", muse.launcher],
       {
         detached: true,
         stdio: "ignore",

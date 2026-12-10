@@ -6,11 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  AncillaStore,
   CanonicalSessionRuntime,
   capabilitiesForProvider,
   type ProviderId,
 } from "@ancilla/daemon";
-import type { LoginChild } from "../src/server.js";
+import { DB_FILE, type LoginChild } from "../src/server.js";
 import { FakeConnection, get, send, start, waitFor } from "./harness.js";
 
 function startMockOpenAiServer(
@@ -675,6 +676,557 @@ describe("live model catalog discovery and immediate post-login refresh", () => 
       await srvRef?.close().catch(() => undefined);
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe("multi-provider quota normalization, restart persistence, refresh probe, and local model tagging", () => {
+  it("normalizes quotaSupport to windows/ledger-only, restores saved Codex quota across restarts, supports refresh=1 probe, and tags local API usage", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-quota-persist-"));
+    const nowMs = Date.now();
+    const resetMs = nowMs + 86_400_000 * 6;
+    let probePct = 44;
+
+    // Seed SQLite with a saved Codex single-window quota, a local API account, a cloud API account, and usage rows
+    {
+      const seedStore = new AncillaStore(join(dataDir, DB_FILE));
+      try {
+        seedStore.setSubscriptionUsage(
+          "provider-quota:codex:default",
+          {
+            tier: "prolite",
+            observedAtMs: nowMs - 120_000,
+            window: { usedPercent: 43, resetsAtMs: resetMs, windowDurationMins: 10080 },
+            weekly: { usedPercent: 43, resetsAtMs: resetMs, windowDurationMins: 10080 },
+          },
+          nowMs,
+        );
+        seedStore.upsertProviderAccount({
+          id: "api-mesh-local",
+          providerId: "api",
+          name: "calderon-workstation",
+          apiKind: "openai",
+          apiBaseUrl: "http://127.0.0.1:8080/v1",
+          defaultModelId: "qwen4",
+        });
+        seedStore.upsertProviderAccount({
+          id: "api-cloud-openai",
+          providerId: "api",
+          name: "OpenAI Cloud",
+          apiKind: "openai",
+          apiBaseUrl: "https://api.openai.com/v1",
+          defaultModelId: "gpt-4o",
+        });
+
+        const proj = seedStore.upsertProject("/work/demo");
+        seedStore.recordSession({
+          id: "sess-local",
+          projectId: proj.id,
+          title: "Local Qwen",
+          providerId: "api",
+          accountId: "api-mesh-local",
+          modelId: "qwen4",
+        });
+        seedStore.recordSession({
+          id: "sess-cloud",
+          projectId: proj.id,
+          title: "Cloud OpenAI",
+          providerId: "api",
+          accountId: "api-cloud-openai",
+          modelId: "gpt-4o",
+        });
+        seedStore.recordSession({
+          id: "sess-codex",
+          projectId: proj.id,
+          title: "Codex work",
+          providerId: "codex",
+          modelId: "gpt-6.2-sol",
+        });
+
+        const at = new Date(nowMs - 60_000).toISOString();
+        seedStore.recordUsage({
+          key: "u-local-1",
+          sessionId: "sess-local",
+          turnId: "t1",
+          modelId: "qwen4",
+          providerId: "api",
+          promptTokens: 2000,
+          outputTokens: 400,
+          inputTokens: 2000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 1200,
+          at,
+          atSource: "live",
+        });
+        // Orphan session row for a deleted local GGUF thread
+        seedStore.recordUsage({
+          key: "u-orphan-gguf",
+          sessionId: "deleted-session-id",
+          turnId: "t1",
+          modelId: "unsloth/Qwen4-35B-A3B-GGUF",
+          providerId: "api",
+          promptTokens: 5000,
+          outputTokens: 600,
+          inputTokens: 5000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 2000,
+          at,
+          atSource: "live",
+        });
+        seedStore.recordUsage({
+          key: "u-cloud-1",
+          sessionId: "sess-cloud",
+          turnId: "t1",
+          modelId: "gpt-4o",
+          providerId: "api",
+          promptTokens: 1000,
+          outputTokens: 200,
+          inputTokens: 1000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 500,
+          at,
+          atSource: "live",
+        });
+        seedStore.recordUsage({
+          key: "u-codex-1",
+          sessionId: "sess-codex",
+          turnId: "t1",
+          modelId: "gpt-6.2-sol",
+          providerId: "codex",
+          promptTokens: 9000,
+          outputTokens: 900,
+          inputTokens: 9000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 1800,
+          at,
+          atSource: "live",
+        });
+      } finally {
+        seedStore.close();
+      }
+    }
+
+    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    try {
+      const { base, server } = await start(new FakeConnection(), {
+        dataDir,
+        readCodexQuota: async () => ({
+          tier: "prolite",
+          observedAtMs: Date.now(),
+          window: { usedPercent: probePct, resetsAtMs: resetMs, windowDurationMins: 10080 },
+          weekly: { usedPercent: probePct, resetsAtMs: resetMs, windowDurationMins: 10080 },
+        }),
+      });
+      srvRef = server;
+
+      // 1. /api/providers normalizes quotaSupport to UI contract ("windows" / "ledger-only")
+      const providersRes = await get(base, "/api/providers");
+      const codexDesc = (providersRes.providers as { id: string; capabilities: { quotaSupport: string } }[]).find(
+        (p) => p.id === "codex",
+      );
+      const apiDesc = (providersRes.providers as { id: string; capabilities: { quotaSupport: string } }[]).find(
+        (p) => p.id === "api",
+      );
+      assert.equal(codexDesc?.capabilities.quotaSupport, "windows");
+      assert.equal(apiDesc?.capabilities.quotaSupport, "ledger-only");
+
+      // 2. /api/plan-usage restores Codex without any active host, runs live probe (44%), and marks local API endpoint
+      const planUsage = await get(base, "/api/plan-usage");
+      const quotas = planUsage.providerQuotas as Array<{
+        providerId: string;
+        accountId: string | null;
+        quotaSupport: string;
+        local?: boolean;
+        usage: { tier: string; window: { usedPercent: number; windowDurationMins: number | null } } | null;
+      }>;
+      const codex = quotas.find((q) => q.providerId === "codex" && q.accountId === null);
+      assert.ok(codex, "Codex quota must appear after restart even with zero active hosts");
+      assert.equal(codex.quotaSupport, "windows");
+      assert.equal(codex.usage?.tier, "prolite");
+      assert.equal(codex.usage?.window.usedPercent, 44);
+      assert.equal(codex.usage?.window.windowDurationMins, 10080);
+
+      const localApi = quotas.find((q) => q.providerId === "api" && q.accountId === "api-mesh-local");
+      const cloudApi = quotas.find((q) => q.providerId === "api" && q.accountId === "api-cloud-openai");
+      assert.equal(localApi?.quotaSupport, "ledger-only");
+      assert.equal(localApi?.local, true);
+      assert.equal(cloudApi?.quotaSupport, "ledger-only");
+      assert.equal(cloudApi?.local, undefined);
+
+      // 3. ?refresh=1 bypasses the 30s Codex probe cache and picks up the new percentage
+      probePct = 49;
+      const cachedRes = await get(base, "/api/plan-usage");
+      const cachedCodex = (cachedRes.providerQuotas as typeof quotas).find((q) => q.providerId === "codex");
+      assert.equal(cachedCodex?.usage?.window.usedPercent, 44, "cached within 30s without refresh=1");
+
+      const refreshedRes = await get(base, "/api/plan-usage?refresh=1");
+      const refreshedCodex = (refreshedRes.providerQuotas as typeof quotas).find((q) => q.providerId === "codex");
+      assert.equal(refreshedCodex?.usage?.window.usedPercent, 49, "refresh=1 forces live Codex probe");
+
+      // 4. /api/usage tags local API and orphan GGUF buckets as local: true, explicit cloud API as local: false, and Codex as undefined
+      const usageRes = await get(base, "/api/usage?days=7");
+      const buckets = usageRes.buckets as Array<{ modelId: string; providerId: string; local?: boolean }>;
+      assert.equal(buckets.find((b) => b.modelId === "qwen4")?.local, true);
+      assert.equal(buckets.find((b) => b.modelId === "unsloth/Qwen4-35B-A3B-GGUF")?.local, true);
+      assert.equal(buckets.find((b) => b.modelId === "gpt-4o")?.local, false);
+      assert.equal(buckets.find((b) => b.modelId === "gpt-6.2-sol")?.local, undefined);
+    } finally {
+      await srvRef?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("classifies orch-direct usage by its own accountId (not parent session) and validates signed windows-private-wifi.ps1", async () => {
+    const { createHash } = await import("node:crypto");
+    const { readFileSync } = await import("node:fs");
+    const { stripAuthenticodeSignatureBlock } = await import("../src/companion/privateWifi.js");
+
+    // 1. Authenticode signature block on windows-private-wifi.ps1 preserves exact SHA-256 digest while rejecting tampering
+    const rawWifi = readFileSync(join(process.cwd(), "sidecars/windows-private-wifi.ps1"), "utf8");
+    const unsignedHash = createHash("sha256").update(stripAuthenticodeSignatureBlock(rawWifi)).digest("hex");
+    const signedWifi =
+      "\uFEFF" +
+      rawWifi.replace(/\n/g, "\r\n") +
+      "\r\n# SIG # Begin signature block\r\n# MIIF/AYJKoZIhvcNAQcCoIIF7TCCBekCAQExDzANBglghkgBZQMEAgEFADB5Bgor\r\n# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG\r\n# SIG # End signature block\r\n";
+    assert.equal(
+      createHash("sha256").update(stripAuthenticodeSignatureBlock(signedWifi)).digest("hex"),
+      unsignedHash,
+      "signed script must preserve SHA-256 of script body",
+    );
+    const tamperedAfterSig = `${signedWifi}Write-Output 'injected'\r\n`;
+    assert.notEqual(
+      createHash("sha256").update(stripAuthenticodeSignatureBlock(tamperedAfterSig)).digest("hex"),
+      unsignedHash,
+      "trailing code after signature block must fail digest check",
+    );
+
+    // 2. orch-direct calls classify local vs cloud by their own accountId even when triggered from opposite-type thread
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-orch-acct-"));
+    const nowMs = Date.now();
+    const at = new Date(nowMs - 30_000).toISOString();
+    {
+      const seedStore = new AncillaStore(join(dataDir, DB_FILE));
+      try {
+        seedStore.upsertProviderAccount({
+          id: "api-mesh-local",
+          providerId: "api",
+          name: "Local GPU",
+          apiKind: "openai",
+          apiBaseUrl: "http://127.0.0.1:8080/v1",
+          defaultModelId: "qwen4",
+        });
+        seedStore.upsertProviderAccount({
+          id: "api-cloud-openai",
+          providerId: "api",
+          name: "OpenAI Cloud",
+          apiKind: "openai",
+          apiBaseUrl: "https://api.openai.com/v1",
+          defaultModelId: "gpt-4o",
+        });
+        const proj = seedStore.upsertProject("/work/cross");
+        seedStore.recordSession({
+          id: "sess-local-parent",
+          projectId: proj.id,
+          title: "Local parent",
+          providerId: "api",
+          accountId: "api-mesh-local",
+          modelId: "qwen4",
+        });
+        seedStore.recordSession({
+          id: "sess-cloud-parent",
+          projectId: proj.id,
+          title: "Cloud parent",
+          providerId: "api",
+          accountId: "api-cloud-openai",
+          modelId: "gpt-4o",
+        });
+        // Local parent calls cloud OpenAI via orchestrator direct call
+        seedStore.recordUsage({
+          key: "orch-direct:api-cloud-openai:call-1",
+          sessionId: "sess-local-parent",
+          turnId: null,
+          modelId: "gpt-4o",
+          providerId: "api",
+          promptTokens: 2000,
+          outputTokens: 300,
+          inputTokens: 2000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 400,
+          at,
+          atSource: "live",
+        });
+        // Cloud parent calls local custom model via orchestrator direct call
+        seedStore.recordUsage({
+          key: "orch-direct:api-mesh-local:call-2",
+          sessionId: "sess-cloud-parent",
+          turnId: null,
+          modelId: "my-custom-local-ckpt",
+          providerId: "api",
+          promptTokens: 3000,
+          outputTokens: 500,
+          inputTokens: 3000,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 600,
+          at,
+          atSource: "live",
+        });
+      } finally {
+        seedStore.close();
+      }
+    }
+
+    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    try {
+      const { base, server } = await start(new FakeConnection(), { dataDir });
+      srvRef = server;
+      const usageRes = await get(base, "/api/usage?days=7");
+      const buckets = usageRes.buckets as Array<{ modelId: string; providerId: string; local?: boolean }>;
+      assert.equal(
+        buckets.find((b) => b.modelId === "gpt-4o")?.local,
+        false,
+        "cloud orchestrator call under a local thread must stay explicitly non-local",
+      );
+      assert.equal(
+        buckets.find((b) => b.modelId === "my-custom-local-ckpt")?.local,
+        true,
+        "local orchestrator call under a cloud thread must be tagged local",
+      );
+    } finally {
+      await srvRef?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("recognizes broader orphan local models and legacy DEFAULT 'muse' rows while keeping cloud API accounts non-local", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-local-broad-"));
+    const at = new Date(Date.now() - 30_000).toISOString();
+    {
+      const seedStore = new AncillaStore(join(dataDir, DB_FILE));
+      try {
+        seedStore.upsertProviderAccount({
+          id: "api-cloud-together",
+          providerId: "api",
+          name: "Together Cloud",
+          apiKind: "openai",
+          apiBaseUrl: "https://api.together.xyz/v1",
+          defaultModelId: "qwen3-coder-plus",
+        });
+        seedStore.upsertProviderAccount({
+          id: "api-lan-ollama",
+          providerId: "api",
+          name: "LAN GPU Box",
+          apiKind: "openai",
+          apiBaseUrl: "http://192.168.1.50:11434/v1",
+          defaultModelId: "custom-lan-model",
+        });
+        const proj = seedStore.upsertProject("/work/broad");
+        seedStore.recordSession({
+          id: "sess-together",
+          projectId: proj.id,
+          title: "Together cloud",
+          providerId: "api",
+          accountId: "api-cloud-together",
+          modelId: "qwen3:8b",
+        });
+        seedStore.recordSession({
+          id: "sess-lan",
+          projectId: proj.id,
+          title: "LAN Ollama",
+          providerId: "api",
+          accountId: "api-lan-ollama",
+          modelId: "custom-lan-model",
+        });
+
+        const orphanLocals = [
+          "qwen3",
+          "qwen3:8b",
+          "flux-1-dev",
+          "kandinsky-imagesr",
+          "unsloth/Llama-3.3-70B-Instruct",
+          "mlx-community/Qwen2.5-Coder-32B-4bit",
+          "lmstudio-community/Meta-Llama-3.1-8B",
+          "bartowski/Mistral-Small-24B",
+          "org/custom-awq",
+          "org/custom-gptq",
+        ];
+        for (const [idx, modelId] of orphanLocals.entries()) {
+          seedStore.recordUsage({
+            key: `orphan-local-${idx}`,
+            sessionId: `deleted-local-${idx}`,
+            turnId: "t1",
+            modelId,
+            providerId: "api",
+            promptTokens: 500 + idx,
+            outputTokens: 50,
+            inputTokens: 500 + idx,
+            cachedTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            reasoningTokens: 0,
+            durationMs: 200,
+            at,
+            atSource: "live",
+          });
+        }
+        // Paid cloud qwen3 model on orphan api row stays non-local
+        seedStore.recordUsage({
+          key: "orphan-cloud-qwen3",
+          sessionId: "deleted-cloud-qwen3",
+          turnId: "t1",
+          modelId: "qwen3-coder-plus",
+          providerId: "api",
+          promptTokens: 600,
+          outputTokens: 80,
+          inputTokens: 600,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 250,
+          at,
+          atSource: "live",
+        });
+        // Explicit cloud API account stays strictly non-local even for a local-looking model name
+        seedStore.recordUsage({
+          key: "explicit-cloud-local-name",
+          sessionId: "sess-together",
+          turnId: "t1",
+          modelId: "qwen3:8b",
+          providerId: "api",
+          promptTokens: 700,
+          outputTokens: 90,
+          inputTokens: 700,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 300,
+          at,
+          atSource: "live",
+        });
+        // Private LAN API account (192.168.x.x) is recognized as local even for custom model names
+        seedStore.recordUsage({
+          key: "lan-ollama-custom",
+          sessionId: "sess-lan",
+          turnId: "t1",
+          modelId: "custom-lan-model",
+          providerId: "api",
+          promptTokens: 750,
+          outputTokens: 95,
+          inputTokens: 750,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 310,
+          at,
+          atSource: "live",
+        });
+        // Legacy DEFAULT 'muse' orphan rows infer true provider & local status
+        seedStore.recordUsage({
+          key: "legacy-muse-qwen4",
+          sessionId: "deleted-legacy-qwen4",
+          turnId: "t1",
+          modelId: "qwen4",
+          providerId: "muse",
+          promptTokens: 900,
+          outputTokens: 100,
+          inputTokens: 900,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 350,
+          at,
+          atSource: "live",
+        });
+        seedStore.recordUsage({
+          key: "legacy-muse-codex",
+          sessionId: "deleted-legacy-codex",
+          turnId: "t1",
+          modelId: "gpt-6.2-sol",
+          providerId: "muse",
+          promptTokens: 950,
+          outputTokens: 110,
+          inputTokens: 950,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 360,
+          at,
+          atSource: "live",
+        });
+      } finally {
+        seedStore.close();
+      }
+    }
+
+    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    try {
+      const { base, server } = await start(new FakeConnection(), { dataDir });
+      srvRef = server;
+      const usageRes = await get(base, "/api/usage?days=7");
+      const buckets = usageRes.buckets as Array<{ modelId: string; providerId: string; local?: boolean }>;
+
+      for (const expectedLocal of [
+        "qwen3",
+        "flux-1-dev",
+        "kandinsky-imagesr",
+        "unsloth/Llama-3.3-70B-Instruct",
+        "mlx-community/Qwen2.5-Coder-32B-4bit",
+        "lmstudio-community/Meta-Llama-3.1-8B",
+        "bartowski/Mistral-Small-24B",
+        "org/custom-awq",
+        "org/custom-gptq",
+      ]) {
+        assert.equal(
+          buckets.find((b) => b.modelId === expectedLocal)?.local,
+          true,
+          `orphan ${expectedLocal} should be classified as local`,
+        );
+      }
+
+      // qwen3:8b has BOTH a local orphan bucket AND an explicit cloud account bucket (local: false so UI never overrides)
+      assert.ok(buckets.some((b) => b.modelId === "qwen3:8b" && b.local === true));
+      assert.ok(
+        buckets.some((b) => b.modelId === "qwen3:8b" && b.local === false),
+        "explicit cloud API account must emit local: false so UI model-ID heuristics never flip it to local",
+      );
+      assert.equal(
+        buckets.find((b) => b.modelId === "custom-lan-model")?.local,
+        true,
+        "private LAN (192.168.x.x) API account should be classified as local",
+      );
+
+      assert.equal(buckets.find((b) => b.modelId === "qwen3-coder-plus")?.local, undefined);
+      const legacyQwen = buckets.find((b) => b.modelId === "qwen4");
+      assert.equal(legacyQwen?.providerId, "api");
+      assert.equal(legacyQwen?.local, true);
+      const legacyCodex = buckets.find((b) => b.modelId === "gpt-6.2-sol");
+      assert.equal(legacyCodex?.providerId, "codex");
+      assert.equal(legacyCodex?.local, undefined);
+    } finally {
+      await srvRef?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

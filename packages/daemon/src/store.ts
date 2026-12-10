@@ -378,6 +378,37 @@ const MIGRATIONS: { table: string; column: string; ddl: string }[] = [
   { table: "projects", column: "custom_name", ddl: "ALTER TABLE projects ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0" },
 ];
 
+const LEGACY_LOCAL_MODEL_RE =
+  /(?:^|[-_./:])(gguf|ggml|exl2|mlx|ollama|awq|gptq|qwen4|cellgemma|medgemma|flux-1-dev|kandinsky-imagesr)(?:$|[-_./:])|^(?:unsloth|mlx-community|lmstudio-community|bartowski|atomicchat)\//i;
+const LEGACY_CLOUD_QWEN3_RE =
+  /^(?:(?:alibaba|qwen|dashscope)\/)?qwen3(?:\.\d+)?-(?:max|plus|turbo|flash|coder-plus|coder-flash)(?:$|[-_./:])/i;
+const LEGACY_LOCAL_QWEN3_RE = /(?:^|[-_./:])qwen3(?:$|[-_./:])/i;
+
+/**
+ * Infers the true provider for legacy SQLite usage rows migrated with `DEFAULT 'muse'`
+ * (including orphaned rows whose session was deleted) when `model_id` clearly belongs
+ * to a local model or a third-party provider.
+ */
+export function inferLegacyProviderFromModel(modelId: string | null | undefined): ProviderId | null {
+  const trimmed = (modelId ?? "").trim().toLowerCase();
+  if (!trimmed || trimmed === "unknown") return null;
+  if (trimmed.startsWith("muse-")) return "muse";
+  if (LEGACY_LOCAL_MODEL_RE.test(trimmed)) return "api";
+  if (LEGACY_LOCAL_QWEN3_RE.test(trimmed) && !LEGACY_CLOUD_QWEN3_RE.test(trimmed)) return "api";
+  if (/^(?:openai\/)?(?:gpt-|o[134](?:-|$)|codex)/.test(trimmed)) return "codex";
+  if (/^(?:anthropic\/)?claude-/.test(trimmed)) return "claude";
+  if (/^(?:google\/)?(?:gemini-|gemma-)/.test(trimmed)) return "gemini";
+  if (/^(?:moonshot(?:ai)?\/)?kimi-/.test(trimmed)) return "kimi";
+  if (LEGACY_CLOUD_QWEN3_RE.test(trimmed)) return "qwen";
+  if (
+    /^(?:deepseek\/|mistralai\/|x-ai\/|xai\/|meta-llama\/|openrouter\/)/.test(trimmed) ||
+    /^(?:deepseek-|mistral-|codestral|devstral|mixtral-|grok-)/.test(trimmed)
+  ) {
+    return "api";
+  }
+  return null;
+}
+
 type Row = Record<string, string | number | null>;
 
 export interface AttachmentRecord {
@@ -650,6 +681,36 @@ export class AncillaStore {
     const row = this.db.prepare("SELECT usage FROM subscription_usage WHERE scope = ?").get(scope) as Row | undefined;
     if (!row) return null;
     try { return parseSubscriptionUsage(JSON.parse(String(row["usage"]))); } catch { return null; }
+  }
+
+  listSubscriptionUsage(prefix?: string): Array<{ scope: string; observedAtMs: number; usage: SubscriptionUsage }> {
+    const rows = (
+      prefix && prefix.length > 0
+        ? this.db
+            .prepare(
+              `SELECT scope, observed_at_ms, usage FROM subscription_usage
+               WHERE scope LIKE ? ESCAPE '\\'
+               ORDER BY observed_at_ms DESC`,
+            )
+            .all(`${prefix.replace(/[\\%_]/g, "\\$&")}%`)
+        : this.db
+            .prepare(`SELECT scope, observed_at_ms, usage FROM subscription_usage ORDER BY observed_at_ms DESC`)
+            .all()
+    ) as Row[];
+    const out: Array<{ scope: string; observedAtMs: number; usage: SubscriptionUsage }> = [];
+    for (const row of rows) {
+      const scope = String(row["scope"] ?? "");
+      if (!scope) continue;
+      try {
+        const usage = parseSubscriptionUsage(JSON.parse(String(row["usage"])));
+        if (usage) {
+          out.push({ scope, observedAtMs: Number(row["observed_at_ms"] ?? usage.observedAtMs), usage });
+        }
+      } catch {
+        /* ignore corrupt snapshot */
+      }
+    }
+    return out;
   }
 
   setSubscriptionUsage(scope: string, usage: SubscriptionUsage, now: number = Date.now()): void {
@@ -1364,10 +1425,17 @@ export class AncillaStore {
       : (this.db
           .prepare(
             `SELECT key FROM usage
-             WHERE session_id = ? AND turn_id IS ? AND prompt_tokens = ? AND output_tokens = ? AND duration_ms IS ?
+             WHERE session_id = ? AND turn_id IS ? AND model_id IS ? AND prompt_tokens = ? AND output_tokens = ? AND duration_ms IS ?
              LIMIT 1`,
           )
-          .get(call.sessionId, call.turnId ?? null, call.promptTokens, call.outputTokens, call.durationMs ?? null) as Row | undefined);
+          .get(
+            call.sessionId,
+            call.turnId ?? null,
+            call.modelId ?? null,
+            call.promptTokens,
+            call.outputTokens,
+            call.durationMs ?? null,
+          ) as Row | undefined);
     const existing = stored ?? twin;
     if (existing) {
       if (call.atSource === "replay") {
@@ -1432,7 +1500,7 @@ export class AncillaStore {
          WHERE u.session_id = ?
            AND NOT EXISTS (
              SELECT 1 FROM usage v
-             WHERE v.session_id = u.session_id AND v.turn_id IS u.turn_id AND v.prompt_tokens = u.prompt_tokens
+             WHERE v.session_id = u.session_id AND v.turn_id IS u.turn_id AND v.model_id IS u.model_id AND v.prompt_tokens = u.prompt_tokens
                AND v.output_tokens = u.output_tokens AND v.duration_ms IS u.duration_ms AND v.rowid < u.rowid)`,
       )
       .get(sessionId) as Row;
@@ -1469,27 +1537,58 @@ export class AncillaStore {
          ${since ? "WHERE u.at >= ?" : ""}
          ORDER BY u.at`;
     const rows = this.db.prepare(sql).all(...(since ? [since] : [])) as Row[];
+    return rows.map((r) => {
+      const rowProvider = typeof r["provider_id"] === "string" && r["provider_id"] ? normalizeProviderId(r["provider_id"]) : null;
+      const sessionProvider =
+        typeof r["session_provider_id"] === "string" && r["session_provider_id"]
+          ? normalizeProviderId(r["session_provider_id"])
+          : null;
+      const modelId = r["model_id"] === null ? null : String(r["model_id"]);
+      const inferredProvider = inferLegacyProviderFromModel(modelId);
+      const effectiveProvider: ProviderId =
+        rowProvider && rowProvider !== "muse"
+          ? rowProvider
+          : sessionProvider && sessionProvider !== "muse"
+            ? sessionProvider
+            : (inferredProvider ?? sessionProvider ?? rowProvider ?? "muse");
+      return {
+        key: String(r["key"]),
+        sessionId: String(r["session_id"]),
+        turnId: r["turn_id"] === null ? null : String(r["turn_id"]),
+        modelId,
+        providerId: effectiveProvider,
+        promptTokens: Number(r["prompt_tokens"] ?? 0),
+        outputTokens: Number(r["output_tokens"] ?? 0),
+        inputTokens: Number(r["input_tokens"] ?? 0),
+        cachedTokens: Number(r["cached_tokens"] ?? 0),
+        cacheReadTokens: Number(r["cache_read_tokens"] ?? 0),
+        cacheWriteTokens: Number(r["cache_write_tokens"] ?? 0),
+        reasoningTokens: Number(r["reasoning_tokens"] ?? 0),
+        durationMs: r["duration_ms"] === null ? null : Number(r["duration_ms"]),
+        at: String(r["at"]),
+        atSource: r["at_source"] === "live" || r["at_source"] === "replay" ? r["at_source"] : null,
+        sessionTitle: r["session_title"] === null || r["session_title"] === undefined ? null : String(r["session_title"]),
+        projectCwd: r["project_cwd"] === null || r["project_cwd"] === undefined ? null : String(r["project_cwd"]),
+        origin: r["session_origin"] === null || r["session_origin"] === undefined ? null : String(r["session_origin"]),
+        archived: Number(r["session_archived"] ?? 0) === 1,
+        accountId: r["session_account_id"] === null || r["session_account_id"] === undefined ? null : String(r["session_account_id"]),
+      };
+    });
+  }
+
+  listUsedProviderAccounts(): Array<{ providerId: ProviderId; accountId: string | null }> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT provider_id, account_id FROM sessions
+         WHERE provider_id IS NOT NULL AND provider_id != 'muse'
+         UNION
+         SELECT DISTINCT provider_id, NULL AS account_id FROM usage
+         WHERE provider_id IS NOT NULL AND provider_id != 'muse' AND provider_id != 'api'`,
+      )
+      .all() as Row[];
     return rows.map((r) => ({
-      key: String(r["key"]),
-      sessionId: String(r["session_id"]),
-      turnId: r["turn_id"] === null ? null : String(r["turn_id"]),
-      modelId: r["model_id"] === null ? null : String(r["model_id"]),
-      providerId: normalizeProviderId(r["session_provider_id"] ?? r["provider_id"]),
-      promptTokens: Number(r["prompt_tokens"] ?? 0),
-      outputTokens: Number(r["output_tokens"] ?? 0),
-      inputTokens: Number(r["input_tokens"] ?? 0),
-      cachedTokens: Number(r["cached_tokens"] ?? 0),
-      cacheReadTokens: Number(r["cache_read_tokens"] ?? 0),
-      cacheWriteTokens: Number(r["cache_write_tokens"] ?? 0),
-      reasoningTokens: Number(r["reasoning_tokens"] ?? 0),
-      durationMs: r["duration_ms"] === null ? null : Number(r["duration_ms"]),
-      at: String(r["at"]),
-      atSource: r["at_source"] === "live" || r["at_source"] === "replay" ? r["at_source"] : null,
-      sessionTitle: r["session_title"] === null || r["session_title"] === undefined ? null : String(r["session_title"]),
-      projectCwd: r["project_cwd"] === null || r["project_cwd"] === undefined ? null : String(r["project_cwd"]),
-      origin: r["session_origin"] === null || r["session_origin"] === undefined ? null : String(r["session_origin"]),
-      archived: Number(r["session_archived"] ?? 0) === 1,
-      accountId: r["session_account_id"] === null || r["session_account_id"] === undefined ? null : String(r["session_account_id"]),
+      providerId: normalizeProviderId(r["provider_id"]),
+      accountId: r["account_id"] === null || r["account_id"] === undefined ? null : String(r["account_id"]),
     }));
   }
 

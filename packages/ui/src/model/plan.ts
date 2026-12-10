@@ -3,7 +3,7 @@
  * Computes window exhaustion thresholds and formats countdown resets.
  */
 
-import type { PlanAccountUsage, PlanUsage, PlanUsageReport, PlanWindow } from "../types.js";
+import type { PlanAccountUsage, PlanUsage, PlanUsageReport, PlanWindow, ProviderId, ProviderQuotaSupport, ProviderQuotaView } from "../types.js";
 import { humanize, formatDuration } from "./format.js";
 import type { ThreadFold } from "./fold.js";
 import type { AppState } from "./store.js";
@@ -25,9 +25,16 @@ export interface PlanRow {
   readonly resets: string;
 }
 
+export interface PlanExtraLimitView {
+  readonly id: string;
+  readonly name: string;
+  readonly rows: PlanRow[];
+}
+
 export interface PlanView {
   readonly tier: string | null;
   readonly rows: PlanRow[];
+  readonly extraLimits?: PlanExtraLimitView[];
   readonly observedAtMs: number;
   readonly stale: boolean;
   readonly age: string;
@@ -76,6 +83,166 @@ function computeWindowLabel(win: PlanWindow): string {
   return duration % 60 === 0
     ? `${duration / 60}-hour window`
     : `${duration}-minute window`;
+}
+
+/** Human-readable label for a provider quota window duration (e.g. 10080 -> Weekly limit, 300 -> 5-hour window). */
+export function formatProviderWindowLabel(durationMins: number | null | undefined, fallback: string): string {
+  if (!durationMins || !Number.isFinite(durationMins) || durationMins <= 0) {
+    return fallback;
+  }
+  if (durationMins === 10_080) {
+    return "Weekly limit";
+  }
+  if (durationMins % 1_440 === 0) {
+    const days = durationMins / 1_440;
+    return days === 1 ? "24-hour window" : `${days}-day limit`;
+  }
+  if (durationMins % 60 === 0) {
+    return `${durationMins / 60}-hour window`;
+  }
+  return `${durationMins}-minute window`;
+}
+
+/** Normalizes both current UI and legacy daemon quotaSupport strings cleanly. */
+export function normalizeQuotaSupport(raw: string | null | undefined): ProviderQuotaSupport {
+  switch (raw) {
+    case "windows":
+    case "cli-direct":
+    case "runtime-push":
+      return "windows";
+    case "tier-only":
+      return "tier-only";
+    case "ledger-only":
+    case "api-ledger":
+      return "ledger-only";
+    default:
+      return "none";
+  }
+}
+
+function buildProviderLimitRows(
+  window: PlanWindow,
+  weekly: PlanWindow,
+  now: number,
+  isFresh: boolean,
+): PlanRow[] | null {
+  const MAX_EPOCH = 8_640_000_000_000_000;
+  const valid = [window, weekly].every(
+    (w) =>
+      w &&
+      Number.isFinite(w.usedPercent) &&
+      w.usedPercent >= 0 &&
+      Number.isFinite(w.resetsAtMs) &&
+      Math.abs(w.resetsAtMs) <= MAX_EPOCH,
+  );
+  if (!valid) return null;
+
+  const sameMetrics =
+    window.usedPercent === weekly.usedPercent &&
+    window.resetsAtMs === weekly.resetsAtMs;
+  const singleWindow =
+    sameMetrics &&
+    (window.windowDurationMins === weekly.windowDurationMins ||
+      (window.windowDurationMins !== null &&
+        window.windowDurationMins >= 1_440 &&
+        weekly.windowDurationMins === null) ||
+      (weekly.windowDurationMins !== null &&
+        weekly.windowDurationMins >= 1_440 &&
+        window.windowDurationMins === null));
+
+  if (singleWindow) {
+    const dur = window.windowDurationMins ?? weekly.windowDurationMins;
+    const key: PlanRow["key"] = dur !== null && dur >= 1_440 ? "weekly" : "window";
+    const label = formatProviderWindowLabel(dur, key === "weekly" ? "Weekly limit" : "Current window");
+    return [buildPlanRow(key, label, window, now, isFresh)];
+  }
+  const firstLabel = formatProviderWindowLabel(window.windowDurationMins, "5-hour window");
+  const secondLabel = formatProviderWindowLabel(weekly.windowDurationMins, "Weekly limit");
+  return [
+    buildPlanRow("window", firstLabel, window, now, isFresh),
+    buildPlanRow("weekly", secondLabel, weekly, now, isFresh),
+  ];
+}
+
+/**
+ * Builds accurately labelled quota rows for a non-Muse provider (e.g. OpenAI Codex),
+ * deduplicating single-window plans (such as `prolite` 7-day-only limits) so they render
+ * as one accurate row instead of a bogus "5-hour window" + duplicate "Weekly limit",
+ * and preserving any additional per-model limit buckets (`extraLimits`).
+ */
+export function providerQuotaView(usage: PlanUsage | null, now: number): PlanView | null {
+  const MAX_EPOCH = 8_640_000_000_000_000;
+  if (!usage || !Number.isFinite(usage.observedAtMs) || Math.abs(usage.observedAtMs) > MAX_EPOCH) {
+    return null;
+  }
+
+  const isOldObservation = now - usage.observedAtMs > STALENESS_LIMIT_MS;
+  const isFresh = !isOldObservation;
+  const rows = buildProviderLimitRows(usage.window, usage.weekly, now, isFresh);
+  if (!rows) {
+    return null;
+  }
+
+  const parsedTier = /^[a-z][a-z0-9_ -]{0,31}$/i.test(usage.tier) ? humanize(usage.tier) : null;
+  const extraLimits: PlanExtraLimitView[] = [];
+  for (const extra of usage.extraLimits ?? []) {
+    const extraRows = buildProviderLimitRows(extra.window, extra.weekly, now, isFresh);
+    if (extraRows) {
+      extraLimits.push({ id: extra.id, name: extra.name, rows: extraRows });
+    }
+  }
+
+  const isStale =
+    isOldObservation ||
+    rows.some((r) => r.expired) ||
+    extraLimits.some((extra) => extra.rows.some((r) => r.expired));
+  return {
+    tier: parsedTier,
+    rows,
+    ...(extraLimits.length > 0 ? { extraLimits } : {}),
+    observedAtMs: usage.observedAtMs,
+    stale: isStale,
+    age: planAge(usage.observedAtMs, now),
+    refreshable: true,
+  };
+}
+
+/** Whether any Meta/Muse account has an active subscription reading, confirmed plan name, or live status. */
+export function hasActiveMuseSubscription(state: AppState): boolean {
+  const choices = planAccountChoices(state);
+  return choices.some((choice) => {
+    const acc = planAccount(state, choice.id);
+    if (acc.status === "no-subscription" || acc.status === "login-required") {
+      return false;
+    }
+    return acc.usage !== null || acc.status === "ready" || Boolean(acc.planName);
+  });
+}
+
+/**
+ * Surfaces non-Muse AI subscription quotas (e.g. OpenAI Codex, Claude Code, local mesh servers)
+ * ahead of the Meta/Muse card on the Usage page when Muse is not signed in or has no subscription.
+ */
+export function shouldPrioritizeProviderQuotas(state: AppState): boolean {
+  const quotas = state.providerQuotas ?? [];
+  if (quotas.length === 0) return false;
+  return !hasActiveMuseSubscription(state);
+}
+
+/** Orders non-Muse quota cards so live numeric quota meters appear first, then CLIs, then local/API endpoints. */
+export function sortProviderQuotas(quotas: readonly ProviderQuotaView[]): ProviderQuotaView[] {
+  const rank = (q: ProviderQuotaView): number => {
+    const support = normalizeQuotaSupport(q.quotaSupport);
+    if (support === "windows" && q.usage) return 0;
+    if (support === "windows") return 1;
+    if (support === "tier-only") return 2;
+    if (q.local) return 3;
+    return 4;
+  };
+  return quotas
+    .map((q, idx) => ({ q, idx, r: rank(q) }))
+    .sort((a, b) => a.r - b.r || a.idx - b.idx)
+    .map((x) => x.q);
 }
 
 export function formatReset(ms: number): string {
@@ -268,8 +435,14 @@ export function startPlanSync(
   const handleSyncAttempt = () => {
     const currentTick = clock.now();
     const currentState = controller.store.get();
+    const hasQuotaProvider =
+      Boolean(currentState.env?.museFound) ||
+      (currentState.providerQuotas?.length ?? 0) > 0 ||
+      (currentState.providers?.some(
+        (p) => p.id !== "muse" && p.binary?.available && normalizeQuotaSupport(p.capabilities?.quotaSupport) === "windows",
+      ) ?? false);
     const canSync = currentState.boot === "ready" &&
-      Boolean(currentState.env?.museFound) &&
+      hasQuotaProvider &&
       planSyncDue(page.visibilityState, recordedSyncTime, currentTick, planReadFailed(currentState));
 
     if (!canSync) {
@@ -313,13 +486,104 @@ export function startPlanPolling(
 
 export function contextualPlanAccountId(state: AppState): string | null {
   if (state.route.kind === "thread") {
-    return state.sessions[state.route.sessionId]?.accountId ?? null;
+    const session = state.sessions[state.route.sessionId];
+    return !session?.providerId || session.providerId === "muse" ? (session?.accountId ?? null) : null;
   }
   if (state.route.kind === "usage" || state.route.kind === "settings") {
     return state.planUsageSelectedAccountId;
   }
   const selection = draftProvider(state, state.route.kind === "new" ? state.route.cwd : null);
   return selection.providerId === "muse" ? selection.accountId : null;
+}
+
+export function contextualProviderSelection(state: AppState): { providerId: ProviderId; accountId: string | null } {
+  if (state.route.kind === "thread") {
+    const session = state.sessions[state.route.sessionId];
+    return {
+      providerId: session?.providerId ?? "muse",
+      accountId: session?.accountId ?? null,
+    };
+  }
+  if (state.route.kind === "usage" || state.route.kind === "settings") {
+    return { providerId: "muse", accountId: state.planUsageSelectedAccountId };
+  }
+  return draftProvider(state, state.route.kind === "new" ? state.route.cwd : null);
+}
+
+/**
+ * Tri-state local endpoint classification for a thread session:
+ * - `true`: confirmed local / Tailnet / LAN self-hosted endpoint ($0 API cost).
+ * - `false`: confirmed cloud provider or non-local cloud API account (never overridden by local model-ID regexes).
+ * - `undefined`: unlinked `api` session or legacy `muse` session where `isLocalModel()` should inspect `modelId`.
+ */
+export function sessionLocalFlag(
+  state: Pick<AppState, "sessions" | "providerQuotas" | "providerAccounts">,
+  sessionId: string,
+): boolean | undefined {
+  const session = state.sessions[sessionId];
+  if (!session) return undefined;
+  const providerId = session.providerId ?? "muse";
+  if (providerId === "muse") return undefined;
+  if (providerId !== "api") return false;
+  const accountId = session.accountId ?? null;
+  if (accountId === "api-mesh-local") return true;
+  if (accountId) {
+    const quota = state.providerQuotas.find((q) => q.providerId === "api" && q.accountId === accountId);
+    if (quota?.local) return true;
+    const acc = state.providerAccounts.find((a) => a.id === accountId);
+    if (acc?.apiBaseUrl) {
+      try {
+        const parsed = new URL(acc.apiBaseUrl.trim());
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+          if (
+            host === "localhost" ||
+            host === "127.0.0.1" ||
+            host === "::1" ||
+            host.endsWith(".ts.net") ||
+            host.endsWith(".local") ||
+            /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+            /^10\./.test(host) ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+            /^192\.168\./.test(host)
+          ) {
+            return true;
+          }
+          return false;
+        }
+      } catch {
+        /* ignore malformed URL */
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Identifies whether a thread session runs against a local or Tailnet self-hosted API endpoint ($0 API spend). */
+export function isLocalSession(state: Pick<AppState, "sessions" | "providerQuotas" | "providerAccounts">, sessionId: string): boolean {
+  return sessionLocalFlag(state, sessionId) === true;
+}
+
+export function mergeProviderQuotas(
+  current: readonly ProviderQuotaView[],
+  reported: readonly ProviderQuotaView[] | undefined,
+): ProviderQuotaView[] {
+  if (!reported) return [...current];
+  const byKey = new Map<string, ProviderQuotaView>();
+  for (const item of current) {
+    byKey.set(`${item.providerId}::${item.accountId ?? "default"}`, item);
+  }
+  return reported.map((incoming) => {
+    const key = `${incoming.providerId}::${incoming.accountId ?? "default"}`;
+    const existing = byKey.get(key);
+    if (
+      existing?.usage &&
+      (!incoming.usage || existing.usage.observedAtMs > incoming.usage.observedAtMs)
+    ) {
+      return { ...incoming, usage: existing.usage };
+    }
+    return incoming;
+  });
 }
 
 export function legacyPlanAccounts(

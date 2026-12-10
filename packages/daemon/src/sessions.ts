@@ -775,11 +775,19 @@ export interface UsageWindow {
   windowDurationMins: number | null;
 }
 
+export interface SubscriptionExtraLimit {
+  id: string;
+  name: string;
+  window: UsageWindow;
+  weekly: UsageWindow;
+}
+
 export interface SubscriptionUsage {
   tier: string;
   observedAtMs: number;
   window: UsageWindow;
   weekly: UsageWindow;
+  extraLimits?: SubscriptionExtraLimit[];
 }
 
 function parseUsageWindow(source: unknown): UsageWindow | null {
@@ -829,11 +837,26 @@ export function parseSubscriptionUsage(rawPayload: unknown): SubscriptionUsage |
 
   const accountTier = typeof payloadRecord["tier"] === "string" ? payloadRecord["tier"] : "unknown";
 
+  const rawExtra = Array.isArray(payloadRecord["extraLimits"]) ? payloadRecord["extraLimits"] : [];
+  const parsedExtras: SubscriptionExtraLimit[] = [];
+  for (const item of rawExtra) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const id = typeof rec["id"] === "string" && rec["id"].trim() ? rec["id"].trim() : null;
+    const name = typeof rec["name"] === "string" && rec["name"].trim() ? rec["name"].trim() : id;
+    const w = parseUsageWindow(rec["window"]);
+    const wk = parseUsageWindow(rec["weekly"]);
+    if (id && name && w && wk) {
+      parsedExtras.push({ id, name, window: w, weekly: wk });
+    }
+  }
+
   const subscriptionResult: SubscriptionUsage = {
     tier: accountTier,
     observedAtMs: observedEpoch,
     window: standardWindow,
     weekly: rollingWeeklyWindow,
+    ...(parsedExtras.length > 0 ? { extraLimits: parsedExtras } : {}),
   };
   return subscriptionResult;
 }

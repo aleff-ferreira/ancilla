@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useNow } from "../../app/context.js";
 import { formatTokens } from "../../model/format.js";
-import { NO_PRICE_REASON, formatCost } from "../../model/pricing.js";
+import { formatCost, isLocalModel, noPriceReasonFor } from "../../model/pricing.js";
 import { aboutText, durationText, reportCoverage, runLive, type RunVM } from "../../model/crew.js";
 import { cn } from "../ui/primitives.js";
 import { RollingDigits } from "../ui/sourced.js";
@@ -71,10 +71,19 @@ export function costCell(run: RunVM): Cell {
   }
 
   if (run.priceModel) {
+    if (isLocalModel(run.priceModel)) {
+      return {
+        key: "cost",
+        label: "Est. cost",
+        value: formatCost(0),
+        sub: "local model · $0 API",
+        title: `${run.priceModel}: ${noPriceReasonFor(run.priceModel)}`,
+      };
+    }
     return {
       ...baseMissingCell,
       sub: `no list price for ${run.priceModel}`,
-      title: `${run.priceModel}: ${NO_PRICE_REASON}`,
+      title: `${run.priceModel}: ${noPriceReasonFor(run.priceModel)}`,
     };
   }
 

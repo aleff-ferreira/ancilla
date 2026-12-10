@@ -54,6 +54,9 @@
       "nsis"
     ],
     "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.acs.microsoft.com",
+      "tsp": true,
       "nsis": {
         "headerImage": "./nsis/header.bmp",
         "sidebarImage": "./nsis/sidebar.bmp",

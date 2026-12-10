@@ -1,7 +1,7 @@
 import type { ContextUsage, ModelOption, MspItem, TokenUsage } from "../types.js";
 import { type CallUsage, HIDDEN_KINDS, type ThreadFold, type TurnInfo } from "./fold.js";
 import { diffStats, extractDiff, formatCompactTokens, formatTokensPerSecond, modelDisplayName } from "./format.js";
-import { costOf, priceOf } from "./pricing.js";
+import { costOf, inferModelVendor, isLocalModel, priceOf } from "./pricing.js";
 
 const APPROX_CHARS_PER_TOKEN = 4;
 
@@ -258,12 +258,20 @@ export function isUnrecordedModel(modelId: string | null | undefined): boolean {
 export interface PriceCause {
   readonly unpricedModel: boolean;
   readonly unknownModel: boolean;
+  readonly unpricedVendors?: readonly string[];
+}
+
+export interface UsagePricingContext {
+  readonly providerId?: string | null;
+  readonly local?: boolean;
 }
 
 export interface TurnCost extends PriceCause {
   readonly cost: number;
   readonly currency: string | null;
   readonly complete: boolean;
+  readonly localCalls?: number;
+  readonly localOnly?: boolean;
   readonly promptTokens: number;
   readonly cachedTokens: number;
   readonly outputTokens: number;
@@ -274,9 +282,15 @@ function extractCachedTokens(call: CallUsage): number {
   return Math.min(call.promptTokens, call.cacheReadTokens || call.cachedTokens);
 }
 
-export function turnCost(fold: ThreadFold, turnId: string, models: readonly ModelOption[]): TurnCost | null {
+export function turnCost(
+  fold: ThreadFold,
+  turnId: string,
+  models: readonly ModelOption[],
+  context?: UsagePricingContext,
+): TurnCost | null {
   let aggregatedCost = 0;
   let pricedCallCount = 0;
+  let localCallCount = 0;
   let matchingCalls = 0;
   let totalPrompt = 0;
   let totalCached = 0;
@@ -284,6 +298,7 @@ export function turnCost(fold: ThreadFold, turnId: string, models: readonly Mode
   let totalReasoning = 0;
   let unpricedModel = false;
   let unknownModel = false;
+  const unpricedVendors = new Set<string>();
   let resolvedCurrency: string | null = null;
 
   for (const call of Object.values(fold.meta.calls)) {
@@ -296,6 +311,10 @@ export function turnCost(fold: ThreadFold, turnId: string, models: readonly Mode
     totalCached += cachedTokens;
     totalOutput += call.outputTokens;
     totalReasoning += call.reasoningTokens;
+    if (isLocalModel(call.modelId, context?.providerId, context?.local)) {
+      localCallCount += 1;
+      continue;
+    }
     const modelRate = priceOf(call.modelId, models);
     if (modelRate) {
       aggregatedCost += costOf(modelRate, {
@@ -309,18 +328,26 @@ export function turnCost(fold: ThreadFold, turnId: string, models: readonly Mode
       unknownModel = true;
     } else {
       unpricedModel = true;
+      const vendor = inferModelVendor(call.modelId, context?.providerId);
+      if (vendor !== "generic" || context?.providerId) {
+        unpricedVendors.add(vendor);
+      }
     }
   }
 
   if (matchingCalls === 0) {
     return null;
   }
+  const accounted = pricedCallCount + localCallCount;
   return {
     cost: aggregatedCost,
     currency: resolvedCurrency,
-    complete: pricedCallCount === matchingCalls,
+    complete: accounted === matchingCalls,
+    localCalls: localCallCount,
+    localOnly: localCallCount === matchingCalls,
     unpricedModel,
     unknownModel,
+    ...(unpricedVendors.size > 0 ? { unpricedVendors: [...unpricedVendors] } : {}),
     promptTokens: totalPrompt,
     cachedTokens: totalCached,
     outputTokens: totalOutput,
@@ -333,6 +360,7 @@ export interface TurnsCost extends PriceCause {
   readonly currency: string | null;
   readonly complete: boolean;
   readonly partial: boolean;
+  readonly localOnly?: boolean;
 }
 
 export function loadedSince(fold: ThreadFold): number | null {
@@ -358,17 +386,20 @@ export function turnsCost(
   models: readonly ModelOption[],
   truncated = false,
   startedAt: number | null = null,
+  context?: UsagePricingContext,
 ): TurnsCost | null {
   let combinedCost = 0;
   let curr: string | null = null;
   let isComplete = true;
   let hasUnpriced = false;
   let hasUnknown = false;
+  const unpricedVendors = new Set<string>();
   let foundAny = false;
   let hasMissing = false;
+  let allLocal = true;
 
   for (const tId of turnIds) {
-    const c = turnCost(fold, tId, models);
+    const c = turnCost(fold, tId, models, context);
     if (!c) {
       hasMissing = true;
       continue;
@@ -379,6 +410,10 @@ export function turnsCost(
     isComplete = isComplete && c.complete;
     hasUnpriced = hasUnpriced || c.unpricedModel;
     hasUnknown = hasUnknown || c.unknownModel;
+    for (const v of c.unpricedVendors ?? []) {
+      unpricedVendors.add(v);
+    }
+    allLocal = allLocal && Boolean(c.localOnly);
   }
 
   if (!foundAny) {
@@ -394,16 +429,22 @@ export function turnsCost(
     complete: isComplete,
     unpricedModel: hasUnpriced,
     unknownModel: hasUnknown,
+    ...(unpricedVendors.size > 0 ? { unpricedVendors: [...unpricedVendors] } : {}),
     partial: truncated && (hasMissing || startedBeforeHistory),
+    localOnly: allLocal,
   };
 }
 
-export function turnCosts(fold: ThreadFold, models: readonly ModelOption[]): Record<string, TurnCost> {
+export function turnCosts(
+  fold: ThreadFold,
+  models: readonly ModelOption[],
+  context?: UsagePricingContext,
+): Record<string, TurnCost> {
   const result: Record<string, TurnCost> = {};
   const uniqueTurns = new Set(Object.values(fold.meta.calls).map((c) => c.turnId));
   for (const tId of uniqueTurns) {
     if (!tId) continue;
-    const computed = turnCost(fold, tId, models);
+    const computed = turnCost(fold, tId, models, context);
     if (computed) {
       result[tId] = computed;
     }
@@ -430,6 +471,7 @@ export interface ModelUsage {
   readonly promptTokens: number;
   readonly outputTokens: number;
   readonly cost: number | null;
+  readonly local?: boolean;
 }
 
 export interface ToolUsage {
@@ -471,6 +513,8 @@ export interface SessionUsage extends PriceCause {
   readonly cost: number | null;
   readonly currency: string | null;
   readonly costComplete: boolean;
+  readonly localCalls?: number;
+  readonly localOnly?: boolean;
   readonly partial: boolean;
   readonly subagentTokens: number;
   readonly excludesSubagents: boolean;
@@ -523,7 +567,12 @@ function extractWorkflowChildUsage(fold: ThreadFold, runItem: MspItem): TokenUsa
   return [...latestByChild.values()].map((e) => e.usage);
 }
 
-export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], truncated = false): SessionUsage {
+export function sessionUsage(
+  fold: ThreadFold,
+  models: readonly ModelOption[],
+  truncated = false,
+  context?: UsagePricingContext,
+): SessionUsage {
   const callList = Object.values(fold.meta.calls);
   const sumProperty = (getter: (call: CallUsage) => number) =>
     callList.reduce((acc, curr) => acc + getter(curr), 0);
@@ -536,18 +585,22 @@ export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], t
   const modelMap = new Map<string, ModelUsage>();
   let aggregatedSessionCost = 0;
   let pricedCalls = 0;
+  let localCalls = 0;
   let unpricedModel = false;
   let unknownModel = false;
+  const unpricedVendors = new Set<string>();
   let currencyCode: string | null = null;
 
   for (const call of callList) {
     const modelKey = call.modelId ?? "unknown";
+    const isLocal = isLocalModel(call.modelId, context?.providerId, context?.local);
     const record = modelMap.get(modelKey) ?? {
       modelId: modelKey,
       calls: 0,
       promptTokens: 0,
       outputTokens: 0,
       cost: null,
+      ...(isLocal ? { local: true } : {}),
     };
     const cachedTokens = extractCachedTokens(call);
     const nextCalls = record.calls + 1;
@@ -555,21 +608,30 @@ export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], t
     const nextOutput = record.outputTokens + call.outputTokens;
     let nextCost = record.cost;
 
-    const rate = priceOf(call.modelId, models);
-    if (rate) {
-      const stepCost = costOf(rate, {
-        promptTokens: call.promptTokens,
-        outputTokens: call.outputTokens,
-        cachedTokens,
-      });
-      nextCost = (record.cost ?? 0) + stepCost;
-      aggregatedSessionCost += stepCost;
-      pricedCalls += 1;
-      currencyCode = currencyCode ?? rate.currency;
-    } else if (isUnrecordedModel(call.modelId)) {
-      unknownModel = true;
+    if (isLocal) {
+      localCalls += 1;
+      nextCost = record.cost ?? 0;
     } else {
-      unpricedModel = true;
+      const rate = priceOf(call.modelId, models);
+      if (rate) {
+        const stepCost = costOf(rate, {
+          promptTokens: call.promptTokens,
+          outputTokens: call.outputTokens,
+          cachedTokens,
+        });
+        nextCost = (record.cost ?? 0) + stepCost;
+        aggregatedSessionCost += stepCost;
+        pricedCalls += 1;
+        currencyCode = currencyCode ?? rate.currency;
+      } else if (isUnrecordedModel(call.modelId)) {
+        unknownModel = true;
+      } else {
+        unpricedModel = true;
+        const vendor = inferModelVendor(call.modelId, context?.providerId);
+        if (vendor !== "generic" || context?.providerId) {
+          unpricedVendors.add(vendor);
+        }
+      }
     }
 
     modelMap.set(modelKey, {
@@ -578,6 +640,7 @@ export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], t
       promptTokens: nextPrompt,
       outputTokens: nextOutput,
       cost: nextCost,
+      ...(isLocal || record.local ? { local: true } : {}),
     });
   }
 
@@ -640,6 +703,12 @@ export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], t
     .filter((ms): ms is number => typeof ms === "number");
   const metaTotals = fold.meta.tokenTotals;
 
+  const localOnly = callList.length > 0 && localCalls === callList.length;
+  const accountedCalls = pricedCalls + localCalls;
+  // Pure local threads have an exact $0 API cost; mixed local + unpriced cloud threads with zero priced
+  // cloud calls stay `null` so surfaces render `—` rather than a bogus `≥ $0` floor.
+  const resolvedCost = pricedCalls > 0 ? aggregatedSessionCost : localOnly ? 0 : null;
+
   return {
     calls: callList.length,
     promptTokens: metaTotals?.promptTokens ?? totalLoadedPrompt,
@@ -656,11 +725,14 @@ export function sessionUsage(fold: ThreadFold, models: readonly ModelOption[], t
     cacheHit: totalLoadedPrompt > 0 ? cacheDistribution.cachedReadTokens / totalLoadedPrompt : null,
     modelMs: sumProperty((c) => c.durationMs ?? 0),
     models: [...modelMap.values()].sort((a, b) => (b.promptTokens + b.outputTokens) - (a.promptTokens + a.outputTokens)),
-    cost: pricedCalls > 0 ? aggregatedSessionCost : null,
+    cost: resolvedCost,
     currency: currencyCode,
-    costComplete: pricedCalls === callList.length,
+    costComplete: accountedCalls === callList.length,
+    localCalls,
+    localOnly,
     unpricedModel,
     unknownModel,
+    ...(unpricedVendors.size > 0 ? { unpricedVendors: [...unpricedVendors] } : {}),
     partial,
     subagentTokens,
     excludesSubagents,

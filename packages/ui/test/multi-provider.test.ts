@@ -7,7 +7,31 @@ import { About } from "../src/components/settings/About.js";
 import { ProvidersSettings } from "../src/components/settings/ProvidersSettings.js";
 import { ThreadRow } from "../src/components/sidebar/Sidebar.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
-import { ProviderQuotasSection } from "../src/components/usage/UsagePage.js";
+import { ProviderQuotasSection, UsagePage } from "../src/components/usage/UsagePage.js";
+import { PlanPill } from "../src/components/usage/PlanMeter.js";
+import { costCell } from "../src/components/crew/KpiStrip.js";
+import type { RunVM } from "../src/model/crew.js";
+import {
+  isLocalSession,
+  mergeProviderQuotas,
+  providerQuotaView,
+  sessionLocalFlag,
+  shouldPrioritizeProviderQuotas,
+  sortProviderQuotas,
+  startPlanSync,
+} from "../src/model/plan.js";
+import { sessionUsage, turnCost, turnsCost } from "../src/model/usage.js";
+import {
+  PROVIDER_NO_MODEL_REASON,
+  SUBAGENT_CAPTION,
+  costNotes,
+  goalCostTip,
+  goalCostValue,
+  subagentCaption,
+  turnCostTip,
+  unpricedWhy,
+} from "../src/model/usage-labels.js";
+import { emptyFold } from "../src/model/fold.js";
 import type { AncillaController } from "../src/model/controller.js";
 import { parseModelList } from "../src/client.js";
 import { slashMenuOver } from "../src/components/composer/Composer.js";
@@ -22,7 +46,15 @@ import {
   providerBadgeName,
 } from "../src/model/models.js";
 import { slashCommands } from "../src/model/slash.js";
-import { listedPrice, publishedModelIds } from "../src/model/pricing.js";
+import {
+  GENERIC_NO_PRICE_REASON,
+  inferModelVendor,
+  isLocalModel,
+  listedPrice,
+  noPriceReasonFor,
+  noPriceReasonForProviders,
+  publishedModelIds,
+} from "../src/model/pricing.js";
 import { threadStatus } from "../src/model/status.js";
 import { defaultPrefs, initialState, Store, type AppState } from "../src/model/store.js";
 import type { ProviderCapabilities, ProviderQuotaView, ProviderView, SessionSummary } from "../src/types.js";
@@ -449,5 +481,623 @@ describe("provider-aware model selector, IDs, efforts, and sign-in prompts", () 
     if (slash?.kind === "models") {
       assert.deepEqual(slash.items.map((i) => i.id), ["gpt-5.4"]);
     }
+  });
+
+  it("renders single-window Codex prolite quota as one Weekly limit bar with reset countdown, handles legacy cli-direct, and labels local API endpoints", () => {
+    const now = 1_796_284_217_000;
+    const resetsAtMs = now + 5 * 86_400_000 + 3 * 3_600_000;
+    const proliteSingle: ProviderQuotaView = {
+      providerId: "codex",
+      displayName: "OpenAI Codex",
+      accountId: null,
+      accountName: null,
+      // Intentionally test legacy daemon string defensively too
+      quotaSupport: "cli-direct" as ProviderQuotaView["quotaSupport"],
+      usageDashboardUrl: "https://chatgpt.com/codex/settings/usage",
+      usage: {
+        tier: "prolite",
+        observedAtMs: now - 60_000,
+        window: { usedPercent: 44, resetsAtMs, windowDurationMins: 10080 },
+        weekly: { usedPercent: 44, resetsAtMs, windowDurationMins: null },
+      },
+    };
+    const localEndpoint: ProviderQuotaView = {
+      providerId: "api",
+      displayName: "Direct API / Local",
+      accountId: "api-mesh-local",
+      accountName: "calderon-workstation",
+      quotaSupport: "ledger-only",
+      usageDashboardUrl: null,
+      local: true,
+      usage: null,
+    };
+
+    const view = providerQuotaView(proliteSingle.usage, now);
+    assert.ok(view);
+    assert.equal(view.rows.length, 1, "single-window 7-day plan must not duplicate into two bars");
+    assert.equal(view.rows[0]?.label, "Weekly limit");
+    assert.equal(view.rows[0]?.percent, 44);
+    assert.match(view.rows[0]?.resets ?? "", /^Resets in 5d 3h$/);
+
+    const html = renderInApp(createElement(ProviderQuotasSection), {
+      providerQuotas: [proliteSingle, localEndpoint],
+    });
+    const plain = text(html);
+    assert.match(plain, /Weekly limit/);
+    assert.match(plain, /44% used · 56% left/);
+    assert.doesNotMatch(plain, /5-hour window/, "must not show a bogus 5-hour window on a 7-day-only Codex plan");
+    assert.match(plain, /Local · \$0/);
+    assert.match(plain, /Local \/ Tailnet model server \(\$0 API cost\)/);
+  });
+
+  it("shows Codex quota in PlanPill on Codex threads, hides Muse quota on local API threads, merges fresher provider-usage, and syncs without Muse", () => {
+    const now = Date.now();
+    const resetsAtMs = now + 86_400_000 * 4;
+    const baseSession: SessionSummary = {
+      sessionId: "s-codex",
+      cwd: "/work/app",
+      title: "Codex thread",
+      titleSource: "auto",
+      turnCount: 1,
+      modelId: "gpt-6.2-sol",
+      providerId: "codex",
+      origin: "ancilla",
+      archived: false,
+      createdAt: "2026-10-01T00:00:00.000Z",
+      activityAt: "2026-10-01T00:00:00.000Z",
+      settled: false,
+      settledAt: null,
+      unsettledAt: null,
+      sandboxDisabled: false,
+      accountId: null,
+      live: null,
+    };
+    const localSession: SessionSummary = {
+      ...baseSession,
+      sessionId: "s-local",
+      providerId: "api",
+      accountId: "api-mesh-local",
+      modelId: "qwen4",
+    };
+    const museAccount = {
+      accountId: null,
+      usage: {
+        tier: "pro",
+        observedAtMs: now - 10_000,
+        window: { usedPercent: 2, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+        weekly: { usedPercent: 3, resetsAtMs, windowDurationMins: null },
+      },
+      planName: "Muse Pro",
+      source: "meta" as const,
+      status: "ready" as const,
+      checkedAtMs: now - 10_000,
+    };
+    const codexQuota: ProviderQuotaView = {
+      providerId: "codex",
+      displayName: "OpenAI Codex",
+      accountId: null,
+      accountName: null,
+      quotaSupport: "windows",
+      usageDashboardUrl: "https://chatgpt.com/codex/settings/usage",
+      usage: {
+        tier: "prolite",
+        observedAtMs: now - 10_000,
+        window: { usedPercent: 44, resetsAtMs, windowDurationMins: 10080 },
+        weekly: { usedPercent: 44, resetsAtMs, windowDurationMins: 10080 },
+      },
+    };
+
+    const codexPill = renderInApp(createElement(PlanPill), {
+      route: { kind: "thread", sessionId: "s-codex" },
+      sessions: { "s-codex": baseSession },
+      planUsageAccounts: [museAccount],
+      providerQuotas: [codexQuota],
+    });
+    assert.match(text(codexPill), /44% wk/, "Codex thread must show Codex quota, not Muse 2%");
+
+    // Multi-account Codex: named account without its own reading must NOT fall back to default account's 44%
+    const workCodexSession: SessionSummary = {
+      ...baseSession,
+      sessionId: "s-codex-work",
+      accountId: "codex-work",
+    };
+    const workMissingPill = renderInApp(createElement(PlanPill), {
+      route: { kind: "thread", sessionId: "s-codex-work" },
+      sessions: { "s-codex-work": workCodexSession },
+      planUsageAccounts: [museAccount],
+      providerQuotas: [codexQuota],
+    });
+    assert.equal(workMissingPill, "", "Named Codex account must not leak default Codex account's quota");
+
+    const workCodexQuota: ProviderQuotaView = {
+      ...codexQuota,
+      accountId: "codex-work",
+      accountName: "Work",
+      usage: {
+        tier: "pro",
+        observedAtMs: now - 10_000,
+        window: { usedPercent: 18, resetsAtMs, windowDurationMins: 10080 },
+        weekly: { usedPercent: 18, resetsAtMs, windowDurationMins: 10080 },
+      },
+    };
+    const workPill = renderInApp(createElement(PlanPill), {
+      route: { kind: "thread", sessionId: "s-codex-work" },
+      sessions: { "s-codex-work": workCodexSession },
+      planUsageAccounts: [museAccount],
+      providerQuotas: [codexQuota, workCodexQuota],
+    });
+    assert.match(text(workPill), /18% wk/, "Named Codex account must show its own distinct quota");
+
+    const localPill = renderInApp(createElement(PlanPill), {
+      route: { kind: "thread", sessionId: "s-local" },
+      sessions: { "s-local": localSession },
+      planUsageAccounts: [museAccount],
+      providerQuotas: [codexQuota],
+    });
+    assert.equal(localPill, "", "Local API thread must not show Muse quota in PlanPill");
+
+    // mergeProviderQuotas keeps fresher SSE observation over stale HTTP poll
+    const newer: ProviderQuotaView = {
+      ...codexQuota,
+      usage: { ...codexQuota.usage!, observedAtMs: now + 5_000, window: { ...codexQuota.usage!.window, usedPercent: 51 } },
+    };
+    const merged = mergeProviderQuotas([newer], [codexQuota]);
+    assert.equal(merged[0]?.usage?.window.usedPercent, 51);
+
+    // startPlanSync polls for Codex-only users even when Muse is not installed
+    let clockNow = 1_000_000;
+    const reads: unknown[] = [];
+    const tickCallbacks: Array<() => void> = [];
+    const state = {
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      boot: "ready" as const,
+      env: { museFound: false } as unknown as AppState["env"],
+      providerQuotas: [codexQuota],
+    };
+    const stop = startPlanSync(
+      {
+        store: { get: () => state },
+        loadPlanUsage: (opts) => {
+          reads.push(opts);
+          return Promise.resolve();
+        },
+      },
+      { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} },
+      {
+        now: () => clockNow,
+        setInterval: (fn) => {
+          tickCallbacks.push(fn);
+          return 1;
+        },
+        clearInterval: () => {},
+      },
+    );
+    clockNow += 5 * 60_000;
+    for (const fn of tickCallbacks) fn();
+    assert.equal(reads.length, 1, "startPlanSync must refresh when Codex/providerQuotas is configured without Muse");
+    stop();
+  });
+
+  it("listedPrice resolves versioned/suffixed third-party model IDs accurately", () => {
+    assert.ok(listedPrice("claude-sonnet-4-5-20250929[1m]"));
+    assert.ok(listedPrice("claude-3-5-sonnet-latest"));
+    assert.ok(listedPrice("claude-opus-4-0"));
+    assert.ok(listedPrice("openai/gpt-5.2-codex"));
+    assert.ok(listedPrice("gpt-5.4-mini"));
+    assert.ok(listedPrice("gpt-4.1"));
+    assert.ok(listedPrice("gemini-2.5-pro-preview-05-06"));
+    assert.ok(listedPrice("gemini-2.5-flash-lite"));
+    assert.ok(listedPrice("deepseek-chat"));
+    assert.equal(listedPrice("muse-wonder-full-1.0"), null);
+  });
+
+  it("never blames Meta on turn footer, goal panel, cost panel, or crew KPI for Codex/local/custom models", () => {
+    // 1. noPriceReasonFor without providerId never blames Meta for non-muse models
+    assert.equal(noPriceReasonFor("muse-wonder-full-1.0"), "Meta publishes no price for this model");
+    assert.equal(noPriceReasonFor("gpt-6.2-sol"), "OpenAI publishes no list price for this model");
+    assert.equal(noPriceReasonFor("medgemma"), "Local model ($0 API cost)");
+    assert.equal(noPriceReasonFor("qwen4"), "Local model ($0 API cost)");
+    assert.equal(noPriceReasonFor("deepseek-v3-custom"), "DeepSeek publishes no list price for this model");
+    assert.equal(noPriceReasonFor("custom-org-model"), "No published API price for this model");
+
+    // 2. Codex thread with priced + unpriced calls: turnCostTip & goalCostTip cite OpenAI, never Meta
+    const codexFold = emptyFold();
+    codexFold.meta.calls["c1"] = {
+      turnId: "t1",
+      modelId: "gpt-5.4",
+      promptTokens: 1000,
+      outputTokens: 200,
+      inputTokens: 1000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      durationMs: 500,
+    };
+    codexFold.meta.calls["c2"] = {
+      turnId: "t1",
+      modelId: "gpt-6.2-sol",
+      promptTokens: 2000,
+      outputTokens: 300,
+      inputTokens: 2000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      durationMs: 700,
+    };
+    const codexTurn = turnCost(codexFold, "t1", [], { providerId: "codex" });
+    assert.ok(codexTurn);
+    assert.equal(codexTurn.complete, false);
+    const tTip = turnCostTip(codexTurn, "codex");
+    assert.match(tTip, /OpenAI publishes no list price/);
+    assert.doesNotMatch(tTip, /Meta publishes no price/);
+
+    const codexGoal = turnsCost(codexFold, ["t1"], [], false, null, { providerId: "codex" });
+    assert.ok(codexGoal);
+    const gTip = goalCostTip(codexGoal, "codex");
+    assert.match(gTip, /OpenAI publishes no list price/);
+    assert.doesNotMatch(gTip, /Meta publishes no price/);
+
+    // 3. Local endpoint serving even a cloud-named model (deepseek-chat) stays $0, complete, zero Meta blame
+    const localFold = emptyFold();
+    localFold.meta.calls["l1"] = {
+      turnId: "t1",
+      modelId: "deepseek-chat",
+      promptTokens: 5000,
+      outputTokens: 800,
+      inputTokens: 5000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      durationMs: 400,
+    };
+    const localSessionUsage = sessionUsage(localFold, [], false, { providerId: "api", local: true });
+    assert.equal(localSessionUsage.cost, 0);
+    assert.equal(localSessionUsage.costComplete, true);
+    assert.equal(localSessionUsage.localOnly, true);
+    assert.equal(localSessionUsage.unpricedModel, false);
+    assert.deepEqual(costNotes(localSessionUsage, true), ["Local model ($0 API cost)."]);
+
+    const localGoal = turnsCost(localFold, ["t1"], [], false, null, { providerId: "api", local: true });
+    assert.equal(goalCostValue(localGoal), "$0");
+    assert.equal(goalCostTip(localGoal, "api"), "Local model ($0 API cost).");
+
+    // 4. Mixed local + unpriced cloud (0 priced cloud) keeps sessionUsage.cost = null (never ≥ $0)
+    const mixedLocalUnpriced = emptyFold();
+    mixedLocalUnpriced.meta.calls["m1"] = { ...localFold.meta.calls["l1"]!, modelId: "qwen4" };
+    mixedLocalUnpriced.meta.calls["m2"] = { ...codexFold.meta.calls["c2"]! };
+    const mixedUsage = sessionUsage(mixedLocalUnpriced, [], false, { providerId: "api" });
+    assert.equal(mixedUsage.cost, null, "local + unpriced cloud with zero priced cloud must be null (dash), not ≥ $0");
+    assert.equal(mixedUsage.costComplete, false);
+    assert.equal(mixedUsage.localCalls, 1);
+
+    // 5. Crew KPI strip shows $0 for local models and OpenAI reason for Codex models
+    const localRun = {
+      cost: null,
+      tokens: { total: 12_000, reported: 1, of: 1 },
+      mixedModels: false,
+      priceModel: "medgemma",
+    } as unknown as RunVM;
+    const localCell = costCell(localRun);
+    assert.equal(localCell.value, "$0");
+    assert.match(String(localCell.sub ?? ""), /local model/i);
+    assert.doesNotMatch(localCell.title ?? "", /Meta publishes no price/);
+
+    const codexRun = { ...localRun, priceModel: "gpt-6.2-sol" } as unknown as RunVM;
+    const codexCell = costCell(codexRun);
+    assert.equal(codexCell.value, "—");
+    assert.match(codexCell.title ?? "", /OpenAI publishes no list price/);
+    assert.doesNotMatch(codexCell.title ?? "", /Meta publishes no price/);
+
+    // 6. isLocalSession recognizes api-mesh-local, quota.local, and Tailnet/loopback providerAccounts
+    const baseState = initialState(defaultPrefs("2026-10-01T00:00:00.000Z"));
+    const sessionBase: SessionSummary = {
+      sessionId: "s-custom-local",
+      cwd: "/work/demo",
+      title: "Ollama",
+      titleSource: "auto",
+      turnCount: 1,
+      modelId: "qwen4",
+      providerId: "api",
+      origin: "ancilla",
+      archived: false,
+      createdAt: "2026-10-01T00:00:00.000Z",
+      activityAt: "2026-10-01T00:00:00.000Z",
+      settled: false,
+      settledAt: null,
+      unsettledAt: null,
+      sandboxDisabled: false,
+      accountId: "ollama-tailnet",
+      live: null,
+    };
+    assert.equal(
+      isLocalSession(
+        {
+          ...baseState,
+          sessions: { "s-custom-local": sessionBase },
+          providerAccounts: [
+            {
+              id: "ollama-tailnet",
+              providerId: "api",
+              name: "GPU Box",
+              runtimeOverride: null,
+              binaryPath: null,
+              customArgs: [],
+              apiKind: "openai",
+              apiBaseUrl: "http://100.88.12.5:11434/v1",
+              hasApiKey: false,
+              stripAmbientKeys: false,
+              defaultModelId: "qwen4",
+              customModels: [],
+              createdAt: "2026-10-01T00:00:00.000Z",
+              lastUsedAt: null,
+            },
+          ],
+        },
+        "s-custom-local",
+      ),
+      true,
+    );
+  });
+
+  it("closes remaining Meta/Muse fallback leaks, supports broader local model IDs, and prioritizes active non-Muse quotas on UsagePage", () => {
+    // 1. inferModelVendor(null, null) and empty provider arrays never blame Meta/Muse
+    assert.equal(inferModelVendor(null, null), "generic");
+    assert.equal(inferModelVendor("gpt-6.2-sol", "muse"), "openai", "legacy DEFAULT 'muse' must not override non-Muse model");
+    assert.equal(inferModelVendor("claude-opus-9", "muse"), "anthropic");
+    assert.equal(inferModelVendor("gemini-3-ultra", "muse"), "google");
+    assert.equal(inferModelVendor("muse-wonder-full-1.0", "muse"), "meta");
+    assert.equal(noPriceReasonForProviders([]), GENERIC_NO_PRICE_REASON);
+    assert.equal(unpricedWhy({ unpricedModel: false, unknownModel: true }, []), PROVIDER_NO_MODEL_REASON);
+    assert.equal(noPriceReasonFor("gpt-6.2-sol", "muse"), "OpenAI publishes no list price for this model");
+    assert.equal(noPriceReasonFor("qwen4", "muse"), "Local model ($0 API cost)");
+
+    // 2. Broader local-model recognition while keeping cloud qwen3 & explicit localFlag=false non-local
+    for (const localId of [
+      "qwen3",
+      "qwen3:8b",
+      "flux-1-dev",
+      "kandinsky-imagesr",
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "mlx-community/Qwen2.5-Coder-32B-4bit",
+      "lmstudio-community/Meta-Llama-3.1-8B",
+      "bartowski/Mistral-24B",
+      "my-org/llama-awq",
+      "my-org/llama-gptq",
+    ]) {
+      assert.equal(isLocalModel(localId, "api"), true, `${localId} should be local`);
+    }
+    assert.equal(isLocalModel("qwen3-coder-plus", "api"), false, "paid Alibaba qwen3-coder-plus must stay cloud");
+    assert.equal(isLocalModel("qwen3-max", "api"), false, "paid Alibaba qwen3-max must stay cloud");
+    assert.equal(isLocalModel("qwen4", "api", false), false, "explicit cloud flag overrides local heuristic");
+
+    // 3. subagentCaption is provider-aware instead of hardcoded to Muse
+    assert.equal(subagentCaption("Muse"), SUBAGENT_CAPTION);
+    assert.equal(subagentCaption("OpenAI Codex"), "Outside OpenAI Codex's total and not priced.");
+    assert.equal(subagentCaption("Claude Code"), "Outside Claude Code's total and not priced.");
+
+    // 4. UsagePage prioritizes active non-Muse quotas when Muse is unsigned/no-subscription, and renders extraLimits
+    const now = Date.now();
+    const resetsAtMs = now + 4 * 86_400_000;
+    const codexWithExtra: ProviderQuotaView = {
+      providerId: "codex",
+      displayName: "OpenAI Codex",
+      accountId: null,
+      accountName: null,
+      quotaSupport: "windows",
+      usageDashboardUrl: "https://chatgpt.com/codex/settings/usage",
+      usage: {
+        tier: "prolite",
+        observedAtMs: now - 10_000,
+        window: { usedPercent: 43, resetsAtMs, windowDurationMins: 10080 },
+        weekly: { usedPercent: 43, resetsAtMs, windowDurationMins: 10080 },
+        extraLimits: [
+          {
+            id: "codex_spark",
+            name: "GPT-5.3-Codex-Spark",
+            window: { usedPercent: 61, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+            weekly: { usedPercent: 61, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+          },
+        ],
+      },
+    };
+    const localMesh: ProviderQuotaView = {
+      providerId: "api",
+      displayName: "Direct API / Local",
+      accountId: "api-mesh-local",
+      accountName: "Workstation 4090",
+      quotaSupport: "ledger-only",
+      usageDashboardUrl: null,
+      local: true,
+      usage: null,
+    };
+
+    // sortProviderQuotas puts live numeric quota meters before local/API endpoints
+    const sorted = sortProviderQuotas([localMesh, codexWithExtra]);
+    assert.equal(sorted[0]?.providerId, "codex");
+    assert.equal(sorted[1]?.providerId, "api");
+
+    const unsignedState: AppState = {
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      planUsageAccounts: [
+        {
+          accountId: null,
+          usage: null,
+          planName: null,
+          source: null,
+          status: "login-required",
+          checkedAtMs: null,
+        },
+      ],
+      providerQuotas: [localMesh, codexWithExtra],
+    };
+    assert.equal(shouldPrioritizeProviderQuotas(unsignedState), true);
+
+    const unsignedUsageHtml = renderInApp(createElement(UsagePage), {
+      planUsageAccounts: unsignedState.planUsageAccounts,
+      providerQuotas: unsignedState.providerQuotas,
+    });
+    const quotasIdx = unsignedUsageHtml.indexOf("AI subscriptions &amp; endpoints");
+    const museIdx = unsignedUsageHtml.indexOf("Muse subscription");
+    assert.ok(quotasIdx > 0 && museIdx > 0, "both sections render");
+    assert.ok(quotasIdx < museIdx, "active non-Muse quotas must appear above unauthenticated Muse card");
+    assert.match(unsignedUsageHtml, /GPT-5\.3-Codex-Spark/, "extra Codex model limit bucket renders");
+    assert.match(unsignedUsageHtml, /61% used/);
+
+    const activeMuseState: AppState = {
+      ...unsignedState,
+      planUsageAccounts: [
+        {
+          accountId: null,
+          usage: {
+            tier: "pro",
+            observedAtMs: now - 5_000,
+            window: { usedPercent: 5, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+            weekly: { usedPercent: 8, resetsAtMs, windowDurationMins: null },
+          },
+          planName: "Muse Pro",
+          source: "meta",
+          status: "ready",
+          checkedAtMs: now - 5_000,
+        },
+      ],
+    };
+    assert.equal(shouldPrioritizeProviderQuotas(activeMuseState), false);
+    const activeMuseHtml = renderInApp(createElement(UsagePage), {
+      planUsageAccounts: activeMuseState.planUsageAccounts,
+      providerQuotas: activeMuseState.providerQuotas,
+    });
+    assert.ok(
+      activeMuseHtml.indexOf("Muse subscription") < activeMuseHtml.indexOf("Other AI subscriptions &amp; endpoints"),
+      "active Muse subscription remains first when signed in",
+    );
+
+    // 5. Third-party router/open-weight prefixes never blame Meta even on legacy DEFAULT 'muse' rows
+    assert.equal(inferModelVendor("openrouter/auto", "muse"), "generic");
+    assert.equal(inferModelVendor("meta-llama/llama-3.3-70b-instruct", "muse"), "generic");
+    assert.equal(inferModelVendor("cohere/command-r-plus", "muse"), "generic");
+    assert.equal(noPriceReasonFor("openrouter/auto", "muse"), GENERIC_NO_PRICE_REASON);
+
+    // 6. Tri-state sessionLocalFlag separates explicit cloud API (false), local/LAN API (true), and orphan/legacy (undefined)
+    const makeSession = (
+      sessionId: string,
+      title: string,
+      modelId: string,
+      providerId: "api" | "muse" | "codex",
+      accountId: string | null,
+    ): SessionSummary => ({
+      sessionId,
+      cwd: "/work/a",
+      title,
+      titleSource: "user",
+      turnCount: 1,
+      modelId,
+      origin: "ancilla",
+      archived: false,
+      createdAt: "2026-10-01T00:00:00.000Z",
+      activityAt: "2026-10-01T00:00:00.000Z",
+      settled: false,
+      settledAt: null,
+      unsettledAt: null,
+      sandboxDisabled: false,
+      providerId,
+      accountId,
+      live: null,
+    });
+    const triState: AppState = {
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      sessions: {
+        "s-lan": makeSession("s-lan", "LAN", "custom-ckpt", "api", "api-lan-172"),
+        "s-cloud": makeSession("s-cloud", "Cloud", "qwen3:8b", "api", "api-cloud-together"),
+        "s-orphan-api": makeSession("s-orphan-api", "Orphan local", "qwen4", "api", null),
+      },
+      providerAccounts: [
+        {
+          id: "api-lan-172",
+          providerId: "api",
+          name: "LAN 172",
+          runtimeOverride: null,
+          binaryPath: null,
+          customArgs: [],
+          apiKind: "openai",
+          apiBaseUrl: "http://172.16.0.10:8080/v1",
+          hasApiKey: false,
+          stripAmbientKeys: false,
+          defaultModelId: "custom-ckpt",
+          customModels: [],
+          createdAt: "2026-10-01T00:00:00.000Z",
+          lastUsedAt: null,
+        },
+        {
+          id: "api-cloud-together",
+          providerId: "api",
+          name: "Together",
+          runtimeOverride: null,
+          binaryPath: null,
+          customArgs: [],
+          apiKind: "openai",
+          apiBaseUrl: "https://api.together.xyz/v1",
+          hasApiKey: true,
+          stripAmbientKeys: false,
+          defaultModelId: "qwen3:8b",
+          customModels: [],
+          createdAt: "2026-10-01T00:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+    };
+    assert.equal(sessionLocalFlag(triState, "s-lan"), true);
+    assert.equal(sessionLocalFlag(triState, "s-cloud"), false);
+    assert.equal(sessionLocalFlag(triState, "s-orphan-api"), undefined);
+
+    // Passing tri-state localFlag into sessionUsage keeps explicit cloud qwen3:8b non-local and orphan api qwen4 local!
+    const cloudFold = emptyFold();
+    cloudFold.meta.calls["c1"] = {
+      turnId: "t1",
+      modelId: "qwen3:8b",
+      promptTokens: 1000,
+      outputTokens: 200,
+      inputTokens: 1000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      durationMs: 300,
+    };
+    const cloudUsage = sessionUsage(cloudFold, [], false, { providerId: "api", local: sessionLocalFlag(triState, "s-cloud") });
+    assert.equal(cloudUsage.localOnly, false, "explicit cloud API running qwen3:8b must NOT be classified local");
+    assert.equal(cloudUsage.unpricedModel, true);
+
+    const orphanFold = emptyFold();
+    orphanFold.meta.calls["c2"] = {
+      turnId: "t1",
+      modelId: "qwen4",
+      promptTokens: 1000,
+      outputTokens: 200,
+      inputTokens: 1000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      durationMs: 300,
+    };
+    const orphanUsage = sessionUsage(orphanFold, [], false, { providerId: "api", local: sessionLocalFlag(triState, "s-orphan-api") });
+    assert.equal(orphanUsage.localOnly, true, "orphan api session running qwen4 must still be classified local ($0)");
+    assert.equal(orphanUsage.cost, 0);
+
+    // 7. Symmetric single-window weekly dedupe in providerQuotaView
+    const symWeekly = providerQuotaView(
+      {
+        tier: "prolite",
+        observedAtMs: now - 5_000,
+        window: { usedPercent: 43, resetsAtMs, windowDurationMins: null },
+        weekly: { usedPercent: 43, resetsAtMs, windowDurationMins: 10080 },
+      },
+      now,
+    );
+    assert.equal(symWeekly?.rows.length, 1);
+    assert.equal(symWeekly?.rows[0]?.label, "Weekly limit");
   });
 });

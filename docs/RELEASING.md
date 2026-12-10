@@ -242,11 +242,26 @@ Every commit message is checked: by the `commit-msg` hook (`.githooks/`, install
 
 The hook refuses only when the check says so with its own exit status (3). If node cannot run the check at all, whatever the reason (no node on the PATH, a node too old to parse the script, a loader that fails), the hook says so and falls back to the narrower pattern for credit lines; that is never a refusal by itself.
 
-## Windows Authenticode signing (SignPath Foundation)
+## Windows Authenticode signing
 
-Official Windows installers (`Ancilla_X.Y.Z_x64-setup.exe`) eliminate Windows SmartScreen "Unknown publisher" warnings automatically when signed through [SignPath Foundation](https://signpath.org/) in GitHub Actions (see [Code Signing Policy](CODE_SIGNING_POLICY.md)).
+Unsigned Windows executables and NSIS installers trigger Microsoft Defender SmartScreen ("Unknown publisher") and cloud ML heuristics (`Wacatac` / `Sabsik`). To ensure both the installed `Ancilla.exe` binary and `Ancilla_X.Y.Z_x64-setup.exe` installer pass Windows Defender and SmartScreen cleanly, configure one of the signing backends supported by `.github/workflows/release.yml` (see [Code Signing Policy](CODE_SIGNING_POLICY.md)):
 
-To activate Authenticode signing for releases:
+### Option A: Azure Artifact Signing / Microsoft Trusted Signing (fastest SmartScreen reputation)
+
+Microsoft Trusted Signing issues short-lived certificates backed by Azure HSMs that receive immediate Windows SmartScreen reputation on first release and sign `Ancilla.exe`, bundled `.ps1` scripts, the NSIS uninstaller, and `Ancilla_X.Y.Z_x64-setup.exe` inline via `scripts/sign-windows.ps1`.
+
+Add these repository secrets on GitHub (`Settings → Secrets and variables → Actions`):
+
+- `AZURE_SIGNING_ENDPOINT` (e.g. `https://eus.codesigning.azure.net`)
+- `AZURE_SIGNING_ACCOUNT`
+- `AZURE_SIGNING_PROFILE`
+- `AZURE_TENANT_ID`
+- `AZURE_CLIENT_ID`
+- `AZURE_CLIENT_SECRET`
+
+### Option B: SignPath Foundation (free for open-source projects)
+
+Official Windows binaries can be signed free of charge through [SignPath Foundation](https://signpath.org/) in GitHub Actions:
 
 1. Ensure the repository is public and open-source under GNU AGPL v3, then submit an application at [signpath.org/projects/apply](https://signpath.org/projects/apply/) referencing `docs/CODE_SIGNING_POLICY.md`.
 2. In SignPath, configure a project pointing to `aleff-ferreira/ancilla` with GitHub Actions connector verification for `.github/workflows/release.yml` (`release-signing` policy).
@@ -255,7 +270,15 @@ To activate Authenticode signing for releases:
    - `SIGNPATH_ORG_ID`
    - `SIGNPATH_PROJECT_SLUG`
    - `SIGNPATH_SIGNING_POLICY_SLUG`
-4. Push a new `vX.Y.Z` tag. When all four secrets are set, `desktop-windows` automatically submits the built NSIS installer to SignPath, verifies `Get-AuthenticodeSignature` is `Valid`, re-signs the Tauri `.sig` updater signature, verifies it against the trusted updater key, replaces the Windows installer in the draft release, and passes its SHA-256 digest to `publish`.
+4. Push a new `vX.Y.Z` tag. When all four secrets are set, `desktop-windows` runs a two-stage SignPath signing pipeline: it signs `Ancilla.exe` before NSIS packaging, signs `Ancilla_X.Y.Z_x64-setup.exe` after bundling, verifies `Get-AuthenticodeSignature` is `Valid` on both, re-signs the Tauri `.sig` updater signature, verifies it against the trusted updater key, replaces the Windows installer in the draft release, and passes its SHA-256 digest to `publish`.
+
+### Option C: Organization EV/OV PFX certificate
+
+Add `WINDOWS_CERTIFICATE_BASE64` (base64-encoded `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` as repository secrets to sign `Ancilla.exe`, bundled `.ps1` scripts, the NSIS uninstaller, and `Ancilla_X.Y.Z_x64-setup.exe` inline via `scripts/sign-windows.ps1`.
+
+### Submitting false positives to Microsoft Security Intelligence
+
+After publishing a signed release, if any Defender engine still flags the installer or binary, submit the signed file as a **Software developer** at [microsoft.com/en-us/wdsi/filesubmission](https://www.microsoft.com/en-us/wdsi/filesubmission) so Microsoft updates Defender's cloud definitions globally. Never work around detections by adding antivirus exclusions.
 
 ## Follow-ups, not done
 

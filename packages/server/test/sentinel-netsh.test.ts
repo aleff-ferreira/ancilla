@@ -203,7 +203,7 @@ describe("the probe", () => {
     };
     const probe = new PowerShellProbe({ dir, exec, platform: "win32" });
     assert.deepEqual(await probe.check(), { wireless: 1, up: true, gateway: "answers", internet: "internet" });
-    assert.deepEqual(seen[0]?.args, ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", join(dir, "probe.ps1")]);
+    assert.deepEqual(seen[0]?.args, ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "RemoteSigned", "-File", join(dir, "probe.ps1")]);
     assert.equal(readFileSync(join(dir, "probe.ps1"), "utf8"), PROBE_SCRIPT);
     reply = { ...reply, timedOut: true };
     assert.equal(await probe.check(), null);

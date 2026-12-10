@@ -6776,4 +6776,27 @@ describe("per-provider default chat models and scoped preferences", () => {
     assert.strictEqual(meshCtrl.store.get().sessionsLoaded, true);
     stopMesh();
   });
+
+  it("chains an explicit loadPlanUsage({ refresh: true }) instead of swallowing it behind a background poll", async () => {
+    const client = new MockAncillaRpcClient();
+    const calls: Array<boolean> = [];
+    let releaseFirst: (() => void) | null = null;
+    client.planUsage = (options?: { refresh?: boolean }) => {
+      calls.push(Boolean(options?.refresh));
+      if (calls.length === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => resolve({ usage: null, byAccount: {} });
+        });
+      }
+      return Promise.resolve({ usage: null, byAccount: {} });
+    };
+    const ctrl = new AncillaController(client, makeTestPlatform());
+    const bgPromise = ctrl.loadPlanUsage({ background: true });
+    const refreshPromise = ctrl.loadPlanUsage({ refresh: true });
+    assert.equal(ctrl.store.get().planUsageLoading, true);
+    releaseFirst!();
+    await Promise.all([bgPromise, refreshPromise]);
+    assert.deepEqual(calls, [false, true], "manual refresh must still run with refresh:true after background poll settles");
+    assert.equal(ctrl.store.get().planUsageLoading, false);
+  });
 });

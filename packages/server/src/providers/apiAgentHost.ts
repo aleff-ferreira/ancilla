@@ -4071,7 +4071,7 @@ export class ApiAgentHost implements AgentHost {
       const isPosix = process.platform !== "win32";
       const shellBin =
         this.config.shellBin ?? (isPosix ? (existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh") : "powershell.exe");
-      const shellArgs = isPosix ? ["-lc", command] : ["-NoProfile", "-Command", command];
+      const shellArgs = isPosix ? ["-lc", command] : ["-NoProfile", "-NonInteractive", "-Command", command];
       const timeoutMs = this.config.shellTimeoutMs ?? CMD_TIMEOUT_MS;
       const escalationMs = this.config.killEscalationMs ?? 2_000;
       return new Promise<ExecutedToolOutcome>((resolveCmd, rejectCmd) => {

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from "node:path";
@@ -272,8 +273,63 @@ export function scrubbedTerminalEnv(extra?: Record<string, string>): NodeJS.Proc
   return clean;
 }
 
-function encodePowerShellCommand(command: string): string {
-  return Buffer.from(command, "utf16le").toString("base64");
+export const WINDOWS_INLINE_PS_MAX_CHARS = 24_000;
+const WINDOWS_CREATEPROCESS_SAFE_CHARS = 30_000;
+const WINDOWS_PS_UTF8_PREAMBLE =
+  "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding } catch {}";
+const WINDOWS_PS_PARAM_HEADER_RE =
+  /^\s*(?:<#[\s\S]*?#>\s*|#[^\r\n]*\r?\n\s*)*(?:\[CmdletBinding\b|param\s*\()/i;
+const WINDOWS_PS_EXIT_TRAILER =
+  "$__ok = $?; $__ec = $LASTEXITCODE; if ($__ec -is [int] -and $__ec -ne 0) { exit $__ec }; if (-not $__ok) { exit 1 }; exit 0";
+
+/**
+ * Formats a Windows PowerShell command with UTF-8 output encoding (avoiding OEM codepage mojibake
+ * on piped Windows PowerShell 5.1 stdout/stderr) and explicit exit-code propagation so native
+ * failures (`$LASTEXITCODE`), cmdlet errors (`$?`), parse errors, and explicit `exit N` all surface faithfully.
+ */
+export function buildWindowsPowerShellScript(command: string): string {
+  const body = command.replace(/\r?\n$/, "");
+  const prefix = WINDOWS_PS_PARAM_HEADER_RE.test(body) ? "" : `${WINDOWS_PS_UTF8_PREAMBLE}\r\n`;
+  return `${prefix}${body}\r\n${WINDOWS_PS_EXIT_TRAILER}\r\n`;
+}
+
+/**
+ * Determines whether a Windows PowerShell command fits cleanly inside UTF-16 `CreateProcessW`
+ * (`-NoProfile -NonInteractive -Command ...`) without creating a temporary `.ps1` file.
+ * Avoids temp-script dropper heuristics and works under corporate `AllSigned` GPOs.
+ */
+export function canPassWindowsPowerShellInline(command: string): boolean {
+  if (command.length > WINDOWS_INLINE_PS_MAX_CHARS) return false;
+  if (command.includes("\0")) return false;
+  const script = buildWindowsPowerShellScript(command);
+  const quoteAndSlashCount = (script.match(/["\\]/g) ?? []).length;
+  return script.length + quoteAndSlashCount + 256 <= WINDOWS_CREATEPROCESS_SAFE_CHARS;
+}
+
+export interface WindowsPowerShellExecPlan {
+  mode: "inline" | "tempfile";
+  args: string[];
+  script: string;
+  tempScriptPath: string | null;
+}
+
+export function planWindowsPowerShellExec(command: string, tempDir: string = os.tmpdir()): WindowsPowerShellExecPlan {
+  const script = buildWindowsPowerShellScript(command);
+  if (canPassWindowsPowerShellInline(command)) {
+    return {
+      mode: "inline",
+      args: ["-NoProfile", "-NonInteractive", "-Command", script],
+      script,
+      tempScriptPath: null,
+    };
+  }
+  const tempScriptPath = join(tempDir, `ancilla-cmd-${process.pid}-${randomUUID()}.ps1`);
+  return {
+    mode: "tempfile",
+    args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", tempScriptPath],
+    script: `\uFEFF${script}`,
+    tempScriptPath,
+  };
 }
 
 function killProcessTree(child: ChildProcess, sig: NodeJS.Signals = "SIGTERM"): void {
@@ -381,11 +437,26 @@ export class TerminalSessionManager {
 
     const isWin = process.platform === "win32";
     const shellBin = isWin ? "powershell.exe" : (await whichBin("bash")) ?? "/bin/bash";
-    const shellArgs = isWin
-      ? command.length <= 8000
-        ? ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(command)]
-        : ["-NoProfile", "-NonInteractive", "-Command", command]
-      : ["-lc", command];
+    let tempScriptPath: string | null = null;
+    let shellArgs: string[];
+    if (isWin) {
+      const psPlan = planWindowsPowerShellExec(command);
+      shellArgs = psPlan.args;
+      if (psPlan.mode === "tempfile" && psPlan.tempScriptPath) {
+        tempScriptPath = psPlan.tempScriptPath;
+        try {
+          await writeFile(tempScriptPath, psPlan.script, {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+        } catch (err) {
+          void rm(tempScriptPath, { force: true }).catch(() => undefined);
+          throw err;
+        }
+      }
+    } else {
+      shellArgs = ["-lc", command];
+    }
     const env: NodeJS.ProcessEnv = scrubbedTerminalEnv({
       TERM: "dumb",
       NO_COLOR: "1",
@@ -401,13 +472,33 @@ export class TerminalSessionManager {
       let timedOut = false;
       let finished = false;
 
-      const child = spawn(shellBin, shellArgs, {
-        cwd: effectiveCwd,
-        env,
-        detached: !isWin,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      let child: ChildProcess;
+      try {
+        child = spawn(shellBin, shellArgs, {
+          cwd: effectiveCwd,
+          env,
+          detached: !isWin,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        if (tempScriptPath) {
+          void rm(tempScriptPath, { force: true }).catch(() => undefined);
+        }
+        const msg = `Spawn error: ${err instanceof Error ? err.message : String(err)}`;
+        resolvePromise({
+          ok: false,
+          exitCode: 127,
+          signal: null,
+          timedOut: false,
+          durationMs: Date.now() - started,
+          cwd: effectiveCwd,
+          stdout: "",
+          stderr: msg,
+          combined: msg,
+        });
+        return;
+      }
       this.activeExecs.add(child);
 
       const cap = maxChars * 2;
@@ -427,6 +518,9 @@ export class TerminalSessionManager {
         clearTimeout(timer);
         if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
         this.activeExecs.delete(child);
+        if (tempScriptPath) {
+          void rm(tempScriptPath, { force: true }).catch(() => undefined);
+        }
         const durationMs = Date.now() - started;
         resolvePromise({
           ok: !timedOut && exitCode === 0,
@@ -752,6 +846,41 @@ export class TerminalSessionManager {
       }
     }
     this.sessions.clear();
+  }
+
+  async closeAllAsync(waitMs = 4000): Promise<void> {
+    const pending: ChildProcess[] = [];
+    for (const child of this.activeExecs) {
+      if (child.exitCode === null && child.signalCode === null) pending.push(child);
+    }
+    for (const session of this.sessions.values()) {
+      if (session.child.exitCode === null && session.child.signalCode === null) pending.push(session.child);
+    }
+    this.closeAll();
+    if (pending.length === 0 || waitMs <= 0) return;
+    await Promise.all(
+      pending.map(
+        (child) =>
+          new Promise<void>((resolveWait) => {
+            if (child.exitCode !== null || child.signalCode !== null) {
+              resolveWait();
+              return;
+            }
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(t);
+              child.off("close", finish);
+              child.off("exit", finish);
+              resolveWait();
+            };
+            const t = setTimeout(finish, waitMs);
+            child.once("close", finish);
+            child.once("exit", finish);
+          }),
+      ),
+    );
   }
 
   private toSummary(s: ManagedTerminalSession): TerminalSessionSummary {
@@ -2403,16 +2532,15 @@ export class ComputerTools {
         detail: target,
         turn,
         execute: async () => {
-          const escapedPs = target.replace(/'/g, "''");
           const openArgs =
             process.platform === "win32"
-              ? ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(`Start-Process -FilePath '${escapedPs}'`)]
+              ? ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath $env:LAUNCH_TARGET_PATH"]
               : [target];
           const child = spawn(opener, openArgs, {
             detached: process.platform !== "win32",
             stdio: "ignore",
             windowsHide: true,
-            env: scrubbedTerminalEnv(),
+            env: process.platform === "win32" ? scrubbedTerminalEnv({ LAUNCH_TARGET_PATH: target }) : scrubbedTerminalEnv(),
           });
           child.unref();
           return `Launched "${target}" via ${opener}.`;

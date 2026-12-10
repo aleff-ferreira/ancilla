@@ -429,7 +429,7 @@ export function Onboarding() {
   }
 
   const isWin = hostEnv.platform === "win32";
-  const psOneLiner = "irm https://dev.meta.ai/install.ps1 | iex";
+  const psOneLiner = "Invoke-WebRequest -UseBasicParsing https://dev.meta.ai/install.ps1 -OutFile $env:TEMP\\muse-install.ps1; & $env:TEMP\\muse-install.ps1";
   const unixOneLiner = "curl -fsSL https://dev.meta.ai/install.sh | bash";
   const stepItems: SetupStep[] = [];
   const needsWsl = isWin && (hostEnv.runtime === "wsl" || (hostEnv.runtime === undefined && hostEnv.wslAvailable));

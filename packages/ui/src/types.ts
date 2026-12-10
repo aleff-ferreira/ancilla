@@ -108,6 +108,7 @@ export interface ProviderQuotaView {
   accountName: string | null;
   quotaSupport: ProviderQuotaSupport;
   usageDashboardUrl: string | null;
+  local?: boolean;
   usage: PlanUsage | null;
 }
 
@@ -697,6 +698,7 @@ export interface UsageBucket {
   day: string;
   providerId?: ProviderId;
   modelId: string;
+  local?: boolean;
   calls: number;
   promptTokens: number;
   outputTokens: number;
@@ -719,6 +721,8 @@ export interface UsageThread {
   modelIds: string[];
   models?: Array<{
     modelId: string;
+    providerId?: ProviderId;
+    local?: boolean;
     calls: number;
     promptTokens: number;
     outputTokens: number;
@@ -775,11 +779,19 @@ export interface PlanWindow {
   windowDurationMins: number | null;
 }
 
+export interface PlanExtraLimit {
+  id: string;
+  name: string;
+  window: PlanWindow;
+  weekly: PlanWindow;
+}
+
 export interface PlanUsage {
   tier: string;
   observedAtMs: number;
   window: PlanWindow;
   weekly: PlanWindow;
+  extraLimits?: PlanExtraLimit[];
 }
 
 export type PlanUsageByAccount = Record<string, PlanUsage>;

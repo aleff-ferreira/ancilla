@@ -3,6 +3,13 @@ import { useApp, useController, useNow } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
 import { basename, formatDuration, formatTokens, modelDisplayName, relativeTime } from "../../model/format.js";
 import { formatCost } from "../../model/pricing.js";
+import {
+  normalizeQuotaSupport,
+  providerQuotaView,
+  shouldPrioritizeProviderQuotas,
+  sortProviderQuotas,
+  type PlanRow,
+} from "../../model/plan.js";
 import { dayBasis, emptyRangeTitle, USAGE_RANGES } from "../../model/usage-range.js";
 import type { ProviderQuotaView } from "../../types.js";
 import {
@@ -122,6 +129,7 @@ export function UsagePage() {
     [activeReport, knownModels],
   );
   const isNavCollapsed = useApp((s) => s.prefs.sidebarCollapsed);
+  const prioritizeProviders = useApp(shouldPrioritizeProviderQuotas);
   const windowDragHandlers = useOverlayDragProps();
 
   return (
@@ -135,15 +143,25 @@ export function UsagePage() {
             </Button>
             <div className="flex-1 min-w-0">
               <h1 className="text-lg font-semibold text-fg">Usage</h1>
-              <p className="text-pretty text-xs text-muted">Muse subscription limits and activity in Ancilla.</p>
+              <p className="text-pretty text-xs text-muted">Subscription limits, local usage, and API-rate estimates in Ancilla.</p>
             </div>
           </header>
         </div>
 
         <main className="mx-auto w-full min-w-0 max-w-[980px] px-4 pb-16 @min-[520px]:px-6">
-          <div className="mb-6"><PlanMeter /></div>
-          <AccountMeters />
-          <ProviderQuotasSection />
+          {prioritizeProviders ? (
+            <>
+              <ProviderQuotasSection prominent />
+              <div className="mb-6 border-t border-line pt-5"><PlanMeter /></div>
+              <AccountMeters />
+            </>
+          ) : (
+            <>
+              <div className="mb-6"><PlanMeter /></div>
+              <AccountMeters />
+              <ProviderQuotasSection />
+            </>
+          )}
 
           <section className="mb-4 flex flex-wrap items-center gap-3 border-t border-line pt-5">
             <div className="flex-1 min-w-0">
@@ -234,7 +252,7 @@ export function UsageReportBody(props: {
       <Threads view={view} sessions={sessions} sessionsLoaded={sessionsLoaded} />
       <footer className="flex flex-col gap-1 text-xs text-subtle">
         <p>
-          Prices are Meta's published rates per million tokens, or a model's own catalog price when it carries one. Contributor
+          Prices use each provider&apos;s published rates per million tokens, or a model&apos;s own catalog price when it carries one. Local and Tailnet model servers run at $0 API cost. Contributor
           tiers are billed separately and marked as such.
         </p>
         <p>{coverageText(view.coverage)}</p>
@@ -266,19 +284,34 @@ function MetricSummaryCard(props: {
 
 export function Totals(props: { view: UsageView }) {
   const { view } = props;
-  const callsDescriptor = `${view.calls} model ${view.calls === 1 ? "call" : "calls"}`;
+  const baseCallsDescriptor = `${view.calls} model ${view.calls === 1 ? "call" : "calls"}`;
+  const callsDescriptor =
+    view.localCalls > 0
+      ? view.localCalls >= view.calls
+        ? `${baseCallsDescriptor} · local ($0 API)`
+        : `${baseCallsDescriptor} (${view.localCalls} local · $0)`
+      : baseCallsDescriptor;
   const unpricedCaveat = view.unpriced > 0 ? {
     text: unpricedCallsNote(view.unpriced, view.unpricedUnrecorded),
-    tip: noPriceTip(view.unpriced, view.unpricedUnrecorded),
+    tip: noPriceTip(view.unpriced, view.unpricedUnrecorded, view.unpricedProviders, view.unrecordedProviders),
   } : undefined;
   const reasoningNote = view.reasoningTokens > 0 ? `${formatTokens(view.reasoningTokens)} reasoning` : undefined;
   const cacheDurationNote = view.modelMs > 0 ? `${formatDuration(view.modelMs)} of model time` : undefined;
+  const nonLocalCalls = Math.max(0, view.calls - view.localCalls);
+  const costDisplay =
+    nonLocalCalls === 0
+      ? formatCost(0, view.currency)
+      : costBound(view.cost, view.currency, view.unpriced, nonLocalCalls);
+  const cacheDisplay =
+    nonLocalCalls === 0
+      ? formatCost(0, view.currency)
+      : costBound(view.cacheSaved, view.currency, view.unpriced, nonLocalCalls);
 
   return (
     <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <MetricSummaryCard
         label="Cost at API rates"
-        value={costBound(view.cost, view.currency, view.unpriced, view.calls)}
+        value={costDisplay}
         detail={callsDescriptor}
         note={unpricedCaveat}
       />
@@ -295,10 +328,14 @@ export function Totals(props: { view: UsageView }) {
       <MetricSummaryCard
         label="Caching saved"
         detail={cacheDurationNote}
-        value={costBound(view.cacheSaved, view.currency, view.unpriced, view.calls)}
+        value={cacheDisplay}
       />
     </section>
   );
+}
+
+function modelRowKey(entry: { modelId: string; providerId?: string; local?: boolean }): string {
+  return `${entry.providerId ?? ""}:${entry.modelId}:${entry.local ? "local" : "cloud"}`;
 }
 
 export function DailyChart(props: { view: UsageView; basis: { label: string; detail: string } }) {
@@ -306,7 +343,7 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
   const isTokenMetric = view.metric === "tokens";
   const measure = (item: { cost: number; tokens: number }) => (isTokenMetric ? item.tokens : item.cost);
   const peakVal = Math.max(...view.days.map(measure), isTokenMetric ? 1 : 0.000001);
-  const modelSeq = view.models.map((m) => m.modelId);
+  const modelSeq = view.models.map((m) => modelRowKey(m));
   const tailDay = view.days[view.days.length - 1]?.day ?? "";
   const isTodayDate = (d: string) => d === view.today;
 
@@ -325,15 +362,18 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
       <div className="flex h-40 min-w-0 items-end gap-px overflow-hidden">
         {view.days.map((bucketDay) => {
           const isTodayBucket = isTodayDate(bucketDay.day);
+          const nonLocalDayCalls = Math.max(0, bucketDay.calls - bucketDay.localCalls);
           const tooltipContent = `${bucketDay.day}${isTodayBucket ? " (today so far)" : ""}: ${
             isTokenMetric
               ? `${formatTokens(bucketDay.tokens)} tokens`
-              : costBound(bucketDay.cost, view.currency, bucketDay.unpricedCalls, bucketDay.calls)
+              : nonLocalDayCalls === 0
+                ? formatCost(0, view.currency)
+                : costBound(bucketDay.cost, view.currency, bucketDay.unpricedCalls, nonLocalDayCalls)
           }`;
 
           const sortedSegments = bucketDay.byModel
             .slice()
-            .sort((a, b) => modelSeq.indexOf(a.modelId) - modelSeq.indexOf(b.modelId));
+            .sort((a, b) => modelSeq.indexOf(modelRowKey(a)) - modelSeq.indexOf(modelRowKey(b)));
 
           return (
             <div key={bucketDay.day} className="flex h-full min-w-0 flex-1 flex-col justify-end">
@@ -346,11 +386,12 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
                   )}
                 >
                   {sortedSegments.map((segment) => {
+                    const segKey = modelRowKey(segment);
                     const segHeight = Math.max((measure(segment) / peakVal) * 100, measure(segment) > 0 ? 1.5 : 0);
-                    const colorFill = resolveModelColor(modelSeq.indexOf(segment.modelId));
+                    const colorFill = resolveModelColor(modelSeq.indexOf(segKey));
                     return (
                       <div
-                        key={segment.modelId}
+                        key={segKey}
                         style={{ height: `${segHeight}%`, background: colorFill }}
                         className="w-full first:rounded-t-[3px] transition-opacity duration-100 group-hover/bar:opacity-80"
                       />
@@ -369,7 +410,7 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
       </footer>
 
       {!isTokenMetric && view.unpriced > 0 && (
-        <Tip label={unpricedReason(view.unpriced, view.unpricedUnrecorded)}>
+        <Tip label={unpricedReason(view.unpriced, view.unpricedUnrecorded, view.unpricedProviders, view.unrecordedProviders)}>
           <p tabIndex={0} className="mt-1 text-2xs text-subtle">
             Cost {excludedCallsNote(view.unpriced, view.unpricedUnrecorded)}
           </p>
@@ -383,6 +424,8 @@ export function Models(props: { view: UsageView }) {
   const { view } = props;
   const isTokenMetric = view.metric === "tokens";
   const ceiling = Math.max(...view.models.map((m) => (isTokenMetric ? m.tokens : m.cost)), isTokenMetric ? 1 : 0.000001);
+  const distinctProviders = new Set(view.models.map((m) => m.providerId).filter(Boolean));
+  const showProviderBadge = distinctProviders.size > 1;
 
   return (
     <section className="rounded-xl bg-raised px-4 py-4 shadow-panel">
@@ -392,13 +435,19 @@ export function Models(props: { view: UsageView }) {
           const modelVal = isTokenMetric ? modelRecord.tokens : modelRecord.cost;
           const barFraction = Math.max((modelVal / ceiling) * 100, 2);
           const barHue = resolveModelColor(idx);
+          const rowKey = `${modelRecord.providerId ?? ""}:${modelRecord.modelId}:${modelRecord.local ? "local" : "cloud"}`;
 
           return (
-            <article key={modelRecord.modelId} className="flex flex-col gap-1.5">
+            <article key={rowKey} className="flex flex-col gap-1.5">
               <div className="flex items-baseline justify-between gap-3">
                 <div className="flex min-w-0 items-baseline gap-1.5">
                   <span className="size-2 shrink-0 rounded-[3px]" style={{ background: barHue }} aria-hidden="true" />
                   <span className="truncate text-sm text-fg">{modelDisplayName(modelRecord.modelId)}</span>
+                  {modelRecord.local ? (
+                    <span className="shrink-0 rounded bg-active px-1 py-px text-2xs font-medium text-muted">local</span>
+                  ) : showProviderBadge && modelRecord.providerId ? (
+                    <span className="shrink-0 rounded bg-active px-1 py-px text-2xs font-medium text-muted">{modelRecord.providerId}</span>
+                  ) : null}
                   {modelRecord.contributor && (
                     <span className="shrink-0 rounded bg-active px-1 py-px text-2xs font-medium text-muted">contributor</span>
                   )}
@@ -406,7 +455,9 @@ export function Models(props: { view: UsageView }) {
                 <span className="shrink-0 text-sm text-fg tabular-nums">
                   {isTokenMetric
                     ? `${formatTokens(modelRecord.tokens)} tokens`
-                    : costBound(modelRecord.cost, view.currency, modelRecord.unpricedCalls, modelRecord.calls)}
+                    : modelRecord.local
+                      ? formatCost(0, view.currency)
+                      : costBound(modelRecord.cost, view.currency, modelRecord.unpricedCalls, modelRecord.calls)}
                 </span>
               </div>
               <div className="h-1.5 overflow-hidden rounded-full bg-sunken">
@@ -417,7 +468,7 @@ export function Models(props: { view: UsageView }) {
                 {formatTokens(modelRecord.outputTokens)} out
                 {modelRecord.price
                   ? ` · ${formatCost(modelRecord.price.input, view.currency)}/M in, ${formatCost(modelRecord.price.output, view.currency)}/M out`
-                  : ` · ${noPriceCaption(modelRecord.modelId)}`}
+                  : ` · ${noPriceCaption(modelRecord.modelId, modelRecord.providerId, modelRecord.local)}`}
               </p>
             </article>
           );
@@ -430,9 +481,12 @@ export function Models(props: { view: UsageView }) {
 function ThreadRowDetail(props: { thread: ThreadRow; view: UsageView; openable: boolean; note: string | null }) {
   const { thread, view, openable, note } = props;
   const isTokenMode = view.metric === "tokens";
+  const nonLocalThreadCalls = Math.max(0, thread.calls - thread.localCalls);
   const statFormatted = isTokenMode
     ? `${formatTokens(thread.tokens)} tokens`
-    : costBound(thread.cost, view.currency, thread.unpricedCalls, thread.calls);
+    : nonLocalThreadCalls === 0
+      ? formatCost(0, view.currency)
+      : costBound(thread.cost, view.currency, thread.unpricedCalls, nonLocalThreadCalls);
 
   return (
     <>
@@ -528,31 +582,47 @@ function EmptyUsage(props: { days: number; view: UsageView }) {
   );
 }
 
-export function ProviderQuotasSection() {
-  const quotaEntries = useApp((s) => s.providerQuotas ?? []);
+export function ProviderQuotasSection(props: { prominent?: boolean } = {}) {
+  const ctrl = useController();
+  const rawQuotaEntries = useApp((s) => s.providerQuotas ?? []);
+  const loading = useApp((s) => s.planUsageLoading);
+  const now = useNow(60_000, rawQuotaEntries.length > 0);
+  const quotaEntries = useMemo(() => sortProviderQuotas(rawQuotaEntries), [rawQuotaEntries]);
   if (quotaEntries.length === 0) return null;
 
+  const title = props.prominent ? "AI subscriptions & endpoints" : "Other AI subscriptions & endpoints";
+
   return (
-    <section aria-label="Other AI subscriptions and endpoints" className="mb-6 border-t border-line pt-5">
-      <div className="mb-3">
-        <h2 className="text-sm font-medium text-fg">Other AI subscriptions &amp; endpoints</h2>
-        <p className="mt-1 text-xs text-muted">
-          Allowance readings reported directly by official CLIs over stdio, alongside official dashboard links where numeric percentages are not exposed.
-        </p>
+    <section
+      aria-label={props.prominent ? "AI subscriptions and endpoints" : "Other AI subscriptions and endpoints"}
+      className={cn("mb-6", !props.prominent && "border-t border-line pt-5")}
+    >
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-sm font-medium text-fg">{title}</h2>
+          <p className="mt-1 text-xs text-muted">
+            Allowance readings reported directly by official CLIs over stdio, alongside official dashboard links where numeric percentages are not exposed.
+          </p>
+        </div>
+        <Button size="sm" variant="ghost" loading={loading} disabled={loading} onClick={() => void ctrl.loadPlanUsage({ refresh: true })}>
+          Refresh
+        </Button>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {quotaEntries.map((entry) => (
-          <ProviderQuotaCard key={`${entry.providerId}:${entry.accountId ?? "default"}`} quota={entry} />
+          <ProviderQuotaCard key={`${entry.providerId}:${entry.accountId ?? "default"}`} quota={entry} now={now} />
         ))}
       </div>
     </section>
   );
 }
 
-function ProviderQuotaCard(props: { quota: ProviderQuotaView }) {
-  const { quota } = props;
+function ProviderQuotaCard(props: { quota: ProviderQuotaView; now: number }) {
+  const { quota, now } = props;
   const cardTitle = quota.accountName ? `${quota.displayName} · ${quota.accountName}` : quota.displayName;
-  const activeTier = quota.usage?.tier ?? null;
+  const support = normalizeQuotaSupport(quota.quotaSupport);
+  const view = support === "windows" ? providerQuotaView(quota.usage, now) : null;
+  const activeTier = view?.tier ?? quota.usage?.tier ?? null;
 
   return (
     <div className="flex flex-col gap-2.5 rounded-xl bg-raised px-4 py-3.5 shadow-panel">
@@ -562,6 +632,11 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView }) {
           {activeTier && (
             <span className="shrink-0 rounded bg-active px-1.5 py-0.5 text-2xs font-medium text-muted uppercase">
               {activeTier}
+            </span>
+          )}
+          {quota.local && (
+            <span className="shrink-0 rounded bg-active px-1.5 py-0.5 text-2xs font-medium text-muted">
+              Local · $0
             </span>
           )}
         </div>
@@ -577,20 +652,41 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView }) {
         )}
       </header>
 
-      {quota.quotaSupport === "windows" ? (
-        quota.usage ? (
-          <div className="flex flex-col gap-2">
-            <QuotaWindowBar label="5-hour window" usedPercent={quota.usage.window.usedPercent} />
-            <QuotaWindowBar label="Weekly limit" usedPercent={quota.usage.weekly.usedPercent} />
+      {support === "windows" ? (
+        view ? (
+          <div className="flex flex-col gap-2.5">
+            {view.rows.map((row) => (
+              <QuotaWindowBar key={row.key} row={row} />
+            ))}
+            {view.extraLimits && view.extraLimits.length > 0 && (
+              <div className="flex flex-col gap-2 border-t border-line pt-2">
+                {view.extraLimits.map((extra) => (
+                  <div key={extra.id} className="flex flex-col gap-1.5">
+                    <p className="text-2xs font-medium text-muted">{extra.name}</p>
+                    {extra.rows.map((row) => (
+                      <QuotaWindowBar key={`${extra.id}:${row.key}`} row={row} />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className={cn("text-2xs tabular-nums", view.stale ? "text-warn-text" : "text-subtle")}>
+              Reported {view.age === "just now" ? "just now" : `${view.age} ago`}
+              {view.stale ? " · Refresh for latest reading" : ""}
+            </p>
           </div>
         ) : (
           <p className="text-xs leading-relaxed text-muted">
-            No live rate-limit window reported yet. Send a message in a thread using this login to observe its current 5-hour and weekly limits.
+            No live rate-limit window reported yet. Click Refresh or send a message in a thread using this login to fetch its current limits.
           </p>
         )
-      ) : quota.quotaSupport === "tier-only" ? (
+      ) : support === "tier-only" ? (
         <p className="text-xs leading-relaxed text-muted">
           This CLI does not expose numeric remaining percentages over stdio. Check the official usage dashboard for current subscription limits.
+        </p>
+      ) : quota.local ? (
+        <p className="text-xs leading-relaxed text-muted">
+          Local / Tailnet model server ($0 API cost). Token counts are included in the thread activity report below.
         </p>
       ) : (
         <p className="text-xs leading-relaxed text-muted">
@@ -601,22 +697,35 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView }) {
   );
 }
 
-function QuotaWindowBar(props: { label: string; usedPercent: number }) {
-  const usedVal = Math.max(0, Math.round(props.usedPercent));
-  const remainingVal = Math.max(0, 100 - usedVal);
-  const clampedWidth = Math.min(100, usedVal);
+function QuotaWindowBar(props: { row: PlanRow }) {
+  const { row } = props;
+  const usedVal = Math.max(0, row.percent);
+  const remainingVal = Math.max(0, row.remainingPercent);
+  const clampedWidth = Math.min(100, row.barPercent);
 
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2 text-2xs tabular-nums">
-        <span className="text-muted">{props.label}</span>
-        <span className="text-fg">{usedVal}% used · {remainingVal}% left</span>
+        <span className="text-muted">{row.label}</span>
+        <span className={cn(row.expired ? "text-subtle" : "text-fg")}>
+          {usedVal}% used · {remainingVal}% left
+        </span>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken">
         <div
-          className={cn("h-full rounded-full", usedVal >= 90 ? "bg-danger" : usedVal >= 75 ? "bg-warn" : "bg-accent")}
+          className={cn(
+            "h-full rounded-full",
+            usedVal >= 90 ? "bg-danger" : usedVal >= 75 ? "bg-warn" : "bg-accent",
+            row.expired && "opacity-40",
+          )}
           style={{ width: `${clampedWidth}%` }}
         />
+      </div>
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-2xs tabular-nums">
+        <span className={cn(row.expired ? "text-warn-text" : "text-subtle")}>{row.resets}</span>
+        <time dateTime={new Date(row.resetsAtMs).toISOString()} className="text-subtle">
+          {new Date(row.resetsAtMs).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })}
+        </time>
       </div>
     </div>
   );

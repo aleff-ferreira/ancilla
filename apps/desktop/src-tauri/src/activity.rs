@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -144,8 +145,8 @@ pub fn compute_coi(idle_seconds: u64, is_fullscreen: bool, in_call_or_dnd: bool,
     }
 }
 
-/// Zero-pixel OS idle and foreground window probe used when caller overrides are `None`.
-pub fn probe_os_activity() -> (u64, String, String) {
+/// Zero-pixel OS idle-time probe used by background activity polling without reading foreground window titles.
+pub fn probe_os_idle_seconds() -> u64 {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -156,8 +157,6 @@ pub fn probe_os_activity() -> (u64, String, String) {
         #[link(name = "user32")]
         extern "system" {
             fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
-            fn GetForegroundWindow() -> isize;
-            fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
         }
         #[link(name = "kernel32")]
         extern "system" {
@@ -168,11 +167,66 @@ pub fn probe_os_activity() -> (u64, String, String) {
                 cb_size: std::mem::size_of::<LastInputInfo>() as u32,
                 dw_time: 0,
             };
-            let idle_secs = if GetLastInputInfo(&mut lii) != 0 {
-                (GetTickCount().wrapping_sub(lii.dw_time) / 1000) as u64
-            } else {
-                0
-            };
+            if GetLastInputInfo(&mut lii) != 0 {
+                return (GetTickCount().wrapping_sub(lii.dw_time) / 1000) as u64;
+            }
+            return 0;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ioreg")
+            .args(["-r", "-d", "1", "-c", "IOHIDSystem"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.contains("\"HIDIdleTime\"") {
+                        if let Some(num_str) = line.split('=').nth(1) {
+                            if let Ok(ns) = num_str.trim().parse::<u64>() {
+                                return ns / 1_000_000_000;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("xprintidle")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(ms) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    return ms / 1000;
+                }
+            }
+        }
+        return 0;
+    }
+
+    #[allow(unreachable_code)]
+    0
+}
+
+/// On-demand foreground window metadata probe used strictly on explicit user-triggered window capture.
+pub fn probe_os_foreground_window() -> (String, String) {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> isize;
+            fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        }
+        unsafe {
             let hwnd = GetForegroundWindow();
             let mut buf = [0u16; 256];
             let title = if hwnd != 0 {
@@ -185,32 +239,12 @@ pub fn probe_os_activity() -> (u64, String, String) {
             } else {
                 String::new()
             };
-            return (idle_secs, String::new(), title);
+            return (String::new(), title);
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let mut idle_secs = 0u64;
-        if let Ok(out) = Command::new("ioreg")
-            .args(["-r", "-d", "1", "-c", "IOHIDSystem"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if line.contains("\"HIDIdleTime\"") {
-                        if let Some(num_str) = line.split('=').nth(1) {
-                            if let Ok(ns) = num_str.trim().parse::<u64>() {
-                                idle_secs = ns / 1_000_000_000;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let mut front_app = String::new();
         if let Ok(out) = Command::new("osascript")
             .args([
@@ -225,23 +259,11 @@ pub fn probe_os_activity() -> (u64, String, String) {
                 front_app = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
         }
-        return (idle_secs, front_app, String::new());
+        return (front_app, String::new());
     }
 
     #[cfg(target_os = "linux")]
     {
-        let mut idle_secs = 0u64;
-        if let Ok(out) = Command::new("xprintidle")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(ms) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    idle_secs = ms / 1000;
-                }
-            }
-        }
         let mut win_title = String::new();
         if let Ok(out) = Command::new("xdotool")
             .args(["getactivewindow", "getwindowname"])
@@ -253,11 +275,11 @@ pub fn probe_os_activity() -> (u64, String, String) {
                 win_title = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
         }
-        return (idle_secs, String::new(), win_title);
+        return (String::new(), win_title);
     }
 
     #[allow(unreachable_code)]
-    (0, String::new(), String::new())
+    (String::new(), String::new())
 }
 
 /// Probes Linux D-Bus `org.kde.StatusNotifierWatcher` or `org.freedesktop.StatusNotifierWatcher` so tray mode
@@ -368,13 +390,127 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
 }
 
 #[cfg(windows)]
-fn powershell_hidden() -> Command {
-    use std::os::windows::process::CommandExt;
-    const FLAG_CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new("powershell.exe");
-    cmd.creation_flags(FLAG_CREATE_NO_WINDOW);
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command"]);
-    cmd
+mod win_dpapi {
+    use core::ffi::c_void;
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    /// Protects bytes using native Win32 CurrentUser DPAPI without spawning any shell subprocess.
+    /// Produces the same DPAPI blob format as .NET `ProtectedData.Protect(bytes, null, CurrentUser)`.
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        if plain.is_empty() || plain.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut input_buf = plain.to_vec();
+        let data_in = DataBlob {
+            cb_data: input_buf.len() as u32,
+            pb_data: input_buf.as_mut_ptr(),
+        };
+        let mut data_out = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &data_in,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        for byte in &mut input_buf {
+            unsafe {
+                core::ptr::write_volatile(byte, 0);
+            }
+        }
+        if ok == 0 || data_out.pb_data.is_null() || data_out.cb_data == 0 {
+            return None;
+        }
+        let result = unsafe {
+            let slice = core::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
+            let out = slice.to_vec();
+            LocalFree(data_out.pb_data as *mut c_void);
+            out
+        };
+        Some(result)
+    }
+
+    /// Unprotects bytes previously encrypted with CurrentUser DPAPI directly via Crypt32.dll.
+    pub fn unprotect(encrypted: &[u8]) -> Option<Vec<u8>> {
+        if encrypted.is_empty() || encrypted.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut input_buf = encrypted.to_vec();
+        let data_in = DataBlob {
+            cb_data: input_buf.len() as u32,
+            pb_data: input_buf.as_mut_ptr(),
+        };
+        let mut data_out = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &data_in,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        if ok == 0 || data_out.pb_data.is_null() || data_out.cb_data == 0 {
+            return None;
+        }
+        let result = unsafe {
+            let slice = core::slice::from_raw_parts_mut(data_out.pb_data, data_out.cb_data as usize);
+            let out = slice.to_vec();
+            for byte in slice.iter_mut() {
+                core::ptr::write_volatile(byte, 0);
+            }
+            LocalFree(data_out.pb_data as *mut c_void);
+            out
+        };
+        Some(result)
+    }
 }
 
 /// Loads or creates the 256-bit AES-256-GCM master key via the OS keychain (`security` on macOS,
@@ -466,15 +602,15 @@ pub fn load_or_create_master_key(data_dir: Option<&Path>) -> Option<[u8; 32]> {
     {
         let dpapi_path = dir.join(".master-key.dpapi");
         if dpapi_path.is_file() {
-            if let Ok(out) = powershell_hidden()
-                .arg("Add-Type -AssemblyName System.Security; $enc = [IO.File]::ReadAllBytes($env:ANCILLA_DPAPI_FILE); $raw = [Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Text.Encoding]::ASCII.GetString($raw))")
-                .env("ANCILLA_DPAPI_FILE", &dpapi_path)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    if let Some(existing) = decode_hex_32(&String::from_utf8_lossy(&out.stdout)) {
+            if let Ok(encrypted) = std::fs::read(&dpapi_path) {
+                if let Some(mut decrypted) = win_dpapi::unprotect(&encrypted) {
+                    let existing = std::str::from_utf8(&decrypted).ok().and_then(decode_hex_32);
+                    for byte in &mut decrypted {
+                        unsafe {
+                            core::ptr::write_volatile(byte, 0);
+                        }
+                    }
+                    if let Some(existing) = existing {
                         return Some(existing);
                     }
                 }
@@ -482,16 +618,8 @@ pub fn load_or_create_master_key(data_dir: Option<&Path>) -> Option<[u8; 32]> {
         }
         let generated_hex = generate_hex_secret(32);
         if let Some(created) = decode_hex_32(&generated_hex) {
-            if let Ok(st) = powershell_hidden()
-                .arg("Add-Type -AssemblyName System.Security; $raw = [Text.Encoding]::ASCII.GetBytes($env:ANCILLA_DPAPI_HEX); $enc = [Security.Cryptography.ProtectedData]::Protect($raw, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [IO.File]::WriteAllBytes($env:ANCILLA_DPAPI_FILE, $enc)")
-                .env("ANCILLA_DPAPI_FILE", &dpapi_path)
-                .env("ANCILLA_DPAPI_HEX", &generated_hex)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                if st.success() && dpapi_path.is_file() {
+            if let Some(protected) = win_dpapi::protect(generated_hex.as_bytes()) {
+                if std::fs::write(&dpapi_path, &protected).is_ok() && dpapi_path.is_file() {
                     return Some(created);
                 }
             }
@@ -602,16 +730,12 @@ pub fn desktop_activity_snapshot(
     app_name: Option<String>,
     window_title: Option<String>,
 ) -> ActivitySnapshot {
-    let probed = if idle_seconds.is_none() || (app_name.is_none() && window_title.is_none()) {
-        Some(probe_os_activity())
-    } else {
-        None
-    };
-    let idle = idle_seconds.unwrap_or_else(|| probed.as_ref().map(|p| p.0).unwrap_or(0));
+    // Background activity polling reads idle time only (avoiding periodic foreground-window polling).
+    let idle = idle_seconds.unwrap_or_else(probe_os_idle_seconds);
     let fullscreen = is_fullscreen.unwrap_or(false);
     let dnd = in_call_or_dnd.unwrap_or(false);
-    let app = app_name.unwrap_or_else(|| probed.as_ref().map(|p| p.1.clone()).unwrap_or_default());
-    let title = window_title.unwrap_or_else(|| probed.as_ref().map(|p| p.2.clone()).unwrap_or_default());
+    let app = app_name.unwrap_or_default();
+    let title = window_title.unwrap_or_default();
     let blocked = is_blocked_window(&app, &title);
     let category = classify_app_category(&app, &title).to_string();
     let coi = compute_coi(idle, fullscreen, dnd, &category);
@@ -628,8 +752,7 @@ pub fn desktop_activity_snapshot(
 #[tauri::command]
 pub fn capture_active_window_context(app_name: String, window_title: String) -> WindowContextCapture {
     let (resolved_app, resolved_title) = if app_name.trim().is_empty() && window_title.trim().is_empty() {
-        let (_, p_app, p_title) = probe_os_activity();
-        (p_app, p_title)
+        probe_os_foreground_window()
     } else {
         (app_name, window_title)
     };
@@ -660,9 +783,47 @@ pub const IDLE_WEBVIEW_TEARDOWN_DELAY: Duration = Duration::from_secs(60);
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_app_category, compute_coi, decode_hex_32, generate_hex_secret, is_blocked_window,
-        load_or_create_master_key, wipe_and_remove_master_key_file, write_one_time_master_key_file,
+        capture_active_window_context, classify_app_category, compute_coi, decode_hex_32, desktop_activity_snapshot,
+        generate_hex_secret, is_blocked_window, load_or_create_master_key, wipe_and_remove_master_key_file,
+        write_one_time_master_key_file,
     };
+
+    #[test]
+    fn desktop_activity_snapshot_uses_explicit_overrides_without_foreground_probing() {
+        let idle_snap = desktop_activity_snapshot(Some(180), Some(false), Some(false), None, None);
+        assert_eq!(idle_snap.idle_seconds, 180);
+        assert_eq!(idle_snap.app_category, "general");
+        assert!(!idle_snap.blocked_for_capture);
+        assert!(idle_snap.coi < 0.3);
+
+        let blocked_snap = desktop_activity_snapshot(
+            Some(5),
+            Some(false),
+            Some(false),
+            Some("1Password".to_string()),
+            Some("Vault".to_string()),
+        );
+        assert_eq!(blocked_snap.app_category, "blocked");
+        assert!(blocked_snap.blocked_for_capture);
+        assert!(blocked_snap.coi >= 0.9);
+    }
+
+    #[test]
+    fn capture_active_window_context_refuses_sensitive_and_classifies_normal_windows() {
+        let blocked = capture_active_window_context("1Password".to_string(), "Vault".to_string());
+        assert!(!blocked.ok);
+        assert!(blocked.blocked);
+        assert_eq!(blocked.category, "blocked");
+        assert!(blocked.app_name.is_empty());
+        assert!(blocked.window_title.is_empty());
+
+        let allowed = capture_active_window_context("Code".to_string(), "main.rs".to_string());
+        assert!(allowed.ok);
+        assert!(!allowed.blocked);
+        assert_eq!(allowed.category, "ide");
+        assert_eq!(allowed.app_name, "Code");
+        assert_eq!(allowed.window_title, "main.rs");
+    }
 
     #[test]
     fn blocks_password_managers_private_browsing_and_banking_windows() {

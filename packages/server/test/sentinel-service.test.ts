@@ -73,12 +73,21 @@ describe("the collector process", () => {
     assert.equal(rig.collector.status().state, "unsupported");
   });
 
+  it("keeps COLLECTOR_SCRIPT free of inline C# Add-Type/DllImport P/Invoke while preserving LogonUI lock detection", () => {
+    assert.doesNotMatch(COLLECTOR_SCRIPT, /Add-Type/i);
+    assert.doesNotMatch(COLLECTOR_SCRIPT, /DllImport/i);
+    assert.doesNotMatch(COLLECTOR_SCRIPT, /GetLastInputInfo/i);
+    assert.doesNotMatch(COLLECTOR_SCRIPT, /ExecutionPolicy\s+Bypass/i);
+    assert.match(COLLECTOR_SCRIPT, /GetProcessesByName\('LogonUI'\)/);
+    assert.match(COLLECTOR_SCRIPT, /idle time cannot be read/);
+  });
+
   it("starts the script with a read-only command line, and is running once it says hello", async () => {
     const rig = collectorRig({ now: () => T0 });
     rig.collector.start(rig.hooks, T0 - 3 * HOUR);
     assert.equal(rig.calls.length, 1);
     const args = rig.calls[0]?.args ?? [];
-    assert.deepEqual(args.slice(0, 7), ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", join(rig.dir, "collector.ps1")]);
+    assert.deepEqual(args.slice(0, 7), ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "RemoteSigned", "-File", join(rig.dir, "collector.ps1")]);
     assert.deepEqual(args.slice(7), ["-ParentPid", "4242", "-SampleSeconds", "30", "-PresenceSeconds", "10", "-Since", new Date(T0 - 3 * HOUR).toISOString()]);
     assert.equal(readFileSync(join(rig.dir, "collector.ps1"), "utf8"), COLLECTOR_SCRIPT);
     assert.equal(rig.collector.status().state, "starting");

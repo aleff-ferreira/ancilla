@@ -3,6 +3,8 @@ import { useMemo } from "react";
 import { shallowEqual, useApp, useController, useNow } from "../../app/context.js";
 import { formatDuration, relativeTime } from "../../model/format.js";
 import { goalView, type GoalTone, type GoalView } from "../../model/goal.js";
+import { providerBadgeName } from "../../model/models.js";
+import { sessionLocalFlag } from "../../model/plan.js";
 import { turnsCost } from "../../model/usage.js";
 import { goalCostTip, goalCostValue, goalTokensTip, goalTokensValue } from "../../model/usage-labels.js";
 import { CloseCard } from "../requests/Requests.js";
@@ -133,11 +135,23 @@ function GoalCardBody(props: {
   const { view, elapsed, now, sessionId, running, readOnly, controller } = props;
   const modelCatalog = useApp((state) => state.models);
   const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
+  const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
+  const providerName = useApp((s) => {
+    const pid = s.sessions[sessionId]?.providerId ?? "muse";
+    if (pid === "muse") return "Muse";
+    return s.providers?.find((p) => p.id === pid)?.displayName ?? providerBadgeName(pid);
+  });
+  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
 
   const goalSpend = useMemo(() => {
     const threadFold = controller.store.get().threads[sessionId]?.fold;
-    return threadFold ? turnsCost(threadFold, view.turnIds, modelCatalog, isTruncated, view.startedAt) : null;
-  }, [view, modelCatalog, isTruncated, controller, sessionId]);
+    return threadFold
+      ? turnsCost(threadFold, view.turnIds, modelCatalog, isTruncated, view.startedAt, {
+          providerId,
+          local: localFlag,
+        })
+      : null;
+  }, [view, modelCatalog, isTruncated, controller, sessionId, providerId, localFlag]);
 
   const isBusy = useApp((s) => Boolean(s.busy[`goal:${sessionId}`]));
   const missingHistory = goalSpend?.partial ?? false;
@@ -165,12 +179,12 @@ function GoalCardBody(props: {
       <dl className="mt-3.5 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-5">
         <GoalMetricItem label={view.tone === "active" ? "Running for" : "Ran for"} value={elapsed === null ? "Not known" : formatDuration(elapsed) || "0s"} />
         <GoalMetricItem label="Turns" value={String(view.turns)} />
-        <Tip label={goalTokensTip(missingHistory, view.tokensUsed)}>
+        <Tip label={goalTokensTip(missingHistory, view.tokensUsed, providerName)}>
           <div tabIndex={0} className="cursor-default min-w-0">
             <GoalMetricItem label="Tokens" value={goalTokensValue(view.tokens, view.tokenBudget, missingHistory)} />
           </div>
         </Tip>
-        <Tip label={goalCostTip(goalSpend)}>
+        <Tip label={goalCostTip(goalSpend, providerId)}>
           <div tabIndex={0} className="cursor-default min-w-0">
             <GoalMetricItem label="Cost" value={goalCostValue(goalSpend)} />
           </div>

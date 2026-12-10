@@ -1,6 +1,6 @@
-import type { ModelOption, UsageBucket, UsageCoverage, UsageReport, UsageThread } from "../types.js";
+import type { ModelOption, ProviderId, UsageBucket, UsageCoverage, UsageReport, UsageThread } from "../types.js";
 import { formatTokens } from "./format.js";
-import { costOf, formatCost, priceOf, type TokenPrice } from "./pricing.js";
+import { costOf, formatCost, inferModelVendor, isLocalModel, priceOf, type TokenPrice } from "./pricing.js";
 import { atLeast, LOWER_BOUND, noPriceReason, NO_VALUE, unpricedWhy } from "./usage-labels.js";
 import { isUnrecordedModel } from "./usage.js";
 import { fillUsageDays, localDay } from "./usage-range.js";
@@ -38,6 +38,8 @@ export const NOT_COUNTED_NOTE = `${ONE_SHOT_NOTE} ${AGENT_SPEND_NOTE}`;
 
 export interface ModelRow {
   modelId: string;
+  providerId?: ProviderId;
+  local?: boolean;
   calls: number;
   promptTokens: number;
   cachedTokens: number;
@@ -56,10 +58,11 @@ export interface ModelRow {
 export interface DayRow {
   day: string;
   calls: number;
+  localCalls: number;
   cost: number;
   tokens: number;
   unpricedCalls: number;
-  byModel: { modelId: string; cost: number; tokens: number }[];
+  byModel: { modelId: string; providerId?: ProviderId; local?: boolean; cost: number; tokens: number }[];
 }
 
 export interface ThreadRow extends UsageThread {
@@ -68,6 +71,12 @@ export interface ThreadRow extends UsageThread {
   unpricedCalls: number;
   /** Of those, the calls that name no model, which is a different reason for having no price. */
   unpricedUnrecorded: number;
+  /** Calls executed on local / Tailnet models ($0 API spend, not unpriced). */
+  localCalls: number;
+  /** Providers responsible for unpriced cloud calls in this thread. */
+  unpricedProviders: string[];
+  /** Providers responsible for calls that did not record a model ID in this thread. */
+  unrecordedProviders?: string[];
 }
 
 export interface UsageView {
@@ -83,11 +92,17 @@ export interface UsageView {
   modelMs: number;
   /** What the cache saved on the calls that have a price. */
   cacheSaved: number;
-  /** Calls with no price. */
+  /** Cloud/subscription calls with no published price. Local ($0) calls are counted in `localCalls`, not here. */
   unpriced: number;
-  /** Of those, the calls that name no model (the `unknown` bucket): Meta is not the reason they have no price. */
+  /** Of those, the calls that name no model (the `unknown` bucket): vendor pricing is not the reason they have no price. */
   unpricedUnrecorded: number;
-  /** What the charts and rankings scale by: dollars, or tokens when not one call in the window has a price. */
+  /** Calls executed on local / self-hosted endpoints ($0 API cost). */
+  localCalls: number;
+  /** Providers/vendors responsible for named unpriced cloud calls in this window. */
+  unpricedProviders: string[];
+  /** Providers responsible for calls that did not record a model ID in this window. */
+  unrecordedProviders?: string[];
+  /** What the charts and rankings scale by: dollars, or tokens when not one call in the window has a cloud price. */
   metric: "cost" | "tokens";
   models: ModelRow[];
   days: DayRow[];
@@ -97,6 +112,7 @@ export interface UsageView {
   threadsTotal: number;
   /** The threads not listed, summed. */
   otherCalls: number;
+  otherLocalCalls: number;
   otherCost: number;
   otherTokens: number;
   otherUnpricedCalls: number;
@@ -111,6 +127,8 @@ export interface UsageView {
 
 interface Share {
   modelId: string;
+  providerId?: ProviderId;
+  local?: boolean;
   calls: number;
   promptTokens: number;
   outputTokens: number;
@@ -123,6 +141,7 @@ function sharesOf(thread: UsageThread): Share[] {
     thread.models ?? [
       {
         modelId: thread.modelIds[0] ?? "",
+        providerId: thread.providerId,
         calls: thread.calls,
         promptTokens: thread.promptTokens,
         outputTokens: thread.outputTokens,
@@ -143,7 +162,16 @@ function threadRow(thread: UsageThread, models: readonly ModelOption[]): ThreadR
   let cost = 0;
   let unpricedCalls = 0;
   let unpricedUnrecorded = 0;
+  let localCalls = 0;
+  const unpricedProviders = new Set<string>();
+  const unrecordedProviders = new Set<string>();
   for (const share of sharesOf(thread)) {
+    const shareProvider = share.providerId ?? thread.providerId;
+    const isLocal = isLocalModel(share.modelId, shareProvider, share.local);
+    if (isLocal) {
+      localCalls += share.calls;
+      continue;
+    }
     const price = priceOf(share.modelId, models);
     if (price) {
       cost += costOf(price, { promptTokens: share.promptTokens, outputTokens: share.outputTokens, cachedTokens: share.cachedTokens });
@@ -151,10 +179,22 @@ function threadRow(thread: UsageThread, models: readonly ModelOption[]): ThreadR
       unpricedCalls += share.calls;
       if (isUnrecordedModel(share.modelId)) {
         unpricedUnrecorded += share.calls;
+        if (shareProvider) unrecordedProviders.add(shareProvider);
+      } else {
+        unpricedProviders.add(inferModelVendor(share.modelId, shareProvider));
       }
     }
   }
-  return { ...thread, cost, tokens: thread.promptTokens + thread.outputTokens, unpricedCalls, unpricedUnrecorded };
+  return {
+    ...thread,
+    cost,
+    tokens: thread.promptTokens + thread.outputTokens,
+    unpricedCalls,
+    unpricedUnrecorded,
+    localCalls,
+    unpricedProviders: [...unpricedProviders],
+    ...(unrecordedProviders.size > 0 ? { unrecordedProviders: [...unrecordedProviders] } : {}),
+  };
 }
 
 export function summarize(report: UsageReport, models: readonly ModelOption[], now: Date = new Date()): UsageView {
@@ -170,17 +210,28 @@ export function summarize(report: UsageReport, models: readonly ModelOption[], n
   let cacheSaved = 0;
   let unpriced = 0;
   let unpricedUnrecorded = 0;
+  let localCalls = 0;
+  const unpricedProviderSet = new Set<string>();
+  const unrecordedProviderSet = new Set<string>();
   let currency = "USD";
 
   for (const bucket of report.buckets) {
-    const price = priceOf(bucket.modelId, models);
-    const amount = bucketCost(bucket, price);
+    const isLocal = isLocalModel(bucket.modelId, bucket.providerId, bucket.local);
+    const price = isLocal ? null : priceOf(bucket.modelId, models);
+    const amount = isLocal ? 0 : bucketCost(bucket, price);
     const tokens = bucket.promptTokens + bucket.outputTokens;
-    const unpricedCalls = price ? 0 : bucket.calls;
-    if (!price) {
+    const unpricedCalls = isLocal || price ? 0 : bucket.calls;
+    if (isLocal) {
+      localCalls += bucket.calls;
+    } else if (!price) {
       unpriced += bucket.calls;
       if (isUnrecordedModel(bucket.modelId)) {
         unpricedUnrecorded += bucket.calls;
+        if (bucket.providerId) {
+          unrecordedProviderSet.add(bucket.providerId);
+        }
+      } else {
+        unpricedProviderSet.add(inferModelVendor(bucket.modelId, bucket.providerId));
       }
     } else {
       currency = price.currency;
@@ -194,8 +245,11 @@ export function summarize(report: UsageReport, models: readonly ModelOption[], n
     reasoningTokens += bucket.reasoningTokens;
     modelMs += bucket.durationMs;
 
-    const row = byModel.get(bucket.modelId) ?? {
+    const modelKey = `${bucket.providerId ?? ""}|${bucket.modelId}|${isLocal ? "1" : "0"}`;
+    const row = byModel.get(modelKey) ?? {
       modelId: bucket.modelId,
+      ...(bucket.providerId ? { providerId: bucket.providerId } : {}),
+      ...(isLocal ? { local: true } : {}),
       calls: 0,
       promptTokens: 0,
       cachedTokens: 0,
@@ -215,25 +269,37 @@ export function summarize(report: UsageReport, models: readonly ModelOption[], n
     row.tokens += tokens;
     row.cost += amount;
     row.unpricedCalls += unpricedCalls;
-    byModel.set(bucket.modelId, row);
+    byModel.set(modelKey, row);
 
-    const day = byDay.get(bucket.day) ?? { day: bucket.day, calls: 0, cost: 0, tokens: 0, unpricedCalls: 0, byModel: [] };
+    const day = byDay.get(bucket.day) ?? { day: bucket.day, calls: 0, localCalls: 0, cost: 0, tokens: 0, unpricedCalls: 0, byModel: [] };
     day.calls += bucket.calls;
+    if (isLocal) day.localCalls += bucket.calls;
     day.cost += amount;
     day.tokens += tokens;
     day.unpricedCalls += unpricedCalls;
-    const slice = day.byModel.find((s) => s.modelId === bucket.modelId);
+    const slice = day.byModel.find(
+      (s) =>
+        s.modelId === bucket.modelId &&
+        (s.providerId ?? undefined) === (bucket.providerId ?? undefined) &&
+        Boolean(s.local) === isLocal,
+    );
     if (slice) {
       slice.cost += amount;
       slice.tokens += tokens;
     } else {
-      day.byModel.push({ modelId: bucket.modelId, cost: amount, tokens });
+      day.byModel.push({
+        modelId: bucket.modelId,
+        ...(bucket.providerId ? { providerId: bucket.providerId } : {}),
+        ...(isLocal ? { local: true } : {}),
+        cost: amount,
+        tokens,
+      });
     }
     byDay.set(bucket.day, day);
   }
 
-  // When nothing in the window has a price, dollars say nothing: everything is ranked and drawn by tokens.
-  const metric: UsageView["metric"] = calls > 0 && unpriced >= calls ? "tokens" : "cost";
+  // When no cloud call in the window has a price (all unpriced or local $0), dollars say nothing: draw by tokens.
+  const metric: UsageView["metric"] = calls > 0 && unpriced + localCalls >= calls ? "tokens" : "cost";
   const modelRows = [...byModel.values()].sort((a, b) => b.cost - a.cost || b.tokens - a.tokens || b.calls - a.calls);
 
   // Cut after every thread is priced, so what the list leaves out is still counted and can be said.
@@ -254,17 +320,21 @@ export function summarize(report: UsageReport, models: readonly ModelOption[], n
     cacheSaved,
     unpriced,
     unpricedUnrecorded,
+    localCalls,
+    unpricedProviders: [...unpricedProviderSet],
+    ...(unrecordedProviderSet.size > 0 ? { unrecordedProviders: [...unrecordedProviderSet] } : {}),
     metric,
     models: modelRows,
     days: fillUsageDays(
       [...byDay.values()],
       report,
-      (day) => ({ day, calls: 0, cost: 0, tokens: 0, unpricedCalls: 0, byModel: [] }),
+      (day) => ({ day, calls: 0, localCalls: 0, cost: 0, tokens: 0, unpricedCalls: 0, byModel: [] }),
       now,
     ),
     threads: listed,
     threadsTotal: priced.length,
     otherCalls: others.reduce((sum, thread) => sum + thread.calls, 0),
+    otherLocalCalls: others.reduce((sum, thread) => sum + thread.localCalls, 0),
     otherCost: others.reduce((sum, thread) => sum + thread.cost, 0),
     otherTokens: others.reduce((sum, thread) => sum + thread.tokens, 0),
     otherUnpricedCalls: others.reduce((sum, thread) => sum + thread.unpricedCalls, 0),
@@ -304,10 +374,20 @@ function noPriceClause(count: number, unrecorded: number): string {
 /**
  * Why calls have no price: the reason for each cause that applies. `unpriced` counts the calls with no price and
  * `unrecorded` the ones among them that name no model, so a report with only such calls is not explained as a
- * model Meta does not price, and one with both says both.
+ * model a provider does not price, and one with both says both.
  */
-export function unpricedReason(unpriced: number, unrecorded: number = 0): string {
-  return unpricedWhy({ unpricedModel: unpriced > unrecorded, unknownModel: unrecorded > 0 });
+export function unpricedReason(
+  unpriced: number,
+  unrecorded: number = 0,
+  providers?: readonly string[],
+  unrecordedProviders?: readonly string[],
+): string {
+  const unknownProviders = unrecordedProviders ?? providers;
+  const cause =
+    providers !== undefined && providers.length > 0
+      ? { unpricedModel: unpriced > unrecorded, unknownModel: unrecorded > 0, unpricedVendors: providers }
+      : { unpricedModel: unpriced > unrecorded, unknownModel: unrecorded > 0 };
+  return unpricedWhy(cause, unknownProviders);
 }
 
 /** The totals card line for calls that cannot be priced. */
@@ -321,22 +401,49 @@ export function excludedCallsNote(count: number, unrecorded: number = 0): string
 }
 
 /** The tooltip that explains a missing price, for the places that say it in a few words. */
-export function noPriceTip(count: number, unrecorded: number = 0): string {
-  return `${unpricedCallsNote(count, unrecorded)}. ${unpricedReason(count, unrecorded)}.`;
+export function noPriceTip(
+  count: number,
+  unrecorded: number = 0,
+  providers?: readonly string[],
+  unrecordedProviders?: readonly string[],
+): string {
+  return `${unpricedCallsNote(count, unrecorded)}. ${unpricedReason(count, unrecorded, providers, unrecordedProviders)}.`;
 }
 
-/** The line under a model that has no price: why, in the words that fit its id. */
-export function noPriceCaption(modelId: string): string {
-  return `${isUnrecordedModel(modelId) ? "no price" : "no published price"}. ${noPriceReason(modelId)}`;
+/** The line under a model that has no price: why, in the words that fit its provider/id. */
+export function noPriceCaption(modelId: string, providerId?: string | null, local?: boolean): string {
+  if (isLocalModel(modelId, providerId, local)) {
+    return "local model · $0 API cost";
+  }
+  return `${isUnrecordedModel(modelId) ? "no price" : "no published price"}. ${noPriceReason(modelId, providerId, local)}`;
 }
 
 /** How a thread's calls split between priced and not, or null when every call is priced. */
-export function threadPriceNote(thread: Pick<ThreadRow, "calls" | "unpricedCalls"> & { unpricedUnrecorded?: number }): string | null {
+export function threadPriceNote(
+  thread: Pick<ThreadRow, "calls" | "unpricedCalls"> & {
+    unpricedUnrecorded?: number;
+    unpricedProviders?: readonly string[];
+    unrecordedProviders?: readonly string[];
+    providerId?: string;
+  },
+): string | null {
   if (thread.unpricedCalls <= 0) {
     return null;
   }
   const unrecorded = thread.unpricedUnrecorded ?? 0;
-  return `${thread.unpricedCalls} of ${plural(thread.calls, "call has", "calls have")} ${noPriceClause(thread.unpricedCalls, unrecorded)}. ${unpricedReason(thread.unpricedCalls, unrecorded)}.`;
+  const providers =
+    thread.unpricedProviders !== undefined
+      ? thread.unpricedProviders
+      : thread.providerId
+        ? [thread.providerId]
+        : undefined;
+  const unknownProviders =
+    thread.unrecordedProviders !== undefined
+      ? thread.unrecordedProviders
+      : thread.providerId
+        ? [thread.providerId]
+        : undefined;
+  return `${thread.unpricedCalls} of ${plural(thread.calls, "call has", "calls have")} ${noPriceClause(thread.unpricedCalls, unrecorded)}. ${unpricedReason(thread.unpricedCalls, unrecorded, providers, unknownProviders)}.`;
 }
 
 /** What the thread list is cut to, or null when it shows every thread. */
@@ -344,10 +451,13 @@ export function threadsCutNote(view: UsageView): string | null {
   if (view.threadsTotal <= view.threads.length) {
     return null;
   }
+  const otherNonLocal = Math.max(0, view.otherCalls - view.otherLocalCalls);
   const others =
     view.metric === "tokens"
       ? `${formatTokens(view.otherTokens)} tokens`
-      : costBound(view.otherCost, view.currency, view.otherUnpricedCalls, view.otherCalls);
+      : otherNonLocal === 0
+        ? formatCost(0, view.currency)
+        : costBound(view.otherCost, view.currency, view.otherUnpricedCalls, otherNonLocal);
   return `Showing top ${view.threads.length} of ${view.threadsTotal} threads, others ${others}`;
 }
 

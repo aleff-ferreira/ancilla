@@ -39,6 +39,7 @@ env:
     - **Full App Control & Hardened Computer/Terminal Use:** Expands `control_app` with full `ancilla`, `fs`, `terminal`, and `computer` gateways covering projects, threads, providers, local runtime management, orchestrator control, task lifecycle actions (create, extend, pause, resume, retry, confirm), memory, settings, navigation, interactive POSIX PTY terminal sessions, clipboard/browser/desktop automation, spelled-letter normalization, and fuzzy project resolution.
     - **Emergent Convergence Multi-Model Orchestrator:** Adds the `emergent-convergence` strategy, dialectical debate, iterative reflexion, certainty-weighted arbitration, epistemic decomposition, and recursive refinement synergies, structured hypothesis and mission checklist tracking across `verifying`/`refining`/`debating` phases, composite epistemic convergence scoring (including Page's Diversity Prediction Theorem), and local GPU group serialization to prevent slot/vision prefill stalls.
     - **Voice, Host & Execution Hardening:** Integrates `ComputerTools` into the voice assistant host, bounds local workspace batch image reads in `apiAgentHost`, adds companion `MeshCache` catalog/info caching, and enforces executor read-only and write approval policies in the orchestrator runner.
+    - **Windows Defender Hygiene, Signing Readiness & Accurate Multi-Provider Quotas:** Eliminates Windows Defender heuristic triggers (`ProtectedData` PowerShell calls, background `GetWindowTextW` polling, inline C# `Add-Type`, `-EncodedCommand`, `ExecutionPolicy Bypass`, `irm | iex`, and default temp `.ps1` droppers), adds multi-backend Windows Authenticode signing (`scripts/sign-windows.ps1`, RFC 3161 TSP, OpenJS `node.exe` signature preservation), and fixes multi-provider quota probing, cached/thought token math, and `$0` local vs. cloud billing/attribution across Usage, PlanMeter, Transcript, CostPanel, ContextPanel, GoalPanel, and KpiStrip.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
@@ -148,6 +149,136 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/check-signing-key.mjs
       - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
+      - name: Check Windows Authenticode signing configuration
+        id: signpath_config
+        shell: bash
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          set -euo pipefail
+          # Use forward-slash Windows paths (`cygpath -m`) so tauri-action's argv tokenizer never eats backslashes.
+          conf_win="$(cygpath -m "$RUNNER_TEMP/windows-signing.conf.json" 2>/dev/null || printf '%s' "$RUNNER_TEMP/windows-signing.conf.json")"
+          if [ -n "${AZURE_SIGNING_ENDPOINT}" ] && [ -n "${AZURE_SIGNING_ACCOUNT}" ] && [ -n "${AZURE_SIGNING_PROFILE}" ] && [ -n "${AZURE_TENANT_ID}" ] && [ -n "${AZURE_CLIENT_ID}" ] && [ -n "${AZURE_CLIENT_SECRET}" ]; then
+            echo "mode=azure" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "inline_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "tauri_args=--target x86_64-pc-windows-msvc --config ${conf_win}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${WINDOWS_CERTIFICATE_BASE64}" ]; then
+            echo "mode=pfx" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "inline_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "tauri_args=--target x86_64-pc-windows-msvc --config ${conf_win}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${SIGNPATH_API_TOKEN}" ] && [ -n "${SIGNPATH_ORG_ID}" ] && [ -n "${SIGNPATH_PROJECT_SLUG}" ] && [ -n "${SIGNPATH_SIGNING_POLICY_SLUG}" ]; then
+            echo "mode=signpath" >> "$GITHUB_OUTPUT"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "inline_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "tauri_args=--target x86_64-pc-windows-msvc --config ${conf_win}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "inline_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "tauri_args=--target x86_64-pc-windows-msvc" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Windows Authenticode signing not configured::No Azure Artifact Signing (AZURE_SIGNING_*), PFX (WINDOWS_CERTIFICATE_BASE64), or SignPath (SIGNPATH_*) secrets are configured; unsigned Windows builds will trigger SmartScreen and Defender heuristics (docs/RELEASING.md)."
+          fi
+      - name: Prepare inline Windows Authenticode signing configuration
+        if: steps.signpath_config.outputs.inline_enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signpath_config.outputs.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SIGNING_MODE -eq 'azure') {
+            $pkgDir = Join-Path $env:RUNNER_TEMP 'trusted-signing-client'
+            New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+            $nupkg = Join-Path $pkgDir 'Microsoft.Trusted.Signing.Client.zip'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/1.0.95' -OutFile $nupkg
+            Expand-Archive -LiteralPath $nupkg -DestinationPath (Join-Path $pkgDir 'pkg') -Force
+            $dlib = Get-ChildItem -Path (Join-Path $pkgDir 'pkg') -Filter 'Azure.CodeSigning.Dlib.dll' -Recurse |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Select-Object -First 1
+            if (-not $dlib) { throw 'Azure.CodeSigning.Dlib.dll (x64) not found in Microsoft.Trusted.Signing.Client package.' }
+            $dlibSig = Get-AuthenticodeSignature -FilePath $dlib.FullName
+            if ($dlibSig.Status -ne 'Valid' -or $dlibSig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+              throw "Azure.CodeSigning.Dlib.dll signature verification failed ($($dlibSig.Status)): $($dlibSig.SignerCertificate.Subject)"
+            }
+            "AZURE_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          $scriptPath = Join-Path $env:GITHUB_WORKSPACE 'scripts\sign-windows.ps1'
+          $wifiPs1 = Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\src-tauri\resources\windows-private-wifi.ps1'
+          $voicePs1 = Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\src-tauri\resources\local-voice\start-local-voice-models.ps1'
+          $signCmd = @{
+            cmd  = 'powershell.exe'
+            args = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', $scriptPath, '%1')
+          }
+          $beforeBundle = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$scriptPath`" `"$wifiPs1`" `"$voicePs1`""
+          $confPath = Join-Path $env:RUNNER_TEMP 'windows-signing.conf.json'
+          $confJson = @{
+            build  = @{ beforeBundleCommand = $beforeBundle }
+            bundle = @{ windows = @{ signCommand = $signCmd } }
+          } | ConvertTo-Json -Depth 6
+          [IO.File]::WriteAllText($confPath, $confJson, [Text.UTF8Encoding]::new($false))
+      - name: Pre-build Windows application binary for SignPath
+        if: steps.signpath_config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          ANCILLA_NODE_TARGET: x86_64-pc-windows-msvc
+        run: |
+          set -euo pipefail
+          npm run build --workspace @ancilla/web
+          npm run bundle:server --workspace ancilla-desktop
+          npm run fetch:node --workspace ancilla-desktop
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+          test -f apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/ancilla.exe
+      - name: Upload Windows application binary for SignPath
+        id: upload_windows_app
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-unsigned-app
+          path: apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/ancilla.exe
+          retention-days: 1
+      - name: Sign Windows application binary with SignPath
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload_windows_app.outputs.artifact-id }}
+          wait-for-completion: true
+          skip-decompress: true
+          output-artifact-directory: ${{ runner.temp }}/signed-windows-app
+      - name: Install signed Windows application binary
+        if: steps.signpath_config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNED_APP_DIR: ${{ runner.temp }}/signed-windows-app
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedApp = Join-Path $env:SIGNED_APP_DIR 'ancilla.exe'
+          if (-not (Test-Path -LiteralPath $signedApp)) { throw "Signed ancilla.exe missing at $signedApp" }
+          $sig = Get-AuthenticodeSignature -FilePath $signedApp
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature check failed for ancilla.exe ($($sig.Status)): $($sig.StatusMessage)"
+          }
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\ancilla.exe'
+          Copy-Item -Force -LiteralPath $signedApp -Destination $dest
+          $beforeBundle = "powershell.exe -NoProfile -NonInteractive -Command `"`$ErrorActionPreference = 'Stop'; Copy-Item -Force -LiteralPath '$signedApp' -Destination '$dest'`""
+          $confPath = Join-Path $env:RUNNER_TEMP 'windows-signing.conf.json'
+          $confJson = @{ build = @{ beforeBundleCommand = $beforeBundle } } | ConvertTo-Json -Depth 4
+          [IO.File]::WriteAllText($confPath, $confJson, [Text.UTF8Encoding]::new($false))
       # Pinned to a commit: this step holds the updater signing key, so a moved tag must not change what runs.
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -161,6 +292,14 @@ jobs:
           # either way: it takes this variable when it is set, even to nothing, and when it is not, falls back to empty
           # because CI is set, as on every runner (tauri-cli's sign_updaters). Set the secret only for a key with one.
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: "Ancilla ${{ env.RELEASE_TAG }}"
@@ -172,34 +311,23 @@ jobs:
           prerelease: ${{ env.RELEASE_PRERELEASE }}
           # GitHub sometimes refuses a large asset upload ("Error saving asset"); retrying saves a manual job rerun.
           retryAttempts: 3
-          args: --target x86_64-pc-windows-msvc
-      - name: Check Windows Authenticode signing configuration
-        id: signpath_config
+          args: ${{ steps.signpath_config.outputs.tauri_args }}
+      - name: Locate built Windows installer
+        id: windows_installer
         shell: bash
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
         run: |
           set -euo pipefail
           installers=(apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe)
           [ "${#installers[@]}" -eq 1 ]
           echo "installer_path=${installers[0]}" >> "$GITHUB_OUTPUT"
           echo "installer_name=$(basename "${installers[0]}")" >> "$GITHUB_OUTPUT"
-          if [ -n "${SIGNPATH_API_TOKEN}" ] && [ -n "${SIGNPATH_ORG_ID}" ] && [ -n "${SIGNPATH_PROJECT_SLUG}" ] && [ -n "${SIGNPATH_SIGNING_POLICY_SLUG}" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=SignPath signing not configured::SIGNPATH_API_TOKEN / SIGNPATH_ORG_ID / SIGNPATH_PROJECT_SLUG / SIGNPATH_SIGNING_POLICY_SLUG secrets are not all set; keeping unsigned Windows installer (docs/RELEASING.md)."
-          fi
       - name: Upload Windows installer for SignPath
         id: upload_windows
         if: steps.signpath_config.outputs.enabled == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-unsigned-installer
-          path: ${{ steps.signpath_config.outputs.installer_path }}
+          path: ${{ steps.windows_installer.outputs.installer_path }}
           retention-days: 1
       - name: Sign Windows installer with SignPath
         if: steps.signpath_config.outputs.enabled == 'true'
@@ -215,34 +343,48 @@ jobs:
           output-artifact-directory: ${{ runner.temp }}/signed-windows
       - name: Verify Authenticode signature and re-sign updater artifact
         id: signpath_resign
-        if: steps.signpath_config.outputs.enabled == 'true'
+        if: steps.signpath_config.outputs.mode != 'none'
         shell: pwsh
         env:
+          SIGNING_MODE: ${{ steps.signpath_config.outputs.mode }}
           SIGNED_DIR: ${{ runner.temp }}/signed-windows
-          INSTALLER_NAME: ${{ steps.signpath_config.outputs.installer_name }}
+          INSTALLER_PATH: ${{ steps.windows_installer.outputs.installer_path }}
+          INSTALLER_NAME: ${{ steps.windows_installer.outputs.installer_name }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:SIGNED_DIR $env:INSTALLER_NAME
+          $appExe = Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\ancilla.exe'
+          if (-not (Test-Path -LiteralPath $appExe)) { throw "Built ancilla.exe missing at $appExe" }
+          $appSig = Get-AuthenticodeSignature -FilePath $appExe
+          if ($appSig.Status -ne 'Valid') {
+            throw "Authenticode signature check failed for ancilla.exe ($($appSig.Status)): $($appSig.StatusMessage)"
+          }
+          if ($env:SIGNING_MODE -eq 'signpath') {
+            $exe = Join-Path $env:SIGNED_DIR $env:INSTALLER_NAME
+          } else {
+            $exe = Join-Path $env:GITHUB_WORKSPACE $env:INSTALLER_PATH
+          }
           if (-not (Test-Path -LiteralPath $exe)) { throw "Signed installer missing at $exe" }
           $sig = Get-AuthenticodeSignature -FilePath $exe
           if ($sig.Status -ne 'Valid') {
             throw "Authenticode signature check failed ($($sig.Status)): $($sig.StatusMessage)"
           }
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
-          }
-          Remove-Item -Force -ErrorAction SilentlyContinue "$exe.sig"
-          & "$env:GITHUB_WORKSPACE\node_modules\.bin\tauri.cmd" signer sign $exe
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$exe.sig")) {
-            throw 'Failed to re-sign Authenticode-signed Windows installer for updater'
+          if ($env:SIGNING_MODE -eq 'signpath') {
+            if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+              $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+            }
+            Remove-Item -Force -ErrorAction SilentlyContinue "$exe.sig"
+            & "$env:GITHUB_WORKSPACE\node_modules\.bin\tauri.cmd" signer sign $exe
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$exe.sig")) {
+              throw 'Failed to re-sign Authenticode-signed Windows installer for updater'
+            }
           }
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "path=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Verify signed Windows installer against trusted updater key
-        if: steps.signpath_config.outputs.enabled == 'true'
+        if: steps.signpath_config.outputs.mode != 'none'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

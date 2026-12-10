@@ -410,14 +410,47 @@ export class AcpAgentHost implements AgentHost {
 
       const usage = asRecord(reply?.["usage"]);
       if (usage) {
-        const inTok = Number(usage["inputTokens"] ?? usage["input_tokens"] ?? 0);
+        const hasCamelInput = usage["inputTokens"] !== undefined;
+        const rawIn = Number(usage["inputTokens"] ?? usage["input_tokens"] ?? 0);
         const outTok = Number(usage["outputTokens"] ?? usage["output_tokens"] ?? 0);
-        const cachedTok = Number(usage["cachedReadTokens"] ?? usage["cache_read_input_tokens"] ?? 0);
-        if (inTok > 0 || outTok > 0) {
+        const rawCached = Number(usage["cachedReadTokens"] ?? usage["cache_read_input_tokens"] ?? 0);
+        const cacheWriteTok = Number(usage["cachedWriteTokens"] ?? usage["cache_creation_input_tokens"] ?? 0);
+        const reasoningTok = Number(usage["thoughtTokens"] ?? usage["reasoningTokens"] ?? usage["reasoning_tokens"] ?? 0);
+        const totalTok = Number(usage["totalTokens"] ?? usage["total_tokens"] ?? 0);
+        const safeIn = Number.isFinite(rawIn) ? Math.max(0, rawIn) : 0;
+        const safeOut = Number.isFinite(outTok) ? Math.max(0, outTok) : 0;
+        const safeCached = Number.isFinite(rawCached) ? Math.max(0, rawCached) : 0;
+        const safeWrite = Number.isFinite(cacheWriteTok) ? Math.max(0, cacheWriteTok) : 0;
+        const safeReasoning = Number.isFinite(reasoningTok) ? Math.max(0, reasoningTok) : 0;
+
+        // ACP camelCase `inputTokens` includes cached read tokens (OpenAI/Gemini convention) unless
+        // `totalTokens` explicitly proves `inputTokens` and `cachedReadTokens` are disjoint (taking
+        // `cachedWriteTokens` and `thoughtTokens`/`reasoningTokens` into account so thought tokens
+        // never falsely trigger additive double-counting of cached reads).
+        const inclusiveMatchesTotal =
+          Number.isFinite(totalTok) &&
+          totalTok > 0 &&
+          (totalTok === safeIn + safeOut + safeWrite ||
+            (safeReasoning > 0 && totalTok === safeIn + safeOut + safeWrite + safeReasoning));
+        const additiveTotalFloor = safeIn + safeOut + safeCached + safeWrite + safeReasoning;
+        const camelInputIsAdditive =
+          hasCamelInput &&
+          Number.isFinite(totalTok) &&
+          totalTok > 0 &&
+          safeCached > 0 &&
+          !inclusiveMatchesTotal &&
+          (totalTok === safeIn + safeOut + safeCached + safeWrite || totalTok >= additiveTotalFloor);
+        const cachedIncludesInInput = hasCamelInput && !camelInputIsAdditive;
+        const clampedCached = cachedIncludesInInput ? Math.min(safeIn, safeCached) : safeCached;
+        const uncachedInput = cachedIncludesInInput ? Math.max(0, safeIn - clampedCached) : safeIn;
+
+        if (uncachedInput > 0 || safeOut > 0 || clampedCached > 0 || safeWrite > 0) {
           this.runtime.recordTokenUsage(session, turnId, {
-            inputTokens: inTok,
-            outputTokens: outTok,
-            cacheReadTokens: cachedTok,
+            inputTokens: uncachedInput,
+            outputTokens: safeOut,
+            cacheReadTokens: clampedCached,
+            cacheWriteTokens: safeWrite,
+            reasoningTokens: safeReasoning,
             durationMs: Date.now() - startedAt,
           });
         }
@@ -543,6 +576,16 @@ export class AcpAgentHost implements AgentHost {
       const current = this.captureModelsFromSessionReply({ configOptions: update["configOptions"] });
       if (session && current) {
         this.runtime.recordModelResolved(session, current);
+      }
+      return;
+    }
+    if (kind === "usage_update") {
+      if (session) {
+        const used = Number(update["used"]);
+        const size = Number(update["size"]);
+        if (Number.isFinite(used) && used >= 0) {
+          this.runtime.emitContextUsage(session, used, Number.isFinite(size) && size > 0 ? size : undefined);
+        }
       }
       return;
     }

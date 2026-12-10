@@ -8,7 +8,7 @@ import { TooltipProvider } from "../src/components/ui/overlays.js";
 import type { AncillaController } from "../src/model/controller.js";
 import { defaultPrefs, initialState, Store, type AppState } from "../src/model/store.js";
 import { NO_MODEL_REASON } from "../src/model/usage-labels.js";
-import { AGENT_SPEND_NOTE, loadFailed, loadSucceeded, NO_LOAD, summarize, TOP_THREADS, type UsageLoad } from "../src/model/usage-report.js";
+import { AGENT_SPEND_NOTE, loadFailed, loadSucceeded, NO_LOAD, noPriceTip, summarize, TOP_THREADS, type UsageLoad } from "../src/model/usage-report.js";
 import { dayBasis } from "../src/model/usage-range.js";
 import type { UsageBucket, UsageReport, UsageThread } from "../src/types.js";
 
@@ -322,5 +322,204 @@ describe("usage page: the thread list", () => {
     const plain = render(createElement(Threads, { view, sessions: {}, sessionsLoaded: true }));
     assert.equal(buttons(plain).length, 0);
     assert.match(plain, /<span tabindex="0"[^>]*>≥ \$\d/, "the value itself is the tab stop when there is no button");
+  });
+});
+
+describe("usage page: multi-provider & local model pricing attribution", () => {
+  it("never blames Meta for local models or Codex models, treats local models as $0 (not unpriced), and keeps Meta wording for Muse", () => {
+    const mixedProviders = summarize(
+      report(
+        [
+          { ...bucket("qwen4", 188, "2026-09-15"), providerId: "api", local: true },
+          { ...bucket("unsloth/Qwen4-35B-A3B-GGUF", 77, "2026-09-15"), providerId: "api", local: true },
+          { ...bucket("medgemma", 11, "2026-09-15"), providerId: "api", local: true },
+          { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "codex" },
+          { ...bucket(WONDER_FULL, 22, "2026-09-15"), providerId: "muse" },
+        ],
+        [
+          thread("t-local", "qwen4", 188, {
+            providerId: "api",
+            models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 188, promptTokens: 18_800_000, outputTokens: 1_880_000, cachedTokens: 0 }],
+          }),
+          thread("t-codex", "gpt-6.2-sol", 4, {
+            providerId: "codex",
+            models: [{ modelId: "gpt-6.2-sol", providerId: "codex", calls: 4, promptTokens: 92_927, outputTokens: 8_703, cachedTokens: 0 }],
+          }),
+          thread("t-muse", WONDER_FULL, 22, {
+            providerId: "muse",
+            models: [{ modelId: WONDER_FULL, providerId: "muse", calls: 22, promptTokens: 684_270, outputTokens: 22_403, cachedTokens: 0 }],
+          }),
+        ],
+      ),
+      [],
+      NOW,
+    );
+
+    assert.equal(mixedProviders.localCalls, 276);
+    assert.equal(mixedProviders.unpriced, 26, "local calls must NOT inflate unpriced count");
+    assert.equal(mixedProviders.metric, "tokens", "no priced cloud calls -> chart by tokens");
+
+    const mixedTotals = render(createElement(Totals, { view: mixedProviders }));
+    assert.equal(card(mixedTotals, "Cost at API rates"), "—", "mixed local + unpriced cloud must show dash, not ≥ $0");
+    assert.match(mixedTotals, /276 local · \$0/);
+    assert.match(mixedTotals, /26 calls have no published price/);
+
+    const modelsHtml = render(createElement(Models, { view: mixedProviders }));
+    assert.match(modelsHtml, /local model · \$0 API cost/);
+    assert.match(modelsHtml, /OpenAI publishes no list price for this model/);
+    assert.match(modelsHtml, /Meta publishes no price for this model/);
+    // Verify Meta is NOT blamed on the local or Codex rows
+    const qwenSection = modelsHtml.slice(modelsHtml.indexOf("qwen4"), modelsHtml.indexOf("</article>", modelsHtml.indexOf("qwen4")));
+    assert.doesNotMatch(qwenSection, /Meta publishes no price/);
+    const codexSection = modelsHtml.slice(modelsHtml.indexOf("gpt-6.2-sol"), modelsHtml.indexOf("</article>", modelsHtml.indexOf("gpt-6.2-sol")));
+    assert.doesNotMatch(codexSection, /Meta publishes no price/);
+
+    // Local-only report shows $0 API cost and zero Meta wording
+    const localOnly = summarize(
+      report([{ ...bucket("qwen4", 50, "2026-09-15"), providerId: "api", local: true }], [
+        thread("t-only-local", "qwen4", 50, {
+          providerId: "api",
+          models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 50, promptTokens: 500_000, outputTokens: 50_000, cachedTokens: 0 }],
+        }),
+      ]),
+      [],
+      NOW,
+    );
+    assert.equal(localOnly.unpriced, 0);
+    assert.equal(localOnly.localCalls, 50);
+    assert.equal(localOnly.metric, "tokens");
+    const localTotals = render(createElement(Totals, { view: localOnly }));
+    assert.equal(card(localTotals, "Cost at API rates"), "$0");
+    assert.doesNotMatch(localTotals, /no published price/);
+    assert.doesNotMatch(localTotals, /Meta publishes no price/);
+  });
+
+  it("never prints ≥ $0 on DailyChart or threadsCutNote when local calls mix with unpriced cloud calls alongside a priced day", () => {
+    const manyThreads = Array.from({ length: 10 }, (_, idx) =>
+      idx === 0
+        ? thread(`t-priced`, "gpt-5.4", 2, {
+            providerId: "codex",
+            models: [{ modelId: "gpt-5.4", providerId: "codex", calls: 2, promptTokens: 200_000, outputTokens: 20_000, cachedTokens: 0 }],
+          })
+        : idx < 8
+          ? thread(`t-local-${idx}`, "qwen4", 5, {
+              providerId: "api",
+              models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 5, promptTokens: 50_000, outputTokens: 5_000, cachedTokens: 0 }],
+            })
+          : idx === 8
+            ? thread(`t-other-local`, "qwen4", 4, {
+                providerId: "api",
+                models: [{ modelId: "qwen4", providerId: "api", local: true, calls: 4, promptTokens: 4_000, outputTokens: 400, cachedTokens: 0 }],
+              })
+            : thread(`t-other-unpriced`, "gpt-6.2-sol", 2, {
+                providerId: "codex",
+                models: [{ modelId: "gpt-6.2-sol", providerId: "codex", calls: 2, promptTokens: 2_000, outputTokens: 200, cachedTokens: 0 }],
+              }),
+    );
+
+    const view = summarize(
+      report(
+        [
+          // Day 1: priced cloud call -> sets metric = "cost"
+          { ...bucket("gpt-5.4", 2, "2026-09-14"), providerId: "codex" },
+          // Day 2: local calls + unpriced cloud calls, ZERO priced cloud calls -> tooltip must be "—", NOT "≥ $0"
+          { ...bucket("qwen4", 10, "2026-09-15"), providerId: "api", local: true },
+          { ...bucket("gpt-6.2-sol", 2, "2026-09-15"), providerId: "codex" },
+          // Same modelId on both local and cloud in same day
+          { ...bucket("deepseek-chat", 1, "2026-09-14"), providerId: "api", local: true },
+          { ...bucket("deepseek-chat", 1, "2026-09-14"), providerId: "api", local: false },
+        ],
+        manyThreads,
+      ),
+      [],
+      NOW,
+    );
+
+    assert.equal(view.metric, "cost");
+    const day15 = view.days.find((d) => d.day === "2026-09-15");
+    assert.equal(day15?.localCalls, 10);
+    assert.equal(day15?.unpricedCalls, 2);
+
+    const chartHtml = render(createElement(DailyChart, { view, basis: dayBasis(view) }));
+    assert.doesNotMatch(chartHtml, /≥ \$0/);
+
+    const threadsHtml = render(createElement(Threads, { view, sessions: {}, sessionsLoaded: true }));
+    assert.match(threadsHtml, /Showing top 8 of 10 threads, others —/);
+    assert.doesNotMatch(threadsHtml, /others ≥ \$0/);
+  });
+
+  it("never blames Meta even when legacy SQLite DEFAULT 'muse' buckets carry non-Muse or local models", () => {
+    const legacyMixed = summarize(
+      report(
+        [
+          { ...bucket("qwen4", 10, "2026-09-15"), providerId: "muse" },
+          { ...bucket("flux-1-dev", 3, "2026-09-15"), providerId: "muse" },
+          { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "muse" },
+        ],
+        [
+          thread("t-legacy-codex", "gpt-6.2-sol", 4, {
+            providerId: "muse",
+            models: [{ modelId: "gpt-6.2-sol", providerId: "muse", calls: 4, promptTokens: 40_000, outputTokens: 4_000, cachedTokens: 0 }],
+          }),
+        ],
+      ),
+      [],
+      NOW,
+    );
+    assert.equal(legacyMixed.localCalls, 13);
+    assert.equal(legacyMixed.unpriced, 4);
+    assert.deepEqual(legacyMixed.unpricedProviders, ["openai"]);
+
+    const modelsHtml = render(createElement(Models, { view: legacyMixed }));
+    assert.match(modelsHtml, /OpenAI publishes no list price for this model/);
+    assert.match(modelsHtml, /local model · \$0 API cost/);
+    assert.doesNotMatch(modelsHtml, /Meta publishes no price/);
+  });
+
+  it("keeps explicit cloud local:false buckets separate from local:true buckets and separates unpriced vs unrecorded providers", () => {
+    const view = summarize(
+      report(
+        [
+          { ...bucket("qwen3:8b", 5, "2026-09-15"), providerId: "api", local: true },
+          { ...bucket("qwen3:8b", 3, "2026-09-15"), providerId: "api", local: false },
+        ],
+        [
+          thread("t-cloud-qwen3", "qwen3:8b", 3, {
+            providerId: "api",
+            models: [{ modelId: "qwen3:8b", providerId: "api", local: false, calls: 3, promptTokens: 30_000, outputTokens: 3_000, cachedTokens: 0 }],
+          }),
+        ],
+      ),
+      [],
+      NOW,
+    );
+    assert.equal(view.localCalls, 5, "only the local:true bucket counts as local");
+    assert.equal(view.unpriced, 3, "explicit cloud local:false qwen3:8b must stay non-local and unpriced");
+    assert.equal(view.models.length, 2, "local and cloud buckets for same modelId must not merge");
+    assert.deepEqual(view.unpricedProviders, ["qwen"]);
+
+    // Mixed named OpenAI unpriced + unrecorded Muse unknown must keep both specific attributions intact
+    const mixedCauses = summarize(
+      report([
+        { ...bucket("gpt-6.2-sol", 4, "2026-09-15"), providerId: "codex" },
+        { ...bucket("unknown", 2, "2026-09-15"), providerId: "muse" },
+      ]),
+      [],
+      NOW,
+    );
+    assert.deepEqual(mixedCauses.unpricedProviders, ["openai"]);
+    assert.deepEqual(mixedCauses.unrecordedProviders, ["muse"]);
+    const totalsHtml = render(createElement(Totals, { view: mixedCauses }));
+    assert.match(totalsHtml, /6 calls have no published price/);
+    const chartHtml = render(createElement(DailyChart, { view: mixedCauses, basis: dayBasis(mixedCauses) }));
+    assert.ok(chartHtml.length > 0);
+    const tip = noPriceTip(
+      mixedCauses.unpriced,
+      mixedCauses.unpricedUnrecorded,
+      mixedCauses.unpricedProviders,
+      mixedCauses.unrecordedProviders,
+    );
+    assert.match(tip, /OpenAI publishes no list price for this model/);
+    assert.match(tip, /Muse did not record the model for these calls/);
   });
 });

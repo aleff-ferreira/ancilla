@@ -25,7 +25,7 @@ import { goalPrompt } from "./goal.js";
 import { EMPTY_RESEARCH_CONFIG, mintCommandId, reconcileResearchRuns, researchLive, settleStopping, type ResearchStopAction, type ResearchTyped, researchThreadTitle } from "./research.js";
 import { unionById } from "./union.js";
 import { draftProvider, projectForCwd } from "./status.js";
-import { contextualPlanAccountId, legacyPlanAccounts, mergePlanAccounts, samePlanUsage } from "./plan.js";
+import { contextualPlanAccountId, legacyPlanAccounts, mergePlanAccounts, mergeProviderQuotas, samePlanUsage } from "./plan.js";
 import {
   CONTRIBUTOR_NOTE, MODEL_COPY, anyWorkRunning, effectiveEffort, effortLabel, familyOf,
   findModel, isLimitedCatalog, isModelId, isPlanCatalog, isStale, knownModels, literalModelId,
@@ -386,6 +386,7 @@ export class AncillaController {
   private readonly childActivity = new Set<string>();
   private refreshing: Promise<void> | null = null;
   private planUsageLoad: Promise<void> | null = null;
+  private planUsageLoadRefreshing = false;
   private planUsageEventRevision: number = 0;
   private refreshQueued: boolean = false;
   private lastResyncAt = Number.NEGATIVE_INFINITY;
@@ -1985,16 +1986,37 @@ if (rev === this.yoloSettingsRev) {
         break;
       }
       case "provider-usage": {
+        let missing = false;
         this.update((st) => {
           const quotaIndex = st.providerQuotas.findIndex(
             (item) => item.providerId === event.providerId && item.accountId === event.accountId,
           );
-          if (quotaIndex < 0) return st;
+          if (quotaIndex < 0) {
+            missing = true;
+            const desc = st.providers?.find((p) => p.id === event.providerId);
+            const acc = event.accountId ? st.providerAccounts.find((a) => a.id === event.accountId) : null;
+            const added: import("../types.js").ProviderQuotaView = {
+              providerId: event.providerId,
+              displayName: desc?.displayName ?? event.providerId,
+              accountId: event.accountId,
+              accountName: acc?.name ?? null,
+              quotaSupport: "windows",
+              usageDashboardUrl: desc?.usageDashboardUrl ?? null,
+              usage: event.usage,
+            };
+            return { ...st, providerQuotas: [...st.providerQuotas, added] };
+          }
+          const found = st.providerQuotas[quotaIndex]!;
+          if (found.usage && found.usage.observedAtMs > event.usage.observedAtMs) {
+            return st;
+          }
           const clonedQuotas = [...st.providerQuotas];
-          const found = clonedQuotas[quotaIndex]!;
           clonedQuotas[quotaIndex] = { ...found, usage: event.usage };
           return { ...st, providerQuotas: clonedQuotas };
         });
+        if (missing) {
+          void this.loadPlanUsage({ background: true });
+        }
         break;
       }
       case "login-completed": {
@@ -3936,24 +3958,33 @@ if (currentRev === this.sandboxSettingsRev) {
    * "Checking subscription…" text does not flash on its own. A person's click while one is in flight still shows it,
    * and it clears when that shared read ends.
    */
-  loadPlanUsage(options: { background?: boolean } = {}): Promise<void> {
+  loadPlanUsage(options: { background?: boolean; refresh?: boolean } = {}): Promise<void> {
+    const wantsRefresh = options.refresh === true;
     if (options.background !== true && !this.state.planUsageLoading) {
       this.update((s) => ({ ...s, planUsageLoading: true }));
     }
-    if (this.planUsageLoad) return this.planUsageLoad;
-    this.planUsageLoad = this.readPlanUsage().finally(() => {
+    if (this.planUsageLoad) {
+      // Never swallow an explicit user Refresh behind an in-flight cached background read.
+      if (wantsRefresh && !this.planUsageLoadRefreshing) {
+        return this.planUsageLoad.then(() => this.loadPlanUsage(options));
+      }
+      return this.planUsageLoad;
+    }
+    this.planUsageLoadRefreshing = wantsRefresh;
+    this.planUsageLoad = this.readPlanUsage(wantsRefresh).finally(() => {
       this.planUsageLoad = null;
+      this.planUsageLoadRefreshing = false;
       if (this.state.planUsageLoading) this.update((s) => ({ ...s, planUsageLoading: false }));
     });
     return this.planUsageLoad;
   }
 
-  private async readPlanUsage(): Promise<void> {
+  private async readPlanUsage(forceRefresh = false): Promise<void> {
     const eventRevision = this.planUsageEventRevision;
     const before = this.state.planUsage;
     const accountsBefore = this.state.planUsageByAccount;
     const recordsBefore = this.state.planUsageAccounts;
-    try {      const report = await this.client.planUsage();
+    try {      const report = forceRefresh ? await this.client.planUsage({ refresh: true }) : await this.client.planUsage();
       const { usage, byAccount, accountId: sourceAccount, saved, savedAccountIds, status } = report;
       if (status !== undefined) {
         // A full report can invalidate a saved login's reading. Events received while this read was in
@@ -3983,7 +4014,7 @@ if (currentRev === this.sandboxSettingsRev) {
         planUsageAccounts: mergePlanAccounts(s.planUsageAccounts, recordsBefore, report.accounts ?? legacyPlanAccounts({
           ...report, usage: s.planUsage, accountId: s.planUsageAccountId, byAccount: s.planUsageByAccount,
         }, recordsBefore)),
-        providerQuotas: report.providerQuotas ?? s.providerQuotas,
+        providerQuotas: mergeProviderQuotas(s.providerQuotas, report.providerQuotas),
       }));
     } catch {      this.update((s) => ({ ...s,
         planUsageStatus: eventRevision === this.planUsageEventRevision ? "unavailable" : s.planUsageStatus,

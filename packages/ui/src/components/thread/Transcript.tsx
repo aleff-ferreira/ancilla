@@ -7,6 +7,7 @@ import type { AncillaController } from "../../model/controller.js";
 import { buildTurns, type EchoAttachment, type LocalEcho, type ThreadFold, type TurnView } from "../../model/fold.js";
 import { describeTool, formatClock, formatDuration, formatFullDate, formatSpeed, formatTokens, parseArgs, toolKind } from "../../model/format.js";
 import { providerBadgeName } from "../../model/models.js";
+import { sessionLocalFlag } from "../../model/plan.js";
 import { streamingSpeed, turnCosts, turnSpeeds, type TurnCost, type TurnSpeed } from "../../model/usage.js";
 import { turnCostLabel, turnCostTip } from "../../model/usage-labels.js";
 import { stuckThread } from "../../model/errors.js";
@@ -209,7 +210,17 @@ function LiveTurnProgressIndicator({ turn, gates }: { turn: TurnView; gates: Gat
   );
 }
 
-function TurnCompletionBar({ turn, speed, cost }: { turn: TurnView; speed: TurnSpeed | null; cost: TurnCost | null }) {
+function TurnCompletionBar({
+  turn,
+  speed,
+  cost,
+  providerId,
+}: {
+  turn: TurnView;
+  speed: TurnSpeed | null;
+  cost: TurnCost | null;
+  providerId?: string;
+}) {
   const executionTime = calculateTurnDuration(turn);
   const hasSubItems = turn.entries.length > 0;
   const finishMoment = turn.info?.terminal === "unknown" ? null : extractCompletedTimestamp(turn);
@@ -228,7 +239,7 @@ function TurnCompletionBar({ turn, speed, cost }: { turn: TurnView; speed: TurnS
       {cost && cost.cost > 0 && (
         <>
           {(finishMoment !== null || speed || (executionTime !== null && !hasSubItems)) && separatorElement}
-          <Tip label={turnCostTip(cost)}><span tabIndex={0} className="tabular-nums">{turnCostLabel(cost)}</span></Tip>
+          <Tip label={turnCostTip(cost, providerId)}><span tabIndex={0} className="tabular-nums">{turnCostLabel(cost)}</span></Tip>
         </>
       )}
       <span className="ml-0.5 opacity-0 transition-opacity duration-150 group-hover/final:opacity-100 focus-within:opacity-100"><CopyButton text={turn.final?.text ?? ""} label="Copy reply" /></span>
@@ -331,11 +342,11 @@ function TranscriptSkeletonCards() {
   return <div className="flex flex-col gap-8" aria-busy="true" aria-label="Loading thread">{[0, 1].map((i) => (<div key={i} className="flex flex-col gap-3"><div className="ml-auto h-10 w-[46%] rounded-2xl bg-hover" /><div className="h-3 w-[30%] rounded bg-hover" /><div className="h-3 w-[88%] rounded bg-hover" /><div className="h-3 w-[72%] rounded bg-hover" /></div>))}</div>;
 }
 
-interface TurnBlockPresentationProps { turn: TurnView; gates: GateMapping; answers: AnswerMapping; attachments: Record<string, AttachmentView[]>; sessionId: string; isLast: boolean; followed: boolean; readOnly: boolean; speed: TurnSpeed | null; cost: TurnCost | null; }
+interface TurnBlockPresentationProps { turn: TurnView; gates: GateMapping; answers: AnswerMapping; attachments: Record<string, AttachmentView[]>; sessionId: string; providerId?: string; isLast: boolean; followed: boolean; readOnly: boolean; speed: TurnSpeed | null; cost: TurnCost | null; }
 
 const MemoizedTurnBlock = memo(
   function MemoizedTurnBlock(props: TurnBlockPresentationProps) {
-    const { turn, gates, answers, attachments, sessionId, isLast, followed, readOnly, speed, cost } = props;
+    const { turn, gates, answers, attachments, sessionId, providerId, isLast, followed, readOnly, speed, cost } = props;
     const metaInfo = turn.info;
     const isErrorMuted = useApp((s) => (turn.turnId ? s.prefs.dismissedTurnErrors.includes(`${sessionId}:${turn.turnId}`) : false));
     const isFailed = metaInfo?.terminal === "failed" && !metaInfo.dismissed && !isErrorMuted;
@@ -357,7 +368,7 @@ const MemoizedTurnBlock = memo(
         ) : containsEntries ? (
           <TurnCollapsedWorkView turn={turn} gates={gates} answers={answers} sessionId={sessionId} speed={turn.final ? null : speed} />
         ) : null}
-        {turn.final && (<div className="group/final flex flex-col gap-2"><AgentText item={turn.final} /><TurnCompletionBar turn={turn} speed={speed} cost={cost} /></div>)}
+        {turn.final && (<div className="group/final flex flex-col gap-2"><AgentText item={turn.final} /><TurnCompletionBar turn={turn} speed={speed} cost={cost} providerId={providerId} /></div>)}
         {isFailed && !isLast ? (
           <p className="flex min-w-0 items-center gap-1.5 text-xs text-subtle"><WarningCircleIcon size={12} className="shrink-0 text-danger" /><span className="shrink-0">Failed</span><span aria-hidden="true">·</span><span className="min-w-0 truncate" title={metaInfo?.error?.message ?? undefined}>{metaInfo?.error?.message ?? "The turn failed."}</span></p>
         ) : isFailed ? (
@@ -399,6 +410,8 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
   const activeModels = useApp((s) => s.models);
   const ctrl = useController();
   const sessionDirectory = useApp((s) => s.sessions[sessionId]?.cwd ?? null);
+  const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
+  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
 
   const markdownFileHandlers = useMemo<FileLinks | null>(
     () =>
@@ -415,7 +428,10 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
     [ctrl, sessionDirectory, sessionId]
   );
 
-  const costRecords = useMemo(() => turnCosts(threadFold, activeModels), [threadFold.meta.calls, activeModels]);
+  const costRecords = useMemo(
+    () => turnCosts(threadFold, activeModels, { providerId, local: localFlag }),
+    [threadFold.meta.calls, activeModels, providerId, localFlag],
+  );
   const visibleEchoPrompts = threadFold.echoes.filter((e) => e.disposition !== "queued");
 
   const chronologicalEntries = useMemo(() => {
@@ -503,6 +519,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
                   answers={answerDict}
                   attachments={attachmentsIndexedByTurn}
                   sessionId={sessionId}
+                  providerId={providerId}
                   isLast={entry.turn.key === terminalTurnKey}
                   followed={entry.turn.key === terminalTurnKey && hasOutgoingFollowUp}
                   readOnly={thread.readOnly}

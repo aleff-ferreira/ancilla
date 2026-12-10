@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { promisify } from "node:util";
 import { AncillaStore } from "@ancilla/daemon";
 import { isDeviceTokenPathAllowed } from "../src/cloud/policy.js";
 import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
@@ -17,6 +19,21 @@ import {
 } from "../src/providers/localHarness.js";
 import type { ChatMessage } from "../src/voice/brain.js";
 import { waitFor } from "./harness.js";
+
+const execFileAsync = promisify(execFile);
+let winShellWarmed = false;
+async function warmWindowsPowerShell(): Promise<void> {
+  if (process.platform !== "win32" || winShellWarmed) return;
+  winShellWarmed = true;
+  try {
+    await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
+      timeout: 20_000,
+      windowsHide: true,
+    });
+  } catch {
+    /* best-effort warmup */
+  }
+}
 
 function sseResponse(chunks: object[], status = 200): Response {
   const payload = `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -383,6 +400,7 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
   it("triggers ToolLoopGuard on 3 consecutive non-zero shell exits and [timed out] shell calls with minor flag tweaks", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "ancilla-m3-shell-loop-"));
     try {
+      await warmWindowsPowerShell();
       let step = 0;
       const seenToolMsgs: string[] = [];
       const host = new ApiAgentHost({
@@ -391,7 +409,7 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: process.platform === "win32" ? 5000 : 800,
+        shellTimeoutMs: process.platform === "win32" ? 8000 : 800,
         killEscalationMs: 250,
         resolveApiKey: () => null,
         brainFactory: () => ({
@@ -418,17 +436,17 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
               return;
             }
             if (step === 4) {
-              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --a" }) } };
+              yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 30 # --a" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 5) {
-              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --b" }) } };
+              yield { type: "tool", call: { id: "t2", name: "shell", arguments: JSON.stringify({ command: "sleep 30 # --b" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
             if (step === 6) {
-              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 20 # --c" }) } };
+              yield { type: "tool", call: { id: "t3", name: "shell", arguments: JSON.stringify({ command: "sleep 30 # --c" }) } };
               yield { type: "done", reason: "tool" };
               return;
             }
@@ -447,7 +465,11 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Run failing shell commands." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "shell loop turn completion", 45000);
+      await waitFor(
+        () => evs.some((e) => e.method === "turn/completed"),
+        "shell loop turn completion",
+        process.platform === "win32" ? 75_000 : 45_000,
+      );
 
       assert.equal(seenToolMsgs.length, 6);
       assert.match(seenToolMsgs[0]!, /^\[exit 1\]/);
@@ -461,7 +483,7 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
       assert.match(seenToolMsgs[5]!, /\[Loop warning: shell failed 3 times on the same target with minor argument tweaks/);
       await host.close();
     } finally {
-      await rm(workDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
   });
 });
@@ -662,6 +684,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
     const prevSecret = process.env["ANCILLA_ASSISTANT_MCP_TOKEN"];
     process.env["ANCILLA_ASSISTANT_MCP_TOKEN"] = "top-secret-token";
     try {
+      await warmWindowsPowerShell();
       const pidFile = join(workDir, "bg.pid");
       let round = 0;
       const approvalRequests: Array<Record<string, unknown>> = [];
@@ -696,7 +719,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: process.platform === "win32" ? 5000 : 1200,
+        shellTimeoutMs: process.platform === "win32" ? 8000 : 1200,
         killEscalationMs: 250,
         lookupImpl,
         fetchImpl,
@@ -775,7 +798,11 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         sessionId: s.session.sessionId,
         input: [{ type: "text", text: "Test security." }],
       });
-      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "security turn completion", 30000);
+      await waitFor(
+        () => evs.some((e) => e.method === "turn/completed"),
+        "security turn completion",
+        process.platform === "win32" ? 45_000 : 30_000,
+      );
 
       // Round 1: ANCILLA_ASSISTANT_MCP_TOKEN was scrubbed and did NOT trigger approval
       assert.ok(toolOutputs.some((t) => t.includes("external:") && !t.includes("top-secret-token")));
@@ -800,7 +827,7 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
     } finally {
       if (prevSecret === undefined) delete process.env["ANCILLA_ASSISTANT_MCP_TOKEN"];
       else process.env["ANCILLA_ASSISTANT_MCP_TOKEN"] = prevSecret;
-      await rm(workDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
   });
 

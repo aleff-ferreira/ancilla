@@ -1,6 +1,12 @@
 import type { ContextUsage } from "../types.js";
 import { formatTokens } from "./format.js";
-import { formatCost, NO_PRICE_REASON, type TokenPrice } from "./pricing.js";
+import {
+  formatCost,
+  isLocalModel,
+  noPriceReasonFor,
+  noPriceReasonForProviders,
+  type TokenPrice,
+} from "./pricing.js";
 import { ESTIMATED_PRESSURE, isUnrecordedModel, type PriceCause, type SessionUsage, type TurnCost, type TurnsCost } from "./usage.js";
 
 /**
@@ -9,7 +15,10 @@ import { ESTIMATED_PRESSURE, isUnrecordedModel, type PriceCause, type SessionUsa
  */
 
 /** What the cost labels read; a SessionUsage satisfies it. */
-type CostFacts = Pick<SessionUsage, "cost" | "currency" | "costComplete" | "partial" | "excludesSubagents" | "unpricedModel" | "unknownModel">;
+type CostFacts = Pick<SessionUsage, "cost" | "currency" | "costComplete" | "partial" | "excludesSubagents" | "unpricedModel" | "unknownModel"> & {
+  readonly localOnly?: boolean;
+  readonly unpricedVendors?: readonly string[];
+};
 
 /** The value of a figure that has no price at all: a dash, since a zero there would be made up. */
 export const NO_VALUE = "—";
@@ -22,41 +31,72 @@ export function atLeast(amount: string): string {
   return `${LOWER_BOUND} ${amount}`;
 }
 
-/** Why a call with no model id has no price: the id is missing, which is not the same as Meta not publishing a price. */
+/** Why a call with no model id has no price: the id is missing, which is not the same as a vendor not publishing a price. */
 export const NO_MODEL_REASON = "Muse did not record the model for these calls";
+export const PROVIDER_NO_MODEL_REASON = "The provider did not record the model for these calls";
 
-/** Why one model has no price: a model Meta publishes none for, or the placeholder for calls that name no model. */
-export function noPriceReason(modelId: string | null | undefined): string {
-  return isUnrecordedModel(modelId) ? NO_MODEL_REASON : NO_PRICE_REASON;
+function unrecordedReasonFor(providers?: readonly string[]): string {
+  if (providers === undefined) return NO_MODEL_REASON;
+  const unique = [...new Set(providers.filter(Boolean))];
+  if (unique.length === 0) {
+    return PROVIDER_NO_MODEL_REASON;
+  }
+  if (unique.length === 1 && (unique[0] === "muse" || unique[0] === "meta")) {
+    return NO_MODEL_REASON;
+  }
+  return PROVIDER_NO_MODEL_REASON;
+}
+
+/** Why one model has no price: vendor publishes none, local model ($0), or placeholder for calls that name no model. */
+export function noPriceReason(
+  modelId: string | null | undefined,
+  providerId?: string | null,
+  local?: boolean,
+): string {
+  if (isUnrecordedModel(modelId)) {
+    return !providerId || providerId === "muse" ? NO_MODEL_REASON : PROVIDER_NO_MODEL_REASON;
+  }
+  return noPriceReasonFor(modelId, providerId, local);
 }
 
 /** The reasons behind unpriced calls, one for each cause that applies. */
-export function unpricedWhy(cause: PriceCause): string {
+export function unpricedWhy(cause: PriceCause, providerIds?: readonly string[]): string {
+  // Prefer concrete model-derived vendors over fallback provider labels so legacy rows never blame Meta.
+  const modelProviders = cause.unpricedVendors && cause.unpricedVendors.length > 0 ? cause.unpricedVendors : providerIds;
   // With neither flag set, the usual cause is the one worth naming.
-  const reasons = cause.unpricedModel || !cause.unknownModel ? [NO_PRICE_REASON] : [];
+  const reasons = cause.unpricedModel || !cause.unknownModel ? [noPriceReasonForProviders(modelProviders)] : [];
   if (cause.unknownModel) {
-    reasons.push(NO_MODEL_REASON);
+    reasons.push(unrecordedReasonFor(providerIds));
   }
   return reasons.join(". ");
 }
 
 /** The sentence a tooltip says about unpriced calls: what ran, then why it has no price. */
-export function unpricedNote(cause: PriceCause): string {
+export function unpricedNote(cause: PriceCause, providerIds?: readonly string[]): string {
+  const modelProviders = cause.unpricedVendors && cause.unpricedVendors.length > 0 ? cause.unpricedVendors : providerIds;
   const named = cause.unpricedModel || !cause.unknownModel;
   const parts: string[] = [];
   if (named) {
-    parts.push(`Some calls ran on an unpriced model. ${NO_PRICE_REASON}`);
+    parts.push(`Some calls ran on an unpriced model. ${noPriceReasonForProviders(modelProviders)}`);
   }
   if (cause.unknownModel) {
-    parts.push(`${named ? "" : "Some calls are not priced. "}${NO_MODEL_REASON}`);
+    parts.push(`${named ? "" : "Some calls are not priced. "}${unrecordedReasonFor(providerIds)}`);
   }
   return parts.join(". ");
 }
 
-/** The line under a model's name in the cost popover: its published rates, or why it has none. */
-export function modelRateCaption(modelId: string, price: TokenPrice | null): string {
+/** The line under a model's name in the cost popover: its published rates, local $0 label, or why it has none. */
+export function modelRateCaption(
+  modelId: string,
+  price: TokenPrice | null,
+  providerId?: string | null,
+  local?: boolean,
+): string {
+  if (isLocalModel(modelId, providerId, local)) {
+    return "Local model · $0 API cost";
+  }
   if (!price) {
-    return noPriceReason(modelId);
+    return noPriceReason(modelId, providerId, local);
   }
   const money = (value: number) => formatCost(value, price.currency);
   return `${money(price.input)}/M in · ${money(price.cached)}/M cached · ${money(price.output)}/M out`;
@@ -102,13 +142,13 @@ export function turnCostLabel(cost: Pick<TurnCost, "cost" | "currency" | "comple
 }
 
 /** The tooltip on the cost chip: what it is, then every reason it is only a floor. */
-export function costTip(usage: CostFacts): string {
+export function costTip(usage: CostFacts, providerId?: string | null): string {
   const parts = ["What this thread would cost at API rates"];
   if (usage.partial) {
     parts.push("Loaded calls only");
   }
   if (!usage.costComplete) {
-    parts.push(unpricedNote(usage));
+    parts.push(unpricedNote(usage, providerId ? [providerId] : undefined));
   }
   if (usage.excludesSubagents) {
     parts.push("Workflow agents and subagents are not in it");
@@ -117,11 +157,14 @@ export function costTip(usage: CostFacts): string {
 }
 
 /** The sentences under the cost popover's headline, in order. The model rows below say why a call has no price. */
-export function costNotes(usage: CostFacts): string[] {
+export function costNotes(usage: CostFacts, local?: boolean): string[] {
+  const isLocal = Boolean(local || usage.localOnly);
   const notes = [
-    usage.costComplete
-      ? "What these tokens would have cost billed per token, not what you were charged."
-      : "Part of this thread is not priced, so the total is a floor.",
+    isLocal
+      ? "Local model ($0 API cost)."
+      : usage.costComplete
+        ? "What these tokens would have cost billed per token, not what you were charged."
+        : "Part of this thread is not priced, so the total is a floor.",
   ];
   if (usage.partial) {
     notes.push("Covers the loaded calls only; earlier turns are not shown.");
@@ -133,7 +176,7 @@ export function costNotes(usage: CostFacts): string[] {
 }
 
 /** The title on the Context panel's cost: an estimate, or a floor with the reason. */
-export function costTitle(usage: CostFacts): string {
+export function costTitle(usage: CostFacts, providerId?: string | null): string {
   if (!costIsFloor(usage)) {
     return "Estimated from list prices";
   }
@@ -142,7 +185,7 @@ export function costTitle(usage: CostFacts): string {
     parts.push("It covers the loaded calls only");
   }
   if (!usage.costComplete) {
-    parts.push(unpricedNote(usage));
+    parts.push(unpricedNote(usage, providerId ? [providerId] : undefined));
   }
   if (usage.excludesSubagents) {
     parts.push("Workflow agents and subagents are not in it");
@@ -159,9 +202,12 @@ export function subagentLine(tokens: number): string {
 }
 
 /** The tooltip on a turn's cost in the transcript footer. */
-export function turnCostTip(cost: TurnCost): string {
+export function turnCostTip(cost: TurnCost, providerId?: string | null): string {
   const counts = `${formatTokens(cost.promptTokens)} in (${formatTokens(cost.cachedTokens)} cached), ${formatTokens(cost.outputTokens)} out`;
-  return `At API rates: ${counts}${cost.complete ? "" : `; ${unpricedNote(cost)}`}`;
+  if (cost.localOnly) {
+    return `Local model ($0 API cost): ${counts}`;
+  }
+  return `At API rates: ${counts}${cost.complete ? "" : `; ${unpricedNote(cost, providerId ? [providerId] : undefined)}`}`;
 }
 
 export interface TokenRow {
@@ -200,7 +246,9 @@ export function costRows(usage: Pick<SessionUsage, "partial" | "freshTokens" | "
  */
 export function contextTokenRows(
   usage: Pick<SessionUsage, "partial" | "promptTokens" | "outputTokens" | "loadedPromptTokens" | "loadedOutputTokens" | "reasoningTokens" | "cachedReadTokens" | "cacheWriteTokens" | "totalTokens" | "totalsComplete">,
+  providerName?: string,
 ): { rows: TokenRow[]; note: string | null } {
+  const actor = providerName ?? "Muse";
   const loaded = usage.partial;
   const rows: TokenRow[] = [
     {
@@ -226,7 +274,7 @@ export function contextTokenRows(
     },
   );
   const note = loaded
-    ? `Earlier turns are not loaded, so these rows cover the loaded calls only.${usage.totalsComplete ? " The total is Muse's count for the whole session." : ""}`
+    ? `Earlier turns are not loaded, so these rows cover the loaded calls only.${usage.totalsComplete ? ` The total is ${actor}'s count for the whole session.` : ""}`
     : null;
   return { rows, note };
 }
@@ -234,8 +282,16 @@ export function contextTokenRows(
 /** What marks the Activity heading once earlier turns are missing. */
 export const LOADED_ONLY = "Loaded calls only";
 
-/** The caption under the Subagents group: their tokens are Muse's raw counters, outside its total, and unpriced. */
+/** The caption under the Subagents group: their tokens are outside the provider's total and unpriced. */
 export const SUBAGENT_CAPTION = "Outside Muse's total and not priced.";
+
+/** Provider-aware subagent caption so non-Muse threads never blame Muse for subagent exclusions. */
+export function subagentCaption(providerName?: string): string {
+  if (!providerName || providerName === "Muse") {
+    return SUBAGENT_CAPTION;
+  }
+  return `Outside ${providerName}'s total and not priced.`;
+}
 
 /** The tooltip on the session speed: what the figure divides, so it is never mistaken for a wire speed. */
 export const SPEED_TIP = "Output tokens including reasoning over model call time. Calls of ten tokens or fewer, and calls with no measured time, are left out.";
@@ -326,6 +382,9 @@ export function goalCostValue(spend: TurnsCost | null): string {
   if (!spend) {
     return "Not known";
   }
+  if (spend.localOnly) {
+    return formatCost(0, spend.currency ?? undefined);
+  }
   if (spend.cost === 0 && !spend.complete) {
     return NO_VALUE;
   }
@@ -334,10 +393,17 @@ export function goalCostValue(spend: TurnsCost | null): string {
 }
 
 /** The goal cost's tooltip, with every reason the figure is a floor. */
-export function goalCostTip(spend: TurnsCost | null): string {
+export function goalCostTip(spend: TurnsCost | null, providerId?: string | null): string {
+  if (spend?.localOnly) {
+    const parts = ["Local model ($0 API cost)."];
+    if (spend.partial) {
+      parts.push(GOAL_EARLIER_TURNS);
+    }
+    return parts.join(" ");
+  }
   const parts = ["What this goal's work would have cost at published API rates."];
   if (spend && !spend.complete) {
-    parts.push(`${unpricedNote(spend)}, so the real figure is higher.`);
+    parts.push(`${unpricedNote(spend, providerId ? [providerId] : undefined)}, so the real figure is higher.`);
   }
   if (spend?.partial) {
     parts.push(GOAL_EARLIER_TURNS);
@@ -351,14 +417,15 @@ export function goalTokensValue(tokens: number, budget: number | null, partial: 
   return budget ? `${used} of ${formatTokens(budget)}` : used;
 }
 
-/** The tooltip on the goal's tokens: what is counted, whether earlier turns are missing, and Muse's own count. */
-export function goalTokensTip(partial: boolean, museCount: number | null): string {
+/** The tooltip on the goal's tokens: what is counted, whether earlier turns are missing, and the provider's own count. */
+export function goalTokensTip(partial: boolean, providerCount: number | null, providerName?: string): string {
+  const actor = providerName ?? "Muse";
   const parts = ["Input and output tokens of this goal's model calls."];
   if (partial) {
     parts.push(GOAL_EARLIER_TURNS);
   }
-  if (museCount !== null && museCount > 0) {
-    parts.push(`Muse's own count at its last goal update: ${formatTokens(museCount)}.`);
+  if (providerCount !== null && providerCount > 0) {
+    parts.push(`${actor}'s own count at its last goal update: ${formatTokens(providerCount)}.`);
   }
   return parts.join(" ");
 }

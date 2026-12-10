@@ -10,6 +10,7 @@ import {
   CodexAppServerHost,
   SessionManager,
   UnsupportedCapabilityError,
+  parseCodexRateLimits,
   planProviderCli,
   planProviderServe,
   probeProviderBinary,
@@ -1180,6 +1181,552 @@ describe("AncillaStore provider accounts & runtime planning", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Multi-provider quota parsing, live refresh, ACP token accounting, and store persistence", () => {
+  it("parseCodexRateLimits preserves single-window weekly plans (prolite), dual-window plans, and rateLimitsByLimitId", () => {
+    const fixedNow = 1_796_284_217_000;
+    const single = parseCodexRateLimits(
+      {
+        rateLimits: {
+          limitId: "codex",
+          primary: { usedPercent: 44, windowDurationMins: 10080, resetsAt: 1796889017 },
+          secondary: null,
+          planType: "prolite",
+        },
+      },
+      fixedNow,
+    );
+    assert.ok(single);
+    assert.equal(single.tier, "prolite");
+    assert.equal(single.observedAtMs, fixedNow);
+    assert.equal(single.window.usedPercent, 44);
+    assert.equal(single.window.windowDurationMins, 10080);
+    assert.equal(single.window.resetsAtMs, 1796889017000);
+    assert.equal(single.weekly.usedPercent, 44);
+    assert.equal(single.weekly.windowDurationMins, 10080);
+    assert.equal(single.weekly.resetsAtMs, 1796889017000);
+
+    const dual = parseCodexRateLimits(
+      {
+        rateLimitsByLimitId: {
+          codex: {
+            plan_type: "plus",
+            primary: { used_percent: 31, window_duration_mins: 300, resets_at: 1796300000 },
+            secondary: { used_percent: 12, window_duration_mins: 10080, resets_at: 1796800000 },
+          },
+        },
+      },
+      fixedNow,
+    );
+    assert.ok(dual);
+    assert.equal(dual.tier, "plus");
+    assert.equal(dual.window.usedPercent, 31);
+    assert.equal(dual.window.windowDurationMins, 300);
+    assert.equal(dual.weekly.usedPercent, 12);
+    assert.equal(dual.weekly.windowDurationMins, 10080);
+
+    assert.equal(parseCodexRateLimits({ rateLimits: { primary: null, secondary: null } }), null);
+    assert.equal(parseCodexRateLimits(null), null);
+
+    // Falls through when outer rateLimits has null windows but rateLimitsByLimitId holds a valid bucket,
+    // normalizes inverted window durations (shorter -> window, longer -> weekly), and keeps extraLimits.
+    const multiLimit = parseCodexRateLimits(
+      {
+        rateLimits: {
+          limitId: "codex",
+          planType: "pro",
+          primary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1796800000 },
+          secondary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796300000 },
+        },
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            planType: "pro",
+            primary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1796800000 },
+            secondary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796300000 },
+          },
+          codex_spark: {
+            limitId: "codex_spark",
+            limitName: "GPT-5.3-Codex-Spark",
+            primary: { usedPercent: 61, windowDurationMins: 300, resetsAt: 1796310000 },
+            secondary: null,
+          },
+        },
+      },
+      fixedNow,
+    );
+    assert.ok(multiLimit);
+    assert.equal(multiLimit.tier, "pro");
+    assert.equal(multiLimit.window.windowDurationMins, 300, "shorter rolling window sorted first");
+    assert.equal(multiLimit.window.usedPercent, 18);
+    assert.equal(multiLimit.weekly.windowDurationMins, 10080, "longer weekly window sorted second");
+    assert.equal(multiLimit.weekly.usedPercent, 25);
+    assert.equal(multiLimit.extraLimits?.length, 1);
+    assert.equal(multiLimit.extraLimits?.[0]?.id, "codex_spark");
+    assert.equal(multiLimit.extraLimits?.[0]?.name, "GPT-5.3-Codex-Spark");
+    assert.equal(multiLimit.extraLimits?.[0]?.window.usedPercent, 61);
+
+    const fallbackToById = parseCodexRateLimits(
+      {
+        rateLimits: { limitId: "codex", planType: "prolite", primary: null, secondary: null },
+        rateLimitsByLimitId: {
+          codex: { limitId: "codex", primary: null, secondary: null },
+          codex_spark: {
+            limitId: "codex_spark",
+            limitName: "GPT-5.3-Codex-Spark",
+            primary: { usedPercent: 52, windowDurationMins: 10080, resetsAt: 1796889017 },
+            secondary: null,
+          },
+        },
+      },
+      fixedNow,
+    );
+    assert.ok(fallbackToById);
+    assert.equal(fallbackToById.tier, "prolite");
+    assert.equal(fallbackToById.window.usedPercent, 52);
+    assert.equal(fallbackToById.window.windowDurationMins, 10080);
+
+    // Secondary-only bucket without windowDurationMins defaults to weekly (10080), and identical default alias is deduplicated.
+    const secondaryOnly = parseCodexRateLimits(
+      {
+        rateLimits: {
+          limitName: "Codex",
+          planType: "pro",
+          primary: null,
+          secondary: { usedPercent: 33, resetsAt: 1796889017 },
+        },
+        rateLimitsByLimitId: {
+          default: {
+            limitId: "default",
+            limitName: "Codex",
+            primary: null,
+            secondary: { usedPercent: 33, resetsAt: 1796889017 },
+          },
+        },
+      },
+      fixedNow,
+    );
+    assert.ok(secondaryOnly);
+    assert.equal(secondaryOnly.window.windowDurationMins, 10080);
+    assert.equal(secondaryOnly.weekly.windowDurationMins, 10080);
+    assert.equal(secondaryOnly.extraLimits, undefined, "duplicate default bucket must not appear in extraLimits");
+  });
+
+  it("CodexAppServerHost preserves rateLimitsByLimitId and extraLimits on live account/rateLimits/updated notifications", async () => {
+    const resetSec = Math.floor(Date.now() / 1000) + 86_400 * 5;
+    const host = new CodexAppServerHost(
+      { command: "codex", args: ["app-server"], cwd: "/tmp" },
+      {
+        spawnFn: createFakeCodexSpawn({
+          getRateLimits: () => ({ rateLimits: { primary: null, secondary: null } }),
+          rateLimitNotification: {
+            rateLimits: { primary: null, secondary: null, planType: "pro" },
+            rateLimitsByLimitId: {
+              codex: {
+                limitId: "codex",
+                primary: { usedPercent: 27, windowDurationMins: 300, resetsAt: resetSec },
+                secondary: { usedPercent: 14, windowDurationMins: 10080, resetsAt: resetSec + 86_400 },
+              },
+              codex_spark: {
+                limitId: "codex_spark",
+                limitName: "GPT-5.3-Codex-Spark",
+                primary: { usedPercent: 72, windowDurationMins: 300, resetsAt: resetSec },
+                secondary: null,
+              },
+            },
+          },
+        }),
+      },
+    );
+    await host.start("0.41.0");
+    try {
+      const notifications: MspNotification[] = [];
+      const mgr = new SessionManager(host.connection, {
+        providerId: host.providerId,
+        capabilities: host.capabilities,
+      });
+      mgr.onNotification((n) => notifications.push(n));
+      const started = await mgr.startSession({ workspaceRoot: "/tmp" });
+      await mgr.sendTurn(started.sessionId, "check live rate limit push");
+      await waitForNotification(notifications, (n) => n.method === "turn/completed");
+
+      const usageNotif = notifications.find((n) => n.method === "usage/changed");
+      assert.ok(usageNotif, "account/rateLimits/updated must fall through to rateLimitsByLimitId");
+      const u = usageNotif.params as {
+        tier: string;
+        window: { usedPercent: number };
+        weekly: { usedPercent: number };
+        extraLimits?: Array<{ id: string; name: string; window: { usedPercent: number } }>;
+      };
+      assert.equal(u.tier, "pro");
+      assert.equal(u.window.usedPercent, 27);
+      assert.equal(u.weekly.usedPercent, 14);
+      assert.equal(u.extraLimits?.length, 1);
+      assert.equal(u.extraLimits?.[0]?.id, "codex_spark");
+      assert.equal(u.extraLimits?.[0]?.window.usedPercent, 72);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("ClaudeCliStreamHost attributes multi-model modelUsage tokens accurately per model and resolves primary context window", async () => {
+    const host = new ClaudeCliStreamHost(
+      { command: "claude", args: ["-p", "--input-format", "stream-json"], cwd: "/tmp" },
+      {
+        spawnFn: createFakeClaudeSpawn({
+          initModel: null,
+          resultUsage: {
+            input_tokens: 1500,
+            output_tokens: 350,
+            cache_read_input_tokens: 5000,
+            cache_creation_input_tokens: 200,
+          },
+          resultModelUsage: {
+            "claude-haiku-4-5-20251001": {
+              inputTokens: 300,
+              outputTokens: 50,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              contextWindow: 200_000,
+            },
+            "claude-opus-4-6": {
+              inputTokens: 1200,
+              outputTokens: 300,
+              cacheReadInputTokens: 5000,
+              cacheCreationInputTokens: 200,
+              contextWindow: 1_000_000,
+            },
+          },
+        }),
+      },
+    );
+    await host.start("0.41.0");
+    try {
+      const notifications: MspNotification[] = [];
+      const mgr = new SessionManager(host.connection, {
+        providerId: host.providerId,
+        capabilities: host.capabilities,
+      });
+      mgr.onNotification((n) => notifications.push(n));
+      const started = await mgr.startSession({ workspaceRoot: "/tmp" });
+      await mgr.sendTurn(started.sessionId, "run opus and haiku");
+      await waitForNotification(notifications, (n) => n.method === "turn/completed");
+
+      const tokenEvents = notifications
+        .filter((n) => n.method === "session/tokenUsage")
+        .map(
+          (n) =>
+            n.params as {
+              modelId: string;
+              promptTokens: number;
+              durationMs: number | null;
+              contextWindowTokens?: number;
+              usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+            },
+        );
+      assert.equal(tokenEvents.length, 2, "must emit separate tokenUsage events per model in modelUsage");
+      assert.equal(tokenEvents[0]?.modelId, "claude-haiku-4-5-20251001");
+      assert.equal(tokenEvents[0]?.usage.inputTokens, 300);
+      assert.equal(tokenEvents[0]?.usage.outputTokens, 50);
+      assert.equal(tokenEvents[0]?.durationMs, null, "auxiliary model must not double-count turn duration");
+
+      assert.equal(tokenEvents[1]?.modelId, "claude-opus-4-6", "primary model emitted last");
+      assert.equal(tokenEvents[1]?.usage.inputTokens, 1200);
+      assert.equal(tokenEvents[1]?.usage.outputTokens, 300);
+      assert.equal(tokenEvents[1]?.usage.cacheReadTokens, 5000);
+      assert.equal(tokenEvents[1]?.usage.cacheWriteTokens, 200);
+      assert.equal(tokenEvents[1]?.durationMs, 95);
+      assert.equal(tokenEvents[1]?.contextWindowTokens, 1_000_000);
+
+      const lastCtx = notifications
+        .filter((n) => n.method === "session/contextUsage")
+        .map((n) => n.params as { windowTokens: number })
+        .at(-1);
+      assert.equal(lastCtx?.windowTokens, 1_000_000, "context window must reflect Opus, not Haiku");
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("CodexAppServerHost refreshes live rate limits on usage/read instead of returning stale cache", async () => {
+    let pct = 43;
+    const resetSec = Math.floor(Date.now() / 1000) + 86_400 * 6;
+    const host = new CodexAppServerHost(
+      { command: "codex", args: ["app-server"], cwd: "/tmp" },
+      {
+        spawnFn: createFakeCodexSpawn({
+          getRateLimits: () => ({
+            rateLimits: {
+              planType: "prolite",
+              primary: { usedPercent: pct, windowDurationMins: 10080, resetsAt: resetSec },
+              secondary: null,
+            },
+          }),
+        }),
+      },
+    );
+    await host.start("0.41.0");
+    try {
+      const mgr = new SessionManager(host.connection, {
+        providerId: host.providerId,
+        capabilities: host.capabilities,
+      });
+      const first = await mgr.readSubscriptionUsage();
+      assert.equal(first?.window.usedPercent, 43);
+      assert.equal(first?.window.windowDurationMins, 10080);
+      assert.equal(first?.weekly.windowDurationMins, 10080);
+
+      pct = 48;
+      const refreshed = await mgr.readSubscriptionUsage();
+      assert.equal(refreshed?.window.usedPercent, 48);
+      assert.equal(refreshed?.weekly.usedPercent, 48);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("AcpAgentHost does not double-count cachedReadTokens and forwards ACP usage_update context windows", async () => {
+    const host = new AcpAgentHost(
+      { command: "gemini", args: ["--acp"], cwd: "/tmp" },
+      {
+        providerId: "gemini",
+        spawnFn: createFakeAcpSpawn({
+          usageReply: { inputTokens: 1000, outputTokens: 200, cachedReadTokens: 600, totalTokens: 1200 },
+          emitUsageUpdate: { used: 12_345, size: 128_000 },
+        }),
+      },
+    );
+    await host.start("0.41.0");
+    try {
+      const notifications: MspNotification[] = [];
+      const mgr = new SessionManager(host.connection, {
+        providerId: host.providerId,
+        capabilities: host.capabilities,
+      });
+      mgr.onNotification((n) => notifications.push(n));
+      const started = await mgr.startSession({ workspaceRoot: "/tmp" });
+      await mgr.sendTurn(started.sessionId, "check tokens");
+      await waitForNotification(notifications, (n) => n.method === "turn/completed");
+
+      const tokNotif = notifications.find((n) => n.method === "session/tokenUsage");
+      assert.ok(tokNotif);
+      const p = tokNotif.params as {
+        promptTokens: number;
+        totalTokens: number;
+        usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number };
+      };
+      assert.equal(p.promptTokens, 1000, "promptTokens must not double-count cachedReadTokens");
+      assert.equal(p.usage.inputTokens, 400);
+      assert.equal(p.usage.cacheReadTokens, 600);
+      assert.equal(p.usage.outputTokens, 200);
+      assert.equal(p.totalTokens, 1200);
+
+      const ctxNotifs = notifications
+        .filter((n) => n.method === "session/contextUsage")
+        .map((n) => n.params as { usedTokens: number; windowTokens: number });
+      assert.ok(
+        ctxNotifs.some((c) => c.usedTokens === 12_345 && c.windowTokens === 128_000),
+        `usage_update should emit session/contextUsage(12345, 128000); saw ${JSON.stringify(ctxNotifs)}`,
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("AcpAgentHost does not double-count cachedReadTokens when thoughtTokens are also counted in totalTokens", async () => {
+    const host = new AcpAgentHost(
+      { command: "gemini", args: ["--acp"], cwd: "/tmp" },
+      {
+        providerId: "gemini",
+        spawnFn: createFakeAcpSpawn({
+          // Gemini inclusive inputTokens (1000 includes 600 cached) + 200 output + 700 thought = 1900 totalTokens
+          usageReply: { inputTokens: 1000, outputTokens: 200, cachedReadTokens: 600, thoughtTokens: 700, totalTokens: 1900 },
+        }),
+      },
+    );
+    await host.start("0.41.0");
+    try {
+      const notifications: MspNotification[] = [];
+      const mgr = new SessionManager(host.connection, {
+        providerId: host.providerId,
+        capabilities: host.capabilities,
+      });
+      mgr.onNotification((n) => notifications.push(n));
+      const started = await mgr.startSession({ workspaceRoot: "/tmp" });
+      await mgr.sendTurn(started.sessionId, "think with cache");
+      await waitForNotification(notifications, (n) => n.method === "turn/completed");
+
+      const tokNotif = notifications.find((n) => n.method === "session/tokenUsage");
+      assert.ok(tokNotif);
+      const p = tokNotif.params as {
+        promptTokens: number;
+        usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens: number };
+      };
+      assert.equal(p.promptTokens, 1000, "cachedReadTokens must not be double-counted when thoughtTokens inflate totalTokens");
+      assert.equal(p.usage.inputTokens, 400);
+      assert.equal(p.usage.cacheReadTokens, 600);
+      assert.equal(p.usage.outputTokens, 200);
+      assert.equal(p.usage.reasoningTokens, 700);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("AncillaStore lists provider-quota snapshots by prefix and preserves explicit non-Muse usage.provider_id", () => {
+    const store = new AncillaStore(":memory:");
+    try {
+      const now = Date.now();
+      const mk = (pct: number, observedAtMs: number) => ({
+        tier: "prolite",
+        observedAtMs,
+        window: { usedPercent: pct, resetsAtMs: observedAtMs + 86_400_000, windowDurationMins: 10080 },
+        weekly: { usedPercent: pct, resetsAtMs: observedAtMs + 86_400_000, windowDurationMins: 10080 },
+      });
+      store.setSubscriptionUsage("muse-scope-1", mk(5, now - 1000), now);
+      store.setSubscriptionUsage("provider-quota:codex:default", mk(44, now), now);
+      store.setSubscriptionUsage("provider-quota:codex:work", mk(19, now - 500), now);
+
+      const listed = store.listSubscriptionUsage("provider-quota:");
+      assert.deepEqual(
+        listed.map((r) => [r.scope, r.usage.window.usedPercent]),
+        [
+          ["provider-quota:codex:default", 44],
+          ["provider-quota:codex:work", 19],
+        ],
+      );
+
+      // Direct-API orchestrator subcall recorded against a Muse thread retains providerId="api"
+      const proj = store.upsertProject("/work/orch");
+      store.recordSession({
+        id: "s-muse-parent",
+        projectId: proj.id,
+        title: "Orchestrator thread",
+        providerId: "muse",
+      });
+      store.recordUsage({
+        key: "orch-direct:1",
+        sessionId: "s-muse-parent",
+        turnId: null,
+        modelId: "qwen4",
+        providerId: "api",
+        promptTokens: 500,
+        outputTokens: 100,
+        inputTokens: 500,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        durationMs: 250,
+        at: new Date().toISOString(),
+        atSource: "live",
+      });
+      const rows = store.listUsage();
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.providerId, "api");
+
+      // Legacy migrated orphan rows (missing session, DEFAULT 'muse') infer true non-Muse providers from model_id
+      const at = new Date().toISOString();
+      const legacyOrphans: Array<[string, string]> = [
+        ["gpt-6.2-sol", "codex"],
+        ["claude-opus-4-6", "claude"],
+        ["gemini-2.5-pro", "gemini"],
+        ["qwen4", "api"],
+        ["unsloth/Qwen4-35B-A3B-GGUF", "api"],
+        ["cellgemma", "api"],
+        ["medgemma", "api"],
+        ["flux-1-dev", "api"],
+        ["kandinsky-imagesr", "api"],
+        ["qwen3:8b", "api"],
+        ["qwen3-coder-plus", "qwen"],
+        ["muse-wonder-full-1.0", "muse"],
+      ];
+      for (const [idx, [modelId]] of legacyOrphans.entries()) {
+        store.recordUsage({
+          key: `legacy-orphan-${idx}`,
+          sessionId: `deleted-legacy-${idx}`,
+          turnId: "t1",
+          modelId,
+          providerId: "muse",
+          promptTokens: 100 + idx,
+          outputTokens: 20,
+          inputTokens: 100 + idx,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          durationMs: 100,
+          at,
+          atSource: "live",
+        });
+      }
+      const listedRows = store.listUsage();
+      for (const [modelId, expectedProvider] of legacyOrphans) {
+        const found = listedRows.find((r) => r.modelId === modelId);
+        assert.equal(found?.providerId, expectedProvider, `orphan legacy row ${modelId} should infer ${expectedProvider}`);
+      }
+
+      // Multi-model turn with identical token counts & null durationMs for two distinct models keeps BOTH rows
+      store.recordUsage({
+        key: "mm-1",
+        sessionId: "s-muse-parent",
+        turnId: "t-mm",
+        modelId: "claude-opus-4-6",
+        providerId: "claude",
+        promptTokens: 400,
+        outputTokens: 50,
+        inputTokens: 400,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        durationMs: null,
+        at,
+        atSource: "live",
+      });
+      store.recordUsage({
+        key: "mm-2",
+        sessionId: "s-muse-parent",
+        turnId: "t-mm",
+        modelId: "claude-haiku-4-5-20251001",
+        providerId: "claude",
+        promptTokens: 400,
+        outputTokens: 50,
+        inputTokens: 400,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        durationMs: null,
+        at,
+        atSource: "live",
+      });
+      const mmRows = store.listUsage().filter((r) => r.turnId === "t-mm");
+      assert.equal(mmRows.length, 2, "distinct models in same turn with equal tokens must not collide as twins");
+
+      // extraLimits survive SQLite subscription_usage round-trip
+      store.setSubscriptionUsage(
+        "provider-quota:codex:multi",
+        {
+          ...mk(35, now),
+          extraLimits: [
+            {
+              id: "codex_spark",
+              name: "GPT-5.3-Codex-Spark",
+              window: { usedPercent: 60, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+              weekly: { usedPercent: 60, resetsAtMs: now + 3_600_000, windowDurationMins: 300 },
+            },
+          ],
+        },
+        now,
+      );
+      const restored = store.getSubscriptionUsage("provider-quota:codex:multi");
+      assert.equal(restored?.extraLimits?.length, 1);
+      assert.equal(restored?.extraLimits?.[0]?.name, "GPT-5.3-Codex-Spark");
+    } finally {
+      store.close();
     }
   });
 });

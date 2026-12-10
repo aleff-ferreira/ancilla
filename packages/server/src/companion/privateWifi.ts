@@ -59,6 +59,20 @@ const sidecarDigest = "ea5f7b1bb04cd1d586d378aaa9a701835b85a41c9a8d073af2c3b3d53
 const run = promisify(execFile);
 let previous = Promise.resolve();
 
+/**
+ * Strips a trailing PowerShell Authenticode signature comment block (`# SIG # Begin signature block` ...
+ * `# SIG # End signature block`) so SHA-256 verification validates the script body whether signed or unsigned.
+ * Non-comment trailing bytes after the block are left intact so tampering still fails the digest check.
+ */
+export function stripAuthenticodeSignatureBlock(source: string): string {
+  const normalized = source.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const match = /\n\n?# SIG # Begin signature block\n(?:# [A-Za-z0-9+/=]+\n)+# SIG # End signature block\n?$/.exec(
+    normalized,
+  );
+  if (!match) return normalized;
+  return `${normalized.slice(0, match.index)}\n`;
+}
+
 async function restoreEnrolledPhone(directory: string): Promise<void> {
   const enrollment = join(directory, "hotspot-usb-phone.json");
   if (!existsSync(enrollment)) return;
@@ -98,16 +112,23 @@ async function runPrivateWifi(action: PrivateWifiAction): Promise<PrivateWifiSta
   const entryDir = dirname(process.argv[1] ?? "");
   const bundled = join(entryDir, name);
   const script = existsSync(bundled) ? bundled : join(entryDir, "..", "..", "sidecars", name);
-  const source = (await readFile(script, "utf8")).replace(/\r\n/g, "\n");
+  const source = stripAuthenticodeSignatureBlock(await readFile(script, "utf8"));
   if (createHash("sha256").update(source).digest("hex") !== sidecarDigest) {
     throw new Error("The installed private Wi-Fi helper failed its integrity check.");
   }
   const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   let stdout: string;
   try {
-    ({ stdout } = await run(powershell, ["-NoProfile", "-NonInteractive", "-File", script, "-Action", action], {
-      encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 16_384,
-    }));
+    ({ stdout } = await run(
+      powershell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", script, "-Action", action],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 30_000,
+        maxBuffer: 16_384,
+      },
+    ));
   } catch {
     throw new Error("Windows could not complete the hotspot request. Check Mobile hotspot in Windows Settings and refresh.");
   }

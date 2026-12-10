@@ -5,10 +5,9 @@
  * `netsh wlan show interfaces` every few seconds, and prints one JSON object per line on stdout. It changes nothing on the
  * machine, opens no network connection and writes no file of its own. It ends when the server that started it is gone.
  *
- * It also says every few seconds whether the person is at the machine: a LogonUI.exe in this session is the lock screen, and the
- * time since the last key or mouse movement comes from `GetLastInputInfo`, through ten lines of C# that PowerShell compiles in
- * memory (the compiler keeps its temporary files in the user's temp folder and removes them). Where that cannot be compiled the
- * idle time is left out and the lock screen is still noticed.
+ * It also says every few seconds whether the person is at the machine: a LogonUI.exe in this session is the lock screen.
+ * Idle input time is intentionally omitted so the script stays pure PowerShell without compiling inline C# or invoking
+ * Win32 P/Invoke at runtime.
  *
  * Parsing of `netsh` output never depends on the display language: the signal is the one value that ends in a percent sign, the
  * two numbers before it are the rates, the RSSI is the negative number after it, and the channel is the number after the band
@@ -135,23 +134,8 @@ Backfill $sinceDate
 Emit ([ordered]@{ t = 'ready' })
 if ($BackfillOnly) { Emit ([ordered]@{ t = 'bye' }); exit 0 }
 
-# Presence. The stub is compiled once; a failure only means that no idle time is reported.
+# Presence: lock-screen detection via LogonUI in the current session (no inline C# or P/Invoke compilation).
 $mySession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-$idleOk = $false
-if ($PresenceSeconds -gt 0) {
-  try {
-    Add-Type -Namespace AncillaSentinel -Name Idle -MemberDefinition @'
-[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
-[DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
-public static long IdleMs() {
-  LASTINPUTINFO i = new LASTINPUTINFO(); i.cbSize = 8;
-  if (!GetLastInputInfo(ref i)) return -1;
-  return (long)(unchecked((uint)Environment.TickCount) - i.dwTime);
-}
-'@
-    $idleOk = $true
-  } catch { }
-}
 
 function PresenceSample() {
   $o = [ordered]@{ t = 'presence'; at = (Millis ([DateTime]::UtcNow)) }
@@ -163,9 +147,6 @@ function PresenceSample() {
     }
     $o['locked'] = $locked
   } catch { }
-  if ($idleOk) {
-    try { $ms = [AncillaSentinel.Idle]::IdleMs(); if ($ms -ge 0) { $o['idle'] = $ms } } catch { }
-  }
   if ($o.Count -gt 2) { Emit $o }
   return ($o.Count -gt 2)
 }
@@ -208,8 +189,7 @@ try {
       if (-not $presenceTold) {
         $presenceTold = $true
         if (-not $said) { Source 'presence' $false 'neither a lock screen nor the idle time can be read here' }
-        elseif (-not $idleOk) { Source 'presence' $true 'the idle time cannot be read here; only a lock screen is noticed' }
-        else { Source 'presence' $true $null }
+        else { Source 'presence' $true 'the idle time cannot be read here; only a lock screen is noticed' }
       }
       $presenceNext = [DateTime]::UtcNow.AddSeconds([Math]::Max(5, $PresenceSeconds))
     }

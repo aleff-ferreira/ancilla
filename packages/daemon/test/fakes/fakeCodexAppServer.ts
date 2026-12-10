@@ -7,6 +7,8 @@ export interface FakeCodexOptions {
   requireQuestionOnPrompt?: string;
   modelPages?: { data: Record<string, unknown>[]; nextCursor?: string | null }[];
   defaultThreadModel?: string;
+  getRateLimits?: () => Record<string, unknown>;
+  rateLimitNotification?: Record<string, unknown>;
 }
 
 export function createFakeCodexSpawn(options: FakeCodexOptions = {}): SpawnStdioFn {
@@ -54,20 +56,22 @@ export function createFakeCodexSpawn(options: FakeCodexOptions = {}): SpawnStdio
             harness.sendLine({
               jsonrpc: "2.0",
               id,
-              result: {
-                rateLimits: {
-                  planType: "pro",
-                  primary: {
-                    usedPercent: 22.5,
-                    windowDurationMins: 300,
-                    resetsAt: Math.floor(Date.now() / 1000) + 7200,
+              result: options.getRateLimits
+                ? options.getRateLimits()
+                : {
+                    rateLimits: {
+                      planType: "pro",
+                      primary: {
+                        usedPercent: 22.5,
+                        windowDurationMins: 300,
+                        resetsAt: Math.floor(Date.now() / 1000) + 7200,
+                      },
+                      secondary: {
+                        usedPercent: 14.0,
+                        resetsAt: Math.floor(Date.now() / 1000) + 86400 * 4,
+                      },
+                    },
                   },
-                  secondary: {
-                    usedPercent: 14.0,
-                    resetsAt: Math.floor(Date.now() / 1000) + 86400 * 4,
-                  },
-                },
-              },
             });
             break;
 
@@ -221,6 +225,13 @@ export function createFakeCodexSpawn(options: FakeCodexOptions = {}): SpawnStdio
                 },
               },
             });
+            if (options.rateLimitNotification) {
+              harness.sendLine({
+                jsonrpc: "2.0",
+                method: "account/rateLimits/updated",
+                params: options.rateLimitNotification,
+              });
+            }
             harness.sendLine({
               jsonrpc: "2.0",
               method: "turn/completed",

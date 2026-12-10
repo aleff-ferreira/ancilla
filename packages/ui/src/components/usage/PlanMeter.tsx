@@ -1,7 +1,21 @@
 import { GaugeIcon } from "../ui/icons.js";
 import { useEffect } from "react";
 import { shallowEqual, useApp, useController, useNow } from "../../app/context.js";
-import { bindingRow, contextualPlanAccountId, lastKnownRow, planAccount, planAccountChoices, planView, startPlanPolling, type PlanRow, type PlanTone, type PlanView } from "../../model/plan.js";
+import {
+  bindingRow,
+  contextualPlanAccountId,
+  contextualProviderSelection,
+  lastKnownRow,
+  normalizeQuotaSupport,
+  planAccount,
+  planAccountChoices,
+  planView,
+  providerQuotaView,
+  startPlanPolling,
+  type PlanRow,
+  type PlanTone,
+  type PlanView,
+} from "../../model/plan.js";
 import type { PlanAccountUsage } from "../../types.js";
 import { Tip } from "../ui/overlays.js";
 import { Button, cn } from "../ui/primitives.js";
@@ -39,7 +53,7 @@ export function PlanMeter() {
           onChange={(event) => controller.selectPlanUsageAccount(event.currentTarget.value || null)}>
           {choices.map((choice) => <option key={choice.id ?? ""} value={choice.id ?? ""}>{choice.name}</option>)}
         </select> : null}
-        <Button size="sm" variant="ghost" loading={loading} disabled={loading} onClick={() => void controller.loadPlanUsage()}>
+        <Button size="sm" variant="ghost" loading={loading} disabled={loading} onClick={() => void controller.loadPlanUsage({ refresh: true })}>
           Refresh
         </Button>
       </div>
@@ -230,10 +244,44 @@ function updatedLabel(view: PlanView): string {
  */
 export function PlanPill() {
   const controller = useController();
+  const selection = useApp(contextualProviderSelection, shallowEqual);
   const accountId = useApp(contextualPlanAccountId);
   const account = useApp((s) => planAccount(s, accountId), shallowEqual);
+  const providerQuota = useApp((s) => {
+    if (selection.providerId === "muse") return null;
+    return (
+      s.providerQuotas.find((q) => q.providerId === selection.providerId && q.accountId === selection.accountId) ??
+      null
+    );
+  });
   const name = useApp((s) => accountId === null ? "Default login" : s.accounts?.find((entry) => entry.id === accountId)?.name ?? accountId);
-  const now = useNow(60_000, account.usage !== null);
+  const hasUsage = selection.providerId === "muse" ? account.usage !== null : Boolean(providerQuota?.usage);
+  const now = useNow(60_000, hasUsage);
+
+  if (selection.providerId !== "muse") {
+    if (!providerQuota || normalizeQuotaSupport(providerQuota.quotaSupport) !== "windows" || !providerQuota.usage) {
+      return null;
+    }
+    const view = providerQuotaView(providerQuota.usage, now);
+    if (!view) return null;
+    const binding = bindingRow(view);
+    const last = binding ? null : lastKnownRow(view);
+    const shown = binding ?? last;
+    const title = providerQuota.accountName ? `${providerQuota.displayName} · ${providerQuota.accountName}` : providerQuota.displayName;
+    const label = `${title}. ` +
+      view.rows.map((row) => row.current
+        ? `${row.label}: ${row.percent}% used, ${row.resets.toLowerCase()}`
+        : `${row.label}: last reported ${row.percent}% used, ${row.resets.toLowerCase()}`).join(". ");
+    return (
+      <Tip label={`${label}. ${updatedLabel(view)}.`} side="top">
+        <button type="button" aria-label={`Plan usage. ${label}`} onClick={() => controller.navigate({ kind: "usage" })}
+          className={cn("inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs font-medium tabular-nums transition-colors duration-100 hover:bg-hover", binding ? TEXT[binding.tone] : "text-subtle")}>
+          <GaugeIcon size={12} />{shown ? <>{shown.percent}%{shown.key === "weekly" ? " wk" : ""}{last ? <span className="font-normal opacity-70"> · {view.age === "just now" ? "now" : view.age}</span> : null}</> : null}
+        </button>
+      </Tip>
+    );
+  }
+
   const view = planView(account.usage, now, account);
   if (!view) return null;
   // The percentage that matters is the one closest to the cap, not whichever window happens to come first.

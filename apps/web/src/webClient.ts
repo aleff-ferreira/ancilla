@@ -1043,8 +1043,9 @@ export class WebAncillaClient implements AncillaClient {
     return res.output;
   }
 
-  public async planUsage(): Promise<PlanUsageReport> {
-    const rawReport = await callDaemon<PlanUsageReport>("GET", "/api/plan-usage");
+  public async planUsage(options?: { refresh?: boolean }): Promise<PlanUsageReport> {
+    const endpoint = options?.refresh ? "/api/plan-usage?refresh=1" : "/api/plan-usage";
+    const rawReport = await callDaemon<PlanUsageReport>("GET", endpoint);
     return { ...rawReport, byAccount: rawReport.byAccount ?? {} };
   }
 

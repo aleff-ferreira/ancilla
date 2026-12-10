@@ -383,7 +383,7 @@ export interface AncillaClient {
   task(targetSessionId: string, taskVerb: TaskAction, specificTaskId?: string): Promise<void>;
   workflow(targetSessionId: string, workflowVerb: WorkflowAction, activeWorkflowId: string, childSpec?: { childId: string; attempt: number }): Promise<void>;
   readOutput(targetSessionId: string, parentItemId: string, outputHandle: string, byteOffset?: number): Promise<OutputRange>;
-  planUsage(): Promise<PlanUsageReport>;
+  planUsage(options?: { refresh?: boolean }): Promise<PlanUsageReport>;
   listFiles(workingDirectory: string, subPath: string): Promise<FileListing>;
   readFile(workingDirectory: string, subPath: string): Promise<FileContent>;
   writeFile(workingDirectory: string, subPath: string, payloadContent: string, previousMtime: number | null): Promise<{ path: string; size: number; mtimeMs: number }>;

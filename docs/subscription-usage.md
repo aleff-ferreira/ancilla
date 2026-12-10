@@ -117,9 +117,9 @@ Alongside Muse Code, `/api/plan-usage` (`providerQuotas[]`) and the **Other AI s
 
 | Provider | Quota mode (`quotaSupport`) | What Ancilla reports |
 | --- | --- | --- |
-| **OpenAI Codex** (`codex app-server`) | `windows` | Live 5-hour and weekly used/remaining percentages and plan tier emitted by Codex's own `account/rateLimits/read` and `account/rateLimits/updated` JSON-RPC messages, plus a link to `https://chatgpt.com/codex/settings/usage`. Before the first Codex session emits rate-limit windows, Ancilla states that no live window has been observed yet rather than guessing `0%`. |
+| **OpenAI Codex** (`codex app-server`) | `windows` | Live rate-limit window percentages, reset countdowns, and plan tier emitted by Codex's own `account/rateLimits/read` and `account/rateLimits/updated` JSON-RPC messages (preserving single-window plans such as 7-day-only `prolite` as a single `Weekly limit` meter and dual-window plans as 5-hour + weekly meters), persisted across restarts, refreshed on Refresh/turn completion, plus a link to `https://chatgpt.com/codex/settings/usage`. |
 | **Anthropic Claude Code** (`claude`), **Google Gemini CLI** (`gemini`), **GitHub Copilot CLI** (`copilot`), **Kimi**, **Qwen**, **OpenCode**, **Custom ACP** | `tier-only` | Any subscription tier reported by the official CLI (such as `claude auth status --json`) and a direct link to the vendor's official usage dashboard. Because these CLIs do not expose numeric remaining percentages over `stdio`, Ancilla never scrapes browser cookies or private web endpoints and never fabricates percentage bars. |
-| **Direct API & Local servers** (`api`) | `ledger-only` | Token totals and list-price estimates in the **Thread activity** ledger below (`session_usage_calls` tagged by `provider_id`), kept strictly separate from flat-rate subscription meters. |
+| **Direct API & Local servers** (`api`) | `ledger-only` | Token totals in the **Thread activity** ledger below (`usage` tagged by `provider_id` and `local`), with published list-price estimates for cloud API models and explicit `$0` local compute attribution for local/Tailnet model servers. |
 
 ### Ambient API-key protection
 

@@ -156,6 +156,14 @@ export interface OrchestratorRunnerHost {
   readWorkspaceImageBase64?(relativePath: string): Promise<string | null>;
   localServerBaseUrl?(): string | null;
   localServerAuthToken?(): string | null;
+  recordDirectUsage?(entry: {
+    providerId: ProviderId;
+    accountId: string | null;
+    modelId: string;
+    usage: TokenUsage;
+    durationMs: number;
+    kind: "plan" | "synthesize" | "executor";
+  }): void;
   fetchImpl?: typeof fetch;
   clock?: TurnClock;
   startupMs?: number;
@@ -960,6 +968,7 @@ export class MultiProviderOrchestratorRunner {
     const direct = this.host.getDirectOpenAiEndpoint(req.orchestrator.providerId, req.orchestrator.accountId);
     if (direct) {
       const isPlan = req.kind === "plan";
+      const startedAtMs = Date.now();
       const result = await this.directChatCompletion({
         endpoint: direct,
         modelId: req.orchestrator.modelId,
@@ -970,6 +979,16 @@ export class MultiProviderOrchestratorRunner {
         timeoutMs: req.timeoutMs,
         signal: req.signal,
       });
+      if (result.usage) {
+        this.host.recordDirectUsage?.({
+          providerId: req.orchestrator.providerId,
+          accountId: req.orchestrator.accountId,
+          modelId: req.orchestrator.modelId,
+          usage: result.usage,
+          durationMs: Math.max(0, Date.now() - startedAtMs),
+          kind: req.kind,
+        });
+      }
       return { text: result.text, usage: result.usage };
     }
 
@@ -1274,6 +1293,7 @@ export class MultiProviderOrchestratorRunner {
                       ? 10_240
                       : 8_192
                   : 4096;
+          const startedAtMs = Date.now();
           const res = await this.directChatCompletion({
             endpoint: direct,
             modelId: req.executor.modelId,
@@ -1286,6 +1306,16 @@ export class MultiProviderOrchestratorRunner {
             timeoutMs: req.timeoutMs,
             signal: req.signal,
           });
+          if (res.usage) {
+            this.host.recordDirectUsage?.({
+              providerId: req.executor.providerId,
+              accountId: req.executor.accountId,
+              modelId: req.executor.modelId,
+              usage: res.usage,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+              kind: "executor",
+            });
+          }
           return {
             status: "completed",
             text: res.text,

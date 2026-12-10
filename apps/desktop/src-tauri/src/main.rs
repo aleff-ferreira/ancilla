@@ -711,7 +711,7 @@ fn start_desktop_voice_session(app: &tauri::AppHandle) {
     let log = app.path().app_log_dir().ok()
         .and_then(|dir| OpenOptions::new().create(true).append(true).open(dir.join("voice-session.log")).ok());
     let result = command(shell)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"])
         .arg(script).arg("-Config").arg(config)
         .arg("-DesktopProcessId").arg(std::process::id().to_string())
         .stdin(Stdio::null()).stdout(Stdio::null())

@@ -103,6 +103,7 @@ export interface CanonicalDriverHooks {
     newSessionId: string,
     runtime: CanonicalSessionRuntime,
   ): Promise<{ externalSessionId?: string | null } | void>;
+  onReadUsage?(): Promise<SubscriptionUsage | null | void>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -764,8 +765,19 @@ export class CanonicalSessionRuntime implements CommandConnection {
         return this.runUserShell(session, commandText);
       }
 
-      case "usage/read":
+      case "usage/read": {
+        if (this.hooks.onReadUsage) {
+          try {
+            const fresh = await this.hooks.onReadUsage();
+            if (fresh) {
+              this.updateSubscriptionUsage(fresh);
+            }
+          } catch {
+            /* Keep last cached snapshot on transient refresh failure */
+          }
+        }
         return { usage: this.subscriptionUsage };
+      }
 
       case "item/readOutput": {
         const outputRef = str(params["outputRef"]);

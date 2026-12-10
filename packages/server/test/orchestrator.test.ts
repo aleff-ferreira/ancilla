@@ -2113,4 +2113,64 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     assert.equal(recoveryBodies[1]?.["logprobs"], true);
     assert.equal(recoveryBodies[1]?.["max_tokens"], 4096);
   });
+
+  it("reports direct-API orchestrator and executor token usage through recordDirectUsage", async () => {
+    const recorded: Array<{ providerId: string; accountId: string | null; modelId: string; kind: string; inputTokens: number; outputTokens: number }> = [];
+    const runner = new MultiProviderOrchestratorRunner({
+      startSession: async () => {
+        throw new Error("should use direct HTTP endpoint");
+      },
+      subscribe: () => () => {},
+      getDirectOpenAiEndpoint: () => ({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: null, local: true }),
+      recordDirectUsage: (entry) => {
+        recorded.push({
+          providerId: entry.providerId,
+          accountId: entry.accountId,
+          modelId: entry.modelId,
+          kind: entry.kind,
+          inputTokens: entry.usage.inputTokens,
+          outputTokens: entry.usage.outputTokens,
+        });
+      },
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ index: 0, message: { role: "assistant", content: "Direct reply" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 320, completion_tokens: 45, total_tokens: 365 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch,
+    });
+    const bp = compileTeamBlueprint({
+      orchestrator: { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4" },
+      executors: [{ providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "pure-inference" }],
+      catalog: [],
+    });
+
+    await runner.callOrchestrator({
+      kind: "plan",
+      prompt: "Plan",
+      orchestrator: bp.orchestrator,
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+    });
+    await runner.runExecutor({
+      runId: "r-usage",
+      wave: 1,
+      dispatchId: "d-usage",
+      executor: bp.executors[0]!,
+      mode: "pure-inference",
+      workspaceAccess: "read-only",
+      taskTitle: "Summarize",
+      prompt: "Summarize",
+      rawInstructions: "Summarize",
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+    });
+
+    assert.deepEqual(recorded, [
+      { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", kind: "plan", inputTokens: 320, outputTokens: 45 },
+      { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", kind: "executor", inputTokens: 320, outputTokens: 45 },
+    ]);
+  });
 });

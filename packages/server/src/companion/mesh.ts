@@ -68,6 +68,36 @@ export class MeshCache {
     this.info = null;
   }
 
+  /** Synchronously returns any model IDs previously discovered from local/mesh backends. */
+  knownModelIds(): string[] {
+    const out = new Set<string>();
+    const collectServer = (server: FleetModelServer) => {
+      for (const m of server.models) {
+        if (m.trim()) out.add(m.trim());
+      }
+    };
+    if (this.catalog) {
+      for (const m of this.catalog.models) {
+        if (m.trim()) out.add(m.trim());
+      }
+      for (const key of this.catalog.routesByModel.keys()) {
+        if (key.trim()) out.add(key.trim());
+      }
+      for (const srv of this.catalog.orderedServers) {
+        collectServer(srv);
+      }
+    }
+    if (this.info) {
+      for (const key of this.info.value.routesByModel.keys()) {
+        if (key.trim()) out.add(key.trim());
+      }
+      for (const srv of this.info.value.servers) {
+        collectServer(srv);
+      }
+    }
+    return [...out];
+  }
+
   async getCatalog(opts: {
     backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
     localRuntime?: LocalRuntimeManager;

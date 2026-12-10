@@ -147,7 +147,7 @@ export class PowerShellCollector implements Collector {
         "-NonInteractive",
         "-NoLogo",
         "-ExecutionPolicy",
-        "Bypass",
+        "RemoteSigned",
         "-File",
         this.scriptPath(),
         "-ParentPid",

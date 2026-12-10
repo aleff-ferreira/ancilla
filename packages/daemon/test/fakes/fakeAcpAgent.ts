@@ -6,6 +6,8 @@ export interface FakeAcpAgentOptions {
   useConfigOptionsForModels?: boolean;
   onSetConfigOption?: (params: Record<string, unknown>) => void;
   onPrompt?: (params: Record<string, unknown>) => void;
+  usageReply?: Record<string, unknown>;
+  emitUsageUpdate?: { used: number; size: number };
 }
 
 export function createFakeAcpSpawn(options: FakeAcpAgentOptions = {}): SpawnStdioFn {
@@ -214,12 +216,27 @@ export function createFakeAcpSpawn(options: FakeAcpAgentOptions = {}): SpawnStdi
               },
             });
 
+            if (options.emitUsageUpdate) {
+              harness.sendLine({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "usage_update",
+                    used: options.emitUsageUpdate.used,
+                    size: options.emitUsageUpdate.size,
+                  },
+                },
+              });
+            }
+
             harness.sendLine({
               jsonrpc: "2.0",
               id,
               result: {
                 stopReason: "end_turn",
-                usage: { inputTokens: 42, outputTokens: 18, cachedReadTokens: 10 },
+                usage: options.usageReply ?? { inputTokens: 42, outputTokens: 18, cachedReadTokens: 10 },
               },
             });
             break;

@@ -4,9 +4,10 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { formatDuration, formatTokens, modelDisplayName } from "../../model/format.js";
 import { providerBadgeName } from "../../model/models.js";
+import { sessionLocalFlag } from "../../model/plan.js";
 import { formatCost } from "../../model/pricing.js";
 import { contextBreakdown, contextUsageOf, sessionUsage, type ContextBreakdown, type SessionUsage, type SliceKey } from "../../model/usage.js";
-import { breakdownNote, contextCostValue, contextMeterView, contextTokenRows, costTitle, LOADED_ONLY, pressureNote, segmentBarLabel, share, SUBAGENT_CAPTION, unpricedWhy, type ContextTone } from "../../model/usage-labels.js";
+import { breakdownNote, contextCostValue, contextMeterView, contextTokenRows, costTitle, LOADED_ONLY, pressureNote, segmentBarLabel, share, subagentCaption, unpricedWhy, type ContextTone } from "../../model/usage-labels.js";
 import { Tip, FLOATING } from "../ui/overlays.js";
 import { cn } from "../ui/primitives.js";
 import { Collapse } from "../ui/sourced.js";
@@ -67,16 +68,20 @@ export function ContextPanel({ sessionId }: { sessionId: string }) {
   const fold = threadState?.fold ?? null;
   const isReadOnly = Boolean(threadState?.readOnly);
   const isTruncated = threadState?.truncated ?? false;
-  const providerId = session?.providerId ?? "muse";
-  const providerName = providerId === "muse"
+  const providerId = session?.providerId ?? null;
+  const providerName = !providerId || providerId === "muse"
     ? "Muse"
     : (providers?.find((p) => p.id === providerId)?.displayName ?? providerBadgeName(providerId));
   const supportsCompact = session?.capabilities?.supportsCompact
-    ?? (providerId !== "muse" ? providers?.find((p) => p.id === providerId)?.capabilities.supportsCompact : undefined)
+    ?? (providerId && providerId !== "muse" ? providers?.find((p) => p.id === providerId)?.capabilities.supportsCompact : undefined)
     ?? true;
 
+  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
   const breakdown = useMemo(() => (fold ? contextBreakdown(fold, catalog, providerName) : null), [fold, catalog, providerName]);
-  const usage = useMemo(() => (fold ? sessionUsage(fold, catalog, isTruncated) : null), [fold, catalog, isTruncated]);
+  const usage = useMemo(
+    () => (fold ? sessionUsage(fold, catalog, isTruncated, { providerId, local: localFlag }) : null),
+    [fold, catalog, isTruncated, providerId, localFlag],
+  );
 
   if (!breakdown || !usage) return null;
 
@@ -91,9 +96,9 @@ export function ContextPanel({ sessionId }: { sessionId: string }) {
         onCompact={() => void controller.compact(sessionId)}
       />
       <SectionSeparator />
-      <SessionSummarySection usage={usage} />
+      <SessionSummarySection usage={usage} providerId={providerId ?? undefined} local={localFlag === true || Boolean(usage.localOnly)} />
       <SectionSeparator />
-      <SessionTokensSection usage={usage} />
+      <SessionTokensSection usage={usage} providerName={providerName} />
       <SectionSeparator />
       <SessionActivitySection usage={usage} />
     </div>
@@ -200,7 +205,7 @@ function BreakdownView({ breakdown, usage, providerName }: { breakdown: ContextB
       {usage.subagents.length > 0 && (
         <CollapsibleUsageGroup
           groupTitle="Subagents"
-          subCaption={SUBAGENT_CAPTION}
+          subCaption={subagentCaption(providerName)}
           aggregateTokens={formatTokens(subagentTokens)}
           invocationCount={`${usage.subagents.length}`}
           items={usage.subagents.map((a) => ({ key: a.itemId, label: a.label, value: formatTokens(a.tokens) }))}
@@ -293,14 +298,14 @@ function SectionHeader({ title, aside }: { title: ReactNode; aside?: ReactNode }
   );
 }
 
-function SessionSummarySection({ usage }: { usage: SessionUsage }) {
-  const costValue = contextCostValue(usage);
+function SessionSummarySection({ usage, providerId, local }: { usage: SessionUsage; providerId?: string; local?: boolean }) {
+  const costValue = local ? "$0" : contextCostValue(usage);
   const costContent = costValue === null ? (
-    <Tip label={unpricedWhy(usage)}>
+    <Tip label={unpricedWhy(usage, providerId ? [providerId] : [])}>
       <span className="cursor-default text-fg" tabIndex={0}>Not listed</span>
     </Tip>
   ) : (
-    <span className="whitespace-nowrap text-fg tabular-nums" title={costTitle(usage)}>
+    <span className="whitespace-nowrap text-fg tabular-nums" title={local ? "Local model ($0 API cost)" : costTitle(usage, providerId)}>
       {costValue}
     </span>
   );
@@ -340,14 +345,14 @@ function ModelUsageStatRow({ model, currency }: { model: SessionUsage["models"][
   );
 }
 
-function SessionTokensSection({ usage }: { usage: SessionUsage }) {
+function SessionTokensSection({ usage, providerName }: { usage: SessionUsage; providerName?: string }) {
   const modelCountLabel = usage.models.length === 1
     ? modelDisplayName(usage.models[0]?.modelId)
     : usage.models.length > 1
       ? `${usage.models.length} models`
       : null;
 
-  const { rows, note } = contextTokenRows(usage);
+  const { rows, note } = contextTokenRows(usage, providerName);
   const activeCurrency = usage.currency ?? undefined;
 
   return (

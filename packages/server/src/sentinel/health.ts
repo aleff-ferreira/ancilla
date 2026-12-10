@@ -163,7 +163,7 @@ export class PowerShellProbe implements Probe {
   async check(): Promise<ProbeResult | null> {
     if (this.platform !== "win32") return null;
     try {
-      const result = await this.exec(this.powershell(), ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath()], PROBE_TIMEOUT_MS);
+      const result = await this.exec(this.powershell(), ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "RemoteSigned", "-File", this.scriptPath()], PROBE_TIMEOUT_MS);
       return result.timedOut ? null : parseProbe(result.stdout);
     } catch {
       return null;

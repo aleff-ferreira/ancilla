@@ -1,7 +1,8 @@
 import { Popover } from "radix-ui";
 import { useApp } from "../../app/context.js";
 import { modelDisplayName } from "../../model/format.js";
-import { formatCost, priceOf } from "../../model/pricing.js";
+import { sessionLocalFlag } from "../../model/plan.js";
+import { formatCost, isLocalModel, priceOf } from "../../model/pricing.js";
 import { sessionUsage, type ModelUsage } from "../../model/usage.js";
 import { costNotes, costRows, costTip, modelRateCaption, subagentLine, usageCostLabel, type TokenRow } from "../../model/usage-labels.js";
 import type { ModelOption } from "../../types.js";
@@ -16,9 +17,11 @@ function useThreadCostSnapshot(sessionId: string) {
     (state) => {
       const activeSession = state.threads[sessionId];
       if (!activeSession?.fold) return null;
-      const metrics = sessionUsage(activeSession.fold, state.models, activeSession.truncated);
+      const providerId = state.sessions[sessionId]?.providerId;
+      const local = sessionLocalFlag(state, sessionId);
+      const metrics = sessionUsage(activeSession.fold, state.models, activeSession.truncated, { providerId, local });
       const caption = usageCostLabel(metrics);
-      return caption !== null && metrics.cost && metrics.cost > 0 ? { caption, hint: costTip(metrics) } : null;
+      return caption !== null && metrics.cost && metrics.cost > 0 ? { caption, hint: costTip(metrics, providerId) } : null;
     },
     (prev, next) => prev?.caption === next?.caption && prev?.hint === next?.hint,
   );
@@ -60,17 +63,22 @@ export function CostMeter({ sessionId }: { sessionId: string }) {
 
 function CostPanel({ sessionId }: { sessionId: string }) {
   const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
+  const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
+  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
+  const isLocalEndpoint = localFlag === true;
   const catalog = useApp((s) => s.models);
   const threadUsage = useApp((state) => {
     const threadFold = state.threads[sessionId]?.fold;
-    return threadFold ? sessionUsage(threadFold, state.models, isTruncated) : null;
+    return threadFold
+      ? sessionUsage(threadFold, state.models, isTruncated, { providerId, local: localFlag })
+      : null;
   });
 
   if (!threadUsage) return null;
 
   const activeCurrency = threadUsage.currency ?? undefined;
   const headline = usageCostLabel(threadUsage) ?? formatCost(0, activeCurrency);
-  const notes = costNotes(threadUsage);
+  const notes = costNotes(threadUsage, isLocalEndpoint);
   const rows = costRows(threadUsage);
   const modelEntries = threadUsage.models;
 
@@ -78,7 +86,7 @@ function CostPanel({ sessionId }: { sessionId: string }) {
     <section className="grid gap-3 p-3.5">
       <header>
         <h3 className="text-sm font-semibold text-fg">
-          {headline} <span className="font-normal text-subtle">at API rates</span>
+          {headline} <span className="font-normal text-subtle">{isLocalEndpoint || threadUsage.localOnly ? "local · $0 API" : "at API rates"}</span>
         </h3>
         {notes.map((msg) => (
           <p key={msg} className="mt-0.5 text-xs text-muted">{msg}</p>
@@ -98,7 +106,14 @@ function CostPanel({ sessionId }: { sessionId: string }) {
       {modelEntries.length > 0 && (
         <div className="grid gap-1.5 border-t border-line pt-3">
           {modelEntries.map((m) => (
-            <ModelUsageItem key={m.modelId} item={m} catalog={catalog} currency={activeCurrency} />
+            <ModelUsageItem
+              key={m.modelId}
+              item={m}
+              catalog={catalog}
+              currency={activeCurrency}
+              providerId={providerId}
+              local={isLocalEndpoint || m.local === true ? true : localFlag === false ? false : undefined}
+            />
           ))}
         </div>
       )}
@@ -110,15 +125,20 @@ function ModelUsageItem({
   item,
   catalog,
   currency,
+  providerId,
+  local,
 }: {
   item: ModelUsage;
   catalog: readonly ModelOption[];
   currency: string | undefined;
+  providerId?: string | null;
+  local?: boolean;
 }) {
+  const isLocal = isLocalModel(item.modelId, providerId, local);
   const opt = catalog.find((cand) => cand.modelId === item.modelId);
-  const rate = priceOf(item.modelId, catalog);
+  const rate = isLocal ? null : priceOf(item.modelId, catalog);
   const isContrib = Boolean(opt?.contributor || /contributor/i.test(item.modelId));
-  const costText = item.cost === null ? "—" : formatCost(item.cost, currency);
+  const costText = isLocal ? formatCost(0, currency) : item.cost === null ? "—" : formatCost(item.cost, currency);
 
   return (
     <div className="flex items-baseline justify-between gap-3 text-xs">
@@ -131,7 +151,7 @@ function ModelUsageItem({
             </span>
           )}
         </p>
-        <p className="text-2xs text-subtle tabular-nums">{modelRateCaption(item.modelId, rate)}</p>
+        <p className="text-2xs text-subtle tabular-nums">{modelRateCaption(item.modelId, rate, providerId, isLocal)}</p>
       </div>
       <span className="shrink-0 tabular-nums text-muted">{costText}</span>
     </div>

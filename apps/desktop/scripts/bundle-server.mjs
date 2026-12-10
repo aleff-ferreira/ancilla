@@ -39,6 +39,7 @@ async function prepareResourceDirectories() {
   await fs.rm(path.join(tauriResourcesDir, "server.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "sentinel.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "asr-worker.cjs"), { force: true });
+  await fs.rm(path.join(tauriResourcesDir, "retain-frontend-assets.ps1"), { force: true });
   await fs.mkdir(legalStagingDir, { recursive: true });
 }
 

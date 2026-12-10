@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -14,8 +15,12 @@ import { OpenAiCompatibleProvider, type BrainProvider } from "../src/voice/brain
 import {
   ComputerTools,
   TerminalSessionManager,
+  WINDOWS_INLINE_PS_MAX_CHARS,
+  buildWindowsPowerShellScript,
+  canPassWindowsPowerShellInline,
   isSensitiveSecretPath,
   looksReadOnlyShellCommand,
+  planWindowsPowerShellExec,
   resolveProjectFuzzy,
   scrubbedTerminalEnv,
   searchProjectsFuzzy,
@@ -43,12 +48,12 @@ const testScheduler: Scheduler = {
 const managersToClose: TerminalSessionManager[] = [];
 const dirsToClean: string[] = [];
 
-afterEach(() => {
+afterEach(async () => {
   while (managersToClose.length > 0) {
-    managersToClose.pop()!.closeAll();
+    await managersToClose.pop()!.closeAllAsync(4000);
   }
   while (dirsToClean.length > 0) {
-    rmSync(dirsToClean.pop()!, { recursive: true, force: true });
+    await rm(dirsToClean.pop()!, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -944,5 +949,54 @@ describe("VoiceService.runConnectedTurn multi-round preamble + tool completion &
     assert.equal(seenMaxTokens[0], 6144);
     assert.ok(seenMaxTokens[1]! > seenMaxTokens[0]!, `retry max_tokens (${seenMaxTokens[1]}) must exceed initial (${seenMaxTokens[0]})`);
     assert.equal(JSON.parse(res.text).action, "synthesize");
+  });
+
+  it("plans normal Windows PowerShell commands inline via UTF-16 -Command without dropping temp .ps1 files, falling back only when oversized", () => {
+    const unicodeCmd = 'Write-Output "Olá 🚀" # trailing comment';
+    assert.equal(canPassWindowsPowerShellInline(unicodeCmd), true);
+    const inlinePlan = planWindowsPowerShellExec(unicodeCmd, "/tmp/fake-win");
+    assert.equal(inlinePlan.mode, "inline");
+    assert.equal(inlinePlan.tempScriptPath, null);
+    assert.deepEqual(inlinePlan.args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
+    assert.equal(inlinePlan.args.includes("-EncodedCommand"), false);
+    assert.equal(inlinePlan.args.includes("-File"), false);
+    assert.match(inlinePlan.script, /\[Console\]::OutputEncoding = New-Object System\.Text\.UTF8Encoding\(\$false\)/);
+    assert.match(inlinePlan.script, /# trailing comment\r\n\$__ok = \$\?;/);
+    assert.match(inlinePlan.script, /\$__ec = \$LASTEXITCODE;/);
+
+    // Commands starting with param(...) or [CmdletBinding()] keep param as the first statement (no preamble before it).
+    const paramScript = buildWindowsPowerShellScript("param([string]$x = 'ok')\r\nWrite-Output $x");
+    assert.equal(paramScript.startsWith("param([string]$x = 'ok')"), true);
+    assert.doesNotMatch(paramScript, /\[Console\]::OutputEncoding/);
+
+    // Bare hyphen must never be passed alone to -Command (PowerShell treats `-Command -` as stdin).
+    const dashPlan = planWindowsPowerShellExec("-", "/tmp/fake-win");
+    assert.equal(dashPlan.mode, "inline");
+    assert.notEqual(dashPlan.args[3], "-");
+    assert.equal(dashPlan.args[3], buildWindowsPowerShellScript("-"));
+
+    // Oversized command (> 24,000 chars) falls back to a UTF-8 BOM temp .ps1 file.
+    const hugeCmd = "Write-Output '" + "a".repeat(WINDOWS_INLINE_PS_MAX_CHARS + 50) + "'";
+    assert.equal(canPassWindowsPowerShellInline(hugeCmd), false);
+    const filePlan = planWindowsPowerShellExec(hugeCmd, "/tmp/fake-win");
+    assert.equal(filePlan.mode, "tempfile");
+    assert.ok(filePlan.tempScriptPath && filePlan.tempScriptPath.endsWith(".ps1"));
+    assert.equal(filePlan.script.startsWith("\uFEFF"), true);
+    assert.deepEqual(filePlan.args, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "RemoteSigned",
+      "-File",
+      filePlan.tempScriptPath,
+    ]);
+
+    // Quote-dense command near boundary falls back safely before CreateProcessW 32k limit.
+    const quoteDense = '"'.repeat(16_000);
+    assert.equal(canPassWindowsPowerShellInline(quoteDense), false);
+    assert.equal(planWindowsPowerShellExec(quoteDense, "/tmp/fake-win").mode, "tempfile");
+
+    // NUL byte cannot be passed via CreateProcessW argv and falls back to tempfile.
+    assert.equal(canPassWindowsPowerShellInline("echo a\0b"), false);
   });
 });

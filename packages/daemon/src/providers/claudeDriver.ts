@@ -833,6 +833,10 @@ export class ClaudeCliStreamHost implements AgentHost {
 
     if (type === "assistant") {
       const message = asRecord(msg["message"]);
+      const msgModel = str(message?.["model"]);
+      if (msgModel && !session.modelId) {
+        this.runtime.recordModelResolved(session, this.resolvedModelMap.get(msgModel) ?? msgModel);
+      }
       const content = Array.isArray(message?.["content"]) ? message!["content"] : [];
       for (const rawBlock of content) {
         const block = asRecord(rawBlock);
@@ -907,18 +911,128 @@ export class ClaudeCliStreamHost implements AgentHost {
       }
 
       const usage = asRecord(msg["usage"]);
-      if (usage) {
+      const modelUsage = asRecord(msg["modelUsage"]);
+      const turnDurationMs = num(msg["duration_ms"]) ?? Date.now() - active.startedAtMs;
+
+      interface ParsedModelUsageEntry {
+        modelId: string;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        cacheWriteTokens: number;
+        contextWindowTokens: number | null;
+      }
+
+      const byResolvedModel = new Map<string, ParsedModelUsageEntry>();
+      let fallbackResolvedModelId: string | null = null;
+      let fallbackContextWindowTokens: number | null = null;
+
+      if (modelUsage) {
+        for (const [mId, rawEntry] of Object.entries(modelUsage)) {
+          const entry = asRecord(rawEntry);
+          const trimmedId = mId.trim();
+          const resolvedId = trimmedId ? (this.resolvedModelMap.get(trimmedId) ?? trimmedId) : null;
+          if (!fallbackResolvedModelId && resolvedId) {
+            fallbackResolvedModelId = resolvedId;
+          }
+          const win = num(entry?.["contextWindow"]) ?? num(entry?.["context_window"]);
+          const validWin = win && win > 0 ? win : null;
+          if (validWin !== null && fallbackContextWindowTokens === null) {
+            fallbackContextWindowTokens = validWin;
+          }
+          if (!resolvedId || !entry) continue;
+          const inTok = num(entry["inputTokens"]) ?? num(entry["input_tokens"]) ?? 0;
+          const outTok = num(entry["outputTokens"]) ?? num(entry["output_tokens"]) ?? 0;
+          const cacheRead = num(entry["cacheReadInputTokens"]) ?? num(entry["cache_read_input_tokens"]) ?? 0;
+          const cacheWrite = num(entry["cacheCreationInputTokens"]) ?? num(entry["cache_creation_input_tokens"]) ?? 0;
+          if (inTok > 0 || outTok > 0 || cacheRead > 0 || cacheWrite > 0) {
+            const existing = byResolvedModel.get(resolvedId);
+            if (existing) {
+              existing.inputTokens += inTok;
+              existing.outputTokens += outTok;
+              existing.cacheReadTokens += cacheRead;
+              existing.cacheWriteTokens += cacheWrite;
+              if (validWin !== null && (existing.contextWindowTokens === null || validWin > existing.contextWindowTokens)) {
+                existing.contextWindowTokens = validWin;
+              }
+            } else {
+              byResolvedModel.set(resolvedId, {
+                modelId: resolvedId,
+                inputTokens: inTok,
+                outputTokens: outTok,
+                cacheReadTokens: cacheRead,
+                cacheWriteTokens: cacheWrite,
+                contextWindowTokens: validWin,
+              });
+            }
+          }
+        }
+      }
+
+      const perModelEntries = [...byResolvedModel.values()];
+      let primaryIndex = -1;
+      if (perModelEntries.length > 0) {
+        if (session.modelId) {
+          const resolvedSessionModel = this.resolvedModelMap.get(session.modelId) ?? session.modelId;
+          primaryIndex = perModelEntries.findIndex(
+            (e) => e.modelId === session.modelId || e.modelId === resolvedSessionModel,
+          );
+        }
+        if (primaryIndex < 0) {
+          let bestTotal = -1;
+          for (let i = 0; i < perModelEntries.length; i++) {
+            const e = perModelEntries[i]!;
+            const total = e.inputTokens + e.cacheReadTokens + e.cacheWriteTokens + e.outputTokens;
+            if (total > bestTotal) {
+              bestTotal = total;
+              primaryIndex = i;
+            }
+          }
+        }
+      }
+
+      const primaryModelId =
+        primaryIndex >= 0 ? perModelEntries[primaryIndex]!.modelId : fallbackResolvedModelId;
+      if (primaryModelId && !session.modelId) {
+        this.runtime.recordModelResolved(session, primaryModelId);
+      }
+
+      if (perModelEntries.length > 0) {
+        // Emit auxiliary models first and the primary conversation model last so
+        // session.lastUsedTokens and session.contextWindowTokens reflect the main model.
+        const ordered: ParsedModelUsageEntry[] = [];
+        for (let i = 0; i < perModelEntries.length; i++) {
+          if (i !== primaryIndex) ordered.push(perModelEntries[i]!);
+        }
+        if (primaryIndex >= 0) ordered.push(perModelEntries[primaryIndex]!);
+
+        for (let i = 0; i < ordered.length; i++) {
+          const item = ordered[i]!;
+          const isPrimary = i === ordered.length - 1;
+          this.runtime.recordTokenUsage(session, active.turnId, {
+            modelId: item.modelId,
+            inputTokens: item.inputTokens,
+            outputTokens: item.outputTokens,
+            cacheReadTokens: item.cacheReadTokens,
+            cacheWriteTokens: item.cacheWriteTokens,
+            contextWindowTokens: isPrimary ? (item.contextWindowTokens ?? fallbackContextWindowTokens) : null,
+            durationMs: isPrimary ? turnDurationMs : null,
+          });
+        }
+      } else if (usage) {
         const inTok = num(usage["input_tokens"]) ?? 0;
         const outTok = num(usage["output_tokens"]) ?? 0;
         const cacheRead = num(usage["cache_read_input_tokens"]) ?? 0;
         const cacheWrite = num(usage["cache_creation_input_tokens"]) ?? 0;
-        if (inTok > 0 || outTok > 0 || cacheRead > 0) {
+        if (inTok > 0 || outTok > 0 || cacheRead > 0 || cacheWrite > 0) {
           this.runtime.recordTokenUsage(session, active.turnId, {
+            modelId: session.modelId ?? fallbackResolvedModelId,
             inputTokens: inTok,
             outputTokens: outTok,
             cacheReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
-            durationMs: num(msg["duration_ms"]) ?? Date.now() - active.startedAtMs,
+            contextWindowTokens: fallbackContextWindowTokens,
+            durationMs: turnDurationMs,
           });
         }
       }
