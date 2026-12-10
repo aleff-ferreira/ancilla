@@ -71,7 +71,7 @@ async function createMeshHttpServer(mock, { extraProbeHandler } = {}) {
   const srv = http.createServer(async (req, res) => {
     const parsed = new URL(req.url || "/", "http://127.0.0.1");
     const handled = await handleMeshRequest(req, res, parsed.pathname, {
-      version: "0.41.0",
+      version: "0.42.0",
       backendConfig: () => ({ backendApiKeys: {} }),
       probe,
       cache,
@@ -360,7 +360,7 @@ export const TIER3_TESTS = [
               defaultModelId: "qwen4-long",
               local: true,
             });
-            await host.start("0.41.0");
+            await host.start("0.42.0");
             const notifications = [];
             host.connection.onNotification((n) => notifications.push(n));
 
@@ -469,7 +469,7 @@ export const TIER3_TESTS = [
             local: true,
             fetchImpl: customFetch,
           });
-          await host.start("0.41.0");
+          await host.start("0.42.0");
           const notifications = [];
           const approvals = [];
           host.connection.onNotification((n) => {
@@ -589,7 +589,7 @@ export const TIER3_TESTS = [
       );
 
       try {
-        await host.start("0.41.0");
+        await host.start("0.42.0");
         const notifications = [];
         host.connection.onNotification((n) => notifications.push(n));
         const started = await host.connection.command("session/start", {
@@ -772,7 +772,7 @@ export const TIER3_TESTS = [
             defaultModelId: "qwen4",
             local: true,
           });
-          await host.start("0.41.0");
+          await host.start("0.42.0");
           try {
             const started = await host.connection.command("session/start", {
               workspaceRoot: ws,
@@ -905,7 +905,7 @@ export const TIER3_TESTS = [
                 defaultModelId: "qwen4",
                 local: true,
               });
-              await host.start("0.41.0");
+              await host.start("0.42.0");
               const notifications = [];
               host.connection.onNotification((n) => notifications.push(n));
               try {
@@ -975,7 +975,7 @@ export const TIER3_TESTS = [
               defaultModelId: "cellgemma",
               local: true,
             });
-            await host.start("0.41.0");
+            await host.start("0.42.0");
             const notifications = [];
             host.connection.onNotification((n) => notifications.push(n));
             try {
@@ -1159,7 +1159,7 @@ export const TIER3_TESTS = [
             defaultModelId: "qwen4",
             local: true,
           });
-          await host.start("0.41.0");
+          await host.start("0.42.0");
           const notifications = [];
           host.connection.onNotification((n) => notifications.push(n));
 
@@ -1396,7 +1396,7 @@ export const TIER3_TESTS = [
               defaultModelId: "qwen4",
               local: true,
             });
-            await host.start("0.41.0");
+            await host.start("0.42.0");
             const notifications = [];
             host.connection.onNotification((n) => notifications.push(n));
             try {
@@ -1871,7 +1871,7 @@ export const TIER3_TESTS = [
             defaultModelId: "qwen4",
             local: true,
           });
-          await host.start("0.41.0");
+          await host.start("0.42.0");
           const notifications = [];
           host.connection.onNotification((n) => notifications.push(n));
           try {
