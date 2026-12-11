@@ -11,7 +11,8 @@ import type {
   GoogleDriveSyncResult, LiveView, ModelCatalog, ModelOption,
   MspItem, OrchestratorAgentSelection, OrchestratorArtifactView, OrchestratorCatalogEntry, OrchestratorCatalogSnapshot,
   OrchestratorCompiledExecutorView, OrchestratorCompiledLeadView, OrchestratorConfigView, OrchestratorDispatchView,
-  OrchestratorExecutorMode, OrchestratorPreset, OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
+  OrchestratorExecutionRegime, OrchestratorExecutorMode, OrchestratorHedgePolicy, OrchestratorPreset,
+  OrchestratorRecoveryPolicy, OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
   OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess, OutputRange, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
   ResearchRunView, ResearchSettings, ResearchWorkerView, SandboxSettings, SessionSummary,
   ShellRun, SkillCatalog, TaskAction, TitleSettings, TranscriptLoad, TurnOptions,
@@ -2352,6 +2353,9 @@ export class DemoAncillaClient implements AncillaClient {
     workspaceAccess?: OrchestratorWorkspaceAccess;
     maxWaves?: number;
     maxParallel?: number;
+    executionRegime?: OrchestratorExecutionRegime;
+    recoveryPolicy?: OrchestratorRecoveryPolicy;
+    hedgePolicy?: OrchestratorHedgePolicy;
     hasWorkspace?: boolean;
   }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }> {
     const catalog = this.buildDemoOrchestratorCatalog();
@@ -2450,6 +2454,9 @@ export class DemoAncillaClient implements AncillaClient {
       maxParallel: payload.maxParallel ?? 4,
       executorTimeoutMs: 600_000,
       orchestratorTimeoutMs: 180_000,
+      ...(payload.executionRegime !== undefined ? { executionRegime: payload.executionRegime } : {}),
+      ...(payload.recoveryPolicy !== undefined ? { recoveryPolicy: payload.recoveryPolicy } : {}),
+      ...(payload.hedgePolicy !== undefined ? { hedgePolicy: payload.hedgePolicy } : {}),
     };
 
     const localExecutors = executors.filter((e) => e.profile.isLocalWeight);

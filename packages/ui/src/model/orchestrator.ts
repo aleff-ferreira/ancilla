@@ -2,7 +2,10 @@ import type {
   OrchestratorAgentSelection,
   OrchestratorCatalogEntry,
   OrchestratorCatalogSnapshot,
+  OrchestratorExecutionRegime,
   OrchestratorExecutorMode,
+  OrchestratorHedgePolicy,
+  OrchestratorRecoveryPolicy,
   OrchestratorRunPhase,
   OrchestratorRunStatus,
   OrchestratorRunView,
@@ -20,6 +23,9 @@ export interface OrchestratorDraftState {
   readonly workspaceAccess: OrchestratorWorkspaceAccess;
   readonly maxWaves: number;
   readonly maxParallel: number;
+  readonly executionRegime?: OrchestratorExecutionRegime;
+  readonly recoveryPolicy?: OrchestratorRecoveryPolicy;
+  readonly hedgePolicy?: OrchestratorHedgePolicy;
 }
 
 export const ORCHESTRATOR_DRAFT_STORAGE_KEY = "ancilla:orchestrator-draft:v1";
@@ -61,9 +67,11 @@ export const ORCHESTRATOR_STATUS_LABEL: Readonly<Record<OrchestratorRunStatus, s
 export const ORCHESTRATOR_PHASE_LABEL: Readonly<Record<OrchestratorRunPhase, string>> = {
   initializing: "Compiling team blueprint",
   planning: "Lead planning next wave",
+  probing: "Probing premises & hedging",
   executing: "Executors running wave",
   verifying: "Cross-model verification",
   refining: "Reflexive refinement & repair",
+  repairing: "Selective change recovery",
   debating: "Dialectical multi-agent debate",
   synthesizing: "Lead synthesizing emergent answer",
   done: "Complete",
@@ -80,6 +88,12 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     label: "Adaptive DAG",
     short: "Adaptive",
     description: "Lead dynamically chooses parallel waves, specialist handoffs, verification, and convergence.",
+  },
+  {
+    value: "repair-aware",
+    label: "Repair-Aware Adaptive",
+    short: "Repair-Aware",
+    description: "Tracks justifications, correlation domains, and state epochs; adapts execution regime and recovers selectively when premises or permissions change.",
   },
   {
     value: "emergent-convergence",
@@ -125,6 +139,87 @@ export const ORCHESTRATOR_ACCESS_OPTIONS: ReadonlyArray<{
   { value: "workspace-write", label: "Workspace Edits", description: "Tool-capable executors can read, edit project files, and run project tests." },
   { value: "read-only", label: "Read-Only", description: "Executors inspect files and analyze only; no writes or mutating commands." },
   { value: "full", label: "Full Access", description: "Unrestricted tool approval inside the workspace sandbox." },
+];
+
+export const ORCHESTRATOR_REGIME_OPTIONS: ReadonlyArray<{
+  value: OrchestratorExecutionRegime;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Selects direct-single, peer-handoff, or coordinated-team automatically from task coupling.",
+  },
+  {
+    value: "direct-single",
+    label: "Direct Single",
+    description: "Runs one strong executor directly with zero permanent Lead planning or synthesis overhead.",
+  },
+  {
+    value: "peer-handoff",
+    label: "Peer Handoff",
+    description: "Coordinator-free 2-stage specialist pipeline without per-wave Lead re-planning.",
+  },
+  {
+    value: "coordinated-team",
+    label: "Team DAG",
+    description: "Full multi-wave Lead orchestrator with parallel fan-out, verification, and synthesis.",
+  },
+];
+
+export const ORCHESTRATOR_RECOVERY_OPTIONS: ReadonlyArray<{
+  value: OrchestratorRecoveryPolicy;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "adaptive",
+    label: "Adaptive",
+    description: "Survives via alternative justifications, repairs locally on narrow blast, or restarts on pivots.",
+  },
+  {
+    value: "local-repair",
+    label: "Local Repair",
+    description: "Selectively recomputes only invalidated artifacts while preserving unaffected work.",
+  },
+  {
+    value: "restart",
+    label: "Clean Restart",
+    description: "Supersedes prior work and replans from scratch whenever a premise changes.",
+  },
+  {
+    value: "off",
+    label: "Off",
+    description: "Disables mid-run recovery waves.",
+  },
+];
+
+export const ORCHESTRATOR_HEDGE_OPTIONS: ReadonlyArray<{
+  value: OrchestratorHedgePolicy;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "adaptive-voi",
+    label: "Adaptive VoI",
+    description: "Buys uncorrelated backup evidence only when expected savings beat cost; auto-pauses on drift.",
+  },
+  {
+    value: "proactive-canary",
+    label: "Canary Probe",
+    description: "Runs cheap pre-flight freshness probes before Wave 1 without full speculative backups.",
+  },
+  {
+    value: "static-anticipatory",
+    label: "Static Hedge",
+    description: "Always pre-acquires substitutable backup evidence for volatile premises.",
+  },
+  {
+    value: "off",
+    label: "Off",
+    description: "No upfront preparation; rely purely on reactive recovery.",
+  },
 ];
 
 export const EXECUTOR_MODE_OPTIONS: ReadonlyArray<{
@@ -302,9 +397,11 @@ export function resolveInitialOrchestratorDraft(
 const PHASE_ORDER: Readonly<Record<OrchestratorRunPhase, number>> = {
   initializing: 0,
   planning: 1,
+  probing: 1,
   executing: 2,
   verifying: 3,
   refining: 4,
+  repairing: 4,
   debating: 4,
   synthesizing: 5,
   done: 6,
@@ -342,6 +439,9 @@ function isStaleRunSnapshot(current: OrchestratorRunView, candidate: Orchestrato
   const curStatusRank = current.status === "running" ? 1 : 0;
   const nextStatusRank = candidate.status === "running" ? 1 : 0;
   if (nextStatusRank !== curStatusRank) return nextStatusRank < curStatusRank;
+  const curEpoch = current.resilience?.stateEpoch ?? 1;
+  const nextEpoch = candidate.resilience?.stateEpoch ?? 1;
+  if (nextEpoch !== curEpoch) return nextEpoch < curEpoch;
   if (candidate.wave !== current.wave) return candidate.wave < current.wave;
   if (candidate.waves.length !== current.waves.length) return candidate.waves.length < current.waves.length;
   if (candidate.blackboard.length !== current.blackboard.length) return candidate.blackboard.length < current.blackboard.length;
@@ -428,6 +528,7 @@ export function loadPersistedOrchestratorDraft(): OrchestratorDraftState {
         : [],
       strategy:
         parsed.strategy === "emergent-convergence" ||
+        parsed.strategy === "repair-aware" ||
         parsed.strategy === "parallel-consensus" ||
         parsed.strategy === "pipeline-verify" ||
         parsed.strategy === "fast-delegate"
@@ -449,6 +550,24 @@ export function loadPersistedOrchestratorDraft(): OrchestratorDraftState {
         typeof parsed.maxParallel === "number" && Number.isFinite(parsed.maxParallel)
           ? Math.max(1, Math.min(8, Math.trunc(parsed.maxParallel)))
           : base.maxParallel,
+      ...(parsed.executionRegime === "auto" ||
+      parsed.executionRegime === "direct-single" ||
+      parsed.executionRegime === "peer-handoff" ||
+      parsed.executionRegime === "coordinated-team"
+        ? { executionRegime: parsed.executionRegime }
+        : {}),
+      ...(parsed.recoveryPolicy === "off" ||
+      parsed.recoveryPolicy === "restart" ||
+      parsed.recoveryPolicy === "local-repair" ||
+      parsed.recoveryPolicy === "adaptive"
+        ? { recoveryPolicy: parsed.recoveryPolicy }
+        : {}),
+      ...(parsed.hedgePolicy === "off" ||
+      parsed.hedgePolicy === "static-anticipatory" ||
+      parsed.hedgePolicy === "proactive-canary" ||
+      parsed.hedgePolicy === "adaptive-voi"
+        ? { hedgePolicy: parsed.hedgePolicy }
+        : {}),
     };
   } catch {
     return defaultOrchestratorDraft();

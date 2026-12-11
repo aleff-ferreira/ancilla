@@ -7,12 +7,12 @@ import { waitingCause } from "../assistant/waiting.js";
 import { VOICES } from "../assistant/context.js";
 import type { ChatMessage, ToolCall, ToolSpec } from "./brain.js";
 import type { ConversationStore } from "./conversations.js";
-import type { HostEvent, Persona, TaskMatch, ToolResult, TranscriptEntry, VoiceHost } from "./host.js";
+import type { FocusedThreadSummary, HostEvent, Persona, TaskMatch, ToolResult, TranscriptEntry, UiContextUpdate, VoiceHost } from "./host.js";
 import { openingPhrase, sayable, spokenTaskGist, taskMilestonePhrase, taskUpdatePhrase, type TaskNotice } from "./prompt.js";
 import type { CallApproval } from "./protocol.js";
 import type { VoiceSettings } from "./settings.js";
 import { guessLanguage, type Lang } from "./text.js";
-import { ambientDigest, HARNESS_TOOL_NAMES, HarnessTools, type HarnessReader } from "./harness.js";
+import { ambientDigest, HARNESS_TOOL_NAMES, HarnessTools, resolveThreadReference, type HarnessReader } from "./harness.js";
 import { COMPUTER_TOOL_NAMES, ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
 import { VoiceTools, type VoiceConnectors } from "./tools.js";
 import { WORKSPACE_TOOL_NAMES, WorkspaceVoiceTools, type WorkspaceVoiceDeps } from "./workspace-tools.js";
@@ -77,6 +77,10 @@ export interface AssistantVoiceHostDeps {
   hub: TaskHub;
   /** The folder a spoken task is started in. */
   project: () => string | null;
+  /** The Ancilla thread ID currently open on screen, when known. */
+  activeSessionId?: () => string | null;
+  /** Callback fired when the UI reports a focused thread/project change during a call. */
+  onUiContextChange?: (update: UiContextUpdate) => void;
   /** The harness the call may look at (read only), when the server gives one. */
   harness?: HarnessReader | null;
   /** The assistant's own browser, when the server has one: it is what lets the call offer `browse`. */
@@ -124,20 +128,87 @@ export class AssistantVoiceHost implements VoiceHost {
   private readonly computerTools: ComputerTools | null;
   private readonly authHub: AuthorizationHub | null;
   private cachedProjectFiles: { cwd: string; at: number; files: string[] } | null = null;
+  private uiFocusedSessionId: string | null | undefined = undefined;
+  private uiProjectCwd: string | null | undefined = undefined;
+
+  private effectiveProject(): string | null {
+    return this.uiProjectCwd !== undefined ? this.uiProjectCwd : this.deps.project();
+  }
+
+  /** Call-scoped active project directory, when known. */
+  projectCwd(): string | null {
+    return this.effectiveProject();
+  }
+
+  /** Explicit call-scoped focused Ancilla thread ID, or undefined when inheriting global server focus. */
+  focusedSessionId(): string | null | undefined {
+    if (this.uiFocusedSessionId !== undefined) return this.uiFocusedSessionId;
+    if (this.deps.activeSessionId !== undefined) return this.deps.activeSessionId();
+    return undefined;
+  }
+
+  private effectiveFocusedSessionId(): string | null {
+    const scoped = this.focusedSessionId();
+    if (scoped !== undefined) return scoped;
+    return this.deps.harness?.focusedThreadId?.() ?? null;
+  }
+
+  private effectiveHarnessReader(): HarnessReader | null {
+    if (!this.deps.harness) return null;
+    const base = this.deps.harness;
+    const workspace = this.deps.workspace;
+    const currentProjectName = () => {
+      const cwd = this.effectiveProject();
+      const matched = cwd ? workspace?.projects().find((p) => p.cwd === cwd || p.displayCwd === cwd) ?? null : null;
+      return matched?.name ?? cwd?.split(/[\\/]/).filter(Boolean).pop() ?? null;
+    };
+    return {
+      ...base,
+      currentProject: currentProjectName,
+      focusedThreadId: () => this.effectiveFocusedSessionId(),
+      threads: () => {
+        const hasCallFocus = this.uiFocusedSessionId !== undefined || this.deps.activeSessionId !== undefined;
+        const focusedId = this.effectiveFocusedSessionId();
+        if (!hasCallFocus && !focusedId) return base.threads();
+        return base.threads().map((t) => ({ ...t, isFocused: focusedId !== null && t.id === focusedId }));
+      },
+      ...(base.inspectThread
+        ? {
+            inspectThread: async (threadId: string, count: number) => {
+              const detail = await base.inspectThread!(threadId, count);
+              if (!detail) return null;
+              const hasCallFocus = this.uiFocusedSessionId !== undefined || this.deps.activeSessionId !== undefined;
+              const focusedId = this.effectiveFocusedSessionId();
+              if (!hasCallFocus && !focusedId) return detail;
+              return {
+                ...detail,
+                thread: { ...detail.thread, isFocused: focusedId !== null && detail.thread.id === focusedId },
+              };
+            },
+          }
+        : {}),
+    };
+  }
 
   constructor(private readonly deps: AssistantVoiceHostDeps) {
     this.authHub = deps.authorizations ?? deps.workspace?.authorizations ?? null;
     const workspace = deps.workspace;
     const currentProject = () => {
-      const cwd = deps.project();
+      const cwd = this.effectiveProject();
       return cwd ? workspace?.projects().find(p => p.cwd === cwd || p.displayCwd === cwd) ?? null : null;
     };
     this.workspaceTools = workspace ? new WorkspaceVoiceTools({ ...workspace, currentProject }) : null;
-    this.computerTools = deps.computer ? new ComputerTools(deps.computer) : null;
+    this.computerTools = deps.computer
+      ? new ComputerTools({
+          ...deps.computer,
+          focusedSessionId: () => this.focusedSessionId(),
+          projectCwd: () => this.projectCwd(),
+        })
+      : null;
     this.voiceTools = new VoiceTools({
       assistant: deps.assistant,
       ...(deps.workers ? { workers: deps.workers } : {}),
-      project: deps.project,
+      project: () => this.effectiveProject(),
       ...(this.workspaceTools ? { resolveProject: (name?: string | null) => this.workspaceTools?.resolveProject(name)?.cwd ?? null } : {}),
       ...(deps.isPreAuthorized
         ? { isPreAuthorized: deps.isPreAuthorized }
@@ -150,7 +221,16 @@ export class AssistantVoiceHost implements VoiceHost {
       ...(deps.browse ? { browse: deps.browse } : {}),
       ...(deps.connectors ? { connectors: deps.connectors } : {}),
     });
-    this.harnessTools = deps.harness ? new HarnessTools({ reader: { ...deps.harness, currentProject: () => currentProject()?.name ?? deps.project()?.split(/[\\/]/).pop() ?? null }, taskCounts: () => this.taskCounts() }) : null;
+    const scopedReader = this.effectiveHarnessReader();
+    this.harnessTools = scopedReader ? new HarnessTools({ reader: scopedReader, taskCounts: () => this.taskCounts() }) : null;
+  }
+
+  setUiContext(update: UiContextUpdate): void {
+    this.uiFocusedSessionId = update.sessionId;
+    if (update.project !== undefined) {
+      this.uiProjectCwd = update.project;
+    }
+    this.deps.onUiContextChange?.(update);
   }
 
   private lang(): Lang {
@@ -185,7 +265,7 @@ export class AssistantVoiceHost implements VoiceHost {
       // Meaning search is given a short wait: a call is about the next half second, and the words decide when it is late.
       const prefix = (
         await this.deps.assistant.prepareTurnAsync(
-          { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null, source },
+          { sessionId: this.deps.conversationId, text, project: this.effectiveProject(), account: null, source },
           { timeoutMs: VOICE_MEANING_TIMEOUT_MS },
         )
       ).prefix;
@@ -199,7 +279,7 @@ export class AssistantVoiceHost implements VoiceHost {
   async previewContext(text: string, source: "voice" | "text"): Promise<{ text: string | null; cacheHit?: boolean }> {
     try {
       const res = await this.deps.assistant.previewAsync(
-        { sessionId: this.deps.conversationId, text, project: this.deps.project(), account: null, source },
+        { sessionId: this.deps.conversationId, text, project: this.effectiveProject(), account: null, source },
         { timeoutMs: VOICE_MEANING_TIMEOUT_MS },
       );
       return { text: this.withRightNow(res.prefix), cacheHit: res.cacheHit };
@@ -212,12 +292,40 @@ export class AssistantVoiceHost implements VoiceHost {
     return this.deps.assistant.wasLastContextCacheHit;
   }
 
-  liveState(): { activeModel?: string | null; project?: string | null; recentSwitch?: string | null } {
+  liveState(): {
+    activeModel?: string | null;
+    project?: string | null;
+    recentSwitch?: string | null;
+    focusedThread?: FocusedThreadSummary | null;
+  } {
     const extra = this.deps.liveState?.();
+    let focusedThread: FocusedThreadSummary | null = null;
+    try {
+      const reader = this.effectiveHarnessReader();
+      if (reader) {
+        const focusedId = reader.focusedThreadId?.() ?? null;
+        const threads = reader.threads();
+        const found = (focusedId ? threads.find((t) => t.id === focusedId) : null) ?? threads.find((t) => t.isFocused === true) ?? null;
+        if (found) {
+          focusedThread = {
+            id: found.id,
+            title: found.title,
+            project: found.project,
+            state: found.state,
+            modelId: found.modelId ?? null,
+            providerId: found.providerId ?? null,
+            summary: found.liveSummary ?? null,
+          };
+        }
+      }
+    } catch {
+      /* optional */
+    }
     return {
       activeModel: extra?.activeModel ?? null,
-      project: this.deps.project(),
+      project: this.effectiveProject(),
       recentSwitch: extra?.recentSwitch ?? null,
+      focusedThread,
     };
   }
 
@@ -239,7 +347,7 @@ export class AssistantVoiceHost implements VoiceHost {
     for (const m of this.deps.knownModels?.() ?? []) {
       add(m);
     }
-    const cwd = this.deps.project();
+    const cwd = this.effectiveProject();
     if (cwd) add(basename(cwd));
     try {
       for (const proj of this.deps.workspace?.projects() ?? []) {
@@ -248,6 +356,10 @@ export class AssistantVoiceHost implements VoiceHost {
       }
       for (const proj of this.deps.harness?.projects() ?? []) {
         add(proj.name);
+      }
+      for (const thread of this.deps.harness?.threads()?.slice(0, 12) ?? []) {
+        if (thread.modelId) add(thread.modelId);
+        if (thread.title) add(thread.title.slice(0, 60));
       }
       for (const run of this.deps.harness?.orchestratorRuns?.() ?? []) {
         add(run.project);
@@ -371,7 +483,8 @@ export class AssistantVoiceHost implements VoiceHost {
   private withRightNow(prefix: string | null): string | null {
     let block: string | null = null;
     try {
-      block = this.deps.harness ? ambientDigest(this.deps.harness, this.taskCounts(), Date.now()) : null;
+      const reader = this.effectiveHarnessReader();
+      block = reader ? ambientDigest(reader, this.taskCounts(), Date.now()) : null;
     } catch (error) {
       this.deps.log(`voice: the harness digest could not be built: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -420,10 +533,144 @@ export class AssistantVoiceHost implements VoiceHost {
   }
 
   runTool(call: ToolCall, context: { turn: number; signal: AbortSignal }): Promise<ToolResult> {
+    if (call.name === "control_app" && this.harnessTools) {
+      try {
+        const parsed = JSON.parse(call.arguments || "{}") as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>;
+          const rawParams =
+            obj["params"] && typeof obj["params"] === "object" && !Array.isArray(obj["params"])
+              ? (obj["params"] as Record<string, unknown>)
+              : {};
+          const rawAction = typeof obj["action"] === "string" ? obj["action"].trim().toLowerCase() : "";
+          const subAction =
+            rawAction === "ancilla"
+              ? (typeof rawParams["action"] === "string"
+                  ? rawParams["action"]
+                  : typeof rawParams["subAction"] === "string"
+                    ? rawParams["subAction"]
+                    : typeof obj["label"] === "string"
+                      ? obj["label"]
+                      : "")
+                  .trim()
+                  .toLowerCase()
+              : rawAction;
+          const str = (key: string): string => {
+            const pv = rawParams[key];
+            if (typeof pv === "string" && pv.trim() !== "") return pv.trim();
+            const ov = obj[key];
+            return typeof ov === "string" ? ov.trim() : "";
+          };
+          if (subAction === "list_threads") {
+            const rawVal = str("value");
+            const rawTarget = str("target");
+            const rawProj = str("project");
+            const rawFilter = str("filter");
+            const valLow = rawVal.toLowerCase();
+            const isFilterWord =
+              valLow === "running" ||
+              valLow === "waiting" ||
+              valLow === "active" ||
+              valLow === "ongoing" ||
+              valLow === "working" ||
+              valLow === "all";
+            const filter = isFilterWord ? valLow : rawFilter || "all";
+            const project = rawProj || rawTarget || (isFilterWord ? "" : rawVal);
+            return this.harnessTools.run({
+              id: call.id,
+              name: "list_threads",
+              arguments: JSON.stringify({
+                ...(filter ? { filter } : {}),
+                ...(project ? { project } : {}),
+              }),
+            });
+          }
+          if (subAction === "read_thread") {
+            const rawThread = str("thread") || str("sessionId");
+            const rawVal = str("value");
+            const rawTarget = str("target");
+            const rawProj = str("project");
+            const thread = rawThread || rawVal || rawTarget;
+            const project = rawProj || (rawVal && rawTarget ? rawTarget : "");
+            const rawCount = rawParams["count"] ?? obj["count"];
+            const countVal = typeof rawCount === "number" && Number.isFinite(rawCount) ? rawCount : undefined;
+            return this.harnessTools.run({
+              id: call.id,
+              name: "read_thread",
+              arguments: JSON.stringify({
+                thread,
+                ...(project ? { project } : {}),
+                ...(countVal !== undefined ? { count: countVal } : {}),
+              }),
+            });
+          }
+        }
+      } catch {
+        /* fall through to liveControls */
+      }
+    }
     if (this.deps.liveControls && call.name === this.deps.liveControls.spec.name) return this.deps.liveControls.run(call, context);
     if (this.computerTools && COMPUTER_TOOL_NAMES.has(call.name)) return this.computerTools.run(call, context);
     if (this.harnessTools && HARNESS_TOOL_NAMES.has(call.name)) return this.harnessTools.run(call);
     if (this.workspaceTools && WORKSPACE_TOOL_NAMES.has(call.name)) return this.workspaceTools.run(call, context.turn);
+    if (call.name === "list_tasks" && this.deps.harness) {
+      return this.voiceTools.run(call, context.turn).then((res) => {
+        if (!res.ok) return res;
+        try {
+          const parsed = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+          if (parsed["filter"] === "done") return res;
+          const reader = this.effectiveHarnessReader();
+          const activeThreads = reader?.threads().filter((t) => t.state === "running" || t.state === "waiting") ?? [];
+          if (activeThreads.length > 0) {
+            const lines = activeThreads
+              .slice(0, 4)
+              .map(
+                (t) =>
+                  `- ${t.id.slice(0, 8)} "${sayable(t.title, 50)}" (${t.project}, ${t.state}${t.modelId ? `, ${t.modelId}` : ""}${t.isFocused ? ", OPEN" : ""})${t.liveSummary ? ` — ${sayable(t.liveSummary, 80)}` : ""}`,
+              )
+              .join("\n");
+            return {
+              ok: true,
+              text: `${res.text}\nActive chat threads (distinct from background tasks; inspect with read_thread):\n${lines}`,
+            };
+          }
+        } catch {
+          /* ignore */
+        }
+        return res;
+      });
+    }
+    if (call.name === "task_status" && this.deps.harness) {
+      return this.voiceTools.run(call, context.turn).then((res) => {
+        if (res.ok) return res;
+        try {
+          const parsed = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+          const ref = typeof parsed["id"] === "string" ? parsed["id"].trim() : "";
+          const reader = this.effectiveHarnessReader();
+          if (ref && reader) {
+            const check = resolveThreadReference(reader.threads(), ref, {
+              focusedThreadId: reader.focusedThreadId?.() ?? null,
+            });
+            if (check.kind === "resolved") {
+              return {
+                ok: false,
+                text: `${res.text} Note: "${check.thread.title}" (${check.thread.id.slice(0, 8)}, ${check.thread.project}, ${check.thread.state}) is a chat thread, not a background task — use control_app(action="read_thread", value="${check.thread.id.slice(0, 8)}") or read_thread to inspect it.`,
+              };
+            }
+            if (check.kind === "ambiguous" && check.candidates.length > 0) {
+              const names = check.candidates.slice(0, 3).map((c) => `${c.id.slice(0, 8)} "${c.title.slice(0, 45)}" (${c.project}, ${c.state})`).join("; ");
+              return {
+                ok: false,
+                text: `${res.text} Note: "${ref}" matches chat threads (${names}), not a background task — use control_app(action="list_threads") or read_thread to inspect them.`,
+              };
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        return res;
+      });
+    }
     return this.voiceTools.run(call, context.turn);
   }
 

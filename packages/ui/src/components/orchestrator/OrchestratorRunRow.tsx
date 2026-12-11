@@ -10,9 +10,12 @@ import {
 } from "../../model/orchestrator.js";
 import type {
   OrchestratorArtifactView,
+  OrchestratorChangeEventInput,
   OrchestratorDispatchView,
+  OrchestratorResilienceView,
   OrchestratorRunView,
   OrchestratorWaveView,
+  OrchestratorWorkspaceAccess,
 } from "../../types.js";
 import {
   BrainIcon,
@@ -34,6 +37,223 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from "../ui/overlays.js";
 import { Button, Spinner, cn } from "../ui/primitives.js";
 
 const FOLD_SYNTHESIS_LINES = 26;
+
+const CHANGE_KIND_DEFAULTS: Readonly<
+  Record<
+    OrchestratorChangeEventInput["kind"],
+    { action: OrchestratorChangeEventInput["action"]; premiseId: string; placeholder: string }
+  >
+> = {
+  evidence: { action: "update", premiseId: "ev:context", placeholder: "e.g. Benchmark result updated or source file changed" },
+  requirement: { action: "update", premiseId: "req:mission", placeholder: "e.g. Add rollback plan requirement" },
+  assumption: { action: "invalidate", premiseId: "assump:primary", placeholder: "e.g. Cache TTL assumption no longer holds" },
+  permission: { action: "revoke", premiseId: "perm:workspace", placeholder: "e.g. Freeze writes for audit review" },
+};
+
+function recoveryActionTone(action: string): string {
+  if (action === "survive-alt" || action === "early-cutoff" || action === "late-admit") {
+    return "bg-ok-soft text-ok-text";
+  }
+  if (action === "full-restart" || action === "midflight-abort" || action === "stale-reject" || action === "implicit-dep-caught") {
+    return "bg-warn-soft text-warn-text";
+  }
+  return "bg-cyber-soft text-cyber-text";
+}
+
+function validityBadgeMeta(state: string | undefined): { label: string; tone: string } | null {
+  switch (state) {
+    case "survived-via-alt":
+      return { label: "Alt-survived", tone: "bg-ok-soft/80 text-ok-text" };
+    case "early-cutoff-preserved":
+      return { label: "Early-cutoff", tone: "bg-ok-soft/80 text-ok-text" };
+    case "invalidated":
+      return { label: "Invalidated", tone: "bg-warn-soft/80 text-warn-text" };
+    case "correlated-compromised":
+      return { label: "Correlated fault", tone: "bg-danger-soft/80 text-danger-text" };
+    case "superseded":
+      return { label: "Superseded", tone: "bg-sunken text-subtle" };
+    case "stale-rejected":
+      return { label: "Stale rejected", tone: "bg-warn-soft/80 text-warn-text" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Compact inline panel for injecting live evidence, requirement, assumption, or permission
+ * updates into an active orchestration run without leaving the thread.
+ */
+export function OrchestratorLiveChangeComposer({
+  premises,
+  currentAccess,
+  busy,
+  onSubmit,
+  onCancel,
+}: {
+  premises: readonly OrchestratorResilienceView["premises"][number][];
+  currentAccess: OrchestratorWorkspaceAccess;
+  busy?: boolean;
+  onSubmit: (change: OrchestratorChangeEventInput) => void;
+  onCancel: () => void;
+}) {
+  const [kind, setKind] = useState<OrchestratorChangeEventInput["kind"]>("evidence");
+  const [action, setAction] = useState<OrchestratorChangeEventInput["action"]>("update");
+  const [premiseId, setPremiseId] = useState("ev:context");
+  const [summary, setSummary] = useState("");
+  const [newWorkspaceAccess, setNewWorkspaceAccess] = useState<OrchestratorWorkspaceAccess>(
+    currentAccess === "read-only" ? "workspace-write" : "read-only",
+  );
+
+  const selectKind = (nextKind: OrchestratorChangeEventInput["kind"]) => {
+    setKind(nextKind);
+    const defaults = CHANGE_KIND_DEFAULTS[nextKind];
+    setAction(defaults.action);
+    const matchingPremise = premises.find((p) => p.kind === nextKind && p.status === "valid");
+    setPremiseId(matchingPremise?.id ?? defaults.premiseId);
+  };
+
+  const quickPremises = useMemo(() => {
+    const isSystem = (id: string) => id === "req:mission" || id === "perm:workspace";
+    return [...premises]
+      .sort((a, b) => {
+        const aSys = isSystem(a.id) ? 1 : 0;
+        const bSys = isSystem(b.id) ? 1 : 0;
+        if (aSys !== bSys) return aSys - bSys;
+        const aValid = a.status === "valid" ? 0 : 1;
+        const bValid = b.status === "valid" ? 0 : 1;
+        return aValid - bValid;
+      })
+      .slice(0, 6);
+  }, [premises]);
+
+  const canSubmit = !busy && premiseId.trim().length > 0 && summary.trim().length > 0;
+
+  return (
+    <form
+      data-live-change-composer="true"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!canSubmit) return;
+        onSubmit({
+          kind,
+          action,
+          premiseId: premiseId.trim(),
+          summary: summary.trim(),
+          ...(kind === "permission" ? { newWorkspaceAccess } : {}),
+        });
+      }}
+      className="flex flex-col gap-2 rounded-xl border border-cyber-line/45 bg-sunken/60 p-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[10px] font-semibold tracking-wider text-cyber-text uppercase">
+          Inject Live State Change
+        </span>
+        <div className="flex flex-wrap items-center gap-1">
+          {(["evidence", "requirement", "assumption", "permission"] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => selectKind(k)}
+              className={cn(
+                "h-6 rounded-md border px-2 font-mono text-[10px] font-medium capitalize transition-colors",
+                kind === k
+                  ? "border-cyber-line bg-cyber-soft/80 text-cyber-text"
+                  : "border-line/70 bg-raised/60 text-muted hover:text-fg",
+              )}
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_160px_minmax(0,1fr)]">
+        <select
+          aria-label="Change action"
+          value={action}
+          onChange={(e) => setAction(e.currentTarget.value as OrchestratorChangeEventInput["action"])}
+          className="h-8 rounded-lg border border-line/80 bg-raised px-2 font-mono text-[11px] text-fg outline-none focus:border-brand-line"
+        >
+          <option value="update">update</option>
+          <option value="invalidate">invalidate</option>
+          <option value="add">add</option>
+          <option value="revoke">revoke</option>
+        </select>
+
+        <input
+          type="text"
+          aria-label="Premise ID"
+          value={premiseId}
+          onChange={(e) => setPremiseId(e.currentTarget.value)}
+          placeholder={CHANGE_KIND_DEFAULTS[kind].premiseId}
+          className="h-8 rounded-lg border border-line/80 bg-raised px-2.5 font-mono text-[11px] text-fg outline-none placeholder:text-subtle focus:border-brand-line"
+        />
+
+        <input
+          type="text"
+          autoFocus
+          aria-label="Change summary"
+          value={summary}
+          onChange={(e) => setSummary(e.currentTarget.value)}
+          placeholder={CHANGE_KIND_DEFAULTS[kind].placeholder}
+          className="h-8 rounded-lg border border-line/80 bg-raised px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus:border-brand-line"
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {kind === "permission" ? (
+            <div className="flex items-center gap-1">
+              <span className="font-mono text-[10px] text-subtle uppercase">Access:</span>
+              {(["read-only", "workspace-write", "full"] as const).map((acc) => (
+                <button
+                  key={acc}
+                  type="button"
+                  onClick={() => setNewWorkspaceAccess(acc)}
+                  className={cn(
+                    "h-6 rounded-md border px-2 font-mono text-[10px] transition-colors",
+                    newWorkspaceAccess === acc
+                      ? "border-brand-line bg-brand-soft/65 text-brand-text"
+                      : "border-line/70 bg-raised/60 text-muted hover:text-fg",
+                  )}
+                >
+                  {acc}
+                </button>
+              ))}
+            </div>
+          ) : quickPremises.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="font-mono text-[10px] text-subtle">Tracked:</span>
+              {quickPremises.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setKind(p.kind);
+                    setAction(CHANGE_KIND_DEFAULTS[p.kind].action);
+                    setPremiseId(p.id);
+                  }}
+                  className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted transition-colors hover:text-fg"
+                >
+                  {p.id}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" size="sm" variant="primary" disabled={!canSubmit}>
+            Apply change
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}
 
 function DispatchStatusGlyph({ status }: { status: OrchestratorDispatchView["status"] }) {
   switch (status) {
@@ -172,14 +392,14 @@ function WaveSection({
             "inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
             wave.kind === "verify"
               ? "bg-brand-soft text-brand-text"
-              : wave.kind === "refine"
+              : wave.kind === "refine" || wave.kind === "repair"
                 ? "bg-ok-soft text-ok-text"
-                : wave.kind === "debate"
+                : wave.kind === "debate" || wave.kind === "restart"
                   ? "bg-warn-soft text-warn-text"
                   : "bg-cyber-soft text-cyber-text",
           )}
         >
-          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : wave.kind === "refine" ? "Refine" : wave.kind === "debate" ? "Debate" : "Execute"}
+          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : wave.kind === "refine" ? "Refine" : wave.kind === "repair" ? "Repair" : wave.kind === "restart" ? "Restart" : wave.kind === "hedge" ? "Hedge" : wave.kind === "canary" ? "Canary" : wave.kind === "debate" ? "Debate" : "Execute"}
         </span>
         <span className="text-xs font-semibold text-fg">{wave.goal}</span>
       </div>
@@ -234,20 +454,58 @@ function WaveSection({
 
               <div className="text-xs font-medium text-fg/95 [overflow-wrap:anywhere]">{d.taskTitle}</div>
 
-              {(d.perspective || d.retried) ? (
-                <div className="flex flex-wrap items-center gap-1">
-                  {d.perspective ? (
-                    <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted">
-                      {d.perspective}
-                    </span>
-                  ) : null}
-                  {d.retried ? (
-                    <span className="rounded bg-warn-soft/80 px-1.5 py-px font-mono text-[9.5px] text-warn-text">
-                      Serial recovery
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
+              {(() => {
+                const valBadge = validityBadgeMeta(artifact?.validityState);
+                const hasBadges = Boolean(
+                  d.perspective ||
+                    d.retried ||
+                    d.abortedStale ||
+                    d.staleRejected ||
+                    d.duplicateRejected ||
+                    d.lateAdmitted ||
+                    valBadge,
+                );
+                if (!hasBadges) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {d.perspective ? (
+                      <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted">
+                        {d.perspective}
+                      </span>
+                    ) : null}
+                    {d.retried ? (
+                      <span className="rounded bg-warn-soft/80 px-1.5 py-px font-mono text-[9.5px] text-warn-text">
+                        Serial recovery
+                      </span>
+                    ) : null}
+                    {d.abortedStale ? (
+                      <span className="rounded bg-warn-soft/80 px-1.5 py-px font-mono text-[9.5px] text-warn-text">
+                        Aborted stale
+                      </span>
+                    ) : null}
+                    {d.staleRejected ? (
+                      <span className="rounded bg-warn-soft/80 px-1.5 py-px font-mono text-[9.5px] text-warn-text">
+                        Stale rejected
+                      </span>
+                    ) : null}
+                    {d.duplicateRejected ? (
+                      <span className="rounded bg-cyber-soft/80 px-1.5 py-px font-mono text-[9.5px] text-cyber-text">
+                        Dup blocked
+                      </span>
+                    ) : null}
+                    {d.lateAdmitted ? (
+                      <span className="rounded bg-ok-soft/80 px-1.5 py-px font-mono text-[9.5px] text-ok-text">
+                        Late admitted
+                      </span>
+                    ) : null}
+                    {valBadge ? (
+                      <span className={cn("rounded px-1.5 py-px font-mono text-[9.5px]", valBadge.tone)}>
+                        {valBadge.label}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })()}
 
               {(d.activity || d.preview || d.error) ? (
                 <p
@@ -322,6 +580,8 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
   const [selectedDispatchId, setSelectedDispatchId] = useState<string | null>(null);
   const [wavesCollapsed, setWavesCollapsed] = useState(false);
   const [synthesisExpanded, setSynthesisExpanded] = useState(props.latest);
+  const [changePanelOpen, setChangePanelOpen] = useState(false);
+  const injectingChange = useApp((s) => Boolean(s.busy[`orchestrator-change:${run.runId}`]));
 
   const artifactsById = useMemo(() => {
     const map = new Map<string, OrchestratorArtifactView>();
@@ -413,6 +673,24 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               </Button>
             </MenuTrigger>
             <MenuContent align="end" side="bottom" className="w-[260px]">
+              {(run.resilience?.effectiveWorkspaceAccess ?? run.config.workspaceAccess) !== "read-only" ? (
+                <MenuItem
+                  onSelect={() =>
+                    void controller.injectOrchestratorChange(run.runId, {
+                      kind: "permission",
+                      action: "revoke",
+                      premiseId: "perm:workspace",
+                      summary: "Operator downgraded active run to read-only.",
+                      newWorkspaceAccess: "read-only",
+                    })
+                  }
+                >
+                  Freeze writes (Read-Only)
+                </MenuItem>
+              ) : null}
+              <MenuItem onSelect={() => setChangePanelOpen((v) => !v)}>
+                {changePanelOpen ? "Hide state change panel" : "Inject state change…"}
+              </MenuItem>
               <MenuItem onSelect={() => void controller.stopOrchestratorRun(run.runId, true)}>
                 Stop &amp; synthesize completed findings
               </MenuItem>
@@ -427,6 +705,21 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
       {/* Mission Prompt */}
       <p className="text-md leading-relaxed font-medium text-fg [overflow-wrap:anywhere]">{run.prompt}</p>
 
+      {/* Optional Quick Live State Change Injection Panel (hidden unless opened from Stop/Control menu) */}
+      {live && changePanelOpen ? (
+        <OrchestratorLiveChangeComposer
+          premises={run.resilience?.premises ?? []}
+          currentAccess={run.resilience?.effectiveWorkspaceAccess ?? run.config.workspaceAccess}
+          busy={injectingChange}
+          onCancel={() => setChangePanelOpen(false)}
+          onSubmit={(change) => {
+            void controller.injectOrchestratorChange(run.runId, change).then((accepted) => {
+              if (accepted) setChangePanelOpen(false);
+            });
+          }}
+        />
+      ) : null}
+
       {/* Triggered Emergent Synergy Badges */}
       {run.synergiesTriggered.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5">
@@ -439,6 +732,129 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               {tag}
             </span>
           ))}
+        </div>
+      ) : null}
+
+      {/* Change-Resilience & State Epoch Telemetry Strip */}
+      {run.resilience &&
+      (run.resilience.stateEpoch > 1 ||
+        run.resilience.activeRegime !== "coordinated-team" ||
+        run.resilience.recoveryDecisions.length > 0 ||
+        run.resilience.changeEvents.length > 0 ||
+        run.resilience.hedgeDriftSuspended) ? (
+        <div
+          className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-sunken/45 px-3 py-2 font-mono text-[10.5px]"
+          title={run.resilience.regimeRationale}
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span
+              className={cn(
+                "font-semibold uppercase",
+                run.resilience.validUnderLatestState ? "text-ok-text" : "text-warn-text",
+              )}
+            >
+              Epoch E{run.resilience.stateEpoch} · {run.resilience.validUnderLatestState ? "Valid Latest State" : "Needs Repair"}
+            </span>
+            <span className="text-muted">Regime: {run.resilience.activeRegime}</span>
+            <span className="text-subtle">Access: {run.resilience.effectiveWorkspaceAccess}</span>
+            {run.resilience.hedgeDriftSuspended ? (
+              <span className="rounded bg-warn-soft/80 px-1.5 py-px font-semibold text-warn-text">Drift-Paused</span>
+            ) : null}
+            {run.resilience.costBreakdown.survivedViaAltCount > 0 ? (
+              <span className="text-ok-text">Alt-Survived {run.resilience.costBreakdown.survivedViaAltCount}</span>
+            ) : null}
+            {run.resilience.costBreakdown.earlyCutoffCount > 0 ? (
+              <span className="text-ok-text">Early-Cutoff {run.resilience.costBreakdown.earlyCutoffCount}</span>
+            ) : null}
+            {run.resilience.costBreakdown.staleCommitsBlocked + run.resilience.costBreakdown.abortedStaleCalls > 0 ? (
+              <span className="text-cyber-text">
+                Stale Blocked {run.resilience.costBreakdown.staleCommitsBlocked + run.resilience.costBreakdown.abortedStaleCalls}
+              </span>
+            ) : null}
+            {run.resilience.costBreakdown.duplicateCallsBlocked > 0 ? (
+              <span className="text-cyber-text">Dup Blocked {run.resilience.costBreakdown.duplicateCallsBlocked}</span>
+            ) : null}
+          </div>
+
+          {run.resilience.recoveryDecisions.length > 0 ||
+          run.resilience.changeEvents.length > 0 ||
+          run.resilience.staleIssues.length > 0 ? (
+            <details
+              className="border-t border-line/40 pt-1.5 font-sans text-[11px] text-muted"
+              data-recovery-decisions="true"
+            >
+              <summary className="cursor-pointer select-none font-mono text-[10px] font-medium text-subtle transition-colors hover:text-fg">
+                {run.resilience.recoveryDecisions.length > 0
+                  ? `Recovery decisions (${run.resilience.recoveryDecisions.length})`
+                  : `State events (${run.resilience.changeEvents.length})`}
+                {run.resilience.staleIssues.length > 0 ? ` · ${run.resilience.staleIssues.length} stale issue${run.resilience.staleIssues.length === 1 ? "" : "s"}` : ""}
+              </summary>
+              <div className="mt-1.5 flex flex-col gap-1.5">
+                {run.resilience.staleIssues.length > 0 ? (
+                  <div className="rounded-lg border border-warn-line/45 bg-warn-soft/45 px-2.5 py-1.5 text-[11px] text-warn-text">
+                    {run.resilience.staleIssues.slice(0, 4).map((issue, idx) => (
+                      <div key={`stale-${idx}`}>{issue}</div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {run.resilience.recoveryDecisions.slice(-8).reverse().map((dec, idx) => (
+                  <div
+                    key={`dec-${dec.epoch}-${dec.action}-${idx}`}
+                    className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-lg border border-line/50 bg-raised/65 px-2.5 py-1.5"
+                  >
+                    <span className="font-mono text-[10px] font-semibold text-subtle">E{dec.epoch}</span>
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-px font-mono text-[9.5px] font-semibold uppercase",
+                        recoveryActionTone(dec.action),
+                      )}
+                    >
+                      {dec.action}
+                    </span>
+                    {dec.blastRadius > 0 ? (
+                      <span className="font-mono text-[10px] text-subtle">
+                        blast {Math.round(dec.blastRadius * 100)}%
+                      </span>
+                    ) : null}
+                    {dec.affectedArtifactIds.length > 0 ? (
+                      <span className="font-mono text-[10px] text-warn-text">
+                        affected: {dec.affectedArtifactIds.join(", ")}
+                      </span>
+                    ) : null}
+                    {dec.preservedArtifactIds.length > 0 ? (
+                      <span className="font-mono text-[10px] text-ok-text">
+                        preserved: {dec.preservedArtifactIds.join(", ")}
+                      </span>
+                    ) : null}
+                    <span className="w-full text-[11px] leading-snug text-muted">{dec.rationale}</span>
+                  </div>
+                ))}
+
+                {run.resilience.changeEvents.length > 0 ? (
+                  <div className="flex flex-col gap-1">
+                    {run.resilience.recoveryDecisions.length > 0 ? (
+                      <span className="font-mono text-[9.5px] font-semibold tracking-wider text-subtle uppercase">
+                        State Change Events ({run.resilience.changeEvents.length})
+                      </span>
+                    ) : null}
+                    {run.resilience.changeEvents.slice(-5).reverse().map((ev) => (
+                      <div
+                        key={ev.eventId}
+                        className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-lg border border-line/50 bg-raised/65 px-2.5 py-1.5"
+                      >
+                        <span className="rounded bg-cyber-soft px-1.5 py-px font-mono text-[9.5px] font-semibold text-cyber-text uppercase">
+                          {ev.kind} · {ev.action}
+                        </span>
+                        <span className="font-mono text-[10px] text-fg">{ev.premiseId}</span>
+                        <span className="text-[11px] text-muted">{ev.summary}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </details>
+          ) : null}
         </div>
       ) : null}
 

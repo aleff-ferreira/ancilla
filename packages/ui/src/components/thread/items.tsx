@@ -322,7 +322,7 @@ export const ReasoningRow = memo(function ReasoningRow({ item }: { item: MspItem
   const inProgress = item.status === "inProgress";
   const primaryTitle = (thoughts[thoughts.length - 1] ?? narrative).split("\n").find((str) => str.trim())?.replace(/\*\*/g, "") ?? "";
 
-  return <ItemDisclosureRow icon={inProgress ? <Spinner size={11} /> : <span className="size-1.5 rounded-full bg-[var(--border-strong)]" />} label={inProgress ? <Shimmer>Thinking</Shimmer> : <span className="text-muted">Thought</span>} detail={primaryTitle || undefined} body={narrative ? <Markdown text={narrative} stream={inProgress} className="text-sm text-muted" /> : undefined} />;
+  return <ItemDisclosureRow icon={inProgress ? <Spinner size={11} className="text-brand-text" /> : <span className="size-1.5 rounded-full bg-[var(--border-strong)]" />} label={inProgress ? <Shimmer>Thinking</Shimmer> : <span className="text-muted">Thought</span>} detail={primaryTitle || undefined} body={narrative ? <Markdown text={narrative} stream={inProgress} className="text-sm text-muted" /> : undefined} />;
 });
 
 function RequestAgentExecutionButton({ sessionId, command, providerLabel }: { sessionId: string; command: string; providerLabel: string }) {

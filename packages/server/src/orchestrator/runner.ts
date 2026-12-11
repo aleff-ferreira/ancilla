@@ -120,6 +120,7 @@ export function decideExecutorApproval(params: {
   // Allow workspace-scoped file edits/writes and standard development shell commands.
   if (
     info.kind === "file" ||
+    info.kind === "fileWrite" ||
     info.kind === "command" ||
     info.kind === "shell" ||
     info.kind === "tool" ||
@@ -198,6 +199,33 @@ function extractEditedPathFromToolItem(item: Record<string, unknown>): string | 
   }
   const candidate = parsed?.["path"] ?? parsed?.["file_path"] ?? parsed?.["filePath"] ?? parsed?.["target"];
   return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
+}
+
+function extractReadPathsFromToolItem(item: Record<string, unknown>): string[] {
+  const tool = normalizeToolName(typeof item["tool"] === "string" ? item["tool"] : "");
+  if (!READ_ONLY_TOOL_NAMES.has(tool)) return [];
+  const rawArgs = item["args"];
+  let parsed: Record<string, unknown> | null = null;
+  if (typeof rawArgs === "string") {
+    try {
+      parsed = recordOf(JSON.parse(rawArgs));
+    } catch {
+      parsed = null;
+    }
+  } else {
+    parsed = recordOf(rawArgs);
+  }
+  const out: string[] = [];
+  const candidate = parsed?.["path"] ?? parsed?.["file_path"] ?? parsed?.["filePath"] ?? parsed?.["target"] ?? parsed?.["file"];
+  if (typeof candidate === "string" && candidate.trim()) {
+    out.push(candidate.trim());
+  }
+  if (Array.isArray(parsed?.["paths"])) {
+    for (const p of parsed["paths"]) {
+      if (typeof p === "string" && p.trim()) out.push(p.trim());
+    }
+  }
+  return out;
 }
 
 function extractEditedPathsFromItem(item: Record<string, unknown>): string[] {
@@ -761,6 +789,7 @@ export class MultiProviderOrchestratorRunner {
     control: boolean;
     mode: ExecutorMode;
     workspaceAccess: OrchestratorWorkspaceAccess;
+    getWorkspaceAccess?: () => OrchestratorWorkspaceAccess;
     prompt: string;
     reasoningEffort?: CompiledOrchestratorSpec["reasoningEffort"];
     timeoutMs: number;
@@ -773,6 +802,7 @@ export class MultiProviderOrchestratorRunner {
     usage: TokenUsage | null;
     toolCalls: number;
     filesModified: string[];
+    filesRead: string[];
     error: string | null;
     partialText?: string;
     toolTrace?: string[];
@@ -797,7 +827,7 @@ export class MultiProviderOrchestratorRunner {
     );
 
     if (opened.kind === "aborted") {
-      return { status: "cancelled", text: "", usage: null, toolCalls: 0, filesModified: [], error: "Cancelled while starting session." };
+      return { status: "cancelled", text: "", usage: null, toolCalls: 0, filesModified: [], filesRead: [], error: "Cancelled while starting session." };
     }
     if (opened.kind === "timed_out") {
       return {
@@ -806,6 +836,7 @@ export class MultiProviderOrchestratorRunner {
         usage: null,
         toolCalls: 0,
         filesModified: [],
+        filesRead: [],
         error: `Timed out starting session for ${params.modelId} after ${describeMs(startupAllowance)}.`,
       };
     }
@@ -816,6 +847,7 @@ export class MultiProviderOrchestratorRunner {
         usage: null,
         toolCalls: 0,
         filesModified: [],
+        filesRead: [],
         error: opened.error instanceof Error ? opened.error.message : String(opened.error),
       };
     }
@@ -823,6 +855,8 @@ export class MultiProviderOrchestratorRunner {
     const session = opened.value;
     const seenToolIds = new Set<string>();
     const editedFiles = new Set<string>();
+    const pendingEditedByItemId = new Map<string, string[]>();
+    const readFiles = new Set<string>();
     const toolTraceById = new Map<string, string>();
     const agentMessages: string[] = [];
     let streamedFull = "";
@@ -841,12 +875,13 @@ export class MultiProviderOrchestratorRunner {
         log: this.host.log,
         onNotification: (method, notif, control) => {
           if (method === "approval/requested") {
+            const liveAccess = params.getWorkspaceAccess ? params.getWorkspaceAccess() : params.workspaceAccess;
             const decision = params.control
               ? { allow: false, feedback: "Orchestrator control call: reply directly without calling tools." }
               : decideExecutorApproval({
                   notification: notif,
                   mode: params.mode,
-                  workspaceAccess: params.workspaceAccess,
+                  workspaceAccess: liveAccess,
                 });
             const plan = planApproval(notif, decision.allow, decision.feedback);
             if (plan) {
@@ -885,7 +920,18 @@ export class MultiProviderOrchestratorRunner {
             if (item["kind"] === "toolCall") {
               const itemId = typeof item["itemId"] === "string" ? item["itemId"] : `${seenToolIds.size + 1}`;
               seenToolIds.add(itemId);
-              for (const p of extractEditedPathsFromItem(item)) editedFiles.add(p);
+              const extractedEdits = extractEditedPathsFromItem(item);
+              if (method === "item/completed") {
+                const status = typeof item["status"] === "string" ? item["status"].toLowerCase() : "completed";
+                const pending = pendingEditedByItemId.get(itemId) ?? [];
+                pendingEditedByItemId.delete(itemId);
+                if (status !== "failed" && status !== "cancelled" && status !== "denied") {
+                  for (const p of [...pending, ...extractedEdits]) editedFiles.add(p);
+                }
+              } else if (extractedEdits.length > 0) {
+                pendingEditedByItemId.set(itemId, extractedEdits);
+              }
+              for (const rp of extractReadPathsFromToolItem(item)) readFiles.add(rp);
               const activity = summarizeToolActivity(item);
               if (method === "item/completed" && toolTraceById.size < 20) {
                 const rawOut = typeof item["output"] === "string" ? item["output"].replace(/\s+/g, " ").trim() : "";
@@ -902,7 +948,16 @@ export class MultiProviderOrchestratorRunner {
               const itemId = typeof item["itemId"] === "string" ? item["itemId"] : `fc-${seenToolIds.size + 1}`;
               seenToolIds.add(itemId);
               const changed = extractEditedPathsFromItem(item);
-              for (const p of changed) editedFiles.add(p);
+              if (method === "item/completed") {
+                const status = typeof item["status"] === "string" ? item["status"].toLowerCase() : "completed";
+                const pending = pendingEditedByItemId.get(itemId) ?? [];
+                pendingEditedByItemId.delete(itemId);
+                if (status !== "failed" && status !== "cancelled" && status !== "denied") {
+                  for (const p of [...pending, ...changed]) editedFiles.add(p);
+                }
+              } else if (changed.length > 0) {
+                pendingEditedByItemId.set(itemId, changed);
+              }
               if (changed.length > 0 && toolTraceById.size < 20) {
                 toolTraceById.set(itemId, `fileChange: ${changed.join(", ")}`);
               }
@@ -958,6 +1013,7 @@ export class MultiProviderOrchestratorRunner {
       usage: outcome.usage,
       toolCalls: seenToolIds.size,
       filesModified: [...editedFiles],
+      filesRead: [...readFiles],
       error: outcome.error,
       ...(partialText ? { partialText } : {}),
       ...(toolTrace.length > 0 ? { toolTrace } : {}),
@@ -1347,6 +1403,7 @@ export class MultiProviderOrchestratorRunner {
       control: req.mode === "pure-inference",
       mode: req.mode,
       workspaceAccess: req.workspaceAccess,
+      ...(req.getWorkspaceAccess ? { getWorkspaceAccess: req.getWorkspaceAccess } : {}),
       prompt: req.prompt,
       reasoningEffort: req.executor.reasoningEffort,
       timeoutMs: req.timeoutMs,
@@ -1361,6 +1418,7 @@ export class MultiProviderOrchestratorRunner {
       usage: res.usage,
       toolCalls: res.toolCalls,
       filesModified: res.filesModified,
+      ...(res.filesRead.length > 0 ? { filesRead: res.filesRead } : {}),
       error: res.error,
       ...(res.partialText ? { partialText: res.partialText } : {}),
       ...(res.toolTrace && res.toolTrace.length > 0 ? { toolTrace: res.toolTrace } : {}),

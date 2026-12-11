@@ -48,7 +48,11 @@ export interface PromptPrefix {
 export function talkerPrefix(host: Pick<VoiceHost, "persona" | "tools">, opts?: { pinConnector?: boolean }): PromptPrefix {
   const rawTools = host.tools();
   return {
-    system: buildSystemPrompt(host.persona(), new Date(0), "en", { compact: true, liveControls: rawTools.some(t => t.name === "control_app") }).system,
+    system: buildSystemPrompt(host.persona(), new Date(0), "en", {
+      compact: true,
+      liveControls: rawTools.some(t => t.name === "control_app"),
+      hasHarness: rawTools.some(t => t.name === "read_thread"),
+    }).system,
     tools: opts?.pinConnector ? prefixStableTalkerTools(rawTools) : talkerTools(rawTools),
   };
 }

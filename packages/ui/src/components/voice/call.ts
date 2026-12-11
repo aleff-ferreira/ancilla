@@ -66,6 +66,7 @@ export function callIsLive(session: CallSession | null): boolean {
 export interface TalkOptions {
   mode?: CallMode;
   project?: string | null;
+  activeSessionId?: string | null;
   resume?: string | null;
 }
 
@@ -82,16 +83,45 @@ export function activeVoiceProject(state: AppState | null | undefined): string |
   return null;
 }
 
+/** The Ancilla thread ID currently open on screen, or null when not viewing a thread. */
+export function activeVoiceSessionId(state: AppState | null | undefined): string | null {
+  const route = state?.route;
+  return route?.kind === "thread" ? route.sessionId : null;
+}
+
+/** Coarse route kind currently open in the UI. */
+export function activeVoiceRoute(state: AppState | null | undefined): string | null {
+  return state?.route?.kind ?? null;
+}
+
+/** Resolves the voice call's project for the current UI route, keeping General threads scoped to null instead of a default project. */
+export function resolveVoiceProjectForState(state: AppState | null | undefined, fallbackProject: string | null): string | null {
+  const route = activeVoiceRoute(state);
+  if (route === "thread" || route === "new") {
+    return activeVoiceProject(state);
+  }
+  return activeVoiceProject(state) ?? fallbackProject;
+}
+
+let detachContextWatcher: (() => void) | null = null;
+
 /** Starts a call. Does nothing when one is already live. Must be called from the click that asked for it: the browser ties the microphone prompt and the audio to that gesture. */
 export function startCall(controller: AncillaController, options: TalkOptions = {}): CallSession {
   if (active && callIsLive(active)) return active;
+  detachContextWatcher?.();
+  detachContextWatcher = null;
   const io = browserCallIO(
     () => controller.voiceSocketUrl(),
     () => controller.prepareVoiceSocket(),
   );
-  const project = options.project !== undefined ? options.project : activeVoiceProject(controller.store?.get());
+  const initialState = controller.store?.get();
+  const initialActiveProject = activeVoiceProject(initialState);
+  const fallbackProject = options.project !== undefined ? options.project : null;
+  const project = options.project !== undefined ? options.project : initialActiveProject;
+  const activeSessionId = options.activeSessionId !== undefined ? options.activeSessionId : activeVoiceSessionId(initialState);
   const session = new CallSession(io, {
     mode: options.mode ?? "hands-free", lang: null, project,
+    activeSessionId,
     ...(options.resume ? { resume: options.resume } : {}),
     operateControl: operateNamedControl,
     openTab(tab) {
@@ -100,12 +130,30 @@ export function startCall(controller: AncillaController, options: TalkOptions = 
     },
   });
   active = session;
+  const pushContext = (): void => {
+    if (session !== active || !callIsLive(session)) return;
+    const nextState = controller.store?.get();
+    if (!nextState) return;
+    const nextSessionId = activeVoiceSessionId(nextState);
+    const nextRoute = activeVoiceRoute(nextState);
+    const nextProject = resolveVoiceProjectForState(nextState, fallbackProject);
+    session.updateContext({ sessionId: nextSessionId, project: nextProject, route: nextRoute });
+  };
+  if (controller.store?.subscribe) {
+    detachContextWatcher = controller.store.subscribe(pushContext);
+  }
   let live = callIsLive(session);
   session.subscribe(() => {
     const next = callIsLive(session);
     if (session === active && next !== live) {
       live = next;
+      if (!next) {
+        detachContextWatcher?.();
+        detachContextWatcher = null;
+      }
       notify();
+    } else if (session === active && session.view.status === "ready") {
+      pushContext();
     }
   });
   notify();
@@ -115,6 +163,8 @@ export function startCall(controller: AncillaController, options: TalkOptions = 
 
 /** Hangs up if the call is live, and takes it off the screen. */
 export function closeCall(): void {
+  detachContextWatcher?.();
+  detachContextWatcher = null;
   const session = active;
   active = null;
   if (session && callIsLive(session)) session.end();

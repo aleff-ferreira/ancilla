@@ -84,9 +84,14 @@ import {
   normalizeOrchestratorConfig,
   type OrchestratorAgentSelection,
   type OrchestratorCatalogSnapshot,
+  type OrchestratorChangeEvent,
   type OrchestratorConfig,
+  type OrchestratorPremise,
+  type OrchestratorPremiseKind,
   type OrchestratorRunRecord,
   type OrchestratorRunView,
+  type OrchestratorTaskProfile,
+  type OrchestratorWorkspaceAccess,
 } from "@ancilla/daemon";
 
 import {
@@ -195,7 +200,19 @@ import {
   type AppUiControlEvent,
   type BrowserAutomationBridge,
 } from "./voice/computer-tools.js";
-import type { HarnessMessage, HarnessOrchestratorRunSummary, HarnessReader, HarnessThread, HarnessUsage } from "./voice/harness.js";
+import {
+  formatThreadDetail,
+  formatThreadListLine,
+  resolveThreadReference,
+  type HarnessMessage,
+  type HarnessOrchestratorRunSummary,
+  type HarnessReader,
+  type HarnessThread,
+  type HarnessThreadDetail,
+  type HarnessToolCallSnapshot,
+  type HarnessUsage,
+} from "./voice/harness.js";
+import type { UiContextUpdate } from "./voice/host.js";
 import type { MuseBrainHost } from "./voice/muse-brain.js";
 import { VoiceService } from "./voice/service.js";
 import { voiceWorkers } from "./voice/worker-routing.js";
@@ -411,6 +428,21 @@ export interface GoalBlock {
   nextWork?: string;
 }
 
+interface LiveItemSummary {
+  itemId: string;
+  turnId: string | null;
+  kind: string;
+  status: string;
+  tool?: string;
+  commandText?: string;
+  args?: string;
+  text?: string;
+  outputSnippet?: string;
+  exitCode?: number | null;
+  failureReason?: string;
+  updatedAt: number;
+}
+
 interface LiveState {
   activeTurnId: string | null;
   turnStartedAt: string | null;
@@ -418,6 +450,7 @@ interface LiveState {
   pendingApprovals: Set<string>;
   pendingApprovalDetails: Map<string, Record<string, unknown>>;
   pendingInputs: Set<string>;
+  pendingInputDetails: Map<string, Record<string, unknown>>;
   lastTerminal: string | null;
   lastError: string | null;
   goal: GoalBlock | null;
@@ -427,6 +460,10 @@ interface LiveState {
   viewHealth: { status: string; reason: string | null } | null;
   readOnlyReason: string | null;
   provisional: Set<string>;
+  liveItems: Map<string, LiveItemSummary>;
+  completedToolCalls: number;
+  failedToolCalls: number;
+  lastEventAt: number;
 }
 
 const PROFILE_WSLENV: string[] = ["XDG_CONFIG_HOME/pu", "XDG_DATA_HOME/pu"];
@@ -1274,6 +1311,12 @@ export class AncillaServer {
   private readonly museCliAuthCache = new Map<string, { at: number; ok: boolean }>();
   private resolvedAutoProvider: { providerId: ProviderId; accountId: string | null } | null = null;
   private voiceExtraFlagsUnsupported = false;
+  private focusedUiContext: { sessionId: string | null; projectCwd: string | null; route: string | null; updatedAt: number } = {
+    sessionId: null,
+    projectCwd: null,
+    route: null,
+    updatedAt: 0,
+  };
 
   constructor(serverOpts: ServerOptions = {}) {
     this.hasCustomHostFactory = serverOpts.hostFactory !== undefined;
@@ -2126,6 +2169,33 @@ export class AncillaServer {
             source: "voice",
           });
         },
+        onUiContextChange: (update) => {
+          this.setFocusedUiContext(update);
+        },
+        localModels: () => {
+          const out: string[] = [];
+          const seen = new Set<string>();
+          const push = (id: string | null | undefined): void => {
+            const v = id?.trim();
+            if (!v || seen.has(v.toLowerCase())) return;
+            seen.add(v.toLowerCase());
+            out.push(v);
+          };
+          for (const alias of this.localRuntime?.getConfig().aliases ?? []) {
+            push(alias.name);
+          }
+          try {
+            for (const acct of this.store.listProviderAccounts()) {
+              push(acct.defaultModelId);
+            }
+            for (const sel of this.store.listSessionModelSelections()) {
+              push(sel.modelId);
+            }
+          } catch {
+            /* optional */
+          }
+          return out;
+        },
         museCatalogModels: (accountId, options) => {
           const out: string[] = [];
           const seen = new Set<string>();
@@ -2696,47 +2766,484 @@ export class AncillaServer {
     }
   }
 
+  private setFocusedUiContext(update: UiContextUpdate): void {
+    this.focusedUiContext = {
+      sessionId: update.sessionId,
+      projectCwd: update.project !== undefined ? update.project : this.focusedUiContext.projectCwd,
+      route: update.route !== undefined ? update.route : this.focusedUiContext.route,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private projectDisplayName(cwd: string, displayName?: string | null): string {
+    return (displayName && displayName.trim()) || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
+  }
+
+  private summarizeLiveActivity(live: LiveState | undefined): string | null {
+    if (!live) return null;
+    if (live.pendingApprovals.size > 0) {
+      const first = [...live.pendingApprovalDetails.values()][0];
+      const toolName = str(first?.["toolName"]) ?? str(first?.["tool"]) ?? "tool action";
+      return `waiting for approval (${toolName})`;
+    }
+    if (live.pendingInputs.size > 0) {
+      const first = [...live.pendingInputDetails.values()][0];
+      const q = str(first?.["prompt"]) ?? str(first?.["question"]) ?? "user input";
+      return `waiting for input (${q.slice(0, 60)})`;
+    }
+    if (live.activeTurnId) {
+      const parts: string[] = [];
+      const startedMs = live.turnStartedAt ? Date.parse(live.turnStartedAt) : NaN;
+      if (Number.isFinite(startedMs)) {
+        const secs = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+        parts.push(secs < 90 ? `working ${secs}s` : `working ${Math.round(secs / 60)}m`);
+      }
+      const turnItems = [...live.liveItems.values()].filter(
+        (it) => !live.activeTurnId || !it.turnId || it.turnId === live.activeTurnId,
+      );
+      const completedTools = Math.max(
+        live.completedToolCalls,
+        turnItems.filter((it) => (it.kind === "toolCall" || it.kind === "userShell") && it.status === "completed").length,
+      );
+      if (completedTools > 0) parts.push(`${completedTools} tool${completedTools === 1 ? "" : "s"} done`);
+      const activeTool = [...turnItems].reverse().find(
+        (it) => (it.kind === "toolCall" || it.kind === "userShell") && it.status === "inProgress",
+      );
+      const activeReply = [...turnItems].reverse().find((it) => it.kind === "agentMessage" && it.status === "inProgress" && it.text?.trim());
+      const activeReasoning = [...turnItems].reverse().find((it) => it.kind === "reasoning" && it.status === "inProgress");
+      if (activeTool) {
+        const cmd = activeTool.commandText || activeTool.args || "";
+        parts.push(`running ${activeTool.tool ?? "tool"}${cmd ? ` (${cmd.replace(/\s+/g, " ").trim().slice(0, 50)})` : ""}`);
+      } else if (activeReply?.text) {
+        parts.push(`drafting reply: "${activeReply.text.replace(/\s+/g, " ").trim().slice(-60)}"`);
+      } else if (activeReasoning) {
+        const tail = activeReasoning.text?.replace(/\s+/g, " ").trim().slice(-60);
+        parts.push(tail ? `thinking: "${tail}"` : "thinking");
+      } else if (parts.length === 0) {
+        parts.push("active turn in progress");
+      }
+      return parts.join(", ");
+    }
+    if (live.lastTerminal === "failed" && live.lastError) {
+      return `last turn failed: ${live.lastError.replace(/\s+/g, " ").trim().slice(0, 90)}`;
+    }
+    return null;
+  }
+
+  private buildHarnessThreads(focusedSessionIdOverride?: string | null): HarnessThread[] {
+    const effectiveFocusedId =
+      focusedSessionIdOverride !== undefined ? focusedSessionIdOverride : this.focusedUiContext.sessionId;
+    const taskBySession = new Map<string, string>();
+    try {
+      const asst = this.assistantFor(false);
+      if (asst) {
+        for (const t of asst.tasks.list("all", 60)) {
+          if (t.sessionId) taskBySession.set(t.sessionId, t.id);
+        }
+      }
+    } catch {
+      /* optional */
+    }
+    return this.store
+      .listFolders({ includeGeneral: true })
+      .flatMap((project) =>
+        this.store.listSessionsByProject(project.id).map((record) => ({
+          record,
+          project: project.cwd ? this.projectDisplayName(project.cwd, project.displayName) : "General",
+        })),
+      )
+      .filter(({ record }) => record.origin !== "research-worker" && record.origin !== "orchestrator-worker")
+      .map(({ record, project }): HarnessThread => {
+        const live = this.live.get(record.id);
+        const waiting = Boolean(live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0));
+        const state: HarnessThread["state"] = waiting ? "waiting" : live?.activeTurnId ? "running" : "idle";
+        const storedAt = Date.parse(record.activityAt) || 0;
+        const activityAt = Math.max(storedAt, live?.lastEventAt ?? 0);
+        const parsedTurnStart = live?.turnStartedAt ? Date.parse(live.turnStartedAt) : NaN;
+        const liveSummary = this.summarizeLiveActivity(live);
+        const linkedTaskId = taskBySession.get(record.id) ?? null;
+        return {
+          id: record.id,
+          title: record.title,
+          project,
+          state,
+          activityAt,
+          modelId: record.modelId ?? record.chosenModelId ?? null,
+          providerId: record.providerId ?? null,
+          isFocused: effectiveFocusedId !== null && effectiveFocusedId === record.id,
+          activeTurnId: live?.activeTurnId ?? null,
+          turnStartedAt: Number.isFinite(parsedTurnStart) ? parsedTurnStart : null,
+          pendingApprovals: live?.pendingApprovals.size ?? 0,
+          pendingInputs: live?.pendingInputs.size ?? 0,
+          lastTerminal: live?.lastTerminal ?? null,
+          lastError: live?.lastError ?? null,
+          ...(liveSummary ? { liveSummary } : {}),
+          ...(linkedTaskId ? { linkedTaskId } : {}),
+        };
+      })
+      .sort((a, b) => b.activityAt - a.activityAt)
+      .slice(0, 200);
+  }
+
+  private extractLiveItemFromRaw(item: Record<string, unknown>, fallbackTurnId: string | null, isCompleted: boolean): LiveItemSummary | null {
+    const itemId = str(item["itemId"]);
+    if (!itemId) return null;
+    const kind = str(item["kind"]) ?? "unknown";
+    const status = str(item["status"]) ?? (isCompleted ? "completed" : "inProgress");
+    const turnId = str(item["turnId"]) ?? fallbackTurnId;
+    const tool = str(item["tool"]) ?? (kind === "userShell" ? "shell" : undefined);
+    const commandText = str(item["commandText"]) ?? undefined;
+    const rawArgs = item["args"];
+    const args =
+      typeof rawArgs === "string"
+        ? rawArgs.slice(0, 300)
+        : rawArgs !== undefined && rawArgs !== null
+          ? JSON.stringify(rawArgs).slice(0, 300)
+          : undefined;
+    let text: string | undefined;
+    if (kind === "userMessage" || kind === "agentMessage") {
+      text = str(item["displayText"]) ?? str(item["text"]) ?? undefined;
+    } else if (kind === "reasoning") {
+      if (Array.isArray(item["summary"])) {
+        const joined = (item["summary"] as unknown[]).filter((s): s is string => typeof s === "string" && s.trim() !== "").join("\n");
+        if (joined) text = joined;
+      }
+      if (!text) text = str(item["text"]) ?? undefined;
+    } else {
+      text = str(item["fallbackText"]) ?? str(item["text"]) ?? undefined;
+    }
+    const rawOut = str(item["visibleOutput"]) ?? str(item["output"]);
+    const outputSnippet = rawOut ? (rawOut.length > 800 ? rawOut.slice(-800) : rawOut) : undefined;
+    const exitCode = typeof item["exitCode"] === "number" ? item["exitCode"] : null;
+    const failureReason = str(item["failureReason"]) ?? undefined;
+    return {
+      itemId,
+      turnId,
+      kind,
+      status,
+      ...(tool ? { tool } : {}),
+      ...(commandText ? { commandText } : {}),
+      ...(args ? { args } : {}),
+      ...(text !== undefined ? { text: text.length > 4000 ? text.slice(-4000) : text } : {}),
+      ...(outputSnippet !== undefined ? { outputSnippet } : {}),
+      ...(exitCode !== null ? { exitCode } : {}),
+      ...(failureReason ? { failureReason } : {}),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private trimLiveItems(liveItems: Map<string, LiveItemSummary>): void {
+    const maxItems = 120;
+    while (liveItems.size > maxItems) {
+      let evictKey: string | null = null;
+      // Prefer evicting oldest completed tool/reasoning items first so user prompts, assistant replies,
+      // and in-progress items remain available even during long 40+ tool-call turns.
+      for (const [key, item] of liveItems) {
+        if (item.status !== "inProgress" && item.kind !== "userMessage" && item.kind !== "agentMessage") {
+          evictKey = key;
+          break;
+        }
+      }
+      if (!evictKey) {
+        for (const [key, item] of liveItems) {
+          if (item.status !== "inProgress") {
+            evictKey = key;
+            break;
+          }
+        }
+      }
+      if (!evictKey) {
+        evictKey = liveItems.keys().next().value ?? null;
+      }
+      if (!evictKey) break;
+      liveItems.delete(evictKey);
+    }
+  }
+
+  private recordLiveItem(liveSession: LiveState, rawItem: Record<string, unknown>, isCompleted: boolean): void {
+    const parsed = this.extractLiveItemFromRaw(rawItem, liveSession.activeTurnId, isCompleted);
+    if (!parsed) return;
+    const prev = liveSession.liveItems.get(parsed.itemId);
+    const isTool = parsed.kind === "toolCall" || parsed.kind === "userShell";
+    if (isTool && liveSession.activeTurnId && parsed.turnId === liveSession.activeTurnId) {
+      if (parsed.status === "completed" && prev?.status !== "completed") {
+        liveSession.completedToolCalls += 1;
+      } else if (parsed.status === "failed" && prev?.status !== "failed") {
+        liveSession.failedToolCalls += 1;
+      }
+    }
+    const merged: LiveItemSummary = {
+      ...(prev ?? {}),
+      ...parsed,
+      ...(parsed.text === undefined && prev?.text !== undefined ? { text: prev.text } : {}),
+      ...(parsed.outputSnippet === undefined && prev?.outputSnippet !== undefined ? { outputSnippet: prev.outputSnippet } : {}),
+      ...(parsed.commandText === undefined && prev?.commandText !== undefined ? { commandText: prev.commandText } : {}),
+      ...(parsed.args === undefined && prev?.args !== undefined ? { args: prev.args } : {}),
+      ...(parsed.tool === undefined && prev?.tool !== undefined ? { tool: prev.tool } : {}),
+    };
+    liveSession.liveItems.set(parsed.itemId, merged);
+    this.trimLiveItems(liveSession.liveItems);
+  }
+
+  private applyLiveItemDelta(liveSession: LiveState, payload: Record<string, unknown>): void {
+    const itemId = str(payload["itemId"]);
+    const delta = typeof payload["delta"] === "string" ? payload["delta"] : "";
+    if (!itemId || !delta) return;
+    const field = str(payload["field"]) ?? "text";
+    const prior = liveSession.liveItems.get(itemId);
+    if (prior && prior.status !== "inProgress") return;
+    const existing: LiveItemSummary = prior ?? {
+      itemId,
+      turnId: str(payload["turnId"]) ?? liveSession.activeTurnId,
+      kind: field.startsWith("summary") ? "reasoning" : field === "output" || field === "visibleOutput" ? "toolCall" : "agentMessage",
+      status: "inProgress",
+      updatedAt: Date.now(),
+    };
+    if (field === "text" || field.startsWith("summary")) {
+      const combined = `${existing.text ?? ""}${delta}`;
+      existing.text = combined.length > 4000 ? combined.slice(-4000) : combined;
+    } else if (field === "output" || field === "visibleOutput") {
+      const combined = `${existing.outputSnippet ?? ""}${delta}`;
+      existing.outputSnippet = combined.length > 800 ? combined.slice(-800) : combined;
+    }
+    existing.updatedAt = Date.now();
+    liveSession.liveItems.set(itemId, existing);
+    this.trimLiveItems(liveSession.liveItems);
+  }
+
+  private async inspectHarnessThread(
+    threadId: string,
+    msgLimit: number,
+    focusedSessionIdOverride?: string | null,
+  ): Promise<HarnessThreadDetail | null> {
+    const found = this.store.findSession(threadId);
+    if (!found) return null;
+    const folder = this.store.listFolders({ includeGeneral: true }).find((p) => p.id === found.session.projectId);
+    const projectName = found.cwd ? this.projectDisplayName(found.cwd, folder?.displayName) : "General";
+    const live = this.live.get(threadId);
+    const waiting = Boolean(live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0));
+    let activeTurnId = live?.activeTurnId ?? null;
+    let modelId = found.session.modelId ?? found.session.chosenModelId ?? null;
+    const providerId = found.session.providerId ?? null;
+
+    const merged = new Map<string, LiveItemSummary>();
+    const pendingPrompts: string[] = [];
+    let source: "live" | "persisted" = live?.activeTurnId || (live?.liveItems.size ?? 0) > 0 ? "live" : "persisted";
+
+    const normalizedProvider = this.normalizeProviderId(found.session.providerId);
+    const boundKey = this.sessionHosts.get(threadId);
+    const boundHost = boundKey ? this.hosts.get(boundKey) ?? null : null;
+    const raceWithTimeout = async <T>(promise: Promise<T>, ms: number): Promise<T | null> => {
+      // Prevent late unhandledRejection if the timeout wins the race before `promise` rejects.
+      promise.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), ms);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    try {
+      let host = boundHost;
+      if (!host) {
+        let canStartHost = true;
+        if (normalizedProvider === "muse" && !this.hasCustomHostFactory) {
+          const env = await this.environment(false).catch(() => null);
+          if (env && !env.museFound) {
+            canStartHost = false;
+          }
+        }
+        if (canStartHost) {
+          host = await raceWithTimeout(
+            this.hostFor(found.cwd, found.session.accountId ?? null, normalizedProvider),
+            4000,
+          );
+        }
+      }
+      if (host) {
+        const rawPayload = await raceWithTimeout(host.manager.readSession(threadId, false), 4000);
+        const payloadRec = asRecord(rawPayload);
+        const sessionMeta = asRecord(payloadRec?.["session"]);
+        if (sessionMeta) {
+          const liveModel = str(sessionMeta["modelId"]);
+          if (liveModel) modelId = liveModel;
+          const liveTurn = str(sessionMeta["activeTurnId"]);
+          if (liveTurn && !activeTurnId) activeTurnId = liveTurn;
+        }
+        if (boundHost && payloadRec) source = "live";
+        for (const ev of eventsFromHistory(rawPayload)) {
+          const item = asRecord(ev.params["item"]);
+          if (!item) continue;
+          const parsed = this.extractLiveItemFromRaw(item, activeTurnId, item["status"] !== "inProgress");
+          if (parsed) merged.set(parsed.itemId, parsed);
+        }
+        if (Array.isArray(payloadRec?.["pendingRequests"])) {
+          for (const req of payloadRec["pendingRequests"] as unknown[]) {
+            const rec = asRecord(req);
+            if (!rec) continue;
+            const tool = str(rec["toolName"]) ?? str(rec["tool"]);
+            const prompt = str(rec["prompt"]) ?? str(rec["question"]) ?? str(rec["commandText"]) ?? str(rec["reason"]);
+            if (tool || prompt) {
+              pendingPrompts.push([tool ? `approval: ${tool}` : "input", prompt ? prompt.slice(0, 140) : ""].filter(Boolean).join(" — "));
+            }
+          }
+        }
+      }
+    } catch {
+      /* Fall back cleanly to live in-memory state + persisted session metadata */
+    }
+
+    if (live) {
+      for (const [id, liveItem] of live.liveItems) {
+        const prev = merged.get(id);
+        if (!prev) {
+          merged.set(id, liveItem);
+        } else {
+          const preferLive = liveItem.status === "inProgress" || prev.status === "inProgress" || (liveItem.text?.length ?? 0) >= (prev.text?.length ?? 0);
+          merged.set(id, {
+            ...prev,
+            ...(preferLive ? liveItem : {}),
+            text: (liveItem.text?.length ?? 0) >= (prev.text?.length ?? 0) ? liveItem.text : prev.text,
+            outputSnippet: (liveItem.outputSnippet?.length ?? 0) >= (prev.outputSnippet?.length ?? 0) ? liveItem.outputSnippet : prev.outputSnippet,
+            status: liveItem.status !== "inProgress" ? liveItem.status : prev.status === "inProgress" ? "inProgress" : prev.status,
+          });
+        }
+      }
+      if (pendingPrompts.length === 0) {
+        for (const detail of live.pendingApprovalDetails.values()) {
+          const tool = str(detail["toolName"]) ?? str(detail["tool"]) ?? "tool action";
+          const cmd = str(detail["commandText"]) ?? str(detail["reason"]) ?? "";
+          pendingPrompts.push(`approval: ${tool}${cmd ? ` (${cmd.slice(0, 120)})` : ""}`);
+        }
+        for (const detail of live.pendingInputDetails.values()) {
+          const q = str(detail["prompt"]) ?? str(detail["question"]) ?? "waiting for user answer";
+          pendingPrompts.push(`question: ${q.slice(0, 140)}`);
+        }
+      }
+    }
+
+    const allItems = [...merged.values()];
+    const messages: HarnessMessage[] = [];
+    let inProgressText: string | null = null;
+    for (const it of allItems) {
+      if (it.kind === "userMessage" && it.text?.trim()) {
+        messages.push({ role: "user", text: it.text });
+      } else if (it.kind === "agentMessage" && it.text?.trim()) {
+        if (it.status === "inProgress") {
+          inProgressText = it.text.slice(-600);
+        } else {
+          messages.push({ role: "assistant", text: it.text });
+        }
+      }
+    }
+
+    const activeTurnItems = activeTurnId ? allItems.filter((it) => it.turnId === activeTurnId || it.status === "inProgress") : allItems;
+    const toolPool = (activeTurnId ? activeTurnItems : allItems).filter((it) => it.kind === "toolCall" || it.kind === "userShell");
+    const fallbackToolPool = toolPool.length > 0 ? toolPool : allItems.filter((it) => it.kind === "toolCall" || it.kind === "userShell");
+    const completedToolCount = Math.max(
+      toolPool.filter((it) => it.status === "completed").length,
+      activeTurnId ? (live?.completedToolCalls ?? 0) : 0,
+    );
+    const failedToolCount = Math.max(
+      toolPool.filter((it) => it.status === "failed").length,
+      activeTurnId ? (live?.failedToolCalls ?? 0) : 0,
+    );
+    const normalizeToolStatus = (s: string): HarnessToolCallSnapshot["status"] =>
+      s === "inProgress" || s === "completed" || s === "failed" || s === "cancelled" ? s : "completed";
+    const recentTools: HarnessToolCallSnapshot[] = fallbackToolPool.slice(-8).map((it) => ({
+      tool: it.tool ?? (it.kind === "userShell" ? "shell" : "tool"),
+      status: normalizeToolStatus(it.status),
+      command: it.commandText ?? it.args ?? null,
+      outputSnippet: it.outputSnippet ?? it.failureReason ?? null,
+      exitCode: it.exitCode ?? null,
+    }));
+
+    const reasoningPool = (activeTurnId ? activeTurnItems : allItems).filter((it) => it.kind === "reasoning" && it.text?.trim());
+    const fallbackReasoning = reasoningPool.length > 0 ? reasoningPool : allItems.filter((it) => it.kind === "reasoning" && it.text?.trim());
+    const latestReasoningRaw = fallbackReasoning[fallbackReasoning.length - 1]?.text?.trim() ?? null;
+    const latestReasoning = latestReasoningRaw ? latestReasoningRaw.slice(-600) : null;
+
+    const orchRuns: HarnessOrchestratorRunSummary[] = [];
+    try {
+      for (const r of this.store.listOrchestratorRuns(threadId).slice(-3)) {
+        const v = this.orchestratorJobs.view(r);
+        orchRuns.push({
+          id: r.id,
+          project: projectName,
+          prompt: r.prompt,
+          status: v.status,
+          wave: v.wave,
+          maxWaves: v.maxWaves,
+          failure: v.failure,
+          updatedAt: Date.parse(v.endedAt ?? v.startedAt ?? v.createdAt) || Date.now(),
+        });
+      }
+    } catch {
+      /* optional */
+    }
+
+    const storedAt = Date.parse(found.session.activityAt) || 0;
+    const activityAt = Math.max(storedAt, live?.lastEventAt ?? 0);
+    const parsedTurnStart = live?.turnStartedAt ? Date.parse(live.turnStartedAt) : NaN;
+    const state: HarnessThread["state"] = waiting ? "waiting" : activeTurnId ? "running" : "idle";
+    const effectiveFocusedId =
+      focusedSessionIdOverride !== undefined ? focusedSessionIdOverride : this.focusedUiContext.sessionId;
+    const thread: HarnessThread = {
+      id: found.session.id,
+      title: found.session.title,
+      project: projectName,
+      state,
+      activityAt,
+      modelId,
+      providerId,
+      isFocused: effectiveFocusedId !== null && effectiveFocusedId === found.session.id,
+      activeTurnId,
+      turnStartedAt: Number.isFinite(parsedTurnStart) ? parsedTurnStart : null,
+      pendingApprovals: live?.pendingApprovals.size ?? 0,
+      pendingInputs: live?.pendingInputs.size ?? 0,
+      lastTerminal: live?.lastTerminal ?? null,
+      lastError: live?.lastError ?? null,
+      liveSummary: this.summarizeLiveActivity(live),
+    };
+
+    return {
+      thread,
+      messages: messages.slice(-msgLimit),
+      ...(inProgressText ? { inProgressText } : {}),
+      ...(latestReasoning ? { latestReasoning } : {}),
+      completedToolCount,
+      failedToolCount,
+      recentTools,
+      ...(pendingPrompts.length > 0 ? { pendingPrompts } : {}),
+      ...(orchRuns.length > 0 ? { orchestratorRuns: orchRuns } : {}),
+      source,
+      observedAt: Date.now(),
+    };
+  }
+
   /** What the call may look at of the harness: read only, folders shown as project names. */
   private harnessReader(): HarnessReader {
-    const nameOf = (cwd: string, displayName?: string | null): string =>
-      (displayName && displayName.trim()) || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
+    const nameOf = (cwd: string, displayName?: string | null): string => this.projectDisplayName(cwd, displayName);
     const usageOf = (usage: SubscriptionUsage | null): HarnessUsage | null =>
       usage ? { tier: usage.tier, windowPercent: usage.window.usedPercent, weeklyPercent: usage.weekly.usedPercent, weeklyResetsAt: usage.weekly.resetsAtMs } : null;
     return {
-      threads: (): HarnessThread[] =>
-        this.store
-          .listFolders({ includeGeneral: true })
-          .flatMap((project) =>
-            this.store.listSessionsByProject(project.id).map((record) => ({
-              record,
-              project: project.cwd ? nameOf(project.cwd, project.displayName) : "General",
-            })),
-          )
-          .filter(({ record }) => record.origin !== "research-worker" && record.origin !== "orchestrator-worker")
-          .map(({ record, project }): HarnessThread => {
-            const live = this.live.get(record.id);
-            const waiting = Boolean(live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0));
-            return { id: record.id, title: record.title, project, state: waiting ? "waiting" : live?.activeTurnId ? "running" : "idle", activityAt: Date.parse(record.activityAt) || 0 };
-          })
-          .sort((a, b) => b.activityAt - a.activityAt)
-          .slice(0, 200),
+      threads: (): HarnessThread[] => this.buildHarnessThreads(),
       messages: async (threadId, count): Promise<HarnessMessage[]> => {
-        const found = this.store.findSession(threadId);
-        if (!found) return [];
-        const host = await this.hostFor(
-          found.cwd,
-          found.session.accountId ?? null,
-          this.normalizeProviderId(found.session.providerId),
-        );
-        const out: HarnessMessage[] = [];
-        for (const event of eventsFromHistory(await host.manager.readSession(threadId, false))) {
-          const item = asRecord(event.params["item"]);
-          const kind = item?.["kind"];
-          const text = str(item?.["displayText"]) ?? str(item?.["text"]);
-          if (text && (kind === "userMessage" || kind === "agentMessage")) out.push({ role: kind === "userMessage" ? "user" : "assistant", text });
+        const detail = await this.inspectHarnessThread(threadId, count);
+        if (!detail) return [];
+        if (detail.inProgressText) {
+          return [...detail.messages, { role: "assistant" as const, text: detail.inProgressText }].slice(-count);
         }
-        return out.slice(-count);
+        return detail.messages;
       },
+      inspectThread: (threadId, count): Promise<HarnessThreadDetail | null> => this.inspectHarnessThread(threadId, count),
+      focusedThreadId: () => this.focusedUiContext.sessionId,
       cachedUsage: () => usageOf(this.defaultPlanUsage),
       usage: async () => usageOf((await this.readPlanUsage()).usage),
       projects: () =>
@@ -2744,7 +3251,12 @@ export class AncillaServer {
           name: nameOf(p.cwd, p.displayName),
           threads: this.store.listSessionsByProject(p.id).length,
         })),
-      currentProject: () => null,
+      currentProject: () => {
+        const cwd = this.focusedUiContext.projectCwd;
+        if (!cwd) return null;
+        const folder = this.store.listFolders({ includeGeneral: true }).find((p) => p.cwd === cwd);
+        return folder ? nameOf(folder.cwd, folder.displayName) : nameOf(cwd);
+      },
       orchestratorRuns: (): HarnessOrchestratorRunSummary[] => {
         try {
           const runs = this.store.listRecentOrchestratorRuns(12);
@@ -2852,31 +3364,54 @@ export class AncillaServer {
       return resolveProjectFuzzy(all, q);
     };
 
-    const findSession = (rawRef?: unknown, projectQuery?: unknown) => {
+    const resolveSessionWithFocus = (
+      rawRef?: unknown,
+      projectQuery?: unknown,
+      focusedSessionId?: string | null,
+    ):
+      | { ok: true; session: SessionRecord; project: Project; projectName: string; thread: HarnessThread; alternates?: HarnessThread[] }
+      | { ok: false; kind: "ambiguous" | "not_found"; text: string } => {
       const ref = typeof rawRef === "string" ? rawRef.trim() : "";
-      const proj = projectQuery ? findProject(projectQuery) : null;
-      const allProjects = this.store.listFolders({ includeGeneral: true });
-      const sessions = allProjects
-        .filter((p) => !proj || p.id === proj.id)
-        .flatMap((p) =>
-          this.store
-            .listSessionsByProject(p.id)
-            .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
-            .map((s) => ({ session: s, project: p, projectName: p.cwd ? projectLabel(p) : "General" })),
-        )
-        .sort((a, b) => (Date.parse(b.session.activityAt) || 0) - (Date.parse(a.session.activityAt) || 0));
-      if (!ref || ref.toLowerCase() === "latest" || ref.toLowerCase() === "last") {
-        return sessions[0] ?? null;
+      const rawProj = typeof projectQuery === "string" ? projectQuery.trim() : "";
+      const proj = rawProj ? findProject(rawProj) : null;
+      const effectiveFocus = focusedSessionId !== undefined ? focusedSessionId : this.focusedUiContext.sessionId;
+      const threads = this.buildHarnessThreads(effectiveFocus);
+      const res = resolveThreadReference(threads, ref, {
+        focusedThreadId: effectiveFocus,
+        project: proj ? proj.name : rawProj || null,
+      });
+      const now = Date.now();
+      if (res.kind === "ambiguous") {
+        const list = res.candidates.map((c) => `- ${formatThreadListLine(c, now)}`).join("\n");
+        return { ok: false, kind: "ambiguous", text: `${res.reason}\n${list}` };
       }
-      const lower = ref.toLowerCase();
-      const byId = sessions.find((e) => e.session.id.toLowerCase() === lower || e.session.id.toLowerCase().startsWith(lower));
-      if (byId) return byId;
-      const bySub = sessions.find((e) => e.session.title.toLowerCase().includes(lower));
-      if (bySub) return bySub;
-      return resolveProjectFuzzy(
-        sessions.map((e) => ({ ...e, name: `${e.projectName} ${e.session.title}` })),
-        ref,
-      );
+      if (res.kind === "not_found") {
+        const hints: string[] = [];
+        if (res.focused) hints.push(`Open thread: ${formatThreadListLine(res.focused, now)}`);
+        if (res.running.length > 0) {
+          hints.push(`Running threads:\n${res.running.slice(0, 4).map((r) => `- ${formatThreadListLine(r, now)}`).join("\n")}`);
+        }
+        return {
+          ok: false,
+          kind: "not_found",
+          text: hints.length > 0 ? `${res.reason}\n${hints.join("\n")}` : res.reason,
+        };
+      }
+      const stored = this.store.findSession(res.thread.id);
+      const folder = stored
+        ? this.store.listFolders({ includeGeneral: true }).find((p) => p.id === stored.session.projectId) ?? null
+        : null;
+      if (!stored || !folder) {
+        return { ok: false, kind: "not_found", text: `Thread ${res.thread.id.slice(0, 8)} no longer exists.` };
+      }
+      return {
+        ok: true,
+        session: stored.session,
+        project: folder,
+        projectName: folder.cwd ? projectLabel(folder) : "General",
+        thread: res.thread,
+        ...(res.alternates ? { alternates: res.alternates } : {}),
+      };
     };
 
     const requireAuthForDestructive = (title: string, detail: string, turn: number, isPreAuthorized: boolean, onAllow: () => Promise<string>) => {
@@ -2940,6 +3475,10 @@ export class AncillaServer {
       },
       execute: async (rawAction, params, context) => {
         const action = rawAction.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        const effectiveFocusedId =
+          context.focusedSessionId !== undefined ? context.focusedSessionId : this.focusedUiContext.sessionId;
+        const resolveSession = (rawRef?: unknown, projectQuery?: unknown) =>
+          resolveSessionWithFocus(rawRef, projectQuery, effectiveFocusedId);
         const pStr = (key: string, max = 4000): string =>
           typeof params[key] === "string" ? (params[key] as string).trim().slice(0, max) : "";
         const pBool = (key: string): boolean | undefined => (typeof params[key] === "boolean" ? (params[key] as boolean) : undefined);
@@ -3148,61 +3687,47 @@ export class AncillaServer {
             }
 
             case "list_threads": {
-              const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
-              const filter = pStr("filter", 30).toLowerCase() || "all";
+              const rawProj = pStr("project", 200);
+              const proj = rawProj ? findProject(rawProj) : null;
+              const rawFilter = pStr("filter", 30).toLowerCase();
+              const filter =
+                rawFilter === "running" || rawFilter === "ongoing" || rawFilter === "working"
+                  ? "running"
+                  : rawFilter === "waiting"
+                    ? "waiting"
+                    : rawFilter === "active"
+                      ? "active"
+                      : "all";
               const limit = Math.max(1, Math.min(50, Math.trunc(pNum("limit") ?? 15)));
-              const allProjects = this.store.listFolders({ includeGeneral: true });
-              const rows = allProjects
-                .filter((p) => !proj || p.id === proj.id)
-                .flatMap((p) =>
-                  this.store
-                    .listSessionsByProject(p.id)
-                    .filter((s) => s.origin !== "research-worker" && s.origin !== "orchestrator-worker")
-                    .map((s) => {
-                      const live = this.live.get(s.id);
-                      const state = live && (live.pendingApprovals.size > 0 || live.pendingInputs.size > 0)
-                        ? "waiting"
-                        : live?.activeTurnId
-                          ? "running"
-                          : "idle";
-                      return { s, project: p.cwd ? projectLabel(p) : "General", state };
-                    }),
-                )
-                .filter((r) => filter === "all" || r.state === filter)
-                .sort((a, b) => (Date.parse(b.s.activityAt) || 0) - (Date.parse(a.s.activityAt) || 0))
+              const now = Date.now();
+              const rows = this.buildHarnessThreads(effectiveFocusedId)
+                .filter((t) => {
+                  if (filter === "active") {
+                    if (t.state !== "running" && t.state !== "waiting") return false;
+                  } else if (filter !== "all" && t.state !== filter) {
+                    return false;
+                  }
+                  if (proj) return t.project.toLowerCase() === proj.name.toLowerCase();
+                  if (rawProj) return t.project.toLowerCase().includes(rawProj.toLowerCase());
+                  return true;
+                })
                 .slice(0, limit);
               if (rows.length === 0) return { ok: true, text: "No matching threads found." };
               return {
                 ok: true,
-                text: rows
-                  .map((r) => `${r.s.id.slice(0, 8)} | ${r.s.title} | ${r.project} | ${r.state} | ${r.s.providerId}:${r.s.modelId ?? "default"}`)
-                  .join("\n"),
+                text: rows.map((t) => formatThreadListLine(t, now)).join("\n"),
               };
             }
 
             case "read_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
               const count = Math.max(1, Math.min(20, Math.trunc(pNum("count") ?? 8)));
-              const msgs = await this.harnessReader().messages(found.session.id, count);
-              const orchRuns = this.store.listOrchestratorRuns(found.session.id);
-              const orchLines =
-                orchRuns.length > 0
-                  ? [
-                      `\nOrchestrator runs in this thread (${orchRuns.length}):`,
-                      ...orchRuns.slice(-3).map((r) => {
-                        const v = this.orchestratorJobs.view(r);
-                        return `- ${r.id.slice(0, 8)} [${v.status} W${v.wave}/${v.maxWaves}] "${r.prompt.slice(0, 100)}"${v.failure ? ` | error: ${v.failure.slice(0, 120)}` : ""}`;
-                      }),
-                    ]
-                  : [];
-              const body =
-                msgs.length > 0
-                  ? msgs.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text.slice(0, 600)}`).join("\n")
-                  : "(no chat messages yet)";
+              const detail = await this.inspectHarnessThread(resolved.session.id, count, effectiveFocusedId);
+              if (!detail) return { ok: false, text: "Thread could not be inspected." };
               return {
                 ok: true,
-                text: `Thread "${found.session.title}" (${found.session.id.slice(0, 8)} · ${found.projectName}):\n${body}${orchLines.join("\n")}`,
+                text: formatThreadDetail(detail, Date.now(), resolved.alternates),
               };
             }
 
@@ -3218,13 +3743,16 @@ export class AncillaServer {
               const title = pStr("title", 120);
               if (title) this.store.updateSession(sessionId, { title, titleSource: "user" });
               this.notifySessionsChange();
+              this.setFocusedUiContext({ sessionId, project: cwd || null });
               this.emitAppControl({ kind: "open_thread", sessionId, projectCwd: cwd || null });
               return { ok: true, text: `Created and opened thread ${sessionId.slice(0, 8)} in ${proj?.name ?? "General"} (${providerId}${modelId ? `:${modelId}` : ""}).` };
             }
 
             case "open_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
+              this.setFocusedUiContext({ sessionId: found.session.id, project: found.project.cwd || null });
               this.emitAppControl({
                 kind: "open_thread",
                 sessionId: found.session.id,
@@ -3235,9 +3763,10 @@ export class AncillaServer {
             }
 
             case "send_message": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
               const message = pStr("message", 16_000) || pStr("text", 16_000) || pStr("prompt", 16_000);
-              if (!found) return { ok: false, text: "No matching thread found to send message to." };
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               if (!message) return { ok: false, text: "Provide message text." };
               const managed = await this.hostForSession(found.session.id);
               if (this.store.getYoloSettings().enabled) {
@@ -3248,40 +3777,46 @@ export class AncillaServer {
               const rev = ++live.activityRevision;
               const ack = await managed.manager.sendTurn(found.session.id, message);
               this.afterTurnAccepted(found.session.id, managed, ack, live, rev);
+              this.setFocusedUiContext({ sessionId: found.session.id, project: found.project.cwd || null });
               this.emitAppControl({ kind: "open_thread", sessionId: found.session.id, projectCwd: found.project.cwd || null });
               return { ok: true, text: `Sent message to thread "${found.session.title}" (${found.session.id.slice(0, 8)}). Turn started (${ack.turnId ?? "active"}).` };
             }
 
             case "interrupt_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const mgr = await this.managerForSession(found.session.id);
               await mgr.interruptTurn(found.session.id);
               return { ok: true, text: `Interrupted active turn in thread "${found.session.title}" (${found.session.id.slice(0, 8)}).` };
             }
 
             case "compact_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const mgr = await this.managerForSession(found.session.id);
               await mgr.compactSession(found.session.id);
               return { ok: true, text: `Compacted context for thread "${found.session.title}".` };
             }
 
             case "fork_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const mgr = await this.managerForSession(found.session.id);
               const forked = await mgr.forkSession(found.session.id);
               const newId = String(forked.sessionId);
               this.notifySessionsChange();
+              this.setFocusedUiContext({ sessionId: newId, project: found.project.cwd || null });
               this.emitAppControl({ kind: "open_thread", sessionId: newId, projectCwd: found.project.cwd || null });
               return { ok: true, text: `Forked thread "${found.session.title}" -> new thread ${newId.slice(0, 8)}.` };
             }
 
             case "archive_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const archived = pBool("archived") ?? true;
               this.store.updateSession(found.session.id, { archived });
               this.notifySessionsChange();
@@ -3289,9 +3824,10 @@ export class AncillaServer {
             }
 
             case "rename_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
               const title = pStr("title", 120) || pStr("newTitle", 120);
-              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               if (!title) return { ok: false, text: "Provide title." };
               this.store.updateSession(found.session.id, { title, titleSource: "user" });
               this.notifySessionsChange();
@@ -3299,14 +3835,16 @@ export class AncillaServer {
             }
 
             case "delete_thread": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               return await requireAuthForDestructive(
                 `Delete thread "${found.session.title}"`,
                 `${found.projectName} · ${found.session.id}`,
                 context.turn,
                 context.isPreAuthorized,
                 async () => {
+                  this.orchestratorJobs?.clearSessionPolicy(found.session.id);
                   this.store.deleteSession(found.session.id);
                   this.notifySessionsChange();
                   return `Deleted thread "${found.session.title}".`;
@@ -3315,9 +3853,10 @@ export class AncillaServer {
             }
 
             case "switch_model": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
               const modelId = pStr("modelId", 160) || pStr("model", 160);
-              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               if (!modelId) return { ok: false, text: "Provide modelId." };
               await this.setThreadModel(found.session.id, { modelId });
               return { ok: true, text: `Switched thread "${found.session.title}" to model "${modelId}".` };
@@ -3325,8 +3864,9 @@ export class AncillaServer {
 
             case "set_reasoning_effort":
             case "set_effort": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const rawEffort = params["reasoningEffort"] ?? params["effort"];
               const chosenEffort =
                 rawEffort === null || rawEffort === "" || rawEffort === "default"
@@ -3371,9 +3911,10 @@ export class AncillaServer {
             }
 
             case "set_approval_mode": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
               const mode = pStr("mode", 40);
-              if (!found) return { ok: false, text: "No matching thread found." };
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               if (!isApprovalMode(mode)) return { ok: false, text: "mode must be onRequest, allowAll, denyUnmatched, or promptUnmatched." };
               const apply = async (): Promise<string> => {
                 const mgr = await this.managerForSession(found.session.id);
@@ -3393,8 +3934,9 @@ export class AncillaServer {
             }
 
             case "decide_approval": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!found) return { ok: false, text: "No matching thread found." };
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok) return { ok: false, text: resolved.text };
+              const found = resolved;
               const live = this.live.get(found.session.id);
               const approvalId = pStr("approvalId", 120) || (live ? [...live.pendingApprovals][0] ?? "" : "");
               if (!approvalId) return { ok: false, text: "No pending approval found in that thread." };
@@ -3595,15 +4137,19 @@ export class AncillaServer {
             case "orchestrator_start": {
               const prompt = pStr("prompt", 16_000);
               if (!prompt) return { ok: false, text: "Provide prompt for orchestrator_start." };
-              let target = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!target) {
+              let targetRes = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!targetRes.ok && targetRes.kind === "ambiguous") {
+                return { ok: false, text: targetRes.text };
+              }
+              if (!targetRes.ok) {
                 const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
                 const cwd = proj ? proj.cwd : "";
                 const def = this.threadProvider(cwd);
                 const created = await this.startSession(cwd, this.store.getYoloSettings().enabled ? "allowAll" : undefined, undefined, def.accountId, def.providerId);
-                target = findSession(String(created["sessionId"]));
+                targetRes = resolveSession(String(created["sessionId"]));
               }
-              if (!target) return { ok: false, text: "Could not resolve or create target thread for Orchestrator." };
+              if (!targetRes.ok) return { ok: false, text: "Could not resolve or create target thread for Orchestrator." };
+              const target = targetRes;
               const thread = await this.buildOrchestratorThreadContext(target.session.id);
               if (!thread) return { ok: false, text: "Could not build thread context." };
 
@@ -3695,6 +4241,49 @@ export class AncillaServer {
               if (!rec) return { ok: false, text: "No active Orchestrator run found to stop." };
               this.orchestratorJobs.stop(rec.id, pBool("writeSynthesis") !== false);
               return { ok: true, text: `Stopped Orchestrator run ${rec.id.slice(0, 8)}.` };
+            }
+
+            case "orchestrator_inject_change": {
+              const runRef = pStr("runId", 120) || pStr("id", 120);
+              const running = this.store.listRunningOrchestratorRuns();
+              const rec = runRef ? running.find((r) => r.id === runRef || r.id.startsWith(runRef)) ?? this.store.getOrchestratorRun(runRef) : running[0] ?? null;
+              if (!rec) return { ok: false, text: "No active Orchestrator run found for change injection." };
+              const rawKind = pStr("kind", 32).toLowerCase();
+              const kind: OrchestratorPremiseKind =
+                rawKind === "assumption" || rawKind === "requirement" || rawKind === "permission" ? rawKind : "evidence";
+              const rawAction = pStr("action", 32).toLowerCase();
+              const action: OrchestratorChangeEvent["action"] =
+                rawAction === "invalidate" || rawAction === "revoke" || rawAction === "add" ? rawAction : "update";
+              const premiseId = pStr("premiseId", 120) || (kind === "permission" ? "perm:workspace" : `${kind}:live`);
+              const summary = pStr("summary", 400) || `Mid-run ${kind} ${action} on ${premiseId}`;
+              const rawAccess = pStr("newWorkspaceAccess", 32);
+              const newWorkspaceAccess: OrchestratorWorkspaceAccess | undefined =
+                rawAccess === "read-only" || rawAccess === "workspace-write" || rawAccess === "full" ? rawAccess : undefined;
+              const newDigest = pStr("newDigest", 200) || undefined;
+              const correlationGroup = pStr("correlationGroup", 120) || undefined;
+              const rawScope = pStr("correlationScope", 32);
+              const correlationScope: OrchestratorChangeEvent["correlationScope"] | undefined =
+                rawScope === "group" || rawScope === "premise-only" ? rawScope : undefined;
+              const rawFiles = params["affectedFiles"];
+              const affectedFiles = Array.isArray(rawFiles)
+                ? rawFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).map((f) => f.trim())
+                : undefined;
+              const injected = this.orchestratorJobs.injectChange(rec.id, {
+                kind,
+                premiseId,
+                action,
+                summary,
+                ...(newDigest ? { newDigest } : {}),
+                ...(correlationGroup ? { correlationGroup } : {}),
+                ...(correlationScope ? { correlationScope } : {}),
+                ...(newWorkspaceAccess ? { newWorkspaceAccess } : {}),
+                ...(affectedFiles && affectedFiles.length > 0 ? { affectedFiles } : {}),
+              });
+              if (!injected) return { ok: false, text: `Orchestrator run ${rec.id.slice(0, 8)} is not actively executing.` };
+              return {
+                ok: true,
+                text: `Injected ${kind} ${action} (${premiseId}) into run ${rec.id.slice(0, 8)} at epoch E${injected.view.resilience?.stateEpoch ?? 1}.`,
+              };
             }
 
             case "orchestrator_open_studio": {
@@ -3995,15 +4584,19 @@ export class AncillaServer {
               if (!question) return { ok: false, text: "Provide question/prompt for research_start." };
               const settings = this.store.getResearchSettings();
               if (!settings.enabled) return { ok: false, text: "Deep research is switched off in Settings." };
-              let target = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              if (!target) {
+              let targetRes = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!targetRes.ok && targetRes.kind === "ambiguous") {
+                return { ok: false, text: targetRes.text };
+              }
+              if (!targetRes.ok) {
                 const proj = pStr("project", 200) ? findProject(pStr("project", 200)) : null;
                 const cwd = proj ? proj.cwd : "";
                 const def = this.threadProvider(cwd);
                 const created = await this.startSession(cwd, this.store.getYoloSettings().enabled ? "allowAll" : undefined, undefined, def.accountId, def.providerId);
-                target = findSession(String(created["sessionId"]));
+                targetRes = resolveSession(String(created["sessionId"]));
               }
-              if (!target) return { ok: false, text: "Could not resolve or create target thread for Deep Research." };
+              if (!targetRes.ok) return { ok: false, text: "Could not resolve or create target thread for Deep Research." };
+              const target = targetRes;
               const thread = this.researchThreadFor(target.session.id);
               if (!thread) return { ok: false, text: "Could not prepare research thread context." };
               const cfgOverrides = typeof params["config"] === "object" && params["config"] !== null ? (params["config"] as Partial<ResearchConfig>) : null;
@@ -4018,13 +4611,15 @@ export class AncillaServer {
               });
               this.store.updateSession(target.session.id, { activityAt: nowIso() });
               this.researchJobs.start(record, thread);
+              this.setFocusedUiContext({ sessionId: target.session.id, project: target.project.cwd || null });
               this.emitAppControl({ kind: "open_thread", sessionId: target.session.id, projectCwd: target.project.cwd || null });
               return { ok: true, text: `Started Deep Research run ${record.id.slice(0, 8)} in "${target.projectName}": "${question.slice(0, 100)}".` };
             }
 
             case "research_status": {
-              const found = findSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
-              const runs = found ? this.store.listResearchRuns(found.session.id) : [];
+              const resolved = resolveSession(pStr("thread", 200) || pStr("sessionId", 120), pStr("project", 200));
+              if (!resolved.ok && resolved.kind === "ambiguous") return { ok: false, text: resolved.text };
+              const runs = resolved.ok ? this.store.listResearchRuns(resolved.session.id) : [];
               if (runs.length === 0) return { ok: true, text: "No Deep Research runs found for that thread." };
               return {
                 ok: true,
@@ -4114,21 +4709,69 @@ export class AncillaServer {
 
               const ref = pStr("id", 120) || pStr("taskId", 120) || pStr("query", 120);
               const all = asst.tasks.list("all", 60);
-              const task = ref
-                ? all.find(
-                    (t) =>
-                      t.id === ref ||
-                      t.id.startsWith(ref) ||
-                      t.title.toLowerCase().includes(ref.toLowerCase()),
-                  ) ??
-                  resolveProjectFuzzy(
-                    all.map((t) => ({ ...t, name: t.title })),
-                    ref,
-                  )
-                : (action === "extend_task" || action === "extend_task_budget" || action === "resume_task" || action === "unblock_task"
-                    ? all.find((t) => t.status === "blocked" || t.status === "paused" || t.status === "waiting")
-                    : undefined) ?? all[0];
-              if (!task) return { ok: false, text: ref ? `No task matched "${ref}".` : "No background tasks found." };
+              const isMutatingTaskAction = action !== "task_status";
+              if (!ref) {
+                if (all.length === 0) return { ok: false, text: "No background tasks found." };
+                if (isMutatingTaskAction) {
+                  const list = all.slice(0, 6).map((t) => `- ${t.id.slice(0, 8)} [${t.status}] "${t.title}"`).join("\n");
+                  return {
+                    ok: false,
+                    text: `Specify which background task to ${action.replace(/_/g, " ")} by id or title (refusing to guess an unrelated task):\n${list}`,
+                  };
+                }
+                if (all.length > 1) {
+                  const activeOnly = all.filter((t) => t.status === "running" || t.status === "blocked" || t.status === "paused" || t.status === "waiting");
+                  if (activeOnly.length !== 1) {
+                    const list = all.slice(0, 6).map((t) => `- ${t.id.slice(0, 8)} [${t.status}] "${t.title}"`).join("\n");
+                    return { ok: false, text: `More than one background task exists. Specify which task:\n${list}` };
+                  }
+                }
+              }
+              let task: (typeof all)[number] | null = null;
+              if (ref) {
+                const refLow = ref.toLowerCase();
+                const exactOrPrefix = all.filter((t) => t.id === ref || t.id.startsWith(ref));
+                if (exactOrPrefix.length === 1) {
+                  task = exactOrPrefix[0] ?? null;
+                } else {
+                  const subMatches = all.filter((t) => t.title.toLowerCase().includes(refLow));
+                  if (subMatches.length === 1) {
+                    task = subMatches[0] ?? null;
+                  } else if (subMatches.length > 1) {
+                    const list = subMatches.slice(0, 5).map((t) => `- ${t.id.slice(0, 8)} [${t.status}] "${t.title}"`).join("\n");
+                    return { ok: false, text: `More than one background task matches "${ref}". Specify by id or full title:\n${list}` };
+                  } else {
+                    task = resolveProjectFuzzy(
+                      all.map((t) => ({ ...t, name: t.title })),
+                      ref,
+                    );
+                  }
+                }
+              } else {
+                const activeOnly = all.filter((t) => t.status === "running" || t.status === "blocked" || t.status === "paused" || t.status === "waiting");
+                task = (activeOnly.length === 1 ? activeOnly[0] : all[0]) ?? null;
+              }
+              if (!task) {
+                if (ref) {
+                  const threadCheck = resolveThreadReference(this.buildHarnessThreads(effectiveFocusedId), ref, {
+                    focusedThreadId: effectiveFocusedId,
+                  });
+                  if (threadCheck.kind === "resolved") {
+                    return {
+                      ok: false,
+                      text: `No background task matched "${ref}". Note: "${threadCheck.thread.title}" (${threadCheck.thread.id.slice(0, 8)}, ${threadCheck.thread.project}, ${threadCheck.thread.state}) is a chat thread, not a background task — use read_thread to inspect it.`,
+                    };
+                  }
+                  if (threadCheck.kind === "ambiguous" && threadCheck.candidates.length > 0) {
+                    const names = threadCheck.candidates.slice(0, 3).map((c) => `${c.id.slice(0, 8)} "${c.title.slice(0, 45)}" (${c.project}, ${c.state})`).join("; ");
+                    return {
+                      ok: false,
+                      text: `No background task matched "${ref}". Note: "${ref}" matches chat threads (${names}), not a background task — use list_threads or read_thread to inspect them.`,
+                    };
+                  }
+                }
+                return { ok: false, text: ref ? `No task matched "${ref}".` : "No background tasks found." };
+              }
 
               if (action === "task_status") {
                 const steps = asst.tasks.steps(task.id);
@@ -5167,6 +5810,13 @@ export class AncillaServer {
     this.ownerLock.markClosing();
     this.shutdownSignal.abort();
     if (options.freePortFirst) {
+      // Interrupt in-process API agent turns BEFORE tearing down loopback listener sockets
+      // so turns calling /api/mesh/v1/* settle cleanly as 'cancelled' rather than racing socket drops.
+      await Promise.all(
+        [...this.hosts.values()]
+          .filter((managed) => managed.handle instanceof ApiAgentHost)
+          .map((managed) => (managed.handle as ApiAgentHost).interruptActiveTurns("Server shutting down.")),
+      );
       await this.closeListener();
     }
     this.wakeStartWaiters();
@@ -5206,7 +5856,6 @@ export class AncillaServer {
       this.titleWorker ? settledWithin(this.titleWorker, this.hostWaits.startsMs) : undefined,
       stopPendingCaptures(this.pendingCaptures, { graceMs: this.hostWaits.shellsMs }),
       this.launchManager ? this.launchManager.stopAll({ graceMs: this.hostWaits.shellsMs }) : undefined,
-      this.localRuntime ? this.localRuntime.close().catch(() => undefined) : undefined,
     ]);
     this.launchManager = null;
     this.terminalSessions.closeAll();
@@ -5240,6 +5889,9 @@ export class AncillaServer {
     await this.voiceService?.close().catch(() => undefined);
     this.voiceService = null;
     this.voiceSockets = null;
+    // Stop managed local inference servers only after hosts, listener, and voice calls have finished closing,
+    // so active turns are cleanly interrupted instead of receiving mid-stream "server is shutting down" errors.
+    await this.localRuntime?.close().catch(() => undefined);
     this.assistant?.close();
     this.assistant = null;
     this.store?.close();
@@ -6896,6 +7548,7 @@ export class AncillaServer {
         this.effortApplied.delete(targetSessionId);
         this.approvalModeApplied.delete(targetSessionId);
         this.notifyStats.delete(targetSessionId);
+        this.orchestratorJobs?.clearSessionPolicy(targetSessionId);
         this.store.deleteSession(targetSessionId);
         this.notifySessionsChange();
         this.json(res, 200, { ok: true as const });
@@ -8588,6 +9241,7 @@ export class AncillaServer {
         pendingApprovals: new Set(),
         pendingApprovalDetails: new Map(),
         pendingInputs: new Set(),
+        pendingInputDetails: new Map(),
         lastTerminal: null,
         lastError: null,
         goal: null,
@@ -8597,6 +9251,10 @@ export class AncillaServer {
         viewHealth: null,
         readOnlyReason: null,
         provisional: new Set(),
+        liveItems: new Map(),
+        completedToolCalls: 0,
+        failedToolCalls: 0,
+        lastEventAt: 0,
       };
       this.live.set(sessionIdentifier, liveSessionState);
     }
@@ -11893,6 +12551,14 @@ export class AncillaServer {
           workspaceAccess: body["workspaceAccess"] as OrchestratorConfig["workspaceAccess"],
           maxWaves: typeof body["maxWaves"] === "number" ? body["maxWaves"] : undefined,
           maxParallel: typeof body["maxParallel"] === "number" ? body["maxParallel"] : undefined,
+          executionRegime: body["executionRegime"] as OrchestratorConfig["executionRegime"],
+          recoveryPolicy: body["recoveryPolicy"] as OrchestratorConfig["recoveryPolicy"],
+          hedgePolicy: body["hedgePolicy"] as OrchestratorConfig["hedgePolicy"],
+          restartBlastRadiusThreshold:
+            typeof body["restartBlastRadiusThreshold"] === "number" ? body["restartBlastRadiusThreshold"] : undefined,
+          correlationAware: typeof body["correlationAware"] === "boolean" ? body["correlationAware"] : undefined,
+          dependencyAudit: typeof body["dependencyAudit"] === "boolean" ? body["dependencyAudit"] : undefined,
+          epochFencing: typeof body["epochFencing"] === "boolean" ? body["epochFencing"] : undefined,
         },
         hasWorkspace,
       );
@@ -11977,9 +12643,80 @@ export class AncillaServer {
           maxParallel: typeof rawConfig["maxParallel"] === "number" ? rawConfig["maxParallel"] : undefined,
           executorTimeoutMs: typeof rawConfig["executorTimeoutMs"] === "number" ? rawConfig["executorTimeoutMs"] : undefined,
           orchestratorTimeoutMs: typeof rawConfig["orchestratorTimeoutMs"] === "number" ? rawConfig["orchestratorTimeoutMs"] : undefined,
+          executionRegime: rawConfig["executionRegime"] as OrchestratorConfig["executionRegime"],
+          recoveryPolicy: rawConfig["recoveryPolicy"] as OrchestratorConfig["recoveryPolicy"],
+          hedgePolicy: rawConfig["hedgePolicy"] as OrchestratorConfig["hedgePolicy"],
+          restartBlastRadiusThreshold:
+            typeof rawConfig["restartBlastRadiusThreshold"] === "number" ? rawConfig["restartBlastRadiusThreshold"] : undefined,
+          correlationAware: typeof rawConfig["correlationAware"] === "boolean" ? rawConfig["correlationAware"] : undefined,
+          dependencyAudit: typeof rawConfig["dependencyAudit"] === "boolean" ? rawConfig["dependencyAudit"] : undefined,
+          epochFencing: typeof rawConfig["epochFencing"] === "boolean" ? rawConfig["epochFencing"] : undefined,
         },
         thread.hasWorkspace,
       );
+
+      if (Array.isArray(body["initialPremises"])) {
+        const ts = nowIso();
+        const sanitizedPremises: OrchestratorPremise[] = [];
+        for (const rawItem of body["initialPremises"].slice(0, 64)) {
+          const rec = asRecord(rawItem);
+          if (!rec) continue;
+          const id = str(rec["id"])?.trim();
+          const kind = str(rec["kind"])?.trim().toLowerCase();
+          if (
+            !id ||
+            (kind !== "evidence" && kind !== "assumption" && kind !== "requirement" && kind !== "permission")
+          ) {
+            continue;
+          }
+          const rawStatus = str(rec["status"])?.trim().toLowerCase();
+          const status: OrchestratorPremise["status"] =
+            rawStatus === "invalidated" || rawStatus === "superseded" || rawStatus === "revoked" ? rawStatus : "valid";
+          const version =
+            typeof rec["version"] === "number" && Number.isFinite(rec["version"]) && rec["version"] >= 1
+              ? Math.trunc(rec["version"])
+              : 1;
+          const epoch =
+            typeof rec["epoch"] === "number" && Number.isFinite(rec["epoch"]) && rec["epoch"] >= 1
+              ? Math.trunc(rec["epoch"])
+              : 1;
+          const label = str(rec["label"])?.trim() || id;
+          const digest = str(rec["digest"])?.trim() || `${id}-v${version}`;
+          const correlationGroup = str(rec["correlationGroup"])?.trim() || `${kind}:${id}`;
+          const updatedAt = str(rec["updatedAt"])?.trim() || ts;
+          sanitizedPremises.push({
+            id,
+            kind,
+            label,
+            version,
+            epoch,
+            status,
+            digest,
+            correlationGroup,
+            ...(typeof rec["volatile"] === "boolean" ? { volatile: rec["volatile"] } : {}),
+            ...(typeof rec["failurePrior"] === "number" && Number.isFinite(rec["failurePrior"])
+              ? { failurePrior: Math.max(0, Math.min(1, rec["failurePrior"])) }
+              : {}),
+            ...(typeof rec["substitutablePremiseId"] === "string" && rec["substitutablePremiseId"].trim()
+              ? { substitutablePremiseId: rec["substitutablePremiseId"].trim() }
+              : rec["substitutablePremiseId"] === null
+                ? { substitutablePremiseId: null }
+                : {}),
+            ...(typeof rec["estimatedBlastCostTokens"] === "number" &&
+            Number.isFinite(rec["estimatedBlastCostTokens"]) &&
+            rec["estimatedBlastCostTokens"] > 0
+              ? { estimatedBlastCostTokens: Math.trunc(rec["estimatedBlastCostTokens"]) }
+              : {}),
+            updatedAt,
+          });
+        }
+        if (sanitizedPremises.length > 0) {
+          thread.initialPremises = sanitizedPremises;
+        }
+      }
+      if (asRecord(body["taskProfile"])) {
+        thread.taskProfile = body["taskProfile"] as OrchestratorTaskProfile;
+      }
 
       const blueprint = compileTeamBlueprint({
         orchestrator: config.orchestrator,
@@ -12034,7 +12771,7 @@ export class AncillaServer {
       return true;
     }
 
-    const runMatch = path.match(/^\/api\/orchestrator\/runs\/([^/]+)(?:\/(stop))?$/);
+    const runMatch = path.match(/^\/api\/orchestrator\/runs\/([^/]+)(?:\/(stop|events))?$/);
     if (!runMatch) return false;
 
     const runId = this.segment(runMatch[1] as string);
@@ -12046,6 +12783,50 @@ export class AncillaServer {
 
     if (method === "GET" && !action) {
       this.json(res, 200, { run: this.orchestratorJobs.view(record) });
+      return true;
+    }
+
+    if (method === "POST" && action === "events") {
+      const body = await this.readBody(req);
+      const rawKind = str(body["kind"])?.trim().toLowerCase();
+      if (rawKind !== "evidence" && rawKind !== "assumption" && rawKind !== "requirement" && rawKind !== "permission") {
+        throw new HttpError(400, 'kind must be one of "evidence", "assumption", "requirement", or "permission".');
+      }
+      const rawAct = str(body["action"])?.trim().toLowerCase();
+      if (rawAct !== "update" && rawAct !== "invalidate" && rawAct !== "revoke" && rawAct !== "add") {
+        throw new HttpError(400, 'action must be one of "update", "invalidate", "revoke", or "add".');
+      }
+      const premiseId = str(body["premiseId"])?.trim();
+      const summary = str(body["summary"])?.trim();
+      if (!premiseId) throw new HttpError(400, "premiseId is required.");
+      if (!summary) throw new HttpError(400, "summary is required.");
+
+      const rawAccess = str(body["newWorkspaceAccess"])?.trim();
+      const newWorkspaceAccess: OrchestratorWorkspaceAccess | undefined =
+        rawAccess === "read-only" || rawAccess === "workspace-write" || rawAccess === "full" ? rawAccess : undefined;
+      const rawScope = str(body["correlationScope"])?.trim();
+      const correlationScope: OrchestratorChangeEvent["correlationScope"] | undefined =
+        rawScope === "group" || rawScope === "premise-only" ? rawScope : undefined;
+      const affectedFiles = Array.isArray(body["affectedFiles"])
+        ? body["affectedFiles"].filter((f): f is string => typeof f === "string" && f.trim().length > 0).map((f) => f.trim())
+        : undefined;
+
+      const injected = this.orchestratorJobs.injectChange(runId, {
+        eventId: str(body["eventId"])?.trim(),
+        kind: rawKind,
+        premiseId,
+        action: rawAct,
+        summary,
+        ...(str(body["newDigest"])?.trim() ? { newDigest: str(body["newDigest"])!.trim() } : {}),
+        ...(str(body["correlationGroup"])?.trim() ? { correlationGroup: str(body["correlationGroup"])!.trim() } : {}),
+        ...(correlationScope ? { correlationScope } : {}),
+        ...(newWorkspaceAccess ? { newWorkspaceAccess } : {}),
+        ...(affectedFiles && affectedFiles.length > 0 ? { affectedFiles } : {}),
+      });
+      if (!injected) {
+        throw new HttpError(409, "Orchestration run is not currently active.");
+      }
+      this.json(res, 200, { accepted: injected.accepted, event: injected.event, run: injected.view });
       return true;
     }
 
@@ -12901,6 +13682,9 @@ export class AncillaServer {
     isRetiredHost = false,
   ): void {
     const liveSession = this.liveFor(sessionIdentifier);
+    if (!isRetiredHost) {
+      liveSession.lastEventAt = Date.now();
+    }
 
     if (eventName === "turn/started") {
       const prospectiveTurnId = str(payload["turnId"]);
@@ -12965,6 +13749,8 @@ export class AncillaServer {
         liveSession.turnHost = hostIdentifier;
         liveSession.lastError = null;
         liveSession.lastTerminal = null;
+        liveSession.completedToolCalls = 0;
+        liveSession.failedToolCalls = 0;
         hasStateChanged = true;
 
         const currentTurnIdentifier = str(payload["turnId"]);
@@ -13050,6 +13836,7 @@ export class AncillaServer {
           !this.isResearchSession(sessionIdentifier)
         ) {
           liveSession.pendingInputs.add(requestedInputId);
+          liveSession.pendingInputDetails.set(requestedInputId, { ...payload });
           hasStateChanged = true;
           this.wake(sessionIdentifier);
         }
@@ -13058,6 +13845,9 @@ export class AncillaServer {
 
       case "userInput/settled": {
         const settledInputId = str(payload["userInputId"]);
+        if (settledInputId) {
+          liveSession.pendingInputDetails.delete(settledInputId);
+        }
         hasStateChanged = settledInputId ? liveSession.pendingInputs.delete(settledInputId) : false;
         break;
       }
@@ -13078,6 +13868,7 @@ export class AncillaServer {
         liveSession.pendingApprovals.clear();
         liveSession.pendingApprovalDetails.clear();
         liveSession.pendingInputs.clear();
+        liveSession.pendingInputDetails.clear();
         this.sessionHosts.delete(sessionIdentifier);
         this.effortApplied.delete(sessionIdentifier);
         this.approvalModeApplied.delete(sessionIdentifier);
@@ -13126,8 +13917,26 @@ export class AncillaServer {
         break;
       }
 
+      case "item/started":
+      case "item/updated": {
+        if (!isRetiredHost && itemRecord) {
+          this.recordLiveItem(liveSession, itemRecord, false);
+        }
+        break;
+      }
+
+      case "item/delta": {
+        if (!isRetiredHost) {
+          this.applyLiveItemDelta(liveSession, payload);
+        }
+        break;
+      }
+
       case "item/completed": {
         const completedItem = asRecord(payload["item"]);
+        if (!isRetiredHost && completedItem) {
+          this.recordLiveItem(liveSession, completedItem, true);
+        }
         if (
           completedItem &&
           completedItem["kind"] === "userMessage" &&

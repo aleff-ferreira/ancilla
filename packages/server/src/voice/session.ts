@@ -631,6 +631,13 @@ export class VoiceSession {
       case "ping":
         this.send({ type: "pong", t: message.t });
         break;
+      case "context":
+        this.deps.host.setUiContext?.({
+          sessionId: message.sessionId,
+          ...(message.project !== undefined ? { project: message.project } : {}),
+          ...(message.route !== undefined ? { route: message.route } : {}),
+        });
+        break;
       case "end":
         void this.close("the client ended the call");
         break;
@@ -1762,6 +1769,7 @@ export class VoiceSession {
       const prompt = standalone ? { ...standalonePrefix(host.persona()), context: "" } : buildSystemPrompt(host.persona(), new Date(scheduler.now()), this.replyLang(), {
         compact: talker,
         liveControls: availableTools.some(t => t.name === "control_app"),
+        hasHarness: availableTools.some(t => t.name === "read_thread"),
         codeSwitched: hasCodeSwitch(text),
         liveState: host.liveState?.() ?? null,
       });

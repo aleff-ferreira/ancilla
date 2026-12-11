@@ -10,6 +10,8 @@ import { emptyLine, initialCall, phaseLabel, reduceServer, withTyped, type CallV
 import { CAPTURE_FRAME_SAMPLES, CAPTURE_PROCESSOR, CAPTURE_WORKLET_SOURCE } from "../src/model/voice/capture.js";
 import { PlaybackLedger, WebPlayer, type Player } from "../src/model/voice/player.js";
 import { AUDIO_IN, AUDIO_OUT, decodeAudioOut, encodeMicFrame, parseServerMessage, type ServerMessage } from "../src/model/voice/protocol.js";
+import { activeVoiceProject, activeVoiceRoute, activeVoiceSessionId, resolveVoiceProjectForState } from "../src/components/voice/call.js";
+import type { AppState } from "../src/model/store.js";
 import { micName } from "../src/model/voice/browser.js";
 import { CallSession, type CallIO, type CallOptions, type MicHandle, type MicState, type SocketLike } from "../src/model/voice/session.js";
 
@@ -304,7 +306,7 @@ function reporting(options: { muted?: boolean; label?: string } = {}) {
   };
 }
 
-function rig(options: { micFails?: Error; url?: string | null; mic?: Partial<MicHandle> } & Pick<CallOptions, "openTab" | "operateControl"> = {}) {
+function rig(options: { micFails?: Error; url?: string | null; mic?: Partial<MicHandle> } & Partial<Pick<CallOptions, "openTab" | "operateControl" | "activeSessionId" | "project">> = {}) {
   const socket = new FakeSocket();
   const player = new FakePlayer();
   let feed: ((pcm: Int16Array, rms: number) => void) | null = null;
@@ -726,5 +728,125 @@ describe("controls from a live assistant call", () => {
     assert.deepEqual(r.socket.texts().filter(m => m.type === "app_control_result").map(m => [m.id, m.ok]), [[1,true],[2,true],[3,true],[4,true],[5,false]]);
     assert.deepEqual(r.socket.texts().find(m => m.type === "mode"), {type:"mode", mode:"push-to-talk"});
     r.session.end();
+  });
+
+  it("sends activeSessionId in hello, streams deduplicated context updates on thread switches, and preserves latest focus on reconnect", async () => {
+    const sockets: FakeSocket[] = [];
+    const player = new FakePlayer();
+    const mic: MicHandle & { stopped: boolean } = { echoCancelled: true, stopped: false, stop() { this.stopped = true; } };
+    const io: CallIO = {
+      socketUrl: () => "ws://127.0.0.1:1/api/voice/ws",
+      openSocket: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      startMic: async () => mic,
+      createPlayer: () => player,
+      dispose: () => undefined,
+    };
+    const session = new CallSession(io, { mode: "hands-free", lang: null, project: "/work/C", activeSessionId: "sess-router-1" });
+    await session.start();
+    const firstSocket = sockets[0]!;
+    firstSocket.open();
+    const hello = firstSocket.texts()[0];
+    assert.equal(hello?.type, "hello");
+    assert.equal(hello?.activeSessionId, "sess-router-1");
+    assert.equal(hello?.project, "/work/C");
+    firstSocket.say(READY);
+
+    // Switching to another thread sends a single context update; duplicate ticks are suppressed.
+    session.updateContext({ sessionId: "sess-beta-2", project: "/work/Beta", route: "thread" });
+    session.updateContext({ sessionId: "sess-beta-2", project: "/work/Beta", route: "thread" });
+    session.updateContext({ sessionId: "sess-gen-3", project: null, route: "thread" });
+
+    const ctxMsgs = firstSocket.texts().filter((m) => m.type === "context");
+    assert.deepEqual(ctxMsgs, [
+      { type: "context", sessionId: "sess-beta-2", project: "/work/Beta", route: "thread" },
+      { type: "context", sessionId: "sess-gen-3", project: null, route: "thread" },
+    ]);
+
+    // Drop the socket -> CallSession reconnects and sends the LATEST activeSessionId & project (null for General) in the new hello!
+    firstSocket.readyState = 3;
+    firstSocket.onclose?.({ code: 1006, reason: "" });
+    await tick(750);
+    assert.equal(sockets.length, 2, "expected CallSession to open a reconnect socket");
+    const secondSocket = sockets[1]!;
+    secondSocket.open();
+    const reconnHello = secondSocket.texts()[0];
+    assert.equal(reconnHello?.type, "hello");
+    assert.equal(reconnHello?.activeSessionId, "sess-gen-3");
+    assert.equal(reconnHello?.project, null);
+    secondSocket.say(READY);
+
+    // Re-calling updateContext with the EXACT same focus as before the drop MUST re-sync on the new socket
+    // (lastContextKey was reset cleanly across reconnect), and subsequent identical ticks remain deduplicated!
+    session.updateContext({ sessionId: "sess-gen-3", project: null, route: "thread" });
+    session.updateContext({ sessionId: "sess-gen-3", project: null, route: "thread" });
+    const reconnCtxMsgs = secondSocket.texts().filter((m) => m.type === "context");
+    assert.deepEqual(reconnCtxMsgs, [
+      { type: "context", sessionId: "sess-gen-3", project: null, route: "thread" },
+    ]);
+
+    // Drop again, update focus WHILE disconnected, reconnect -> hello carries the new focus AND updateContext syncs cleanly!
+    secondSocket.readyState = 3;
+    secondSocket.onclose?.({ code: 1006, reason: "" });
+    session.updateContext({ sessionId: "sess-offline-4", project: "/work/Offline" });
+    await tick(750);
+    assert.equal(sockets.length, 3);
+    const thirdSocket = sockets[2]!;
+    thirdSocket.open();
+    assert.equal(thirdSocket.texts()[0]?.activeSessionId, "sess-offline-4");
+    assert.equal(thirdSocket.texts()[0]?.project, "/work/Offline");
+    thirdSocket.say(READY);
+    session.updateContext({ sessionId: "sess-offline-4", project: "/work/Offline" });
+    session.updateContext({ sessionId: "sess-offline-4", project: "/work/Offline" });
+    assert.deepEqual(
+      thirdSocket.texts().filter((m) => m.type === "context"),
+      [{ type: "context", sessionId: "sess-offline-4", project: "/work/Offline" }],
+    );
+    session.end();
+
+    // Omitting activeSessionId preserves legacy hello shape without the key.
+    const legacy = rig({});
+    await legacy.session.start();
+    legacy.socket.open();
+    assert.equal("activeSessionId" in (legacy.socket.texts()[0] ?? {}), false);
+    legacy.session.end();
+  });
+
+  it("extracts active voice session, route, and project accurately across thread (including General), draft, and home views", () => {
+    const threadState = {
+      route: { kind: "thread", sessionId: "s-1" },
+      sessions: { "s-1": { cwd: "/work/C" } },
+    } as unknown as AppState;
+    assert.equal(activeVoiceSessionId(threadState), "s-1");
+    assert.equal(activeVoiceProject(threadState), "/work/C");
+    assert.equal(activeVoiceRoute(threadState), "thread");
+
+    const generalThreadState = {
+      route: { kind: "thread", sessionId: "s-gen" },
+      sessions: { "s-gen": { cwd: "" } },
+    } as unknown as AppState;
+    assert.equal(activeVoiceSessionId(generalThreadState), "s-gen");
+    assert.equal(activeVoiceProject(generalThreadState), null);
+    assert.equal(activeVoiceRoute(generalThreadState), "thread");
+    assert.equal(
+      resolveVoiceProjectForState(generalThreadState, "/work/DefaultProj"),
+      null,
+      "General thread must stay project=null instead of inheriting defaultProject",
+    );
+
+    const draftState = { route: { kind: "new", cwd: "/work/Draft" }, sessions: {} } as unknown as AppState;
+    assert.equal(activeVoiceSessionId(draftState), null);
+    assert.equal(activeVoiceProject(draftState), "/work/Draft");
+    assert.equal(activeVoiceRoute(draftState), "new");
+    assert.equal(resolveVoiceProjectForState(draftState, "/work/DefaultProj"), "/work/Draft");
+
+    const homeState = { route: { kind: "home" }, sessions: {} } as unknown as AppState;
+    assert.equal(activeVoiceSessionId(homeState), null);
+    assert.equal(activeVoiceProject(homeState), null);
+    assert.equal(activeVoiceRoute(homeState), "home");
+    assert.equal(resolveVoiceProjectForState(homeState, "/work/DefaultProj"), "/work/DefaultProj");
   });
 });

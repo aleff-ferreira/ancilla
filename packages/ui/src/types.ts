@@ -1674,9 +1674,13 @@ export type OrchestratorExecutorMode = "workspace-write" | "read-only" | "pure-i
 export type OrchestratorStrategy =
   | "adaptive"
   | "emergent-convergence"
+  | "repair-aware"
   | "parallel-consensus"
   | "pipeline-verify"
   | "fast-delegate";
+export type OrchestratorExecutionRegime = "auto" | "direct-single" | "peer-handoff" | "coordinated-team";
+export type OrchestratorRecoveryPolicy = "off" | "restart" | "local-repair" | "adaptive";
+export type OrchestratorHedgePolicy = "off" | "static-anticipatory" | "proactive-canary" | "adaptive-voi";
 export type OrchestratorVerificationPolicy = "auto" | "strict" | "off";
 export type OrchestratorWorkspaceAccess = "read-only" | "workspace-write" | "full";
 export type OrchestratorLocality = "local" | "cloud" | "tailnet";
@@ -1773,6 +1777,10 @@ export interface OrchestratorConfigView {
   maxParallel: number;
   executorTimeoutMs: number;
   orchestratorTimeoutMs: number;
+  executionRegime?: OrchestratorExecutionRegime;
+  recoveryPolicy?: OrchestratorRecoveryPolicy;
+  hedgePolicy?: OrchestratorHedgePolicy;
+  restartBlastRadiusThreshold?: number;
 }
 
 export interface OrchestratorCompiledLeadView {
@@ -1868,12 +1876,81 @@ export type OrchestratorRunStatus =
 export type OrchestratorRunPhase =
   | "initializing"
   | "planning"
+  | "probing"
   | "executing"
   | "verifying"
   | "refining"
+  | "repairing"
   | "debating"
   | "synthesizing"
   | "done";
+
+export interface OrchestratorChangeEventInput {
+  eventId?: string;
+  kind: "evidence" | "assumption" | "requirement" | "permission";
+  premiseId: string;
+  action: "update" | "invalidate" | "revoke" | "add";
+  summary: string;
+  newDigest?: string;
+  correlationGroup?: string;
+  correlationScope?: "premise-only" | "group";
+  newWorkspaceAccess?: OrchestratorWorkspaceAccess;
+  affectedFiles?: string[];
+}
+
+export interface OrchestratorResilienceView {
+  stateEpoch: number;
+  activeRegime: "direct-single" | "peer-handoff" | "coordinated-team";
+  regimeRationale: string;
+  effectiveWorkspaceAccess: OrchestratorWorkspaceAccess;
+  premises: Array<{
+    id: string;
+    kind: "evidence" | "assumption" | "requirement" | "permission";
+    label: string;
+    version: number;
+    epoch: number;
+    status: "valid" | "invalidated" | "superseded" | "revoked";
+    correlationGroup: string;
+  }>;
+  changeEvents: Array<{
+    eventId: string;
+    kind: "evidence" | "assumption" | "requirement" | "permission";
+    premiseId: string;
+    action: "update" | "invalidate" | "revoke" | "add";
+    summary: string;
+    timestamp: string;
+  }>;
+  recoveryDecisions: Array<{
+    epoch: number;
+    action: string;
+    blastRadius: number;
+    affectedArtifactIds: string[];
+    preservedArtifactIds: string[];
+    rationale: string;
+    timestamp: string;
+  }>;
+  costBreakdown: {
+    primaryTokens: number;
+    preparationTokens: number;
+    canaryTokens: number;
+    repairTokens: number;
+    verificationTokens: number;
+    coordinationTokens: number;
+    restartTokens: number;
+    wastedStaleTokens: number;
+    totalTokens: number;
+    abortedStaleCalls: number;
+    duplicateCallsBlocked: number;
+    staleCommitsBlocked: number;
+    lateCommitsAdmitted: number;
+    survivedViaAltCount: number;
+    earlyCutoffCount: number;
+    implicitDepsCaught: number;
+  };
+  validUnderLatestState: boolean;
+  staleIssues: string[];
+  hedgeDriftSuspended: boolean;
+}
 
 export interface OrchestratorMissionItemView {
   id: string;
@@ -1906,6 +1983,7 @@ export interface OrchestratorConvergenceView {
     | "verify-needed"
     | "refine-contradictions"
     | "debate-divergence"
+    | "repair-invalidated"
     | "ready-to-synthesize";
   rationale: string;
 }
@@ -1955,6 +2033,8 @@ export interface OrchestratorArtifactView {
   verifiedArtifactId: string | null;
   perspective?: string | null;
   salvagedPartial?: boolean;
+  epoch?: number;
+  validityState?: string;
   createdAt: string;
 }
 
@@ -1975,6 +2055,10 @@ export interface OrchestratorDispatchView {
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
+  abortedStale?: boolean;
+  duplicateRejected?: boolean;
+  staleRejected?: boolean;
+  lateAdmitted?: boolean;
   retried?: boolean;
   status: OrchestratorDispatchStatus;
   activity: string | null;
@@ -1990,7 +2074,7 @@ export interface OrchestratorDispatchView {
 
 export interface OrchestratorWaveView {
   wave: number;
-  kind: "dispatch" | "verify" | "refine" | "debate";
+  kind: "dispatch" | "verify" | "refine" | "debate" | "hedge" | "canary" | "repair" | "restart";
   goal: string;
   orchestratorThought: string;
   startedAt: string;
@@ -2012,6 +2096,7 @@ export interface OrchestratorRunView {
   blackboard: OrchestratorArtifactView[];
   synergiesTriggered: string[];
   convergence?: OrchestratorConvergenceView | null;
+  resilience?: OrchestratorResilienceView | null;
   missionChecklist?: OrchestratorMissionItemView[];
   hypotheses?: OrchestratorHypothesisView[];
   synthesis: string | null;

@@ -7,7 +7,7 @@ import type {
   ProviderAccountView, ProviderCapabilities, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
   ResearchRunView, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
   UserInputRequest, ViewEvent, WorkflowAction,
-  OrchestratorAgentSelection, OrchestratorCatalogEntry, OrchestratorPreset, OrchestratorRunView,
+  OrchestratorAgentSelection, OrchestratorCatalogEntry, OrchestratorChangeEventInput, OrchestratorPreset, OrchestratorRunView,
 } from "../types.js";
 import {
   orchestratorLive,
@@ -6080,7 +6080,19 @@ this.addShellRun(sessionId, shellResult);
   }
 
   updateOrchestratorOptions(
-    patch: Partial<Pick<OrchestratorDraftState, "strategy" | "verificationPolicy" | "workspaceAccess" | "maxWaves" | "maxParallel">>,
+    patch: Partial<
+      Pick<
+        OrchestratorDraftState,
+        | "strategy"
+        | "verificationPolicy"
+        | "workspaceAccess"
+        | "maxWaves"
+        | "maxParallel"
+        | "executionRegime"
+        | "recoveryPolicy"
+        | "hedgePolicy"
+      >
+    >,
   ): void {
     const cur = this.state.orchestratorDraft;
     this.commitOrchestratorDraft({ ...cur, ...patch });
@@ -6096,6 +6108,14 @@ this.addShellRun(sessionId, shellResult);
     const seq = ++this.orchestratorBlueprintSeq;
     this.update((s) => ({ ...s, orchestratorBlueprintLoading: true }));
     try {
+      const repairAwareOverrides =
+        draft.strategy === "repair-aware"
+          ? {
+              executionRegime: draft.executionRegime ?? ("auto" as const),
+              recoveryPolicy: draft.recoveryPolicy ?? ("adaptive" as const),
+              hedgePolicy: draft.hedgePolicy ?? ("adaptive-voi" as const),
+            }
+          : {};
       const res = await this.client.compileOrchestratorBlueprint({
         orchestrator: draft.orchestrator,
         executors: draft.executors,
@@ -6104,6 +6124,7 @@ this.addShellRun(sessionId, shellResult);
         workspaceAccess: draft.workspaceAccess,
         maxWaves: draft.maxWaves,
         maxParallel: draft.maxParallel,
+        ...repairAwareOverrides,
         hasWorkspace: this.currentHasWorkspace(),
       });
       if (seq === this.orchestratorBlueprintSeq) {
@@ -6169,6 +6190,14 @@ this.addShellRun(sessionId, shellResult);
     const commandId = mintCommandId(this.platform.now());
     this.setBusy(key, true);
     try {
+      const repairAwareOverrides =
+        draft.strategy === "repair-aware"
+          ? {
+              executionRegime: draft.executionRegime ?? ("auto" as const),
+              recoveryPolicy: draft.recoveryPolicy ?? ("adaptive" as const),
+              hedgePolicy: draft.hedgePolicy ?? ("adaptive-voi" as const),
+            }
+          : {};
       const run = await this.client.startOrchestratorRun(
         sessionId,
         trimmed,
@@ -6180,6 +6209,7 @@ this.addShellRun(sessionId, shellResult);
           workspaceAccess: draft.workspaceAccess,
           maxWaves: draft.maxWaves,
           maxParallel: draft.maxParallel,
+          ...repairAwareOverrides,
         },
         commandId,
       );
@@ -6210,6 +6240,25 @@ this.addShellRun(sessionId, shellResult);
         return { ...s, orchestratorStopping: next };
       });
       this.toast("error", "Could not stop orchestration run", errorMessage(error));
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  async injectOrchestratorChange(runId: string, change: OrchestratorChangeEventInput): Promise<boolean> {
+    if (!this.client.injectOrchestratorChange) return false;
+    const key = `orchestrator-change:${runId}`;
+    if (this.state.busy[key]) return false;
+    this.setBusy(key, true);
+    try {
+      const res = await this.client.injectOrchestratorChange(runId, change);
+      if (res.run) {
+        this.applyOrchestratorRuns(res.run.sessionId, [res.run]);
+      }
+      return res.accepted;
+    } catch (error) {
+      this.toast("error", "Could not update live orchestration state", errorMessage(error));
       return false;
     } finally {
       this.setBusy(key, false);

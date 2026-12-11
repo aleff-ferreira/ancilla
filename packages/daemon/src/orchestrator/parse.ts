@@ -1,3 +1,4 @@
+import { computeSemanticDigest, extractFileReferencesFromText } from "./resilience.js";
 import type {
   CompiledExecutorSpec,
   ExecutorMode,
@@ -25,7 +26,10 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
     "hypotheses",
   ],
   properties: {
-    action: { type: "string", enum: ["dispatch", "verify", "refine", "debate", "synthesize"] },
+    action: {
+      type: "string",
+      enum: ["dispatch", "verify", "refine", "debate", "repair", "hedge", "restart", "synthesize"],
+    },
     waveGoal: { type: "string" },
     thought: { type: "string" },
     dispatches: {
@@ -42,6 +46,10 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
           "verifyArtifactId",
           "expectedOutput",
           "perspective",
+          "premiseIds",
+          "correlationGroup",
+          "supersedesArtifactId",
+          "hedgeForArtifactId",
         ],
         properties: {
           agentKey: { type: "string" },
@@ -52,6 +60,10 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
           verifyArtifactId: { type: ["string", "null"] },
           expectedOutput: { type: ["string", "null"] },
           perspective: { type: ["string", "null"] },
+          premiseIds: { type: "array", items: { type: "string" } },
+          correlationGroup: { type: ["string", "null"] },
+          supersedesArtifactId: { type: ["string", "null"] },
+          hedgeForArtifactId: { type: ["string", "null"] },
         },
       },
     },
@@ -304,7 +316,13 @@ export function parseWaveDecision(
     action = "dispatch";
   } else if (rawAction === "verify" || rawAction === "critique" || rawAction === "review" || rawAction === "audit") {
     action = "verify";
-  } else if (rawAction === "refine" || rawAction === "repair" || rawAction === "fix" || rawAction === "iterate" || rawAction === "revise") {
+  } else if (rawAction === "repair" || rawAction === "local-repair" || rawAction === "recompute") {
+    action = "repair";
+  } else if (rawAction === "hedge" || rawAction === "anticipate" || rawAction === "backup") {
+    action = "hedge";
+  } else if (rawAction === "restart" || rawAction === "replan" || rawAction === "reset") {
+    action = "restart";
+  } else if (rawAction === "refine" || rawAction === "fix" || rawAction === "iterate" || rawAction === "revise") {
     action = "refine";
   } else if (rawAction === "debate" || rawAction === "reconcile" || rawAction === "arbitrate" || rawAction === "adversarial") {
     action = "debate";
@@ -318,12 +336,12 @@ export function parseWaveDecision(
   } else {
     return {
       ok: false,
-      reason: `Unknown action "${String(obj["action"] ?? "")}". Expected "dispatch", "verify", "refine", "debate", or "synthesize".`,
+      reason: `Unknown action "${String(obj["action"] ?? "")}". Expected "dispatch", "verify", "refine", "repair", "hedge", "restart", "debate", or "synthesize".`,
     };
   }
 
   if (opts.knownArtifactIds.size === 0) {
-    if (action === "verify" || action === "refine" || action === "debate") {
+    if (action === "verify" || action === "refine" || action === "debate" || action === "repair") {
       return {
         ok: false,
         reason: `Cannot run action "${action}" when the Blackboard is empty. Use action "dispatch" first to produce primary artifacts.`,
@@ -345,11 +363,17 @@ export function parseWaveDecision(
         ? "Converge & Synthesize"
         : action === "verify"
           ? "Cross-Model Verification"
-          : action === "refine"
-            ? "Reflexive Refinement & Repair"
-            : action === "debate"
-              ? "Dialectical Multi-Agent Debate"
-              : "Coordinated Execution Wave";
+          : action === "repair"
+            ? "Selective Dependency Repair"
+            : action === "hedge"
+              ? "Anticipatory Substitutable Evidence"
+              : action === "restart"
+                ? "Clean-Slate Restart Under Latest State"
+                : action === "refine"
+                  ? "Reflexive Refinement & Repair"
+                  : action === "debate"
+                    ? "Dialectical Multi-Agent Debate"
+                    : "Coordinated Execution Wave";
   const synthesisGuidance =
     typeof obj["synthesisGuidance"] === "string" && obj["synthesisGuidance"].trim()
       ? obj["synthesisGuidance"].trim()
@@ -409,7 +433,7 @@ export function parseWaveDecision(
     // Recover explicit Blackboard artifact references written inside taskTitle/instructions by models that omit verifyArtifactId/dependsOnArtifacts.
     if (
       opts.knownArtifactIds.size > 0 &&
-      (action === "verify" || action === "refine" || action === "debate") &&
+      (action === "verify" || action === "refine" || action === "debate" || action === "repair") &&
       verifyArtifactId === null &&
       dependsOnArtifacts.length === 0
     ) {
@@ -437,6 +461,18 @@ export function parseWaveDecision(
         ? rec["perspective"].trim().slice(0, 120)
         : null;
 
+    const premiseIds = Array.isArray(rec["premiseIds"])
+      ? rec["premiseIds"].filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+      : undefined;
+    const correlationGroup =
+      typeof rec["correlationGroup"] === "string" && rec["correlationGroup"].trim()
+        ? rec["correlationGroup"].trim().slice(0, 80)
+        : undefined;
+    const rawSupersedes = typeof rec["supersedesArtifactId"] === "string" ? rec["supersedesArtifactId"] : null;
+    const supersedesArtifactId = rawSupersedes ? (extractKnownArtifactIds(rawSupersedes)[0] ?? null) : null;
+    const rawHedgeFor = typeof rec["hedgeForArtifactId"] === "string" ? rec["hedgeForArtifactId"] : null;
+    const hedgeForArtifactId = rawHedgeFor ? (extractKnownArtifactIds(rawHedgeFor)[0] ?? null) : null;
+
     dispatches.push({
       agentKey: resolved.agentKey,
       taskTitle,
@@ -446,10 +482,23 @@ export function parseWaveDecision(
       verifyArtifactId,
       expectedOutput,
       ...(perspective ? { perspective } : {}),
+      ...(premiseIds && premiseIds.length > 0 ? { premiseIds } : {}),
+      ...(correlationGroup ? { correlationGroup } : {}),
+      ...(supersedesArtifactId ? { supersedesArtifactId } : {}),
+      ...(hedgeForArtifactId ? { hedgeForArtifactId } : {}),
     });
   }
 
-  if ((action === "dispatch" || action === "verify" || action === "refine" || action === "debate") && dispatches.length === 0) {
+  if (
+    (action === "dispatch" ||
+      action === "verify" ||
+      action === "refine" ||
+      action === "debate" ||
+      action === "repair" ||
+      action === "hedge" ||
+      action === "restart") &&
+    dispatches.length === 0
+  ) {
     return {
       ok: false,
       reason: `Action "${action}" requires at least one valid dispatch referencing a known executor agentKey.`,
@@ -653,6 +702,8 @@ export function buildBlackboardArtifact(params: {
   verifyArtifactId: string | null;
   extraMediaMarkdown?: readonly string[];
   extraFilesModified?: readonly string[];
+  extraFilesRead?: readonly string[];
+  explicitDecisionDigest?: string | null;
   certainty?: OrchestratorCertaintyMetrics | null;
   perspective?: string | null;
   salvagedPartial?: boolean;
@@ -676,11 +727,24 @@ export function buildBlackboardArtifact(params: {
     ...(params.extraFilesModified ?? []),
     ...parsedFiles.map((f) => f.replace(/^`|`$/g, "").split(/\s+/)[0] ?? f).filter(Boolean),
   ]);
+  const filesReadSet = new Set<string>([
+    ...(params.extraFilesRead ?? []),
+    ...extractFileReferencesFromText(content).filter((f) => !filesSet.has(f)),
+  ]);
 
   const certainty = params.certainty ?? null;
   const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : extractConfidence(content);
   const verdict = extractVerdict(content, Boolean(params.verifyArtifactId));
   const summary = buildCompactSummary(content, keyFindings);
+  const filesModified = [...filesSet];
+  const filesRead = [...filesReadSet];
+  const decisionDigest = computeSemanticDigest({
+    text: content,
+    claims,
+    keyFindings,
+    filesModified,
+    explicitDigest: params.explicitDecisionDigest ?? null,
+  });
 
   return {
     artifactId: params.artifactId,
@@ -698,7 +762,8 @@ export function buildBlackboardArtifact(params: {
     content,
     keyFindings,
     ...(claims.length > 0 ? { claims } : {}),
-    filesModified: [...filesSet],
+    filesModified,
+    ...(filesRead.length > 0 ? { filesRead } : {}),
     mediaMarkdown: [...mediaSet],
     uncertainties,
     confidence,
@@ -707,6 +772,7 @@ export function buildBlackboardArtifact(params: {
     verifiedArtifactId: params.verifyArtifactId,
     ...(params.perspective ? { perspective: params.perspective } : {}),
     ...(params.salvagedPartial ? { salvagedPartial: true } : {}),
+    decisionDigest,
     createdAt: params.createdAt,
   };
 }

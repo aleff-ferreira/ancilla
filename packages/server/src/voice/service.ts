@@ -9,6 +9,7 @@ import { makeBrain, makeBrowseBrain, type BrainContext, type BrainFactoryDeps, t
 import type { BrainProvider, BrainRequest, ChatMessage, ToolCall } from "./brain.js";
 import type { MuseBrainHost, MuseThreadBrain } from "./muse-brain.js";
 import { AssistantVoiceHost, TaskHub } from "./assistant-host.js";
+import type { UiContextUpdate } from "./host.js";
 import { ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
 import type { VoiceConnectors } from "./tools.js";
 import type { HarnessReader } from "./harness.js";
@@ -102,6 +103,10 @@ export interface VoiceServiceDeps {
   ensureProviderReady?: () => Promise<void>;
   /** Cached Muse model IDs (`<museHome>/model-catalog/*.json` plus optional static Muse 1.4.15+ IDs unless `diskOnly` is set). */
   museCatalogModels?: (accountId?: string | null, options?: { diskOnly?: boolean }) => readonly string[];
+  /** Local runtime aliases and active thread model IDs for ASR/phonetic grounding. */
+  localModels?: () => readonly string[];
+  /** Notifies the host server when a voice client reports focused thread/project changes. */
+  onUiContextChange?: (update: UiContextUpdate) => void;
   /** The assistant's own browser, which the `browse` tool starts web tasks on; without it the tool is not offered. */
   browse?: { available(): Promise<{ ok: boolean; reason?: string }> } | null;
   /** The connected accounts, which the `use_connector` tool starts tasks on; without any the tool is not offered. */
@@ -647,6 +652,11 @@ export class VoiceService {
             ? latest.id
             : store.create(requestedProject);
     const project = store.get(conversation)?.project ?? null;
+    let callProject = project;
+    let callSessionId: string | null = hello.activeSessionId ?? null;
+    if (hello.activeSessionId !== undefined) {
+      this.deps.onUiContextChange?.({ sessionId: callSessionId, project: callProject });
+    }
     await this.deps.ensureProviderReady?.();
     let activeSettings = this.effectiveSettings(project);
     let activeSig = JSON.stringify(activeSettings.brain);
@@ -706,7 +716,14 @@ export class VoiceService {
       this.brainDeps(),
     );
     void activeChosen.brain.warm?.();
-    const callComputerTools = this.deps.computer ? new ComputerTools(this.deps.computer) : null;
+    let hasCallFocus = hello.activeSessionId !== undefined;
+    const callComputerTools = this.deps.computer
+      ? new ComputerTools({
+          ...this.deps.computer,
+          focusedSessionId: () => (hasCallFocus ? callSessionId : undefined),
+          projectCwd: () => callProject,
+        })
+      : null;
     const host = new AssistantVoiceHost({
       liveControls: {
         spec: controlTool(hello.appControls === true, Boolean(callComputerTools)),
@@ -728,9 +745,16 @@ export class VoiceService {
       assistant,
       conversations: store,
       conversationId: conversation,
-      settings: () => this.effectiveSettings(project),
+      settings: () => this.effectiveSettings(callProject),
       hub: this.hub,
-      project: () => project,
+      project: () => callProject,
+      ...(hello.activeSessionId !== undefined ? { activeSessionId: () => callSessionId } : {}),
+      onUiContextChange: (update) => {
+        hasCallFocus = true;
+        callSessionId = update.sessionId;
+        if (update.project !== undefined) callProject = update.project;
+        this.deps.onUiContextChange?.(update);
+      },
       harness: this.deps.harness ?? null,
       ...(this.deps.browse ? { browse: this.deps.browse } : {}),
       ...(this.deps.connectors ? { connectors: this.deps.connectors } : {}),
@@ -739,7 +763,11 @@ export class VoiceService {
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: activeChosen.brain.label, recentSwitch: recentSwitchLabel }),
       ...(this.deps.workers ? { workers: this.deps.workers } : {}),
-      knownModels: () => [...(this.deps.museCatalogModels?.() ?? []), ...(this.deps.workers?.().map((w) => w.label) ?? [])],
+      knownModels: () => [
+        ...(this.deps.museCatalogModels?.() ?? []),
+        ...(this.deps.localModels?.() ?? []),
+        ...(this.deps.workers?.().map((w) => w.label) ?? []),
+      ],
       ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
       log: (line) => this.deps.log(line),
     });
@@ -919,6 +947,7 @@ export class VoiceService {
     text: string;
     source?: "voice" | "text";
     project?: string | null;
+    activeSessionId?: string | null;
     createIfMissing?: boolean;
     clientTurnId?: string | null;
     deviceId?: string | null;
@@ -961,6 +990,7 @@ export class VoiceService {
       text: string;
       source?: "voice" | "text";
       project?: string | null;
+      activeSessionId?: string | null;
       createIfMissing?: boolean;
       clientTurnId?: string | null;
       deviceId?: string | null;
@@ -1048,7 +1078,13 @@ export class VoiceService {
       this.brainDeps(),
     );
 
-    const turnComputerTools = this.deps.computer ? new ComputerTools(this.deps.computer) : null;
+    const turnComputerTools = this.deps.computer
+      ? new ComputerTools({
+          ...this.deps.computer,
+          focusedSessionId: () => (input.activeSessionId !== undefined ? input.activeSessionId ?? null : undefined),
+          projectCwd: () => effectiveProject,
+        })
+      : null;
     const ownCall = [...this.calls.values()].find(c => !c.ended && c.deviceId === deviceId && c.conversation === input.conversationId);
     const host = new AssistantVoiceHost({
       ...(turnComputerTools
@@ -1078,6 +1114,7 @@ export class VoiceService {
       settings: () => this.effectiveSettings(effectiveProject),
       hub: this.hub,
       project: () => effectiveProject,
+      ...(input.activeSessionId !== undefined ? { activeSessionId: () => input.activeSessionId ?? null } : {}),
       harness: this.deps.harness ?? null,
       ...(this.deps.browse ? { browse: this.deps.browse } : {}),
       ...(this.deps.connectors ? { connectors: this.deps.connectors } : {}),
@@ -1086,7 +1123,11 @@ export class VoiceService {
       ...(this.deps.authorizations ? { authorizations: this.deps.authorizations } : {}),
       liveState: () => ({ activeModel: chosen.brain.label, recentSwitch: null }),
       ...(this.deps.workers ? { workers: this.deps.workers } : {}),
-      knownModels: () => [...(this.deps.museCatalogModels?.() ?? []), ...(this.deps.workers?.().map((w) => w.label) ?? [])],
+      knownModels: () => [
+        ...(this.deps.museCatalogModels?.() ?? []),
+        ...(this.deps.localModels?.() ?? []),
+        ...(this.deps.workers?.().map((w) => w.label) ?? []),
+      ],
       ...(this.deps.onUtteranceRecorded ? { onUtteranceRecorded: this.deps.onUtteranceRecorded } : {}),
       log: (line) => this.deps.log(line),
     });
@@ -1133,6 +1174,7 @@ export class VoiceService {
         codeSwitched: hasCodeSwitch(cleanText),
         liveState: host.liveState(),
         liveControls: host.tools().some((t) => t.name === "control_app"),
+        hasHarness: host.tools().some((t) => t.name === "read_thread"),
       });
       const fullContext = [approvalOutcomeNote, context, prompt.context]
         .filter((part): part is string => Boolean(part && part.trim() !== ""))

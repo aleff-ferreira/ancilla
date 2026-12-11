@@ -1,15 +1,8 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { cn } from "./primitives.js";
 
 const COLLAPSE_EASE: [number, number, number, number] = [0.23, 1, 0.32, 1];
-const PIXEL_CELL_SIZE = 3;
-
-const PIXEL_STAGGER_MS: readonly number[] = Array.from({ length: PIXEL_CELL_SIZE * PIXEL_CELL_SIZE }, (_, idx) => {
-  const row = Math.floor(idx / PIXEL_CELL_SIZE);
-  const col = idx % PIXEL_CELL_SIZE;
-  return (col + Math.abs(row - 1)) * 90;
-});
 
 /**
  * Animates vertical disclosure height using CSS grid row sizing (`0fr` -> `1fr`).
@@ -52,7 +45,8 @@ export function Collapse({
 }
 
 /**
- * Compact 3x3 pixel matrix activity indicator with a staggered chevron pulse.
+ * Ancilla Resonance Orbital Sigil: GPU-composited vector orbital rings, orbiting photon
+ * node, and pulsing diamond core harmonized with Ancilla's emerald-cyan telemetry system.
  */
 export function PixelLoader({
   className,
@@ -61,18 +55,78 @@ export function PixelLoader({
   className?: string;
   small?: boolean;
 }) {
-  const gridTrackClass = small ? "grid-cols-[repeat(3,3px)] !gap-px" : "grid-cols-[repeat(3,4px)]";
-  const dotSizeClass = small ? "size-[3px]" : "size-[4px]";
+  const rawUid = useId();
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "ancilla";
+  const ringGradId = `ancilla-pl-g-${uid}`;
+  const haloGradId = `ancilla-pl-h-${uid}`;
+  const sizeClass = small ? "size-[15px]" : "size-[19px]";
 
   return (
-    <span aria-hidden="true" className={cn("pixel-loader grid shrink-0 gap-[1.5px]", gridTrackClass, className)}>
-      {PIXEL_STAGGER_MS.map((delayMs, cellIndex) => (
-        <span
-          key={cellIndex}
-          className={cn("rounded-[1px] bg-current", dotSizeClass)}
-          style={{ animationDelay: `${delayMs}ms` }}
+    <span
+      aria-hidden="true"
+      className={cn("pixel-loader relative inline-flex shrink-0 items-center justify-center", sizeClass, className)}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        className="pixel-loader-svg size-full overflow-visible"
+      >
+        <defs>
+          <linearGradient id={ringGradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--brand)" />
+            <stop offset="60%" stopColor="var(--cyber)" />
+            <stop offset="100%" stopColor="var(--brand-text)" />
+          </linearGradient>
+          <radialGradient id={haloGradId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.42" />
+            <stop offset="55%" stopColor="var(--cyber)" stopOpacity="0.14" />
+            <stop offset="100%" stopColor="var(--cyber)" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <circle cx="12" cy="12" r="9.5" fill={`url(#${haloGradId})`} className="pixel-loader-halo" />
+        <circle
+          cx="12"
+          cy="12"
+          r="9.6"
+          stroke={`url(#${ringGradId})`}
+          strokeWidth={small ? 1.5 : 1.35}
+          strokeLinecap="round"
+          strokeDasharray="15 7 4 7 9 7"
+          className="pixel-loader-ring"
         />
-      ))}
+        <g className="pixel-loader-orbit-a">
+          <ellipse
+            cx="12"
+            cy="12"
+            rx="8.4"
+            ry="3.5"
+            transform="rotate(-32 12 12)"
+            stroke="var(--brand)"
+            strokeWidth="1.05"
+            strokeOpacity="0.65"
+          />
+        </g>
+        <g className="pixel-loader-orbit-b">
+          <ellipse
+            cx="12"
+            cy="12"
+            rx="8.4"
+            ry="3.5"
+            transform="rotate(32 12 12)"
+            stroke="var(--cyber)"
+            strokeWidth="1.05"
+            strokeOpacity="0.68"
+          />
+        </g>
+        <g className="pixel-loader-satellite">
+          <circle cx="12" cy="2.4" r={small ? 1.5 : 1.4} fill="var(--cyber-text)" />
+          <circle cx="12" cy="2.4" r="0.7" fill="#ffffff" />
+        </g>
+        <g className="pixel-loader-core">
+          <path d="M12 7.8 L15.4 12 L12 16.2 L8.6 12 Z" fill={`url(#${ringGradId})`} fillOpacity="0.92" />
+          <circle cx="12" cy="12" r="1.45" fill="#ffffff" fillOpacity="0.95" />
+        </g>
+      </svg>
     </span>
   );
 }

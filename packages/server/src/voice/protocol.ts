@@ -25,9 +25,10 @@ export type CallHandoff = "transfer" | "coexist";
 export type ClientMessage =
   /**
    * Opens the call. `thread` names the conversation to go on from (null: the last one, or a new one); `project` is the folder
-   * work started by voice runs in. Either may be left out.
+   * work started by voice runs in; `activeSessionId` is the Ancilla thread currently open on screen. All may be left out.
    */
-  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean; appControls?: boolean; deviceId?: string | null; handoff?: CallHandoff }
+  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; activeSessionId?: string | null; pause?: boolean; appControls?: boolean; deviceId?: string | null; handoff?: CallHandoff }
+  | { type: "context"; sessionId: string | null; project?: string | null; route?: string | null }
   | { type: "playback"; utterance: number; samples: number }
   | { type: "interrupt"; utterance: number; samples: number }
   | { type: "text"; text: string }
@@ -135,6 +136,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const resume = value["resume"] === null || value["resume"] === undefined ? null : short(value["resume"], 80);
       const thread = value["thread"] === null || value["thread"] === undefined ? null : short(value["thread"], 80);
       const project = value["project"] === null || value["project"] === undefined ? null : short(value["project"], 500);
+      const activeSessionId =
+        value["activeSessionId"] === null || value["activeSessionId"] === undefined ? null : short(value["activeSessionId"], 120);
       const deviceId = value["deviceId"] === null || value["deviceId"] === undefined ? undefined : short(value["deviceId"], 80);
       const rawHandoff = value["handoff"];
       const handoff: CallHandoff | undefined = rawHandoff === "transfer" || rawHandoff === "coexist" ? rawHandoff : undefined;
@@ -148,10 +151,28 @@ export function parseClientMessage(raw: string): ClientMessage | null {
         resume,
         thread,
         ...(value["project"] !== undefined ? { project } : {}),
+        ...(value["activeSessionId"] !== undefined ? { activeSessionId } : {}),
         ...(value["appControls"] === true ? { appControls: true } : {}),
         ...(value["pause"] === true ? { pause: true } : {}),
         ...(deviceId !== undefined && deviceId !== null ? { deviceId } : {}),
         ...(handoff !== undefined ? { handoff } : {}),
+      };
+    }
+    case "context": {
+      const sessionId =
+        value["sessionId"] === null || value["sessionId"] === undefined ? null : short(value["sessionId"], 120);
+      if (value["sessionId"] !== null && value["sessionId"] !== undefined && sessionId === null) return null;
+      const project =
+        value["project"] === null || value["project"] === undefined ? null : short(value["project"], 500);
+      if (value["project"] !== null && value["project"] !== undefined && project === null) return null;
+      const route =
+        value["route"] === null || value["route"] === undefined ? null : short(value["route"], 80);
+      if (value["route"] !== null && value["route"] !== undefined && route === null) return null;
+      return {
+        type: "context",
+        sessionId,
+        ...(value["project"] !== undefined ? { project } : {}),
+        ...(value["route"] !== undefined ? { route } : {}),
       };
     }
     case "playback":

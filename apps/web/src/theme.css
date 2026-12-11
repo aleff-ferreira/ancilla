@@ -529,21 +529,23 @@
     animation: ancilla-spin 0.9s linear infinite;
   }
 
-  /* Loading copy only ("Thinking", "Working"): a sheen that says the agent is mid-step. */
+  /* Loading copy only ("Thinking", "Working"): an emerald-cyan sheen sweeps across the text. */
   .shimmer {
     background-image: linear-gradient(
       90deg,
       var(--fg-subtle) 0%,
-      var(--fg-subtle) 38%,
+      var(--fg-subtle) 32%,
+      color-mix(in oklch, var(--brand-text) 52%, var(--fg)) 44%,
       var(--fg) 50%,
-      var(--fg-subtle) 62%,
+      color-mix(in oklch, var(--cyber-text) 48%, var(--fg)) 56%,
+      var(--fg-subtle) 68%,
       var(--fg-subtle) 100%
     );
-    background-size: 280% 100%;
+    background-size: 260% 100%;
     background-clip: text;
     -webkit-background-clip: text;
     color: transparent;
-    animation: ancilla-sheen 2.4s linear infinite;
+    animation: ancilla-sheen 2.3s linear infinite;
   }
 
   .attention-pulse {
@@ -598,10 +600,43 @@
     animation: ancilla-token-in 180ms var(--ease-out) both;
   }
 
-  /* 3x3 pixel activity indicator with a right-moving chevron phase delay. */
-  .pixel-loader > span {
-    opacity: 0.15;
-    animation: ancilla-pixel 650ms ease-in-out infinite both;
+  /* Ancilla Resonance Orbital Sigil: GPU-composited multi-harmonic rings, orbiting photon, and core halo. */
+  .pixel-loader-svg {
+    filter:
+      drop-shadow(0 0 5px color-mix(in oklch, var(--brand) 48%, transparent))
+      drop-shadow(0 0 10px color-mix(in oklch, var(--cyber) 24%, transparent));
+  }
+  :root:not([data-theme="dark"]) .pixel-loader-svg {
+    filter: drop-shadow(0 0 3px color-mix(in oklch, var(--brand) 28%, transparent));
+  }
+  .pixel-loader-ring,
+  .pixel-loader-orbit-a,
+  .pixel-loader-orbit-b,
+  .pixel-loader-satellite,
+  .pixel-loader-core,
+  .pixel-loader-halo {
+    transform-box: view-box;
+    transform-origin: 12px 12px;
+  }
+  .pixel-loader-ring {
+    animation: ancilla-orbit-cw 4.2s linear infinite;
+  }
+  .pixel-loader-orbit-a {
+    animation:
+      ancilla-orbit-ccw 3.2s linear infinite,
+      ancilla-halo-breathe 2.6s var(--ease-in-out) infinite;
+  }
+  .pixel-loader-orbit-b {
+    animation: ancilla-orbit-cw 2.6s linear infinite;
+  }
+  .pixel-loader-satellite {
+    animation: ancilla-orbit-cw 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+  .pixel-loader-core {
+    animation: ancilla-core-pulse 1.8s var(--ease-in-out) infinite;
+  }
+  .pixel-loader-halo {
+    animation: ancilla-halo-breathe 2.2s var(--ease-in-out) infinite;
   }
 
   /* Trailing cursor shown at the end of an actively streaming reply. */
@@ -1552,23 +1587,37 @@
    * for a prompt with no plan, a hairline that answers each call as it ends. Nothing grows with the clock.
    */
   .run-card {
-    --spine-todo: color-mix(in oklch, var(--fg-subtle) 24%, transparent);
+    --spine-todo: color-mix(in oklch, var(--fg-subtle) 22%, transparent);
     --spine-done: color-mix(in oklab, var(--ok) 82%, var(--bg-raised));
-    --spine-live: color-mix(in oklab, var(--accent) 36%, var(--bg-raised));
-    --spine-sweep: color-mix(in oklab, var(--accent) 90%, white);
+    --spine-live: color-mix(in oklch, var(--brand) 54%, var(--bg-raised));
+    --spine-sweep: color-mix(in oklch, var(--brand) 48%, var(--cyber));
+    --spine-core: color-mix(in oklch, var(--cyber) 26%, white);
     --tick-idle: color-mix(in oklch, var(--fg-subtle) 38%, transparent);
     position: relative;
     isolation: isolate;
+    transition: box-shadow 360ms var(--ease-out);
   }
   :root[data-theme="dark"] .run-card {
-    --aura-a: 15%;
+    --aura-a: 18%;
+    --aura-b: 13%;
     box-shadow: 0 0 0 1px var(--border), inset 0 1px 0 oklch(1 0 0 / 0.04);
   }
+  .run-card[data-live="true"] {
+    box-shadow:
+      0 0 0 1px color-mix(in oklch, var(--brand) 30%, var(--border-strong)),
+      inset 0 1px 0 oklch(1 0 0 / 0.06),
+      0 8px 26px -14px color-mix(in oklch, var(--brand) 28%, transparent);
+  }
+  :root[data-theme="dark"] .run-card[data-live="true"] {
+    box-shadow:
+      0 0 0 1px color-mix(in oklch, var(--brand) 34%, var(--border-strong)),
+      inset 0 1px 0 oklch(1 0 0 / 0.065),
+      0 12px 34px -14px oklch(0 0 0 / 0.56),
+      0 0 38px -18px color-mix(in oklch, var(--cyber) 40%, transparent);
+  }
   /*
-   * The aura: while the card's work is live a faint light drifts behind its head, the way a screen glows in a dim room.
-   * It says nothing the glyph and the thread do not; it is what makes the card read as alive rather than as a label.
-   * It is a gradient on a wide layer that only moves sideways, so it costs the compositor nothing, and it is gone the
-   * moment the work is not live (waiting on you, stale, finished).
+   * The aura & top neural trace: while live, a dual-tone emerald/cyan aurora drifts across the card header
+   * and a thin laser filament scans the top perimeter, harmonized with composer & orchestrator surfaces.
    */
   .run-card::before {
     content: "";
@@ -1580,12 +1629,39 @@
     width: 150%;
     pointer-events: none;
     opacity: 0;
-    background: radial-gradient(38% 120% at 30% 0%, color-mix(in oklab, var(--accent) var(--aura-a, 11%), transparent), transparent 70%);
+    background:
+      radial-gradient(36% 125% at 28% 0%, color-mix(in oklab, var(--brand) var(--aura-a, 14%), transparent), transparent 68%),
+      radial-gradient(28% 105% at 64% 12%, color-mix(in oklab, var(--cyber) var(--aura-b, 10%), transparent), transparent 72%);
     transition: opacity 700ms var(--ease-out);
+  }
+  .run-card::after {
+    content: "";
+    position: absolute;
+    inset-inline: 18px;
+    top: 0;
+    height: 1.5px;
+    border-radius: 9999px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 420ms var(--ease-out);
   }
   .run-card[data-live="true"]::before {
     opacity: 1;
-    animation: run-aura 11s var(--ease-in-out) infinite alternate;
+    animation: run-aura 8.5s var(--ease-in-out) infinite alternate;
+  }
+  .run-card[data-live="true"]::after {
+    opacity: 0.92;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--brand) 28%,
+      var(--cyber) 52%,
+      oklch(0.97 0.03 178) 60%,
+      var(--brand) 76%,
+      transparent 100%
+    );
+    background-size: 220% 100%;
+    animation: ancilla-scan-bar 2.3s linear infinite;
   }
   .run-head {
     position: relative;
@@ -1624,10 +1700,12 @@
   .run-glyph {
     position: relative;
   }
-  .run-glyph.work { color: var(--accent-text); }
-  /* A soft halo, so the grid reads as a light source rather than as a spinner. */
+  .run-glyph.work { color: var(--brand-text); }
+  /* Soft resonance glow so the orbital sigil reads as a living light source. */
   .run-glyph.work .pixel-loader {
-    filter: drop-shadow(0 0 4px color-mix(in oklab, currentColor 55%, transparent));
+    filter:
+      drop-shadow(0 0 5px color-mix(in oklab, var(--brand) 55%, transparent))
+      drop-shadow(0 0 10px color-mix(in oklab, var(--cyber) 26%, transparent));
   }
   .run-glyph.ok { color: var(--ok); }
   /* A run that lands rings once, where the grid was. */
@@ -1665,6 +1743,23 @@
     display: block;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .run-card[data-live="true"] .run-title > span {
+    background-image: linear-gradient(
+      90deg,
+      var(--fg) 0%,
+      var(--fg) 36%,
+      color-mix(in oklch, var(--brand-text) 55%, var(--fg)) 47%,
+      var(--cyber-text) 52%,
+      color-mix(in oklch, var(--brand-text) 55%, var(--fg)) 57%,
+      var(--fg) 68%,
+      var(--fg) 100%
+    );
+    background-size: 260% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    animation: ancilla-sheen 3.6s linear infinite;
   }
   .run-sub {
     display: flex;
@@ -1746,7 +1841,7 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* The spine: equal segments that settle left to right; only the step Muse marked active moves. */
+  /* The spine: equal segments that settle left to right; only the active step moves. */
   .run-spine {
     display: flex;
     min-width: 0;
@@ -1765,11 +1860,13 @@
     background: var(--spine-todo);
     transition: height 320ms var(--ease-out), box-shadow 320ms var(--ease-out);
   }
-  /* The step Muse is on rises a little and gives off light; the ones it left settle back to the line. */
+  /* The active step rises slightly and gives off an emerald-cyan glow; completed ones settle back to the line. */
   .run-spine > i.live {
     height: 6px;
     border-radius: 3px;
-    box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 42%, transparent);
+    box-shadow:
+      0 0 12px color-mix(in oklch, var(--brand) 44%, transparent),
+      0 0 18px -2px color-mix(in oklch, var(--cyber) 26%, transparent);
   }
   .run-spine > i > .dn,
   .run-spine > i > .lv {
@@ -1788,7 +1885,7 @@
   }
   .run-spine > i > .lv {
     opacity: 0;
-    background: linear-gradient(90deg, var(--spine-live) 0%, var(--spine-sweep) 50%, var(--spine-live) 100%);
+    background: linear-gradient(90deg, var(--spine-live) 0%, var(--brand) 36%, var(--cyber) 64%, var(--spine-live) 100%);
     background-size: 220% 100%;
     transition: opacity 240ms var(--ease-out);
   }
@@ -1817,15 +1914,37 @@
     animation: run-glint 760ms var(--ease-out) 120ms 1 both;
   }
   /*
-   * With no plan the spine is a thread: a dim track with a light that travels it. The light says the prompt is alive and
-   * nothing about how far along it is, and it never fills the track, so it cannot be mistaken for a bar that is done.
-   * Each call that ends sends one brighter pulse after it, and when the prompt ends the thread fills green from the left.
+   * Photonic Conduit: with no explicit plan, the spine is a calibrated optical wave-guide with a flowing emerald-cyan
+   * undercurrent, a luminous dual-tone photon beam + trailing harmonic echo flare, and a shockwave pulse when a call lands.
    */
   .run-spine.rhythm > i {
+    height: 5px;
+    border-radius: 9999px;
     overflow: visible;
-    /* Clipped at its two ends, open above and below, so the light's glow is not cut to the thread's height. */
-    clip-path: inset(-10px 0 -10px 0);
-    background: color-mix(in oklch, var(--fg-subtle) 20%, transparent);
+    /* Clipped at its two ends, open above and below, so photon bloom & halo are never sliced by the track height. */
+    clip-path: inset(-12px 0 -12px 0);
+    background:
+      repeating-linear-gradient(90deg, color-mix(in oklch, var(--brand) 18%, transparent) 0 1px, transparent 1px 14px),
+      color-mix(in oklch, var(--bg-sunken) 78%, var(--border));
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--brand) 16%, var(--border));
+  }
+  .run-spine.rhythm > i::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 30%, transparent) 30%,
+      color-mix(in oklch, var(--cyber) 36%, transparent) 52%,
+      color-mix(in oklch, var(--brand) 28%, transparent) 74%,
+      transparent 100%
+    );
+    background-size: 180% 100%;
+    animation: run-undercurrent 3.8s var(--ease-in-out) infinite alternate;
+    transition: opacity 320ms var(--ease-out);
   }
   /* A prompt that ends fills its thread green from the left; the next prompt starts from a clean thread at once. */
   .run-spine.rhythm > i > .dn {
@@ -1836,41 +1955,82 @@
   }
   .run-spine.rhythm > i > .lv {
     inset: 0 auto 0 0;
-    width: 36%;
+    width: 44%;
     opacity: 1;
-    border-radius: 2px;
-    background: linear-gradient(90deg, transparent 0%, var(--spine-live) 62%, var(--spine-sweep) 100%);
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 36%, transparent) 24%,
+      var(--brand) 58%,
+      var(--cyber) 86%,
+      var(--spine-core) 100%
+    );
+    box-shadow:
+      0 0 12px color-mix(in oklch, var(--brand) 48%, transparent),
+      0 0 22px -2px color-mix(in oklch, var(--cyber) 36%, transparent);
     transform: translateX(-105%);
-    animation: run-drift 3s cubic-bezier(0.42, 0.04, 0.26, 1) infinite;
+    animation: run-drift 2.45s cubic-bezier(0.38, 0.05, 0.22, 1) infinite;
     transition: opacity 320ms var(--ease-out);
   }
-  /* The bead at the light's head. */
+  /* Trailing harmonic echo flare inside the traveling beam. */
+  .run-spine.rhythm > i > .lv::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    right: 28%;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 9999px;
+    background: color-mix(in oklch, var(--brand) 65%, white);
+    box-shadow: 0 0 8px color-mix(in oklch, var(--brand) 75%, transparent);
+    animation: run-echo 1.6s var(--ease-in-out) infinite;
+  }
+  /* Leading photon crest at the beam's front edge. */
   .run-spine.rhythm > i > .lv::after {
     content: "";
     position: absolute;
     top: 50%;
     right: 0;
-    width: 7px;
-    height: 7px;
-    margin: -3.5px -3px 0 0;
+    width: 9px;
+    height: 9px;
+    margin: -4.5px -4px 0 0;
     border-radius: 9999px;
-    background: var(--spine-sweep);
-    box-shadow: 0 0 9px 1px color-mix(in oklab, var(--accent) 65%, transparent);
+    background: radial-gradient(
+      circle,
+      #ffffff 0%,
+      var(--cyber) 45%,
+      color-mix(in oklch, var(--brand) 65%, transparent) 76%,
+      transparent 100%
+    );
+    box-shadow:
+      0 0 10px 2px color-mix(in oklch, var(--cyber) 68%, transparent),
+      0 0 20px 3px color-mix(in oklch, var(--brand) 45%, transparent);
   }
   .run-spine.rhythm > i > .pulse {
     position: absolute;
     top: -1px;
     bottom: -1px;
     left: 0;
-    width: 30%;
-    border-radius: 2px;
-    background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--accent) 55%, white) 60%, transparent);
+    width: 34%;
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--brand) 36%,
+      var(--cyber) 64%,
+      #ffffff 82%,
+      transparent 100%
+    );
+    box-shadow: 0 0 10px color-mix(in oklch, var(--cyber) 65%, transparent);
     transform: translateX(-110%);
-    animation: run-pulse 820ms var(--ease-out) 1 both;
+    animation: run-pulse 760ms var(--ease-out) 1 both;
   }
   .run-spine.rhythm.done > i > .dn {
     transform: scaleX(1);
   }
+  .run-spine.rhythm.done > i::before,
   .run-spine.rhythm.done > i > .lv,
   .run-spine.rhythm.done > i > .pulse {
     opacity: 0;
@@ -1886,6 +2046,7 @@
     height: 4px;
     box-shadow: none;
   }
+  .run-card[data-stale="true"] .run-spine.rhythm > i::before,
   .run-card[data-stale="true"] .run-spine.rhythm > i > .lv {
     opacity: 0;
     animation: none;
@@ -1900,11 +2061,19 @@
     box-shadow: 0 0 10px color-mix(in oklab, var(--warn) 40%, transparent);
   }
   /* The thread's light stops where it was and breathes in the warm colour: nothing moves until you answer. */
+  .run-card[data-wait="true"] .run-spine.rhythm > i::before {
+    opacity: 0;
+    animation: none;
+  }
   .run-card[data-wait="true"] .run-spine.rhythm > i > .lv {
     width: 22%;
     transform: translateX(0);
     animation: none;
+    box-shadow: none;
     background: linear-gradient(90deg, color-mix(in oklab, var(--warn) 55%, transparent), color-mix(in oklab, var(--warn) 22%, transparent));
+  }
+  .run-card[data-wait="true"] .run-spine.rhythm > i > .lv::before {
+    display: none;
   }
   .run-card[data-wait="true"] .run-spine.rhythm > i > .lv::after {
     background: var(--warn);
@@ -1912,7 +2081,7 @@
     animation: ancilla-pulse 1.8s var(--ease-in-out) infinite;
   }
 
-  /* The heartbeat: one tick per call, the one running taller and blue, the ones that ended settling shorter. */
+  /* The heartbeat: one tick per call, the one running taller in emerald-cyan, completed calls settled in green. */
   .run-trail {
     display: inline-flex;
     flex-shrink: 1;
@@ -1940,7 +2109,8 @@
   }
   .run-trail > i.work {
     height: 12px;
-    background: var(--accent);
+    background: linear-gradient(to top, var(--brand), var(--cyber));
+    box-shadow: 0 0 7px color-mix(in oklch, var(--brand) 50%, transparent);
     animation: run-tick-in 240ms var(--ease-out) both, run-tick-live 1.6s var(--ease-in-out) 240ms infinite;
   }
   .run-trail > i.need {
@@ -3326,17 +3496,39 @@
   }
 }
 
-@keyframes ancilla-pixel {
+@keyframes ancilla-orbit-cw {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ancilla-orbit-ccw {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes ancilla-core-pulse {
   0%,
   100% {
-    opacity: 0.15;
+    transform: scale(0.84) rotate(0deg);
+    opacity: 0.78;
   }
-  18%,
-  42% {
+  50% {
+    transform: scale(1.12) rotate(45deg);
     opacity: 1;
   }
-  62% {
-    opacity: 0.15;
+}
+
+@keyframes ancilla-halo-breathe {
+  0%,
+  100% {
+    transform: scale(0.85);
+    opacity: 0.48;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.92;
   }
 }
 
@@ -3402,20 +3594,46 @@
   }
 }
 
+@keyframes run-undercurrent {
+  0% {
+    background-position: 100% 0;
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.85;
+  }
+  100% {
+    background-position: 0% 0;
+    opacity: 0.52;
+  }
+}
+
+@keyframes run-echo {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.72);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.15);
+  }
+}
+
 /* The thread's light: it arrives from beyond the left end, glides through, and is gone past the right end. */
 @keyframes run-drift {
   0% {
     transform: translateX(-105%);
     opacity: 0;
   }
-  14% {
+  12% {
     opacity: 1;
   }
-  86% {
+  88% {
     opacity: 1;
   }
   100% {
-    transform: translateX(292%);
+    transform: translateX(238%);
     opacity: 0;
   }
 }
@@ -4696,9 +4914,14 @@
   .prose-ancilla.streaming .tok {
     animation: none;
   }
-  .pixel-loader > span {
+  .pixel-loader-ring,
+  .pixel-loader-orbit-a,
+  .pixel-loader-orbit-b,
+  .pixel-loader-satellite,
+  .pixel-loader-core,
+  .pixel-loader-halo {
     animation: none;
-    opacity: 0.45;
+    opacity: 0.85;
   }
   .shimmer {
     animation: none;
@@ -4734,12 +4957,23 @@
   .run-spine.rhythm > i > .pulse,
   .run-trail > i,
   .run-trail > i.work,
-  .run-pop {
+  .run-pop,
+  .run-card[data-live="true"]::after {
     animation: none;
+  }
+  .run-card[data-live="true"] .run-title > span {
+    animation: none;
+    background: none;
+    color: var(--fg);
   }
   .run-spine > i.live > .lv {
     background: var(--spine-live);
   }
+  .run-spine.rhythm > i::before {
+    opacity: 0;
+    animation: none;
+  }
+  .run-spine.rhythm > i > .lv::before,
   .run-spine.rhythm > i > .pulse,
   .run-glyph[data-landed]::after {
     display: none;
@@ -4750,6 +4984,7 @@
     transform: none;
     width: 7px;
     background: none;
+    box-shadow: none;
   }
   .run-card[data-live="true"]::before {
     animation: none;
@@ -4791,6 +5026,14 @@
   .crew-cell.planned,
   .crew-cell.more {
     border-style: dashed;
+  }
+  .run-card[data-live="true"] .run-title > span {
+    background: none;
+    color: inherit;
+  }
+  .run-card[data-live="true"]::after,
+  .run-spine.rhythm > i::before {
+    display: none;
   }
   /* The run card's spine and ticks: outlined shapes, the finished ones filled, the moving one striped. */
   .run-spine > i,

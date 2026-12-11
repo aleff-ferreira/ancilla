@@ -1202,31 +1202,57 @@ export async function handleMeshRequest(
 
     let localApiKey = backendApiKeys[targetKind];
     let releaseLocalLease: (() => void) | null = null;
+    const releaseCurrentLease = (): void => {
+      const fn = releaseLocalLease;
+      releaseLocalLease = null;
+      fn?.();
+    };
     let localRuntimeMetaHeaders: Record<string, string> | null = null;
+    let lastLocalPort: number | null = null;
+    let retryReason: "shutting_down" | "loading" | "error" | null = null;
+    const isAncillaLocal = targetKind === "ancilla-local" && Boolean(opts.localRuntime);
+    const isExternalLocalRetryable =
+      targetKind === "unsloth" ||
+      targetKind === "ollama" ||
+      targetKind === "lmstudio" ||
+      targetKind === "vllm" ||
+      (targetKind as string) === "llamacpp";
+    const localTargetModelId = isAncillaLocal
+      ? (requestedModel ?? fallbackServer?.activeModel ?? fallbackServer?.models[0] ?? null)
+      : null;
 
-    if (targetKind === "ancilla-local" && opts.localRuntime) {
-      const targetModelId = requestedModel ?? fallbackServer?.activeModel ?? fallbackServer?.models[0];
-      if (!targetModelId) {
+    if (isAncillaLocal && !localTargetModelId) {
+      res.removeListener("close", onResClose);
+      writeJsonResponse(res, 400, { error: { message: "model is required." } });
+      return true;
+    }
+
+    const acquireLocalBackend = async (): Promise<boolean> => {
+      if (!isAncillaLocal || !opts.localRuntime || !localTargetModelId) return true;
+      if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
         res.removeListener("close", onResClose);
-        writeJsonResponse(res, 400, { error: { message: "model is required." } });
-        return true;
+        return false;
       }
       try {
-        const handle = await opts.localRuntime.ensureModelReady(targetModelId);
+        const handle = await opts.localRuntime.ensureModelReady(localTargetModelId, { acquireLease: true });
+        releaseLocalLease = handle.releaseLease ?? handle.acquireRequestLease();
         if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+          releaseCurrentLease();
           res.removeListener("close", onResClose);
-          return true;
+          return false;
         }
         targetBaseUrl = handle.upstreamBaseUrl;
         localApiKey = handle.apiKey;
+        lastLocalPort = typeof handle.port === "number" ? handle.port : null;
         localRuntimeMetaHeaders = {
           "x-ancilla-context-length": String(handle.instance.contextLength),
           "x-ancilla-parallel-slots": String(handle.instance.parallelSlots),
         };
-        releaseLocalLease = handle.acquireRequestLease();
+        return true;
       } catch (err) {
+        releaseCurrentLease();
         res.removeListener("close", onResClose);
-        if (clientAborted || res.closed || res.destroyed || res.writableEnded) return true;
+        if (clientAborted || res.closed || res.destroyed || res.writableEnded) return false;
         const status =
           err instanceof RuntimeBusyError
             ? 409
@@ -1239,182 +1265,323 @@ export async function handleMeshRequest(
             type: status === 409 ? "runtime_busy" : "local_runtime_error",
           },
         });
-        return true;
+        return false;
       }
+    };
+
+    if (!(await acquireLocalBackend())) {
+      return true;
     }
 
     // Target URL is `${targetBaseUrl}${sub.slice('/v1'.length)}` (since targetBaseUrl already ends with /v1).
     const suffix = sub.slice("/v1".length);
-    let upstreamUrl: URL;
-    try {
-      upstreamUrl = new URL(`${targetBaseUrl.replace(/\/v1$/i, "")}/v1${suffix}`);
-    } catch {
-      releaseLocalLease?.();
-      res.removeListener("close", onResClose);
-      writeJsonResponse(res, 502, { error: { message: "Invalid upstream model server URL." } });
-      return true;
-    }
-
-    const upstreamHeaders: Record<string, string | number> = {
-      "content-type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
-      "content-length": rawBody.length,
-      accept: typeof req.headers["accept"] === "string" ? req.headers["accept"] : "application/json, text/event-stream",
-      ...(localApiKey ? { authorization: `Bearer ${localApiKey}` } : {}),
-    };
-
     res.socket?.setNoDelay?.(true);
 
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let pausedForDrain = false;
-      let upstreamResRef: IncomingMessage | null = null;
-      let upstreamReqRef: http.ClientRequest | null = null;
-      let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-
-      const onDrain = () => {
-        if (pausedForDrain) {
-          pausedForDrain = false;
-          upstreamResRef?.resume();
-        }
-      };
-      const onResError = () => {
-        clientAborted = true;
-        abortController.abort();
-      };
-      const onAbort = () => {
-        upstreamReqRef?.destroy();
-        upstreamResRef?.destroy();
-        settle();
-      };
-      const settle = () => {
-        if (settled) return;
-        settled = true;
-        if (keepaliveTimer) {
-          clearInterval(keepaliveTimer);
-          keepaliveTimer = null;
-        }
-        releaseLocalLease?.();
-        res.removeListener("close", onResClose);
-        res.removeListener("drain", onDrain);
-        res.removeListener("error", onResError);
-        abortController.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-
-      if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
-        settle();
-        return;
-      }
-
-      res.on("drain", onDrain);
-      res.on("error", onResError);
-      abortController.signal.addEventListener("abort", onAbort, { once: true });
-
-      const transport = upstreamUrl.protocol === "https:" ? https : http;
-      const agent = upstreamUrl.protocol === "https:" ? meshHttpsAgent : meshHttpAgent;
-      const upstreamReq = transport.request(
-        upstreamUrl,
-        {
-          method: "POST",
-          agent,
-          headers: upstreamHeaders,
-          timeout: 600_000,
-          signal: abortController.signal,
-        },
-        (upstreamRes) => {
-          upstreamResRef = upstreamRes;
-          if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
-            upstreamRes.destroy();
-            settle();
-            return;
-          }
-          const contentType = upstreamRes.headers["content-type"] ?? "application/json; charset=utf-8";
-          const isEventStream = /text\/event-stream/i.test(String(contentType));
-          res.writeHead(upstreamRes.statusCode ?? 502, {
-            "content-type": contentType,
-            "cache-control": "no-store",
-            "x-accel-buffering": "no",
-            ...(localRuntimeMetaHeaders ?? {}),
-          });
-          res.flushHeaders?.();
-          let lastChunkAt = Date.now();
-          if (isEventStream) {
-            keepaliveTimer = setInterval(() => {
-              if (settled || clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
-                if (keepaliveTimer) {
-                  clearInterval(keepaliveTimer);
-                  keepaliveTimer = null;
-                }
-                return;
-              }
-              if (pausedForDrain) return;
-              if (Date.now() - lastChunkAt < 14_000) return;
-              lastChunkAt = Date.now();
-              try {
-                res.write(": keepalive\n\n");
-              } catch {
-                /* ignore write race on closing socket */
-              }
-            }, 15_000);
-            keepaliveTimer.unref?.();
-          }
-          upstreamRes.on("data", (chunk: Buffer) => {
-            if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
-              upstreamRes.destroy();
-              settle();
-              return;
-            }
-            lastChunkAt = Date.now();
-            const ok = res.write(chunk);
-            if (!ok && !pausedForDrain) {
-              pausedForDrain = true;
-              upstreamRes.pause();
-            }
-          });
-          upstreamRes.on("end", () => {
-            if (!res.writableEnded && !res.closed && !res.destroyed) res.end();
-            settle();
-          });
-          upstreamRes.on("error", () => {
-            if (!res.writableEnded && !res.closed && !res.destroyed) res.end();
-            settle();
-          });
-          upstreamRes.on("close", () => {
-            if (!res.writableEnded && !res.closed && !res.destroyed) res.end();
-            settle();
-          });
-        },
-      );
-      upstreamReqRef = upstreamReq;
-      upstreamReq.setNoDelay?.(true);
-
-      upstreamReq.on("timeout", () => {
-        upstreamReq.destroy();
-        if (!clientAborted && !res.headersSent && !res.closed && !res.destroyed && !res.writableEnded) {
-          writeJsonResponse(res, 504, { error: { message: "Upstream model server timed out." } });
-        } else if (!res.writableEnded && !res.closed && !res.destroyed) {
-          res.end();
-        }
-        settle();
-      });
-
-      upstreamReq.on("error", (err) => {
-        if (clientAborted || abortController.signal.aborted) {
-          settle();
+    const maxProxyAttempts = (isAncillaLocal && opts.localRuntime?.enabled === true) || isExternalLocalRetryable ? 2 : 1;
+    const sleepProxyBackoff = (ms: number): Promise<void> =>
+      new Promise<void>((r) => {
+        if (clientAborted || abortController.signal.aborted || ms <= 0) {
+          r();
           return;
         }
-        if (!res.headersSent && !res.closed && !res.destroyed && !res.writableEnded) {
-          writeJsonResponse(res, 502, {
-            error: { message: `Upstream model server error: ${err instanceof Error ? err.message : String(err)}` },
-          });
-        } else if (!res.writableEnded && !res.closed && !res.destroyed) {
-          res.end();
+        const onAb = () => {
+          clearTimeout(t);
+          r();
+        };
+        const t = setTimeout(() => {
+          abortController.signal.removeEventListener("abort", onAb);
+          r();
+        }, ms);
+        abortController.signal.addEventListener("abort", onAb, { once: true });
+      });
+    for (let proxyAttempt = 0; proxyAttempt < maxProxyAttempts; proxyAttempt += 1) {
+      if (proxyAttempt > 0) {
+        if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+          res.removeListener("close", onResClose);
+          return true;
         }
-        settle();
+        if (isAncillaLocal) {
+          if ((retryReason === "shutting_down" || retryReason === "error") && lastLocalPort !== null) {
+            await opts.localRuntime?.invalidateUnhealthyPort?.(
+              lastLocalPort,
+              retryReason === "shutting_down" ? "upstream returned 503 shutting down" : "upstream connection failed",
+            ).catch(() => undefined);
+            lastLocalPort = null;
+          } else if (retryReason === "loading") {
+            await sleepProxyBackoff(250);
+          }
+          retryReason = null;
+          if (!(await acquireLocalBackend())) return true;
+        } else {
+          const waitMs = retryReason === "shutting_down" ? 400 : 250;
+          retryReason = null;
+          await sleepProxyBackoff(waitMs);
+          if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+            res.removeListener("close", onResClose);
+            return true;
+          }
+        }
+      }
+
+      let upstreamUrl: URL;
+      try {
+        upstreamUrl = new URL(`${targetBaseUrl.replace(/\/v1$/i, "")}/v1${suffix}`);
+      } catch {
+        releaseCurrentLease();
+        res.removeListener("close", onResClose);
+        writeJsonResponse(res, 502, { error: { message: "Invalid upstream model server URL." } });
+        return true;
+      }
+
+      const upstreamHeaders: Record<string, string | number> = {
+        "content-type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
+        "content-length": rawBody.length,
+        accept: typeof req.headers["accept"] === "string" ? req.headers["accept"] : "application/json, text/event-stream",
+        ...(localApiKey ? { authorization: `Bearer ${localApiKey}` } : {}),
+      };
+
+      const canRetryLocal = isAncillaLocal && proxyAttempt + 1 < maxProxyAttempts && opts.localRuntime?.enabled === true;
+      const canRetryPreHeader503 = canRetryLocal || (isExternalLocalRetryable && proxyAttempt + 1 < maxProxyAttempts);
+
+      const outcome = await new Promise<"done" | "retry">((resolve) => {
+        let settled = false;
+        let pausedForDrain = false;
+        let upstreamResRef: IncomingMessage | null = null;
+        let upstreamReqRef: http.ClientRequest | null = null;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+        const onDrain = () => {
+          if (pausedForDrain) {
+            pausedForDrain = false;
+            upstreamResRef?.resume();
+          }
+        };
+        const onResError = () => {
+          clientAborted = true;
+          abortController.abort();
+        };
+        const onAbort = () => {
+          upstreamReqRef?.destroy();
+          upstreamResRef?.destroy();
+          settle("done");
+        };
+        const settle = (result: "done" | "retry") => {
+          if (settled) return;
+          settled = true;
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+          releaseCurrentLease();
+          if (result === "done") {
+            res.removeListener("close", onResClose);
+          }
+          res.removeListener("drain", onDrain);
+          res.removeListener("error", onResError);
+          abortController.signal.removeEventListener("abort", onAbort);
+          resolve(result);
+        };
+
+        if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+          settle("done");
+          return;
+        }
+
+        res.on("drain", onDrain);
+        res.on("error", onResError);
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+
+        const transport = upstreamUrl.protocol === "https:" ? https : http;
+        const agent = upstreamUrl.protocol === "https:" ? meshHttpsAgent : meshHttpAgent;
+        const upstreamReq = transport.request(
+          upstreamUrl,
+          {
+            method: "POST",
+            agent,
+            headers: upstreamHeaders,
+            timeout: 600_000,
+            signal: abortController.signal,
+          },
+          (upstreamRes) => {
+            upstreamResRef = upstreamRes;
+            if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+              upstreamRes.destroy();
+              settle("done");
+              return;
+            }
+            const statusCode = upstreamRes.statusCode ?? 502;
+            // If a local worker or external local backend returned 503 before any response headers were committed
+            // (e.g. "server is shutting down" / "Loading model" / "unavailable"), inspect the brief body and retry once.
+            if (canRetryPreHeader503 && statusCode === 503 && !res.headersSent) {
+              const errChunks: Buffer[] = [];
+              let errBytes = 0;
+              let bodyEnded = false;
+              upstreamRes.on("data", (c: Buffer) => {
+                if (errBytes < 4096) {
+                  errChunks.push(c);
+                  errBytes += c.length;
+                }
+              });
+              upstreamRes.on("end", () => {
+                bodyEnded = true;
+                const bodyText = Buffer.concat(errChunks).toString("utf8");
+                if (/shutting down|loading model|unavailable/i.test(bodyText) && !clientAborted && !abortController.signal.aborted) {
+                  retryReason = /shutting down/i.test(bodyText) ? "shutting_down" : "loading";
+                  settle("retry");
+                  return;
+                }
+                if (!res.headersSent && !res.closed && !res.destroyed && !res.writableEnded) {
+                  res.writeHead(statusCode, {
+                    "content-type": upstreamRes.headers["content-type"] ?? "application/json; charset=utf-8",
+                    "cache-control": "no-store",
+                    ...(localRuntimeMetaHeaders ?? {}),
+                  });
+                  res.end(bodyText);
+                }
+                settle("done");
+              });
+              const onAbrupt503 = () => {
+                if (bodyEnded) return;
+                if (canRetryPreHeader503 && !res.headersSent && !clientAborted && !abortController.signal.aborted) {
+                  retryReason = "shutting_down";
+                  settle("retry");
+                } else {
+                  settle("done");
+                }
+              };
+              upstreamRes.on("error", onAbrupt503);
+              upstreamRes.on("close", onAbrupt503);
+              return;
+            }
+
+            const contentType = upstreamRes.headers["content-type"] ?? "application/json; charset=utf-8";
+            const isEventStream = /text\/event-stream/i.test(String(contentType));
+            res.writeHead(statusCode, {
+              "content-type": contentType,
+              "cache-control": "no-store",
+              "x-accel-buffering": "no",
+              ...(localRuntimeMetaHeaders ?? {}),
+            });
+            res.flushHeaders?.();
+            let lastChunkAt = Date.now();
+            if (isEventStream) {
+              keepaliveTimer = setInterval(() => {
+                if (settled || clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+                  if (keepaliveTimer) {
+                    clearInterval(keepaliveTimer);
+                    keepaliveTimer = null;
+                  }
+                  return;
+                }
+                if (pausedForDrain) return;
+                if (Date.now() - lastChunkAt < 14_000) return;
+                lastChunkAt = Date.now();
+                try {
+                  res.write(": keepalive\n\n");
+                } catch {
+                  /* ignore write race on closing socket */
+                }
+              }, 15_000);
+              keepaliveTimer.unref?.();
+            }
+            upstreamRes.on("data", (chunk: Buffer) => {
+              if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
+                upstreamRes.destroy();
+                settle("done");
+                return;
+              }
+              lastChunkAt = Date.now();
+              const ok = res.write(chunk);
+              if (!ok && !pausedForDrain) {
+                pausedForDrain = true;
+                upstreamRes.pause();
+              }
+            });
+            let upstreamEnded = false;
+            upstreamRes.on("end", () => {
+              upstreamEnded = true;
+              if (!res.writableEnded && !res.closed && !res.destroyed) res.end();
+              settle("done");
+            });
+            const finishAbruptStream = (reason: string) => {
+              if (upstreamEnded) return;
+              if (!clientAborted && !abortController.signal.aborted && !res.writableEnded && !res.closed && !res.destroyed) {
+                if (isEventStream) {
+                  try {
+                    res.write(
+                      `data: ${JSON.stringify({
+                        error: {
+                          code: 503,
+                          message: `server is shutting down (${reason})`,
+                          type: "unavailable_error",
+                        },
+                      })}\n\n`,
+                    );
+                  } catch {
+                    /* ignore write race on closing socket */
+                  }
+                  res.end();
+                } else {
+                  res.destroy();
+                }
+              }
+              settle("done");
+            };
+            upstreamRes.on("error", (err) => finishAbruptStream(err instanceof Error ? err.message : "upstream stream error"));
+            upstreamRes.on("aborted", () => finishAbruptStream("upstream stream aborted"));
+            upstreamRes.on("close", () => finishAbruptStream("upstream connection closed prematurely"));
+          },
+        );
+        upstreamReqRef = upstreamReq;
+        upstreamReq.setNoDelay?.(true);
+
+        upstreamReq.on("timeout", () => {
+          upstreamReq.destroy();
+          if (!clientAborted && !res.headersSent && !res.closed && !res.destroyed && !res.writableEnded) {
+            writeJsonResponse(res, 504, { error: { message: "Upstream model server timed out." } });
+          } else if (!res.writableEnded && !res.closed && !res.destroyed) {
+            res.end();
+          }
+          settle("done");
+        });
+
+        upstreamReq.on("error", (err) => {
+          if (clientAborted || abortController.signal.aborted) {
+            settle("done");
+            return;
+          }
+          if (canRetryLocal && !res.headersSent) {
+            retryReason = "error";
+            settle("retry");
+            return;
+          }
+          const errCode = (err as NodeJS.ErrnoException | null)?.code;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (
+            canRetryPreHeader503 &&
+            !res.headersSent &&
+            upstreamReq.reusedSocket &&
+            (errCode === "ECONNRESET" || /socket hang up/i.test(errMsg))
+          ) {
+            retryReason = "shutting_down";
+            settle("retry");
+            return;
+          }
+          if (!res.headersSent && !res.closed && !res.destroyed && !res.writableEnded) {
+            writeJsonResponse(res, 502, {
+              error: { message: `Upstream model server error: ${errMsg}` },
+            });
+          } else if (!res.writableEnded && !res.closed && !res.destroyed) {
+            res.end();
+          }
+          settle("done");
+        });
+
+        upstreamReq.end(rawBody);
       });
 
-      upstreamReq.end(rawBody);
-    });
+      if (outcome !== "retry") break;
+    }
     return true;
   }
 

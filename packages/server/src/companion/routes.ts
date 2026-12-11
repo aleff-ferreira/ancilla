@@ -411,6 +411,7 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
     }
     const source = body["source"] === "voice" ? "voice" : "text";
     const project = body["project"] === null ? null : strOpt(body["project"]) ?? undefined;
+    const activeSessionId = body["activeSessionId"] === null ? null : strOpt(body["activeSessionId"]) ?? undefined;
     const createIfMissing = body["createIfMissing"] === true;
     const clientTurnId = strOpt(body["clientTurnId"]);
     const title = strOpt(body["title"]);
@@ -420,6 +421,7 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
         text,
         source,
         ...(project !== undefined ? { project } : {}),
+        ...(activeSessionId !== undefined ? { activeSessionId } : {}),
         createIfMissing,
         clientTurnId,
         deviceId: effectiveDeviceId,

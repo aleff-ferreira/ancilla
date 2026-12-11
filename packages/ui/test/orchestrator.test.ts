@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ControllerProvider } from "../src/app/context.js";
 import type { AncillaClient, EventHandler } from "../src/client.js";
 import { OrchestratorBar } from "../src/components/orchestrator/OrchestratorBar.js";
-import { OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
+import { OrchestratorLiveChangeComposer, OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
+import { OrchestratorStrategyControls } from "../src/components/orchestrator/OrchestratorStudioModal.js";
 import { Transcript } from "../src/components/thread/Transcript.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
 import { AncillaController, type Platform } from "../src/model/controller.js";
@@ -15,10 +16,13 @@ import {
   defaultOrchestratorDraft,
   filterOrchestratorCatalog,
   groupCatalogByAccount,
+  loadPersistedOrchestratorDraft,
+  ORCHESTRATOR_DRAFT_STORAGE_KEY,
   orchestratorEnded,
   orchestratorLive,
   reconcileOrchestratorRuns,
   resolveInitialOrchestratorDraft,
+  savePersistedOrchestratorDraft,
   selectionRefKey,
 } from "../src/model/orchestrator.js";
 import type {
@@ -890,5 +894,688 @@ describe("orchestrator React component rendering (SSR)", () => {
     assert.match(convergedHtml, /Checklist 1\/1/);
     // Finished run with wave: 3 but waves.length: 2 clamps display to W2/6 instead of phantom W3/6
     assert.match(convergedHtml, /W2\/6/);
+
+    // Repair-Aware Resilience telemetry strip + Repair / Restart / Hedge wave badges
+    const resilientRun: OrchestratorRunView = {
+      ...completedRun,
+      runId: "orch-ssr-resilient",
+      config: {
+        ...completedRun.config,
+        strategy: "repair-aware",
+        executionRegime: "auto",
+        recoveryPolicy: "adaptive",
+        hedgePolicy: "adaptive-voi",
+      },
+      waves: [
+        ...completedRun.waves,
+        {
+          ...completedRun.waves[0]!,
+          wave: 2,
+          kind: "repair",
+          goal: "Selective local repair of A1",
+        },
+        {
+          ...completedRun.waves[0]!,
+          wave: 3,
+          kind: "hedge",
+          goal: "Anticipatory backup evidence",
+        },
+      ],
+      resilience: {
+        stateEpoch: 3,
+        activeRegime: "coordinated-team",
+        regimeRationale: "Complementary evidence team active.",
+        effectiveWorkspaceAccess: "read-only",
+        premises: [],
+        changeEvents: [
+          {
+            eventId: "ev-1",
+            kind: "evidence",
+            premiseId: "ev:api-spec",
+            action: "invalidate",
+            summary: "Primary spec invalidated",
+            timestamp: "2026-12-10T00:00:02.000Z",
+          },
+        ],
+        recoveryDecisions: [],
+        costBreakdown: {
+          primaryTokens: 2000,
+          preparationTokens: 650,
+          canaryTokens: 140,
+          repairTokens: 850,
+          verificationTokens: 0,
+          coordinationTokens: 1000,
+          restartTokens: 0,
+          wastedStaleTokens: 350,
+          totalTokens: 4990,
+          abortedStaleCalls: 1,
+          duplicateCallsBlocked: 2,
+          staleCommitsBlocked: 1,
+          lateCommitsAdmitted: 1,
+          survivedViaAltCount: 1,
+          earlyCutoffCount: 2,
+          implicitDepsCaught: 1,
+        },
+        validUnderLatestState: true,
+        staleIssues: [],
+        hedgeDriftSuspended: false,
+      },
+    };
+    const resilientHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: resilientRun, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(resilientHtml, /Epoch E3/);
+    assert.match(resilientHtml, /Valid Latest State/);
+    assert.match(resilientHtml, /Alt-Survived 1/);
+    assert.match(resilientHtml, /Early-Cutoff 2/);
+    assert.match(resilientHtml, /Stale Blocked 2/);
+    assert.match(resilientHtml, /Dup Blocked 2/);
+    assert.match(resilientHtml, /Wave 2 · Repair/);
+    assert.match(resilientHtml, /Wave 3 · Hedge/);
+  });
+
+  it("persists repair-aware draft strategy, prevents stateEpoch regression in reconcileOrchestratorRuns, and wires controller.injectOrchestratorChange", async () => {
+    // 1. Persisted draft must preserve strategy="repair-aware" across page reloads!
+    const storage = new Map<string, string>();
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+      },
+    };
+    try {
+      const draft = { ...defaultOrchestratorDraft(), strategy: "repair-aware" as const };
+      savePersistedOrchestratorDraft(draft);
+      assert.ok(storage.has(ORCHESTRATOR_DRAFT_STORAGE_KEY));
+      const reloaded = loadPersistedOrchestratorDraft();
+      assert.equal(reloaded.strategy, "repair-aware");
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+
+    // 2. reconcileOrchestratorRuns must refuse delayed lower-stateEpoch snapshots and accept higher-stateEpoch recovery snapshots!
+    const catalog = makeCatalog();
+    const cfg: OrchestratorConfigView = {
+      orchestrator: catalog.presets[0]!.orchestrator,
+      executors: catalog.presets[0]!.executors,
+      strategy: "repair-aware",
+      verificationPolicy: "off",
+      workspaceAccess: "workspace-write",
+      maxWaves: 6,
+      maxParallel: 4,
+      executorTimeoutMs: 360_000,
+      orchestratorTimeoutMs: 180_000,
+    };
+    const bp = makeBlueprint(cfg, catalog);
+    const makeLiveRun = (epoch: number, phase: OrchestratorRunView["phase"]): OrchestratorRunView => ({
+      runId: "orch-epoch-1",
+      sessionId: "s-orch",
+      status: "running",
+      phase,
+      prompt: "Epoch test",
+      wave: 2,
+      maxWaves: 6,
+      blueprint: bp,
+      config: cfg,
+      waves: [],
+      blackboard: [],
+      synergiesTriggered: [],
+      resilience: {
+        stateEpoch: epoch,
+        activeRegime: "coordinated-team",
+        regimeRationale: "Team",
+        effectiveWorkspaceAccess: epoch >= 2 ? "read-only" : "workspace-write",
+        premises: [],
+        changeEvents: [],
+        recoveryDecisions: [],
+        costBreakdown: {
+          primaryTokens: 0,
+          preparationTokens: 0,
+          canaryTokens: 0,
+          repairTokens: 0,
+          verificationTokens: 0,
+          coordinationTokens: 0,
+          restartTokens: 0,
+          wastedStaleTokens: 0,
+          totalTokens: 0,
+          abortedStaleCalls: 0,
+          duplicateCallsBlocked: 0,
+          staleCommitsBlocked: 0,
+          lateCommitsAdmitted: 0,
+          survivedViaAltCount: 0,
+          earlyCutoffCount: 0,
+          implicitDepsCaught: 0,
+        },
+        validUnderLatestState: true,
+        staleIssues: [],
+        hedgeDriftSuspended: false,
+      },
+      synthesis: null,
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+      createdAt: "2026-10-01T00:05:00.000Z",
+      startedAt: "2026-10-01T00:05:00.000Z",
+      endedAt: null,
+    });
+
+    const atEpoch2 = makeLiveRun(2, "repairing");
+    const staleEpoch1 = makeLiveRun(1, "synthesizing");
+    const kept = reconcileOrchestratorRuns([atEpoch2], [staleEpoch1]);
+    assert.equal(kept[0]?.resilience?.stateEpoch, 2, "Stale lower-epoch snapshot must not overwrite newer epoch");
+
+    const epoch3Reopen = makeLiveRun(3, "planning");
+    const advanced = reconcileOrchestratorRuns([makeLiveRun(2, "synthesizing")], [epoch3Reopen]);
+    assert.equal(advanced[0]?.resilience?.stateEpoch, 3, "Higher-epoch recovery snapshot must supersede mid-synthesis snapshot");
+    assert.equal(advanced[0]?.phase, "planning");
+
+    // 3. AncillaController.injectOrchestratorChange calls client and reconciles run state!
+    const injectedCalls: Array<{ runId: string; change: unknown }> = [];
+    const client = new Proxy(
+      {
+        subscribe: () => () => {},
+        async injectOrchestratorChange(runId: string, change: unknown) {
+          injectedCalls.push({ runId, change });
+          return { accepted: true, run: makeLiveRun(2, "repairing") };
+        },
+      },
+      {
+        get(target, prop, recv) {
+          if (prop in target) return Reflect.get(target, prop, recv);
+          return async () => ({});
+        },
+      },
+    ) as unknown as AncillaClient;
+    const platform: Platform = {
+      loadPrefs: () => null,
+      savePrefs: () => {},
+      readHash: () => "",
+      writeHash: () => {},
+      onHashChange: () => () => {},
+      now: () => Date.now(),
+      schedule: (fn, ms) => setTimeout(fn, ms),
+      cancel: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      focused: () => true,
+    };
+    const ctrl = new AncillaController(client, platform);
+    ctrl.store.set((s) => ({
+      ...s,
+      sessionsLoaded: true,
+      route: { kind: "thread", sessionId: "s-orch" },
+      sessions: { "s-orch": SESSION },
+      threads: {
+        "s-orch": {
+          load: "ready",
+          error: null,
+          readOnly: false,
+          readOnlyReason: null,
+          truncated: false,
+          fold: emptyFold(),
+          attachments: [],
+          shellRuns: [],
+          researchRuns: [],
+          orchestratorRuns: [makeLiveRun(1, "executing")],
+          stalled: false,
+        },
+      },
+    }));
+    const accepted = await ctrl.injectOrchestratorChange("orch-epoch-1", {
+      kind: "permission",
+      action: "revoke",
+      premiseId: "perm:workspace",
+      summary: "Freeze writes",
+      newWorkspaceAccess: "read-only",
+    });
+    assert.equal(accepted, true);
+    assert.equal(injectedCalls.length, 1);
+    assert.equal(ctrl.store.get().threads["s-orch"]?.orchestratorRuns?.[0]?.resilience?.stateEpoch, 2);
+    assert.equal(ctrl.store.get().threads["s-orch"]?.orchestratorRuns?.[0]?.resilience?.effectiveWorkspaceAccess, "read-only");
+  });
+
+  it("renders repair-aware Studio strategy overrides, forwards them through controller, and renders RunRow recoveryDecisions inspector + quick live change composer", async () => {
+    const catalog = makeCatalog();
+
+    // 1. OrchestratorStrategyControls hides overrides under "adaptive" and shows them with sane defaults under "repair-aware"
+    const adaptiveDraft = { ...defaultOrchestratorDraft(), strategy: "adaptive" as const };
+    const adaptiveHtml = renderToStaticMarkup(
+      createElement(OrchestratorStrategyControls, {
+        draft: adaptiveDraft,
+        hasWorkspace: true,
+        onUpdate: () => {},
+      }),
+    );
+    assert.match(adaptiveHtml, /Repair-Aware Adaptive/);
+    assert.doesNotMatch(adaptiveHtml, /data-repair-aware-controls="true"/, "Non-repair-aware strategies must stay uncluttered");
+
+    const repairDraft = {
+      ...defaultOrchestratorDraft(),
+      strategy: "repair-aware" as const,
+      executionRegime: "peer-handoff" as const,
+      recoveryPolicy: "local-repair" as const,
+      hedgePolicy: "proactive-canary" as const,
+    };
+    const repairHtml = renderToStaticMarkup(
+      createElement(OrchestratorStrategyControls, {
+        draft: repairDraft,
+        hasWorkspace: true,
+        onUpdate: () => {},
+      }),
+    );
+    assert.match(repairHtml, /data-repair-aware-controls="true"/);
+    assert.match(repairHtml, /Execution Regime/);
+    assert.match(repairHtml, /Recovery Policy/);
+    assert.match(repairHtml, /Anticipatory Preparation/);
+    assert.match(repairHtml, /aria-pressed="true"[^>]*>Peer Handoff</);
+    assert.match(repairHtml, /aria-pressed="true"[^>]*>Local Repair</);
+    assert.match(repairHtml, /aria-pressed="true"[^>]*>Canary Probe</);
+
+    // 2. Persisted draft round-trips optional regime/recovery/hedge overrides and ignores invalid values
+    const storage = new Map<string, string>();
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+      },
+    };
+    try {
+      savePersistedOrchestratorDraft(repairDraft);
+      const reloaded = loadPersistedOrchestratorDraft();
+      assert.equal(reloaded.strategy, "repair-aware");
+      assert.equal(reloaded.executionRegime, "peer-handoff");
+      assert.equal(reloaded.recoveryPolicy, "local-repair");
+      assert.equal(reloaded.hedgePolicy, "proactive-canary");
+
+      storage.set(
+        ORCHESTRATOR_DRAFT_STORAGE_KEY,
+        JSON.stringify({
+          ...repairDraft,
+          executionRegime: "bogus",
+          recoveryPolicy: "invalid",
+          hedgePolicy: 123,
+        }),
+      );
+      const cleaned = loadPersistedOrchestratorDraft();
+      assert.equal(cleaned.executionRegime, undefined);
+      assert.equal(cleaned.recoveryPolicy, undefined);
+      assert.equal(cleaned.hedgePolicy, undefined);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+
+    // 3. Controller forwards repair-aware overrides to compileOrchestratorBlueprint & startOrchestratorRun (and omits them for adaptive)
+    const blueprintPayloads: Array<Record<string, unknown>> = [];
+    const startedConfigs: Array<Record<string, unknown>> = [];
+    const fakeClient = new Proxy(
+      {
+        subscribe: () => () => {},
+        async listOrchestratorModels() {
+          return catalog;
+        },
+        async compileOrchestratorBlueprint(payload: Record<string, unknown>) {
+          blueprintPayloads.push(payload);
+          const cfg: OrchestratorConfigView = {
+            orchestrator: payload.orchestrator as OrchestratorConfigView["orchestrator"],
+            executors: payload.executors as OrchestratorConfigView["executors"],
+            strategy: (payload.strategy as OrchestratorConfigView["strategy"]) ?? "adaptive",
+            verificationPolicy: (payload.verificationPolicy as OrchestratorConfigView["verificationPolicy"]) ?? "auto",
+            workspaceAccess: (payload.workspaceAccess as OrchestratorConfigView["workspaceAccess"]) ?? "workspace-write",
+            maxWaves: Number(payload.maxWaves ?? 4),
+            maxParallel: Number(payload.maxParallel ?? 4),
+            executorTimeoutMs: 360_000,
+            orchestratorTimeoutMs: 180_000,
+            ...(payload.executionRegime ? { executionRegime: payload.executionRegime as OrchestratorConfigView["executionRegime"] } : {}),
+            ...(payload.recoveryPolicy ? { recoveryPolicy: payload.recoveryPolicy as OrchestratorConfigView["recoveryPolicy"] } : {}),
+            ...(payload.hedgePolicy ? { hedgePolicy: payload.hedgePolicy as OrchestratorConfigView["hedgePolicy"] } : {}),
+          };
+          return { blueprint: makeBlueprint(cfg, catalog), config: cfg };
+        },
+        async startOrchestratorRun(sessionId: string, prompt: string, config: Record<string, unknown>) {
+          startedConfigs.push(config);
+          const cfg = config as unknown as OrchestratorConfigView;
+          return {
+            runId: `run-${startedConfigs.length}`,
+            sessionId,
+            status: "completed",
+            phase: "done",
+            prompt,
+            wave: 1,
+            maxWaves: cfg.maxWaves ?? 4,
+            blueprint: makeBlueprint(cfg, catalog),
+            config: cfg,
+            waves: [],
+            blackboard: [],
+            synergiesTriggered: [],
+            synthesis: "Done",
+            synthesisPath: null,
+            failure: null,
+            usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+            createdAt: "2026-10-01T00:05:00.000Z",
+            startedAt: "2026-10-01T00:05:00.000Z",
+            endedAt: "2026-10-01T00:05:05.000Z",
+          } as OrchestratorRunView;
+        },
+      },
+      {
+        get(target, prop, recv) {
+          if (prop in target) return Reflect.get(target, prop, recv);
+          return async () => ({});
+        },
+      },
+    ) as unknown as AncillaClient;
+
+    const platform: Platform = {
+      loadPrefs: () => null,
+      savePrefs: () => {},
+      readHash: () => "",
+      writeHash: () => {},
+      onHashChange: () => () => {},
+      now: () => Date.now(),
+      schedule: (fn, ms) => setTimeout(fn, ms),
+      cancel: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      focused: () => true,
+    };
+    const ctrl = new AncillaController(fakeClient, platform);
+    ctrl.store.set((s) => ({
+      ...s,
+      sessionsLoaded: true,
+      route: { kind: "thread", sessionId: "s-orch" },
+      sessions: { "s-orch": SESSION },
+      threads: {
+        "s-orch": {
+          load: "ready",
+          error: null,
+          readOnly: false,
+          readOnlyReason: null,
+          truncated: false,
+          fold: emptyFold(),
+          attachments: [],
+          shellRuns: [],
+          researchRuns: [],
+          orchestratorRuns: [],
+          stalled: false,
+        },
+      },
+    }));
+    await ctrl.loadOrchestratorCatalog(true);
+
+    // Choose repair-aware without explicit overrides -> sane defaults ("auto", "adaptive", "adaptive-voi")
+    ctrl.updateOrchestratorOptions({ strategy: "repair-aware" });
+    await ctrl.startOrchestratorRun("s-orch", "Default repair-aware run");
+    assert.equal(startedConfigs[0]?.["strategy"], "repair-aware");
+    assert.equal(startedConfigs[0]?.["executionRegime"], "auto");
+    assert.equal(startedConfigs[0]?.["recoveryPolicy"], "adaptive");
+    assert.equal(startedConfigs[0]?.["hedgePolicy"], "adaptive-voi");
+
+    // Apply explicit overrides
+    ctrl.updateOrchestratorOptions({
+      executionRegime: "direct-single",
+      recoveryPolicy: "restart",
+      hedgePolicy: "off",
+    });
+    await ctrl.startOrchestratorRun("s-orch", "Overridden repair-aware run");
+    assert.equal(startedConfigs[1]?.["executionRegime"], "direct-single");
+    assert.equal(startedConfigs[1]?.["recoveryPolicy"], "restart");
+    assert.equal(startedConfigs[1]?.["hedgePolicy"], "off");
+    assert.equal(blueprintPayloads.at(-1)?.["executionRegime"], "direct-single");
+
+    // Switching back to adaptive must NOT leak repair-aware overrides
+    ctrl.updateOrchestratorOptions({ strategy: "adaptive" });
+    await ctrl.startOrchestratorRun("s-orch", "Back to adaptive");
+    assert.equal(startedConfigs[2]?.["strategy"], "adaptive");
+    assert.equal(startedConfigs[2]?.["executionRegime"], undefined);
+    assert.equal(startedConfigs[2]?.["recoveryPolicy"], undefined);
+    assert.equal(startedConfigs[2]?.["hedgePolicy"], undefined);
+
+    // 4. OrchestratorRunRow renders collapsed recoveryDecisions drawer, stale issues, drift-paused, and dispatch badges
+    const cfg: OrchestratorConfigView = {
+      orchestrator: catalog.presets[0]!.orchestrator,
+      executors: catalog.presets[0]!.executors,
+      strategy: "repair-aware",
+      executionRegime: "auto",
+      recoveryPolicy: "adaptive",
+      hedgePolicy: "adaptive-voi",
+      verificationPolicy: "off",
+      workspaceAccess: "workspace-write",
+      maxWaves: 6,
+      maxParallel: 4,
+      executorTimeoutMs: 360_000,
+      orchestratorTimeoutMs: 180_000,
+    };
+    const bp = makeBlueprint(cfg, catalog);
+    const runWithDecisions: OrchestratorRunView = {
+      runId: "orch-decisions-1",
+      sessionId: "s-orch",
+      status: "completed",
+      phase: "done",
+      prompt: "Inspect recovery log",
+      wave: 2,
+      maxWaves: 6,
+      blueprint: bp,
+      config: cfg,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "Primary work",
+          orchestratorThought: "Dispatch work",
+          startedAt: "2026-10-01T00:01:00.000Z",
+          endedAt: "2026-10-01T00:01:10.000Z",
+          dispatches: [
+            {
+              dispatchId: "w1-d1",
+              wave: 1,
+              agentKey: "exec_1",
+              callsign: "AGENT-1",
+              modelId: "gpt-6.2-astra",
+              displayLabel: "GPT-6.2 Astra",
+              providerId: "codex",
+              accountId: null,
+              role: "Implementer",
+              mode: "read-only",
+              taskTitle: "Inspect primary spec",
+              instructions: "Inspect",
+              dependsOnArtifacts: [],
+              verifyArtifactId: null,
+              expectedOutput: null,
+              lateAdmitted: true,
+              status: "completed",
+              activity: "Completed",
+              preview: "Done",
+              toolCalls: 1,
+              startedAt: "2026-10-01T00:01:00.000Z",
+              endedAt: "2026-10-01T00:01:10.000Z",
+              durationMs: 10_000,
+              usage: null,
+              artifactId: "A1",
+              error: null,
+            },
+          ],
+        },
+      ],
+      blackboard: [
+        {
+          artifactId: "A1",
+          wave: 1,
+          dispatchId: "w1-d1",
+          agentKey: "exec_1",
+          callsign: "AGENT-1",
+          modelId: "gpt-6.2-astra",
+          displayLabel: "GPT-6.2 Astra",
+          providerId: "codex",
+          role: "Implementer",
+          mode: "read-only",
+          taskTitle: "Inspect primary spec",
+          summary: "Survived via backup",
+          content: "Survived via backup",
+          keyFindings: ["Backup held"],
+          filesModified: [],
+          mediaMarkdown: [],
+          uncertainties: [],
+          confidence: "high",
+          verdict: null,
+          verifiedArtifactId: null,
+          validityState: "survived-via-alt",
+          createdAt: "2026-10-01T00:01:10.000Z",
+        },
+      ],
+      synergiesTriggered: [],
+      resilience: {
+        stateEpoch: 2,
+        activeRegime: "coordinated-team",
+        regimeRationale: "Team active",
+        effectiveWorkspaceAccess: "read-only",
+        premises: [
+          {
+            id: "ev:api-spec",
+            kind: "evidence",
+            label: "API spec",
+            version: 2,
+            epoch: 2,
+            status: "invalidated",
+            correlationGroup: "domain:api",
+          },
+        ],
+        changeEvents: [
+          {
+            eventId: "chg-1",
+            kind: "evidence",
+            premiseId: "ev:api-spec",
+            action: "invalidate",
+            summary: "Primary spec invalidated",
+            timestamp: "2026-10-01T00:01:05.000Z",
+          },
+        ],
+        recoveryDecisions: [
+          {
+            epoch: 2,
+            action: "survive-alt",
+            blastRadius: 0.25,
+            affectedArtifactIds: ["A1"],
+            preservedArtifactIds: ["A1"],
+            rationale: "Artifact A1 survived via uncorrelated backup justification.",
+            timestamp: "2026-10-01T00:01:06.000Z",
+          },
+          {
+            epoch: 2,
+            action: "hedge-skip-drift",
+            blastRadius: 0,
+            affectedArtifactIds: [],
+            preservedArtifactIds: [],
+            rationale: "Drift circuit-breaker paused speculative hedges after shift.",
+            timestamp: "2026-10-01T00:01:07.000Z",
+          },
+        ],
+        costBreakdown: {
+          primaryTokens: 1000,
+          preparationTokens: 300,
+          canaryTokens: 0,
+          repairTokens: 0,
+          verificationTokens: 0,
+          coordinationTokens: 500,
+          restartTokens: 0,
+          wastedStaleTokens: 0,
+          totalTokens: 1800,
+          abortedStaleCalls: 0,
+          duplicateCallsBlocked: 0,
+          staleCommitsBlocked: 0,
+          lateCommitsAdmitted: 1,
+          survivedViaAltCount: 1,
+          earlyCutoffCount: 0,
+          implicitDepsCaught: 0,
+        },
+        validUnderLatestState: true,
+        staleIssues: [],
+        hedgeDriftSuspended: true,
+      },
+      synthesis: "Done cleanly.",
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, totalTokens: 150 },
+      createdAt: "2026-10-01T00:01:00.000Z",
+      startedAt: "2026-10-01T00:01:00.000Z",
+      endedAt: "2026-10-01T00:01:20.000Z",
+    };
+
+    const rowStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      connection: "open",
+      sessions: { "s-orch": SESSION },
+    });
+    const rowHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: runWithDecisions, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(rowHtml, /Drift-Paused/);
+    assert.match(rowHtml, /data-recovery-decisions="true"/);
+    assert.match(rowHtml, /Recovery decisions \(2\)/);
+    assert.match(rowHtml, /survive-alt/);
+    assert.match(rowHtml, /blast 25%/);
+    assert.match(rowHtml, /Artifact A1 survived via uncorrelated backup justification/);
+    assert.match(rowHtml, /hedge-skip-drift/);
+    assert.match(rowHtml, /Late admitted/);
+    assert.match(rowHtml, /Alt-survived/);
+    assert.match(rowHtml, /State Change Events \(1\)/);
+    assert.match(rowHtml, /Primary spec invalidated/);
+
+    // 5. OrchestratorLiveChangeComposer renders quick change injection controls cleanly and prioritizes custom premises over system defaults
+    const composerHtml = renderToStaticMarkup(
+      createElement(OrchestratorLiveChangeComposer, {
+        premises: [
+          {
+            id: "req:mission",
+            kind: "requirement",
+            label: "Mission",
+            version: 1,
+            epoch: 1,
+            status: "valid",
+            correlationGroup: "req:root",
+          },
+          {
+            id: "perm:workspace",
+            kind: "permission",
+            label: "Workspace",
+            version: 1,
+            epoch: 1,
+            status: "valid",
+            correlationGroup: "perm:workspace",
+          },
+          ...runWithDecisions.resilience!.premises,
+          {
+            id: "ev:custom-live",
+            kind: "evidence",
+            label: "Live telemetry",
+            version: 1,
+            epoch: 1,
+            status: "valid",
+            correlationGroup: "domain:telemetry",
+          },
+        ],
+        currentAccess: "workspace-write",
+        onSubmit: () => {},
+        onCancel: () => {},
+      }),
+    );
+    assert.match(composerHtml, /data-live-change-composer="true"/);
+    assert.match(composerHtml, /Inject Live State Change/);
+    assert.match(composerHtml, /ev:api-spec/);
+    assert.match(composerHtml, /ev:custom-live/);
+    assert.ok(
+      composerHtml.indexOf("ev:custom-live") < composerHtml.indexOf("req:mission"),
+      "Custom active premises must appear before system req:mission / perm:workspace quick-pills",
+    );
+    assert.match(composerHtml, /Apply change/);
   });
 });

@@ -48,6 +48,14 @@ const FUNCTION_WORDS = new Set([
   "em", "no", "na", "nos", "nas", "por", "para", "com", "el", "la", "los", "las", "un", "una", "del", "al", "en", "con",
 ]);
 
+/** Common leading auxiliaries/verbs/quantifiers that must not open a multi-word phonetic rewrite (e.g. "can four" != "qwen4"). */
+const LEADING_AUX_WORDS = new Set([
+  "can", "could", "will", "would", "should", "shall", "may", "might", "must",
+  "do", "does", "did", "have", "has", "had", "been", "being", "am",
+  "get", "got", "give", "take", "make", "come", "came", "gone", "went", "need", "want", "put", "set", "run", "ran",
+  "ten", "only", "even", "just", "also", "very", "much", "more", "most", "some", "many", "each", "every", "than", "then",
+]);
+
 function foldAscii(raw: string): string {
   return raw
     .normalize("NFD")
@@ -55,9 +63,39 @@ function foldAscii(raw: string): string {
     .toLowerCase();
 }
 
+const SPOKEN_DIGITS: Readonly<Record<string, string>> = {
+  zero: "0",
+  cero: "0",
+  one: "1",
+  uno: "1",
+  two: "2",
+  dois: "2",
+  duas: "2",
+  dos: "2",
+  three: "3",
+  tres: "3",
+  four: "4",
+  quatro: "4",
+  cuatro: "4",
+  five: "5",
+  cinco: "5",
+  six: "6",
+  seis: "6",
+  seven: "7",
+  sete: "7",
+  siete: "7",
+  eight: "8",
+  oito: "8",
+  ocho: "8",
+  nine: "9",
+  nove: "9",
+  nueve: "9",
+};
+
 /** Maps a word or phrase to a compact cross-lingual phonetic skeleton. */
 export function phoneticSkeleton(raw: string): string {
-  let s = foldAscii(raw).replace(/[^a-z0-9]+/g, "");
+  const withDigits = foldAscii(raw).replace(/\b[a-z]+\b/g, (word) => SPOKEN_DIGITS[word] ?? word);
+  let s = withDigits.replace(/[^a-z0-9]+/g, "");
   if (s === "") return "";
   s = s
     .replace(/ph/g, "f")
@@ -65,6 +103,7 @@ export function phoneticSkeleton(raw: string): string {
     .replace(/ght/g, "t")
     .replace(/ck/g, "k")
     .replace(/qu/g, "k")
+    .replace(/qw/g, "k")
     .replace(/^kn/g, "n")
     .replace(/^wr/g, "r")
     .replace(/ew/g, "u")
@@ -132,9 +171,14 @@ interface VocabTarget {
 function buildTargets(vocabulary: readonly string[]): VocabTarget[] {
   const seen = new Set<string>();
   const targets: VocabTarget[] = [];
+  const hasExactEntry = (candidate: string): boolean => {
+    const lower = candidate.toLowerCase();
+    return vocabulary.some((v) => v.trim().toLowerCase() === lower);
+  };
   const add = (canonical: string, matchForm: string): void => {
     const skeleton = phoneticSkeleton(matchForm);
-    if (skeleton.length < 5) return;
+    const minSkeleton = /\d/.test(skeleton) ? 4 : 5;
+    if (skeleton.length < minSkeleton) return;
     const key = `${canonical.toLowerCase()}::${skeleton}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -144,15 +188,27 @@ function buildTargets(vocabulary: readonly string[]): VocabTarget[] {
 
   for (const raw of vocabulary) {
     const entry = raw.trim();
-    if (entry.length < 5) continue;
+    if (entry.length < 4) continue;
     add(entry, entry);
+    // Also index the bare slug after a HuggingFace org prefix (e.g. "medgemma-2-26B-A4B-it-GGUF" from "unsloth/...").
+    const slashIdx = entry.lastIndexOf("/");
+    const bare = slashIdx >= 0 ? entry.slice(slashIdx + 1) : entry;
+    if (bare !== entry && bare.length >= 4 && !hasExactEntry(bare)) {
+      add(entry, bare);
+    }
     // Also index the versionless stem of hyphenated model ids (e.g. "muse-wonder-full" for "muse-wonder-full-1.0")
     // unless that stem is itself a separate entry in `vocabulary`.
-    const stemMatch = /^([a-zA-Z][a-zA-Z0-9]*(?:[-_][a-zA-Z0-9]+)+?)[-_]v?\d+(?:\.\d+)*$/.exec(entry);
+    const stemMatch = /^([a-zA-Z][a-zA-Z0-9]*(?:[-_][a-zA-Z0-9]+)+?)[-_]v?\d+(?:\.\d+)*$/.exec(bare);
     if (stemMatch) {
       const stem = stemMatch[1]!;
-      const stemExistsAlone = vocabulary.some((v) => v.trim().toLowerCase() === stem.toLowerCase());
-      if (!stemExistsAlone) add(entry, stem);
+      if (!hasExactEntry(stem)) add(entry, stem);
+    }
+    // Also index the leading model-family+version prefix (e.g. "qwen4" from "qwen4-uncensored", "medgemma-2" from "medgemma-2-26B-A4B-it-GGUF")
+    // when no distinct entry already claims that short prefix.
+    const familyVersionMatch = /^([a-zA-Z]{3,}[0-9]+(?:\.[0-9]+)?|[a-zA-Z]{4,}[-_][0-9]+(?:\.[0-9]+)?)[-_].+$/.exec(bare);
+    if (familyVersionMatch) {
+      const prefix = familyVersionMatch[1]!;
+      if (!hasExactEntry(prefix)) add(entry, prefix);
     }
   }
   return targets;
@@ -290,14 +346,15 @@ export function groundUtterance(input: GroundingInput): GroundingOutput {
       const firstLower = foldAscii(slice[0]!.word);
       const lastLower = foldAscii(slice[slice.length - 1]!.word);
       // Do not allow spans that start or end with pure articles/prepositions unless internal to a phonetic match.
-      if (n > 1 && (FUNCTION_WORDS.has(firstLower) || FUNCTION_WORDS.has(lastLower))) continue;
-      if (n === 1 && (FUNCTION_WORDS.has(firstLower) || PROTECTED_SINGLE_WORDS.has(firstLower))) continue;
+      if (n > 1 && (FUNCTION_WORDS.has(firstLower) || FUNCTION_WORDS.has(lastLower) || LEADING_AUX_WORDS.has(firstLower))) continue;
+      if (n === 1 && (FUNCTION_WORDS.has(firstLower) || PROTECTED_SINGLE_WORDS.has(firstLower) || LEADING_AUX_WORDS.has(firstLower))) continue;
       if (slice.every((w) => FUNCTION_WORDS.has(foldAscii(w.word)))) continue;
 
       const charStart = slice[0]!.start;
       const charEnd = slice[slice.length - 1]!.end;
       const rawSpan = working.slice(charStart, charEnd);
       if (rawSpan.length < 4) continue;
+      const spanHasDigit = /\d/.test(rawSpan) || slice.some((w) => foldAscii(w.word) in SPOKEN_DIGITS);
 
       for (const target of targets) {
         if (rawSpan === target.canonical) continue;
@@ -306,9 +363,13 @@ export function groundUtterance(input: GroundingInput): GroundingOutput {
         if (n > maxAllowedWords) continue;
         // Prevent "glad you" ("gladyou") from matching "GlaDOS" while allowing "Glad us" ("gladus") -> "GlaDOS".
         if (n === 2 && target.wordCount === 1 && slice[1]!.word.toLowerCase() === "you") continue;
+        // Short 4-char digit-bearing targets (e.g. "qwen4") require an actual/spoken digit and stricter phonetic precision.
+        const isShortDigitTarget = target.skeleton.length === 4 && /\d/.test(target.skeleton);
+        if (isShortDigitTarget && !spanHasDigit) continue;
 
         const sim = phoneticSimilarity(rawSpan, target.matchForm);
-        if (sim >= tierBThreshold) {
+        const effectiveTierB = isShortDigitTarget ? Math.max(tierBThreshold, 0.9) : tierBThreshold;
+        if (sim >= effectiveTierB) {
           candidates.push({
             span: { wordStart: i, wordEnd: i + n - 1, charStart, charEnd, raw: rawSpan, words: slice.map((x) => x.word) },
             target,

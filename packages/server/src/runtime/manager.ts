@@ -91,6 +91,8 @@ export interface LoadModelOptions {
   parallelSlots?: number;
   kvCacheType?: "f16" | "q8_0" | "q4_0";
   keepExisting?: boolean;
+  /** Atomically acquires an active request lease before returning so the instance cannot be evicted or reaped in the gap. */
+  acquireLease?: boolean;
 }
 
 interface ResidentInstanceInternal {
@@ -561,9 +563,151 @@ export class LocalRuntimeManager {
 
   private readonly instances = new Map<string, ResidentInstanceInternal>();
   private readonly inflightLoads = new Map<string, Promise<ResidentInstanceInternal>>();
+  private readonly pendingLeases = new Map<
+    string,
+    {
+      instanceKey: string;
+      canonicalId: string;
+      minContextLength: number;
+      allowLargerContextReuse: boolean;
+      count: number;
+    }
+  >();
   private placementChain: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
+
+  private addPendingLease(params: {
+    instanceKey: string;
+    canonicalId: string;
+    minContextLength: number;
+    allowLargerContextReuse: boolean;
+  }): () => void {
+    const mapKey = `${params.instanceKey}|${params.allowLargerContextReuse ? "reuse" : "exact"}`;
+    const cur = this.pendingLeases.get(mapKey);
+    if (cur) {
+      cur.count += 1;
+    } else {
+      this.pendingLeases.set(mapKey, { ...params, count: 1 });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const entry = this.pendingLeases.get(mapKey);
+      if (!entry) return;
+      entry.count -= 1;
+      if (entry.count <= 0) this.pendingLeases.delete(mapKey);
+    };
+  }
+
+  private pendingLeaseCountFor(
+    inst: Pick<ResidentInstanceInternal, "instanceId" | "canonicalId" | "contextLength">,
+  ): number {
+    let total = 0;
+    for (const entry of this.pendingLeases.values()) {
+      if (entry.count <= 0) continue;
+      if (
+        entry.instanceKey === inst.instanceId ||
+        (entry.allowLargerContextReuse &&
+          entry.canonicalId === inst.canonicalId &&
+          inst.contextLength >= entry.minContextLength)
+      ) {
+        total += entry.count;
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Unpublishes and stops a local worker instance bound to `port` when an upstream request observes
+   * `"server is shutting down"` or a transport disconnect, so a retry spawns a healthy worker instead
+   * of hitting the dying port again.
+   */
+  async invalidateUnhealthyPort(port: number, reason: string): Promise<boolean> {
+    return await this.withPlacementLock(async () => {
+      let target: ResidentInstanceInternal | null = null;
+      for (const inst of this.instances.values()) {
+        if (inst.port === port) {
+          target = inst;
+          break;
+        }
+      }
+      if (!target) return false;
+      target.status = "stopping";
+      this.instances.delete(target.instanceId);
+      await this.stopInstance(target, reason);
+      return true;
+    });
+  }
+
+  private isInstanceBusy(inst: ResidentInstanceInternal): boolean {
+    return inst.activeRequests > 0 || inst.status === "starting" || this.pendingLeaseCountFor(inst) > 0;
+  }
+
+  private listInstancesForPlacement(): ResidentInstanceSnapshot[] {
+    return [...this.instances.values()].map((inst) => {
+      const snap = this.toSnapshot(inst);
+      const pending = this.pendingLeaseCountFor(inst);
+      return pending > 0 ? { ...snap, activeRequests: snap.activeRequests + pending } : snap;
+    });
+  }
+
+  private acquireLeaseForInstance(inst: ResidentInstanceInternal): () => void {
+    if (this.closed) {
+      throw new Error("Local runtime is shutting down.");
+    }
+    if (inst.status !== "ready" || this.instances.get(inst.instanceId) !== inst) {
+      throw new RuntimeBusyError(`Model "${inst.modelId}" is no longer ready (${inst.status}); retry request.`);
+    }
+    inst.activeRequests += 1;
+    inst.lastUsedAt = Date.now();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inst.activeRequests = Math.max(0, inst.activeRequests - 1);
+      inst.lastUsedAt = Date.now();
+    };
+  }
+
+  private tryAcquireInlineLease(inst: ResidentInstanceInternal): (() => void) | null {
+    if (this.closed || inst.status !== "ready" || this.instances.get(inst.instanceId) !== inst) {
+      return null;
+    }
+    inst.activeRequests += 1;
+    inst.lastUsedAt = Date.now();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inst.activeRequests = Math.max(0, inst.activeRequests - 1);
+      inst.lastUsedAt = Date.now();
+    };
+  }
+
+  private async stopInstanceIfIdleLocked(
+    inst: ResidentInstanceInternal,
+    reason: string,
+    opts: { saveSlotFilename?: string; idleCutoffMs?: number } = {},
+  ): Promise<boolean> {
+    if (this.instances.get(inst.instanceId) !== inst) return false;
+    if (inst.status !== "ready" || inst.activeRequests > 0 || this.pendingLeaseCountFor(inst) > 0) {
+      return false;
+    }
+    if (opts.idleCutoffMs !== undefined && inst.lastUsedAt >= opts.idleCutoffMs) {
+      return false;
+    }
+    // Atomically unpublish the instance BEFORE any async KV checkpoint or SIGTERM so no
+    // concurrent fast-path request can attach to a model that is about to shut down.
+    inst.status = "stopping";
+    this.instances.delete(inst.instanceId);
+    if (opts.saveSlotFilename && this.config.keepKvOnUnload && inst.backend === "llama.cpp" && inst.slotSavePath) {
+      await this.saveSlotBestEffort(inst, 0, opts.saveSlotFilename);
+    }
+    await this.stopInstance(inst, reason);
+    return true;
+  }
 
   private async withPlacementLock<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.placementChain;
@@ -656,18 +800,23 @@ export class LocalRuntimeManager {
     this.pruneStaleForkCheckpoints();
     if (this.config.idleUnloadSeconds <= 0) return;
     const cutoff = Date.now() - this.config.idleUnloadSeconds * 1000;
-    const stale: ResidentInstanceInternal[] = [];
+    const candidates: ResidentInstanceInternal[] = [];
     for (const inst of this.instances.values()) {
-      if (inst.status === "ready" && inst.activeRequests === 0 && inst.lastUsedAt < cutoff) {
-        stale.push(inst);
+      if (inst.status === "ready" && !this.isInstanceBusy(inst) && inst.lastUsedAt < cutoff) {
+        candidates.push(inst);
       }
     }
-    for (const inst of stale) {
-      if (this.config.keepKvOnUnload && inst.backend === "llama.cpp" && inst.slotSavePath) {
-        await this.saveSlotBestEffort(inst, 0, "idle_autosave.bin");
+    if (candidates.length === 0) return;
+    await this.withPlacementLock(async () => {
+      if (this.closed) return;
+      const freshCutoff = Date.now() - this.config.idleUnloadSeconds * 1000;
+      for (const inst of candidates) {
+        await this.stopInstanceIfIdleLocked(inst, "idle timeout", {
+          saveSlotFilename: "idle_autosave.bin",
+          idleCutoffMs: freshCutoff,
+        });
       }
-      await this.stopInstance(inst, "idle timeout");
-    }
+    });
   }
 
   private async saveSlotBestEffort(inst: ResidentInstanceInternal, slotId: number, filename: string): Promise<void> {
@@ -1353,6 +1502,7 @@ export class LocalRuntimeManager {
     port: number;
     resolvedModelId: string;
     acquireRequestLease: () => () => void;
+    releaseLease?: () => void;
   }> {
     if (!this.enabled) {
       throw new Error("Ancilla local runtime is disabled.");
@@ -1370,218 +1520,270 @@ export class LocalRuntimeManager {
     const requestedGpuIds = opts.gpuIds !== undefined ? opts.gpuIds : model.loadSettings.gpuIds;
     const gpuTag = requestedGpuIds && requestedGpuIds.length > 0 ? `@gpu:${[...requestedGpuIds].sort((a, b) => a - b).join(",")}` : "";
     const instanceKey = `${model.canonicalId}@${contextLength}${gpuTag}`;
+    const acquireLease = opts.acquireLease === true;
 
-    // Fast path: already resident and ready.
-    const existing =
-      this.instances.get(instanceKey) ??
-      (!opts.gpuIds && !opts.contextLength
-        ? this.getResidentInstance(modelId, { minContextLength: contextLength })
-        : null);
-    if (existing && existing.status === "ready") {
-      existing.lastUsedAt = Date.now();
-      return this.wrapInstanceHandle(existing);
-    }
+    for (let attemptIdx = 0; attemptIdx < 2; attemptIdx += 1) {
+      // Fast path: already resident and ready.
+      const existing =
+        this.instances.get(instanceKey) ??
+        (!opts.gpuIds && !opts.contextLength
+          ? this.getResidentInstance(modelId, { minContextLength: contextLength })
+          : null);
+      if (existing && existing.status === "ready" && this.instances.get(existing.instanceId) === existing) {
+        existing.lastUsedAt = Date.now();
+        if (acquireLease) {
+          const releaseLease = this.acquireLeaseForInstance(existing);
+          return this.wrapInstanceHandle(existing, releaseLease);
+        }
+        return this.wrapInstanceHandle(existing);
+      }
 
-    // Deduplicate concurrent cold loads for the exact same instance key.
-    const inflight = this.inflightLoads.get(instanceKey);
-    if (inflight) {
-      const loaded = await inflight;
-      loaded.lastUsedAt = Date.now();
-      return this.wrapInstanceHandle(loaded);
-    }
-
-    const loadTask = (async () => {
-      const effectiveModel: DiscoveredLocalModel = {
-        ...model,
-        contextLength,
-        loadSettings: {
-          ...model.loadSettings,
-          contextLength,
-          parallelSlots,
-          kvCacheType,
-        },
-      };
-
-      const tryPlanAndSpawn = async (includeMtp: boolean): Promise<{
-        spawned: Awaited<ReturnType<LocalRuntimeManager["spawnInstanceLocked"]>>;
-        plan: GpuPlacementPlan;
-      }> => {
-        for (let waitRound = 0; waitRound < 6; waitRound += 1) {
-          const outcome = await this.withPlacementLock(async () => {
-            const already =
-              this.instances.get(instanceKey) ??
-              (!opts.gpuIds && !opts.contextLength
-                ? this.getResidentInstance(modelId, { minContextLength: contextLength })
-                : null);
-            if (already && already.status === "ready") {
-              return { kind: "ready" as const, inst: already };
-            }
-
-            const hardware = await collectLocalHardware(this.exec);
-            const plan = planGpuPlacement({
-              model: effectiveModel,
-              gpus: hardware.gpus,
-              resident: this.listInstances(),
-              requestedGpuIds,
-              cohostPolicy: this.config.cohostPolicy,
-              keepExisting: opts.keepExisting,
-            });
-            if (plan.conflictReason) {
-              if (plan.blockedByStarting) {
-                const otherStarting = [...this.inflightLoads.entries()]
-                  .filter(([k]) => k !== instanceKey)
-                  .map(([, p]) => p);
-                if (otherStarting.length > 0 && waitRound < 5) {
-                  return { kind: "wait" as const, waiters: otherStarting };
-                }
-              }
-              throw new RuntimeBusyError(plan.conflictReason);
-            }
-
-            for (const evictId of plan.evictIds) {
-              const target = this.instances.get(evictId);
-              if (!target) continue;
-              if (target.activeRequests > 0 || target.status === "starting") {
-                throw new RuntimeBusyError(
-                  `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
-                );
-              }
-              if (this.config.keepKvOnUnload && target.backend === "llama.cpp" && target.slotSavePath) {
-                await this.saveSlotBestEffort(target, 0, "evict_autosave.bin");
-              }
-              await this.stopInstance(target, `evicted for ${model.id}`);
-            }
-
-            const spawned = await this.spawnInstanceLocked({
-              instanceId: instanceKey,
-              model: effectiveModel,
+      const releasePending = acquireLease
+        ? this.addPendingLease({
+            instanceKey,
+            canonicalId: model.canonicalId,
+            minContextLength: contextLength,
+            allowLargerContextReuse: !opts.gpuIds && !opts.contextLength,
+          })
+        : null;
+      try {
+        // Deduplicate concurrent cold loads for the exact same instance key.
+        let loadTask = this.inflightLoads.get(instanceKey);
+        if (!loadTask) {
+          loadTask = (async () => {
+            const effectiveModel: DiscoveredLocalModel = {
+              ...model,
               contextLength,
-              parallelSlots,
-              kvCacheType,
-              gpuIds: plan.gpuIds,
-              fitMode: model.loadSettings.fitMode ?? plan.fitMode,
-              estimatedVramMiB: plan.estimatedVramMiB,
-              includeMtp,
-            });
-            return { kind: "spawned" as const, spawned, plan };
-          });
-
-          if (outcome.kind === "ready") {
-            return {
-              spawned: {
-                inst: outcome.inst,
-                usedKvUnified: false,
-                usedKvUnifiedPerSlot: false,
-                getExitState: () => ({ exitedCode: null, exitedSignal: null, spawnError: null }),
-              },
-              plan: {
-                gpuIds: outcome.inst.gpuIds,
-                evictIds: [],
-                fitMode: "on",
-                estimatedVramMiB: outcome.inst.estimatedVramMiB,
+              loadSettings: {
+                ...model.loadSettings,
+                contextLength,
+                parallelSlots,
+                kvCacheType,
               },
             };
+
+            const tryPlanAndSpawn = async (includeMtp: boolean): Promise<{
+              spawned: Awaited<ReturnType<LocalRuntimeManager["spawnInstanceLocked"]>>;
+              plan: GpuPlacementPlan;
+            }> => {
+              for (let waitRound = 0; waitRound < 6; waitRound += 1) {
+                const outcome = await this.withPlacementLock(async () => {
+                  const already =
+                    this.instances.get(instanceKey) ??
+                    (!opts.gpuIds && !opts.contextLength
+                      ? this.getResidentInstance(modelId, { minContextLength: contextLength })
+                      : null);
+                  if (already && already.status === "ready" && this.instances.get(already.instanceId) === already) {
+                    return { kind: "ready" as const, inst: already };
+                  }
+
+                  const hardware = await collectLocalHardware(this.exec);
+                  const plan = planGpuPlacement({
+                    model: effectiveModel,
+                    gpus: hardware.gpus,
+                    resident: this.listInstancesForPlacement(),
+                    requestedGpuIds,
+                    cohostPolicy: this.config.cohostPolicy,
+                    keepExisting: opts.keepExisting,
+                  });
+                  if (plan.conflictReason) {
+                    if (plan.blockedByStarting) {
+                      const otherStarting = [...this.inflightLoads.entries()]
+                        .filter(([k]) => k !== instanceKey)
+                        .map(([, p]) => p);
+                      if (otherStarting.length > 0 && waitRound < 5) {
+                        return { kind: "wait" as const, waiters: otherStarting };
+                      }
+                    }
+                    throw new RuntimeBusyError(plan.conflictReason);
+                  }
+
+                  for (const evictId of plan.evictIds) {
+                    const target = this.instances.get(evictId);
+                    if (!target) continue;
+                    if (this.isInstanceBusy(target)) {
+                      throw new RuntimeBusyError(
+                        `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                      );
+                    }
+                    const stopped = await this.stopInstanceIfIdleLocked(target, `evicted for ${model.id}`, {
+                      saveSlotFilename: "evict_autosave.bin",
+                    });
+                    if (!stopped && this.instances.get(evictId) === target) {
+                      throw new RuntimeBusyError(
+                        `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                      );
+                    }
+                  }
+
+                  const spawned = await this.spawnInstanceLocked({
+                    instanceId: instanceKey,
+                    model: effectiveModel,
+                    contextLength,
+                    parallelSlots,
+                    kvCacheType,
+                    gpuIds: plan.gpuIds,
+                    fitMode: model.loadSettings.fitMode ?? plan.fitMode,
+                    estimatedVramMiB: plan.estimatedVramMiB,
+                    includeMtp,
+                  });
+                  return { kind: "spawned" as const, spawned, plan };
+                });
+
+                if (outcome.kind === "ready") {
+                  return {
+                    spawned: {
+                      inst: outcome.inst,
+                      usedKvUnified: false,
+                      usedKvUnifiedPerSlot: false,
+                      getExitState: () => ({ exitedCode: null, exitedSignal: null, spawnError: null }),
+                    },
+                    plan: {
+                      gpuIds: outcome.inst.gpuIds,
+                      evictIds: [],
+                      fitMode: "on",
+                      estimatedVramMiB: outcome.inst.estimatedVramMiB,
+                    },
+                  };
+                }
+                if (outcome.kind === "wait") {
+                  await Promise.allSettled(outcome.waiters);
+                  continue;
+                }
+                return { spawned: outcome.spawned, plan: outcome.plan };
+              }
+              throw new RuntimeBusyError(`GPUs remained busy while scheduling "${model.id}".`);
+            };
+
+            const wantMtp = effectiveModel.hasMtp && effectiveModel.loadSettings.useMtp !== false;
+            const attempt = await tryPlanAndSpawn(wantMtp);
+            if (attempt.spawned.inst.status === "ready") {
+              return attempt.spawned.inst;
+            }
+
+            try {
+              return await this.waitForInstanceReady({
+                inst: attempt.spawned.inst,
+                model: effectiveModel,
+                configuredContextLength: contextLength,
+                usedKvUnified: attempt.spawned.usedKvUnified,
+                usedKvUnifiedPerSlot: attempt.spawned.usedKvUnifiedPerSlot,
+                getExitState: attempt.spawned.getExitState,
+              });
+            } catch (firstErr) {
+              // Automatic fallback if optional MTP speculative draft failed on a newer/incompatible GGUF.
+              if (effectiveModel.backend === "llama.cpp" && wantMtp) {
+                this.log(
+                  `[local-runtime] retrying "${model.id}" without MTP draft after error: ${firstErr instanceof Error ? firstErr.message : String(firstErr)}`,
+                );
+                const retryAttempt = await tryPlanAndSpawn(false);
+                if (retryAttempt.spawned.inst.status === "ready") {
+                  return retryAttempt.spawned.inst;
+                }
+                return this.waitForInstanceReady({
+                  inst: retryAttempt.spawned.inst,
+                  model: effectiveModel,
+                  configuredContextLength: contextLength,
+                  usedKvUnified: retryAttempt.spawned.usedKvUnified,
+                  usedKvUnifiedPerSlot: retryAttempt.spawned.usedKvUnifiedPerSlot,
+                  getExitState: retryAttempt.spawned.getExitState,
+                });
+              }
+              throw firstErr;
+            }
+          })().finally(() => {
+            this.inflightLoads.delete(instanceKey);
+          });
+
+          this.inflightLoads.set(instanceKey, loadTask);
+        }
+
+        const loaded = await loadTask;
+        if (loaded.status !== "ready" || this.instances.get(loaded.instanceId) !== loaded) {
+          if (this.closed) {
+            throw new Error("Local runtime is shutting down.");
           }
-          if (outcome.kind === "wait") {
-            await Promise.allSettled(outcome.waiters);
+          if (attemptIdx === 0) {
             continue;
           }
-          return { spawned: outcome.spawned, plan: outcome.plan };
+          throw new RuntimeBusyError(`Model "${loaded.modelId}" stopped before request lease could be acquired.`);
         }
-        throw new RuntimeBusyError(`GPUs remained busy while scheduling "${model.id}".`);
-      };
-
-      const wantMtp = effectiveModel.hasMtp && effectiveModel.loadSettings.useMtp !== false;
-      const attempt = await tryPlanAndSpawn(wantMtp);
-      if (attempt.spawned.inst.status === "ready") {
-        return attempt.spawned.inst;
-      }
-
-      try {
-        return await this.waitForInstanceReady({
-          inst: attempt.spawned.inst,
-          model: effectiveModel,
-          configuredContextLength: contextLength,
-          usedKvUnified: attempt.spawned.usedKvUnified,
-          usedKvUnifiedPerSlot: attempt.spawned.usedKvUnifiedPerSlot,
-          getExitState: attempt.spawned.getExitState,
-        });
-      } catch (firstErr) {
-        // Automatic fallback if optional MTP speculative draft failed on a newer/incompatible GGUF.
-        if (effectiveModel.backend === "llama.cpp" && wantMtp) {
-          this.log(
-            `[local-runtime] retrying "${model.id}" without MTP draft after error: ${firstErr instanceof Error ? firstErr.message : String(firstErr)}`,
-          );
-          const retryAttempt = await tryPlanAndSpawn(false);
-          if (retryAttempt.spawned.inst.status === "ready") {
-            return retryAttempt.spawned.inst;
-          }
-          return this.waitForInstanceReady({
-            inst: retryAttempt.spawned.inst,
-            model: effectiveModel,
-            configuredContextLength: contextLength,
-            usedKvUnified: retryAttempt.spawned.usedKvUnified,
-            usedKvUnifiedPerSlot: retryAttempt.spawned.usedKvUnifiedPerSlot,
-            getExitState: retryAttempt.spawned.getExitState,
-          });
+        loaded.lastUsedAt = Date.now();
+        if (acquireLease) {
+          const releaseLease = this.acquireLeaseForInstance(loaded);
+          return this.wrapInstanceHandle(loaded, releaseLease);
         }
-        throw firstErr;
+        return this.wrapInstanceHandle(loaded);
+      } finally {
+        releasePending?.();
       }
-    })().finally(() => {
-      this.inflightLoads.delete(instanceKey);
-    });
+    }
 
-    this.inflightLoads.set(instanceKey, loadTask);
-    const loaded = await loadTask;
-    return this.wrapInstanceHandle(loaded);
+    throw new RuntimeBusyError(`Model "${model.id}" could not be acquired; retry request.`);
   }
 
-  private wrapInstanceHandle(inst: ResidentInstanceInternal) {
+  private wrapInstanceHandle(inst: ResidentInstanceInternal, preAcquiredRelease?: () => void) {
     return {
       instance: this.toSnapshot(inst),
       upstreamBaseUrl: `http://127.0.0.1:${inst.port}/v1`,
       apiKey: inst.apiKey,
       port: inst.port,
       resolvedModelId: inst.modelId,
-      acquireRequestLease: () => {
-        inst.activeRequests += 1;
-        inst.lastUsedAt = Date.now();
-        let released = false;
-        return () => {
-          if (released) return;
-          released = true;
-          inst.activeRequests = Math.max(0, inst.activeRequests - 1);
-          inst.lastUsedAt = Date.now();
-        };
-      },
+      acquireRequestLease: () => this.acquireLeaseForInstance(inst),
+      ...(preAcquiredRelease ? { releaseLease: preAcquiredRelease } : {}),
     };
   }
 
   async unloadModel(modelId: string, opts: { force?: boolean } = {}): Promise<{ unloaded: string[] }> {
-    const target =
-      this.getResidentInstance(modelId, { includeStarting: true }) ?? this.instances.get(modelId);
-    if (!target) {
-      return { unloaded: [] };
+    if (opts.force) {
+      const target =
+        this.getResidentInstance(modelId, { includeStarting: true }) ?? this.instances.get(modelId);
+      if (!target) {
+        return { unloaded: [] };
+      }
+      await this.stopInstance(target, "forced unload");
+      return { unloaded: [target.modelId] };
     }
-    if (!opts.force && target.activeRequests > 0) {
-      throw new RuntimeBusyError(`Model "${target.modelId}" has ${target.activeRequests} active request(s). Pass force=true to terminate.`);
-    }
-    await this.stopInstance(target, opts.force ? "forced unload" : "manual unload");
-    return { unloaded: [target.modelId] };
+    return await this.withPlacementLock(async () => {
+      const target =
+        this.getResidentInstance(modelId, { includeStarting: true }) ?? this.instances.get(modelId);
+      if (!target) {
+        return { unloaded: [] };
+      }
+      const busyCount = target.activeRequests + this.pendingLeaseCountFor(target);
+      if (busyCount > 0 || target.status === "starting") {
+        throw new RuntimeBusyError(
+          `Model "${target.modelId}" has ${Math.max(1, busyCount)} active request(s). Pass force=true to terminate.`,
+        );
+      }
+      const stopped = await this.stopInstanceIfIdleLocked(target, "manual unload");
+      return { unloaded: stopped ? [target.modelId] : [] };
+    });
   }
 
   async unloadAll(opts: { force?: boolean } = {}): Promise<{ unloaded: string[]; skippedBusy: string[] }> {
-    const unloaded: string[] = [];
-    const skippedBusy: string[] = [];
-    for (const inst of [...this.instances.values()]) {
-      if (!opts.force && (inst.activeRequests > 0 || inst.status === "starting")) {
-        skippedBusy.push(inst.modelId);
-        continue;
+    if (opts.force) {
+      const unloaded: string[] = [];
+      for (const inst of [...this.instances.values()]) {
+        await this.stopInstance(inst, "forced unload-all");
+        unloaded.push(inst.modelId);
       }
-      await this.stopInstance(inst, opts.force ? "forced unload-all" : "unload-all");
-      unloaded.push(inst.modelId);
+      return { unloaded, skippedBusy: [] };
     }
-    return { unloaded, skippedBusy };
+    return await this.withPlacementLock(async () => {
+      const unloaded: string[] = [];
+      const skippedBusy: string[] = [];
+      for (const inst of [...this.instances.values()]) {
+        if (this.isInstanceBusy(inst)) {
+          skippedBusy.push(inst.modelId);
+          continue;
+        }
+        const stopped = await this.stopInstanceIfIdleLocked(inst, "unload-all");
+        if (stopped) unloaded.push(inst.modelId);
+        else skippedBusy.push(inst.modelId);
+      }
+      return { unloaded, skippedBusy };
+    });
   }
 
   /**
@@ -1590,18 +1792,16 @@ export class LocalRuntimeManager {
    * enabled. Active streams and in-progress cold loads are never disrupted.
    */
   async unloadIdleForExternalVram(): Promise<{ unloaded: string[] }> {
-    const unloaded: string[] = [];
-    for (const inst of [...this.instances.values()]) {
-      if (inst.activeRequests > 0 || inst.status !== "ready") {
-        continue;
+    return await this.withPlacementLock(async () => {
+      const unloaded: string[] = [];
+      for (const inst of [...this.instances.values()]) {
+        const stopped = await this.stopInstanceIfIdleLocked(inst, "external vram handoff", {
+          saveSlotFilename: "idle_autosave.bin",
+        });
+        if (stopped) unloaded.push(inst.modelId);
       }
-      if (this.config.keepKvOnUnload && inst.backend === "llama.cpp" && inst.slotSavePath) {
-        await this.saveSlotBestEffort(inst, 0, "idle_autosave.bin");
-      }
-      await this.stopInstance(inst, "external vram handoff");
-      unloaded.push(inst.modelId);
-    }
-    return { unloaded };
+      return { unloaded };
+    });
   }
 
   private normalizeContentForTokenize(content: unknown): string {
@@ -1631,135 +1831,147 @@ export class LocalRuntimeManager {
   ): Promise<{ status: number; body: Record<string, unknown> } | null> {
     const inst = this.getResidentInstance(modelId);
     if (!inst) return null;
-    inst.lastUsedAt = Date.now();
+    const release = this.tryAcquireInlineLease(inst);
+    if (!release) return null;
+    try {
+      if (inst.backend === "transformers") {
+        const resp = await httpLoopbackRequest({
+          port: inst.port,
+          method: "POST",
+          path: "/v1/chat/count_tokens",
+          apiKey: inst.apiKey,
+          body: payload,
+          timeoutMs: 5000,
+        });
+        try {
+          return { status: resp.status, body: JSON.parse(resp.body) as Record<string, unknown> };
+        } catch {
+          return null;
+        }
+      }
 
-    if (inst.backend === "transformers") {
-      const resp = await httpLoopbackRequest({
+      let textToTokenize = typeof payload.content === "string" ? payload.content : "";
+      let usedTemplate = false;
+      const rawMessages: unknown[] = [];
+      if (payload.system !== undefined && payload.system !== null) {
+        const sysText = this.normalizeContentForTokenize(payload.system).trim();
+        if (sysText) rawMessages.push({ role: "system", content: sysText });
+      }
+      if (Array.isArray(payload.messages)) {
+        rawMessages.push(...payload.messages);
+      }
+
+      if (rawMessages.length > 0) {
+        const normalizedMessages = rawMessages.map((m) => {
+          if (!m || typeof m !== "object") return m;
+          const rec = m as Record<string, unknown>;
+          return {
+            ...rec,
+            content: rec["content"] === null ? "" : this.normalizeContentForTokenize(rec["content"]),
+          };
+        });
+        try {
+          const tmplRes = await httpLoopbackRequest({
+            port: inst.port,
+            method: "POST",
+            path: "/apply-template",
+            apiKey: inst.apiKey,
+            body: { messages: normalizedMessages },
+            timeoutMs: 4000,
+          });
+          if (tmplRes.status === 200) {
+            const parsed = JSON.parse(tmplRes.body) as { prompt?: unknown };
+            if (typeof parsed.prompt === "string") {
+              textToTokenize = parsed.prompt;
+              usedTemplate = true;
+            }
+          }
+        } catch {
+          /* fallback to serialized messages text */
+        }
+        if (!textToTokenize) {
+          textToTokenize = normalizedMessages
+            .map((m) =>
+              m && typeof m === "object"
+                ? `${String((m as { role?: unknown }).role ?? "")}: ${this.normalizeContentForTokenize((m as { content?: unknown }).content)}`
+                : "",
+            )
+            .join("\n");
+        }
+      }
+
+      const tokRes = await httpLoopbackRequest({
         port: inst.port,
         method: "POST",
-        path: "/v1/chat/count_tokens",
+        path: "/tokenize",
         apiKey: inst.apiKey,
-        body: payload,
-        timeoutMs: 5000,
+        body: usedTemplate
+          ? { content: textToTokenize, add_special: false, parse_special: true }
+          : { content: textToTokenize, add_special: true, parse_special: true },
+        timeoutMs: 4000,
       });
+      if (tokRes.status !== 200) return null;
       try {
-        return { status: resp.status, body: JSON.parse(resp.body) as Record<string, unknown> };
+        const parsed = JSON.parse(tokRes.body) as { tokens?: unknown };
+        const tokens = Array.isArray(parsed.tokens) ? parsed.tokens : [];
+        return {
+          status: 200,
+          body: {
+            count: tokens.length,
+            input_tokens: tokens.length,
+            tokens,
+            model: inst.modelId,
+          },
+        };
       } catch {
         return null;
       }
-    }
-
-    let textToTokenize = typeof payload.content === "string" ? payload.content : "";
-    let usedTemplate = false;
-    const rawMessages: unknown[] = [];
-    if (payload.system !== undefined && payload.system !== null) {
-      const sysText = this.normalizeContentForTokenize(payload.system).trim();
-      if (sysText) rawMessages.push({ role: "system", content: sysText });
-    }
-    if (Array.isArray(payload.messages)) {
-      rawMessages.push(...payload.messages);
-    }
-
-    if (rawMessages.length > 0) {
-      const normalizedMessages = rawMessages.map((m) => {
-        if (!m || typeof m !== "object") return m;
-        const rec = m as Record<string, unknown>;
-        return {
-          ...rec,
-          content: rec["content"] === null ? "" : this.normalizeContentForTokenize(rec["content"]),
-        };
-      });
-      try {
-        const tmplRes = await httpLoopbackRequest({
-          port: inst.port,
-          method: "POST",
-          path: "/apply-template",
-          apiKey: inst.apiKey,
-          body: { messages: normalizedMessages },
-          timeoutMs: 4000,
-        });
-        if (tmplRes.status === 200) {
-          const parsed = JSON.parse(tmplRes.body) as { prompt?: unknown };
-          if (typeof parsed.prompt === "string") {
-            textToTokenize = parsed.prompt;
-            usedTemplate = true;
-          }
-        }
-      } catch {
-        /* fallback to serialized messages text */
-      }
-      if (!textToTokenize) {
-        textToTokenize = normalizedMessages
-          .map((m) =>
-            m && typeof m === "object"
-              ? `${String((m as { role?: unknown }).role ?? "")}: ${this.normalizeContentForTokenize((m as { content?: unknown }).content)}`
-              : "",
-          )
-          .join("\n");
-      }
-    }
-
-    const tokRes = await httpLoopbackRequest({
-      port: inst.port,
-      method: "POST",
-      path: "/tokenize",
-      apiKey: inst.apiKey,
-      body: usedTemplate
-        ? { content: textToTokenize, add_special: false, parse_special: true }
-        : { content: textToTokenize, add_special: true, parse_special: true },
-      timeoutMs: 4000,
-    });
-    if (tokRes.status !== 200) return null;
-    try {
-      const parsed = JSON.parse(tokRes.body) as { tokens?: unknown };
-      const tokens = Array.isArray(parsed.tokens) ? parsed.tokens : [];
-      return {
-        status: 200,
-        body: {
-          count: tokens.length,
-          input_tokens: tokens.length,
-          tokens,
-          model: inst.modelId,
-        },
-      };
-    } catch {
-      return null;
+    } finally {
+      release();
     }
   }
 
   /** Direct passthrough to `llama-server` / worker `/props`. */
   async fetchProps(modelId?: string | null): Promise<{ status: number; body: unknown }> {
     const inst = this.getResidentInstance(modelId);
-    if (!inst) {
+    const release = inst ? this.tryAcquireInlineLease(inst) : null;
+    if (!inst || !release) {
       return {
         status: 404,
         body: { error: { message: modelId ? `Model "${modelId}" is not currently loaded.` : "No local model is currently loaded." } },
       };
     }
-    inst.lastUsedAt = Date.now();
-    const res = await httpLoopbackRequest({ port: inst.port, method: "GET", path: "/props", apiKey: inst.apiKey, timeoutMs: 5000 });
     try {
-      return { status: res.status, body: JSON.parse(res.body) };
-    } catch {
-      return { status: res.status, body: { raw: res.body } };
+      const res = await httpLoopbackRequest({ port: inst.port, method: "GET", path: "/props", apiKey: inst.apiKey, timeoutMs: 5000 });
+      try {
+        return { status: res.status, body: JSON.parse(res.body) };
+      } catch {
+        return { status: res.status, body: { raw: res.body } };
+      }
+    } finally {
+      release();
     }
   }
 
   /** Direct passthrough to `llama-server` / worker `/slots`. */
   async fetchSlots(modelId?: string | null): Promise<{ status: number; body: unknown }> {
     const inst = this.getResidentInstance(modelId);
-    if (!inst) {
+    const release = inst ? this.tryAcquireInlineLease(inst) : null;
+    if (!inst || !release) {
       return {
         status: 404,
         body: { error: { message: modelId ? `Model "${modelId}" is not currently loaded.` : "No local model is currently loaded." } },
       };
     }
-    inst.lastUsedAt = Date.now();
-    const res = await httpLoopbackRequest({ port: inst.port, method: "GET", path: "/slots", apiKey: inst.apiKey, timeoutMs: 5000 });
     try {
-      return { status: res.status, body: JSON.parse(res.body) };
-    } catch {
-      return { status: res.status, body: { raw: res.body } };
+      const res = await httpLoopbackRequest({ port: inst.port, method: "GET", path: "/slots", apiKey: inst.apiKey, timeoutMs: 5000 });
+      try {
+        return { status: res.status, body: JSON.parse(res.body) };
+      } catch {
+        return { status: res.status, body: { raw: res.body } };
+      }
+    } finally {
+      release();
     }
   }
 
@@ -1780,45 +1992,49 @@ export class LocalRuntimeManager {
       }
     }
     const inst = this.getResidentInstance(params.modelId);
-    if (!inst) {
+    const release = inst ? this.tryAcquireInlineLease(inst) : null;
+    if (!inst || !release) {
       return {
         status: 404,
         body: { error: { message: params.modelId ? `Model "${params.modelId}" is not currently loaded.` : "No local model is currently loaded." } },
       };
     }
-    if (inst.backend !== "llama.cpp") {
-      return {
-        status: 400,
-        body: { error: { message: `Slot KV checkpointing is only supported on llama.cpp GGUF instances (current backend: ${inst.backend}).` } },
-      };
-    }
-    inst.lastUsedAt = Date.now();
-    const res = await httpLoopbackRequest({
-      port: inst.port,
-      method: "POST",
-      path: `/slots/${params.slotId}?action=${encodeURIComponent(params.action)}`,
-      apiKey: inst.apiKey,
-      body: params.filename ? { filename: params.filename.trim() } : {},
-      timeoutMs: 30_000,
-    });
-    // Clean up one-shot fork checkpoints after a restore attempt (whether succeeded or rejected
-    // as incompatible) to reclaim disk space immediately; skip 404 where no file existed.
-    if (
-      params.action === "restore" &&
-      res.status !== 404 &&
-      params.filename?.trim().startsWith("fork_") &&
-      inst.slotSavePath
-    ) {
-      try {
-        unlinkSync(join(inst.slotSavePath, params.filename.trim()));
-      } catch {
-        /* ignore cleanup race */
-      }
-    }
     try {
-      return { status: res.status, body: JSON.parse(res.body) };
-    } catch {
-      return { status: res.status, body: { raw: res.body } };
+      if (inst.backend !== "llama.cpp") {
+        return {
+          status: 400,
+          body: { error: { message: `Slot KV checkpointing is only supported on llama.cpp GGUF instances (current backend: ${inst.backend}).` } },
+        };
+      }
+      const res = await httpLoopbackRequest({
+        port: inst.port,
+        method: "POST",
+        path: `/slots/${params.slotId}?action=${encodeURIComponent(params.action)}`,
+        apiKey: inst.apiKey,
+        body: params.filename ? { filename: params.filename.trim() } : {},
+        timeoutMs: 30_000,
+      });
+      // Clean up one-shot fork checkpoints after a restore attempt (whether succeeded or rejected
+      // as incompatible) to reclaim disk space immediately; skip 404 where no file existed.
+      if (
+        params.action === "restore" &&
+        res.status !== 404 &&
+        params.filename?.trim().startsWith("fork_") &&
+        inst.slotSavePath
+      ) {
+        try {
+          unlinkSync(join(inst.slotSavePath, params.filename.trim()));
+        } catch {
+          /* ignore cleanup race */
+        }
+      }
+      try {
+        return { status: res.status, body: JSON.parse(res.body) };
+      } catch {
+        return { status: res.status, body: { raw: res.body } };
+      }
+    } finally {
+      release();
     }
   }
 

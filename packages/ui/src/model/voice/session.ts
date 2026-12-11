@@ -55,6 +55,8 @@ export interface CallOptions {
   mode: CallMode;
   lang: string | null;
   project: string | null;
+  /** Ancilla thread ID currently open on screen, when known. */
+  activeSessionId?: string | null;
   resume?: string | null;
   openTab?: (tab: AssistantTab) => void;
   operateControl?: (control: NamedControl) => boolean;
@@ -137,6 +139,9 @@ export class CallSession {
   /** Frames in a row that were digital silence, and whether that has gone on long enough to say so. */
   private quiet = 0;
   private silent = false;
+  private currentProject: string | null;
+  private currentActiveSessionId: string | null | undefined;
+  private lastContextKey: string | null = null;
 
   constructor(
     private readonly io: CallIO,
@@ -144,6 +149,8 @@ export class CallSession {
     private readonly clock: () => number = Date.now,
   ) {
     this.sessionId = options.resume ?? null;
+    this.currentProject = options.project;
+    this.currentActiveSessionId = options.activeSessionId;
     this.state = initialCall(options.mode);
   }
 
@@ -257,6 +264,7 @@ export class CallSession {
     const socket = this.socket;
     if (!socket || socket.readyState !== OPEN) return;
     this.helloSent = true;
+    this.lastContextKey = null;
     this.sendMessage({
       type: "hello",
       v: PROTOCOL_VERSION,
@@ -265,7 +273,8 @@ export class CallSession {
       echoCancelled: this.echoCancelled,
       resume: this.sessionId,
       thread: null,
-      project: this.options.project,
+      project: this.currentProject,
+      ...(this.currentActiveSessionId !== undefined ? { activeSessionId: this.currentActiveSessionId } : {}),
       // This page can silence the voice and keep its place; whether anything asks it to is a setting on the server.
       ...(this.options.openTab ? { appControls: true } : {}),
       ...(this.io.pausable ? { pause: true } : {}),
@@ -315,6 +324,7 @@ export class CallSession {
 
   private open(url: string): void {
     this.helloSent = false;
+    this.lastContextKey = null;
     const socket = this.io.openSocket(url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
@@ -446,6 +456,8 @@ export class CallSession {
 
   private onSocketClosed(code: number, reason: string): void {
     if (this.closing) return;
+    this.helloSent = false;
+    this.lastContextKey = null;
     if (this.reportTimer) {
       clearInterval(this.reportTimer);
       this.reportTimer = null;
@@ -491,6 +503,23 @@ export class CallSession {
 
   // -------------------------------------------------------------------------------------------------------------------
   // What the person does
+
+  /** Syncs the UI's currently focused thread/project to the live voice session as the user navigates. */
+  updateContext(ctx: { sessionId: string | null; project?: string | null; route?: string | null }): void {
+    this.currentActiveSessionId = ctx.sessionId;
+    if (ctx.project !== undefined) this.currentProject = ctx.project;
+    const effectiveProject = ctx.project !== undefined ? ctx.project : this.currentProject;
+    const key = JSON.stringify([ctx.sessionId, effectiveProject ?? null, ctx.route ?? null]);
+    if (key === this.lastContextKey) return;
+    if (!this.helloSent || this.closing || !this.socket || this.socket.readyState !== OPEN) return;
+    this.lastContextKey = key;
+    this.sendMessage({
+      type: "context",
+      sessionId: ctx.sessionId,
+      ...(ctx.project !== undefined ? { project: ctx.project } : {}),
+      ...(ctx.route !== undefined ? { route: ctx.route } : {}),
+    });
+  }
 
   sendText(text: string): void {
     const trimmed = text.trim();

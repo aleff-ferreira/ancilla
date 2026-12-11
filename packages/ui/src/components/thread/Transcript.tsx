@@ -199,11 +199,11 @@ function LiveTurnProgressIndicator({ turn, gates }: { turn: TurnView; gates: Gat
       {awaitingInput ? (
         <><span className="attention-pulse size-2 rounded-full bg-warn" /><span className="font-medium text-warn-text">Waiting for you below</span></>
       ) : (
-        <><PixelLoader className="text-accent-text" /><Shimmer className="max-w-[60ch] truncate font-medium">{activityStatusText}</Shimmer></>
+        <><PixelLoader className="text-brand-text" /><Shimmer className="max-w-[60ch] truncate font-medium">{activityStatusText}</Shimmer></>
       )}
       {timeElapsed && <span className="font-mono text-xs text-subtle tabular-nums">{timeElapsed}</span>}
       {currentVelocity !== null && !awaitingInput && (
-        <Tip label="Estimated from the text streaming now"><span tabIndex={0} className="font-mono text-xs text-subtle tabular-nums">~{formatSpeed(currentVelocity)}</span></Tip>
+        <Tip label="Estimated from the text streaming now"><span tabIndex={0} className="font-mono text-xs text-brand-text/85 tabular-nums">~{formatSpeed(currentVelocity)}</span></Tip>
       )}
       {retryContext?.reason && <span className="truncate text-xs text-subtle">{retryContext.reason}</span>}
     </div>

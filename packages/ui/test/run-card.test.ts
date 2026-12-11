@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Hairline, PlanSteps, Spine, Trail } from "../src/components/crew/RunParts.js";
+import { PixelLoader } from "../src/components/ui/sourced.js";
 import { crewView, type RunVM } from "../src/model/crew.js";
 import { applyEvents, emptyFold, type ThreadFold } from "../src/model/fold.js";
 import {
@@ -244,5 +245,24 @@ describe("the spine, the hairline, the heartbeat and the steps as markup", () =>
     assert.match(markup, /aria-label="To do"/);
     assert.match(markup, /Building it/);
     assert.doesNotMatch(markup, /class="[^"]*run-pop/, "opening the card plays nothing: only a step that lands while it is open earns the pop");
+  });
+
+  it("renders PixelLoader as the multi-layer orbital resonance sigil in normal and compact sizes", () => {
+    const standard = renderToStaticMarkup(createElement(PixelLoader));
+    assert.match(standard, /^<span aria-hidden="true" class="pixel-loader /);
+    assert.match(standard, /size-\[19px\]/);
+    for (const cls of [
+      "pixel-loader-halo",
+      "pixel-loader-ring",
+      "pixel-loader-orbit-a",
+      "pixel-loader-orbit-b",
+      "pixel-loader-satellite",
+      "pixel-loader-core",
+    ]) {
+      assert.match(standard, new RegExp(`class="[^"]*${cls}`));
+    }
+    const compact = renderToStaticMarkup(createElement(PixelLoader, { small: true }));
+    assert.match(compact, /^<span aria-hidden="true" class="pixel-loader /);
+    assert.match(compact, /size-\[15px\]/);
   });
 });

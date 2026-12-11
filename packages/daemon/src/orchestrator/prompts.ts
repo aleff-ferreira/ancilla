@@ -1,4 +1,5 @@
 import { isPureVisualUpscaler } from "./parse.js";
+import { isArtifactActive, isArtifactDirty } from "./resilience.js";
 import type {
   CompiledExecutorSpec,
   ExecutorMode,
@@ -7,6 +8,7 @@ import type {
   OrchestratorConvergenceMetrics,
   OrchestratorHypothesis,
   OrchestratorMissionItem,
+  OrchestratorResilienceSummary,
   OrchestratorTeamBlueprint,
   OrchestratorWaveRecord,
 } from "./types.js";
@@ -25,9 +27,14 @@ function formatBlackboardForOrchestrator(blackboard: readonly OrchestratorArtifa
   const perArtifactCap = blackboard.length <= 4 ? 2600 : blackboard.length <= 8 ? 1600 : 1000;
   return blackboard
     .map((art) => {
+      const validityBadge =
+        art.validityState && art.validityState !== "valid"
+          ? ` | State: ${art.validityState.toUpperCase()}`
+          : "";
+      const epochBadge = art.epoch && art.epoch > 1 ? ` | Epoch E${art.epoch}` : "";
       const header = [
         `### Artifact ${art.artifactId} (Wave ${art.wave}) — ${art.callsign} [${art.agentKey} · ${art.displayLabel} · ${art.role}]`,
-        `Task: ${art.taskTitle} | Mode: ${art.mode}${art.perspective ? ` | Perspective: ${art.perspective}` : ""}${art.confidence ? ` | Confidence: ${art.confidence}` : ""}${art.salvagedPartial ? " | PARTIAL SALVAGE" : ""}${art.verdict ? ` | Verification Verdict on ${art.verifiedArtifactId}: ${art.verdict.toUpperCase()}` : ""}`,
+        `Task: ${art.taskTitle} | Mode: ${art.mode}${art.perspective ? ` | Perspective: ${art.perspective}` : ""}${art.confidence ? ` | Confidence: ${art.confidence}` : ""}${art.salvagedPartial ? " | PARTIAL SALVAGE" : ""}${art.verdict ? ` | Verification Verdict on ${art.verifiedArtifactId}: ${art.verdict.toUpperCase()}` : ""}${validityBadge}${epochBadge}`,
       ];
       if (art.certainty) {
         const c = art.certainty;
@@ -106,6 +113,35 @@ function formatConvergenceDashboard(
   return parts.length > 0 ? parts.join("\n") : null;
 }
 
+function formatResilienceDashboard(resilience: OrchestratorResilienceSummary | null | undefined): string | null {
+  if (!resilience) return null;
+  if (
+    resilience.changeEvents.length === 0 &&
+    resilience.recoveryDecisions.length === 0 &&
+    resilience.staleIssues.length === 0 &&
+    resilience.activeRegime === "coordinated-team"
+  ) {
+    return null;
+  }
+  const parts: string[] = [
+    `### State Epoch & Change-Resilience Telemetry`,
+    `- State Epoch: **E${resilience.stateEpoch}** | Active Regime: \`${resilience.activeRegime}\` | Effective Access: \`${resilience.effectiveWorkspaceAccess}\` | Latest-State Validity: \`${resilience.validUnderLatestState ? "VALID" : "STALE / NEEDS REPAIR"}\``,
+  ];
+  if (resilience.changeEvents.length > 0) {
+    parts.push(`- Recent State Changes:`);
+    for (const ev of resilience.changeEvents.slice(-5)) {
+      parts.push(`  - [${ev.kind.toUpperCase()} · ${ev.action}] \`${ev.premiseId}\`: ${ev.summary}`);
+    }
+  }
+  if (resilience.staleIssues.length > 0) {
+    parts.push(`- Active Staleness / Validity Issues (MUST resolve before synthesis):`);
+    for (const issue of resilience.staleIssues.slice(0, 6)) {
+      parts.push(`  - ${issue}`);
+    }
+  }
+  return parts.join("\n");
+}
+
 function strategyDirective(
   config: OrchestratorConfig,
   waveNumber: number,
@@ -120,6 +156,13 @@ function strategyDirective(
   ).length;
   const allowVerify = config.verificationPolicy !== "off" && nonVisualExecCount >= 2;
   switch (config.strategy) {
+    case "repair-aware":
+      parts.push(
+        waveNumber === 1
+          ? "Strategy `repair-aware`: decompose cleanly into modular, low-coupling work units with explicit dependency boundaries so unaffected artifacts survive mid-run assumption, evidence, requirement, or permission changes."
+          : "Strategy `repair-aware`: preserve all valid/survived/early-cutoff artifacts; dispatch targeted `action: \"repair\"` ONLY for invalidated artifacts, or `action: \"restart\"` if blast radius invalidates most prior work. Synthesize only when all active deliverables are valid under the latest state epoch.",
+      );
+      break;
     case "emergent-convergence":
       parts.push(
         waveNumber === 1
@@ -211,6 +254,7 @@ export function buildOrchestratorWavePrompt(params: {
   threadContext: string | null;
   hasVerified: boolean;
   convergence?: OrchestratorConvergenceMetrics | null;
+  resilience?: OrchestratorResilienceSummary | null;
   missionChecklist?: readonly OrchestratorMissionItem[];
   hypotheses?: readonly OrchestratorHypothesis[];
 }): string {
@@ -226,6 +270,7 @@ export function buildOrchestratorWavePrompt(params: {
     threadContext,
     hasVerified,
     convergence,
+    resilience,
     missionChecklist,
     hypotheses,
   } = params;
@@ -251,11 +296,13 @@ export function buildOrchestratorWavePrompt(params: {
   const pureUpscalers = blueprint.executors.filter((e) => isPureVisualUpscaler(e));
   const hasVisualMediaYet = blackboard.some((a) => a.mediaMarkdown.length > 0);
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
+  const resilienceBlock = formatResilienceDashboard(resilience);
   sections.push(
     ``,
     `## EXECUTION STATE (WAVE ${waveNumber} OF ${maxWaves} · ${remainingWaves} WAVE(S) REMAINING)`,
     strategyDirective(config, waveNumber, hasVerified, blueprint, blackboard, convergence),
     ...(convergenceBlock ? [``, convergenceBlock] : []),
+    ...(resilienceBlock ? [``, resilienceBlock] : []),
     ``,
     `### Completed Waves`,
     formatWaveHistory(waves),
@@ -273,8 +320,11 @@ export function buildOrchestratorWavePrompt(params: {
           `- \`"dispatch"\`: delegate 1 to ${config.maxParallel} targeted tasks across your executors (${validKeys}) to cover new scope or unresolved checklist items.`,
           `- \`"verify"\`: dispatch 1 to ${config.maxParallel} independent cross-model verification / adversarial falsification tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
           `- \`"refine"\`: dispatch 1 to ${config.maxParallel} reflexive repair / deepening tasks feeding prior artifacts + verifier critiques via \`dependsOnArtifacts\` to fix \`issues-found\`/\`contradicted\` verdicts or close evidence gaps.`,
+          `- \`"repair"\`: selectively recompute ONLY invalidated/compromised Blackboard artifacts under the latest state epoch (set \`supersedesArtifactId\`), preserving all unaffected valid artifacts.`,
+          `- \`"hedge"\`: proactively acquire independent substitutable backup evidence from a disjoint \`correlationGroup\` (set \`hedgeForArtifactId\`) when a key premise is volatile.`,
+          `- \`"restart"\`: supersede broadly invalidated prior work and replan cleanly under the latest requirements, assumptions, and permissions.`,
           `- \`"debate"\`: dispatch 2+ executors referencing conflicting artifact IDs via \`dependsOnArtifacts\` to directly confront opposing evidence and converge on falsifiable arbitration criteria.`,
-          `- \`"synthesize"\`: (only after Blackboard evidence is verified, contradictions are resolved, and further waves have low marginal gain) stop delegating and proceed to Mixture-of-Agents final emergent synthesis.`,
+          `- \`"synthesize"\`: (only after Blackboard evidence is verified, invalidated artifacts are repaired, contradictions are resolved, and further waves have low marginal gain) stop delegating and proceed to Mixture-of-Agents final emergent synthesis.`,
         ]),
     ``,
     `Return ONLY a single valid JSON object with this exact shape:`,
@@ -283,7 +333,7 @@ export function buildOrchestratorWavePrompt(params: {
     `  "thought": "Concise strategic rationale explaining how this wave exploits agent complementarity, diversity, and epistemic convergence.",`,
     isWave1Empty
       ? `  "action": "dispatch",`
-      : `  "action": "dispatch" | "verify" | "refine" | "debate" | "synthesize",`,
+      : `  "action": "dispatch" | "verify" | "refine" | "repair" | "hedge" | "restart" | "debate" | "synthesize",`,
     `  "waveGoal": "Short human-readable title for this wave",`,
     `  "dispatches": [`,
     `    {`,
@@ -294,7 +344,11 @@ export function buildOrchestratorWavePrompt(params: {
     `      "mode": "read-only" | "workspace-write" | "pure-inference" | "visual",`,
     isWave1Empty ? `      "dependsOnArtifacts": [],` : `      "dependsOnArtifacts": ["A1"],`,
     `      "verifyArtifactId": null,`,
-    `      "expectedOutput": "Exact deliverable format expected"`,
+    `      "expectedOutput": "Exact deliverable format expected",`,
+    `      "premiseIds": ["req:mission", "perm:workspace"],`,
+    `      "correlationGroup": null,`,
+    `      "supersedesArtifactId": null,`,
+    `      "hedgeForArtifactId": null`,
     `    }`,
     `  ],`,
     `  "missionChecklist": [{ "id": "M1", "label": "Concrete requirement", "status": "pending", "evidenceArtifactIds": [] }],`,
@@ -336,7 +390,7 @@ export function buildExecutorTaskPrompt(params: {
   referencedArtifacts: readonly OrchestratorArtifact[];
   verifyArtifact: OrchestratorArtifact | null;
   isVisual: boolean;
-  waveKind?: "dispatch" | "verify" | "refine" | "debate";
+  waveKind?: "dispatch" | "verify" | "refine" | "debate" | "hedge" | "canary" | "repair" | "restart";
   perspective?: string | null;
 }): string {
   const {
@@ -376,7 +430,30 @@ export function buildExecutorTaskPrompt(params: {
     instructions,
   ];
 
-  if (waveKind === "refine") {
+  if (waveKind === "repair") {
+    lines.push(
+      ``,
+      `## SELECTIVE DEPENDENCY REPAIR MANDATE`,
+      `This is a targeted **REPAIR** wave triggered by updated evidence, assumptions, requirements, or permissions:`,
+      `1. Re-evaluate ONLY the invalidated claims or steps under the latest state epoch while preserving all valid upstream conclusions.`,
+      `2. State clearly whether your repaired conclusion preserves or changes the original interface/decision contract (so downstream artifacts can safely reuse valid work).`,
+      `3. Strictly respect the current execution mode (\`${mode}\`) and do not rely on stale or revoked premises.`,
+    );
+  } else if (waveKind === "hedge") {
+    lines.push(
+      ``,
+      `## ANTICIPATORY SUBSTITUTABLE EVIDENCE MANDATE`,
+      `This is a proactive **HEDGE** dispatch acquiring an independent alternative justification from a disjoint evidence source or failure domain:`,
+      `1. Do NOT reuse the primary source/assumption being hedged; derive independent support from the assigned alternative evidence channel.`,
+      `2. Be concise and directly verify whether the core decision holds independently under this alternative justification.`,
+    );
+  } else if (waveKind === "restart") {
+    lines.push(
+      ``,
+      `## CLEAN-SLATE RESTART MANDATE`,
+      `Prior work was broadly invalidated by a high-blast-radius change. Produce a clean, self-contained deliverable grounded strictly in the latest state, requirements, and permissions.`,
+    );
+  } else if (waveKind === "refine") {
     lines.push(
       ``,
       `## REFLEXIVE REFINEMENT MANDATE`,
@@ -458,6 +535,7 @@ export function buildSynthesisPrompt(params: {
   synthesisGuidance: string | null;
   partialReason: string | null;
   convergence?: OrchestratorConvergenceMetrics | null;
+  resilience?: OrchestratorResilienceSummary | null;
   missionChecklist?: readonly OrchestratorMissionItem[];
   hypotheses?: readonly OrchestratorHypothesis[];
   artifactWeights?: ReadonlyArray<{ artifactId: string; callsign: string; weight: number; reasons: readonly string[] }>;
@@ -470,12 +548,16 @@ export function buildSynthesisPrompt(params: {
     synthesisGuidance,
     partialReason,
     convergence,
+    resilience,
     missionChecklist,
     hypotheses,
     artifactWeights,
   } = params;
-  const allMedia = [...new Set(blackboard.flatMap((a) => a.mediaMarkdown))];
-  const allFiles = [...new Set(blackboard.flatMap((a) => a.filesModified))];
+  const activeBlackboard = blackboard.filter((a) => isArtifactActive(a));
+  const excludedDirty = blackboard.filter((a) => isArtifactDirty(a));
+  const effectiveBoard = activeBlackboard;
+  const allMedia = [...new Set(effectiveBoard.flatMap((a) => a.mediaMarkdown))];
+  const allFiles = [...new Set(effectiveBoard.flatMap((a) => a.filesModified))];
 
   const sections: string[] = [
     `# FINAL EMERGENT META-SYNTHESIS (MIXTURE-OF-AGENTS) — ORCHESTRATOR LEAD (${blueprint.orchestrator.displayLabel})`,
@@ -488,6 +570,10 @@ export function buildSynthesisPrompt(params: {
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   if (convergenceBlock) {
     sections.push(``, convergenceBlock);
+  }
+  const resilienceBlock = formatResilienceDashboard(resilience);
+  if (resilienceBlock) {
+    sections.push(``, resilienceBlock);
   }
 
   if (artifactWeights && artifactWeights.length > 0) {
@@ -519,8 +605,20 @@ export function buildSynthesisPrompt(params: {
     formatWaveHistory(waves),
     ``,
     `## COMPLETE TEAM BLACKBOARD`,
-    formatBlackboardForOrchestrator(blackboard),
+    effectiveBoard.length > 0
+      ? formatBlackboardForOrchestrator(effectiveBoard)
+      : "(No active valid Blackboard artifacts remain under the latest state epoch; state clearly what was invalidated and cannot be relied upon.)",
   );
+
+  if (excludedDirty.length > 0) {
+    sections.push(
+      ``,
+      `## INVALIDATED / EXCLUDED ARTIFACTS (DO NOT RELY ON THESE)`,
+      ...excludedDirty.map(
+        (a) => `- **${a.artifactId}** (${a.callsign}, \`${a.validityState}\`): ${a.taskTitle}`,
+      ),
+    );
+  }
 
   if (allFiles.length > 0) {
     sections.push(``, `## WORKSPACE FILES MODIFIED BY EXECUTORS`, allFiles.map((f) => `- \`${f}\``).join("\n"));

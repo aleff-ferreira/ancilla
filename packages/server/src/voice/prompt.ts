@@ -10,6 +10,15 @@ export interface LiveCallState {
   activeModel?: string | null;
   project?: string | null;
   recentSwitch?: string | null;
+  focusedThread?: {
+    id: string;
+    title: string;
+    project: string;
+    state: string;
+    modelId?: string | null;
+    providerId?: string | null;
+    summary?: string | null;
+  } | null;
 }
 
 /**
@@ -28,7 +37,7 @@ export function buildSystemPrompt(
   persona: Persona,
   now: Date,
   lang: Lang,
-  options: { compact?: boolean; codeSwitched?: boolean; liveState?: LiveCallState | null; liveControls?: boolean } = {},
+  options: { compact?: boolean; codeSwitched?: boolean; liveState?: LiveCallState | null; liveControls?: boolean; hasHarness?: boolean } = {},
 ): CallPrompt {
   const who = persona.callsUser ? ` Its user is called ${persona.callsUser}.` : "";
   const language = persona.language
@@ -56,8 +65,14 @@ export function buildSystemPrompt(
   if (options.liveControls) {
     lines.push(
       options.compact
-        ? 'You have full control of Ancilla and this computer through control_app (direct actions like find_project, open_project, open_settings, navigate, orchestrator_status, extend_task, resume_task, local_runtime_status, refresh_providers, run_command, process_list, gpu_status, plus sub-gateways action="fs", action="terminal", action="computer", action="ancilla" with sub-action in label or params.action). When asked to hang up now, call control_app with {"action":"end_call"}. Always invoke the tool and report its exact result; never fabricate outputs or claim a tool is missing.'
-        : 'You have full control of Ancilla and this computer through your tools (control_app, ancilla_control, terminal_exec, terminal_session, fs_ops, computer_use). When the user asks to hang up now, call control_app with {"action":"end_call"}. For projects, threads, orchestrator runs, background tasks (extend/resume/create/cancel), local runtime, providers/mesh, settings, terminal commands, files, or computer actions, call the tool and rely on its exact result. A spoken promise does not operate the app.',
+        ? 'You have full control of Ancilla and this computer through control_app (direct actions like list_threads, read_thread, open_thread, find_project, open_project, open_settings, navigate, orchestrator_status, extend_task, resume_task, local_runtime_status, refresh_providers, run_command, process_list, gpu_status, plus sub-gateways action="fs", action="terminal", action="computer", action="ancilla" with sub-action in label or params.action). When asked to hang up now, call control_app with {"action":"end_call"}. Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before reporting what it is doing, never confuse a thread with a background task, never invent results, and never extend or modify a task unless explicitly asked.'
+        : 'You have full control of Ancilla and this computer through your tools (control_app, ancilla_control, terminal_exec, terminal_session, fs_ops, computer_use). When the user asks to hang up now, call control_app with {"action":"end_call"}. Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before describing its execution, progress, commands, or results; never guess from titles or confuse a thread with an unrelated background task; if multiple threads match, name the candidates instead of guessing; and never extend, pause, or modify a task unless the user explicitly asked. A spoken promise does not operate the app.',
+    );
+  } else if (options.hasHarness) {
+    lines.push(
+      options.compact
+        ? "Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before reporting what it is doing, never confuse a thread with a background task, and never invent progress or results."
+        : "Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before describing its execution, progress, commands, or results; never guess from titles or confuse a thread with an unrelated background task; and if multiple threads match, name the candidates instead of guessing.",
     );
   }
   if (persona.tone) lines.push(`How you sound: ${persona.tone}`);
@@ -74,8 +89,21 @@ export function buildSystemPrompt(
     if (persona.callsUser) parts.push(`User="${persona.callsUser}"`);
     if (options.liveState.activeModel) parts.push(`Active Model=${options.liveState.activeModel}`);
     if (options.liveState.project) parts.push(`Project=${options.liveState.project}`);
+    if (options.liveState.focusedThread) {
+      const ft = options.liveState.focusedThread;
+      const ftMeta = [
+        `id=${ft.id.slice(0, 8)}`,
+        `project=${ft.project}`,
+        `state=${ft.state}`,
+        ...(ft.modelId ? [`model=${ft.modelId}`] : []),
+      ].join(", ");
+      parts.push(`Open Thread="${sayable(ft.title, 60)}" (${ftMeta})`);
+    }
     if (options.liveState.recentSwitch) parts.push(`Recent UI switch=${options.liveState.recentSwitch}`);
     moving.push(`[Live Call State — overrides any CLI banner: ${parts.join(" | ")}]`);
+    if (options.liveState.focusedThread?.summary) {
+      moving.push(`[Open Thread Live Activity: ${sayable(options.liveState.focusedThread.summary, 160)}]`);
+    }
   }
   return { system: lines.join("\n"), context: moving.join("\n") };
 }

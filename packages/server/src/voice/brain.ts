@@ -149,9 +149,55 @@ const ID_SLOT_REFUSED = /['"`]?(?:id_slot|cache_prompt)['"`]?/i;
 const RESPONSES_ONLY_REFUSED = /v1\/responses|only\s+supported\s+in\s+[^\n]*responses|not\s+supported\s+in\s+[^\n]*chat\/completions/i;
 export const CONTEXT_OVERFLOW_RE =
   /exceeds?\s+the\s+(?:available\s+)?context\s+(?:size|length|window)|exceed_context_size|maximum\s+context\s+(?:length|window|tokens)|context[_\s-]length[_\s-]?exceeded|max_model_len|\bn_ctx\b|prompt\s+is\s+too\s+long|exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens|too\s+many\s+(?:input\s+)?tokens|input\s+tokens?[^.\n]{0,40}exceed|requested\s+\d[\d,]*\s+tokens\s+(?:in\s+the\s+messages|exceed)/i;
+export const TRANSIENT_STREAM_ERROR_RE =
+  /\b(?:server is shutting down|loading model|temporarily unavailable|service unavailable|overloaded|try again|local runtime is shutting down|runtime_busy|all gpus are busy|currently loading|actively serving|is no longer ready|stopped before request lease)\b/i;
+const TRANSIENT_ERROR_TYPES = new Set([
+  "unavailable_error",
+  "overloaded_error",
+  "rate_limit_error",
+  "server_error",
+  "service_unavailable",
+  "runtime_busy",
+]);
+const TRANSIENT_ERROR_CODES = new Set([408, 409, 429, 502, 503, 504]);
+const TRANSIENT_NETWORK_ERROR_RE =
+  /\b(?:fetch failed|econnrefused|econnreset|socket hang up|epipe|econnaborted|other side closed|und_err_socket|und_err_closed|und_err_connect_timeout|terminated|premature close)\b/i;
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (error instanceof RequestTimeoutError) return false;
+  if (error instanceof Error && error.name === "AbortError") return false;
+  type ErrShape = { message?: unknown; code?: unknown; cause?: ErrShape; errors?: unknown[] };
+  const errObj = error as ErrShape | null;
+  const parts: string[] = [];
+  const collect = (e: ErrShape | null | undefined): void => {
+    if (!e || typeof e !== "object") return;
+    if (typeof e.message === "string" && e.message) parts.push(e.message);
+    if (typeof e.code === "string" && e.code) parts.push(e.code);
+    if (Array.isArray(e.errors)) {
+      for (const inner of e.errors.slice(0, 4)) {
+        if (inner && typeof inner === "object") collect(inner as ErrShape);
+      }
+    }
+  };
+  collect(errObj);
+  collect(errObj?.cause);
+  if (parts.length === 0) parts.push(String(error ?? ""));
+  return TRANSIENT_NETWORK_ERROR_RE.test(parts.join(" "));
+}
+
+function isTransientStreamError(
+  err: { message?: string; type?: string; code?: unknown } | null | undefined,
+  message: string,
+): boolean {
+  if (CONTEXT_OVERFLOW_RE.test(message)) return false;
+  if (typeof err?.type === "string" && TRANSIENT_ERROR_TYPES.has(err.type.toLowerCase())) return true;
+  if (typeof err?.code === "number" && TRANSIENT_ERROR_CODES.has(err.code)) return true;
+  return TRANSIENT_STREAM_ERROR_RE.test(message);
+}
+
 const TOOL_REFUSAL_STATUS = new Set([400, 404, 422, 500, 501]);
 const OVERFLOW_STATUS = new Set([400, 413, 422]);
-const TRANSIENT_RETRY_STATUS = new Set([429, 502, 503]);
+const TRANSIENT_RETRY_STATUS = new Set([429, 502, 503, 504]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const DEFAULT_STREAM_STALL_MS = 60_000;
 const DEFAULT_LOCAL_REQUEST_TIMEOUT_MS = 300_000;
@@ -437,6 +483,13 @@ async function fetchSseWithTransientRetry(opts: {
       );
     } catch (error) {
       if (opts.outerSignal.aborted) return { ok: false, aborted: true };
+      if (transientAttempt > 0 && transientAttempt < opts.retryDelaysMs.length && isTransientNetworkError(error)) {
+        const waitMs = opts.retryDelaysMs[transientAttempt]!;
+        if (!(await sleepWithAbort(waitMs, opts.outerSignal))) {
+          return { ok: false, aborted: true };
+        }
+        continue;
+      }
       const msg =
         error instanceof RequestTimeoutError
           ? `The model request timed out after ${opts.requestTimeoutMs}ms`
@@ -471,6 +524,17 @@ async function fetchSseWithTransientRetry(opts: {
     } finally {
       attempt.clearHeaderTimer();
     }
+    if (
+      response.status === 409 &&
+      TRANSIENT_STREAM_ERROR_RE.test(errorDetail) &&
+      transientAttempt < opts.retryDelaysMs.length
+    ) {
+      const waitMs = opts.retryDelaysMs[transientAttempt]!;
+      if (!(await sleepWithAbort(waitMs, opts.outerSignal))) {
+        return { ok: false, aborted: true };
+      }
+      continue;
+    }
     break;
   }
 
@@ -480,13 +544,14 @@ async function fetchSseWithTransientRetry(opts: {
     opts.hasTools &&
     TOOL_REFUSAL_STATUS.has(response.status) &&
     TOOLS_NOT_TAKEN.test(errorDetail);
+  const isBusy409 = response.status === 409 && TRANSIENT_STREAM_ERROR_RE.test(errorDetail);
   return {
     ok: false,
     aborted: false,
     errorEvent: {
       type: "error",
       message: `The model answered ${response.status}${errorDetail ? `: ${errorDetail}` : ""}`,
-      retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
+      retryable: !isOverflow && (isBusy409 || response.status === 408 || response.status === 429 || response.status >= 500),
       ...(isOverflow
         ? { code: "context-overflow" as const }
         : toolsRefused
@@ -4466,206 +4531,227 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       return body;
     };
 
-    let response: Response;
-    let attemptAbort: AbortController;
-    let errorDetail: string | null = null;
-    let paramAttempts = 0;
     let transientAttempt = 0;
     for (;;) {
-      let attempt: { response: Response; attemptAbort: AbortController; clearHeaderTimer: () => void };
-      try {
-        attempt = await fetchWithAttemptTimeout(
-          doFetch,
-          `${base}/chat/completions`,
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              accept: "text/event-stream",
-              ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}),
-              ...(o.headers ?? {}),
+      let response: Response;
+      let attemptAbort: AbortController;
+      let errorDetail: string | null = null;
+      let paramAttempts = 0;
+      for (;;) {
+        let attempt: { response: Response; attemptAbort: AbortController; clearHeaderTimer: () => void };
+        try {
+          attempt = await fetchWithAttemptTimeout(
+            doFetch,
+            `${base}/chat/completions`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "text/event-stream",
+                ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}),
+                ...(o.headers ?? {}),
+              },
+              body: JSON.stringify(buildBody()),
             },
-            body: JSON.stringify(buildBody()),
-          },
-          request.signal,
-          requestTimeoutMs,
-        );
-      } catch (error) {
-        if (request.signal.aborted) return;
-        const msg =
-          error instanceof RequestTimeoutError
-            ? `The model request timed out after ${requestTimeoutMs}ms`
-            : `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`;
-        yield { type: "error", message: msg, retryable: true };
-        return;
-      }
+            request.signal,
+            requestTimeoutMs,
+          );
+        } catch (error) {
+          if (request.signal.aborted) return;
+          if (transientAttempt > 0 && transientAttempt < retryDelays.length && isTransientNetworkError(error)) {
+            const waitMs = retryDelays[transientAttempt]!;
+            transientAttempt += 1;
+            if (!(await sleepWithAbort(waitMs, request.signal))) return;
+            continue;
+          }
+          const msg =
+            error instanceof RequestTimeoutError
+              ? `The model request timed out after ${requestTimeoutMs}ms`
+              : `The model could not be reached: ${error instanceof Error ? error.message : String(error)}`;
+          yield { type: "error", message: msg, retryable: true };
+          return;
+        }
 
-      response = attempt.response;
-      attemptAbort = attempt.attemptAbort;
+        response = attempt.response;
+        attemptAbort = attempt.attemptAbort;
 
-      if (response.ok && response.body) {
-        attempt.clearHeaderTimer();
-        errorDetail = null;
-        break;
-      }
+        if (response.ok && response.body) {
+          attempt.clearHeaderTimer();
+          errorDetail = null;
+          break;
+        }
 
-      if (TRANSIENT_RETRY_STATUS.has(response.status) && transientAttempt < retryDelays.length) {
-        const baseDelay = retryDelays[transientAttempt]!;
-        const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
-        const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
-        transientAttempt += 1;
-        attempt.clearHeaderTimer();
-        void response.body?.cancel?.().catch(() => undefined);
-        if (!(await sleepWithAbort(waitMs, request.signal))) return;
-        continue;
-      }
+        if (TRANSIENT_RETRY_STATUS.has(response.status) && transientAttempt < retryDelays.length) {
+          const baseDelay = retryDelays[transientAttempt]!;
+          const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
+          const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
+          transientAttempt += 1;
+          attempt.clearHeaderTimer();
+          void response.body?.cancel?.().catch(() => undefined);
+          if (!(await sleepWithAbort(waitMs, request.signal))) return;
+          continue;
+        }
 
-      let detail = "";
-      try {
-        detail = (await response.text()).slice(0, 500);
-      } catch {
-        /* the body is only for the message */
-      } finally {
-        attempt.clearHeaderTimer();
-      }
-      errorDetail = detail;
+        let detail = "";
+        try {
+          detail = (await response.text()).slice(0, 500);
+        } catch {
+          /* the body is only for the message */
+        } finally {
+          attempt.clearHeaderTimer();
+        }
+        errorDetail = detail;
 
-      const modelKey = capabilityCacheKey(base, o.model);
-      if (
-        (response.status === 400 || response.status === 404 || response.status === 422) &&
-        RESPONSES_ONLY_REFUSED.test(detail)
-      ) {
-        responsesOnlyModels.add(modelKey);
-        yield* this.streamResponses(base, request);
-        return;
-      }
+        if (
+          response.status === 409 &&
+          TRANSIENT_STREAM_ERROR_RE.test(detail) &&
+          transientAttempt < retryDelays.length
+        ) {
+          const waitMs = retryDelays[transientAttempt]!;
+          transientAttempt += 1;
+          if (!(await sleepWithAbort(waitMs, request.signal))) return;
+          continue;
+        }
 
-      if (paramAttempts < 6 && response.status === 404 && !o.local && !/\/v\d+[a-z0-9-]*$/i.test(base)) {
-        paramAttempts += 1;
-        base = `${base}/v1`;
-        const nextKey = capabilityCacheKey(base, o.model);
-        if (responsesOnlyModels.has(nextKey)) {
+        const modelKey = capabilityCacheKey(base, o.model);
+        if (
+          (response.status === 400 || response.status === 404 || response.status === 422) &&
+          RESPONSES_ONLY_REFUSED.test(detail)
+        ) {
+          responsesOnlyModels.add(modelKey);
           yield* this.streamResponses(base, request);
           return;
         }
-        useKwargs = false;
-        useReasoningEffort =
-          trimmedEffort !== "" &&
-          (request.reasoningEffort !== undefined || o.reasoningEffort !== undefined) &&
-          !reasoningEffortUnsupported.has(nextKey);
-        usedStreamOptions = !streamOptionsUnsupported.has(nextKey);
-        useMaxCompletionTokens = isOpenAiReasoningOrGpt5 || maxTokensUnsupported.has(nextKey);
-        omitTemperature =
-          (isOpenAiReasoningOrGpt5 && effectiveTemperature === undefined) ||
-          temperatureUnsupported.has(nextKey);
-        continue;
-      }
 
-      if (paramAttempts < 6 && (response.status === 400 || response.status === 422)) {
-        const kwargsRefused = useKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
-        const effortRefused = useReasoningEffort && REASONING_EFFORT_REFUSED.test(detail);
-        const optionsRefused = usedStreamOptions && STREAM_OPTIONS_REFUSED.test(detail);
-        const maxTokensRefused = !useMaxCompletionTokens && Boolean(request.maxTokens) && MAX_TOKENS_REFUSED.test(detail);
-        const tempRefused = !omitTemperature && TEMPERATURE_REFUSED.test(detail);
-        const continueFinalRefused =
-          useContinueFinal && request.continueFinalMessage === true && CONTINUE_FINAL_REFUSED.test(detail);
-        const logprobsRefused = useLogprobs && LOGPROBS_REFUSED.test(detail);
-        const slotRefused =
-          useSlotPinning && (request.idSlot !== undefined || request.cachePrompt !== undefined) && ID_SLOT_REFUSED.test(detail);
-        if (
-          kwargsRefused ||
-          effortRefused ||
-          optionsRefused ||
-          maxTokensRefused ||
-          tempRefused ||
-          continueFinalRefused ||
-          logprobsRefused ||
-          slotRefused
-        ) {
+        if (paramAttempts < 6 && response.status === 404 && !o.local && !/\/v\d+[a-z0-9-]*$/i.test(base)) {
           paramAttempts += 1;
-          if (kwargsRefused) {
-            templateKwargsUnsupported.add(modelKey);
-            useKwargs = false;
+          base = `${base}/v1`;
+          const nextKey = capabilityCacheKey(base, o.model);
+          if (responsesOnlyModels.has(nextKey)) {
+            yield* this.streamResponses(base, request);
+            return;
           }
-          if (effortRefused) {
-            reasoningEffortUnsupported.add(modelKey);
-            useReasoningEffort = false;
-          }
-          if (optionsRefused) {
-            streamOptionsUnsupported.add(modelKey);
-            usedStreamOptions = false;
-          }
-          if (maxTokensRefused) {
-            maxTokensUnsupported.add(modelKey);
-            useMaxCompletionTokens = true;
-          }
-          if (tempRefused) {
-            temperatureUnsupported.add(modelKey);
-            omitTemperature = true;
-          }
-          if (continueFinalRefused) {
-            continueFinalUnsupported.add(modelKey);
-            useContinueFinal = false;
-          }
-          if (logprobsRefused) {
-            logprobsUnsupported.add(modelKey);
-            useLogprobs = false;
-          }
-          if (slotRefused) {
-            idSlotUnsupported.add(modelKey);
-            useSlotPinning = false;
-          }
+          useKwargs = false;
+          useReasoningEffort =
+            trimmedEffort !== "" &&
+            (request.reasoningEffort !== undefined || o.reasoningEffort !== undefined) &&
+            !reasoningEffortUnsupported.has(nextKey);
+          usedStreamOptions = !streamOptionsUnsupported.has(nextKey);
+          useMaxCompletionTokens = isOpenAiReasoningOrGpt5 || maxTokensUnsupported.has(nextKey);
+          omitTemperature =
+            (isOpenAiReasoningOrGpt5 && effectiveTemperature === undefined) ||
+            temperatureUnsupported.has(nextKey);
           continue;
         }
-      }
-      break;
-    }
 
-    if (!response.ok || !response.body) {
-      const detail = (errorDetail ?? "").slice(0, 400);
-      const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
-      const toolsRefused =
-        !isOverflow &&
-        request.tools.length > 0 &&
-        TOOL_REFUSAL_STATUS.has(response.status) &&
-        TOOLS_NOT_TAKEN.test(detail);
-      yield {
-        type: "error",
-        message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
-        retryable: !isOverflow && (response.status === 408 || response.status === 429 || response.status >= 500),
-        ...(isOverflow
-          ? { code: "context-overflow" as const }
-          : toolsRefused
-            ? { code: "tools-unsupported" as const }
-            : {}),
-      };
-      return;
-    }
-    const hdrCtxRaw = response.headers?.get?.("x-ancilla-context-length");
-    const hdrSlotsRaw = response.headers?.get?.("x-ancilla-parallel-slots");
-    const hdrCtx = hdrCtxRaw ? Number.parseInt(hdrCtxRaw, 10) : NaN;
-    const hdrSlots = hdrSlotsRaw ? Number.parseInt(hdrSlotsRaw, 10) : NaN;
-    if ((Number.isFinite(hdrCtx) && hdrCtx > 0) || (Number.isFinite(hdrSlots) && hdrSlots > 0)) {
-      yield {
-        type: "runtime_meta",
-        ...(Number.isFinite(hdrCtx) && hdrCtx > 0 ? { contextLength: hdrCtx } : {}),
-        ...(Number.isFinite(hdrSlots) && hdrSlots > 0 ? { parallelSlots: hdrSlots } : {}),
-      };
-    }
-    const calls = new Map<number, { id: string; name: string; args: string }>();
-    let finish: string | null = null;
-    let usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number } | null = null;
-    let lastCacheN = 0;
-    const think = new ThinkTagFilter();
-    const inlineFilter =
-      request.tools.length > 0 ? new InlineToolCallFilter(new Set(request.tools.map((t) => t.name))) : null;
-    try {
-      for await (const line of iterateSseLines(response.body, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
+        if (paramAttempts < 6 && (response.status === 400 || response.status === 422)) {
+          const kwargsRefused = useKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
+          const effortRefused = useReasoningEffort && REASONING_EFFORT_REFUSED.test(detail);
+          const optionsRefused = usedStreamOptions && STREAM_OPTIONS_REFUSED.test(detail);
+          const maxTokensRefused = !useMaxCompletionTokens && Boolean(request.maxTokens) && MAX_TOKENS_REFUSED.test(detail);
+          const tempRefused = !omitTemperature && TEMPERATURE_REFUSED.test(detail);
+          const continueFinalRefused =
+            useContinueFinal && request.continueFinalMessage === true && CONTINUE_FINAL_REFUSED.test(detail);
+          const logprobsRefused = useLogprobs && LOGPROBS_REFUSED.test(detail);
+          const slotRefused =
+            useSlotPinning && (request.idSlot !== undefined || request.cachePrompt !== undefined) && ID_SLOT_REFUSED.test(detail);
+          if (
+            kwargsRefused ||
+            effortRefused ||
+            optionsRefused ||
+            maxTokensRefused ||
+            tempRefused ||
+            continueFinalRefused ||
+            logprobsRefused ||
+            slotRefused
+          ) {
+            paramAttempts += 1;
+            if (kwargsRefused) {
+              templateKwargsUnsupported.add(modelKey);
+              useKwargs = false;
+            }
+            if (effortRefused) {
+              reasoningEffortUnsupported.add(modelKey);
+              useReasoningEffort = false;
+            }
+            if (optionsRefused) {
+              streamOptionsUnsupported.add(modelKey);
+              usedStreamOptions = false;
+            }
+            if (maxTokensRefused) {
+              maxTokensUnsupported.add(modelKey);
+              useMaxCompletionTokens = true;
+            }
+            if (tempRefused) {
+              temperatureUnsupported.add(modelKey);
+              omitTemperature = true;
+            }
+            if (continueFinalRefused) {
+              continueFinalUnsupported.add(modelKey);
+              useContinueFinal = false;
+            }
+            if (logprobsRefused) {
+              logprobsUnsupported.add(modelKey);
+              useLogprobs = false;
+            }
+            if (slotRefused) {
+              idSlotUnsupported.add(modelKey);
+              useSlotPinning = false;
+            }
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (!response.ok || !response.body) {
+        const detail = (errorDetail ?? "").slice(0, 400);
+        const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+        const toolsRefused =
+          !isOverflow &&
+          request.tools.length > 0 &&
+          TOOL_REFUSAL_STATUS.has(response.status) &&
+          TOOLS_NOT_TAKEN.test(detail);
+        const isBusy409 = response.status === 409 && TRANSIENT_STREAM_ERROR_RE.test(detail);
+        yield {
+          type: "error",
+          message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
+          retryable: !isOverflow && (isBusy409 || response.status === 408 || response.status === 429 || response.status >= 500),
+          ...(isOverflow
+            ? { code: "context-overflow" as const }
+            : toolsRefused
+              ? { code: "tools-unsupported" as const }
+              : {}),
+        };
+        return;
+      }
+      const hdrCtxRaw = response.headers?.get?.("x-ancilla-context-length");
+      const hdrSlotsRaw = response.headers?.get?.("x-ancilla-parallel-slots");
+      const hdrCtx = hdrCtxRaw ? Number.parseInt(hdrCtxRaw, 10) : NaN;
+      const hdrSlots = hdrSlotsRaw ? Number.parseInt(hdrSlotsRaw, 10) : NaN;
+      if ((Number.isFinite(hdrCtx) && hdrCtx > 0) || (Number.isFinite(hdrSlots) && hdrSlots > 0)) {
+        yield {
+          type: "runtime_meta",
+          ...(Number.isFinite(hdrCtx) && hdrCtx > 0 ? { contextLength: hdrCtx } : {}),
+          ...(Number.isFinite(hdrSlots) && hdrSlots > 0 ? { parallelSlots: hdrSlots } : {}),
+        };
+      }
+      const calls = new Map<number, { id: string; name: string; args: string }>();
+      let finish: string | null = null;
+      let usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number } | null = null;
+      let lastCacheN = 0;
+      let emittedOutput = false;
+      let retryPreOutputSse = false;
+      const think = new ThinkTagFilter();
+      const inlineFilter =
+        request.tools.length > 0 ? new InlineToolCallFilter(new Set(request.tools.map((t) => t.name))) : null;
+      try {
+        for await (const line of iterateSseLines(response.body, attemptAbort, request.signal, streamStallMs, firstChunkTimeoutMs)) {
           if (!line.startsWith("data:")) continue;
           const data = line.slice(5).trim();
           if (data === "" || data === "[DONE]") continue;
           let json: {
-            error?: { message?: string };
+            error?: string | { message?: string; type?: string; code?: unknown };
             choices?: Array<{
               delta?: {
                 content?: string | null;
@@ -4696,12 +4782,22 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           } catch {
             continue;
           }
-          if (json.error?.message) {
-            const errMsg = json.error.message;
+          const rawErr = json.error;
+          const errObj = typeof rawErr === "string" ? { message: rawErr } : rawErr;
+          if (errObj?.message) {
+            const errMsg = errObj.message;
+            const retryable = isTransientStreamError(errObj, errMsg);
+            if (retryable && !emittedOutput && calls.size === 0 && transientAttempt < retryDelays.length) {
+              const waitMs = retryDelays[transientAttempt]!;
+              transientAttempt += 1;
+              if (!(await sleepWithAbort(waitMs, request.signal))) return;
+              retryPreOutputSse = true;
+              break;
+            }
             yield {
               type: "error",
               message: `The model stopped answering: ${errMsg}`,
-              retryable: false,
+              retryable,
               ...(CONTEXT_OVERFLOW_RE.test(errMsg) ? { code: "context-overflow" as const } : {}),
             };
             return;
@@ -4766,16 +4862,24 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           const delta = choice.delta;
           const reasoningDelta = delta?.reasoning_content || delta?.reasoning;
           if (typeof reasoningDelta === "string" && reasoningDelta !== "") {
+            emittedOutput = true;
             yield { type: "thought", delta: reasoningDelta };
           }
           if (delta?.content) {
             const { text: visible, thought } = think.pushWithThought(delta.content);
-            if (thought !== "") yield { type: "thought", delta: thought };
+            if (thought !== "") {
+              emittedOutput = true;
+              yield { type: "thought", delta: thought };
+            }
             if (visible !== "") {
               if (inlineFilter) {
                 const filtered = inlineFilter.push(visible);
-                if (filtered !== "") yield { type: "text", delta: filtered };
+                if (filtered !== "") {
+                  emittedOutput = true;
+                  yield { type: "text", delta: filtered };
+                }
               } else {
+                emittedOutput = true;
                 yield { type: "text", delta: visible };
               }
             }
@@ -4789,54 +4893,70 @@ export class OpenAiCompatibleProvider implements BrainProvider {
             calls.set(i, have);
           }
           if (choice.finish_reason) finish = choice.finish_reason;
+        }
+      } catch (error) {
+        if (request.signal.aborted) return;
+        if (
+          !(error instanceof StreamStallError) &&
+          !emittedOutput &&
+          calls.size === 0 &&
+          transientAttempt < retryDelays.length &&
+          isTransientNetworkError(error)
+        ) {
+          const waitMs = retryDelays[transientAttempt]!;
+          transientAttempt += 1;
+          if (!(await sleepWithAbort(waitMs, request.signal))) return;
+          retryPreOutputSse = true;
+        } else {
+          const msg =
+            error instanceof StreamStallError
+              ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
+              : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
+          yield { type: "error", message: msg, retryable: true };
+          return;
+        }
       }
-    } catch (error) {
+      if (retryPreOutputSse) continue;
       if (request.signal.aborted) return;
-      const msg =
-        error instanceof StreamStallError
-          ? `The model stream stalled without sending data for ${error.timeoutMs}ms`
-          : `The model stopped answering: ${error instanceof Error ? error.message : String(error)}`;
-      yield { type: "error", message: msg, retryable: true };
+      const tail = think.finishWithThought();
+      if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
+      if (tail.text !== "") {
+        if (inlineFilter) {
+          const filtered = inlineFilter.push(tail.text);
+          if (filtered !== "") yield { type: "text", delta: filtered };
+        } else {
+          yield { type: "text", delta: tail.text };
+        }
+      }
+      const emittedCalls: ToolCall[] = [];
+      for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
+        if (c.name !== "") {
+          emittedCalls.push({
+            id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`,
+            name: c.name,
+            arguments: c.args === "" ? "{}" : c.args,
+          });
+        }
+      }
+      if (inlineFilter) {
+        const rest = inlineFilter.finish();
+        if (rest.text !== "") yield { type: "text", delta: rest.text };
+        if (emittedCalls.length === 0) {
+          emittedCalls.push(...rest.calls);
+        }
+      }
+      for (const call of emittedCalls) {
+        yield { type: "tool", call };
+      }
+      if (usage) {
+        if ((usage.cachedTokens ?? 0) === 0 && lastCacheN > 0) {
+          usage = { ...usage, cachedTokens: lastCacheN };
+        }
+        yield { type: "usage", ...usage };
+      }
+      yield { type: "done", reason: emittedCalls.length > 0 ? "tool" : finish === "length" ? "length" : "stop" };
       return;
     }
-    if (request.signal.aborted) return;
-    const tail = think.finishWithThought();
-    if (tail.thought !== "") yield { type: "thought", delta: tail.thought };
-    if (tail.text !== "") {
-      if (inlineFilter) {
-        const filtered = inlineFilter.push(tail.text);
-        if (filtered !== "") yield { type: "text", delta: filtered };
-      } else {
-        yield { type: "text", delta: tail.text };
-      }
-    }
-    const emittedCalls: ToolCall[] = [];
-    for (const [, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
-      if (c.name !== "") {
-        emittedCalls.push({
-          id: c.id || `call_${Math.random().toString(36).slice(2, 10)}`,
-          name: c.name,
-          arguments: c.args === "" ? "{}" : c.args,
-        });
-      }
-    }
-    if (inlineFilter) {
-      const rest = inlineFilter.finish();
-      if (rest.text !== "") yield { type: "text", delta: rest.text };
-      if (emittedCalls.length === 0) {
-        emittedCalls.push(...rest.calls);
-      }
-    }
-    for (const call of emittedCalls) {
-      yield { type: "tool", call };
-    }
-    if (usage) {
-      if ((usage.cachedTokens ?? 0) === 0 && lastCacheN > 0) {
-        usage = { ...usage, cachedTokens: lastCacheN };
-      }
-      yield { type: "usage", ...usage };
-    }
-    yield { type: "done", reason: emittedCalls.length > 0 ? "tool" : finish === "length" ? "length" : "stop" };
   }
 
   private async *streamResponses(base: string, request: BrainRequest): AsyncGenerator<BrainEvent> {
@@ -5012,13 +5132,14 @@ export class OpenAiCompatibleProvider implements BrainProvider {
               };
             }
           } else if (type === "response.failed" || type === "error") {
-            const respErr = (evt["response"] as { error?: { message?: string } } | undefined)?.error;
-            const directErr = evt["error"] as { message?: string } | undefined;
-            const msg = respErr?.message ?? directErr?.message ?? (typeof evt["message"] === "string" ? evt["message"] : "stream error");
+            const respErr = (evt["response"] as { error?: { message?: string; type?: string; code?: unknown } } | undefined)?.error;
+            const directErr = evt["error"] as { message?: string; type?: string; code?: unknown } | undefined;
+            const errObj = respErr ?? directErr;
+            const msg = errObj?.message ?? (typeof evt["message"] === "string" ? evt["message"] : "stream error");
             yield {
               type: "error",
               message: `The model stopped answering: ${msg}`,
-              retryable: false,
+              retryable: isTransientStreamError(errObj, msg),
               ...(CONTEXT_OVERFLOW_RE.test(msg) ? { code: "context-overflow" as const } : {}),
             };
             return;
@@ -5308,12 +5429,12 @@ export class AnthropicProvider implements BrainProvider {
               sawUsage = true;
             }
           } else if (type === "error") {
-            const err = evt["error"] as { type?: string; message?: string } | undefined;
+            const err = evt["error"] as { type?: string; message?: string; code?: unknown } | undefined;
             const errMsg = err?.message ?? "stream error";
             yield {
               type: "error",
               message: `The model stopped answering: ${errMsg}`,
-              retryable: err?.type === "overloaded_error" || err?.type === "rate_limit_error",
+              retryable: isTransientStreamError(err, errMsg),
               ...(CONTEXT_OVERFLOW_RE.test(errMsg) ? { code: "context-overflow" as const } : {}),
             };
             return;
@@ -5553,6 +5674,17 @@ export class GoogleGenAiProvider implements BrainProvider {
             evt = JSON.parse(data) as Record<string, unknown>;
           } catch {
             continue;
+          }
+          const gemErr = evt["error"] as { message?: string; status?: string; code?: unknown } | undefined;
+          if (gemErr?.message) {
+            const errMsg = gemErr.message;
+            yield {
+              type: "error",
+              message: `The model stopped answering: ${errMsg}`,
+              retryable: isTransientStreamError({ message: errMsg, type: gemErr.status, code: gemErr.code }, errMsg),
+              ...(CONTEXT_OVERFLOW_RE.test(errMsg) ? { code: "context-overflow" as const } : {}),
+            };
+            return;
           }
           const usageMeta = evt["usageMetadata"] as {
             promptTokenCount?: number;

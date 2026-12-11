@@ -10,7 +10,8 @@ import type {
   GitHubRepoList, GoalAction, GoogleDriveFolderList, GoogleDriveSyncResult,
   IfBusy, LinuxSetupView, ModelCatalog,
   ModelOption, OutgoingAttachment, OutputRange, PlanUsageReport,
-  OrchestratorAgentSelection, OrchestratorCatalogSnapshot, OrchestratorConfigView,
+  OrchestratorAgentSelection, OrchestratorCatalogSnapshot, OrchestratorChangeEventInput, OrchestratorConfigView,
+  OrchestratorExecutionRegime, OrchestratorHedgePolicy, OrchestratorRecoveryPolicy,
   OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
   OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess,
   ProjectView, ProviderAccountView, ProviderId, ProviderLoginResult,
@@ -360,6 +361,9 @@ export interface AncillaClient {
     workspaceAccess?: OrchestratorWorkspaceAccess;
     maxWaves?: number;
     maxParallel?: number;
+    executionRegime?: OrchestratorExecutionRegime;
+    recoveryPolicy?: OrchestratorRecoveryPolicy;
+    hedgePolicy?: OrchestratorHedgePolicy;
     hasWorkspace?: boolean;
   }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }>;
   startOrchestratorRun?(
@@ -369,6 +373,7 @@ export interface AncillaClient {
     generatedCommandId: string,
   ): Promise<OrchestratorRunView>;
   stopOrchestratorRun?(runId: string, writeSynthesis: boolean): Promise<OrchestratorRunView>;
+  injectOrchestratorChange?(runId: string, change: OrchestratorChangeEventInput): Promise<{ accepted: boolean; run: OrchestratorRunView }>;
   listOrchestratorRuns?(targetSessionId: string): Promise<OrchestratorRunView[]>;
   getOrchestratorRun?(runId: string): Promise<OrchestratorRunView>;
   runShellProxy(targetSessionId: string, shellCmd: string): Promise<ShellRun>;

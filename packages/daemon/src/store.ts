@@ -9,12 +9,14 @@ import {
 import { DEFAULT_RESEARCH_SETTINGS, resolveResearchConfig, type ResearchConfig, type ResearchSettings } from "./research/config.js";
 import type { ResearchEvent, ResearchRunState, ResearchStatus, WorkerStatus } from "./research/types.js";
 import type {
+  AdaptiveHedgeControllerState,
   OrchestratorConfig,
   OrchestratorRunRecord,
   OrchestratorRunStatus,
   OrchestratorRunView,
   OrchestratorTeamBlueprint,
 } from "./orchestrator/types.js";
+import { createInitialHedgeState, parseHedgeControllerState } from "./orchestrator/resilience.js";
 
 export type ApiProviderKind = "openai" | "anthropic" | "google";
 
@@ -338,6 +340,11 @@ CREATE TABLE IF NOT EXISTS orchestrator_runs (
   created_at TEXT NOT NULL,
   started_at TEXT,
   ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS orchestrator_hedge_policies (
+  session_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_shell_runs_session ON shell_runs(session_id, at);
@@ -2109,6 +2116,7 @@ export class AncillaStore {
       this.db.prepare(`DELETE FROM research_workers WHERE run_id IN (SELECT id FROM research_runs WHERE session_id = ?)`).run(sessionId);
       this.db.prepare(`DELETE FROM research_runs WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM orchestrator_runs WHERE session_id = ?`).run(sessionId);
+      this.db.prepare(`DELETE FROM orchestrator_hedge_policies WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM turns WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM attachments WHERE session_id = ?`).run(sessionId);
       this.db.prepare(`DELETE FROM shell_runs WHERE session_id = ?`).run(sessionId);
@@ -2460,6 +2468,38 @@ export class AncillaStore {
       this.db.prepare(`UPDATE orchestrator_runs SET ${cols.join(", ")} WHERE id = ?`).run(...params, id);
     }
     return this.getOrchestratorRun(id);
+  }
+
+  getOrchestratorHedgeState(sessionId: string): AdaptiveHedgeControllerState | null {
+    const row = this.db
+      .prepare(`SELECT state FROM orchestrator_hedge_policies WHERE session_id = ?`)
+      .get(sessionId) as Row | undefined;
+    if (!row || row["state"] === null || row["state"] === undefined) return null;
+    try {
+      return parseHedgeControllerState(JSON.parse(String(row["state"])));
+    } catch {
+      return null;
+    }
+  }
+
+  setOrchestratorHedgeState(sessionId: string, state: AdaptiveHedgeControllerState): void {
+    const sanitized = parseHedgeControllerState(state) ?? createInitialHedgeState();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO orchestrator_hedge_policies (session_id, state, updated_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(sessionId, JSON.stringify(sanitized), nowIso());
+    this.db
+      .prepare(
+        `DELETE FROM orchestrator_hedge_policies WHERE session_id NOT IN
+         (SELECT session_id FROM orchestrator_hedge_policies ORDER BY updated_at DESC, rowid DESC LIMIT 512)`,
+      )
+      .run();
+  }
+
+  deleteOrchestratorHedgeState(sessionId: string): void {
+    this.db.prepare(`DELETE FROM orchestrator_hedge_policies WHERE session_id = ?`).run(sessionId);
   }
 
   private toOrchestratorRun(row: Row): OrchestratorRunRecord {

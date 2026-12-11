@@ -366,7 +366,7 @@ describe("Strip Component - Theme Contract Verification", () => {
       assert.match(themeCss, varPattern, `CSS variable ${varName} missing from theme.css`);
     }
 
-    const animationNames = ["crew-breathe", "crew-sheen", "crew-settle"];
+    const animationNames = ["crew-breathe", "crew-sheen", "crew-settle", "ancilla-orbit-cw", "ancilla-core-pulse", "run-undercurrent"];
     for (const anim of animationNames) {
       assert.ok(themeCss.includes(`@keyframes ${anim} {`), `Keyframe definition for ${anim} missing`);
     }
@@ -381,6 +381,8 @@ describe("Strip Component - Theme Contract Verification", () => {
       ".crew-settle",
       ".crew-strip.finale.crew-sheen .crew-cell.done",
       ".crew-cell",
+      ".pixel-loader-ring",
+      ".run-spine.rhythm > i::before",
     ];
     for (const target of motionOverrides) {
       assert.ok(

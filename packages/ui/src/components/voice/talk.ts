@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useController } from "../../app/context.js";
-import { closeCall, readVoiceStatus, startCall, useCallLive } from "./call.js";
+import { activeVoiceSessionId, closeCall, readVoiceStatus, resolveVoiceProjectForState, startCall, useCallLive } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
 import { warmVoice } from "./warm.js";
 
@@ -76,8 +76,10 @@ export function useTalk(): { talk: () => void; warm: () => void; live: boolean; 
       controller.navigate({ kind: "assistant" });
       return;
     }
-    const project = known?.defaultProject ?? null;
-    startCall(controller, { mode: known?.mode ?? "hands-free", project });
+    const state = controller.store?.get();
+    const project = resolveVoiceProjectForState(state, known?.defaultProject ?? null);
+    const activeSessionId = activeVoiceSessionId(state);
+    startCall(controller, { mode: known?.mode ?? "hands-free", project, activeSessionId });
   }, [controller, live, available]);
   return { talk, warm, live, available };
 }

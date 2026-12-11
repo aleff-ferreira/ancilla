@@ -3,6 +3,9 @@ import { useApp, useController } from "../../app/context.js";
 import {
   EXECUTOR_MODE_OPTIONS,
   ORCHESTRATOR_ACCESS_OPTIONS,
+  ORCHESTRATOR_HEDGE_OPTIONS,
+  ORCHESTRATOR_RECOVERY_OPTIONS,
+  ORCHESTRATOR_REGIME_OPTIONS,
   ORCHESTRATOR_STRATEGIES,
   ORCHESTRATOR_VERIFICATION_OPTIONS,
   filterOrchestratorCatalog,
@@ -10,6 +13,7 @@ import {
   groupCatalogByAccount,
   selectionRefKey,
   type CatalogFilterCategory,
+  type OrchestratorDraftState,
 } from "../../model/orchestrator.js";
 import type {
   OrchestratorCatalogEntry,
@@ -281,6 +285,229 @@ function CapabilityPills({ entry }: { entry: OrchestratorCatalogEntry }) {
           {p.label}
         </span>
       ))}
+    </div>
+  );
+}
+
+/**
+ * Execution strategy, verification, access, wave-depth, and optional repair-aware
+ * resilience overrides (topology regime, recovery policy, and anticipatory preparation).
+ */
+export function OrchestratorStrategyControls({
+  draft,
+  hasWorkspace,
+  onUpdate,
+}: {
+  draft: OrchestratorDraftState;
+  hasWorkspace: boolean;
+  onUpdate: (
+    patch: Partial<
+      Pick<
+        OrchestratorDraftState,
+        | "strategy"
+        | "verificationPolicy"
+        | "workspaceAccess"
+        | "maxWaves"
+        | "maxParallel"
+        | "executionRegime"
+        | "recoveryPolicy"
+        | "hedgePolicy"
+      >
+    >,
+  ) => void;
+}) {
+  const activeRegime = draft.executionRegime ?? "auto";
+  const activeRecovery = draft.recoveryPolicy ?? "adaptive";
+  const activeHedge = draft.hedgePolicy ?? "adaptive-voi";
+
+  return (
+    <div className="flex flex-col gap-3.5 rounded-xl border border-line/70 bg-raised/60 p-4">
+      <div className="flex flex-col gap-1.5">
+        <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
+          Orchestration Strategy
+        </span>
+        <div className="grid grid-cols-2 gap-1.5">
+          {ORCHESTRATOR_STRATEGIES.map((st) => (
+            <button
+              key={st.value}
+              type="button"
+              onClick={() => onUpdate({ strategy: st.value })}
+              title={st.description}
+              className={cn(
+                "rounded-lg border px-2.5 py-2 text-left transition-colors",
+                draft.strategy === st.value
+                  ? "border-brand-line bg-brand-soft/65 text-fg"
+                  : "border-line/70 bg-sunken/50 text-muted hover:border-line-strong hover:text-fg",
+              )}
+            >
+              <div className="text-xs font-semibold">{st.label}</div>
+              <div className="mt-0.5 line-clamp-1 text-[10.5px] opacity-80">{st.description}</div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {draft.strategy === "repair-aware" ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-xl border border-cyber-line/45 bg-sunken/45 p-3"
+          data-repair-aware-controls="true"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[10px] font-semibold tracking-[0.08em] text-cyber-text uppercase">
+              Repair-Aware Resilience Policy
+            </span>
+            <span className="text-[10.5px] text-subtle">Optional overrides (defaults tuned)</span>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="font-mono text-[10px] font-medium text-subtle uppercase">Execution Regime</span>
+            <div className="flex flex-wrap gap-1">
+              {ORCHESTRATOR_REGIME_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.description}
+                  aria-pressed={activeRegime === opt.value}
+                  onClick={() => onUpdate({ executionRegime: opt.value })}
+                  className={cn(
+                    "h-6 rounded-md border px-2 text-[11px] font-medium transition-colors",
+                    activeRegime === opt.value
+                      ? "border-cyber-line bg-cyber-soft/80 text-cyber-text"
+                      : "border-line/70 bg-raised/50 text-muted hover:text-fg",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="font-mono text-[10px] font-medium text-subtle uppercase">Recovery Policy</span>
+            <div className="flex flex-wrap gap-1">
+              {ORCHESTRATOR_RECOVERY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.description}
+                  aria-pressed={activeRecovery === opt.value}
+                  onClick={() => onUpdate({ recoveryPolicy: opt.value })}
+                  className={cn(
+                    "h-6 rounded-md border px-2 text-[11px] font-medium transition-colors",
+                    activeRecovery === opt.value
+                      ? "border-brand-line bg-brand-soft/65 text-brand-text"
+                      : "border-line/70 bg-raised/50 text-muted hover:text-fg",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="font-mono text-[10px] font-medium text-subtle uppercase">Anticipatory Preparation</span>
+            <div className="flex flex-wrap gap-1">
+              {ORCHESTRATOR_HEDGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.description}
+                  aria-pressed={activeHedge === opt.value}
+                  onClick={() => onUpdate({ hedgePolicy: opt.value })}
+                  className={cn(
+                    "h-6 rounded-md border px-2 text-[11px] font-medium transition-colors",
+                    activeHedge === opt.value
+                      ? "border-brand-line bg-brand-soft/65 text-brand-text"
+                      : "border-line/70 bg-raised/50 text-muted hover:text-fg",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
+            Cross-Verification
+          </span>
+          <div className="flex flex-wrap gap-1">
+            {ORCHESTRATOR_VERIFICATION_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                title={opt.description}
+                onClick={() => onUpdate({ verificationPolicy: opt.value })}
+                className={cn(
+                  "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
+                  draft.verificationPolicy === opt.value
+                    ? "border-brand-line bg-brand-soft/65 text-brand-text"
+                    : "border-line/70 bg-sunken/50 text-muted hover:text-fg",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
+              Workspace Access
+            </span>
+            {!hasWorkspace ? (
+              <span className="font-mono text-[10px] text-warn-text">General · Read-Only</span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {ORCHESTRATOR_ACCESS_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                title={opt.description}
+                onClick={() => onUpdate({ workspaceAccess: opt.value })}
+                className={cn(
+                  "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
+                  draft.workspaceAccess === opt.value
+                    ? "border-brand-line bg-brand-soft/65 text-brand-text"
+                    : "border-line/70 bg-sunken/50 text-muted hover:text-fg",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between border-t border-line/60 pt-3">
+        <div>
+          <div className="text-xs font-medium text-fg">Maximum Coordination Waves</div>
+          <div className="text-2xs text-subtle">Adaptive multi-wave depth before final synthesis</div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {[1, 2, 3, 4, 6, 8, 12].map((n) => (
+            <button
+              key={n}
+              type="button"
+              onClick={() => onUpdate({ maxWaves: n })}
+              className={cn(
+                "inline-flex size-7 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors",
+                draft.maxWaves === n
+                  ? "border-brand bg-brand text-brand-fg"
+                  : "border-line/70 bg-sunken/60 text-muted hover:text-fg",
+              )}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -816,111 +1043,11 @@ export function OrchestratorStudioModal() {
             ) : null}
 
             {/* Execution Strategy Controls */}
-            <div className="flex flex-col gap-3.5 rounded-xl border border-line/70 bg-raised/60 p-4">
-              <div className="flex flex-col gap-1.5">
-                <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
-                  Orchestration Strategy
-                </span>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {ORCHESTRATOR_STRATEGIES.map((st) => (
-                    <button
-                      key={st.value}
-                      type="button"
-                      onClick={() => controller.updateOrchestratorOptions({ strategy: st.value })}
-                      title={st.description}
-                      className={cn(
-                        "rounded-lg border px-2.5 py-2 text-left transition-colors",
-                        draft.strategy === st.value
-                          ? "border-brand-line bg-brand-soft/65 text-fg"
-                          : "border-line/70 bg-sunken/50 text-muted hover:border-line-strong hover:text-fg",
-                      )}
-                    >
-                      <div className="text-xs font-semibold">{st.label}</div>
-                      <div className="mt-0.5 line-clamp-1 text-[10.5px] opacity-80">{st.description}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
-                  <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
-                    Cross-Verification
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    {ORCHESTRATOR_VERIFICATION_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        title={opt.description}
-                        onClick={() => controller.updateOrchestratorOptions({ verificationPolicy: opt.value })}
-                        className={cn(
-                          "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
-                          draft.verificationPolicy === opt.value
-                            ? "border-brand-line bg-brand-soft/65 text-brand-text"
-                            : "border-line/70 bg-sunken/50 text-muted hover:text-fg",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
-                      Workspace Access
-                    </span>
-                    {!hasWorkspace ? (
-                      <span className="font-mono text-[10px] text-warn-text">General · Read-Only</span>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {ORCHESTRATOR_ACCESS_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        title={opt.description}
-                        onClick={() => controller.updateOrchestratorOptions({ workspaceAccess: opt.value })}
-                        className={cn(
-                          "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
-                          draft.workspaceAccess === opt.value
-                            ? "border-brand-line bg-brand-soft/65 text-brand-text"
-                            : "border-line/70 bg-sunken/50 text-muted hover:text-fg",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between border-t border-line/60 pt-3">
-                <div>
-                  <div className="text-xs font-medium text-fg">Maximum Coordination Waves</div>
-                  <div className="text-2xs text-subtle">Adaptive multi-wave depth before final synthesis</div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {[1, 2, 3, 4, 6, 8, 12].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => controller.updateOrchestratorOptions({ maxWaves: n })}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors",
-                        draft.maxWaves === n
-                          ? "border-brand bg-brand text-brand-fg"
-                          : "border-line/70 bg-sunken/60 text-muted hover:text-fg",
-                      )}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <OrchestratorStrategyControls
+              draft={draft}
+              hasWorkspace={hasWorkspace}
+              onUpdate={(patch) => controller.updateOrchestratorOptions(patch)}
+            />
 
             {/* Collapsible Compiled Briefing Inspector */}
             {blueprint ? (

@@ -81,8 +81,8 @@ export function Swap(props: { id: string; className?: string; title?: string; li
 }
 
 /**
- * The state glyph at the card's left: the same drifting pixel grid the transcript shows beside "Working" while Muse is
- * at it, the outcome once it ended; a change blurs from one to the next, and a run that lands rings once.
+ * The state glyph at the card's left: the orbital resonance sigil beside "Working" while the active provider is working,
+ * the outcome once it ended; a change blurs from one to the next, and a run that lands rings once.
  */
 export function RunGlyph({ glyph }: { glyph: Glyph | "plan" }) {
   const before = useRef(glyph);
@@ -217,7 +217,7 @@ export function StepMark(props: { status: TaskStepStatus; plan: Pick<TaskPlanVie
       return <CheckCircleIcon size={17} weight="fill" className={cn("text-ok", props.fresh && "run-pop")} aria-label="Done" />;
     case "inProgress":
       return props.plan.animate
-        ? <span role="img" aria-label="In progress" className="inline-flex size-[17px] items-center justify-center text-accent-text"><PixelLoader small /></span>
+        ? <span role="img" aria-label="In progress" className="inline-flex size-[17px] items-center justify-center text-brand-text"><PixelLoader small /></span>
         : <ClockIcon size={16} className="text-subtle" aria-label={props.plan.state === "waiting" ? "Waiting for you" : "Last reported active; completion unconfirmed"} />;
     case "cancelled":
       return <XCircleIcon size={16} className="text-subtle" aria-label="Cancelled" />;

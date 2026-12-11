@@ -40,6 +40,22 @@ export interface ToolResult {
   narration?: string;
 }
 
+export interface FocusedThreadSummary {
+  id: string;
+  title: string;
+  project: string;
+  state: string;
+  modelId?: string | null;
+  providerId?: string | null;
+  summary?: string | null;
+}
+
+export interface UiContextUpdate {
+  sessionId: string | null;
+  project?: string | null;
+  route?: string | null;
+}
+
 /** Which running task a spoken reference points at: one, more than one (the person has to say which), or none. */
 export type TaskMatch = { kind: "one"; id: string; title: string } | { kind: "many" } | { kind: "none" };
 
@@ -68,7 +84,14 @@ export interface VoiceHost {
   /** Whether the most recent `context()` call hit the speculative memory cache warmed on `end_candidate`. */
   wasLastContextCacheHit?(): boolean;
   /** Live call state injected into the system prompt so the voice brain never hallucinates stale CLI banner identities. */
-  liveState?(): { activeModel?: string | null; project?: string | null; recentSwitch?: string | null } | null;
+  liveState?(): {
+    activeModel?: string | null;
+    project?: string | null;
+    recentSwitch?: string | null;
+    focusedThread?: FocusedThreadSummary | null;
+  } | null;
+  /** Updates the currently viewed thread/project/route when the user navigates in the Ancilla UI during a live call. */
+  setUiContext?(update: UiContextUpdate): void;
   /** Dynamic active vocabulary (persona, user, models, projects, tasks, workspace files) for phonetic ASR grounding. */
   vocabulary?(): readonly string[];
   record(entry: TranscriptEntry): void;

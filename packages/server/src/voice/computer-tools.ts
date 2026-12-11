@@ -937,7 +937,11 @@ export interface BrowserAutomationBridge {
 
 export interface AncillaAppControlBridge {
   /** Execute a full-level Ancilla application control action. */
-  execute(action: string, params: Record<string, unknown>, context: { turn: number; isPreAuthorized: boolean }): Promise<ToolResult>;
+  execute(
+    action: string,
+    params: Record<string, unknown>,
+    context: { turn: number; isPreAuthorized: boolean; focusedSessionId?: string | null; projectCwd?: string | null },
+  ): Promise<ToolResult>;
   /** Resolve a project name (with fuzzy/phonetic/spelled-letter matching) to its absolute local folder. */
   resolveProjectPath(name?: string | null): Promise<{ name: string; cwd: string } | null>;
   /** Current active project's absolute local path, if any. */
@@ -951,6 +955,10 @@ export interface ComputerToolsDeps {
   ancilla?: AncillaAppControlBridge | null;
   authorizations?: AuthorizationHub | null;
   isPreAuthorized: () => boolean;
+  /** Call-scoped focused Ancilla thread ID, when known (prevents cross-call focus clobbering). */
+  focusedSessionId?: () => string | null | undefined;
+  /** Call-scoped active project folder, when known. */
+  projectCwd?: () => string | null | undefined;
   log?: (line: string) => void;
 }
 
@@ -962,7 +970,7 @@ export const COMPUTER_TOOLS: readonly ToolSpec[] = [
   {
     name: "ancilla_control",
     description:
-      "Full control of Ancilla at every level: projects (list/find/add/rename/pin/open/remove), threads (list/read/create/open/send/interrupt/compact/fork/archive/rename/delete/switch_model/set_reasoning_effort/set_thread_provider/set_approval_mode/decide_approval), orchestrator (models/presets/blueprint/runs/inspect/start/stop/open_studio/set_mode), local GPU runtime (gpu_status/local_models/load/unload/unload_all/local_runtime_status/local_runtime_scan/local_runtime_check_updates/local_runtime_install_update/local_runtime_slots), providers & Tailscale mesh (get_providers/refresh_providers/sync_mesh/restart_hosts), settings (get_settings/set_yolo/set_sandbox_mode/set_research_settings/voice/persona), memory, research, background tasks (list_tasks/task_status/create_task/extend_task/pause_task/resume_task/retry_task/confirm_task/cancel_task), and UI navigation.",
+      "Full control of Ancilla at every level: projects (list/find/add/rename/pin/open/remove), threads (list/read/create/open/send/interrupt/compact/fork/archive/rename/delete/switch_model/set_reasoning_effort/set_thread_provider/set_approval_mode/decide_approval), orchestrator (models/presets/blueprint/runs/inspect/start/stop/inject_change/open_studio/set_mode), local GPU runtime (gpu_status/local_models/load/unload/unload_all/local_runtime_status/local_runtime_scan/local_runtime_check_updates/local_runtime_install_update/local_runtime_slots), providers & Tailscale mesh (get_providers/refresh_providers/sync_mesh/restart_hosts), settings (get_settings/set_yolo/set_sandbox_mode/set_research_settings/voice/persona), memory, research, background tasks (list_tasks/task_status/create_task/extend_task/pause_task/resume_task/retry_task/confirm_task/cancel_task), and UI navigation.",
     parameters: {
       type: "object",
       required: ["action"],
@@ -970,7 +978,7 @@ export const COMPUTER_TOOLS: readonly ToolSpec[] = [
         action: {
           type: "string",
           description:
-            "Action name: overview, navigate, list_projects, find_project, add_project, create_project, rename_project, pin_project, open_project, remove_project, list_threads, read_thread, create_thread, open_thread, send_message, interrupt_thread, compact_thread, fork_thread, archive_thread, rename_thread, delete_thread, switch_model, set_reasoning_effort, set_thread_provider, set_approval_mode, decide_approval, orchestrator_models, orchestrator_presets, orchestrator_blueprint, orchestrator_runs, orchestrator_inspect, orchestrator_start, orchestrator_stop, orchestrator_open_studio, orchestrator_set_mode, gpu_status, local_models, load_local_model, unload_local_model, unload_all_local_models, local_runtime_status, local_runtime_scan, local_runtime_check_updates, local_runtime_install_update, local_runtime_slots, get_providers, refresh_providers, sync_mesh, restart_hosts, get_settings, set_yolo, set_sandbox_mode, set_research_settings, get_voice_settings, set_voice_settings, set_voice_model, get_persona, update_persona, memory_search, memory_list, memory_save, memory_delete, research_start, research_status, research_stop, list_tasks, task_status, create_task, extend_task, pause_task, resume_task, retry_task, confirm_task, cancel_task, list_authorizations, usage.",
+            "Action name: overview, navigate, list_projects, find_project, add_project, create_project, rename_project, pin_project, open_project, remove_project, list_threads, read_thread, create_thread, open_thread, send_message, interrupt_thread, compact_thread, fork_thread, archive_thread, rename_thread, delete_thread, switch_model, set_reasoning_effort, set_thread_provider, set_approval_mode, decide_approval, orchestrator_models, orchestrator_presets, orchestrator_blueprint, orchestrator_runs, orchestrator_inspect, orchestrator_start, orchestrator_stop, orchestrator_inject_change, orchestrator_open_studio, orchestrator_set_mode, gpu_status, local_models, load_local_model, unload_local_model, unload_all_local_models, local_runtime_status, local_runtime_scan, local_runtime_check_updates, local_runtime_install_update, local_runtime_slots, get_providers, refresh_providers, sync_mesh, restart_hosts, get_settings, set_yolo, set_sandbox_mode, set_research_settings, get_voice_settings, set_voice_settings, set_voice_model, get_persona, update_persona, memory_search, memory_list, memory_save, memory_delete, research_start, research_status, research_stop, list_tasks, task_status, create_task, extend_task, pause_task, resume_task, retry_task, confirm_task, cancel_task, list_authorizations, usage.",
         },
         params: {
           type: "object",
@@ -1330,7 +1338,21 @@ export class ComputerTools {
       if (value && subAction !== value) {
         if (subAction === "navigate" && !subParams["tab"]) subParams["tab"] = value;
         else if ((subAction === "find_project" || subAction === "open_project" || subAction === "list_projects") && !subParams["query"]) subParams["query"] = value;
-        else if ((subAction === "orchestrator_start" || subAction === "research_start") && !subParams["prompt"] && !subParams["question"]) {
+        else if (
+          (subAction === "read_thread" ||
+            subAction === "open_thread" ||
+            subAction === "interrupt_thread" ||
+            subAction === "compact_thread" ||
+            subAction === "fork_thread" ||
+            subAction === "archive_thread" ||
+            subAction === "rename_thread" ||
+            subAction === "delete_thread" ||
+            subAction === "decide_approval") &&
+          !subParams["thread"] &&
+          !subParams["sessionId"]
+        ) {
+          subParams["thread"] = value;
+        } else if ((subAction === "orchestrator_start" || subAction === "research_start") && !subParams["prompt"] && !subParams["question"]) {
           subParams["prompt"] = value;
           subParams["question"] = value;
         } else if (!subParams["query"] && !subParams["path"] && !subParams["message"] && !subParams["modelId"]) {
@@ -1406,16 +1428,50 @@ export class ComputerTools {
         context.turn,
       );
     }
-    if (rawAction === "list_threads" || rawAction === "open_thread" || rawAction === "read_thread") {
+    if (rawAction === "list_threads") {
+      const explicitFilter = str(params["filter"], 30).toLowerCase();
+      const valueLower = value.toLowerCase();
+      const valueIsFilter =
+        valueLower === "running" ||
+        valueLower === "waiting" ||
+        valueLower === "idle" ||
+        valueLower === "active" ||
+        valueLower === "ongoing" ||
+        valueLower === "working" ||
+        valueLower === "all";
+      const filter = explicitFilter || (valueIsFilter ? valueLower : "");
+      const project = str(params["project"] ?? (!valueIsFilter ? value : ""), 200);
       return this.runAncillaControl(
-        { action: rawAction, params: { ...params, project: str(params["project"] ?? value, 200), thread: str(params["thread"] ?? params["sessionId"] ?? value ?? label, 200) } },
+        {
+          action: "list_threads",
+          params: {
+            ...params,
+            ...(filter ? { filter } : {}),
+            ...(project ? { project } : {}),
+          },
+        },
+        context.turn,
+      );
+    }
+    if (rawAction === "open_thread" || rawAction === "read_thread") {
+      const thread = str(params["thread"] ?? params["sessionId"] ?? value ?? label, 200);
+      const project = str(params["project"], 200);
+      return this.runAncillaControl(
+        {
+          action: rawAction,
+          params: {
+            ...params,
+            ...(project ? { project } : {}),
+            ...(thread ? { thread } : {}),
+          },
+        },
         context.turn,
       );
     }
     if (rawAction === "orchestrator_status" || rawAction === "orchestrator_runs") {
       return this.runAncillaControl({ action: "orchestrator_runs", params: { ...params, project: str(params["project"] ?? value, 200) } }, context.turn);
     }
-    if (rawAction === "orchestrator_inspect" || rawAction === "orchestrator_stop") {
+    if (rawAction === "orchestrator_inspect" || rawAction === "orchestrator_stop" || rawAction === "orchestrator_inject_change") {
       return this.runAncillaControl(
         { action: rawAction, params: { ...params, runId: str(params["runId"] ?? params["id"] ?? value ?? label, 120) } },
         context.turn,
@@ -1516,9 +1572,13 @@ export class ComputerTools {
     const merged: Record<string, unknown> = { ...args, ...params };
     delete merged["action"];
     delete merged["params"];
+    const focusedSessionId = this.deps.focusedSessionId?.();
+    const projectCwd = this.deps.projectCwd?.();
     return await this.deps.ancilla.execute(action, merged, {
       turn,
       isPreAuthorized: this.deps.isPreAuthorized(),
+      ...(focusedSessionId !== undefined ? { focusedSessionId } : {}),
+      ...(projectCwd !== undefined ? { projectCwd } : {}),
     });
   }
 

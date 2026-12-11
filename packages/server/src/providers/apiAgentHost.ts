@@ -81,6 +81,28 @@ const MAX_TOTAL_CONTINUATION_NUDGES = 16;
 const CMD_TIMEOUT_MS = 90_000;
 const VISUAL_TOOL_TIMEOUT_MS = 600_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+export const DEFAULT_RESTART_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 5_000, 9_000];
+const DEFAULT_GENERIC_RETRY_DELAYS_MS: readonly number[] = [400, 1_200];
+const MAX_PARTIAL_TEXT_RETRIES_PER_ROUND = 2;
+const RESTART_OR_BUSY_ERROR_RE =
+  /shutting down|loading model|runtime_busy|all gpus are busy|actively serving|temporarily unavailable|service unavailable|overloaded|could not be reached|fetch failed|econnrefused|econnreset|socket hang up|other side closed|terminated|premature close|\b50[234]\b|\b409\b/i;
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 const SUPPORTED_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const VISION_UNSUPPORTED_RE =
   /(?:does\s+not\s+support|unsupported|cannot\s+(?:process|load|handle)|not\s+supported)[^.\n]{0,50}(?:image|vision|multimodal)|image_url[^.\n]{0,50}(?:not\s+supported|unsupported|invalid|only\s+supported)|mmproj|multimodal\s+projector|missing\s+projector/i;
@@ -1311,6 +1333,10 @@ export interface ApiAgentHostConfig {
   isControlSession?: (sessionId: string) => boolean;
   /** Optional BrainProvider factory override for deterministic unit tests. */
   brainFactory?: (modelId: string) => BrainProvider;
+  /** Optional transient retry backoff schedule override (for deterministic unit tests). */
+  transientRetryDelaysMs?: readonly number[];
+  /** Optional max tool rounds per turn override (for deterministic unit tests; defaults to MAX_TOOL_ROUNDS). */
+  maxToolRounds?: number;
   /** Optional portable WorkingMemoryPacket compactor invoked on explicit or 75% auto-compaction. */
   workingMemoryCompactor?: (session: CanonicalSessionState, history: readonly ChatMessage[], project: string) => string | null;
   projectForSession?: (sessionId: string) => string;
@@ -1519,8 +1545,14 @@ export class ApiAgentHost implements AgentHost {
     };
   }
 
+  /** Cleanly interrupts every active turn on this host (invoked early during server shutdown). */
+  async interruptActiveTurns(reason = "Server shutting down."): Promise<void> {
+    await this.runtime.interruptAllActiveTurns(reason).catch(() => undefined);
+  }
+
   async close(): Promise<ServeExit> {
     this.closed = true;
+    await this.interruptActiveTurns("Server shutting down.");
     return { code: 0, signal: null };
   }
 
@@ -1564,6 +1596,10 @@ export class ApiAgentHost implements AgentHost {
           ? true
           : null;
 
+    const providerRetryDelays = this.config.transientRetryDelaysMs
+      ? this.config.transientRetryDelaysMs.slice(0, 2)
+      : undefined;
+
     if (this.config.apiKind === "anthropic") {
       const inner = new AnthropicProvider({
         baseUrl,
@@ -1573,6 +1609,7 @@ export class ApiAgentHost implements AgentHost {
         enableThinking,
         reasoningEffort: clampedEffort,
         fetchImpl: this.config.fetchImpl,
+        ...(providerRetryDelays ? { retryDelaysMs: providerRetryDelays } : {}),
         defaultMaxTokens: 4096,
       });
       return withToolFallback(inner, { key: `anthropic:${baseUrl}|${modelId}` });
@@ -1587,6 +1624,7 @@ export class ApiAgentHost implements AgentHost {
         enableThinking,
         reasoningEffort: clampedEffort,
         fetchImpl: this.config.fetchImpl,
+        ...(providerRetryDelays ? { retryDelaysMs: providerRetryDelays } : {}),
         defaultMaxTokens: 4096,
       });
       return withToolFallback(inner, { key: `google:${baseUrl}|${modelId}` });
@@ -1611,6 +1649,7 @@ export class ApiAgentHost implements AgentHost {
       reasoningEffort: clampedEffort,
       preserveThinking: true,
       fetchImpl: this.config.fetchImpl,
+      ...(providerRetryDelays ? { retryDelaysMs: providerRetryDelays } : {}),
     });
     return withToolFallback(inner, { key: `openai:${baseUrl}|${modelId}` });
   }
@@ -2555,8 +2594,12 @@ export class ApiAgentHost implements AgentHost {
     cachePrompt?: boolean;
     logprobs?: boolean;
     topLogprobs?: number;
+    existingMsgItemId?: string | null;
+    priorAssistantText?: string;
   }): Promise<{
     assistantText: string;
+    newlyEmittedText: string;
+    openMsgItemId: string | null;
     reasoningContent: string;
     toolCalls: ToolCall[];
     roundIn: number;
@@ -2571,8 +2614,74 @@ export class ApiAgentHost implements AgentHost {
     certainty: TokenCertaintyMetrics | null;
   }> {
     let reasoningItemId: string | null = null;
-    let msgItemId: string | null = null;
-    let assistantText = "";
+    let msgItemId: string | null = params.existingMsgItemId ?? null;
+    const priorText = params.priorAssistantText ?? "";
+    let assistantText = priorText;
+    let newlyEmittedText = "";
+    const priorCore = priorText.trim();
+    const priorEndsWithSpace = /\s$/.test(priorText);
+    const priorTargets: string[] = [];
+    if (priorCore.length > 0) {
+      priorTargets.push(priorCore);
+      // Also strip a repeated trailing sentence/line if a retried model echoes only the end of its prior narration.
+      const segments = priorCore
+        .split(/(?<=[.!?]["')\]]?)\s+|\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const lastSeg = segments.length >= 2 ? segments[segments.length - 1]! : "";
+      if (lastSeg.length >= 16 && lastSeg !== priorCore) {
+        priorTargets.push(lastSeg);
+      }
+    }
+    let dedupPending = priorTargets.length > 0;
+    let dedupBuf = "";
+    let needsSentenceSep = priorText.length > 0 && /[.!?]["')\]]?$/.test(priorText) && !priorEndsWithSpace;
+    let stripLeadingHorizontalSpace = priorEndsWithSpace;
+    const emitNewText = (rawChunk: string): void => {
+      if (!rawChunk) return;
+      let chunk = rawChunk;
+      if (stripLeadingHorizontalSpace) {
+        chunk = chunk.replace(/^[ \t]+/, "");
+        if (!chunk) return;
+        stripLeadingHorizontalSpace = false;
+      }
+      if (needsSentenceSep && /^[A-Za-z0-9]/.test(chunk)) {
+        chunk = ` ${chunk}`;
+      }
+      needsSentenceSep = false;
+      newlyEmittedText += chunk;
+      assistantText += chunk;
+      if (!msgItemId) {
+        msgItemId = this.runtime.startAgentMessage(params.session, params.turnId);
+      }
+      this.runtime.deltaAgentMessage(params.session, params.turnId, msgItemId, chunk);
+    };
+    const pushTextDelta = (delta: string): void => {
+      if (!delta) return;
+      if (!dedupPending) {
+        emitNewText(delta);
+        return;
+      }
+      dedupBuf += delta;
+      const trimmed = dedupBuf.trimStart();
+      if (trimmed === "") return;
+      for (const target of priorTargets) {
+        if (trimmed.startsWith(target)) {
+          const remainder = trimmed.slice(target.length);
+          dedupBuf = "";
+          dedupPending = false;
+          if (remainder.length > 0) emitNewText(remainder);
+          return;
+        }
+      }
+      if (priorTargets.some((target) => target.startsWith(trimmed))) {
+        return;
+      }
+      const toEmit = dedupBuf;
+      dedupBuf = "";
+      dedupPending = false;
+      emitNewText(toEmit);
+    };
     let reasoningContent = "";
     const toolCalls: ToolCall[] = [];
     const answerLogprobs: BrainTokenLogprob[] = [];
@@ -2600,147 +2709,174 @@ export class ApiAgentHost implements AgentHost {
     let doneReason: "stop" | "tool" | "length" = "stop";
     const roundStartedAt = Date.now();
 
-    for await (const ev of params.brain.stream({
-      messages: params.messages,
-      tools: [...params.tools],
-      signal: params.signal,
-      maxTokens: params.maxTokens,
-      ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
-      ...(params.enableThinking !== undefined ? { enableThinking: params.enableThinking } : {}),
-      ...(params.preserveThinking !== undefined ? { preserveThinking: params.preserveThinking } : {}),
-      ...(params.continueFinalMessage !== undefined ? { continueFinalMessage: params.continueFinalMessage } : {}),
-      ...(params.idSlot !== undefined ? { idSlot: params.idSlot } : {}),
-      ...(params.cachePrompt !== undefined ? { cachePrompt: params.cachePrompt } : {}),
-      ...(params.logprobs ? { logprobs: true } : {}),
-      ...(params.topLogprobs !== undefined ? { topLogprobs: params.topLogprobs } : {}),
-    })) {
-      if (ev.type === "thought") {
-        flushPendingLogprobs(thoughtLogprobs);
-        reasoningContent += ev.delta;
-        if (!reasoningItemId) {
-          reasoningItemId = this.runtime.startReasoning(params.session, params.turnId);
-        }
-        this.runtime.deltaReasoning(params.session, params.turnId, reasoningItemId, ev.delta);
-      } else if (ev.type === "text") {
-        flushPendingLogprobs(answerLogprobs);
-        if (reasoningItemId) {
-          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
-          reasoningItemId = null;
-        }
-        assistantText += ev.delta;
-        if (!msgItemId) {
-          msgItemId = this.runtime.startAgentMessage(params.session, params.turnId);
-        }
-        this.runtime.deltaAgentMessage(params.session, params.turnId, msgItemId, ev.delta);
-      } else if (ev.type === "tool") {
-        flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
-        if (reasoningItemId) {
-          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
-          reasoningItemId = null;
-        }
-        toolCalls.push(ev.call);
-      } else if (ev.type === "logprobs") {
-        if (pendingLogprobs.length > 0) {
-          flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
-        }
-        for (const tok of ev.tokens) {
-          pendingLogprobs.push(tok);
-        }
-      } else if (ev.type === "usage") {
-        roundIn = ev.inputTokens;
-        roundOut = ev.outputTokens;
-        roundCached = ev.cachedTokens ?? 0;
-        roundReasoning = ev.reasoningTokens ?? 0;
-        sawUsage = true;
-      } else if (ev.type === "runtime_meta") {
-        if (typeof ev.contextLength === "number" && Number.isFinite(ev.contextLength) && ev.contextLength > 0) {
-          const liveCtx = Math.trunc(ev.contextLength);
-          if (params.session.contextWindowTokens !== liveCtx) {
-            params.session.contextWindowTokens = liveCtx;
-            this.runtime.emitContextUsage(params.session, params.session.lastUsedTokens);
+    try {
+      for await (const ev of params.brain.stream({
+        messages: params.messages,
+        tools: [...params.tools],
+        signal: params.signal,
+        maxTokens: params.maxTokens,
+        ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+        ...(params.enableThinking !== undefined ? { enableThinking: params.enableThinking } : {}),
+        ...(params.preserveThinking !== undefined ? { preserveThinking: params.preserveThinking } : {}),
+        ...(params.continueFinalMessage !== undefined ? { continueFinalMessage: params.continueFinalMessage } : {}),
+        ...(params.idSlot !== undefined ? { idSlot: params.idSlot } : {}),
+        ...(params.cachePrompt !== undefined ? { cachePrompt: params.cachePrompt } : {}),
+        ...(params.logprobs ? { logprobs: true } : {}),
+        ...(params.topLogprobs !== undefined ? { topLogprobs: params.topLogprobs } : {}),
+      })) {
+        if (ev.type === "thought") {
+          flushPendingLogprobs(thoughtLogprobs);
+          reasoningContent += ev.delta;
+          if (!reasoningItemId) {
+            reasoningItemId = this.runtime.startReasoning(params.session, params.turnId);
           }
-        }
-        if (typeof ev.parallelSlots === "number" && Number.isFinite(ev.parallelSlots) && ev.parallelSlots > 0) {
-          this.liveSlotCounts.set(params.modelId, Math.trunc(ev.parallelSlots));
-        }
-      } else if (ev.type === "done") {
-        doneReason = ev.reason;
-      } else if (ev.type === "error") {
-        flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
-        if (reasoningItemId) {
-          this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
-          reasoningItemId = null;
-        }
-        if (msgItemId) {
-          this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, assistantText);
-          msgItemId = null;
-        }
-        if (ev.code === "context-overflow") {
-          return {
-            assistantText,
-            reasoningContent,
-            toolCalls,
-            roundIn,
-            roundOut,
-            roundCached,
-            roundReasoning,
-            sawUsage,
-            doneReason,
-            overflowError: ev.message,
-            visionUnsupportedError: null,
-            retryableStallError: null,
-            certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
-          };
-        }
-        if (
-          params.hasToolLoadedImages &&
-          (VISION_UNSUPPORTED_RE.test(ev.message) ||
-            (/image_url/i.test(ev.message) && /\b(?:unsupported|invalid|not\s+supported|cannot|only\s+supported)\b/i.test(ev.message)))
-        ) {
-          return {
-            assistantText,
-            reasoningContent,
-            toolCalls,
-            roundIn,
-            roundOut,
-            roundCached,
-            roundReasoning,
-            sawUsage,
-            doneReason,
-            overflowError: null,
-            visionUnsupportedError: ev.message,
-            retryableStallError: null,
-            certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
-          };
-        }
-        if (
-          ev.retryable &&
-          assistantText.trim() === "" &&
-          toolCalls.length === 0 &&
-          /stalled|timed out|could not be reached/i.test(ev.message)
-        ) {
+          this.runtime.deltaReasoning(params.session, params.turnId, reasoningItemId, ev.delta);
+        } else if (ev.type === "text") {
+          flushPendingLogprobs(answerLogprobs);
           if (reasoningItemId) {
             this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
             reasoningItemId = null;
           }
-          return {
-            assistantText,
-            reasoningContent,
-            toolCalls,
-            roundIn,
-            roundOut,
-            roundCached,
-            roundReasoning,
-            sawUsage,
-            doneReason,
-            overflowError: null,
-            visionUnsupportedError: null,
-            retryableStallError: ev.message,
-            certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
-          };
+          pushTextDelta(ev.delta);
+        } else if (ev.type === "tool") {
+          flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
+          toolCalls.push(ev.call);
+        } else if (ev.type === "logprobs") {
+          if (pendingLogprobs.length > 0) {
+            flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
+          }
+          for (const tok of ev.tokens) {
+            pendingLogprobs.push(tok);
+          }
+        } else if (ev.type === "usage") {
+          roundIn = ev.inputTokens;
+          roundOut = ev.outputTokens;
+          roundCached = ev.cachedTokens ?? 0;
+          roundReasoning = ev.reasoningTokens ?? 0;
+          sawUsage = true;
+        } else if (ev.type === "runtime_meta") {
+          if (typeof ev.contextLength === "number" && Number.isFinite(ev.contextLength) && ev.contextLength > 0) {
+            const liveCtx = Math.trunc(ev.contextLength);
+            if (params.session.contextWindowTokens !== liveCtx) {
+              params.session.contextWindowTokens = liveCtx;
+              this.runtime.emitContextUsage(params.session, params.session.lastUsedTokens);
+            }
+          }
+          if (typeof ev.parallelSlots === "number" && Number.isFinite(ev.parallelSlots) && ev.parallelSlots > 0) {
+            this.liveSlotCounts.set(params.modelId, Math.trunc(ev.parallelSlots));
+          }
+        } else if (ev.type === "done") {
+          doneReason = ev.reason;
+        } else if (ev.type === "error") {
+          flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
+          dedupBuf = "";
+          dedupPending = false;
+          if (reasoningItemId) {
+            this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+            reasoningItemId = null;
+          }
+          if (ev.code === "context-overflow") {
+            if (msgItemId) {
+              this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, assistantText);
+              msgItemId = null;
+            }
+            return {
+              assistantText: stripResidualThinkTags(assistantText),
+              newlyEmittedText,
+              openMsgItemId: null,
+              reasoningContent,
+              toolCalls,
+              roundIn,
+              roundOut,
+              roundCached,
+              roundReasoning,
+              sawUsage,
+              doneReason,
+              overflowError: ev.message,
+              visionUnsupportedError: null,
+              retryableStallError: null,
+              certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
+            };
+          }
+          if (
+            params.hasToolLoadedImages &&
+            (VISION_UNSUPPORTED_RE.test(ev.message) ||
+              (/image_url/i.test(ev.message) && /\b(?:unsupported|invalid|not\s+supported|cannot|only\s+supported)\b/i.test(ev.message)))
+          ) {
+            if (msgItemId) {
+              this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, assistantText);
+              msgItemId = null;
+            }
+            return {
+              assistantText: stripResidualThinkTags(assistantText),
+              newlyEmittedText,
+              openMsgItemId: null,
+              reasoningContent,
+              toolCalls,
+              roundIn,
+              roundOut,
+              roundCached,
+              roundReasoning,
+              sawUsage,
+              doneReason,
+              overflowError: null,
+              visionUnsupportedError: ev.message,
+              retryableStallError: null,
+              certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
+            };
+          }
+          if (ev.retryable && ev.code !== "tools-unsupported" && toolCalls.length === 0) {
+            return {
+              assistantText: stripResidualThinkTags(assistantText),
+              newlyEmittedText,
+              openMsgItemId: msgItemId,
+              reasoningContent,
+              toolCalls,
+              roundIn,
+              roundOut,
+              roundCached,
+              roundReasoning,
+              sawUsage,
+              doneReason,
+              overflowError: null,
+              visionUnsupportedError: null,
+              retryableStallError: ev.message,
+              certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
+            };
+          }
+          if (msgItemId) {
+            this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, assistantText);
+            msgItemId = null;
+          }
+          throw new Error(ev.message);
         }
-        throw new Error(ev.message);
       }
+    } catch (err) {
+      if (reasoningItemId) {
+        this.runtime.completeReasoning(params.session, params.turnId, reasoningItemId);
+        reasoningItemId = null;
+      }
+      if (msgItemId) {
+        this.runtime.completeAgentMessage(params.session, params.turnId, msgItemId, stripResidualThinkTags(assistantText));
+        msgItemId = null;
+      }
+      throw err;
+    }
+
+    if (dedupPending) {
+      const trimmed = dedupBuf.trimStart();
+      const isDuplicatePrefix =
+        trimmed !== "" &&
+        priorTargets.some((target) => target === trimmed || (trimmed.length >= 4 && target.startsWith(trimmed)));
+      if (trimmed !== "" && !isDuplicatePrefix) {
+        emitNewText(dedupBuf);
+      }
+      dedupBuf = "";
+      dedupPending = false;
     }
 
     flushPendingLogprobs(reasoningItemId ? thoughtLogprobs : answerLogprobs);
@@ -2782,6 +2918,8 @@ export class ApiAgentHost implements AgentHost {
 
     return {
       assistantText: stripResidualThinkTags(visibleText),
+      newlyEmittedText,
+      openMsgItemId: null,
       reasoningContent,
       toolCalls,
       roundIn,
@@ -3059,9 +3197,10 @@ export class ApiAgentHost implements AgentHost {
 
     const getEffectiveWindowTokens = (): number =>
       session.contextWindowTokens ?? inferModelContextWindowTokens(modelId) ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+    const maxToolRounds = Math.max(1, Math.trunc(this.config.maxToolRounds ?? MAX_TOOL_ROUNDS));
 
     try {
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      for (let round = 0; round < maxToolRounds; round += 1) {
         if (signal.aborted) return;
 
         let windowTokens = getEffectiveWindowTokens();
@@ -3095,215 +3234,257 @@ export class ApiAgentHost implements AgentHost {
         }
         let effectiveTokens = preflight.effectiveTokens;
 
+        const restartRetryDelays = this.config.transientRetryDelaysMs ?? DEFAULT_RESTART_RETRY_DELAYS_MS;
+        const genericRetryDelays = this.config.transientRetryDelaysMs
+          ? this.config.transientRetryDelaysMs.slice(0, 2)
+          : DEFAULT_GENERIC_RETRY_DELAYS_MS;
+        const buildContinuationTail = (partialText: string, partialThink: string): ChatMessage[] =>
+          partialText.trim() !== ""
+            ? [
+                {
+                  role: "assistant",
+                  content: partialText,
+                  ...(partialThink ? { reasoningContent: partialThink } : {}),
+                },
+                {
+                  role: "user",
+                  content:
+                    "[The previous response stream was interrupted by a transient backend restart. Continue immediately from where your last message left off—invoke the next tool call or finish your response without repeating what you already wrote.]",
+                },
+              ]
+            : [];
+
         let roundOutcome: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
         let roundLengthRecovered = false;
         let overflowAttempts = 0;
         let stallRetries = 0;
+        let partialTextRetries = 0;
+        let sawRestartOrBusy = false;
         let visionStripUsed = false;
-        for (let attempt = 0; attempt < 6; attempt += 1) {
-          if (signal.aborted) return;
-          windowTokens = getEffectiveWindowTokens();
-          budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
-          const hasToolLoadedImages = history.some(
-            (m) => m.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Boolean(m.images && m.images.length > 0),
-          );
-          const targetRoundOut = modelMeta?.isConversational === false ? Math.min(budget.maxOutputTokens, 512) : budget.maxOutputTokens;
-          const maxTokens = clampRoundMaxTokens(targetRoundOut, windowTokens, effectiveTokens);
-
-          let attemptResult = await this.streamSingleModelRound({
-            brain,
-            modelId,
-            session,
-            turnId,
-            messages: [{ role: "system", content: systemPrompt }, ...history],
-            tools: activeTools,
-            knownTools,
-            hasToolLoadedImages,
-            maxTokens,
-            signal,
-            preserveThinking: true,
-            ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
-            ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
-          });
-
-          if (
-            !attemptResult.overflowError &&
-            !attemptResult.visionUnsupportedError &&
-            attemptResult.toolCalls.length === 0 &&
-            attemptResult.doneReason === "length" &&
-            attemptResult.assistantText.trim() === "" &&
-            !roundLengthRecovered &&
-            lengthRecoveriesThisTurn < 3
-          ) {
-            roundLengthRecovered = true;
-            lengthRecoveriesThisTurn += 1;
-            const fastBrain = this.makeBrainFor(modelId, "none", modelMeta);
-            const recoveryMaxTokens = clampRoundMaxTokens(Math.min(4096, budget.maxOutputTokens), windowTokens, effectiveTokens);
-            let recovery: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
-            if (isLocalOpenAi && (attemptResult.reasoningContent.length > 0 || attemptResult.assistantText.length > 0)) {
-              const continued = await this.streamSingleModelRound({
-                brain: fastBrain,
-                modelId,
-                session,
-                turnId,
-                messages: [
-                  { role: "system", content: systemPrompt },
-                  ...history,
-                  {
-                    role: "assistant",
-                    content: attemptResult.assistantText,
-                    ...(attemptResult.reasoningContent ? { reasoningContent: attemptResult.reasoningContent } : {}),
-                  },
-                ],
-                tools: activeTools,
-                knownTools,
-                hasToolLoadedImages,
-                maxTokens: recoveryMaxTokens,
-                signal,
-                enableThinking: false,
-                preserveThinking: true,
-                continueFinalMessage: true,
-                ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
-                ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
-              });
-              if (
-                continued.overflowError ||
-                continued.visionUnsupportedError ||
-                continued.assistantText.trim() !== "" ||
-                continued.toolCalls.length > 0
-              ) {
-                recovery = continued;
-              }
-            }
-            if (!recovery) {
-              recovery = await this.streamSingleModelRound({
-                brain: fastBrain,
-                modelId,
-                session,
-                turnId,
-                messages: [
-                  { role: "system", content: systemPrompt },
-                  ...history,
-                  {
-                    role: "user",
-                    content:
-                      "Your previous response exhausted the output token limit before emitting a visible reply. Provide the next tool call or your concise final answer directly now.",
-                  },
-                ],
-                tools: activeTools,
-                knownTools,
-                hasToolLoadedImages,
-                maxTokens: recoveryMaxTokens,
-                signal,
-                enableThinking: false,
-                ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
-                ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
-              });
-            }
-            attemptResult = recovery;
+        let partialAssistantText = "";
+        let partialReasoning = "";
+        let openMsgItemId: string | null = null;
+        const finalizeOpenPartialForHistory = (): void => {
+          if (openMsgItemId) {
+            this.runtime.completeAgentMessage(session, turnId, openMsgItemId, partialAssistantText);
+            openMsgItemId = null;
           }
-
-          if (attemptResult.retryableStallError) {
-            if (stallRetries >= 2 || signal.aborted) {
-              throw new Error(attemptResult.retryableStallError);
-            }
-            const delayMs = stallRetries === 0 ? 400 : 1200;
-            stallRetries += 1;
-            await new Promise<void>((resolve) => {
-              if (signal.aborted) {
-                resolve();
-                return;
-              }
-              const onAbort = () => {
-                clearTimeout(t);
-                resolve();
-              };
-              const t = setTimeout(() => {
-                signal.removeEventListener("abort", onAbort);
-                resolve();
-              }, delayMs);
-              signal.addEventListener("abort", onAbort, { once: true });
-            });
-            if (signal.aborted) return;
-            continue;
-          }
-          if (attemptResult.visionUnsupportedError && !visionStripUsed) {
-            visionStripUsed = true;
-            const stripped = pruneStaleToolImages(history, {
-              maxRecentBatches: 0,
-              maxTotalImages: 0,
-              maxTotalBase64Chars: 0,
-            });
-            history = stripped.history.map((m) =>
-              m.role === "user" && m.content.startsWith("[Previously inspected workspace image(s) omitted")
-                ? {
-                    role: "user",
-                    content:
-                      "[This model endpoint does not support visual image inputs. Inform the user clearly that a vision-capable model is required to inspect local images.]",
-                  }
-                : m,
+          if (partialAssistantText.trim() !== "") {
+            history.push(
+              { role: "assistant", content: partialAssistantText },
+              {
+                role: "user",
+                content: "[Continue from your partial response above without repeating what you already wrote.]",
+              },
             );
-            this.histories.set(session.sessionId, history);
-            lastMeasuredPromptTokens = 0;
-            lastMeasuredOutputTokens = 0;
-            unmeasuredAddedTokens = 0;
-            effectiveTokens = estimateConversationTokens(systemPrompt, activeTools, history);
-            continue;
+            partialAssistantText = "";
+            partialReasoning = "";
           }
-          if (attemptResult.visionUnsupportedError) {
-            throw new Error(attemptResult.visionUnsupportedError);
-          }
-          if (!attemptResult.overflowError) {
-            roundOutcome = attemptResult;
-            break;
-          }
-          if (overflowAttempts >= 2) {
-            throw new Error(attemptResult.overflowError);
-          }
-          const overflowIdx = overflowAttempts;
-          overflowAttempts += 1;
+        };
+        try {
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            if (signal.aborted) return;
+            windowTokens = getEffectiveWindowTokens();
+            budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+            const hasToolLoadedImages = history.some(
+              (m) => m.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Boolean(m.images && m.images.length > 0),
+            );
+            const targetRoundOut = modelMeta?.isConversational === false ? Math.min(budget.maxOutputTokens, 512) : budget.maxOutputTokens;
+            const retryTail = buildContinuationTail(partialAssistantText, partialReasoning);
+            const retryTailTokens = retryTail.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+            const maxTokens = clampRoundMaxTokens(targetRoundOut, windowTokens, effectiveTokens + retryTailTokens);
 
-          const parsedLimit = parseContextLimitFromError(attemptResult.overflowError);
-          if (parsedLimit && (!session.contextWindowTokens || parsedLimit < session.contextWindowTokens)) {
-            session.contextWindowTokens = parsedLimit;
-            windowTokens = parsedLimit;
-          }
-          const emergencyImagePrune = pruneStaleToolImages(history, {
-            maxRecentBatches: overflowIdx === 0 ? 1 : 0,
-            maxTotalImages: overflowIdx === 0 ? 4 : 0,
-          });
-          if (emergencyImagePrune.prunedBatches > 0) {
-            history = emergencyImagePrune.history;
-            this.histories.set(session.sessionId, history);
-          }
-          const emergencyPrune = pruneStaleToolResults(history, {
-            keepRecentToolMessages: overflowIdx === 0 ? 1 : 0,
-            minChars: 300,
-          });
-          if (emergencyPrune.prunedCount > 0) {
-            history = emergencyPrune.history;
-            this.histories.set(session.sessionId, history);
-          }
-          const emergencyRes = await this.compactHistory(session, history, {
-            trigger: "auto",
-            turnId,
-            keepTail: overflowIdx === 0 ? 2 : 0,
-            emergency: true,
-            forMidTurnContinuation: true,
-            systemPrompt,
-            tools: activeTools,
-            windowTokens,
-            signal,
-          });
-          if (emergencyRes.outcome === "compacted") {
-            history = emergencyRes.history;
-            autoCompactionsThisTurn += 1;
-            effectiveTokens = emergencyRes.tokensAfter;
-          } else if (overflowIdx === 0) {
-            const fullRes = await this.compactHistory(session, history, {
+            // Transfer single-owner responsibility for openMsgItemId into streamSingleModelRound:
+            // every exit path except retryableStallError completes it exactly once inside streamSingleModelRound.
+            const activeMsgItemId = openMsgItemId;
+            openMsgItemId = null;
+            let attemptResult = await this.streamSingleModelRound({
+              brain,
+              modelId,
+              session,
+              turnId,
+              messages: [{ role: "system", content: systemPrompt }, ...history, ...retryTail],
+              tools: activeTools,
+              knownTools,
+              hasToolLoadedImages,
+              maxTokens,
+              signal,
+              preserveThinking: true,
+              ...(activeMsgItemId ? { existingMsgItemId: activeMsgItemId } : {}),
+              ...(partialAssistantText !== "" ? { priorAssistantText: partialAssistantText } : {}),
+              ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
+              ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
+            });
+
+            if (
+              !attemptResult.overflowError &&
+              !attemptResult.visionUnsupportedError &&
+              !attemptResult.retryableStallError &&
+              attemptResult.toolCalls.length === 0 &&
+              attemptResult.doneReason === "length" &&
+              attemptResult.assistantText.trim() === "" &&
+              !roundLengthRecovered &&
+              lengthRecoveriesThisTurn < 3
+            ) {
+              roundLengthRecovered = true;
+              lengthRecoveriesThisTurn += 1;
+              const fastBrain = this.makeBrainFor(modelId, "none", modelMeta);
+              const recoveryMaxTokens = clampRoundMaxTokens(Math.min(4096, budget.maxOutputTokens), windowTokens, effectiveTokens);
+              let recovery: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
+              if (isLocalOpenAi && (attemptResult.reasoningContent.length > 0 || attemptResult.assistantText.length > 0)) {
+                const continued = await this.streamSingleModelRound({
+                  brain: fastBrain,
+                  modelId,
+                  session,
+                  turnId,
+                  messages: [
+                    { role: "system", content: systemPrompt },
+                    ...history,
+                    {
+                      role: "assistant",
+                      content: attemptResult.assistantText,
+                      ...(attemptResult.reasoningContent ? { reasoningContent: attemptResult.reasoningContent } : {}),
+                    },
+                  ],
+                  tools: activeTools,
+                  knownTools,
+                  hasToolLoadedImages,
+                  maxTokens: recoveryMaxTokens,
+                  signal,
+                  enableThinking: false,
+                  preserveThinking: true,
+                  continueFinalMessage: true,
+                  ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
+                  ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
+                });
+                if (
+                  continued.overflowError ||
+                  continued.visionUnsupportedError ||
+                  continued.assistantText.trim() !== "" ||
+                  continued.toolCalls.length > 0
+                ) {
+                  recovery = continued;
+                }
+              }
+              if (!recovery) {
+                recovery = await this.streamSingleModelRound({
+                  brain: fastBrain,
+                  modelId,
+                  session,
+                  turnId,
+                  messages: [
+                    { role: "system", content: systemPrompt },
+                    ...history,
+                    {
+                      role: "user",
+                      content:
+                        "Your previous response exhausted the output token limit before emitting a visible reply. Provide the next tool call or your concise final answer directly now.",
+                    },
+                  ],
+                  tools: activeTools,
+                  knownTools,
+                  hasToolLoadedImages,
+                  maxTokens: recoveryMaxTokens,
+                  signal,
+                  enableThinking: false,
+                  ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
+                  ...(isLocalMeshBase ? { logprobs: true, topLogprobs: 4 } : {}),
+                });
+              }
+              attemptResult = recovery;
+            }
+
+            if (attemptResult.retryableStallError) {
+              openMsgItemId = attemptResult.openMsgItemId;
+              if (attemptResult.newlyEmittedText !== "") {
+                partialAssistantText = attemptResult.assistantText;
+                if (attemptResult.newlyEmittedText.trim() !== "") {
+                  partialTextRetries += 1;
+                }
+              }
+              if (attemptResult.reasoningContent) {
+                partialReasoning = attemptResult.reasoningContent;
+              }
+              const isRestartOrBusy =
+                sawRestartOrBusy || RESTART_OR_BUSY_ERROR_RE.test(attemptResult.retryableStallError);
+              if (isRestartOrBusy) sawRestartOrBusy = true;
+              const retryDelays = isRestartOrBusy ? restartRetryDelays : genericRetryDelays;
+              if (
+                partialTextRetries > MAX_PARTIAL_TEXT_RETRIES_PER_ROUND ||
+                stallRetries >= retryDelays.length ||
+                signal.aborted
+              ) {
+                throw new Error(attemptResult.retryableStallError);
+              }
+              const delayMs = retryDelays[stallRetries] ?? retryDelays[retryDelays.length - 1] ?? 1_000;
+              stallRetries += 1;
+              if (!(await sleepWithAbort(delayMs, signal))) return;
+              continue;
+            }
+            if (attemptResult.visionUnsupportedError && !visionStripUsed) {
+              visionStripUsed = true;
+              finalizeOpenPartialForHistory();
+              const stripped = pruneStaleToolImages(history, {
+                maxRecentBatches: 0,
+                maxTotalImages: 0,
+                maxTotalBase64Chars: 0,
+              });
+              history = stripped.history.map((m) =>
+                m.role === "user" && m.content.startsWith("[Previously inspected workspace image(s) omitted")
+                  ? {
+                      role: "user",
+                      content:
+                        "[This model endpoint does not support visual image inputs. Inform the user clearly that a vision-capable model is required to inspect local images.]",
+                    }
+                  : m,
+              );
+              this.histories.set(session.sessionId, history);
+              lastMeasuredPromptTokens = 0;
+              lastMeasuredOutputTokens = 0;
+              unmeasuredAddedTokens = 0;
+              effectiveTokens = estimateConversationTokens(systemPrompt, activeTools, history);
+              continue;
+            }
+            if (attemptResult.visionUnsupportedError) {
+              throw new Error(attemptResult.visionUnsupportedError);
+            }
+            if (!attemptResult.overflowError) {
+              openMsgItemId = null;
+              roundOutcome = attemptResult;
+              break;
+            }
+            if (overflowAttempts >= 2) {
+              throw new Error(attemptResult.overflowError);
+            }
+            finalizeOpenPartialForHistory();
+            const overflowIdx = overflowAttempts;
+            overflowAttempts += 1;
+
+            const parsedLimit = parseContextLimitFromError(attemptResult.overflowError);
+            if (parsedLimit && (!session.contextWindowTokens || parsedLimit < session.contextWindowTokens)) {
+              session.contextWindowTokens = parsedLimit;
+              windowTokens = parsedLimit;
+            }
+            const emergencyImagePrune = pruneStaleToolImages(history, {
+              maxRecentBatches: overflowIdx === 0 ? 1 : 0,
+              maxTotalImages: overflowIdx === 0 ? 4 : 0,
+            });
+            if (emergencyImagePrune.prunedBatches > 0) {
+              history = emergencyImagePrune.history;
+              this.histories.set(session.sessionId, history);
+            }
+            const emergencyPrune = pruneStaleToolResults(history, {
+              keepRecentToolMessages: overflowIdx === 0 ? 1 : 0,
+              minChars: 300,
+            });
+            if (emergencyPrune.prunedCount > 0) {
+              history = emergencyPrune.history;
+              this.histories.set(session.sessionId, history);
+            }
+            const emergencyRes = await this.compactHistory(session, history, {
               trigger: "auto",
               turnId,
-              keepTail: 0,
+              keepTail: overflowIdx === 0 ? 2 : 0,
               emergency: true,
               forMidTurnContinuation: true,
               systemPrompt,
@@ -3311,18 +3492,40 @@ export class ApiAgentHost implements AgentHost {
               windowTokens,
               signal,
             });
-            if (fullRes.outcome !== "compacted") {
+            if (emergencyRes.outcome === "compacted") {
+              history = emergencyRes.history;
+              autoCompactionsThisTurn += 1;
+              effectiveTokens = emergencyRes.tokensAfter;
+            } else if (overflowIdx === 0) {
+              const fullRes = await this.compactHistory(session, history, {
+                trigger: "auto",
+                turnId,
+                keepTail: 0,
+                emergency: true,
+                forMidTurnContinuation: true,
+                systemPrompt,
+                tools: activeTools,
+                windowTokens,
+                signal,
+              });
+              if (fullRes.outcome !== "compacted") {
+                throw new Error(attemptResult.overflowError);
+              }
+              history = fullRes.history;
+              autoCompactionsThisTurn += 1;
+              effectiveTokens = fullRes.tokensAfter;
+            } else {
               throw new Error(attemptResult.overflowError);
             }
-            history = fullRes.history;
-            autoCompactionsThisTurn += 1;
-            effectiveTokens = fullRes.tokensAfter;
-          } else {
-            throw new Error(attemptResult.overflowError);
+            lastMeasuredPromptTokens = 0;
+            lastMeasuredOutputTokens = 0;
+            unmeasuredAddedTokens = 0;
           }
-          lastMeasuredPromptTokens = 0;
-          lastMeasuredOutputTokens = 0;
-          unmeasuredAddedTokens = 0;
+        } finally {
+          if (openMsgItemId) {
+            this.runtime.completeAgentMessage(session, turnId, openMsgItemId, partialAssistantText);
+            openMsgItemId = null;
+          }
         }
 
         if (!roundOutcome) {
@@ -3368,7 +3571,7 @@ export class ApiAgentHost implements AgentHost {
             trimmedReply === "" &&
             !hasDanglingVerifyPrompt &&
             roundOutcome.doneReason === "stop" &&
-            round < MAX_TOOL_ROUNDS - 1 &&
+            round < maxToolRounds - 1 &&
             consecutiveContinuationNudges < MAX_CONSECUTIVE_CONTINUATION_NUDGES &&
             totalContinuationNudges < MAX_TOTAL_CONTINUATION_NUDGES
           ) {
@@ -3393,7 +3596,7 @@ export class ApiAgentHost implements AgentHost {
                 })
               : { shouldContinue: false, reason: null };
           if (
-            round < MAX_TOOL_ROUNDS - 1 &&
+            round < maxToolRounds - 1 &&
             consecutiveContinuationNudges < MAX_CONSECUTIVE_CONTINUATION_NUDGES &&
             totalContinuationNudges < MAX_TOTAL_CONTINUATION_NUDGES &&
             continuation.shouldContinue
@@ -3432,7 +3635,7 @@ export class ApiAgentHost implements AgentHost {
                 modelMeta?.isConversational !== false &&
                 postRoundTokens < budget.pruneTriggerTokens &&
                 !signal.aborted &&
-                round + 1 < MAX_TOOL_ROUNDS
+                round + 1 < maxToolRounds
               ) {
                 certaintyVerifiedThisTurn = true;
                 const verifyPrompt: ChatMessage = {
@@ -3598,19 +3801,87 @@ export class ApiAgentHost implements AgentHost {
           windowTokens,
           preflight.effectiveTokens + estimateMessageTokens(synthesisPrompt),
         );
-        const finalOutcome = await this.streamSingleModelRound({
-          brain,
-          modelId,
-          session,
-          turnId,
-          messages: [{ role: "system", content: systemPrompt }, ...history, synthesisPrompt],
-          tools: [],
-          knownTools,
-          maxTokens: finalMaxTokens,
-          signal,
-          ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
-        });
-        if (finalOutcome.assistantText.trim() !== "") {
+        const finalRestartDelays = this.config.transientRetryDelaysMs ?? DEFAULT_RESTART_RETRY_DELAYS_MS;
+        const finalGenericDelays = this.config.transientRetryDelaysMs
+          ? this.config.transientRetryDelaysMs.slice(0, 2)
+          : DEFAULT_GENERIC_RETRY_DELAYS_MS;
+        let finalOutcome: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
+        let finalSawRestartOrBusy = false;
+        let finalPartialText = "";
+        let finalPartialReasoning = "";
+        let finalOpenMsgItemId: string | null = null;
+        let finalPartialRetries = 0;
+        try {
+          for (let finalRetry = 0; ; finalRetry += 1) {
+            if (signal.aborted) break;
+            const finalRetryTail: ChatMessage[] =
+              finalPartialText.trim() !== ""
+                ? [
+                    {
+                      role: "assistant",
+                      content: finalPartialText,
+                      ...(finalPartialReasoning ? { reasoningContent: finalPartialReasoning } : {}),
+                    },
+                    {
+                      role: "user",
+                      content:
+                        "[The previous response stream was interrupted by a transient backend restart. Continue immediately from where your last message left off and finish your final summary without repeating what you already wrote.]",
+                    },
+                  ]
+                : [];
+            const activeFinalMsgItemId = finalOpenMsgItemId;
+            finalOpenMsgItemId = null;
+            const res = await this.streamSingleModelRound({
+              brain,
+              modelId,
+              session,
+              turnId,
+              messages: [{ role: "system", content: systemPrompt }, ...history, synthesisPrompt, ...finalRetryTail],
+              tools: [],
+              knownTools,
+              maxTokens: finalMaxTokens,
+              signal,
+              ...(activeFinalMsgItemId ? { existingMsgItemId: activeFinalMsgItemId } : {}),
+              ...(finalPartialText !== "" ? { priorAssistantText: finalPartialText } : {}),
+              ...(pinnedSlot !== undefined ? { idSlot: pinnedSlot, cachePrompt: true } : {}),
+            });
+            if (res.overflowError) {
+              throw new Error(res.overflowError);
+            }
+            if (!res.retryableStallError) {
+              finalOutcome = res;
+              break;
+            }
+            finalOpenMsgItemId = res.openMsgItemId;
+            if (res.newlyEmittedText !== "") {
+              finalPartialText = res.assistantText;
+              if (res.newlyEmittedText.trim() !== "") {
+                finalPartialRetries += 1;
+              }
+            }
+            if (res.reasoningContent) {
+              finalPartialReasoning = res.reasoningContent;
+            }
+            const isRestartOrBusy = finalSawRestartOrBusy || RESTART_OR_BUSY_ERROR_RE.test(res.retryableStallError);
+            if (isRestartOrBusy) finalSawRestartOrBusy = true;
+            const retryDelays = isRestartOrBusy ? finalRestartDelays : finalGenericDelays;
+            if (
+              finalPartialRetries > MAX_PARTIAL_TEXT_RETRIES_PER_ROUND ||
+              finalRetry >= retryDelays.length ||
+              signal.aborted
+            ) {
+              throw new Error(res.retryableStallError);
+            }
+            const delayMs = retryDelays[finalRetry] ?? retryDelays[retryDelays.length - 1] ?? 1_000;
+            if (!(await sleepWithAbort(delayMs, signal))) break;
+          }
+        } finally {
+          if (finalOpenMsgItemId) {
+            this.runtime.completeAgentMessage(session, turnId, finalOpenMsgItemId, finalPartialText);
+            finalOpenMsgItemId = null;
+          }
+        }
+        if (finalOutcome && finalOutcome.assistantText.trim() !== "") {
           history.push(synthesisPrompt, { role: "assistant", content: finalOutcome.assistantText });
         }
       }

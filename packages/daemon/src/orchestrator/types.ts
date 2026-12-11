@@ -6,9 +6,25 @@ export type ExecutorMode = "workspace-write" | "read-only" | "pure-inference" | 
 export type OrchestratorStrategy =
   | "adaptive"
   | "emergent-convergence"
+  | "repair-aware"
   | "parallel-consensus"
   | "pipeline-verify"
   | "fast-delegate";
+export type OrchestratorExecutionRegime =
+  | "auto"
+  | "direct-single"
+  | "peer-handoff"
+  | "coordinated-team";
+export type OrchestratorRecoveryPolicy =
+  | "off"
+  | "restart"
+  | "local-repair"
+  | "adaptive";
+export type OrchestratorHedgePolicy =
+  | "off"
+  | "static-anticipatory"
+  | "proactive-canary"
+  | "adaptive-voi";
 export type OrchestratorVerificationPolicy = "auto" | "strict" | "off";
 export type OrchestratorWorkspaceAccess = "read-only" | "workspace-write" | "full";
 export type ModelLocality = "local" | "cloud" | "tailnet";
@@ -123,6 +139,20 @@ export interface OrchestratorConfig {
   maxParallel: number;
   executorTimeoutMs: number;
   orchestratorTimeoutMs: number;
+  /** Execution topology selection; defaults to coordinated-team unless strategy="repair-aware" or explicitly configured. */
+  executionRegime?: OrchestratorExecutionRegime;
+  /** How the engine responds when premises, evidence, requirements, or permissions change mid-run. */
+  recoveryPolicy?: OrchestratorRecoveryPolicy;
+  /** Proactive evidence/canary preparation policy. */
+  hedgePolicy?: OrchestratorHedgePolicy;
+  /** Invalidated active-artifact fraction (0.25..1.0) above which full restart beats incremental repair. */
+  restartBlastRadiusThreshold?: number;
+  /** Whether CAVEAT correlation-domain failure propagation is active (default true). */
+  correlationAware?: boolean;
+  /** Whether REVISE implicit-dependency auditing runs before synthesis (default true). */
+  dependencyAudit?: boolean;
+  /** Whether Async-RBench epoch fencing & duplicate action suppression is active (default true). */
+  epochFencing?: boolean;
 }
 
 export interface CompiledOrchestratorSpec {
@@ -240,12 +270,198 @@ export type OrchestratorRunStatus =
 export type OrchestratorRunPhase =
   | "initializing"
   | "planning"
+  | "probing"
   | "executing"
   | "verifying"
   | "refining"
+  | "repairing"
   | "debating"
   | "synthesizing"
   | "done";
+
+export type OrchestratorPremiseKind = "evidence" | "assumption" | "requirement" | "permission";
+export type OrchestratorPremiseStatus = "valid" | "invalidated" | "superseded" | "revoked";
+
+export interface OrchestratorPremise {
+  id: string;
+  kind: OrchestratorPremiseKind;
+  label: string;
+  version: number;
+  epoch: number;
+  status: OrchestratorPremiseStatus;
+  digest: string;
+  /** CAVEAT common-cause failure domain (e.g. `family:gpt`, `snapshot:repo`, `source:api-a`). */
+  correlationGroup: string;
+  /** Optional hint that this premise is volatile and candidate for proactive monitoring/hedging. */
+  volatile?: boolean;
+  /** Optional prior probability of invalidation (0..1) when known from history or task metadata. */
+  failurePrior?: number;
+  /** Optional alternative premise ID in a disjoint correlation group that can justify decisions if primary fails. */
+  substitutablePremiseId?: string | null;
+  /** Optional estimated downstream blast-radius cost (tokens) if this premise invalidates mid-run. */
+  estimatedBlastCostTokens?: number;
+  updatedAt: string;
+}
+
+export interface OrchestratorChangeEvent {
+  eventId: string;
+  kind: OrchestratorPremiseKind;
+  premiseId: string;
+  action: "update" | "invalidate" | "revoke" | "add";
+  summary: string;
+  newDigest?: string;
+  correlationGroup?: string;
+  /** `"group"` triggers CAVEAT correlated-domain invalidation across all justifications sharing `correlationGroup`. */
+  correlationScope?: "premise-only" | "group";
+  newWorkspaceAccess?: OrchestratorWorkspaceAccess;
+  affectedFiles?: string[];
+  timestamp: string;
+}
+
+export type ArtifactJustificationKind = "primary" | "alternative" | "anticipatory-hedge" | "repaired";
+export type ArtifactJustificationStatus = "valid" | "invalidated" | "correlated-compromised";
+
+export interface ArtifactJustification {
+  justificationId: string;
+  premiseIds: string[];
+  premiseVersions: Record<string, number>;
+  correlationGroups: string[];
+  sourceArtifactIds: string[];
+  kind: ArtifactJustificationKind;
+  status: ArtifactJustificationStatus;
+  invalidationReason?: string | null;
+}
+
+export type ArtifactValidityState =
+  | "valid"
+  | "survived-via-alt"
+  | "early-cutoff-preserved"
+  | "invalidated"
+  | "correlated-compromised"
+  | "stale-rejected"
+  | "superseded";
+
+export type OrchestratorCostCategory =
+  | "primary"
+  | "preparation"
+  | "canary"
+  | "repair"
+  | "verification"
+  | "coordination"
+  | "restart";
+
+export interface OrchestratorCostBreakdown {
+  primaryTokens: number;
+  preparationTokens: number;
+  canaryTokens: number;
+  repairTokens: number;
+  verificationTokens: number;
+  coordinationTokens: number;
+  restartTokens: number;
+  wastedStaleTokens: number;
+  totalTokens: number;
+  primaryCalls: number;
+  preparationCalls: number;
+  canaryCalls: number;
+  repairCalls: number;
+  verificationCalls: number;
+  coordinationCalls: number;
+  restartCalls: number;
+  wastedStaleCalls: number;
+  abortedStaleCalls: number;
+  duplicateCallsBlocked: number;
+  staleCommitsBlocked: number;
+  lateCommitsAdmitted: number;
+  survivedViaAltCount: number;
+  earlyCutoffCount: number;
+  implicitDepsCaught: number;
+}
+
+export type OrchestratorRecoveryAction =
+  | "survive-alt"
+  | "early-cutoff"
+  | "local-repair"
+  | "simplify-single"
+  | "full-restart"
+  | "midflight-abort"
+  | "stale-reject"
+  | "duplicate-reject"
+  | "late-admit"
+  | "hedge-acquire"
+  | "hedge-skip-correlated"
+  | "hedge-skip-voi"
+  | "hedge-skip-drift"
+  | "canary-probe"
+  | "implicit-dep-caught";
+
+export interface OrchestratorRecoveryDecisionRecord {
+  epoch: number;
+  action: OrchestratorRecoveryAction;
+  triggerEventId?: string | null;
+  blastRadius: number;
+  affectedArtifactIds: string[];
+  preservedArtifactIds: string[];
+  rationale: string;
+  timestamp: string;
+}
+
+export interface OrchestratorResilienceSummary {
+  stateEpoch: number;
+  activeRegime: Exclude<OrchestratorExecutionRegime, "auto">;
+  regimeRationale: string;
+  effectiveWorkspaceAccess: OrchestratorWorkspaceAccess;
+  premises: OrchestratorPremise[];
+  changeEvents: OrchestratorChangeEvent[];
+  recoveryDecisions: OrchestratorRecoveryDecisionRecord[];
+  costBreakdown: OrchestratorCostBreakdown;
+  validUnderLatestState: boolean;
+  staleIssues: string[];
+  hedgeDriftSuspended: boolean;
+}
+
+export interface OrchestratorTaskProfile {
+  coupling: "sequential" | "decomposable" | "complementary-evidence" | "parallel-independent";
+  expectedSteps?: number;
+  highStakes?: boolean;
+  requiresTools?: boolean;
+  requiresSpecialist?: boolean;
+  /** Optional explicit task nodes/edges for deterministic planner or benchmark worlds. */
+  subtasks?: Array<{
+    id: string;
+    title: string;
+    premiseIds: string[];
+    dependsOnSubtasks?: string[];
+    mode?: ExecutorMode;
+    filesRead?: string[];
+    filesWrite?: string[];
+    preferredAgentKey?: string;
+    alternativePremiseId?: string | null;
+    alternativeCorrelationGroup?: string | null;
+    hedgeCostTokens?: number;
+    estimatedCostTokens?: number;
+  }>;
+}
+
+export interface AdaptiveHedgeControllerState {
+  /** Per-premise-id or per-kind exponentially decayed failure counts (Beta posterior). */
+  premiseHazard: Record<string, { alpha: number; beta: number }>;
+  /** Observed co-failure rate between ordered pairs of correlation groups `g1|g2`. */
+  groupCorrelation: Record<string, { coFail: number; total: number }>;
+  /** Rolling Page-Hinkley / EWMA regret tracker for distribution shift detection. */
+  hedgesBought: number;
+  hedgesUsed: number;
+  hedgesWasted: number;
+  consecutiveWastedHedges: number;
+  phStat: number;
+  hedgingSuspended: boolean;
+  cooldownRemaining: number;
+  episodesObserved: number;
+}
+
+export interface OrchestratorChangeSource {
+  subscribe(listener: (event: OrchestratorChangeEvent) => void): () => void;
+  drainPending(): OrchestratorChangeEvent[];
+}
 
 export interface OrchestratorMissionItem {
   id: string;
@@ -274,6 +490,7 @@ export type OrchestratorConvergenceRecommendation =
   | "verify-needed"
   | "refine-contradictions"
   | "debate-divergence"
+  | "repair-invalidated"
   | "ready-to-synthesize";
 
 export interface OrchestratorConvergenceMetrics {
@@ -339,6 +556,7 @@ export interface OrchestratorArtifact {
   keyFindings: string[];
   claims?: string[];
   filesModified: string[];
+  filesRead?: string[];
   mediaMarkdown: string[];
   uncertainties: string[];
   confidence: "high" | "medium" | "low" | null;
@@ -347,6 +565,13 @@ export interface OrchestratorArtifact {
   verifiedArtifactId: string | null;
   perspective?: string | null;
   salvagedPartial?: boolean;
+  epoch?: number;
+  validityState?: ArtifactValidityState;
+  justifications?: ArtifactJustification[];
+  decisionDigest?: string;
+  supersedesArtifactId?: string | null;
+  actionFingerprint?: string;
+  costCategory?: OrchestratorCostCategory;
   createdAt: string;
 }
 
@@ -367,6 +592,18 @@ export interface OrchestratorDispatchRecord {
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
+  premiseIds?: string[];
+  correlationGroup?: string;
+  supersedesArtifactId?: string | null;
+  hedgeForArtifactId?: string | null;
+  startEpoch?: number;
+  premiseSnapshot?: Record<string, number>;
+  actionFingerprint?: string;
+  costCategory?: OrchestratorCostCategory;
+  abortedStale?: boolean;
+  duplicateRejected?: boolean;
+  staleRejected?: boolean;
+  lateAdmitted?: boolean;
   retried?: boolean;
   status: OrchestratorDispatchStatus;
   activity: string | null;
@@ -382,7 +619,7 @@ export interface OrchestratorDispatchRecord {
 
 export interface OrchestratorWaveRecord {
   wave: number;
-  kind: "dispatch" | "verify" | "refine" | "debate";
+  kind: "dispatch" | "verify" | "refine" | "debate" | "hedge" | "canary" | "repair" | "restart";
   goal: string;
   orchestratorThought: string;
   startedAt: string;
@@ -404,6 +641,7 @@ export interface OrchestratorRunView {
   blackboard: OrchestratorArtifact[];
   synergiesTriggered: string[];
   convergence?: OrchestratorConvergenceMetrics | null;
+  resilience?: OrchestratorResilienceSummary | null;
   missionChecklist?: OrchestratorMissionItem[];
   hypotheses?: OrchestratorHypothesis[];
   synthesis: string | null;
@@ -440,11 +678,16 @@ export interface PlannedDispatch {
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
+  premiseIds?: string[];
+  correlationGroup?: string;
+  supersedesArtifactId?: string | null;
+  hedgeForArtifactId?: string | null;
+  costCategory?: OrchestratorCostCategory;
 }
 
 export interface OrchestratorWaveDecision {
   thought: string;
-  action: "dispatch" | "verify" | "refine" | "debate" | "synthesize";
+  action: "dispatch" | "verify" | "refine" | "debate" | "repair" | "hedge" | "restart" | "synthesize";
   waveGoal: string;
   dispatches: PlannedDispatch[];
   synthesisGuidance: string | null;
@@ -480,10 +723,17 @@ export interface ExecutorRunRequest {
   executor: CompiledExecutorSpec;
   mode: ExecutorMode;
   workspaceAccess: OrchestratorWorkspaceAccess;
+  /** Optional live accessor consulted on every approval request so mid-run permission revocations apply immediately. */
+  getWorkspaceAccess?: () => OrchestratorWorkspaceAccess;
   taskTitle: string;
   prompt: string;
   rawInstructions: string;
   inputMedia?: readonly string[];
+  startEpoch?: number;
+  premiseIds?: readonly string[];
+  correlationGroup?: string;
+  actionFingerprint?: string;
+  costCategory?: OrchestratorCostCategory;
   timeoutMs: number;
   signal: AbortSignal;
   onProgress?: (update: ExecutorProgressUpdate) => void;
@@ -497,6 +747,16 @@ export interface ExecutorRunResult {
   error: string | null;
   mediaMarkdown?: string[];
   filesModified?: string[];
+  filesRead?: string[];
+  /** Optional explicit semantic decision digest for Salsa-style early-cutoff comparison. */
+  decisionDigest?: string;
+  /** Optional premise IDs actually relied upon by the executor (enables dynamic justification discovery). */
+  usedPremiseIds?: string[];
+  /** Optional alternative justification acquired during execution. */
+  alternativeJustification?: {
+    premiseIds: string[];
+    correlationGroups: string[];
+  };
   certainty?: OrchestratorCertaintyMetrics | null;
   partialText?: string;
   toolTrace?: string[];
@@ -513,6 +773,8 @@ export interface OrchestratorEngineInput {
   hasWorkspace: boolean;
   createdAt: string;
   stopWritesSynthesis: boolean;
+  initialPremises?: OrchestratorPremise[];
+  taskProfile?: OrchestratorTaskProfile;
 }
 
 export interface OrchestratorEngineDeps {
@@ -522,6 +784,17 @@ export interface OrchestratorEngineDeps {
   onCheckpoint(view: OrchestratorRunView): Promise<void>;
   now(): number;
   log?(message: string): void;
+  /** Optional live change event channel for mid-run evidence/assumption/requirement/permission updates. */
+  changeSource?: OrchestratorChangeSource;
+  /** Optional callback invoked immediately when live permissions change mid-run. */
+  onPermissionChange?(access: OrchestratorWorkspaceAccess): void;
+  /** Optional lightweight freshness probe for POrchestra-style canary checks. */
+  probePremise?(
+    premise: OrchestratorPremise,
+    signal: AbortSignal,
+  ): Promise<{ fresh: boolean; newDigest?: string; changed?: boolean; costTokens?: number; durationMs?: number }>;
+  /** Optional mutable cross-episode state for online Adaptive VoI hedging across runs. */
+  policyState?: AdaptiveHedgeControllerState;
 }
 
 export interface OrchestratorEngineOutcome {
@@ -554,6 +827,7 @@ export function normalizeOrchestratorConfig(
 ): OrchestratorConfig {
   const strategy: OrchestratorStrategy =
     raw.strategy === "emergent-convergence" ||
+    raw.strategy === "repair-aware" ||
     raw.strategy === "parallel-consensus" ||
     raw.strategy === "pipeline-verify" ||
     raw.strategy === "fast-delegate"
@@ -575,7 +849,7 @@ export function normalizeOrchestratorConfig(
         ? Math.trunc(raw.maxWaves)
         : strategy === "fast-delegate"
           ? 1
-          : strategy === "emergent-convergence"
+          : strategy === "emergent-convergence" || strategy === "repair-aware"
             ? 6
             : DEFAULT_ORCHESTRATOR_LIMITS.maxWaves,
     ),
@@ -597,6 +871,38 @@ export function normalizeOrchestratorConfig(
     typeof raw.orchestratorTimeoutMs === "number" && Number.isFinite(raw.orchestratorTimeoutMs) && raw.orchestratorTimeoutMs >= 15_000
       ? Math.min(15 * 60_000, Math.trunc(raw.orchestratorTimeoutMs))
       : DEFAULT_ORCHESTRATOR_LIMITS.orchestratorTimeoutMs;
+
+  const executionRegime: OrchestratorExecutionRegime | undefined =
+    raw.executionRegime === "auto" ||
+    raw.executionRegime === "direct-single" ||
+    raw.executionRegime === "peer-handoff" ||
+    raw.executionRegime === "coordinated-team"
+      ? raw.executionRegime
+      : strategy === "repair-aware"
+        ? "auto"
+        : undefined;
+  const recoveryPolicy: OrchestratorRecoveryPolicy | undefined =
+    raw.recoveryPolicy === "off" ||
+    raw.recoveryPolicy === "restart" ||
+    raw.recoveryPolicy === "local-repair" ||
+    raw.recoveryPolicy === "adaptive"
+      ? raw.recoveryPolicy
+      : strategy === "repair-aware"
+        ? "adaptive"
+        : undefined;
+  const hedgePolicy: OrchestratorHedgePolicy | undefined =
+    raw.hedgePolicy === "off" ||
+    raw.hedgePolicy === "static-anticipatory" ||
+    raw.hedgePolicy === "proactive-canary" ||
+    raw.hedgePolicy === "adaptive-voi"
+      ? raw.hedgePolicy
+      : strategy === "repair-aware"
+        ? "adaptive-voi"
+        : undefined;
+  const restartBlastRadiusThreshold =
+    typeof raw.restartBlastRadiusThreshold === "number" && Number.isFinite(raw.restartBlastRadiusThreshold)
+      ? Math.max(0.25, Math.min(1.0, raw.restartBlastRadiusThreshold))
+      : undefined;
 
   const usedAgentKeys = new Set<string>();
   const normalizedExecutors = raw.executors.slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors).map((ex, idx) => {
@@ -633,5 +939,12 @@ export function normalizeOrchestratorConfig(
     maxParallel,
     executorTimeoutMs,
     orchestratorTimeoutMs,
+    ...(executionRegime !== undefined ? { executionRegime } : {}),
+    ...(recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
+    ...(hedgePolicy !== undefined ? { hedgePolicy } : {}),
+    ...(restartBlastRadiusThreshold !== undefined ? { restartBlastRadiusThreshold } : {}),
+    ...(typeof raw.correlationAware === "boolean" ? { correlationAware: raw.correlationAware } : {}),
+    ...(typeof raw.dependencyAudit === "boolean" ? { dependencyAudit: raw.dependencyAudit } : {}),
+    ...(typeof raw.epochFencing === "boolean" ? { epochFencing: raw.epochFencing } : {}),
   };
 }

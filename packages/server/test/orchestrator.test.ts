@@ -3,14 +3,17 @@ import { createServer, type Server as HttpServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
   AncillaStore,
   compileTeamBlueprint,
   inferAgentCapabilityProfile,
+  makeModelRefKey,
   normalizeOrchestratorConfig,
   type OrchestratorRunView,
 } from "@ancilla/daemon";
+import { OrchestratorJobManager } from "../src/orchestrator/jobManager.js";
 import {
   decideExecutorApproval,
   MultiProviderOrchestratorRunner,
@@ -18,6 +21,7 @@ import {
   resolveTrustedMediaFetchTargets,
 } from "../src/orchestrator/runner.js";
 import { AncillaServer } from "../src/server.js";
+import { COMPUTER_TOOLS } from "../src/voice/computer-tools.js";
 import { FakeConnection, get, send, start, waitFor } from "./harness.js";
 
 function startMockOrchestratorOpenAi(opts: {
@@ -2172,5 +2176,968 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", kind: "plan", inputTokens: 320, outputTokens: 45 },
       { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", kind: "executor", inputTokens: 320, outputTokens: 45 },
     ]);
+  });
+
+  it("injects live mid-run change events via POST /api/orchestrator/runs/:runId/events and enforces live permission revocation", async () => {
+    const projectDir = await mkdtemp(join(tmpdir(), "ancilla-orch-events-"));
+    let releaseWave1!: () => void;
+    const wave1Started = new Promise<void>((resolve) => {
+      // resolved inside onChat when first executor runs
+      (globalThis as Record<string, unknown>).__testWave1Resolve = resolve;
+    });
+    const wave1Gate = new Promise<void>((resolve) => {
+      releaseWave1 = resolve;
+    });
+
+    let planCalls = 0;
+    const apiHost = await startMockOrchestratorOpenAi({
+      models: ["gpt-6.2-astra", "qwen4"],
+      onChat: async (body) => {
+        const model = String(body["model"] ?? "");
+        if (body["response_format"]) {
+          planCalls += 1;
+          if (planCalls === 1) {
+            return {
+              content: JSON.stringify({
+                thought: "Wave 1: inspect workspace and draft plan.",
+                action: "dispatch",
+                waveGoal: "Initial inspection",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Inspect project state",
+                    instructions: "Summarize project invariants.",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "Summary",
+                    perspective: null,
+                    premiseIds: ["req:mission", "perm:workspace"],
+                    correlationGroup: "family:qwen",
+                    supersedesArtifactId: null,
+                    hedgeForArtifactId: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                convergenceAssessment: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+            };
+          }
+          return {
+            content: JSON.stringify({
+              thought: "Proceed to synthesis under latest epoch.",
+              action: "synthesize",
+              waveGoal: "Final synthesis",
+              dispatches: [],
+              synthesisGuidance: "Summarize valid findings under read-only freeze.",
+              convergenceAssessment: "Converged",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+          };
+        }
+        if (model === "qwen4") {
+          const resolver = (globalThis as Record<string, unknown>).__testWave1Resolve as (() => void) | undefined;
+          resolver?.();
+          await wave1Gate;
+          return { content: "### Key Findings\n- Inspected project state safely.\n### Confidence\nhigh" };
+        }
+        return { content: "## Synthesis\n\nCompleted cleanly under latest state epoch." };
+      },
+    });
+
+    const conn = new FakeConnection();
+    const runtime = await start(conn);
+    try {
+      const acctResp = await send(runtime.base, "/api/providers/accounts", {
+        name: "Events Test API",
+        providerId: "api",
+        apiKind: "openai",
+        apiBaseUrl: apiHost.url,
+        defaultModelId: "gpt-6.2-astra",
+      });
+      assert.equal(acctResp.status, 200);
+      const accountId = acctResp.json.account.id as string;
+
+      const projResp = await send(runtime.base, "/api/projects", { cwd: projectDir });
+      assert.equal(projResp.status, 200);
+      const sessResp = await send(runtime.base, "/api/sessions", {
+        cwd: projectDir,
+        providerId: "api",
+        accountId,
+        modelId: "gpt-6.2-astra",
+      });
+      assert.equal(sessResp.status, 200);
+      const sessionId = sessResp.json.session.sessionId as string;
+
+      // Unknown runId -> 404
+      const missingRes = await send(runtime.base, "/api/orchestrator/runs/does-not-exist/events", {
+        kind: "evidence",
+        action: "invalidate",
+        premiseId: "ev:x",
+        summary: "Missing run",
+      });
+      assert.equal(missingRes.status, 404);
+
+      // Start repair-aware run
+      const startRes = await send(runtime.base, "/api/orchestrator/runs", {
+        commandId: "cmd-events-1",
+        sessionId,
+        prompt: "Audit repository with mid-run permission downgrade.",
+        config: {
+          orchestrator: { providerId: "api", accountId, modelId: "gpt-6.2-astra" },
+          executors: [{ providerId: "api", accountId, modelId: "qwen4", executionMode: "read-only" }],
+          strategy: "repair-aware",
+          executionRegime: "coordinated-team",
+          recoveryPolicy: "adaptive",
+          hedgePolicy: "off",
+          verificationPolicy: "off",
+          workspaceAccess: "workspace-write",
+          maxWaves: 4,
+        },
+      });
+      assert.equal(startRes.status, 200);
+      const runId = startRes.json.run.runId as string;
+
+      // Wait until Wave 1 executor is live in-flight
+      await wave1Started;
+
+      // Invalid payload -> 400
+      const badKind = await send(runtime.base, `/api/orchestrator/runs/${runId}/events`, {
+        kind: "bogus",
+        action: "invalidate",
+        premiseId: "ev:x",
+        summary: "Invalid kind",
+      });
+      assert.equal(badKind.status, 400);
+
+      // Inject valid mid-run permission downgrade -> 200
+      const evRes = await send(runtime.base, `/api/orchestrator/runs/${runId}/events`, {
+        kind: "permission",
+        action: "revoke",
+        premiseId: "perm:workspace",
+        summary: "Change freeze: downgrade workspace to read-only",
+        newWorkspaceAccess: "read-only",
+      });
+      assert.equal(evRes.status, 200);
+      assert.equal(evRes.json.accepted, true);
+      assert.equal(evRes.json.event.kind, "permission");
+      assert.equal(evRes.json.event.newWorkspaceAccess, "read-only");
+
+      // Release Wave 1 executor and wait for run completion
+      releaseWave1();
+      let finalRun: OrchestratorRunView | null = null;
+      await waitFor(async () => {
+        const poll = await get(runtime.base, `/api/orchestrator/runs/${runId}`);
+        const run = poll.run as OrchestratorRunView | undefined;
+        if (run && (run.status === "completed" || run.status === "failed" || run.status === "partial")) {
+          finalRun = run;
+          return true;
+        }
+        return false;
+      }, "orchestrator run completion", 15_000);
+
+      assert.ok(finalRun, "Run should reach terminal status");
+      assert.equal((finalRun as OrchestratorRunView).status, "completed");
+      assert.ok((finalRun as OrchestratorRunView).resilience, "Completed run must include resilience telemetry");
+      assert.ok(((finalRun as OrchestratorRunView).resilience?.stateEpoch ?? 0) >= 2);
+      assert.equal((finalRun as OrchestratorRunView).resilience?.effectiveWorkspaceAccess, "read-only");
+      assert.equal((finalRun as OrchestratorRunView).resilience?.validUnderLatestState, true);
+      assert.ok(((finalRun as OrchestratorRunView).resilience?.changeEvents.length ?? 0) >= 1);
+
+      // Injecting event into a completed run -> 409
+      const lateEv = await send(runtime.base, `/api/orchestrator/runs/${runId}/events`, {
+        kind: "evidence",
+        action: "invalidate",
+        premiseId: "ev:post",
+        summary: "Too late",
+      });
+      assert.equal(lateEv.status, 409);
+
+      // Also verify live approval gate denies mutating write immediately when dynamic access drops to read-only!
+      const liveDeny = decideExecutorApproval({
+        notification: { toolName: "write_file", subject: { kind: "file", access: "write", path: "config/prod.json" } },
+        mode: "workspace-write",
+        workspaceAccess: "read-only",
+      });
+      assert.equal(liveDeny.allow, false);
+    } finally {
+      delete (globalThis as Record<string, unknown>).__testWave1Resolve;
+      await runtime.server.close();
+      await apiHost.close();
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("denies mid-turn MSP approval/requested write immediately when getWorkspaceAccess() drops to read-only while allowing reads and capturing path/paths filesRead", async () => {
+    const subscribers = new Map<string, Set<(method: string, params: Record<string, unknown>) => void>>();
+    const approvalDecisions: Array<{ approvalId: string; choiceId: string; feedback?: string }> = [];
+    let liveAccess: "workspace-write" | "read-only" = "workspace-write";
+
+    const emit = (sid: string, method: string, params: Record<string, unknown>) => {
+      for (const h of subscribers.get(sid) ?? []) h(method, params);
+    };
+
+    const runner = new MultiProviderOrchestratorRunner({
+      getDirectOpenAiEndpoint: () => null,
+      subscribe: (sid, handler) => {
+        const set = subscribers.get(sid) ?? new Set();
+        set.add(handler);
+        subscribers.set(sid, set);
+        return () => set.delete(handler);
+      },
+      startSession: async () => ({
+        sessionId: "cli-race-1",
+        manager: {
+          sendTurn: async () => {
+            const turnId = "t-race-1";
+            queueMicrotask(() => {
+              emit("cli-race-1", "turn/started", { turnId });
+              // 1. Write BEFORE downgrade -> MUST be approved!
+              emit("cli-race-1", "approval/requested", {
+                approvalId: "app-pre-write",
+                currentRequirementId: "req-1",
+                toolName: "write_file",
+                subject: { kind: "file", access: "write", path: "src/ok.ts" },
+                availableChoices: [
+                  { choiceId: "allow-once", decision: "approved", scope: "once", acceptsFeedback: false },
+                  { choiceId: "deny-once", decision: "denied", scope: "once", acceptsFeedback: true },
+                ],
+              });
+              // Record both singular `path` and batch `paths` read tool calls
+              emit("cli-race-1", "item/completed", {
+                item: { itemId: "tc-r1", kind: "toolCall", tool: "read_file", args: JSON.stringify({ path: "./src/a.ts" }) },
+              });
+              emit("cli-race-1", "item/completed", {
+                item: { itemId: "tc-r2", kind: "toolCall", tool: "search", args: JSON.stringify({ paths: ["src/b.ts", "src/c.ts"] }) },
+              });
+
+              // 2. Flip live workspace permission to read-only MID-TURN!
+              liveAccess = "read-only";
+
+              // 3. Write AFTER downgrade -> MUST be denied with read-only feedback!
+              emit("cli-race-1", "approval/requested", {
+                approvalId: "app-post-write",
+                currentRequirementId: "req-2",
+                toolName: "write_file",
+                subject: { kind: "file", access: "write", path: "config/prod.json" },
+                availableChoices: [
+                  { choiceId: "allow-once", decision: "approved", scope: "once", acceptsFeedback: false },
+                  { choiceId: "deny-once", decision: "denied", scope: "once", acceptsFeedback: true },
+                ],
+              });
+              // 4. Read AFTER downgrade -> MUST still be approved!
+              emit("cli-race-1", "approval/requested", {
+                approvalId: "app-post-read",
+                currentRequirementId: "req-3",
+                toolName: "read_file",
+                subject: { kind: "file", access: "read", path: "src/d.ts" },
+                availableChoices: [
+                  { choiceId: "allow-once", decision: "approved", scope: "once", acceptsFeedback: false },
+                  { choiceId: "deny-once", decision: "denied", scope: "once", acceptsFeedback: true },
+                ],
+              });
+              emit("cli-race-1", "item/completed", {
+                item: { itemId: "msg-race", kind: "agentMessage", text: "Turn finished cleanly under downgraded access." },
+              });
+              emit("cli-race-1", "turn/completed", { turnId, terminal: "completed" });
+            });
+            return { turnId };
+          },
+          decideApproval: async (req: { approvalId: string; choiceId: string; feedback?: string }) => {
+            approvalDecisions.push({ approvalId: req.approvalId, choiceId: req.choiceId, feedback: req.feedback });
+          },
+          cancelUserInput: async () => {},
+          interruptTurn: async () => {},
+          cancelTurn: async () => {},
+        } as any,
+      }),
+    });
+
+    const bp = compileTeamBlueprint({
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [{ providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "workspace-write" }],
+      catalog: [],
+    });
+
+    const res = await runner.runExecutor({
+      runId: "r-race",
+      wave: 1,
+      dispatchId: "d-race",
+      executor: bp.executors[0]!,
+      mode: "workspace-write",
+      workspaceAccess: "workspace-write",
+      getWorkspaceAccess: () => liveAccess,
+      taskTitle: "Mid-turn race",
+      prompt: "Inspect and update config",
+      rawInstructions: "Inspect and update config",
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(res.status, "completed");
+    assert.equal(approvalDecisions.length, 3);
+    assert.equal(approvalDecisions[0]?.approvalId, "app-pre-write");
+    assert.equal(approvalDecisions[0]?.choiceId, "allow-once");
+    assert.equal(approvalDecisions[1]?.approvalId, "app-post-write");
+    assert.equal(approvalDecisions[1]?.choiceId, "deny-once");
+    assert.match(approvalDecisions[1]?.feedback ?? "", /read-only/i);
+    assert.equal(approvalDecisions[2]?.approvalId, "app-post-read");
+    assert.equal(approvalDecisions[2]?.choiceId, "allow-once");
+    assert.deepEqual([...(res.filesRead ?? [])].sort(), ["./src/a.ts", "src/b.ts", "src/c.ts"]);
+
+    // Verify assistant ancilla_control schema advertises orchestrator_inject_change!
+    const ancillaTool = COMPUTER_TOOLS.find((t) => t.name === "ancilla_control");
+    assert.ok(ancillaTool, "ancilla_control tool must exist");
+    assert.match(JSON.stringify(ancillaTool), /orchestrator_inject_change/);
+  });
+
+  it("persists AdaptiveHedgeControllerState (hazard, rho_hat correlation, drift-breaker) across AncillaServer restarts and recovers safely from corrupt entries", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-orch-hedge-persist-"));
+    const projectDir = await mkdtemp(join(tmpdir(), "ancilla-orch-hedge-proj-"));
+    const dbPath = join(dataDir, "ancilla.db");
+
+    let runCounter = 0;
+    let wave1PlanIndex = 0;
+    let currentSessionMode: "drift" | "corr" = "drift";
+    let pendingCorrInject: (() => Promise<void>) | null = null;
+
+    const apiHost = await startMockOrchestratorOpenAi({
+      models: ["gpt-6.2-astra", "qwen4", "medgemma"],
+      onChat: async (body) => {
+        if (body["response_format"]) {
+          const prompt = String((body["messages"] as Array<{ content: string }>)[0]?.content ?? "");
+          const isWave1 = prompt.includes("WAVE 1 OF");
+          if (isWave1) {
+            wave1PlanIndex += 1;
+            const premId = currentSessionMode === "drift" ? "ev:primary-spec" : "ev:corr-a";
+            const corrGroup = currentSessionMode === "drift" ? "domain:primary-a" : "domain:corr-a";
+            return {
+              content: JSON.stringify({
+                thought: `Wave 1 plan #${wave1PlanIndex}`,
+                action: "dispatch",
+                waveGoal: "Primary task",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: `Inspect ${premId}`,
+                    instructions: `Inspect ${premId} carefully.`,
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "Findings",
+                    perspective: null,
+                    premiseIds: ["req:mission", "perm:workspace", premId],
+                    correlationGroup: corrGroup,
+                    supersedesArtifactId: null,
+                    hedgeForArtifactId: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                convergenceAssessment: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+            };
+          }
+          return {
+            content: JSON.stringify({
+              thought: "Converged under latest epoch.",
+              action: "synthesize",
+              waveGoal: "Synthesize",
+              dispatches: [],
+              synthesisGuidance: "Summarize cleanly.",
+              convergenceAssessment: "Converged",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+          };
+        }
+        const model = String(body["model"] ?? "");
+        const messages = Array.isArray(body["messages"]) ? (body["messages"] as Array<{ content?: unknown }>) : [];
+        const allText = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+        if (pendingCorrInject && allText.includes("ANTICIPATORY SUBSTITUTABLE EVIDENCE")) {
+          const trigger = pendingCorrInject;
+          pendingCorrInject = null;
+          await trigger();
+        }
+        if (model === "gpt-6.2-astra") {
+          return { content: "## Synthesis\n\nCompleted cleanly." };
+        }
+        return { content: "### Key Findings\n- Verified target spec.\n### Confidence\nhigh" };
+      },
+    });
+
+    const bootServer = async () => {
+      const srv = new AncillaServer({
+        host: "127.0.0.1",
+        port: 0,
+        dataDir,
+        token: null,
+        localRuntime: null,
+      });
+      const listened = await srv.listen();
+      return { server: srv, base: `http://${listened.host}:${listened.port}` };
+    };
+
+    const runEpisode = async (
+      base: string,
+      sessionId: string,
+      accountId: string,
+      initialPremises: Array<Record<string, unknown>>,
+      onStarted?: (runId: string) => void,
+    ): Promise<OrchestratorRunView> => {
+      runCounter += 1;
+      const startRes = await send(base, "/api/orchestrator/runs", {
+        commandId: `cmd-hedge-ep-${runCounter}`,
+        sessionId,
+        prompt: `Episode ${runCounter}: inspect spec and deliver verified report.`,
+        config: {
+          orchestrator: { providerId: "api", accountId, modelId: "gpt-6.2-astra" },
+          executors: [
+            { providerId: "api", accountId, modelId: "qwen4", executionMode: "read-only" },
+            { providerId: "api", accountId, modelId: "medgemma", executionMode: "pure-inference" },
+          ],
+          strategy: "repair-aware",
+          executionRegime: "coordinated-team",
+          recoveryPolicy: "adaptive",
+          hedgePolicy: "adaptive-voi",
+          verificationPolicy: "off",
+          workspaceAccess: "read-only",
+          maxWaves: 4,
+        },
+        initialPremises,
+      });
+      assert.equal(startRes.status, 200, JSON.stringify(startRes.json));
+      const runId = startRes.json.run.runId as string;
+      onStarted?.(runId);
+
+      let finalRun: OrchestratorRunView | null = null;
+      await waitFor(async () => {
+        const poll = await get(base, `/api/orchestrator/runs/${runId}`);
+        const run = poll.run as OrchestratorRunView | undefined;
+        if (run && (run.status === "completed" || run.status === "partial" || run.status === "failed")) {
+          finalRun = run;
+          return true;
+        }
+        return false;
+      }, `episode ${runCounter} completes`, 15_000);
+      assert.ok(finalRun);
+      return finalRun as OrchestratorRunView;
+    };
+
+    const driftPremises = [
+      {
+        id: "ev:primary-spec",
+        kind: "evidence",
+        label: "Volatile primary spec",
+        correlationGroup: "domain:primary-a",
+        volatile: true,
+        failurePrior: 0.8,
+        substitutablePremiseId: "ev:backup-spec",
+        estimatedBlastCostTokens: 3200,
+      },
+      {
+        id: "ev:backup-spec",
+        kind: "evidence",
+        label: "Backup spec",
+        correlationGroup: "domain:backup-b",
+      },
+    ];
+    const corrPremises = [
+      {
+        id: "ev:corr-a",
+        kind: "evidence",
+        label: "Correlated source A",
+        correlationGroup: "domain:corr-a",
+        volatile: true,
+        failurePrior: 0.8,
+        substitutablePremiseId: "ev:corr-b",
+        estimatedBlastCostTokens: 3200,
+      },
+      {
+        id: "ev:corr-b",
+        kind: "evidence",
+        label: "Hidden-correlated backup B",
+        correlationGroup: "domain:corr-b",
+      },
+    ];
+
+    let srv1: Awaited<ReturnType<typeof bootServer>> | null = null;
+    let srv2: Awaited<ReturnType<typeof bootServer>> | null = null;
+    let srv3: Awaited<ReturnType<typeof bootServer>> | null = null;
+
+    try {
+      // --- Server Boot #1: learn drift-breaker in session A & high correlation rho_hat in session B ---
+      srv1 = await bootServer();
+      const acctResp = await send(srv1.base, "/api/providers/accounts", {
+        name: "Hedge Persist API",
+        providerId: "api",
+        apiKind: "openai",
+        apiBaseUrl: apiHost.url,
+        defaultModelId: "gpt-6.2-astra",
+      });
+      assert.equal(acctResp.status, 200);
+      const accountId = acctResp.json.account.id as string;
+
+      await send(srv1.base, "/api/projects", { cwd: projectDir });
+      const sessDriftResp = await send(srv1.base, "/api/sessions", {
+        cwd: projectDir,
+        providerId: "api",
+        accountId,
+        modelId: "gpt-6.2-astra",
+      });
+      const sessDriftId = sessDriftResp.json.session.sessionId as string;
+
+      const sessCorrResp = await send(srv1.base, "/api/sessions", {
+        cwd: projectDir,
+        providerId: "api",
+        accountId,
+        modelId: "gpt-6.2-astra",
+      });
+      const sessCorrId = sessCorrResp.json.session.sessionId as string;
+
+      // Two stable episodes waste 2 consecutive anticipatory hedges -> trips drift-breaker!
+      currentSessionMode = "drift";
+      const ep1 = await runEpisode(srv1.base, sessDriftId, accountId, driftPremises);
+      assert.equal(ep1.status, "completed");
+      assert.ok(
+        ep1.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
+        "Episode 1 must acquire anticipatory hedge before shift is learned",
+      );
+
+      const ep2 = await runEpisode(srv1.base, sessDriftId, accountId, driftPremises);
+      assert.equal(ep2.status, "completed");
+      assert.ok(
+        ep2.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
+        "Episode 2 acquires second wasted hedge and trips circuit breaker",
+      );
+      assert.equal(ep2.resilience?.hedgeDriftSuspended, true, "Episode 2 must trip drift circuit-breaker");
+
+      // In session B, both primary and backup fail together -> learns high pairwise correlation rho_hat!
+      currentSessionMode = "corr";
+      let resolveCorrRunId!: (rid: string) => void;
+      const corrRunIdReady = new Promise<string>((resolve) => {
+        resolveCorrRunId = resolve;
+      });
+      pendingCorrInject = async () => {
+        const rid = await corrRunIdReady;
+        if (!srv1) return;
+        const r1 = await send(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
+          kind: "evidence",
+          action: "invalidate",
+          premiseId: "ev:corr-a",
+          summary: "Primary source failed",
+        });
+        assert.equal(r1.status, 200);
+        const r2 = await send(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
+          kind: "evidence",
+          action: "invalidate",
+          premiseId: "ev:corr-b",
+          summary: "Backup source co-failed",
+        });
+        assert.equal(r2.status, 200);
+      };
+      const corrEp1 = await runEpisode(srv1.base, sessCorrId, accountId, corrPremises, (rid) => {
+        resolveCorrRunId(rid);
+      });
+      assert.equal(corrEp1.status, "completed");
+
+      // Shut down Server #1 completely
+      await srv1.server.close();
+      srv1 = null;
+
+      // Verify persisted SQLite state directly before reboot
+      const verifyStore = new AncillaStore(dbPath);
+      const savedDrift = verifyStore.getOrchestratorHedgeState(sessDriftId);
+      const savedCorr = verifyStore.getOrchestratorHedgeState(sessCorrId);
+      verifyStore.close();
+
+      assert.ok(savedDrift, "Drift session hedge state must be persisted in SQLite");
+      assert.equal(savedDrift.episodesObserved, 2);
+      assert.equal(savedDrift.hedgesBought, 2);
+      assert.equal(savedDrift.hedgesWasted, 2);
+      assert.equal(savedDrift.hedgingSuspended, true);
+      assert.equal(savedDrift.cooldownRemaining, 3);
+      assert.ok(savedDrift.premiseHazard["ev:primary-spec"], "Learned premiseHazard must be persisted");
+
+      assert.ok(savedCorr, "Correlated session hedge state must be persisted in SQLite");
+      const pairRec = savedCorr.groupCorrelation["domain:corr-a|domain:corr-b"];
+      assert.ok(pairRec && pairRec.coFail >= 0.9 && pairRec.total >= 0.9, "Learned co-failure pair rho_hat must be persisted");
+
+      // --- Server Boot #2: hydrate persisted hedge policy from disk and enforce behavior ---
+      srv2 = await bootServer();
+
+      // Episode 3 in drift session MUST skip speculative hedging because drift-breaker survived restart!
+      currentSessionMode = "drift";
+      const ep3 = await runEpisode(srv2.base, sessDriftId, accountId, driftPremises);
+      assert.equal(ep3.status, "completed");
+      assert.equal(
+        ep3.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
+        false,
+        "Rebooted server must honor persisted drift circuit-breaker and NOT buy a speculative hedge",
+      );
+      assert.ok(
+        ep3.resilience?.recoveryDecisions.some((d) => d.action === "hedge-skip-drift"),
+        "Rebooted server must record hedge-skip-drift from hydrated drift state",
+      );
+
+      // Episode 2 in correlated session MUST skip hedging via CAVEAT correlation filter hydrated from disk!
+      currentSessionMode = "corr";
+      const corrEp2 = await runEpisode(srv2.base, sessCorrId, accountId, corrPremises);
+      assert.equal(corrEp2.status, "completed");
+      assert.equal(
+        corrEp2.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
+        false,
+        "Rebooted server must honor persisted rho_hat correlation and skip faux-independent hedge",
+      );
+      assert.ok(
+        corrEp2.resilience?.recoveryDecisions.some((d) => d.action === "hedge-skip-correlated"),
+        "Rebooted server must record hedge-skip-correlated from hydrated groupCorrelation",
+      );
+
+      await srv2.server.close();
+      srv2 = null;
+
+      // Verify cooldown decremented and episodesObserved advanced to 3 on disk
+      const checkStore2 = new AncillaStore(dbPath);
+      const afterEp3 = checkStore2.getOrchestratorHedgeState(sessDriftId);
+      checkStore2.close();
+      assert.equal(afterEp3?.episodesObserved, 3);
+      assert.equal(afterEp3?.cooldownRemaining, 2);
+
+      // --- Server Boot #3: corrupt SQLite entry falls back safely to initial hedge state ---
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb
+        .prepare("UPDATE orchestrator_hedge_policies SET state = ? WHERE session_id = ?")
+        .run("{corrupt-json", sessDriftId);
+      rawDb.close();
+
+      srv3 = await bootServer();
+      currentSessionMode = "drift";
+      const ep4 = await runEpisode(srv3.base, sessDriftId, accountId, driftPremises);
+      assert.equal(ep4.status, "completed", "Corrupt persisted hedge policy must never break run execution");
+      assert.ok(
+        ep4.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
+        "Fallback to initial state re-enables normal VoI evaluation cleanly",
+      );
+    } finally {
+      if (srv1) await srv1.server.close();
+      if (srv2) await srv2.server.close();
+      if (srv3) await srv3.server.close();
+      await apiHost.close();
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists hedge policy before broadcasting terminal status without duplicate broadcasts, skips orphan persist after clearSessionPolicy, and excludes denied writes from filesModified", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "ancilla-jm-atomicity-"));
+    try {
+      const store = new AncillaStore(join(tmpDir, "db.sqlite"));
+      const proj = store.upsertProject("");
+      const sess = store.recordSession({ id: "s-atomic", projectId: proj.id, title: "Atomic", providerId: "api" });
+      const sessCleared = store.recordSession({ id: "s-cleared", projectId: proj.id, title: "Cleared", providerId: "api" });
+      const profile = inferAgentCapabilityProfile({
+        providerId: "api",
+        modelId: "m1",
+        displayLabel: "M1",
+        supportsTools: false,
+        contextLimit: 64000,
+        locality: "local",
+      });
+      const cat = [
+        {
+          refKey: makeModelRefKey("api", null, "m1"),
+          providerId: "api" as const,
+          providerDisplayName: "API",
+          accountId: null,
+          accountLabel: "API",
+          modelId: "m1",
+          canonicalId: "m1",
+          displayLabel: "M1",
+          description: null,
+          locality: "local" as const,
+          available: true,
+          unavailableReason: null,
+          isCanonicalDuplicate: false,
+          aliasFor: null,
+          profile,
+        },
+      ];
+      const config = normalizeOrchestratorConfig(
+        {
+          orchestrator: { providerId: "api", accountId: null, modelId: "m1" },
+          executors: [{ providerId: "api", accountId: null, modelId: "m1" }],
+          strategy: "repair-aware",
+          executionRegime: "direct-single",
+          verificationPolicy: "off",
+          maxWaves: 2,
+        },
+        false,
+      );
+      const blueprint = compileTeamBlueprint({
+        orchestrator: config.orchestrator,
+        executors: config.executors,
+        catalog: cat,
+        strategy: config.strategy,
+        workspaceAccess: config.workspaceAccess,
+      });
+
+      const mkRunRecord = (id: string, sessionId: string) =>
+        store.createOrchestratorRun({
+          id,
+          sessionId,
+          commandId: `cmd-${id}`,
+          prompt: "test atomic persist",
+          config,
+          blueprint,
+          state: {
+            runId: id,
+            sessionId,
+            status: "queued",
+            phase: "initializing",
+            prompt: "test atomic persist",
+            wave: 0,
+            maxWaves: 2,
+            blueprint,
+            config,
+            waves: [],
+            blackboard: [],
+            synergiesTriggered: [],
+            convergence: null,
+            synthesis: null,
+            synthesisPath: null,
+            failure: null,
+            usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+            createdAt: "2026-12-11T00:00:00.000Z",
+            startedAt: null,
+            endedAt: null,
+          },
+        });
+
+      const recAtomic = mkRunRecord("run-atomic", sess.id);
+      const recCleared = mkRunRecord("run-cleared", sessCleared.id);
+
+      let terminalBroadcasts = 0;
+      let policyPresentOnTerminalBroadcast: boolean | null = null;
+      let resolveAtomic!: () => void;
+      const atomicDone = new Promise<void>((r) => {
+        resolveAtomic = r;
+      });
+      let resolveCleared!: () => void;
+      const clearedDone = new Promise<void>((r) => {
+        resolveCleared = r;
+      });
+
+      const jm = new OrchestratorJobManager({
+        store,
+        createRunner: (rec) =>
+          ({
+            callOrchestrator: async () => ({ text: "unused", usage: null }),
+            runExecutor: async () => {
+              if (rec.id === "run-cleared") {
+                await new Promise((r) => setTimeout(r, 40));
+              }
+              return {
+                status: "completed",
+                text: "Done.",
+                usage: { inputTokens: 10, outputTokens: 10, cachedInputTokens: 0, totalTokens: 20 },
+                toolCalls: 0,
+                filesModified: [],
+                error: null,
+              };
+            },
+          }) as unknown as MultiProviderOrchestratorRunner,
+        broadcast: (view) => {
+          if (view.runId === "run-atomic" && view.status === "completed") {
+            terminalBroadcasts += 1;
+            if (policyPresentOnTerminalBroadcast === null) {
+              policyPresentOnTerminalBroadcast = Boolean(store.getOrchestratorHedgeState(sess.id));
+            }
+            resolveAtomic();
+          }
+          if (view.runId === "run-cleared" && view.status === "completed") {
+            resolveCleared();
+          }
+        },
+      });
+
+      const premise = {
+        id: "ev:atomic",
+        kind: "evidence" as const,
+        label: "Atomic test premise",
+        version: 1,
+        epoch: 1,
+        status: "valid" as const,
+        digest: "v1",
+        correlationGroup: "g1",
+        updatedAt: "2026-12-11T00:00:00.000Z",
+      };
+
+      jm.start(recAtomic, {
+        sessionId: sess.id,
+        cwd: "",
+        hasWorkspace: false,
+        workspaceSnapshot: null,
+        threadContext: null,
+        initialPremises: [premise],
+      });
+      await atomicDone;
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(
+        policyPresentOnTerminalBroadcast,
+        true,
+        "Hedge policy MUST be persisted to SQLite before terminal status is broadcast even without writeSynthesis",
+      );
+      assert.equal(terminalBroadcasts, 1, "Terminal completed view must be broadcast exactly once");
+
+      // Clearing a session while a run is in flight must prevent orphan hedge policy re-insertion on completion
+      jm.start(recCleared, {
+        sessionId: sessCleared.id,
+        cwd: "",
+        hasWorkspace: false,
+        workspaceSnapshot: null,
+        threadContext: null,
+        initialPremises: [premise],
+      });
+      jm.clearSessionPolicy(sessCleared.id);
+      await clearedDone;
+      assert.equal(
+        store.getOrchestratorHedgeState(sessCleared.id),
+        null,
+        "Clearing session policy mid-run must prevent orphan SQLite row re-insertion when run finishes",
+      );
+
+      await jm.close();
+      store.close();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // Verify decideExecutorApproval allows subject.kind="fileWrite" under workspace-write and denies under read-only
+    const allowVisualWrite = decideExecutorApproval({
+      notification: { toolName: "generate_image", subject: { kind: "fileWrite", path: "out.png", toolName: "generate_image" } },
+      mode: "workspace-write",
+      workspaceAccess: "workspace-write",
+    });
+    assert.equal(allowVisualWrite.allow, true);
+    const denyVisualWrite = decideExecutorApproval({
+      notification: { toolName: "generate_image", subject: { kind: "fileWrite", path: "out.png", toolName: "generate_image" } },
+      mode: "workspace-write",
+      workspaceAccess: "read-only",
+    });
+    assert.equal(denyVisualWrite.allow, false);
+
+    // Verify denied/failed write_file tool calls do NOT pollute filesModified in runSessionTurn
+    const handlers = new Map<string, Set<(m: string, p: Record<string, unknown>) => void>>();
+    let liveAccess: "workspace-write" | "read-only" = "read-only";
+    const runner = new MultiProviderOrchestratorRunner({
+      startSession: async () => ({
+        sessionId: "sess-denied-write",
+        manager: {
+          sendTurn: async (sid: string) => {
+            setImmediate(() => {
+              const emit = (m: string, p: Record<string, unknown>) => {
+                for (const h of handlers.get(sid) ?? []) h(m, p);
+              };
+              emit("item/started", {
+                item: {
+                  itemId: "tc-deny",
+                  kind: "toolCall",
+                  tool: "write_file",
+                  args: JSON.stringify({ path: "src/denied.ts", content: "blocked" }),
+                  status: "inProgress",
+                },
+              });
+              emit("approval/requested", {
+                approvalId: "ap-deny",
+                currentRequirementId: "req-deny",
+                toolName: "write_file",
+                subject: { kind: "fileWrite", path: "src/denied.ts", toolName: "write_file" },
+                availableChoices: [
+                  { choiceId: "allow_once", decision: "approved", scope: "once" },
+                  { choiceId: "deny_once", decision: "denied", scope: "once", acceptsFeedback: true },
+                ],
+              });
+              setTimeout(() => {
+                emit("item/completed", {
+                  item: {
+                    itemId: "tc-deny",
+                    kind: "toolCall",
+                    tool: "write_file",
+                    args: JSON.stringify({ path: "src/denied.ts", content: "blocked" }),
+                    status: "failed",
+                    failureReason: "Denied by user",
+                  },
+                });
+                emit("item/completed", {
+                  item: { itemId: "msg-done", kind: "agentMessage", text: "Write denied cleanly; returning analysis." },
+                });
+                emit("turn/completed", { turnId: "t-deny", terminal: "completed" });
+              }, 20);
+            });
+            return { turnId: "t-deny" };
+          },
+          decideApproval: async () => {},
+          cancelUserInput: async () => {},
+          interruptTurn: async () => {},
+          cancelTurn: async () => {},
+        } as any,
+      }),
+      subscribe: (sid, h) => {
+        const set = handlers.get(sid) ?? new Set();
+        set.add(h);
+        handlers.set(sid, set);
+        return () => set.delete(h);
+      },
+      getDirectOpenAiEndpoint: () => null,
+    });
+    const execProf = inferAgentCapabilityProfile({
+      providerId: "api",
+      modelId: "qwen4",
+      displayLabel: "Qwen4",
+      supportsTools: true,
+      contextLimit: 64000,
+      locality: "local",
+    });
+    const res = await runner.runExecutor({
+      runId: "run-deny-files",
+      wave: 1,
+      dispatchId: "d-deny",
+      executor: {
+        agentKey: "e1",
+        callsign: "QWEN-1",
+        refKey: "api::qwen4",
+        providerId: "api",
+        providerDisplayName: "API",
+        accountId: null,
+        accountLabel: "API",
+        modelId: "qwen4",
+        canonicalId: "qwen4",
+        displayLabel: "Qwen4",
+        locality: "local",
+        role: "Engineer",
+        executionMode: "workspace-write",
+        reasoningEffort: null,
+        profile: execProf,
+        gpuGroupKey: null,
+        canRunInParallelWithLead: true,
+        verifierCandidates: [],
+      },
+      mode: "workspace-write",
+      workspaceAccess: "workspace-write",
+      getWorkspaceAccess: () => liveAccess,
+      taskTitle: "Attempt write under read-only",
+      prompt: "Attempt write",
+      rawInstructions: "Attempt write",
+      timeoutMs: 5000,
+      signal: new AbortController().signal,
+    });
+    assert.equal(res.status, "completed");
+    assert.deepEqual(res.filesModified, [], "Denied/failed write_file calls MUST NOT appear in filesModified");
   });
 });

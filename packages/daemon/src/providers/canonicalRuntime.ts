@@ -1414,11 +1414,17 @@ export class CanonicalSessionRuntime implements CommandConnection {
     }
   }
 
-  private async interruptActiveTurn(session: CanonicalSessionState, retract: boolean): Promise<void> {
+  /** Cleanly interrupts every active turn across loaded sessions (used on host shutdown). */
+  async interruptAllActiveTurns(reason = "Turn interrupted because the host is closing."): Promise<void> {
+    const active = [...this.sessions.values()].filter((s) => s.activeTurnId !== null);
+    await Promise.all(active.map((session) => this.interruptActiveTurn(session, false, reason)));
+  }
+
+  private async interruptActiveTurn(session: CanonicalSessionState, retract: boolean, reason = "Turn interrupted."): Promise<void> {
     const turnId = session.activeTurnId;
     if (!turnId) return;
     session.activeTurnAbort?.abort();
-    this.settlePendingForTurn(session, "Turn interrupted.");
+    this.settlePendingForTurn(session, reason);
     try {
       await this.hooks.onInterruptTurn?.(session, turnId, retract);
     } catch {

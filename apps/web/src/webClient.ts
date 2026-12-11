@@ -35,7 +35,11 @@ import type {
   ModelOption,
   OrchestratorAgentSelection,
   OrchestratorCatalogSnapshot,
+  OrchestratorChangeEventInput,
   OrchestratorConfigView,
+  OrchestratorExecutionRegime,
+  OrchestratorHedgePolicy,
+  OrchestratorRecoveryPolicy,
   OrchestratorRunView,
   OrchestratorStrategy,
   OrchestratorTeamBlueprint,
@@ -505,6 +509,9 @@ export class WebAncillaClient implements AncillaClient {
     workspaceAccess?: OrchestratorWorkspaceAccess;
     maxWaves?: number;
     maxParallel?: number;
+    executionRegime?: OrchestratorExecutionRegime;
+    recoveryPolicy?: OrchestratorRecoveryPolicy;
+    hedgePolicy?: OrchestratorHedgePolicy;
     hasWorkspace?: boolean;
   }): Promise<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }> {
     return callDaemon<{ blueprint: OrchestratorTeamBlueprint; config: OrchestratorConfigView }>(
@@ -534,6 +541,18 @@ export class WebAncillaClient implements AncillaClient {
       writeSynthesis,
     });
     return resp.run;
+  }
+
+  public async injectOrchestratorChange(
+    runId: string,
+    change: OrchestratorChangeEventInput,
+  ): Promise<{ accepted: boolean; run: OrchestratorRunView }> {
+    const resp = await callDaemon<{ accepted: boolean; run: OrchestratorRunView }>(
+      "POST",
+      `/api/orchestrator/runs/${uriEncode(runId)}/events`,
+      change,
+    );
+    return { accepted: resp.accepted, run: resp.run };
   }
 
   public async listOrchestratorRuns(sessionKey: string): Promise<OrchestratorRunView[]> {

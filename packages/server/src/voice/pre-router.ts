@@ -221,6 +221,206 @@ function matchProjectLookup(folded: string): { action: "open_project" | "find_pr
   return null;
 }
 
+const THREAD_NOUN = /\b(?:threads?|treads?|hilos?|conversas?)\b/;
+const DEICTIC_SESSION_NOUN =
+  /\b(?:this|that|current|the current|open|the open|focused|essa|esta|esse|este|ese)\s+(?:thread|tread|chat|conversation|session|conversa|sessao|hilo|sesion)\b/;
+
+function mentionsThread(folded: string): boolean {
+  return THREAD_NOUN.test(folded) || DEICTIC_SESSION_NOUN.test(folded);
+}
+
+const PLURAL_THREAD_NOUN = /\b(?:threads|treads|hilos|conversas)\b/;
+const DEICTIC_THREAD_MOD = /\b(?:this|current|the current|open|the open|focused|essa|esta|esse|este|ese)\b/;
+
+const LIST_THREADS_RUNNING_RE: RegExp[] = [
+  /\b(?:what|which|show|list|tell me|check|any|how many|quais|que|mostra|mostre|lista|liste|cuales|muestra)\b.*\b(?:running|active|ongoing|working|rodando|ativas?|em andamento|corriendo|activos?|en curso)\s+(?:threads|treads|hilos|conversas)\b/,
+  /\b(?:what|which|any|how many|quais|que|cuales)\s+(?:threads?|treads?|hilos?|conversas?)\s+(?:are|is|estao|esta|estan)\s+(?:currently\s+)?(?:running|active|ongoing|working|in progress|rodando|ativas?|em andamento|corriendo|activos?|en curso)\b/,
+  /\b(?:is|are)\s+any\s+(?:threads?|treads?|hilos?|conversas?)\s+(?:currently\s+|still\s+)?(?:running|active|ongoing|working|in progress)\b/,
+  /\b(?:show|list|show me|tell me|give me|mostra|mostre|lista|liste|muestra)\s+(?:all\s+)?(?:the\s+|my\s+)?(?:threads|treads|hilos|conversas)\s+(?:that are\s+)?(?:currently\s+)?(?:running|active|ongoing|working|in progress|rodando|ativas?|em andamento|corriendo|activos?|en curso)\b/,
+];
+
+const LIST_THREADS_WAITING_RE: RegExp[] = [
+  /\b(?:what|which|any|how many|quais|que|cuales)\s+(?:threads?|treads?|hilos?|conversas?)\s+(?:are|is|estao|esta|estan)?\s*(?:waiting|blocked|need(?:s|ing)?\s+(?:me|approval|input|attention)|esperando|aguardando|bloquead[oa]s?)\b/,
+  /\b(?:is|are)\s+any\s+(?:threads?|treads?|hilos?|conversas?)\s+(?:currently\s+)?(?:waiting|blocked|need(?:ing)?\s+(?:me|approval|input|attention))\b/,
+  /\b(?:show|list|show me|tell me|give me|mostra|mostre|lista|liste|muestra)\s+(?:all\s+)?(?:the\s+|my\s+)?(?:waiting|blocked)\s+(?:threads|treads|hilos|conversas)\b/,
+  /\b(?:show|list|show me|tell me|give me|mostra|mostre|lista|liste|muestra)\s+(?:all\s+)?(?:the\s+|my\s+)?(?:threads|treads|hilos|conversas)\s+(?:that are\s+)?(?:waiting|blocked|need(?:ing)?\s+(?:me|approval|input|attention)|esperando|aguardando|bloquead[oa]s?)\b/,
+];
+
+const LIST_THREADS_ALL_RE: RegExp[] = [
+  lead("(?:what|which|show|list|show me|tell me|give me|quais|mostra|mostre|lista|liste|cuales|muestra)\\b.*\\b(?:threads|treads|hilos|conversas)\\b"),
+];
+
+const READ_DEICTIC_THREAD_RE: RegExp[] = [
+  /\b(?:what(?:'s|s| is)?|tell me what|tell me about|check what|see what|show me what|how(?:'s|s| is)?|is|was|has|did|check if|see if)\b.*\b(?:this|the current|current|the open|open|focused)\s+(?:thread|tread|chat|conversation|session)\b/,
+  /\b(?:check|inspect|read|summarize|explain|describe|tell me about|status of|progress of|update on)\s+(?:this|the current|current|the open|open|focused)\s+(?:thread|tread|chat|conversation|session)\b/,
+  /\b(?:o que|como|qual o status|qual o andamento|ve|veja|checa|le|leia|inspeciona)\b.*\b(?:essa|esta|esse|este)\s+(?:thread|tread|conversa|sessao|chat)\b/,
+  /\b(?:que esta haciendo|como va|como esta|estado de|revisa|lee|inspecciona)\b.*\b(?:este|ese)\s+(?:hilo|thread|tread|chat|sesion)\b/,
+];
+
+const THREAD_STATUS_PREDICATE =
+  /(?:still\s+|already\s+|currently\s+)?(?:running|working|ongoing|active|busy|doing|going|happening|stuck|hung|frozen|blocked|stalled|waiting|paused|idle|done|finish(?:ed)?|complet(?:e|ed)|fail(?:ed|ing)?|crash(?:ed)?|error(?:ed|ing)?|stop(?:ped)?|succeed(?:ed)?|ready|ok|okay|alive|progress(?:ing)?|need(?:s|ing)?\s+(?:me|approval|input|attention|permission|anything)|say(?:ing)?|said|produce[ds]?|output|found|find|mention(?:ed)?|answer(?:ed)?)\b/;
+
+/** Double-qualified references with both a pre-thread name and post-thread model/topic qualifier (e.g. "is the router thread using qwen4 stuck?"). */
+const READ_DOUBLE_QUALIFIED_THREAD_RE = new RegExp(
+  `\\b(?:what(?:'s|s| is| are| did| has)?|how(?:'s|s| is)?|tell me (?:what|about)|check(?: if| whether)?|see(?: if| whether)?|inspect|read|summarize|explain|describe|is|was|has|did|does)\\s+(?:the\\s+|that\\s+|this\\s+|current\\s+|open\\s+)?((?:other\\s+)?[a-z0-9][a-z0-9 ._-]{0,40}?)\\s+(?:thread|tread)\\s+(?:using|with|running|on|about|for)\\s+(?:the\\s+)?([a-z0-9][a-z0-9 ._-]{1,50}?)(?:\\s+model)?(?:\\s+(?:(?:is|was|has|did)\\s+)?${THREAD_STATUS_PREDICATE.source}|\\s+(?:up to|at|right now|now|yet)|$)`,
+);
+
+const READ_QUALIFIED_THREAD_RE: RegExp[] = [
+  // "what is this thread using the qwen4 model doing", "is the thread using qwen4 stuck?", "did the thread about the router finish?"
+  /\b(?:this|the|that|current|open)\s+(?:thread|tread)\s+(?:using|with|running|on|about|for)\s+(?:the\s+)?([a-z0-9][a-z0-9 ._-]{1,50}?)(?:\s+model)?(?:\s+(?:(?:is|was|has|did)\s+)?(?:still\s+|already\s+|currently\s+)?(?:doing|working|running|saying|up to|at|right now|now|done|finish(?:ed)?|complet(?:e|ed)|stuck|hung|blocked|waiting|fail(?:ed|ing)?|crashed|idle|stopped|happening|yet)|$)/,
+  // Yes/no status questions about a named/qualified thread:
+  // "is the qwen4 thread stuck?", "did the router thread finish?", "has the router thread finished?", "is the qwen4 thread waiting for approval?"
+  new RegExp(
+    `\\b(?:is|was|has|did|does|(?:check|see)\\s+(?:if|whether))\\s+(?:the\\s+|that\\s+|this\\s+|current\\s+|open\\s+)?((?:other\\s+)?[a-z0-9][a-z0-9 ._-]{1,50}?)\\s+(?:thread|tread)\\s+(?:(?:is|was|has|did)\\s+)?${THREAD_STATUS_PREDICATE.source}`,
+  ),
+  // "what is happening in the router thread?", "what's going on in the router thread?", "tell me about the router thread", "check/read/inspect/what is the X thread doing"
+  /\b(?:what happened (?:in|to|with)|what(?:'s|s| is| are| did| has)?|how(?:'s|s| is)?|tell me (?:what|about)|check|inspect|read|summarize|explain|describe|status of|progress of|update on)\s+(?:the\s+|that\s+|this\s+|current\s+|open\s+)?((?:other\s+)?[a-z0-9][a-z0-9 ._-]{1,50}?)\s+(?:thread|tread)\b/,
+  // "read/inspect/check thread X"
+  /\b(?:check|inspect|read|summarize|explain|describe|status of|progress of|update on)\s+(?:thread|tread)\s+([a-z0-9][a-z0-9 ._-]{1,50})$/,
+];
+
+const READ_BARE_SINGULAR_THREAD_RE = new RegExp(
+  `\\b(?:what(?:'s|s| is)?|how(?:'s|s| is)?|is|was|has|did|check(?: if| whether)?|see(?: if| whether)?)\\b.*\\bthe\\s+(?:thread|tread)\\b.*\\b${THREAD_STATUS_PREDICATE.source}|\\b(?:what(?:'s|s| is)?\\s+(?:happening|going on)|what happened)\\s+(?:in|with|to)\\s+the\\s+(?:thread|tread)\\b`,
+);
+
+const NON_TARGET_WORDS = new Set([
+  "this", "that", "the", "a", "an", "any", "some", "every", "all", "no",
+  "current", "currently", "open", "focused", "my", "our",
+  "on", "in", "at", "to", "for", "of", "with", "about", "it", "here", "right", "now", "still", "yet",
+  "if", "whether", "already", "happening", "happened", "going", "doing", "se", "si",
+  "status", "progress", "update", "updates", "news", "latest", "state", "situation", "summary", "you", "we", "up",
+]);
+
+const PROJECT_STOP_WORDS = new Set([
+  "thread", "tread", "threads", "treads", "chat", "session", "conversation", "conversa", "hilo",
+  "other", "another", "progress", "approval", "input", "background", "loop", "error", "errors",
+  "trouble", "queue", "detail", "details", "particular", "it", "this", "that", "a", "an",
+  "doing", "going", "working", "running", "saying", "happening", "now", "right", "still", "already", "yet",
+  "is", "are", "was", "were", "waiting", "done", "finish", "finished", "complete", "completed",
+  "stuck", "blocked", "fail", "failed", "failing", "idle", "stopped",
+]);
+
+function cleanThreadTarget(rawTarget: string): string {
+  return rawTarget
+    .replace(/\b(?:going on|up with|up to)\b/g, " ")
+    .replace(
+      /\b(?:is|are|was|were|has|have|had|did|does|do|been|doing|going|happening|happened|working|saying|right now|now|still|already|yet|please|model|modelo|currently|the|a|an|that|this|in|on|at|to|for|of|with|about|if|whether|stuck|blocked|waiting|done|finish|finished|complete|completed|failed|failing|status|progress|update|updates|news|latest|state|situation|summary|you|we|it|up|andamento|progresso|situacao|estado|novidades|avance|resumo|resumen|acontecendo|pasando)\b/g,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractProjectClause(folded: string): { project: string; withoutProject: string } | null {
+  const re =
+    /(?<!\b(?:stuck|caught|trapped|blocked|hung|frozen|waiting|failed|failing|error)\s+)\b(?:in|from|no|na|en)\s+(?:the\s+)?(?:project\s+|folder\s+|projeto\s+|proyecto\s+)?([a-z0-9][a-z0-9._:-]{0,40}(?:\s+[a-z0-9][a-z0-9._:-]{0,30}){0,2}?)(?:\s+(?:project|folder|repo|projeto|pasta|proyecto|carpeta))?(?=\s+(?:doing|going|working|running|saying|happening|now|right|still|already|yet|is|are|was|were|waiting|done|finish(?:ed)?|complet(?:e|ed)|stuck|blocked|fail(?:ed|ing)?|idle|stopped)\b|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(folded)) !== null) {
+    const candidate = (m[1] ?? "").trim();
+    if (!candidate) continue;
+    const words = candidate.split(/\s+/);
+    if (words.some((w) => PROJECT_STOP_WORDS.has(w))) continue;
+    if (NON_TARGET_WORDS.has(candidate) || NON_TARGET_WORDS.has(words[0]!)) continue;
+    const withoutProject = `${folded.slice(0, m.index)} ${folded.slice(m.index + m[0].length)}`.replace(/\s+/g, " ").trim();
+    return { project: candidate, withoutProject };
+  }
+  return null;
+}
+
+function matchThreadRoute(folded: string): Route | null {
+  if (!mentionsThread(folded)) return null;
+
+  const isAnyThreadInventory = /\bany\s+(?:thread|tread|hilo|conversa)\b/.test(folded);
+  const isSingularSpecificQuestion =
+    !PLURAL_THREAD_NOUN.test(folded) &&
+    !isAnyThreadInventory &&
+    (DEICTIC_THREAD_MOD.test(folded) ||
+      /\b(?:doing|working on|saying|up to|happened|happening|going on|waiting for|stuck|hung|blocked|finish(?:ed)?|done|fail(?:ed|ing)?|still running)\b/.test(folded));
+
+  // 1. Explicit plural/inventory list queries (never hijack singular deictic/specific questions like "what is this thread working on?")
+  if (!isSingularSpecificQuestion) {
+    const listProj = extractProjectClause(folded);
+    const listArgs = (value: string): Record<string, string> =>
+      listProj ? { action: "list_threads", value, project: listProj.project } : { action: "list_threads", value };
+    if (LIST_THREADS_RUNNING_RE.some((re) => re.test(folded))) {
+      return { kind: "run", tool: "control_app", args: listArgs("running") };
+    }
+    if (LIST_THREADS_WAITING_RE.some((re) => re.test(folded))) {
+      return { kind: "run", tool: "control_app", args: listArgs("waiting") };
+    }
+    if (LIST_THREADS_ALL_RE.some((re) => re.test(folded))) {
+      return { kind: "run", tool: "control_app", args: listArgs("all") };
+    }
+  }
+
+  // Extract optional trailing/embedded project qualifier (e.g. "what is the router thread in General doing?").
+  const projClause = extractProjectClause(folded);
+  const queryBase = projClause ? projClause.withoutProject : folded;
+  const readArgs = (value: string): Record<string, string> =>
+    projClause ? { action: "read_thread", value, project: projClause.project } : { action: "read_thread", value };
+
+  // 2a. Double-qualified thread reference (e.g. "is the router thread using qwen4 stuck?", "did the router thread using qwen4 finish?")
+  const doubleMatch = READ_DOUBLE_QUALIFIED_THREAD_RE.exec(queryBase);
+  if (doubleMatch?.[1] && doubleMatch?.[2]) {
+    const pre = cleanThreadTarget(doubleMatch[1]).replace(/\b(?:running|active|ongoing)\b/g, " ").replace(/\s+/g, " ").trim();
+    const post = cleanThreadTarget(doubleMatch[2]).replace(/\b(?:running|active|ongoing)\b/g, " ").replace(/\s+/g, " ").trim();
+    if (pre && post && !NON_TARGET_WORDS.has(pre) && !NON_TARGET_WORDS.has(post)) {
+      const combined = `${pre} ${post}`;
+      const isOther = /\b(?:other|another)\b/.test(combined);
+      const ref = !isOther && /\b(?:this|current|open|focused)\b/.test(queryBase) ? `this thread ${combined}` : combined;
+      return { kind: "run", tool: "control_app", args: readArgs(ref) };
+    }
+  }
+
+  // 2b. Specific/qualified thread inspection
+  for (const re of READ_QUALIFIED_THREAD_RE) {
+    const m = re.exec(queryBase);
+    const rawTarget = m?.[1]?.trim();
+    if (rawTarget) {
+      const target = cleanThreadTarget(rawTarget);
+      if (target && !NON_TARGET_WORDS.has(target)) {
+        if (/^(?:running|active|ongoing|working)$/.test(target)) {
+          return { kind: "run", tool: "control_app", args: readArgs(DEICTIC_THREAD_MOD.test(queryBase) ? "current" : "running") };
+        }
+        const cleanedTarget = target.replace(/\b(?:running|active|ongoing)\b/g, " ").replace(/\s+/g, " ").trim();
+        if (cleanedTarget && !NON_TARGET_WORDS.has(cleanedTarget)) {
+          const isOther = /\b(?:other|another)\b/.test(cleanedTarget);
+          const ref = !isOther && /\b(?:this|current|open|focused)\b/.test(queryBase) ? `this thread ${cleanedTarget}` : cleanedTarget;
+          return { kind: "run", tool: "control_app", args: readArgs(ref) };
+        }
+      }
+    }
+  }
+
+  // 3. Project-only thread question (e.g. "what is the thread in General doing?", "what is the thread in amazonia works doing?")
+  if (
+    projClause &&
+    /\b(?:what|how|check|inspect|read|summarize|explain|describe|status|progress|update|doing|working|running|happening|going|done|finish(?:ed)?|stuck|waiting|failed)\b/.test(queryBase)
+  ) {
+    return { kind: "run", tool: "control_app", args: readArgs("current") };
+  }
+
+  // 4. Deictic open/current thread/conversation/session inspection
+  if (READ_DEICTIC_THREAD_RE.some((re) => re.test(queryBase))) {
+    return { kind: "run", tool: "control_app", args: readArgs("current") };
+  }
+
+  // 4b. Singular unqualified "the thread" status question (e.g. "what is the thread stuck on?", "did the thread finish?")
+  if (!PLURAL_THREAD_NOUN.test(queryBase) && !isAnyThreadInventory && READ_BARE_SINGULAR_THREAD_RE.test(queryBase)) {
+    return { kind: "run", tool: "control_app", args: readArgs("current") };
+  }
+
+  // 5. Clipped ASR fallback: "... this thread is doing" / "... this thread working on"
+  if (
+    /\b(?:this|current|open|essa|esta|este)\s+(?:thread|tread|conversa|hilo|chat|session|conversation)\b.*\b(?:doing|going|working|running|status|progress|happening|done|finished|stuck|blocked|waiting|failed|error|saying|thinking|output|results?|fazendo|rodando|andamento|terminou|acabou|parado|bloquead[oa]|haciendo|corriendo|termino|acabo|detenido)\b/.test(
+      queryBase,
+    )
+  ) {
+    return { kind: "run", tool: "control_app", args: readArgs("current") };
+  }
+  return null;
+}
+
 /**
  * What a spoken request is, as far as it can be told without a model. `awaiting` says that the call has just asked whether to
  * cancel a task, so that a "yes" or a "no" is an answer to that and not a new request.
@@ -234,6 +434,14 @@ export function routeUtterance(text: string, awaiting = false): Route {
     if (NO.test(folded)) return { kind: "answer", yes: false };
     if (YES.test(folded)) return { kind: "answer", yes: true };
   }
+
+  // Thread inspection queries (including slightly longer natural questions about an open/running thread)
+  // MUST resolve to thread tools rather than falling through to task_status / list_tasks.
+  if (words.length <= 36) {
+    const threadRoute = matchThreadRoute(folded);
+    if (threadRoute) return threadRoute;
+  }
+
   if (words.length > MAX_WORDS) return { kind: "none" };
 
   const cancel = CANCEL.exec(folded);
@@ -268,16 +476,19 @@ export function routeUtterance(text: string, awaiting = false): Route {
   if (projLookup) {
     return { kind: "run", tool: "control_app", args: { action: projLookup.action, value: projLookup.target } };
   }
-  for (const [re, needs] of NAMED) {
-    const m = re.exec(folded);
-    const subject = m?.[1];
-    if (subject === undefined) continue;
-    if (needs === "greeting" && HOW_GREETING.has(subject)) continue;
-    if (needs === "tasky" && !TASKY.test(subject)) continue;
-    return subjectRoute(subject);
+  // Never misroute an utterance explicitly talking about threads into background task tools.
+  if (!mentionsThread(folded)) {
+    for (const [re, needs] of NAMED) {
+      const m = re.exec(folded);
+      const subject = m?.[1];
+      if (subject === undefined) continue;
+      if (needs === "greeting" && HOW_GREETING.has(subject)) continue;
+      if (needs === "tasky" && !TASKY.test(subject)) continue;
+      return subjectRoute(subject);
+    }
+    if (BARE_STATUS.test(folded)) return { kind: "run", tool: "task_status", args: { id: "last" } };
+    if (LIST_ACTIVE.some((re) => re.test(folded))) return { kind: "run", tool: "list_tasks", args: { filter: "active" } };
   }
-  if (BARE_STATUS.test(folded)) return { kind: "run", tool: "task_status", args: { id: "last" } };
-  if (LIST_ACTIVE.some((re) => re.test(folded))) return { kind: "run", tool: "list_tasks", args: { filter: "active" } };
   if (RECALL.some((re) => re.test(folded))) return { kind: "run", tool: "recall", args: { query: text.trim().slice(0, 400) } };
   if (expanded !== text) {
     const spelled = SPELLED_FOLLOWUP_RE.exec(folded);

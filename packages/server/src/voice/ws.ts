@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
-import { PROTOCOL_VERSION, parseAudioFrame, parseClientMessage, serialize } from "./protocol.js";
+import { PROTOCOL_VERSION, parseAudioFrame, parseClientMessage, serialize, type ClientMessage } from "./protocol.js";
 import { VoiceUnavailableError, type CallHandle, type CallSocket, type VoiceAttachAuthContext, type VoiceService } from "./service.js";
 
 /**
@@ -69,6 +69,8 @@ export class VoiceSocketServer {
     let alive = true;
     let warnedBacklog = false;
     const early: Buffer[] = [];
+    const earlyMessages: ClientMessage[] = [];
+    let earlyContext: Extract<ClientMessage, { type: "context" }> | null = null;
 
     const sendText = (text: string): void => {
       if (ws.readyState === WebSocket.OPEN) ws.send(text);
@@ -132,7 +134,14 @@ export class VoiceSocketServer {
         handle.onMessage(message);
         return;
       }
-      if (starting) return;
+      if (starting) {
+        if (message.type === "context") {
+          earlyContext = message;
+        } else if (message.type !== "hello" && earlyMessages.length < 32) {
+          earlyMessages.push(message);
+        }
+        return;
+      }
       if (message.type !== "hello") {
         ws.close(4002, "the first message must be a hello");
         return;
@@ -156,6 +165,13 @@ export class VoiceSocketServer {
             return;
           }
           handle = opened;
+          if (earlyContext) {
+            opened.onMessage(earlyContext);
+            earlyContext = null;
+          }
+          for (const queued of earlyMessages.splice(0)) {
+            opened.onMessage(queued);
+          }
           for (const frame of early.splice(0)) {
             const pcm = parseAudioFrame(frame);
             if (pcm) opened.onAudio(pcm);

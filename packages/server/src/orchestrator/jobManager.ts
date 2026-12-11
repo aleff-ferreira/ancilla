@@ -1,15 +1,24 @@
+import { randomUUID } from "node:crypto";
 import {
+  OrchestratorChangeChannel,
+  createInitialHedgeState,
   runOrchestratorEngine,
+  type AdaptiveHedgeControllerState,
   type AncillaStore,
+  type OrchestratorChangeEvent,
   type OrchestratorEngineInput,
+  type OrchestratorPremise,
   type OrchestratorRunRecord,
   type OrchestratorRunStatus,
   type OrchestratorRunView,
+  type OrchestratorTaskProfile,
+  type OrchestratorWorkspaceAccess,
 } from "@ancilla/daemon";
 import type { MultiProviderOrchestratorRunner } from "./runner.js";
 
 export const ORCHESTRATOR_BROADCAST_DEBOUNCE_MS = 100;
 const CLOSE_TIMEOUT_MS = 5_000;
+const MAX_CACHED_HEDGE_POLICIES = 512;
 
 export interface OrchestratorThreadContext {
   sessionId: string;
@@ -17,6 +26,8 @@ export interface OrchestratorThreadContext {
   hasWorkspace: boolean;
   workspaceSnapshot: string | null;
   threadContext: string | null;
+  initialPremises?: OrchestratorPremise[];
+  taskProfile?: OrchestratorTaskProfile;
 }
 
 export interface OrchestratorJobManagerOptions {
@@ -33,11 +44,14 @@ interface ActiveOrchestratorJob {
   sessionId: string;
   controller: AbortController;
   hardStop: AbortController;
+  changeChannel: OrchestratorChangeChannel;
+  effectiveWorkspaceAccess: OrchestratorWorkspaceAccess;
   input: OrchestratorEngineInput;
   latestView: OrchestratorRunView;
   timer: ReturnType<typeof setTimeout> | null;
   done: Promise<void>;
   finished: boolean;
+  policyCleared: boolean;
 }
 
 function isInFlight(status: OrchestratorRunStatus): boolean {
@@ -46,6 +60,7 @@ function isInFlight(status: OrchestratorRunStatus): boolean {
 
 export class OrchestratorJobManager {
   private readonly jobs = new Map<string, ActiveOrchestratorJob>();
+  private readonly hedgePolicyBySession = new Map<string, AdaptiveHedgeControllerState>();
   private closing = false;
   private closed = false;
 
@@ -53,6 +68,73 @@ export class OrchestratorJobManager {
 
   private now(): number {
     return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private cacheHedgePolicy(sessionId: string, state: AdaptiveHedgeControllerState): void {
+    this.hedgePolicyBySession.delete(sessionId);
+    this.hedgePolicyBySession.set(sessionId, state);
+    while (this.hedgePolicyBySession.size > MAX_CACHED_HEDGE_POLICIES) {
+      const oldestKey = this.hedgePolicyBySession.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.hedgePolicyBySession.delete(oldestKey);
+    }
+  }
+
+  private loadHedgePolicy(sessionId: string): AdaptiveHedgeControllerState {
+    const cached = this.hedgePolicyBySession.get(sessionId);
+    if (cached) {
+      this.cacheHedgePolicy(sessionId, cached);
+      return cached;
+    }
+    let hydrated: AdaptiveHedgeControllerState | null = null;
+    try {
+      hydrated = this.options.store.getOrchestratorHedgeState?.(sessionId) ?? null;
+    } catch (err) {
+      this.options.log?.(
+        `orchestrator: failed to hydrate hedge policy for session ${sessionId}; resetting to defaults (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+    const state = hydrated ?? createInitialHedgeState();
+    this.cacheHedgePolicy(sessionId, state);
+    return state;
+  }
+
+  private persistHedgePolicy(sessionId: string, state: AdaptiveHedgeControllerState): void {
+    if (this.closed) return;
+    const hasLearnedState =
+      state.episodesObserved > 0 ||
+      state.hedgesBought > 0 ||
+      state.hedgingSuspended ||
+      Object.keys(state.premiseHazard).length > 0 ||
+      Object.keys(state.groupCorrelation).length > 0;
+    if (!hasLearnedState) return;
+    try {
+      this.options.store.setOrchestratorHedgeState?.(sessionId, state);
+    } catch (err) {
+      this.options.log?.(
+        `orchestrator: failed to persist hedge policy for session ${sessionId} (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  clearSessionPolicy(sessionId: string): void {
+    this.hedgePolicyBySession.delete(sessionId);
+    for (const job of this.jobs.values()) {
+      if (job.sessionId === sessionId) {
+        job.policyCleared = true;
+      }
+    }
+    if (!this.closed) {
+      try {
+        this.options.store.deleteOrchestratorHedgeState?.(sessionId);
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  }
+
+  getHedgePolicy(sessionId: string): AdaptiveHedgeControllerState {
+    return this.loadHedgePolicy(sessionId);
   }
 
   isActive(runId: string): boolean {
@@ -125,6 +207,9 @@ export class OrchestratorJobManager {
 
     const controller = new AbortController();
     const hardStop = new AbortController();
+    const changeChannel = new OrchestratorChangeChannel();
+    const policyState = this.loadHedgePolicy(record.sessionId);
+
     const input: OrchestratorEngineInput = {
       runId: record.id,
       sessionId: record.sessionId,
@@ -136,6 +221,8 @@ export class OrchestratorJobManager {
       hasWorkspace: thread.hasWorkspace,
       createdAt: record.createdAt,
       stopWritesSynthesis: true,
+      ...(thread.initialPremises ? { initialPremises: thread.initialPremises } : {}),
+      ...(thread.taskProfile ? { taskProfile: thread.taskProfile } : {}),
     };
 
     const job: ActiveOrchestratorJob = {
@@ -143,11 +230,14 @@ export class OrchestratorJobManager {
       sessionId: record.sessionId,
       controller,
       hardStop,
+      changeChannel,
+      effectiveWorkspaceAccess: record.config.workspaceAccess,
       input,
       latestView: record.state,
       timer: null,
       done: Promise.resolve(),
       finished: false,
+      policyCleared: false,
     };
 
     const flushBroadcast = (view: OrchestratorRunView): void => {
@@ -189,14 +279,15 @@ export class OrchestratorJobManager {
             callOrchestrator: (req) => runner.callOrchestrator(req),
             runExecutor: (req) => runner.runExecutor(req),
             onUpdate: (view) => {
-              // Defer broadcasting the final terminal snapshot with synthesis until synthesisPath is attached below.
-              if (willWriteSynthesis && !isInFlight(view.status) && view.synthesis) {
+              // Defer broadcasting terminal snapshots until synthesisPath (if any) and learned
+              // hedge policy state are persisted atomically below.
+              if (!isInFlight(view.status)) {
                 return;
               }
               scheduleBroadcast(view);
             },
             onCheckpoint: async (view) => {
-              if (willWriteSynthesis && !isInFlight(view.status) && view.synthesis) {
+              if (!isInFlight(view.status)) {
                 return;
               }
               job.latestView = view;
@@ -213,6 +304,11 @@ export class OrchestratorJobManager {
             },
             now: () => this.now(),
             log: this.options.log,
+            changeSource: job.changeChannel,
+            onPermissionChange: (access) => {
+              job.effectiveWorkspaceAccess = access;
+            },
+            policyState,
           },
           controller.signal,
           hardStop.signal,
@@ -229,8 +325,11 @@ export class OrchestratorJobManager {
             this.options.log?.(`orchestrator: failed to save synthesis file: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-        job.latestView = finalView;
         if (!this.closed) {
+          if (!job.policyCleared) {
+            this.persistHedgePolicy(record.sessionId, policyState);
+          }
+          job.latestView = finalView;
           this.options.store.updateOrchestratorRun(record.id, {
             status: finalView.status,
             state: finalView,
@@ -240,6 +339,8 @@ export class OrchestratorJobManager {
             endedAt: finalView.endedAt,
           });
           flushBroadcast(finalView);
+        } else {
+          job.latestView = finalView;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -251,8 +352,11 @@ export class OrchestratorJobManager {
           failure: msg,
           endedAt,
         };
-        job.latestView = failedView;
         if (!this.closed) {
+          if (!job.policyCleared) {
+            this.persistHedgePolicy(record.sessionId, policyState);
+          }
+          job.latestView = failedView;
           this.options.store.updateOrchestratorRun(record.id, {
             status: "failed",
             state: failedView,
@@ -260,6 +364,8 @@ export class OrchestratorJobManager {
             endedAt,
           });
           flushBroadcast(failedView);
+        } else {
+          job.latestView = failedView;
         }
       } finally {
         job.finished = true;
@@ -274,6 +380,21 @@ export class OrchestratorJobManager {
     this.jobs.set(record.id, job);
     flushBroadcast(job.latestView);
     return job.latestView;
+  }
+
+  injectChange(
+    runId: string,
+    raw: Omit<OrchestratorChangeEvent, "eventId" | "timestamp"> & { eventId?: string; timestamp?: string },
+  ): { accepted: boolean; event: OrchestratorChangeEvent; view: OrchestratorRunView } | null {
+    const job = this.jobs.get(runId);
+    if (!job || job.finished) return null;
+    const event: OrchestratorChangeEvent = {
+      ...raw,
+      eventId: raw.eventId?.trim() || `chg-${randomUUID().slice(0, 12)}`,
+      timestamp: raw.timestamp?.trim() || new Date(this.now()).toISOString(),
+    };
+    const accepted = job.changeChannel.push(event);
+    return { accepted, event, view: job.latestView };
   }
 
   stop(runId: string, writeSynthesis: boolean): boolean {

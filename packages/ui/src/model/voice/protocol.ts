@@ -54,7 +54,8 @@ export type NamedControl = { kind: "press_control"; label: string } | { kind: "s
 export type ScreenAction = "mute_microphone" | "unmute_microphone" | "hands_free" | "push_to_talk" | `open_${AssistantTab}` | NamedControl;
 
 export type ClientMessage =
-  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; pause?: boolean; appControls?: boolean }
+  | { type: "hello"; v: number; mode: CallMode; lang: string | null; echoCancelled: boolean; resume: string | null; thread: string | null; project?: string | null; activeSessionId?: string | null; pause?: boolean; appControls?: boolean }
+  | { type: "context"; sessionId: string | null; project?: string | null; route?: string | null }
   | { type: "playback"; utterance: number; samples: number }
   | { type: "interrupt"; utterance: number; samples: number }
   | { type: "text"; text: string }
