@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.44.0
+
+### New
+
+- **Repair-aware autonomous orchestrator (`packages/daemon/src/orchestrator/resilience.ts`, `benchmark.ts`, `engine.ts`, `packages/server/src/orchestrator/`, `packages/ui/`).** Added ATMS disjunctive justifications (`OrchestratorTruthMaintenanceGraph`), CAVEAT correlation-domain fault propagation, Salsa early cutoff, REVISE implicit file and prose dependency auditing, Async-RBench epoch fencing and idempotency, POrchestra mid-flight and mid-synthesis abort recovery, adaptive execution regimes (`direct-single`, `peer-handoff`, `coordinated-team`), online Value-of-Information hedge control with Page-Hinkley drift circuit-breaking persisted across restarts in `AncillaStore` (`store.ts`), live event injection (`POST /api/orchestrator/runs/:runId/events` and assistant `orchestrator_inject_change`), Orchestrator Studio/RunRow recovery inspectors and live change composer, and the reproducible multi-policy evaluation suite (`scripts/orchestrator-eval.mjs`, `docs/orchestrator-resilience-evaluation.md`).
+- **Cyber-Emerald & Electric Cyan Resonance working animation (`apps/web/src/theme.css`, `packages/ui/`).** Redesigned the live working activity indicator across transcript items, run cards, and activity strips to harmonize cleanly with Ancilla's UI aesthetic.
+
+### Fixed
+
+- **Graceful local runtime shutdown recovery and stream resilience (`packages/server/src/runtime/manager.ts`, `companion/mesh.ts`, `providers/apiAgentHost.ts`).** Resolved mid-stream `"The model stopped answering: server is shutting down"` interruptions by synchronizing runtime unload/shutdown transitions, preventing eviction/TOCTOU races and premature mid-SSE truncation, and recovering interrupted local model streams cleanly (`packages/server/test/runtime-shutdown-recovery.test.ts`).
+- **Cross-thread assistant discovery, focus, and live state grounding (`packages/server/src/voice/`, `server.ts`, `packages/ui/src/components/voice/`).** Resolved assistant thread discovery, reference disambiguation, focus switching, and real-time thread inspection so active, completed, and time-budget-paused threads report accurate, evidence-grounded execution state (`packages/server/test/thread-awareness.test.ts`).
+
 ## 0.43.0
 
 ### New
