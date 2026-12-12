@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.46.0
+
+### New
+
+- **Alive Electric Orchestrator Flow (`packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `OrchestratorRunRow.tsx`, `OrchestratorStudioModal.tsx`, `apps/web/src/theme.css`).** Redesigned the composer Orchestrator bar into a living Lead Nucleus → Parallel Specialists electric neural circuit with an animated SVG branching bus (`OrchestratorNeuralBus`), center electric backbone feeding multi-column executors (`SecondaryColumnBus`), mode-colored synapse ports (`write`, `read`, `pure`, `visual`), cross-family verification resonance arcs, and opacity-gated photonic packets; added the interactive `OrchestratorLiveFlow` emergence canvas (Lead → multi-wave specialist nodes → Emergent Synthesis Core) and vertical wave-to-wave energy bridges in `OrchestratorRunRow`; and upgraded `NeuralTopologyGraph` in `OrchestratorStudioModal` with glowing filaments, bidirectional photonic packets, and pulsing lead resonance.
+- **Infinite Orbiting Perimeter Glow & Photonic Singularity Loading Orb (`apps/web/src/theme.css`, `packages/ui/src/components/ui/sourced.tsx`).** Replaced the abrupt top-only glowing bars on `.run-card[data-live="true"]::after`, `.orchestrator-card[data-live="true"]::before`, and `.composer-surface[data-running="true"]::after` with continuous infinite twin-comet conic-gradient light orbiting the entire rounded box perimeter via `@property --ancilla-orbit` and full `prefers-reduced-motion` / `forced-colors` fallbacks; upgraded `PixelLoader` to a crisp `32×32` Photonic Singularity Orb featuring an iridescent nebula halo, staggered expanding resonance ripples, tapered outer comet ring, three prime-ratio 3D-precessing orbital shells, dual counter-orbiting photonic satellites, and a faceted star-prism core.
+
+### Changed
+
+- **De-crowded Composer Prompt Well & Collapsible Earlier Runs Dock (`packages/ui/src/components/composer/Composer.tsx`, `packages/ui/src/components/crew/CrewCard.tsx`, `packages/ui/src/components/thread/ThreadView.tsx`, `apps/web/src/theme.css`).** Framed the prompt textarea inside an unmistakable recessed `.composer-prompt-well` with a luminous left chevron (`›`), higher-contrast placeholder copy, and crisp disabled launch anchor; streamlined the bottom composer toolbar in Orchestrator mode into a single breathable row by hiding redundant single-model pickers while keeping full single-model controls intact when Orchestrator mode is off; widened dock spacing in `ThreadView`; and separated ended prior runs in `CrewDockCard` behind a compact `.crew-history-toggle` disclosure bar while keeping live runs immediately visible.
+- **Harmonized Wave Progress Rail (`packages/ui/src/components/crew/PhaseRail.tsx`, `apps/web/src/theme.css`).** Rebuilt `.crew-rail`, `.crew-seg`, `.crew-strip.rail`, and `.crew-cell` to match Ancilla's visual system with sculpted glassmorphic wave capsules, emerald-teal completed filaments, flowing emerald-cyan liquid-light active wave conduits (replacing legacy blue `--accent`), animated `.crew-rail-bridge` connectors between consecutive waves, and clean bottom underline accents on open expanded tabs (removing the orphan grey diamond under collapsed cards).
+
 ## 0.45.2
 
 ### Fixed

@@ -35,10 +35,11 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.45.2**
-    - **Orchestrator Thread Activity Projection:** Projects live (from initial planning) and completed orchestrator waves, dispatches, `AttemptVM` telemetry, tokens, verdicts, files, and stop controls across `CrewPanel`, `KpiStrip`, `Timeline`, `Inspector`, `SidebarCrewRow`, and `ActivityDrawer`.
-    - **CLI `read-only` Verification & Startup Hardening:** Auto-allows workspace-confined inspection tools under `denyUnmatched` with protected-path and symlink-escape guards, retries startup when optional policy flags are rejected, and adapts Windows `wsl.exe` and `cmd.exe` spawns cleanly.
-    - **Local Vision & `llama-server` Compatibility:** Propagates `has_vision` and `parallel_slots` end-to-end, auto-upgrades vision+tool executors onto `read-only` for image tasks, isolates `logprobsUnsupportedWithTools` retries so tools+stream 400s do not poison self-certainty gating, strips Gemma 4 `<|channel>thought` / `<|tool_call>` markers, and hardens `read_image` aliases, subdir hints, and symlink roots.
+    **New in 0.46.0**
+    - **Unmistakable Prompt Well & De-Crowded Dock:** Elevates the composer input inside a distinct `.composer-prompt-well` with a luminous prompt chevron, streamlines the composer toolbar in Orchestrator mode into a single uncluttered row, widens thread dock breathing room, and tucks ended historical crew runs behind a single collapsible disclosure bar while keeping live runs front and center.
+    - **Infinite Orbiting Perimeter Light & Photonic Singularity Orb:** Replaces abrupt top-edge light bars on active run cards, orchestrator cards, and running composers with continuous CSS `@property` conic-gradient twin-comet light orbiting the entire rounded box perimeter, and upgrades `PixelLoader` to a multidimensional 32×32 photonic singularity orb with dual resonance ripples, three 3D-precessing orbital shells, counter-orbiting comets, and an incandescent star-prism core.
+    - **Harmonized Wave Progress Rail:** Rebuilds the wave progress rail (`PhaseRail` / `.crew-strip.rail`) from flat legacy blocks into sculpted glassmorphic wave capsules with emerald-teal completed filaments, flowing emerald-cyan liquid-light live conduits, animated inter-wave bridges, and clean expanded-card underline indicators without orphan collapsed diamonds.
+    - **Alive Electric Orchestrator Flow:** Upgrades `OrchestratorBar`, `OrchestratorRunRow`, and `OrchestratorStudioModal` into living Lead → Parallel Specialists → Synthesis electric neural circuits with glowing SVG filaments, opacity-gated photonic packets, cross-family verification arcs, clickable wave nodes wired to the artifact inspector, and vertical wave-to-wave energy bridges.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
