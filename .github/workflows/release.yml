@@ -35,10 +35,10 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.48.1**
-    - **Direct Native-Binary Provisioning & `npm` Hardening:** Auto-provisioned native-binary CLIs (`claude`, `opencode`) now launch directly instead of going through `/bin/sh` or Windows `cmd.exe` wrappers, host-`npm` provisioning isolates staging with explicit `--ignore-scripts=false` and direct Windows `npm-cli.js` execution, and the pure-Node fallback fixes UTF-8 PAX byte-offset parsing, Linux musl static-binary fallback (`@openai/codex`), semver range resolution, bounded `gunzip`, and concurrent waiter cancellation.
-    - **Remote Tailscale/Proxy OAuth & Smoother Google Sign-In:** Loopback-bound desktop servers accessed over Tailscale, LAN, or reverse proxies now automatically select copyable Google OAuth link + code flow (`NO_BROWSER=true`) and Codex `--device-auth`, eliminate premature `preparing` → `waiting` flicker, clear stale browser banners on automatic code-flow fallback, and fix **Check sign-in** for interactive CLIs.
-    - **Accurate Google Account Status & ACP Cold Model Discovery:** Displays the active signed-in Google email (and detects explicit sign-out) from non-secret `google_accounts.json`, rewrites expired-token Gemini errors into clear sign-in guidance, and raises ACP cold model-discovery timeout to 20s while closing temporary probe sessions cleanly.
+    **New in 0.48.2**
+    - **Zero-Friction Subscription Auto-Provisioning:** Eliminates manual CLI installs across Google AI Pro / AI Ultra (`@google/gemini-cli`), Codex, Claude Code, Copilot, Kimi, Qwen, and OpenCode with isolated SHA-512 verified pure-Node & npm-resilient installs, direct native-binary execution, musl Linux static fallback, UTF-8 PAX parsing, and semver range resolution.
+    - **Native Google AI Pro / Ultra OAuth & Remote Flows:** Signs in directly inside Ancilla via ACP (`oauth-personal`), automatically switches to copyable OAuth link + code flow (`NO_BROWSER=true`) on headless, Tailscale, LAN, or reverse-proxied desktop connections, removes modal flicker on `preparing` → `waiting`, and updates retry URLs and **Check sign-in** cleanly.
+    - **Account Status, ACP Probe Hygiene & CI Env Isolation:** Displays active Google emails and detects sign-out from non-secret `google_accounts.json`, closes temporary ACP model-discovery sessions cleanly with 20s cold-start headroom, and isolates CI/headless browser env variables in provider login tests across Linux and Windows.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

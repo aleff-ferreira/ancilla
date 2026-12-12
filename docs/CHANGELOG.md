@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.2
+
+### Fixed
+
+- **CI and headless browser environment isolation in provider login tests (`packages/server/test/providerLogin.test.ts`).** Saved and cleared `CI`, `DEBIAN_FRONTEND`, `BROWSER`, and `SSH_CONNECTION` alongside `DISPLAY` during simulated desktop browser fallback and remote-client OAuth tests via `withSimulatedDesktopDisplay` so Linux and Windows GitHub Actions runners (`CI=true`) deterministically exercise both the local browser launch attempt and automatic `NO_BROWSER=true` code-flow fallback.
+
 ## 0.48.1
 
 ### Fixed

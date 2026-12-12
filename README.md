@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.48.1:** Hardens zero-friction subscription auto-provisioning and Google AI Pro/AI Ultra sign-in — auto-provisioned native-binary CLIs (`claude`, `opencode`) now execute directly with zero shell or `cmd.exe` wrappers and resist `ignore-scripts=true` npm configs, pure-Node extraction fixes UTF-8 PAX headers, musl Linux fallback, and semver ranges, Tailscale/remote browser sessions on desktop hosts automatically use copyable OAuth link + code / device-auth flows, Gemini displays the signed-in Google email and clears on logout, and ACP cold model probing cleanly closes temporary sessions. [Release notes](docs/CHANGELOG.md#0481).
+> **New in 0.48.2:** Eliminates manual CLI installation prerequisites across all official subscription providers (`Gemini CLI` for Google AI Pro/AI Ultra, Codex, Claude Code, Copilot, Kimi, Qwen, and OpenCode) with automatic SHA-512 verified pure-Node provisioning, native in-app Google OAuth sign-in, direct native-binary execution without shell wrappers, remote Tailscale/proxy code-flow detection, active Google email/logout display, and CI/headless browser test isolation. [Release notes](docs/CHANGELOG.md#0482).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
