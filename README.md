@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.47.0:** Introduces the Synaptic Silicon Neural Orb inspired by firing synapses and CMOS transistors, rebuilds the Orchestrator composer bar and live emergence graph into a seamless bilateral synaptic-transistor topology with micro-transistor switching gates and zero broken conduit seams, renames the Crew panel to **Run Monitor** with a unified emerald-cyan optical progress conduit, symmetrical KPI telemetry, non-truncating wave gutter labels, pixel-aligned roster columns, and cleaner visual breathing room across dark and light themes. [Release notes](docs/CHANGELOG.md#0470).
+> **New in 0.48.0:** Eliminates manual CLI installation friction across all official AI subscriptions — clicking **Connect** on Google AI Pro/AI Ultra (Gemini CLI), Codex, Claude Code, GitHub Copilot, Kimi, Qwen, or OpenCode automatically provisions the vendor's unmodified runtime via a SHA-512-verified pure-Node installer (no `npm` or global Node PATH needed) and transitions straight into in-app OAuth sign-in, with native Google ACP OAuth (`oauth-personal`), automatic browser + link-and-code fallback, and instant post-login model catalog refresh. [Release notes](docs/CHANGELOG.md#0480).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

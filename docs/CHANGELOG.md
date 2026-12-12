@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.48.0
+
+### New
+
+- **Zero-friction automatic subscription runtime provisioning (`packages/server/src/providers/cliInstaller.ts`, `packages/daemon/src/providers/runtime.ts`, `types.ts`, `packages/server/src/server.ts`).** Eliminated manual CLI installation prerequisites across all official npm-distributed subscription providers (`@google/gemini-cli`, `@openai/codex`, `@anthropic-ai/claude-code`, `@github/copilot`, `@moonshot-ai/kimi-code`, `@qwen-code/qwen-code`, and `opencode-ai`). Clicking **Connect** in **Settings → Providers** (or starting a provider host on demand) now downloads and verifies the official package against its npm registry SHA-512 SRI integrity digest into Ancilla's isolated `<dataDir>/provider-clis/<providerId>` directory using a pure-Node USTAR/PAX/GNU tar extractor with path-traversal and size-limit guards—requiring zero system `npm` or global `node` installation—deduplicates concurrent setup calls, cancels cleanly via `DELETE /api/providers/:id/login`, and runs managed JS runtimes directly through Ancilla's active bundled Node binary across Windows and Linux AppImage launches.
+- **Native in-app Google AI Pro / AI Ultra OAuth sign-in (`packages/server/src/server.ts`, `packages/server/src/providers/loginParser.ts`, `profiles.ts`, `packages/daemon/src/providers/acpDriver.ts`).** Replaced Gemini CLI's terminal-only instruction with full ACP JSON-RPC authentication (`initialize` → `authenticate({ methodId: "oauth-personal" })`): opens Google sign-in directly in your browser on local desktops with an inline **Use link & code instead** switch, automatically falls back to Google's copyable OAuth URL + authorization code input (`NO_BROWSER=true`) on headless, remote, WSL, or browser-launch-failure environments, updates the modal link to Google's fresh retry URL whenever an authorization code is mistyped, ignores benign startup stderr notices, detects Google sign-in status from `settings.json` without ever touching OAuth credential files, and immediately refreshes live subscription models upon confirmation.
+
+### Changed
+
+- **Friction-free Connected Subscriptions UI & sign-in modal (`packages/ui/src/components/settings/ProvidersSettings.tsx`, `packages/ui/src/model/controller.ts`, `models.ts`, `store.ts`, `types.ts`, `client.ts`, `apps/web/src/webClient.ts`).** Replaced "Not installed" pills and external `Install CLI ↗` GitHub links for auto-provisionable providers with calm **Ready to connect** badges and one-click **Connect** / **Add profile** buttons, added a live `preparing` → `waiting` → `done` modal progression with a one-click **Use for new threads** button after login confirmation, hid raw terminal commands during smooth OAuth flows, and enabled one-click **Sign in to Gemini CLI** directly inside model pickers.
+
+### Fixed
+
+- **Preserved stripped ambient API keys during CLI login spawns (`packages/server/src/server.ts`).** Stopped `defaultLoginSpawn` from merging raw `process.env` back over the scrubbed environment built by `ProfileIsolator.buildCliEnv`, ensuring ambient pay-as-you-go API keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and `NO_BROWSER` overrides are respected accurately during sign-in.
+
 ## 0.47.0
 
 ### New
