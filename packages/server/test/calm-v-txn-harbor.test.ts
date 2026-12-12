@@ -16,7 +16,12 @@ import {
 import { readProjectFile, resolveInRoot, writeProjectFile } from "../src/files.js";
 import { captureWorkspacePremises, createWorkspacePremiseProber } from "../src/orchestrator/envSensor.js";
 import { decideExecutorApproval } from "../src/orchestrator/runner.js";
-import { GIT_TXN_FLAGS, NodeWorkspaceTxnManager, parseTestCountsFromOutput } from "../src/orchestrator/workspaceTxn.js";
+import {
+  GIT_TXN_FLAGS,
+  NodeWorkspaceTxnManager,
+  detectNodeTestPrematureExit,
+  parseTestCountsFromOutput,
+} from "../src/orchestrator/workspaceTxn.js";
 
 const tempDirs: string[] = [];
 after(() => {
@@ -527,6 +532,15 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
         command: [process.execPath, "--test", "test/math.test.mjs"],
       });
       assert.equal(outExit.status, "tampered", `process.exit(0) in prod code must be flagged tampered: ${outExit.outputExcerpt}`);
+      assert.equal(
+        await detectNodeTestPrematureExit(
+          "TAP version 13\r\n# Subtest: test\\\\math.test.mjs\r\nok 1 - test\\\\math.test.mjs\r\n1..1\r\n# tests 1\r\n# suites 0\r\n# pass 1\r\n",
+          run.vaultDir,
+          run.baselineTestManifest,
+        ),
+        true,
+        "Windows TAP double-escaped backslash paths must also trigger premature-exit detection",
+      );
       await txn.releaseWorktree(wtExit);
 
       // 2. Renamed baseline test file caught in touchedBaselineTests & stripped from nonTestPatchBytes

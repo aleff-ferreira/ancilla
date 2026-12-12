@@ -522,7 +522,7 @@ function isStructuredTestRunnerCommand(cmd: readonly string[], baselineTestScrip
  * before executing its declared `test(...)` / `it(...)` / `describe(...)` cases, causing Node's TAP
  * harness to emit only file-level `ok N - <testfile>` entries with zero nested subtests.
  */
-async function detectNodeTestPrematureExit(
+export async function detectNodeTestPrematureExit(
   output: string,
   vaultDir: string | null,
   baselineTestManifest: Readonly<Record<string, string>>,
@@ -539,7 +539,7 @@ async function detectNodeTestPrematureExit(
   let matchedPrematureFiles = 0;
 
   for (const m of okLines) {
-    const label = m[1]!.trim().replace(/\\/g, "/");
+    const label = m[1]!.trim().replace(/[\\/]+/g, "/");
     if (!/\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/i.test(label)) {
       // At least one non-filename subtest executed cleanly!
       return false;
