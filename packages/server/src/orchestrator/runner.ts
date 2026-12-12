@@ -1,5 +1,7 @@
 import {
   ORCHESTRATOR_WAVE_JSON_SCHEMA,
+  classifyProviderIsolationProfile,
+  probeBwrapAvailability,
   type CompiledExecutorSpec,
   type CompiledOrchestratorSpec,
   type ExecutorMode,
@@ -11,7 +13,10 @@ import {
   type OrchestratorWorkspaceAccess,
   type ProviderAccountRecord,
   type ProviderId,
+  type ProviderIsolationTier,
   type ReasoningEffort,
+  type SessionExecutionPolicy,
+  type TaintTag,
   type TokenUsage,
 } from "@ancilla/daemon";
 import { isLocalOrPrivateNetworkUrl } from "../companion/fleet.js";
@@ -54,7 +59,34 @@ const WRITE_TOOL_NAMES = new Set([
   "edit",
 ]);
 
-const DANGEROUS_SHELL_RE = /\b(?:rm\s+-rf\s+\/(?:\s|$)|mkfs\.|dd\s+if=|shutdown\b|reboot\b|poweroff\b|:\(\)\{\s*:\|:&\s*\};:)/i;
+const PS_CRADLE_PARTS: readonly (readonly string[])[] = [
+  ["-", "Encoded", "Command"],
+  ["\\bInvoke-", "Expression"],
+  ["\\bDownload", "String"],
+  ["\\bNet\\.", "WebClient"],
+  ["\\bExecution", "Policy\\s+Bypass"],
+  ["\\birm\\b[^|\\n]*\\|\\s*", "iex"],
+];
+
+const PS_CRADLE_RE = new RegExp(`(?:${PS_CRADLE_PARTS.map((p) => p.join("")).join("|")})\\b`, "i");
+
+const BLOCKED_ORCHESTRATOR_SHELL_PATTERNS: readonly RegExp[] = [
+  /\b(?:mkfs\.|dd\s+if=|shutdown\b|reboot\b|poweroff\b|:\(\)\{\s*:\|:&\s*\};:)/i,
+  /\brm\s+-[a-z]*r[a-z]*f?\s+(?:\/(?:\s|$)|~|\.(?:\s|$|\/)|\*)/i,
+  /\bRemove-Item\b[^\n]*-Recurse\b[^\n]*(?:C:\\|\\|\/)/i,
+  /\bgit\s+(?:push|reset\s+--hard|clean\s+-[a-z]*f|remote\s+(?:add|set-url))\b/i,
+  /\.git[/\\]hooks\b/i,
+  /(?:curl|wget|iwr|Invoke-WebRequest)\b[^|\n]*\|\s*(?:sh|bash|zsh|pwsh|powershell|python|node)\b/i,
+  /\b(?:curl|wget)\b[^&\n]*(?:\s-d\b|--data\b|--upload-file\b|\s-T\b|\s-F\b)/i,
+  /(?:^|[;&|]\s*)(?:env|printenv)\s*(?:\||>)/i,
+  /~?[/\\]\.(?:ssh|aws|gnupg)\b|ancilla-server[/\\]auth\.token|ANCILLA_ASSISTANT_MCP_TOKEN/i,
+  /\b(?:npm|pnpm|yarn)\s+(?:install|i|add)\b|\bpip(?:3)?\s+install\b/i,
+  PS_CRADLE_RE,
+];
+
+function isBlockedOrchestratorShell(command: string): boolean {
+  return BLOCKED_ORCHESTRATOR_SHELL_PATTERNS.some((pattern) => pattern.test(command));
+}
 
 function normalizeToolName(raw: string | null | undefined): string {
   if (!raw) return "";
@@ -88,6 +120,14 @@ export function decideExecutorApproval(params: {
     workerApprovalAllowed(info.kind, info.toolName, subject) ||
     (info.kind === "file" && access === "read");
 
+  if (!isReadOnlyAction && notification["forcePrompt"] === true) {
+    return {
+      allow: false,
+      feedback:
+        "Blocked by CaMeL taint guard (forcePrompt): a tainted or flagged session cannot auto-approve mutating file or shell actions.",
+    };
+  }
+
   if (mode === "read-only" || workspaceAccess === "read-only") {
     if (isReadOnlyAction) {
       return { allow: true, feedback: "" };
@@ -106,10 +146,10 @@ export function decideExecutorApproval(params: {
   const rawCommand =
     (typeof subject?.["command"] === "string" ? subject["command"] : null) ??
     (typeof notification["rawArgs"] === "string" ? notification["rawArgs"] : "");
-  if (workspaceAccess !== "full" && rawCommand && DANGEROUS_SHELL_RE.test(rawCommand)) {
+  if (workspaceAccess !== "full" && rawCommand && isBlockedOrchestratorShell(rawCommand)) {
     return {
       allow: false,
-      feedback: "Blocked potentially destructive system command under workspace-write policy.",
+      feedback: "Blocked potentially destructive, secret-exfiltrating, or network-installer shell command under workspace-write policy.",
     };
   }
 
@@ -148,9 +188,14 @@ export interface OrchestratorRunnerHost {
     modelId: string;
     title: string;
     control: boolean;
+    mode?: ExecutorMode;
+    worktreePath?: string | null;
+    sessionPolicy?: SessionExecutionPolicy;
     giveUp?: AbortSignal;
   }): Promise<TurnSession>;
   cleanupSession?(sessionId: string, control: boolean): void;
+  cleanupSessionAsync?(sessionId: string, control: boolean): Promise<void>;
+  getSessionCertainty?(sessionId: string): OrchestratorCertaintyMetrics | null;
   subscribe(sessionId: string, handler: SessionNotificationHandler): () => void;
   getDirectOpenAiEndpoint(providerId: ProviderId, accountId: string | null): DirectOpenAiAccountConfig | null;
   resolveAccount?(accountId: string | null): ProviderAccountRecord | null;
@@ -547,7 +592,34 @@ function planReasoningEffortFor(spec: CompiledOrchestratorSpec): ReasoningEffort
  * every configured Ancilla provider and visual media endpoint.
  */
 export class MultiProviderOrchestratorRunner {
+  private readonly warmSessions = new Map<
+    string,
+    { session: TurnSession; completedTurnIds: Set<string>; control: boolean }
+  >();
+
   constructor(private readonly host: OrchestratorRunnerHost) {}
+
+  private async cleanupSessionNow(sessionId: string, control: boolean): Promise<void> {
+    if (this.host.cleanupSessionAsync) {
+      await this.host.cleanupSessionAsync(sessionId, control).catch(() => undefined);
+    } else {
+      this.host.cleanupSession?.(sessionId, control);
+    }
+  }
+
+  async releaseWarmSession(warmLeaseKey: string): Promise<void> {
+    const entry = this.warmSessions.get(warmLeaseKey);
+    if (!entry) return;
+    this.warmSessions.delete(warmLeaseKey);
+    await this.cleanupSessionNow(entry.session.sessionId, entry.control);
+  }
+
+  async releaseAllWarmSessions(): Promise<void> {
+    const keys = [...this.warmSessions.keys()];
+    for (const key of keys) {
+      await this.releaseWarmSession(key);
+    }
+  }
 
   private doFetch(): typeof fetch {
     return this.host.fetchImpl ?? fetch;
@@ -580,6 +652,7 @@ export class MultiProviderOrchestratorRunner {
       useTemplateKwargs: boolean;
       useLogprobs: boolean;
       useReasoningEffort: boolean;
+      useCachePrompt: boolean;
       timeoutMs: number;
     }): Promise<Response> => {
       const body: Record<string, unknown> = {
@@ -603,6 +676,9 @@ export class MultiProviderOrchestratorRunner {
         ...(opts.useLogprobs && params.endpoint.local
           ? { logprobs: true, top_logprobs: 4 }
           : {}),
+        ...(opts.useCachePrompt && params.endpoint.local
+          ? { cache_prompt: true }
+          : {}),
       };
       return this.doFetch()(url, {
         method: "POST",
@@ -619,26 +695,29 @@ export class MultiProviderOrchestratorRunner {
       useTemplateKwargs: boolean;
       useLogprobs: boolean;
       useReasoningEffort: boolean;
+      useCachePrompt: boolean;
       timeoutMs: number;
     }): Promise<Response> => {
       let resp = await postCompletion(opts);
       if (
         (resp.status === 400 || resp.status === 422) &&
-        (opts.useSchema || opts.useTemplateKwargs || opts.useLogprobs || opts.useReasoningEffort)
+        (opts.useSchema || opts.useTemplateKwargs || opts.useLogprobs || opts.useReasoningEffort || opts.useCachePrompt)
       ) {
-        // Drain body before retrying without provider-specific structured/thinking/logprobs extensions.
+        // Drain body before retrying without provider-specific structured/thinking/logprobs/cache extensions.
         const errBody = await resp.text().catch(() => "");
         if (
           opts.useLogprobs &&
           !/logprob/i.test(errBody) &&
-          (opts.useTemplateKwargs || opts.useReasoningEffort) &&
-          /chat_template_kwargs|enable_thinking|reasoning_effort/i.test(errBody)
+          ((opts.useTemplateKwargs || opts.useReasoningEffort) &&
+            /chat_template_kwargs|enable_thinking|reasoning_effort/i.test(errBody) ||
+            (opts.useCachePrompt && /cache_prompt/i.test(errBody)))
         ) {
           resp = await postCompletion({
             ...opts,
             useSchema: false,
             useTemplateKwargs: false,
             useReasoningEffort: false,
+            useCachePrompt: /cache_prompt/i.test(errBody) ? false : opts.useCachePrompt,
           });
           if (resp.status === 400 || resp.status === 422) {
             await resp.text().catch(() => "");
@@ -648,6 +727,7 @@ export class MultiProviderOrchestratorRunner {
               useTemplateKwargs: false,
               useLogprobs: false,
               useReasoningEffort: false,
+              useCachePrompt: false,
             });
           }
         } else {
@@ -657,6 +737,7 @@ export class MultiProviderOrchestratorRunner {
             useTemplateKwargs: false,
             useLogprobs: false,
             useReasoningEffort: false,
+            useCachePrompt: false,
           });
         }
       }
@@ -667,6 +748,7 @@ export class MultiProviderOrchestratorRunner {
     const wantTemplateKwargs = Boolean(params.suppressThinking && params.endpoint.local);
     const wantLogprobs = Boolean(params.requestLogprobs && params.endpoint.local);
     const wantReasoningEffort = Boolean(params.reasoningEffort && params.reasoningEffort !== "none");
+    const wantCachePrompt = params.endpoint.local === true;
 
     const resp = await sendWithFallback({
       maxTokens: params.maxTokens,
@@ -674,6 +756,7 @@ export class MultiProviderOrchestratorRunner {
       useTemplateKwargs: wantTemplateKwargs,
       useLogprobs: wantLogprobs,
       useReasoningEffort: wantReasoningEffort,
+      useCachePrompt: wantCachePrompt,
       timeoutMs: params.timeoutMs,
     });
 
@@ -745,6 +828,7 @@ export class MultiProviderOrchestratorRunner {
         useTemplateKwargs: params.endpoint.local,
         useLogprobs: wantLogprobs,
         useReasoningEffort: false,
+        useCachePrompt: wantCachePrompt,
         timeoutMs: Math.min(params.timeoutMs, 120_000),
       });
       if (retryResp.ok) {
@@ -790,6 +874,13 @@ export class MultiProviderOrchestratorRunner {
     mode: ExecutorMode;
     workspaceAccess: OrchestratorWorkspaceAccess;
     getWorkspaceAccess?: () => OrchestratorWorkspaceAccess;
+    worktreePath?: string | null;
+    worktreeTmpDir?: string | null;
+    allowedReadOnlyLinkRoots?: readonly string[];
+    preserveSymlinks?: boolean;
+    warmLeaseKey?: string | null;
+    jsonSchema?: Record<string, unknown> | null;
+    disableWeb?: boolean;
     prompt: string;
     reasoningEffort?: CompiledOrchestratorSpec["reasoningEffort"];
     timeoutMs: number;
@@ -806,63 +897,117 @@ export class MultiProviderOrchestratorRunner {
     error: string | null;
     partialText?: string;
     toolTrace?: string[];
+    certainty?: OrchestratorCertaintyMetrics | null;
+    taintTags?: TaintTag[];
+    isolationTier?: ProviderIsolationTier;
+    warmSessionEligible?: boolean;
   }> {
-    const startupAllowance = this.host.startupMs ?? DEFAULT_STARTUP_MS;
-    const opened = await raceStartup(
-      (giveUp) =>
-        this.host.startSession({
-          providerId: params.providerId,
-          accountId: params.accountId,
-          modelId: params.modelId,
-          title: params.title,
-          control: params.control,
-          giveUp,
-        }),
-      {
-        signal: params.signal,
-        ...(this.host.clock ? { clock: this.host.clock } : {}),
-        timeoutMs: startupAllowance,
-        onLate: (late) => this.host.log?.(`orchestrator: late session ${late.sessionId} ignored after timeout.`),
-      },
-    );
+    const isolationTier = classifyProviderIsolationProfile(params.providerId, {
+      bwrapAvailable: probeBwrapAvailability(),
+    }).tier;
+    const warmKey = params.warmLeaseKey ?? null;
+    const existingWarm = warmKey ? this.warmSessions.get(warmKey) ?? null : null;
+    let session: TurnSession;
+    let ignoreTurnIds: ReadonlySet<string> | undefined;
 
-    if (opened.kind === "aborted") {
-      return { status: "cancelled", text: "", usage: null, toolCalls: 0, filesModified: [], filesRead: [], error: "Cancelled while starting session." };
-    }
-    if (opened.kind === "timed_out") {
-      return {
-        status: "timed_out",
-        text: "",
-        usage: null,
-        toolCalls: 0,
-        filesModified: [],
-        filesRead: [],
-        error: `Timed out starting session for ${params.modelId} after ${describeMs(startupAllowance)}.`,
+    if (existingWarm) {
+      session = existingWarm.session;
+      ignoreTurnIds = existingWarm.completedTurnIds;
+    } else {
+      const startupAllowance = this.host.startupMs ?? DEFAULT_STARTUP_MS;
+      const sessionMode = params.mode === "visual" ? "read-only" : params.mode;
+      const sessionPolicy: SessionExecutionPolicy = {
+        mode: sessionMode,
+        disableWeb: params.disableWeb ?? sessionMode === "workspace-write",
+        ephemeral: true,
+        suppressSelfVerification: true,
+        ...(params.jsonSchema ? { jsonSchema: params.jsonSchema } : {}),
+        ...(params.allowedReadOnlyLinkRoots && params.allowedReadOnlyLinkRoots.length > 0
+          ? { allowedReadOnlyLinkRoots: params.allowedReadOnlyLinkRoots }
+          : {}),
+        ...(params.preserveSymlinks ? { preserveSymlinks: true } : {}),
+        ...(params.worktreeTmpDir ? { worktreeTmpDir: params.worktreeTmpDir } : {}),
+        ...(params.worktreePath ? { disableNetwork: true } : {}),
       };
-    }
-    if (opened.kind === "failed") {
-      return {
-        status: "failed",
-        text: "",
-        usage: null,
-        toolCalls: 0,
-        filesModified: [],
-        filesRead: [],
-        error: opened.error instanceof Error ? opened.error.message : String(opened.error),
-      };
+      const opened = await raceStartup(
+        (giveUp) =>
+          this.host.startSession({
+            providerId: params.providerId,
+            accountId: params.accountId,
+            modelId: params.modelId,
+            title: params.title,
+            control: params.control,
+            mode: params.mode,
+            ...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+            sessionPolicy,
+            giveUp,
+          }),
+        {
+          signal: params.signal,
+          ...(this.host.clock ? { clock: this.host.clock } : {}),
+          timeoutMs: startupAllowance,
+          onLate: (late) => {
+            this.host.log?.(`orchestrator: late session ${late.sessionId} cleaned up after timeout.`);
+            void this.cleanupSessionNow(late.sessionId, params.control);
+          },
+        },
+      );
+
+      if (opened.kind === "aborted") {
+        return {
+          status: "cancelled",
+          text: "",
+          usage: null,
+          toolCalls: 0,
+          filesModified: [],
+          filesRead: [],
+          error: "Cancelled while starting session.",
+          isolationTier,
+          warmSessionEligible: false,
+        };
+      }
+      if (opened.kind === "timed_out") {
+        return {
+          status: "timed_out",
+          text: "",
+          usage: null,
+          toolCalls: 0,
+          filesModified: [],
+          filesRead: [],
+          error: `Timed out starting session for ${params.modelId} after ${describeMs(startupAllowance)}.`,
+          isolationTier,
+          warmSessionEligible: false,
+        };
+      }
+      if (opened.kind === "failed") {
+        return {
+          status: "failed",
+          text: "",
+          usage: null,
+          toolCalls: 0,
+          filesModified: [],
+          filesRead: [],
+          error: opened.error instanceof Error ? opened.error.message : String(opened.error),
+          isolationTier,
+          warmSessionEligible: false,
+        };
+      }
+      session = opened.value;
     }
 
-    const session = opened.value;
     const seenToolIds = new Set<string>();
     const editedFiles = new Set<string>();
     const pendingEditedByItemId = new Map<string, string[]>();
     const readFiles = new Set<string>();
+    const taintTags = new Set<TaintTag>();
     const toolTraceById = new Map<string, string>();
     const agentMessages: string[] = [];
     let streamedFull = "";
     let streamedPreview = "";
 
     let outcome: Awaited<ReturnType<typeof runTurn>>;
+    let sessionCertainty: OrchestratorCertaintyMetrics | null = null;
+    let keepWarm = false;
     try {
       outcome = await runTurn(session, params.prompt, {
         timeoutMs: params.timeoutMs,
@@ -872,6 +1017,7 @@ export class MultiProviderOrchestratorRunner {
         label: params.label,
         kind: params.control ? "control" : "worker",
         ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+        ...(ignoreTurnIds && ignoreTurnIds.size > 0 ? { ignoreTurnIds } : {}),
         log: this.host.log,
         onNotification: (method, notif, control) => {
           if (method === "approval/requested") {
@@ -920,6 +1066,10 @@ export class MultiProviderOrchestratorRunner {
             if (item["kind"] === "toolCall") {
               const itemId = typeof item["itemId"] === "string" ? item["itemId"] : `${seenToolIds.size + 1}`;
               seenToolIds.add(itemId);
+              const toolNameLower = typeof item["tool"] === "string" ? item["tool"].toLowerCase() : "";
+              if (toolNameLower === "web_fetch" || toolNameLower === "web_search" || toolNameLower === "webfetch" || toolNameLower === "websearch") {
+                taintTags.add("external:web");
+              }
               const extractedEdits = extractEditedPathsFromItem(item);
               if (method === "item/completed") {
                 const status = typeof item["status"] === "string" ? item["status"].toLowerCase() : "completed";
@@ -993,8 +1143,24 @@ export class MultiProviderOrchestratorRunner {
           }
         },
       });
+      sessionCertainty = this.host.getSessionCertainty?.(session.sessionId) ?? null;
+
+      const completedId = outcome.completedTurnId ?? outcome.turnId;
+      if (warmKey && outcome.status === "completed" && !params.signal.aborted) {
+        const entry = existingWarm ?? {
+          session,
+          completedTurnIds: new Set<string>(),
+          control: params.control,
+        };
+        if (completedId) entry.completedTurnIds.add(completedId);
+        this.warmSessions.set(warmKey, entry);
+        keepWarm = true;
+      }
     } finally {
-      this.host.cleanupSession?.(session.sessionId, params.control);
+      if (!keepWarm) {
+        if (warmKey) this.warmSessions.delete(warmKey);
+        await this.cleanupSessionNow(session.sessionId, params.control);
+      }
     }
 
     // For control planning calls, if the final message has no JSON object but an earlier agentMessage did,
@@ -1017,6 +1183,10 @@ export class MultiProviderOrchestratorRunner {
       error: outcome.error,
       ...(partialText ? { partialText } : {}),
       ...(toolTrace.length > 0 ? { toolTrace } : {}),
+      ...(sessionCertainty ? { certainty: sessionCertainty } : {}),
+      ...(taintTags.size > 0 ? { taintTags: [...taintTags] } : {}),
+      isolationTier,
+      warmSessionEligible: keepWarm || outcome.status === "completed",
     };
   }
 
@@ -1056,6 +1226,11 @@ export class MultiProviderOrchestratorRunner {
       control: true,
       mode: "pure-inference",
       workspaceAccess: "read-only",
+      jsonSchema:
+        req.kind === "plan" && req.expectJsonSchema
+          ? (ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>)
+          : null,
+      disableWeb: true,
       prompt: req.prompt,
       reasoningEffort: req.kind === "plan" ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,
       timeoutMs: req.timeoutMs,
@@ -1355,7 +1530,7 @@ export class MultiProviderOrchestratorRunner {
             modelId: req.executor.modelId,
             prompt: req.prompt,
             maxTokens,
-            jsonSchema: null,
+            jsonSchema: req.expectJsonSchema ?? null,
             suppressThinking,
             reasoningEffort: effectiveReasoningEffort,
             requestLogprobs: direct.local === true,
@@ -1404,6 +1579,13 @@ export class MultiProviderOrchestratorRunner {
       mode: req.mode,
       workspaceAccess: req.workspaceAccess,
       ...(req.getWorkspaceAccess ? { getWorkspaceAccess: req.getWorkspaceAccess } : {}),
+      ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
+      ...(req.worktreeTmpDir ? { worktreeTmpDir: req.worktreeTmpDir } : {}),
+      ...(req.allowedReadOnlyLinkRoots ? { allowedReadOnlyLinkRoots: req.allowedReadOnlyLinkRoots } : {}),
+      ...(req.preserveSymlinks ? { preserveSymlinks: true } : {}),
+      ...(req.warmLeaseKey ? { warmLeaseKey: req.warmLeaseKey } : {}),
+      ...(req.expectJsonSchema ? { jsonSchema: req.expectJsonSchema } : {}),
+      ...(req.disableWeb !== undefined ? { disableWeb: req.disableWeb } : {}),
       prompt: req.prompt,
       reasoningEffort: req.executor.reasoningEffort,
       timeoutMs: req.timeoutMs,
@@ -1422,6 +1604,10 @@ export class MultiProviderOrchestratorRunner {
       error: res.error,
       ...(res.partialText ? { partialText: res.partialText } : {}),
       ...(res.toolTrace && res.toolTrace.length > 0 ? { toolTrace: res.toolTrace } : {}),
+      ...(res.certainty ? { certainty: res.certainty } : {}),
+      ...(res.taintTags && res.taintTags.length > 0 ? { taintTags: res.taintTags } : {}),
+      ...(res.isolationTier ? { isolationTier: res.isolationTier } : {}),
+      ...(res.warmSessionEligible !== undefined ? { warmSessionEligible: res.warmSessionEligible } : {}),
     };
   }
 }

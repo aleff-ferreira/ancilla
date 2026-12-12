@@ -3,6 +3,7 @@ import {
   UnsupportedCapabilityError,
   type ProviderCapabilities,
   type ProviderId,
+  type SessionExecutionPolicy,
 } from "./providers/types.js";
 
 /** User approval policy for tool invocations and commands. */
@@ -122,6 +123,7 @@ export interface StartSessionOptions {
   workspaceRoot?: string;
   approvalMode?: ApprovalMode;
   modelId?: string;
+  sessionPolicy?: SessionExecutionPolicy;
 }
 
 export interface StartedSession {
@@ -299,6 +301,9 @@ export class SessionManager {
     }
     if (typeof options.modelId !== "undefined") {
       startPayload["modelId"] = options.modelId;
+    }
+    if (options.sessionPolicy !== undefined) {
+      startPayload["sessionPolicy"] = options.sessionPolicy;
     }
 
     const startReply = await this.connection.command("session/start", startPayload);

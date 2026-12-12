@@ -734,6 +734,23 @@ DROP INDEX tasks_voice_request_key;
 ALTER TABLE tasks DROP COLUMN voice_request_key;
 `,
   },
+  {
+    version: 12,
+    name: "orchestrator verified skill provenance",
+    up: `
+ALTER TABLE procedural_skills ADD COLUMN source_run_id TEXT;
+ALTER TABLE procedural_skills ADD COLUMN harbor_digest TEXT;
+ALTER TABLE procedural_skills ADD COLUMN isolation_tier TEXT;
+CREATE INDEX procedural_skills_harbor ON procedural_skills (scope_kind, scope_key, harbor_digest)
+  WHERE harbor_digest IS NOT NULL;
+`,
+    down: `
+DROP INDEX IF EXISTS procedural_skills_harbor;
+ALTER TABLE procedural_skills DROP COLUMN isolation_tier;
+ALTER TABLE procedural_skills DROP COLUMN harbor_digest;
+ALTER TABLE procedural_skills DROP COLUMN source_run_id;
+`,
+  },
 ];
 
 /** The full text index. Kept apart from the migrations because it is built by hand, and rebuilt when it cannot be trusted. */

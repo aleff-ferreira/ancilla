@@ -21,6 +21,7 @@ import {
   type AgentHost,
   type AgentHostStartResult,
   type ProviderCapabilities,
+  type SessionExecutionPolicy,
   type SessionJournal,
 } from "./types.js";
 
@@ -179,14 +180,18 @@ export class CodexAppServerHost implements AgentHost {
     workspaceRoot: string;
     approvalMode: ApprovalMode;
     modelId: string | null;
+    sessionPolicy?: SessionExecutionPolicy;
   }): Promise<{ externalSessionId?: string | null; modelId?: string | null }> {
-    const res = asRecord(
-      await this.peer.request("thread/start", {
-        cwd: opts.workspaceRoot,
-        approvalPolicy: mapCodexApprovalPolicy(opts.approvalMode),
-        ...(opts.modelId ? { model: opts.modelId } : {}),
-      }),
-    );
+    const startParams: Record<string, unknown> = {
+      cwd: opts.workspaceRoot,
+      approvalPolicy: mapCodexApprovalPolicy(opts.approvalMode),
+      ...(opts.modelId ? { model: opts.modelId } : {}),
+    };
+    if (opts.sessionPolicy) {
+      startParams["ephemeral"] = opts.sessionPolicy.ephemeral ?? true;
+      startParams["sandbox"] = opts.sessionPolicy.mode === "workspace-write" ? "workspace-write" : "read-only";
+    }
+    const res = asRecord(await this.peer.request("thread/start", startParams));
     const thread = asRecord(res?.["thread"]);
     const threadId = str(thread?.["id"]) ?? str(res?.["threadId"]);
     const model = str(res?.["model"]) ?? opts.modelId;
@@ -217,6 +222,7 @@ export class CodexAppServerHost implements AgentHost {
       workspaceRoot: session.workspaceRoot,
       approvalMode: session.approvalMode,
       modelId: session.modelId,
+      ...(session.sessionPolicy ? { sessionPolicy: session.sessionPolicy } : {}),
     });
   }
 
@@ -354,6 +360,7 @@ export class CodexAppServerHost implements AgentHost {
         workspaceRoot: session.workspaceRoot,
         approvalMode: session.approvalMode,
         modelId: session.modelId,
+        ...(session.sessionPolicy ? { sessionPolicy: session.sessionPolicy } : {}),
       });
       session.externalSessionId = created.externalSessionId ?? null;
     }
@@ -396,16 +403,52 @@ export class CodexAppServerHost implements AgentHost {
     this.activeTurns.set(threadId, active);
 
     try {
-      const reply = asRecord(
-        await this.peer.request("turn/start", {
-          threadId,
-          input,
-          cwd: session.workspaceRoot,
-          approvalPolicy: mapCodexApprovalPolicy(session.approvalMode),
-          ...(session.modelId ? { model: session.modelId } : {}),
-          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        }),
-      );
+      const policy = session.sessionPolicy;
+      const sandboxPolicy = policy
+        ? policy.mode === "workspace-write"
+          ? {
+              type: "workspaceWrite",
+              writableRoots: [session.workspaceRoot],
+              networkAccess: false,
+              excludeTmpdirEnvVar: false,
+              excludeSlashTmp: true,
+            }
+          : {
+              type: "readOnly",
+              networkAccess: false,
+            }
+        : undefined;
+      const turnStartBase: Record<string, unknown> = {
+        threadId,
+        input,
+        cwd: session.workspaceRoot,
+        approvalPolicy: mapCodexApprovalPolicy(session.approvalMode),
+        ...(session.modelId ? { model: session.modelId } : {}),
+        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(policy?.jsonSchema ? { outputSchema: policy.jsonSchema } : {}),
+      };
+      let replyRaw: unknown;
+      try {
+        replyRaw = await this.peer.request("turn/start", {
+          ...turnStartBase,
+          ...(sandboxPolicy ? { sandboxPolicy } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          sandboxPolicy &&
+          process.platform === "win32" &&
+          /codex-windows-sandbox|cap_sid|sandbox/i.test(msg)
+        ) {
+          console.warn(
+            `[codex] Windows native sandbox setup unavailable (${msg}); falling back to process-mediated Tier B turn execution.`,
+          );
+          replyRaw = await this.peer.request("turn/start", turnStartBase);
+        } else {
+          throw err;
+        }
+      }
+      const reply = asRecord(replyRaw);
       const turnObj = asRecord(reply?.["turn"]);
       active.externalTurnId = str(turnObj?.["id"]) ?? str(reply?.["turnId"]);
       if (turnObj?.["status"] === "completed") {

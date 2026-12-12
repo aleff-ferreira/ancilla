@@ -2008,6 +2008,41 @@ export interface OrchestratorCertaintyView {
   reasons: string[];
 }
 
+export type OrchestratorWorkspaceTxnMode = "git-worktree" | "nongit-shadow" | "degraded-in-place";
+
+export type OrchestratorHarborStatus = "passed" | "failed" | "tampered" | "skipped" | "error";
+
+export type OrchestratorIsolationTier = "tier-a" | "tier-b" | "tier-c";
+
+export interface OrchestratorHarborSummaryView {
+  id: string;
+  stage: "E_strict" | "E_candidate";
+  status: OrchestratorHarborStatus;
+  isolationTier: OrchestratorIsolationTier;
+  exitCode: number | null;
+  executedTests: number | null;
+  passedTests: number | null;
+  baselineTests: number | null;
+  tamperedPaths: string[];
+  hostEscapeDetected: boolean;
+  durationMs: number;
+  command: string[];
+  outputExcerpt?: string;
+  digest: string;
+}
+
+export interface OrchestratorBudgetLedgerView {
+  maxTotalTokens: number | null;
+  maxCostUsd: number | null;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  estimatedCostUsd: number;
+  exceeded: boolean;
+  exceededReason: string | null;
+}
+
 export interface OrchestratorArtifactView {
   artifactId: string;
   wave: number;
@@ -2035,6 +2070,11 @@ export interface OrchestratorArtifactView {
   salvagedPartial?: boolean;
   epoch?: number;
   validityState?: string;
+  harbor?: OrchestratorHarborSummaryView | null;
+  taintTags?: string[];
+  isolationTier?: OrchestratorIsolationTier;
+  hostEscapeDetected?: boolean;
+  verdictParseFallback?: boolean;
   createdAt: string;
 }
 
@@ -2060,6 +2100,9 @@ export interface OrchestratorDispatchView {
   staleRejected?: boolean;
   lateAdmitted?: boolean;
   retried?: boolean;
+  worktreeSlot?: string | null;
+  warmTurnIndex?: number;
+  isolationTier?: OrchestratorIsolationTier;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -2097,6 +2140,9 @@ export interface OrchestratorRunView {
   synergiesTriggered: string[];
   convergence?: OrchestratorConvergenceView | null;
   resilience?: OrchestratorResilienceView | null;
+  txnMode?: OrchestratorWorkspaceTxnMode | null;
+  harborSummary?: OrchestratorHarborSummaryView | null;
+  budgetLedger?: OrchestratorBudgetLedgerView | null;
   missionChecklist?: OrchestratorMissionItemView[];
   hypotheses?: OrchestratorHypothesisView[];
   synthesis: string | null;

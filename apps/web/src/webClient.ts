@@ -543,6 +543,11 @@ export class WebAncillaClient implements AncillaClient {
     return resp.run;
   }
 
+  public async resumeOrchestratorRun(runId: string): Promise<OrchestratorRunView> {
+    const resp = await callDaemon<{ run: OrchestratorRunView }>("POST", `/api/orchestrator/runs/${uriEncode(runId)}/resume`, {});
+    return resp.run;
+  }
+
   public async injectOrchestratorChange(
     runId: string,
     change: OrchestratorChangeEventInput,

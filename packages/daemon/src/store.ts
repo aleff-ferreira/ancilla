@@ -16,6 +16,17 @@ import type {
   OrchestratorRunView,
   OrchestratorTeamBlueprint,
 } from "./orchestrator/types.js";
+import type {
+  HarborStage,
+  HarborStatus,
+  OrchestratorCalibrationRecord,
+  OrchestratorCalibrationUpdate,
+  OrchestratorEventRecord,
+  OrchestratorHarborRunRecord,
+  OrchestratorTxnLeaseRecord,
+  WorkspaceTxnMode,
+} from "./orchestrator/txnTypes.js";
+import type { ProviderIsolationTier } from "./providers/types.js";
 import { createInitialHedgeState, parseHedgeControllerState } from "./orchestrator/resilience.js";
 
 export type ApiProviderKind = "openai" | "anthropic" | "google";
@@ -127,8 +138,14 @@ export interface SessionRecord {
   hostPosture: HostPosture | null;
 }
 
-export type HostPosture = "coding" | "voice";
+export type HostPosture = "coding" | "voice" | "orchestrator-ro" | "orchestrator-rw";
 export type SettledOverride = "settled" | "active";
+
+function normalizeHostPosture(value: unknown): HostPosture | null {
+  return value === "coding" || value === "voice" || value === "orchestrator-ro" || value === "orchestrator-rw"
+    ? value
+    : null;
+}
 
 export interface TurnRecord {
   id: string;
@@ -346,6 +363,51 @@ CREATE TABLE IF NOT EXISTS orchestrator_hedge_policies (
   state TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS orchestrator_txn_leases (
+  lease_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestrator_runs(id) ON DELETE CASCADE,
+  repo_root TEXT NOT NULL,
+  git_common_dir TEXT,
+  txn_mode TEXT NOT NULL,
+  worktree_path TEXT NOT NULL,
+  links_manifest_json TEXT NOT NULL DEFAULT '[]',
+  base_commit TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  cleaned_at TEXT
+);
+CREATE TABLE IF NOT EXISTS orchestrator_harbor_runs (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestrator_runs(id) ON DELETE CASCADE,
+  artifact_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  isolation_tier TEXT NOT NULL,
+  status TEXT NOT NULL,
+  exit_code INTEGER,
+  executed_tests INTEGER,
+  passed_tests INTEGER,
+  baseline_tests INTEGER,
+  tampered_paths_json TEXT NOT NULL DEFAULT '[]',
+  host_escape_detected INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orchestrator_calibration (
+  key TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  harbor_passes INTEGER NOT NULL DEFAULT 0,
+  brier_sum REAL NOT NULL DEFAULT 0.0,
+  mean_tokens REAL NOT NULL DEFAULT 0.0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orchestrator_events (
+  run_id TEXT NOT NULL REFERENCES orchestrator_runs(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, seq)
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_shell_runs_session ON shell_runs(session_id, at);
 CREATE INDEX IF NOT EXISTS idx_usage_at ON usage(at);
@@ -356,6 +418,9 @@ CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id, tu
 CREATE INDEX IF NOT EXISTS idx_research_runs_session ON research_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_research_events_run ON research_events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_orchestrator_runs_session ON orchestrator_runs(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orch_txn_leases_status ON orchestrator_txn_leases(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_orch_harbor_run ON orchestrator_harbor_runs(run_id, artifact_id);
+CREATE INDEX IF NOT EXISTS idx_orch_events_run ON orchestrator_events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider ON provider_accounts(provider_id);
 CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id, seq);
 `;
@@ -1953,7 +2018,7 @@ export class AncillaStore {
           input.sandboxDisabled === undefined || input.sandboxDisabled === null ? null : input.sandboxDisabled ? 1 : 0,
           normalizeProviderId(input.providerId),
           input.accountId ?? null,
-          input.hostPosture === "coding" || input.hostPosture === "voice" ? input.hostPosture : null,
+          normalizeHostPosture(input.hostPosture),
           input.generalWorkspace ?? null,
           input.createdAt ?? timestamp,
           timestamp,
@@ -1964,8 +2029,9 @@ export class AncillaStore {
     }
 
     const updates: SessionPatch = {};
-    if (prior.hostPosture === null && (input.hostPosture === "coding" || input.hostPosture === "voice")) {
-      updates.hostPosture = input.hostPosture;
+    const normalizedPosture = normalizeHostPosture(input.hostPosture);
+    if (prior.hostPosture === null && normalizedPosture !== null) {
+      updates.hostPosture = normalizedPosture;
     }
     if (typeof input.title !== "undefined") {
       const candidateSource = input.titleSource ?? "auto";
@@ -2502,6 +2568,260 @@ export class AncillaStore {
     this.db.prepare(`DELETE FROM orchestrator_hedge_policies WHERE session_id = ?`).run(sessionId);
   }
 
+  insertOrchestratorTxnLease(record: OrchestratorTxnLeaseRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO orchestrator_txn_leases
+          (lease_id, run_id, repo_root, git_common_dir, txn_mode, worktree_path, links_manifest_json, base_commit, status, created_at, cleaned_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.leaseId,
+        record.runId,
+        record.repoRoot,
+        record.gitCommonDir ?? null,
+        record.txnMode,
+        record.worktreePath,
+        JSON.stringify(record.linksManifest ?? []),
+        record.baseCommit ?? null,
+        record.status,
+        record.createdAt || nowIso(),
+        record.cleanedAt ?? null,
+      );
+  }
+
+  updateOrchestratorTxnLeaseStatus(
+    leaseId: string,
+    status: OrchestratorTxnLeaseRecord["status"],
+    patch: { linksManifest?: readonly string[]; cleanedAt?: string | null } = {},
+  ): void {
+    const cleanedAt = patch.cleanedAt !== undefined ? patch.cleanedAt : status === "cleaned" ? nowIso() : null;
+    if (patch.linksManifest !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE orchestrator_txn_leases SET status = ?, links_manifest_json = ?, cleaned_at = ? WHERE lease_id = ?`,
+        )
+        .run(status, JSON.stringify(patch.linksManifest), cleanedAt, leaseId);
+    } else {
+      this.db
+        .prepare(`UPDATE orchestrator_txn_leases SET status = ?, cleaned_at = COALESCE(?, cleaned_at) WHERE lease_id = ?`)
+        .run(status, cleanedAt, leaseId);
+    }
+  }
+
+  listActiveOrchestratorTxnLeases(): OrchestratorTxnLeaseRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM orchestrator_txn_leases WHERE status IN ('active', 'releasing', 'orphan-failed') ORDER BY created_at ASC`,
+      )
+      .all() as Row[];
+    return rows.map((row) => this.toOrchestratorTxnLease(row));
+  }
+
+  listOrchestratorTxnLeasesForRun(runId: string): OrchestratorTxnLeaseRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_txn_leases WHERE run_id = ? ORDER BY created_at ASC`)
+      .all(runId) as Row[];
+    return rows.map((row) => this.toOrchestratorTxnLease(row));
+  }
+
+  private toOrchestratorTxnLease(row: Row): OrchestratorTxnLeaseRecord {
+    let links: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row["links_manifest_json"] ?? "[]")) as unknown;
+      if (Array.isArray(parsed)) links = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      links = [];
+    }
+    const modeRaw = String(row["txn_mode"]);
+    const txnMode: WorkspaceTxnMode =
+      modeRaw === "git-worktree" || modeRaw === "nongit-shadow" ? modeRaw : "degraded-in-place";
+    const statusRaw = String(row["status"]);
+    const status: OrchestratorTxnLeaseRecord["status"] =
+      statusRaw === "active" || statusRaw === "releasing" || statusRaw === "cleaned" || statusRaw === "orphan-failed"
+        ? statusRaw
+        : "active";
+    return {
+      leaseId: String(row["lease_id"]),
+      runId: String(row["run_id"]),
+      repoRoot: String(row["repo_root"]),
+      gitCommonDir: row["git_common_dir"] == null ? null : String(row["git_common_dir"]),
+      txnMode,
+      worktreePath: String(row["worktree_path"]),
+      linksManifest: links,
+      baseCommit: row["base_commit"] == null ? null : String(row["base_commit"]),
+      status,
+      createdAt: String(row["created_at"]),
+      cleanedAt: row["cleaned_at"] == null ? null : String(row["cleaned_at"]),
+    };
+  }
+
+  insertOrchestratorHarborRun(record: OrchestratorHarborRunRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO orchestrator_harbor_runs
+          (id, run_id, artifact_id, stage, isolation_tier, status, exit_code, executed_tests, passed_tests, baseline_tests, tampered_paths_json, host_escape_detected, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.runId,
+        record.artifactId,
+        record.stage,
+        record.isolationTier,
+        record.status,
+        record.exitCode ?? null,
+        record.executedTests ?? null,
+        record.passedTests ?? null,
+        record.baselineTests ?? null,
+        JSON.stringify(record.tamperedPaths ?? []),
+        record.hostEscapeDetected ? 1 : 0,
+        Math.max(0, Math.trunc(record.durationMs ?? 0)),
+        record.createdAt || nowIso(),
+      );
+  }
+
+  listOrchestratorHarborRuns(runId: string): OrchestratorHarborRunRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_harbor_runs WHERE run_id = ? ORDER BY created_at ASC, id ASC`)
+      .all(runId) as Row[];
+    return rows.map((row) => {
+      let tamperedPaths: string[] = [];
+      try {
+        const parsed = JSON.parse(String(row["tampered_paths_json"] ?? "[]")) as unknown;
+        if (Array.isArray(parsed)) tamperedPaths = parsed.filter((x): x is string => typeof x === "string");
+      } catch {
+        tamperedPaths = [];
+      }
+      return {
+        id: String(row["id"]),
+        runId: String(row["run_id"]),
+        artifactId: String(row["artifact_id"]),
+        stage: (row["stage"] === "E_candidate" ? "E_candidate" : "E_strict") as HarborStage,
+        isolationTier: (
+          row["isolation_tier"] === "tier-a" || row["isolation_tier"] === "tier-b" || row["isolation_tier"] === "tier-c"
+            ? row["isolation_tier"]
+            : "tier-b"
+        ) as ProviderIsolationTier,
+        status: (
+          row["status"] === "passed" ||
+          row["status"] === "failed" ||
+          row["status"] === "tampered" ||
+          row["status"] === "skipped" ||
+          row["status"] === "error"
+            ? row["status"]
+            : "error"
+        ) as HarborStatus,
+        exitCode: row["exit_code"] == null ? null : Number(row["exit_code"]),
+        executedTests: row["executed_tests"] == null ? null : Number(row["executed_tests"]),
+        passedTests: row["passed_tests"] == null ? null : Number(row["passed_tests"]),
+        baselineTests: row["baseline_tests"] == null ? null : Number(row["baseline_tests"]),
+        tamperedPaths,
+        hostEscapeDetected: Number(row["host_escape_detected"] ?? 0) === 1,
+        durationMs: Number(row["duration_ms"] ?? 0),
+        createdAt: String(row["created_at"]),
+      };
+    });
+  }
+
+  getOrchestratorCalibration(key: string): OrchestratorCalibrationRecord | null {
+    const row = this.db.prepare(`SELECT * FROM orchestrator_calibration WHERE key = ?`).get(key) as Row | undefined;
+    if (!row) return null;
+    return {
+      key: String(row["key"]),
+      attempts: Number(row["attempts"] ?? 0),
+      harborPasses: Number(row["harbor_passes"] ?? 0),
+      brierSum: Number(row["brier_sum"] ?? 0),
+      meanTokens: Number(row["mean_tokens"] ?? 0),
+      updatedAt: String(row["updated_at"]),
+    };
+  }
+
+  listOrchestratorCalibrations(limit = 200): OrchestratorCalibrationRecord[] {
+    const cap = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_calibration ORDER BY updated_at DESC LIMIT ?`)
+      .all(cap) as Row[];
+    return rows.map((row) => ({
+      key: String(row["key"]),
+      attempts: Number(row["attempts"] ?? 0),
+      harborPasses: Number(row["harbor_passes"] ?? 0),
+      brierSum: Number(row["brier_sum"] ?? 0),
+      meanTokens: Number(row["mean_tokens"] ?? 0),
+      updatedAt: String(row["updated_at"]),
+    }));
+  }
+
+  recordOrchestratorCalibration(update: OrchestratorCalibrationUpdate): OrchestratorCalibrationRecord {
+    const existing = this.getOrchestratorCalibration(update.key);
+    const prevAttempts = existing?.attempts ?? 0;
+    const nextAttempts = prevAttempts + 1;
+    const nextPasses = (existing?.harborPasses ?? 0) + (update.passed ? 1 : 0);
+    const clampedProb = Math.max(0, Math.min(1, Number.isFinite(update.predictedConfidence) ? update.predictedConfidence : 0.5));
+    const outcome = update.passed ? 1 : 0;
+    const brierDelta = (clampedProb - outcome) ** 2;
+    const nextBrierSum = (existing?.brierSum ?? 0) + brierDelta;
+    const tokens = Math.max(0, Number.isFinite(update.tokens) ? update.tokens : 0);
+    const nextMeanTokens =
+      prevAttempts > 0 ? ((existing?.meanTokens ?? 0) * prevAttempts + tokens) / nextAttempts : tokens;
+    const updatedAt = update.updatedAt || nowIso();
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO orchestrator_calibration
+          (key, attempts, harbor_passes, brier_sum, mean_tokens, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(update.key, nextAttempts, nextPasses, nextBrierSum, nextMeanTokens, updatedAt);
+
+    return {
+      key: update.key,
+      attempts: nextAttempts,
+      harborPasses: nextPasses,
+      brierSum: nextBrierSum,
+      meanTokens: nextMeanTokens,
+      updatedAt,
+    };
+  }
+
+  appendOrchestratorEvent(runId: string, kind: string, payload: Record<string, unknown>, createdAt = nowIso()): OrchestratorEventRecord {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestrator_events WHERE run_id = ?`)
+      .get(runId) as Row | undefined;
+    const seq = Number(row?.["max_seq"] ?? 0) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO orchestrator_events (run_id, seq, kind, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(runId, seq, kind, JSON.stringify(payload), createdAt);
+    return { runId, seq, kind, payload, createdAt };
+  }
+
+  listOrchestratorEvents(runId: string, afterSeq = 0): OrchestratorEventRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM orchestrator_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC`)
+      .all(runId, Math.max(0, Math.trunc(afterSeq))) as Row[];
+    return rows.map((row) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(String(row["payload_json"] ?? "{}")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+      return {
+        runId: String(row["run_id"]),
+        seq: Number(row["seq"] ?? 0),
+        kind: String(row["kind"]),
+        payload,
+        createdAt: String(row["created_at"]),
+      };
+    });
+  }
+
   private toOrchestratorRun(row: Row): OrchestratorRunRecord {
     const config = JSON.parse(String(row["config"])) as OrchestratorConfig;
     const blueprint = JSON.parse(String(row["blueprint"])) as OrchestratorTeamBlueprint;
@@ -2588,7 +2908,7 @@ export class AncillaStore {
       providerId: normalizeProviderId(row["provider_id"]),
       accountId: row["account_id"] === null || row["account_id"] === undefined ? null : String(row["account_id"]),
       ...(typeof row["general_workspace"] === "string" ? { generalWorkspace: row["general_workspace"] } : {}),
-      hostPosture: row["host_posture"] === "coding" || row["host_posture"] === "voice" ? row["host_posture"] : null,
+      hostPosture: normalizeHostPosture(row["host_posture"]),
     };
     return sessionObj;
   }

@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { chmodSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
 import type { ApprovalMode, CommandConnection, ReasoningEffort } from "../sessions.js";
 import {
@@ -11,11 +14,13 @@ import {
   type SpawnStdioFn,
   type SpawnedStdioProcess,
 } from "./jsonRpcStdio.js";
+import { killProcessTree } from "./processTree.js";
 import {
   CLAUDE_CAPABILITIES,
   type AgentHost,
   type AgentHostStartResult,
   type ProviderCapabilities,
+  type SessionExecutionPolicy,
   type SessionJournal,
 } from "./types.js";
 
@@ -37,6 +42,7 @@ interface SessionProcessState {
   child: SpawnedStdioProcess;
   stdoutBuffer: string;
   spawnedEffort: string | null;
+  settingsFilePath: string | null;
   activeTurn: {
     turnId: string;
     startedAtMs: number;
@@ -47,6 +53,53 @@ interface SessionProcessState {
     resolve: () => void;
     reject: (err: Error) => void;
   } | null;
+}
+
+function addBooleanFlagOnce(args: string[], flag: string): void {
+  if (!args.includes(flag)) {
+    args.push(flag);
+  }
+}
+
+function writeClaudeSettingsTempFile(sessionId: string, patch: Record<string, unknown>, existingArgs: readonly string[]): string {
+  let merged: Record<string, unknown> = { ...patch };
+  for (let i = 0; i < existingArgs.length; i += 1) {
+    const arg = existingArgs[i]!;
+    const raw =
+      arg === "--settings" && i + 1 < existingArgs.length
+        ? existingArgs[i + 1]!
+        : arg.startsWith("--settings=")
+          ? arg.slice("--settings=".length)
+          : null;
+    if (raw && raw.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          merged = { ...(parsed as Record<string, unknown>), ...patch };
+        }
+      } catch {
+        /* ignore invalid inline JSON */
+      }
+      break;
+    }
+  }
+  const filePath = join(tmpdir(), `ancilla-claude-settings-${sessionId.slice(0, 12)}-${randomUUID().slice(0, 8)}.json`);
+  writeFileSync(filePath, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
+  try {
+    if (process.platform !== "win32") chmodSync(filePath, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return filePath;
+}
+
+function safeUnlinkFile(path: string | null | undefined): void {
+  if (!path) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    /* ignore */
+  }
 }
 
 export interface ClaudeCliStreamHostOptions {
@@ -167,7 +220,9 @@ export class ClaudeCliStreamHost implements AgentHost {
     private readonly target: ServeTarget,
     options: ClaudeCliStreamHostOptions = {},
   ) {
-    this.spawnFn = options.spawnFn ?? defaultSpawnStdio;
+    this.spawnFn =
+      options.spawnFn ??
+      ((spawnTarget) => defaultSpawnStdio(spawnTarget, { detached: process.platform !== "win32" }));
     this.onStderr = options.onStderr ?? (() => {});
     this.initTimeoutMs = options.initTimeoutMs ?? 6_000;
     this.runtime = new CanonicalSessionRuntime({
@@ -222,19 +277,16 @@ export class ClaudeCliStreamHost implements AgentHost {
 
   async close(): Promise<ServeExit> {
     this.closed = true;
+    const exits: Promise<void>[] = [];
     for (const [sessionId, proc] of this.processes) {
       this.processes.delete(sessionId);
       if (proc.activeTurn) {
         proc.activeTurn.reject(new Error("Claude host closed."));
         proc.activeTurn = null;
       }
-      try {
-        proc.child.stdin.end();
-        proc.child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
+      exits.push(this.terminateProcTree(proc));
     }
+    await Promise.allSettled(exits);
     return { code: 0, signal: null };
   }
 
@@ -242,6 +294,34 @@ export class ClaudeCliStreamHost implements AgentHost {
     this.pendingForkFrom.delete(sessionId);
     this.recycleProcess(sessionId);
     this.runtime.forgetSession(sessionId);
+  }
+
+  async forgetSessionAsync(sessionId: string): Promise<void> {
+    this.pendingForkFrom.delete(sessionId);
+    const proc = this.processes.get(sessionId);
+    if (proc) {
+      this.processes.delete(sessionId);
+      if (proc.activeTurn) {
+        proc.activeTurn.reject(new Error("Claude session forgotten."));
+        proc.activeTurn = null;
+      }
+      await this.terminateProcTree(proc);
+    }
+    this.runtime.forgetSession(sessionId);
+  }
+
+  private async terminateProcTree(proc: SessionProcessState): Promise<void> {
+    try {
+      proc.child.stdin.end();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await killProcessTree(proc.child, { detached: process.platform !== "win32" });
+    } finally {
+      safeUnlinkFile(proc.settingsFilePath);
+      proc.settingsFilePath = null;
+    }
   }
 
   // ------------------------------------------------------------------ Live Model Discovery
@@ -491,10 +571,53 @@ export class ClaudeCliStreamHost implements AgentHost {
       upsertCliFlag(args, "--model", session.modelId);
     }
     upsertCliFlag(args, "--effort", effortState.cliEffort);
-    if (effortState.disableThinking) {
-      upsertClaudeSettings(args, { alwaysThinkingEnabled: false });
+
+    const policy: SessionExecutionPolicy | undefined = session.sessionPolicy;
+    let settingsFilePath: string | null = null;
+    if (policy) {
+      addBooleanFlagOnce(args, "--no-session-persistence");
+      addBooleanFlagOnce(args, "--strict-mcp-config");
+      addBooleanFlagOnce(args, "--disable-slash-commands");
+      if (policy.mode === "pure-inference") {
+        upsertCliFlag(args, "--permission-mode", null);
+        upsertCliFlag(args, "--tools", "");
+        upsertCliFlag(args, "--permission-prompts", "none");
+      } else if (policy.mode === "read-only") {
+        upsertCliFlag(args, "--permission-mode", null);
+        addBooleanFlagOnce(args, "--restricted");
+        upsertCliFlag(args, "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch");
+      } else if (policy.disableWeb !== false) {
+        upsertCliFlag(args, "--disallowedTools", "WebFetch,WebSearch");
+      }
+      const settingsPatch: Record<string, unknown> = {
+        ...(effortState.disableThinking ? { alwaysThinkingEnabled: false } : {}),
+        ...(policy.mode === "workspace-write" && process.platform !== "win32"
+          ? {
+              sandbox: {
+                enabled: true,
+                autoAllowBashIfSandboxed: false,
+                network: { allowedDomains: [] },
+              },
+            }
+          : {}),
+      };
+      if (Object.keys(settingsPatch).length > 0) {
+        settingsFilePath = writeClaudeSettingsTempFile(session.sessionId, settingsPatch, args);
+        upsertCliFlag(args, "--settings", settingsFilePath);
+      }
+      if (policy.jsonSchema && process.platform !== "win32") {
+        upsertCliFlag(args, "--json-schema", JSON.stringify(policy.jsonSchema));
+      }
+    } else if (effortState.disableThinking) {
+      if (process.platform === "win32") {
+        settingsFilePath = writeClaudeSettingsTempFile(session.sessionId, { alwaysThinkingEnabled: false }, args);
+        upsertCliFlag(args, "--settings", settingsFilePath);
+      } else {
+        upsertClaudeSettings(args, { alwaysThinkingEnabled: false });
+      }
     }
-    if (session.approvalMode === "allowAll") {
+
+    if (!policy && session.approvalMode === "allowAll") {
       upsertCliFlag(args, "--permission-mode", "bypassPermissions");
     }
 
@@ -509,6 +632,7 @@ export class ClaudeCliStreamHost implements AgentHost {
       child,
       stdoutBuffer: "",
       spawnedEffort: effortState.spawnedEffort,
+      settingsFilePath,
       activeTurn: null,
     };
     this.processes.set(session.sessionId, proc);
@@ -536,6 +660,8 @@ export class ClaudeCliStreamHost implements AgentHost {
     child.on("error", (err) => {
       this.rememberStderr(err.message);
       this.processes.delete(session.sessionId);
+      safeUnlinkFile(proc.settingsFilePath);
+      proc.settingsFilePath = null;
       if (proc.activeTurn) {
         const active = proc.activeTurn;
         proc.activeTurn = null;
@@ -549,6 +675,8 @@ export class ClaudeCliStreamHost implements AgentHost {
         proc.stdoutBuffer = "";
       }
       this.processes.delete(session.sessionId);
+      safeUnlinkFile(proc.settingsFilePath);
+      proc.settingsFilePath = null;
       if (proc.activeTurn) {
         const active = proc.activeTurn;
         proc.activeTurn = null;
@@ -712,12 +840,7 @@ export class ClaudeCliStreamHost implements AgentHost {
     const proc = this.processes.get(sessionId);
     if (!proc) return;
     this.processes.delete(sessionId);
-    try {
-      proc.child.stdin.end();
-      proc.child.kill("SIGTERM");
-    } catch {
-      /* ignore */
-    }
+    void this.terminateProcTree(proc);
   }
 
   // ------------------------------------------------------------------ Stream-JSON Parser

@@ -176,6 +176,8 @@ export interface RunTurnOptions {
   kind: "worker" | "control";
   /** Optional reasoning-effort override passed through to `SessionManager.sendTurn`. */
   reasoningEffort?: ReasoningEffort | null;
+  /** Optional turnIds from prior turns on a reused session whose late notifications should be ignored. */
+  ignoreTurnIds?: ReadonlySet<string>;
   log?(message: string): void;
 }
 
@@ -185,6 +187,7 @@ export interface TurnOutcome {
   text: string;
   usage: TokenUsage | null;
   turnId: string | null;
+  completedTurnId?: string | null;
   /** Set when status is not `completed`; a failure kind first when known, e.g. "timeout: ...". */
   error: string | null;
   /** True when `turn/start` itself failed, so nothing ran. */
@@ -231,10 +234,11 @@ export async function runTurn(session: TurnSession, text: string, options: RunTu
   const hardDeadlineMs = options.hardDeadlineMs ?? options.timeoutMs + cancelGraceMs + TURN_HARD_DEADLINE_SLACK_MS;
   const log = (message: string): void => options.log?.(`research: ${options.label} ${message}`);
   if (options.signal.aborted) {
-    return { status: "cancelled", text: "", usage: null, turnId: null, error: "cancelled: the run was stopped before the turn started.", startFailed: true };
+    return { status: "cancelled", text: "", usage: null, turnId: null, completedTurnId: null, error: "cancelled: the run was stopped before the turn started.", startFailed: true };
   }
 
   let turnId: string | null = null;
+  let completedTurnId: string | null = null;
   let finalText: string | null = null;
   const deltas = new Map<string, string>();
   let usage: TokenUsage | null = null;
@@ -365,12 +369,15 @@ export async function runTurn(session: TurnSession, text: string, options: RunTu
 
   const onNotification: SessionNotificationHandler = (method, params) => {
     const forTurn = turnOfNotification(params);
+    if (forTurn && options.ignoreTurnIds?.has(forTurn)) {
+      return;
+    }
     // A terminal for another turn does not end this one's story; one for this turn, or for a turn not yet bound, does.
     // While the turn id is still unbound a terminal cannot be told from a stranger's, so this can mark a turn as ended
-    // that is not. That is safe only because every control call and worker runs in a session of its own (nothing
-    // else delivers a terminal into it); a session that was ever reused would need the id check here as well.
+    // that is not. That is safe when every worker runs in its own session or passes prior completed IDs via `ignoreTurnIds`.
     if (method === "turn/completed" && !(turnId && forTurn && forTurn !== turnId)) {
       terminalSeen = true;
+      completedTurnId = forTurn ?? turnId;
     }
     if (settled) {
       return;
@@ -502,5 +509,5 @@ export async function runTurn(session: TurnSession, text: string, options: RunTu
   } else if (status === "timed_out") {
     error = outcomeError ?? `timeout: the ${options.kind} turn passed its wall time.`;
   }
-  return { status, text: finalText ?? streamed, usage, turnId, error, startFailed };
+  return { status, text: finalText ?? streamed, usage, turnId, completedTurnId, error, startFailed };
 }

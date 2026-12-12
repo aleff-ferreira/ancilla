@@ -48,6 +48,7 @@ export const MAX_TEXT_BYTES: number = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const DIRECTORIES_TO_SKIP = new Set([
   ".git",
+  ".ancilla",
   "node_modules",
   ".next",
   "dist",
@@ -100,10 +101,21 @@ export function classifyFile(fileName: string, initialBuffer: Uint8Array): { kin
 function formatRelativePath(baseDirectory: string, absoluteTarget: string): string {
   return relative(baseDirectory, absoluteTarget).split(sep).join("/");
 }
+export interface ResolveInRootOptions {
+  mustExist?: boolean;
+  /**
+   * Additional canonical directories (e.g. `realpath(M/node_modules)`) allowed ONLY for read-only
+   * symlink/junction traversal inside ephemeral worktrees. Ignored when `forWrite` is true or `mustExist === false`.
+   */
+  allowedReadOnlyLinkRoots?: readonly string[];
+  /** Explicit guard ensuring write paths never traverse external read-only link roots. */
+  forWrite?: boolean;
+}
+
 // Resolves a requested relative or display path against a project root, preventing path traversal.
 export async function resolveInRoot(
   projectRoot: string, userRequestedPath: string, displayRoot: string,
-  resolutionOptions: { mustExist?: boolean } = {},
+  resolutionOptions: ResolveInRootOptions = {},
 ): Promise<{ abs: string; rel: string }> {
   let normalizedInput = userRequestedPath.trim().replace(/\\/g, "/");
   const normalizedDisplay = displayRoot.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -221,6 +233,20 @@ export async function resolveInRoot(
     throw new FileError(404, `That file does not exist.`);
   }
   if (!isInsideRoot(canonicalTarget)) {
+    const allowedLinks =
+      resolutionOptions.forWrite === true || resolutionOptions.mustExist === false
+        ? []
+        : (resolutionOptions.allowedReadOnlyLinkRoots ?? []);
+    if (allowedLinks.length > 0) {
+      for (const rawAllowed of allowedLinks) {
+        const canonicalAllowed = await realpath(rawAllowed).catch(() => null);
+        if (!canonicalAllowed) continue;
+        const allowedPrefix = canonicalAllowed.endsWith(sep) ? canonicalAllowed : `${canonicalAllowed}${sep}`;
+        if (canonicalTarget === canonicalAllowed || canonicalTarget.startsWith(allowedPrefix)) {
+          return { abs: canonicalTarget, rel: cleanSegments.join("/") };
+        }
+      }
+    }
     throw new FileError(403, `That file is outside this project.`);
   }
   return { abs: canonicalTarget, rel: formatRelativePath(canonicalRoot, canonicalTarget) };
@@ -230,12 +256,29 @@ export async function listFolder(
   projectRoot: string,
   displayRoot: string,
   userRequestedPath: string,
+  options: { allowedReadOnlyLinkRoots?: readonly string[] } = {},
 ): Promise<FileListing> {
-  const { abs: folderAbs, rel: folderRel } = await resolveInRoot(projectRoot, userRequestedPath || ".", displayRoot);
+  const { abs: folderAbs, rel: folderRel } = await resolveInRoot(projectRoot, userRequestedPath || ".", displayRoot, {
+    ...(options.allowedReadOnlyLinkRoots ? { allowedReadOnlyLinkRoots: options.allowedReadOnlyLinkRoots } : {}),
+  });
   const canonicalRoot = await realpath(projectRoot).catch(() => {
     throw new FileError(404, `This project's folder is not there anymore.`);
   });
   const rootBoundaryPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : `${canonicalRoot}${sep}`;
+  const canonicalAllowedLinks: string[] = [];
+  if (options.allowedReadOnlyLinkRoots) {
+    for (const rawAllowed of options.allowedReadOnlyLinkRoots) {
+      const resolvedAllowed = await realpath(rawAllowed).catch(() => null);
+      if (resolvedAllowed) canonicalAllowedLinks.push(resolvedAllowed);
+    }
+  }
+  const isAllowedChildTarget = (realChild: string): boolean => {
+    if (realChild === canonicalRoot || realChild.startsWith(rootBoundaryPrefix)) return true;
+    return canonicalAllowedLinks.some((allowed) => {
+      const prefix = allowed.endsWith(sep) ? allowed : `${allowed}${sep}`;
+      return realChild === allowed || realChild.startsWith(prefix);
+    });
+  };
   const directoryStat = await stat(folderAbs);
   if (!directoryStat.isDirectory()) {
     throw new FileError(400, `That is a file, not a folder.`);
@@ -251,7 +294,7 @@ export async function listFolder(
     }
     if (linkStat.isSymbolicLink()) {
       const realChild = await realpath(childPath).catch(() => null);
-      if (!realChild || (realChild !== canonicalRoot && !realChild.startsWith(rootBoundaryPrefix))) {
+      if (!realChild || !isAllowedChildTarget(realChild)) {
         continue;
       }
     }
@@ -285,8 +328,11 @@ export async function readProjectFile(
   projectRoot: string,
   displayRoot: string,
   userRequestedPath: string,
+  options: { allowedReadOnlyLinkRoots?: readonly string[] } = {},
 ): Promise<FileRead> {
-  const { abs: fileAbs, rel: fileRel } = await resolveInRoot(projectRoot, userRequestedPath, displayRoot);
+  const { abs: fileAbs, rel: fileRel } = await resolveInRoot(projectRoot, userRequestedPath, displayRoot, {
+    ...(options.allowedReadOnlyLinkRoots ? { allowedReadOnlyLinkRoots: options.allowedReadOnlyLinkRoots } : {}),
+  });
   const fileStat = await stat(fileAbs);
   if (fileStat.isDirectory()) {
     throw new FileError(400, `That is a folder, not a file.`);
@@ -330,7 +376,9 @@ export async function writeProjectFile(
   if (encodedContentBytes.length > MAX_WRITE_BYTES) {
     throw new FileError(413, `That file is too large to save from here.`);
   }
-  const { abs: writeTargetAbs, rel: writeTargetRel } = await resolveInRoot(projectRoot, userRequestedPath, displayRoot);
+  const { abs: writeTargetAbs, rel: writeTargetRel } = await resolveInRoot(projectRoot, userRequestedPath, displayRoot, {
+    forWrite: true,
+  });
   const existingStat = await lstat(writeTargetAbs);
   if (!existingStat.isFile()) {
     throw new FileError(400, `Only a regular file can be saved.`);

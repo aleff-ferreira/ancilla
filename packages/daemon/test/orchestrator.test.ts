@@ -12,6 +12,7 @@ import {
   compileTeamBlueprint,
   computeArtifactWeights,
   computeConvergenceMetrics,
+  extractVerdict,
   inferAgentCapabilityProfile,
   makeModelRefKey,
   normalizeOrchestratorConfig,
@@ -2201,11 +2202,20 @@ describe("emergent convergence, closed-loop refine/debate, serial stall recovery
               error: null,
             };
           }
+          if (req.wave === 3) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Confirmed all 20 images across root (12) and sub/ (8).\n### Confidence\nhigh",
+              usage: null,
+              toolCalls: 3,
+              error: null,
+            };
+          }
           return {
             status: "completed",
-            text: "### Key Findings\n- Confirmed all 20 images across root (12) and sub/ (8).\n### Confidence\nhigh",
+            text: "### Summary\nIndependently verified reconciled count across root (12) and sub/ (8).\n### Verdict\nverified\n### Confidence\nhigh",
             usage: null,
-            toolCalls: 3,
+            toolCalls: 2,
             error: null,
           };
         },
@@ -2214,11 +2224,18 @@ describe("emergent convergence, closed-loop refine/debate, serial stall recovery
     );
 
     assert.equal(outcome.status, "completed");
-    assert.equal(outcome.view.waves.length, 3, "Wave 1 dispatch + Wave 2 verify + Wave 3 auto-debate");
+    assert.equal(outcome.view.waves.length, 4, "Wave 1 dispatch + Wave 2 verify + Wave 3 auto-debate + Wave 4 fresh re-verify");
     assert.equal(outcome.view.waves[1]?.kind, "verify");
     assert.equal(outcome.view.waves[2]?.kind, "debate");
+    assert.equal(outcome.view.waves[3]?.kind, "verify");
+    const preReverifyConv = computeConvergenceMetrics({
+      ...outcome.view,
+      waves: outcome.view.waves.slice(0, 3),
+      blackboard: outcome.view.blackboard.filter((a) => a.wave <= 3),
+    });
+    assert.equal(preReverifyConv.unresolvedContradictions, 1, "unverified debate wave must NOT clear contradiction before fresh verify");
     assert.ok(outcome.view.convergence);
-    assert.equal(outcome.view.convergence.unresolvedContradictions, 0, "contradiction must be resolved after Wave 3 debate");
+    assert.equal(outcome.view.convergence.unresolvedContradictions, 0, "contradiction must be resolved after Wave 4 fresh re-verify");
     assert.ok(outcome.view.convergence.score >= 70, `expected high convergence score, got ${outcome.view.convergence.score}`);
     assert.ok(outcome.view.synergiesTriggered.includes("Dialectical Multi-Agent Debate"));
     const recomputed = computeConvergenceMetrics(outcome.view);
@@ -2983,5 +3000,437 @@ describe("emergent convergence, closed-loop refine/debate, serial stall recovery
     assert.ok(wA1.reasons.includes("contradicted"));
     assert.ok(!wA2.reasons.includes("contradicted"), "verifier A2 must not be penalized as contradicted");
     assert.ok(wA2.reasons.includes("audit:contradicted"));
+  });
+});
+
+describe("CALM-V Phase 1 orchestrator correctness & verdict parsing", () => {
+  it("extractVerdict handles JSON verdicts, negated/resolved prose, and defaults ambiguous prose conservatively to issues-found", () => {
+    assert.equal(extractVerdict("Verdict: verified", false), null);
+
+    // Raw & fenced JSON verdicts take top precedence
+    assert.equal(extractVerdict('{"verdict":"verified"}', true), "verified");
+    assert.equal(extractVerdict('Notes before.\n```json\n{"verdict": "contradicted"}\n```', true), "contradicted");
+    assert.equal(extractVerdict('```json\n{"verdict": "issues_found"}\n```', true), "issues-found");
+
+    // Inline and heading markers
+    assert.equal(extractVerdict("**Verdict:** passed", true), "verified");
+    assert.equal(extractVerdict("### Verdict\nissues-found\nDetails follow.", true), "issues-found");
+
+    // Negated & resolved phrases do not false-trigger "contradicted" / "issues-found"
+    assert.equal(extractVerdict("No contradictions or incorrect claims found in A1.", true), "verified");
+    assert.equal(extractVerdict("Fixed the bug and resolved all issues — all checks passed.", true), "verified");
+
+    // Unnegated critical issue prose triggers contradicted/issues-found
+    assert.equal(extractVerdict("Analysis contradicts claim 2 and exposes an incorrect offset.", true), "contradicted");
+    assert.equal(extractVerdict("Found an edge case when buffer length is zero.", true), "issues-found");
+
+    // Ambiguous prose without an explicit verdict or clean confirmation defaults conservatively to issues-found
+    assert.equal(extractVerdict("Reviewed the module and noted the overall structure.", true), "issues-found");
+  });
+
+  it("does not latch hasVerificationWave prematurely when a verification wave fails or only emits salvaged results", async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "api", accountId: null, modelId: "orchestrator-pro" },
+        executors: [
+          { agentKey: "exec_1", providerId: "api", accountId: null, modelId: "coder-local", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-opus-4-6", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        verificationPolicy: "strict",
+        workspaceAccess: "read-only",
+        maxWaves: 6,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: buildWorkstationCatalog(),
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    const verifiedTargets: string[] = [];
+    let planCall = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-calm-verify-latch",
+        sessionId: "sess-calm-latch",
+        prompt: "Inspect modules A and B independently.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "## Verified Synthesis\nCompleted after non-salvaged verification.", usage: null };
+          }
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Wave 1 parallel inspect",
+                action: "dispatch",
+                waveGoal: "Inspect A and B",
+                dispatches: [
+                  { agentKey: "exec_1", taskTitle: "Inspect A", instructions: "Inspect A", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null },
+                  { agentKey: "exec_2", taskTitle: "Inspect B", instructions: "Inspect B", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null },
+                ],
+              }),
+              usage: null,
+            };
+          }
+          if (planCall === 2) {
+            return {
+              text: JSON.stringify({
+                thought: "Attempt verify A1",
+                action: "verify",
+                waveGoal: "Verify A1",
+                dispatches: [
+                  { agentKey: "exec_2", taskTitle: "Verify A1", instructions: "Verify A1", mode: "read-only", dependsOnArtifacts: ["A1"], verifyArtifactId: "A1" },
+                ],
+              }),
+              usage: null,
+            };
+          }
+          // Immediately ask to synthesize on Wave 3 despite Wave 2 verifier failure!
+          return {
+            text: JSON.stringify({
+              thought: "Ready to synthesize",
+              action: "synthesize",
+              waveGoal: "Done",
+              dispatches: [],
+            }),
+            usage: null,
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 2 && req.executor.agentKey === "exec_2") {
+            return { status: "failed", text: "", usage: null, toolCalls: 0, error: "verifier stream crashed" };
+          }
+          if (req.wave >= 3) {
+            verifiedTargets.push(req.taskTitle);
+            return {
+              status: "completed",
+              text: "Verdict: verified\n### Key Findings\n- Confirmed.",
+              usage: null,
+              toolCalls: 1,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: `### Key Findings\n- Output from ${req.executor.agentKey}`,
+            usage: null,
+            toolCalls: 1,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "partial", "failed Wave 2 verifier sets partial status cleanly while still verifying remaining artifact");
+    assert.equal(verifiedTargets.length, 1, "failed Wave 2 verify must NOT latch hasVerificationWave; Wave 3 must auto-verify A2");
+    assert.ok(outcome.view.blackboard.some((a) => a.wave === 3 && a.verifiedArtifactId === "A2" && a.verdict === "verified"));
+  });
+
+  it("refuses unverified refine clearance in findUnresolvedVerifications and forces fresh verification before synthesis", async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "api", accountId: null, modelId: "orchestrator-pro" },
+        executors: [
+          { agentKey: "exec_1", providerId: "api", accountId: null, modelId: "coder-local", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-opus-4-6", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        verificationPolicy: "strict",
+        workspaceAccess: "read-only",
+        maxWaves: 6,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: buildWorkstationCatalog(),
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    let planCall = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-calm-refine-verify",
+        sessionId: "sess-calm-refine",
+        prompt: "Analyze and verify module invariants.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "## Synthesized After Re-Verification", usage: null };
+          }
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Wave 1 inspect",
+                action: "dispatch",
+                waveGoal: "Inspect",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Inspect", instructions: "Inspect", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null }],
+              }),
+              usage: null,
+            };
+          }
+          if (planCall === 2) {
+            return {
+              text: JSON.stringify({
+                thought: "Verify A1",
+                action: "verify",
+                waveGoal: "Verify",
+                dispatches: [{ agentKey: "exec_2", taskTitle: "Audit A1", instructions: "Audit A1", mode: "read-only", dependsOnArtifacts: ["A1"], verifyArtifactId: "A1" }],
+              }),
+              usage: null,
+            };
+          }
+          if (planCall === 3) {
+            return {
+              text: JSON.stringify({
+                thought: "Refine based on A2 critique",
+                action: "refine",
+                waveGoal: "Refine",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Refine A1", instructions: "Address A2", mode: "read-only", dependsOnArtifacts: ["A1", "A2"], verifyArtifactId: null }],
+              }),
+              usage: null,
+            };
+          }
+          return {
+            text: JSON.stringify({
+              thought: "Attempt early synthesis after unverified refine",
+              action: "synthesize",
+              waveGoal: "Synthesize",
+              dispatches: [],
+            }),
+            usage: null,
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 2) {
+            return {
+              status: "completed",
+              text: "Verdict: contradicted\n### Key Findings\n- Claim mismatch.",
+              usage: null,
+              toolCalls: 1,
+              error: null,
+            };
+          }
+          if (req.wave === 3) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Fixed analysis addressing A2.",
+              usage: null,
+              toolCalls: 1,
+              error: null,
+            };
+          }
+          return {
+            status: "completed",
+            text: "Verdict: verified\n### Key Findings\n- Refined artifact A3 confirmed.",
+            usage: null,
+            toolCalls: 1,
+            error: null,
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.ok(outcome.view.blackboard.some((a) => a.wave === 4 && a.verdict === "verified"), "must force Wave 4 verification of refined artifact before synthesis");
+    assert.equal(outcome.view.convergence?.unresolvedContradictions, 0);
+  });
+
+  it("Partial Salvage evaluates commit admission, preserves filesRead, labels preparation hedges, and detects file conflicts; stream bursts coalesce with zero lingering timers", async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "api", accountId: null, modelId: "orchestrator-pro" },
+        executors: [
+          { agentKey: "exec_1", providerId: "api", accountId: null, modelId: "coder-local", executionMode: "workspace-write" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-opus-4-6", executionMode: "workspace-write" },
+        ],
+        strategy: "repair-aware",
+        verificationPolicy: "off",
+        workspaceAccess: "workspace-write",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: buildWorkstationCatalog(),
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    const listeners = new Set<(ev: any) => void>();
+    const updates: number[] = [];
+    let burstEmits = 0;
+    let tickMs = 1_700_000_000_000;
+    let planCall = 0;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-calm-salvage-throttle",
+        sessionId: "sess-calm-salvage",
+        prompt: "Investigate shared file and verify stream throttling.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date(tickMs).toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => {
+          tickMs += 2;
+          return tickMs;
+        },
+        onUpdate: () => {
+          updates.push(Date.now());
+        },
+        onCheckpoint: async () => {},
+        changeSource: {
+          subscribe: (fn) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+          drainPending: () => [],
+        },
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "## Final Salvage Report", usage: null };
+          }
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Run hedge read-only plus primary write",
+                action: "hedge",
+                waveGoal: "Probe and hedge",
+                dispatches: [
+                  { agentKey: "exec_1", taskTitle: "Hedge reader", instructions: "Read shared file", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null },
+                  { agentKey: "exec_2", taskTitle: "Primary writer", instructions: "Write blocked file", mode: "workspace-write", dependsOnArtifacts: [], verifyArtifactId: null },
+                ],
+              }),
+              usage: null,
+            };
+          }
+          return {
+            text: JSON.stringify({ thought: "Synthesize salvaged work", action: "synthesize", waveGoal: "Done", dispatches: [] }),
+            usage: null,
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave > 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Completed read-only recovery under latest epoch.",
+              usage: null,
+              toolCalls: 1,
+              error: null,
+            };
+          }
+          if (req.executor.agentKey === "exec_1") {
+            const beforeBurst = updates.length;
+            for (let i = 0; i < 10; i += 1) {
+              req.onProgress?.({
+                activity: `Step ${i}`,
+                preview: `partial obs ${i}`,
+                toolCalls: i + 1,
+              });
+            }
+            burstEmits = updates.length - beforeBurst;
+            // Wait until exec_2 finishes its failed turn before revoking permissions so exec_2 reaches
+            // post-wave Partial Salvage (abortedStale === false) and is rejected by evaluateCommitAdmission.
+            await new Promise((r) => setTimeout(r, 25));
+            for (const cb of listeners) {
+              cb({
+                eventId: "perm-downgrade-1",
+                kind: "permission",
+                premiseId: "perm:workspace",
+                action: "revoke",
+                summary: "Downgraded workspace to read-only",
+                newWorkspaceAccess: "read-only",
+                timestamp: new Date(tickMs).toISOString(),
+              });
+            }
+            return {
+              status: "failed",
+              text: "",
+              partialText: "Observed shared constant in src/shared.ts during read-only inspection pass.",
+              filesRead: ["src/shared.ts"],
+              usage: null,
+              toolCalls: 10,
+              error: "stream truncated",
+            };
+          }
+          req.onProgress?.({
+            activity: "Writing blocked file",
+            preview: "Attempted write to src/blocked.ts",
+            toolCalls: 1,
+          });
+          return {
+            status: "failed",
+            text: "",
+            partialText: "Attempted write to src/blocked.ts before stream interruption with partial draft.",
+            filesModified: ["src/blocked.ts"],
+            usage: null,
+            toolCalls: 1,
+            error: "stream interrupted",
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    const salvagedHedge = outcome.view.blackboard.find((a) => a.salvagedPartial && a.filesRead?.includes("src/shared.ts"));
+    assert.ok(salvagedHedge, "read-only preparation hedge partial observations with filesRead must be salvaged");
+    assert.equal(salvagedHedge.justifications?.[0]?.kind, "anticipatory-hedge");
+    assert.equal(
+      outcome.view.blackboard.some((a) => a.filesModified.includes("src/blocked.ts")),
+      false,
+      "evaluateCommitAdmission must reject mutating partial salvage after read-only downgrade",
+    );
+    assert.ok(outcome.view.resilience?.costBreakdown.staleCommitsBlocked && outcome.view.resilience.costBreakdown.staleCommitsBlocked >= 1);
+
+    // Confirm coalesced stream updates suppressed high-frequency spam and no post-run timer fires
+    assert.ok(burstEmits <= 2, `expected 10 rapid onProgress bursts to coalesce (<= 2 emissions), saw ${burstEmits}`);
+    const countAfterFinish = updates.length;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(updates.length, countAfterFinish, "clearStreamThrottle must cancel pending throttle timers on finish");
   });
 });

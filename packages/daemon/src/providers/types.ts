@@ -518,6 +518,123 @@ export interface SessionJournal {
   list(sessionId: string): StoredJournalEvent[];
 }
 
+export type ProviderIsolationTier = "tier-a" | "tier-b" | "tier-c";
+
+export interface ProviderIsolationProfile {
+  tier: ProviderIsolationTier;
+  kernelWriteJail: boolean;
+  networkRestricted: boolean;
+  notes?: string;
+}
+
+/**
+ * Classifies a provider's effective isolation tier under the host platform and bwrap probe result.
+ * - Tier A: OS kernel-enforced write jail + network restriction.
+ * - Tier B: Process-mediated tool/approval confinement + Host Integrity Sentinel.
+ * - Tier C: Opaque custom ACP binary (capped to read-only unless explicitly allowed).
+ */
+export function classifyProviderIsolationProfile(
+  providerId: ProviderId,
+  options: { platform?: NodeJS.Platform; bwrapAvailable?: boolean; windowsSandboxHealthy?: boolean } = {},
+): ProviderIsolationProfile {
+  const platform = options.platform ?? process.platform;
+  const isWin = platform === "win32";
+  const bwrap = options.bwrapAvailable === true;
+
+  if (providerId === "muse") {
+    return {
+      tier: "tier-a",
+      kernelWriteJail: true,
+      networkRestricted: true,
+      notes: "Native sandbox with --sandbox-network restricted and orchestrator postures.",
+    };
+  }
+  if (providerId === "codex") {
+    const winOk = !isWin || options.windowsSandboxHealthy !== false;
+    return winOk
+      ? {
+          tier: "tier-a",
+          kernelWriteJail: true,
+          networkRestricted: true,
+          notes: "Enforced via exact thread/start sandbox & turn/start sandboxPolicy.",
+        }
+      : {
+          tier: "tier-b",
+          kernelWriteJail: false,
+          networkRestricted: false,
+          notes: "Degraded from Tier A on Windows after sandbox setup failure.",
+        };
+  }
+  if (providerId === "claude") {
+    return isWin
+      ? {
+          tier: "tier-b",
+          kernelWriteJail: false,
+          networkRestricted: false,
+          notes: "Native Windows lacks Bash OS sandbox; guarded by disallowedTools + Host Integrity Sentinel.",
+        }
+      : {
+          tier: "tier-a",
+          kernelWriteJail: true,
+          networkRestricted: true,
+          notes: "Enforced via --restricted / file-backed --settings sandbox on POSIX.",
+        };
+  }
+  if (providerId === "api") {
+    return !isWin && bwrap
+      ? {
+          tier: "tier-a",
+          kernelWriteJail: true,
+          networkRestricted: true,
+          notes: "Ancilla-owned tool dispatch + CapabilityGuard + bubblewrap shell isolation.",
+        }
+      : {
+          tier: "tier-b",
+          kernelWriteJail: false,
+          networkRestricted: false,
+          notes: "Ancilla-owned tool dispatch + CapabilityGuard + Host Integrity Sentinel.",
+        };
+  }
+  if (
+    providerId === "gemini" ||
+    providerId === "copilot" ||
+    providerId === "kimi" ||
+    providerId === "qwen" ||
+    providerId === "opencode"
+  ) {
+    return {
+      tier: "tier-b",
+      kernelWriteJail: false,
+      networkRestricted: false,
+      notes: "Process-mediated ACP permissions + dynamic mode mapping + Host Integrity Sentinel.",
+    };
+  }
+  return {
+    tier: "tier-c",
+    kernelWriteJail: false,
+    networkRestricted: false,
+    notes: "Custom ACP binary; capped to read-only unless allowUntrustedAcpWrites is enabled.",
+  };
+}
+
+export type SessionExecutionMode = "pure-inference" | "read-only" | "workspace-write";
+
+export interface SessionExecutionPolicy {
+  mode: SessionExecutionMode;
+  disableWeb?: boolean;
+  jsonSchema?: Record<string, unknown> | null;
+  ephemeral?: boolean;
+  explicitWorkspaceRoot?: string;
+  suppressSelfVerification?: boolean;
+  allowedReadOnlyLinkRoots?: readonly string[];
+  /** Inject NODE_PRESERVE_SYMLINKS=1 inside npm/yarn worktree shells so peer deps resolve inside the worktree. */
+  preserveSymlinks?: boolean;
+  /** Worktree-scoped TMPDIR/TEMP path so temporary build/test files remain isolated. */
+  worktreeTmpDir?: string;
+  /** Restrict shell subprocesses to offline/no-network execution (e.g. bwrap --unshare-net + npm_config_offline). */
+  disableNetwork?: boolean;
+}
+
 export interface AgentHostStartResult {
   initializeResult: unknown;
   fingerprintWarning: unknown;
@@ -532,6 +649,7 @@ export interface AgentHost {
   close(): Promise<ServeExit>;
   onExit?(handler: (exit: ServeExit) => void): void;
   forgetSession?(sessionId: string): void;
+  forgetSessionAsync?(sessionId: string): Promise<void>;
 }
 
 export interface ProviderHostSpawnSpec {

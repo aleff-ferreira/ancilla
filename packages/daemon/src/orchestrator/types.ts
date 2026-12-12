@@ -1,6 +1,17 @@
-import type { ProviderId } from "../providers/types.js";
+import type { ProviderId, ProviderIsolationTier } from "../providers/types.js";
 import type { ReasoningEffort } from "../sessions.js";
 import type { TokenUsage } from "../research/types.js";
+import type {
+  HarborVerificationSummary,
+  OrchestratorBudgetLedger,
+  OrchestratorCalibrationRecord,
+  OrchestratorCalibrationUpdate,
+  OrchestratorHarborRunRecord,
+  TaintTag,
+  VerifiedSkillCandidate,
+  WorkspaceTxnManager,
+  WorkspaceTxnMode,
+} from "./txnTypes.js";
 
 export type ExecutorMode = "workspace-write" | "read-only" | "pure-inference" | "visual";
 export type OrchestratorStrategy =
@@ -153,6 +164,20 @@ export interface OrchestratorConfig {
   dependencyAudit?: boolean;
   /** Whether Async-RBench epoch fencing & duplicate action suppression is active (default true). */
   epochFencing?: boolean;
+  /** Transactional workspace isolation mode (`auto` prefers git worktrees / nongit shadow; `off` uses in-place mutex). */
+  txnIsolation?: "auto" | "worktree" | "off";
+  /** Immutable E_strict Harbor policy (`auto` runs when a test suite is detected, `strict` requires Harbor pass, `off` skips). */
+  harborPolicy?: "auto" | "strict" | "off";
+  /** Optional explicit baseline test command override for E_strict Harbor runs. */
+  harborTestCommand?: string[];
+  /** Maximum warm micro-loop retries inside the same worktree on deterministic Harbor failures (0..4, default 2). */
+  warmMicroLoopMaxTurns?: number;
+  /** Whether Tier C custom ACP binaries may receive workspace-write dispatches (default false). */
+  allowUntrustedAcpWrites?: boolean;
+  /** Optional hard total token budget across planner + executor calls; gracefully triggers synthesis when reached. */
+  maxTotalTokens?: number;
+  /** Optional hard estimated USD cost ceiling; gracefully triggers synthesis when reached. */
+  maxCostUsd?: number;
 }
 
 export interface CompiledOrchestratorSpec {
@@ -572,6 +597,11 @@ export interface OrchestratorArtifact {
   supersedesArtifactId?: string | null;
   actionFingerprint?: string;
   costCategory?: OrchestratorCostCategory;
+  harbor?: HarborVerificationSummary | null;
+  taintTags?: TaintTag[];
+  isolationTier?: ProviderIsolationTier;
+  hostEscapeDetected?: boolean;
+  verdictParseFallback?: boolean;
   createdAt: string;
 }
 
@@ -605,6 +635,9 @@ export interface OrchestratorDispatchRecord {
   staleRejected?: boolean;
   lateAdmitted?: boolean;
   retried?: boolean;
+  worktreeSlot?: string | null;
+  warmTurnIndex?: number;
+  isolationTier?: ProviderIsolationTier;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -642,6 +675,9 @@ export interface OrchestratorRunView {
   synergiesTriggered: string[];
   convergence?: OrchestratorConvergenceMetrics | null;
   resilience?: OrchestratorResilienceSummary | null;
+  txnMode?: WorkspaceTxnMode | null;
+  harborSummary?: HarborVerificationSummary | null;
+  budgetLedger?: OrchestratorBudgetLedger | null;
   missionChecklist?: OrchestratorMissionItem[];
   hypotheses?: OrchestratorHypothesis[];
   synthesis: string | null;
@@ -734,6 +770,20 @@ export interface ExecutorRunRequest {
   correlationGroup?: string;
   actionFingerprint?: string;
   costCategory?: OrchestratorCostCategory;
+  /** Optional isolated worktree/shadow root for transactional workspace-write execution. */
+  worktreePath?: string | null;
+  /** Optional worktree-scoped temp directory (TMPDIR/TEMP). */
+  worktreeTmpDir?: string | null;
+  /** Read-only external symlink roots allowed when traversing worktree node_modules. */
+  allowedReadOnlyLinkRoots?: readonly string[];
+  /** True when worktree uses npm/yarn Shallow-Shadow hydration and requires NODE_PRESERVE_SYMLINKS=1. */
+  preserveSymlinks?: boolean;
+  /** Optional warm session lease key for bounded micro-loop retries inside the same worktree. */
+  warmLeaseKey?: string | null;
+  /** Optional JSON Schema enforced on structured verification / control outputs. */
+  expectJsonSchema?: Record<string, unknown> | null;
+  /** Explicitly disable web_fetch / web_search in this dispatch (Multi-CaMeL writer split). */
+  disableWeb?: boolean;
   timeoutMs: number;
   signal: AbortSignal;
   onProgress?: (update: ExecutorProgressUpdate) => void;
@@ -760,6 +810,11 @@ export interface ExecutorRunResult {
   certainty?: OrchestratorCertaintyMetrics | null;
   partialText?: string;
   toolTrace?: string[];
+  isolationTier?: ProviderIsolationTier;
+  hostEscapeDetected?: boolean;
+  taintTags?: TaintTag[];
+  /** True when the turn completed cleanly (`terminalSeen`) and may safely continue a bounded warm micro-loop. */
+  warmSessionEligible?: boolean;
 }
 
 export interface OrchestratorEngineInput {
@@ -775,6 +830,8 @@ export interface OrchestratorEngineInput {
   stopWritesSynthesis: boolean;
   initialPremises?: OrchestratorPremise[];
   taskProfile?: OrchestratorTaskProfile;
+  /** Optional prior persisted run view when resuming an interrupted or partial run. */
+  resumeFromView?: OrchestratorRunView | null;
 }
 
 export interface OrchestratorEngineDeps {
@@ -792,9 +849,25 @@ export interface OrchestratorEngineDeps {
   probePremise?(
     premise: OrchestratorPremise,
     signal: AbortSignal,
-  ): Promise<{ fresh: boolean; newDigest?: string; changed?: boolean; costTokens?: number; durationMs?: number }>;
+  ): Promise<{ fresh: boolean; newDigest?: string; changed?: boolean; costTokens?: number; durationMs?: number; supported?: boolean }>;
   /** Optional mutable cross-episode state for online Adaptive VoI hedging across runs. */
   policyState?: AdaptiveHedgeControllerState;
+  /** Optional transactional workspace & E_strict Harbor manager (injected by @ancilla/server). */
+  txnManager?: WorkspaceTxnManager;
+  /** Optional absolute path to the canonical workspace root when transactional isolation is enabled. */
+  repoRoot?: string | null;
+  /** Release and await teardown of a warm micro-loop session lease before removing its worktree. */
+  releaseWarmSession?(warmLeaseKey: string): Promise<void>;
+  /** Persist an immutable E_strict / E_candidate Harbor execution record. */
+  recordHarborRun?(record: OrchestratorHarborRunRecord): void;
+  /** Read historical calibration statistics for a provider/model/domain key. */
+  getCalibration?(key: string): OrchestratorCalibrationRecord | null;
+  /** Update historical calibration statistics after verified or Harbor-checked completion. */
+  recordCalibration?(update: OrchestratorCalibrationUpdate): void;
+  /** Append a discrete graph-transition event to the durable event log. */
+  onEvent?(kind: string, payload: Record<string, unknown>): void;
+  /** Emit an E_strict-verified procedural skill candidate for background distillation. */
+  recordVerifiedSkill?(candidate: VerifiedSkillCandidate): void;
 }
 
 export interface OrchestratorEngineOutcome {
@@ -903,6 +976,29 @@ export function normalizeOrchestratorConfig(
     typeof raw.restartBlastRadiusThreshold === "number" && Number.isFinite(raw.restartBlastRadiusThreshold)
       ? Math.max(0.25, Math.min(1.0, raw.restartBlastRadiusThreshold))
       : undefined;
+  const txnIsolation: OrchestratorConfig["txnIsolation"] =
+    raw.txnIsolation === "auto" || raw.txnIsolation === "worktree" || raw.txnIsolation === "off"
+      ? raw.txnIsolation
+      : undefined;
+  const harborPolicy: OrchestratorConfig["harborPolicy"] =
+    raw.harborPolicy === "auto" || raw.harborPolicy === "strict" || raw.harborPolicy === "off"
+      ? raw.harborPolicy
+      : undefined;
+  const harborTestCommand = Array.isArray(raw.harborTestCommand)
+    ? raw.harborTestCommand.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : undefined;
+  const warmMicroLoopMaxTurns =
+    typeof raw.warmMicroLoopMaxTurns === "number" && Number.isFinite(raw.warmMicroLoopMaxTurns)
+      ? Math.max(0, Math.min(4, Math.trunc(raw.warmMicroLoopMaxTurns)))
+      : undefined;
+  const maxTotalTokens =
+    typeof raw.maxTotalTokens === "number" && Number.isFinite(raw.maxTotalTokens) && raw.maxTotalTokens > 0
+      ? Math.trunc(raw.maxTotalTokens)
+      : undefined;
+  const maxCostUsd =
+    typeof raw.maxCostUsd === "number" && Number.isFinite(raw.maxCostUsd) && raw.maxCostUsd > 0
+      ? Number(raw.maxCostUsd)
+      : undefined;
 
   const usedAgentKeys = new Set<string>();
   const normalizedExecutors = raw.executors.slice(0, DEFAULT_ORCHESTRATOR_LIMITS.maxExecutors).map((ex, idx) => {
@@ -946,5 +1042,12 @@ export function normalizeOrchestratorConfig(
     ...(typeof raw.correlationAware === "boolean" ? { correlationAware: raw.correlationAware } : {}),
     ...(typeof raw.dependencyAudit === "boolean" ? { dependencyAudit: raw.dependencyAudit } : {}),
     ...(typeof raw.epochFencing === "boolean" ? { epochFencing: raw.epochFencing } : {}),
+    ...(txnIsolation !== undefined ? { txnIsolation } : {}),
+    ...(harborPolicy !== undefined ? { harborPolicy } : {}),
+    ...(harborTestCommand && harborTestCommand.length > 0 ? { harborTestCommand } : {}),
+    ...(warmMicroLoopMaxTurns !== undefined ? { warmMicroLoopMaxTurns } : {}),
+    ...(typeof raw.allowUntrustedAcpWrites === "boolean" ? { allowUntrustedAcpWrites: raw.allowUntrustedAcpWrites } : {}),
+    ...(maxTotalTokens !== undefined ? { maxTotalTokens } : {}),
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
   };
 }

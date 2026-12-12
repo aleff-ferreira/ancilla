@@ -1890,6 +1890,18 @@ export class MemoryStore {
           for (const r of this.all("SELECT id FROM procedural_skills WHERE LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(steps_json) LIKE ? ESCAPE '\\' OR LOWER(trigger_pattern) LIKE ? ESCAPE '\\'", [pat, pat, pat])) {
             skillDelIds.add(String(r.id));
           }
+          if (ver >= 12) {
+            for (const r of this.all("SELECT id FROM procedural_skills WHERE LOWER(COALESCE(source_run_id, '')) LIKE ? ESCAPE '\\'", [pat])) {
+              skillDelIds.add(String(r.id));
+            }
+          }
+        }
+        if (ver >= 12) {
+          for (const itemId of list) {
+            for (const r of this.all("SELECT id FROM procedural_skills WHERE source_run_id = ?", [itemId])) {
+              skillDelIds.add(String(r.id));
+            }
+          }
         }
         if (proDelIds.size > 0) {
           const ids = [...proDelIds];
@@ -1954,6 +1966,23 @@ export class MemoryStore {
       if (ver >= 8) this.run("INSERT INTO episodic_fts (episodic_fts) VALUES ('optimize')");
     }
     return list;
+  }
+
+  /**
+   * Cryptographically erases all derived procedural skills linked to an orchestrator `runId`
+   * and records a source tombstone so queued background distillation cannot re-create them.
+   */
+  eraseProceduralSkillsByRunId(runId: string, reason = "orchestrator run erased"): number {
+    const clean = runId.trim();
+    if (!clean || this.schema().version < 12) return 0;
+    return this.write(() => {
+      const rows = this.all("SELECT id FROM procedural_skills WHERE source_run_id = ?", [clean]);
+      this.recordSourceTombstone(`orchestrator:${clean}`, this.now(), reason);
+      if (rows.length > 0) {
+        this.run("DELETE FROM procedural_skills WHERE source_run_id = ?", [clean]);
+      }
+      return rows.length;
+    });
   }
 
   /**

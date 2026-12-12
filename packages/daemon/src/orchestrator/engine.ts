@@ -1,5 +1,21 @@
 import { addUsage, ZERO_USAGE } from "../research/types.js";
-import { buildBlackboardArtifact, isPureVisualUpscaler, parseWaveDecision, stripThinkBlocks } from "./parse.js";
+import { classifyProviderIsolationProfile } from "../providers/types.js";
+import {
+  LyapunovProgressGuard,
+  computeCompetencePosterior,
+  createBudgetLedger,
+  evaluateVerificationVoC,
+  inferCalibrationDomain,
+  makeCalibrationKey,
+  recordBudgetUsage,
+} from "./calibration.js";
+import {
+  ORCHESTRATOR_VERDICT_JSON_SCHEMA,
+  buildBlackboardArtifact,
+  isPureVisualUpscaler,
+  parseWaveDecision,
+  stripThinkBlocks,
+} from "./parse.js";
 import { buildExecutorTaskPrompt, buildOrchestratorWavePrompt, buildSynthesisPrompt, WAVE_RETRY_NUDGE } from "./prompts.js";
 import {
   AdaptiveVoIHedgeController,
@@ -11,6 +27,14 @@ import {
   selectExecutionRegime,
   type DispatchLease,
 } from "./resilience.js";
+import type {
+  CandidatePatchBundle,
+  HarborVerificationSummary,
+  HostIntegritySnapshot,
+  TaintTag,
+  TxnRunHandle,
+  TxnWorktreeLease,
+} from "./txnTypes.js";
 import type {
   CompiledExecutorSpec,
   ExecutorMode,
@@ -233,55 +257,21 @@ function findUnresolvedVerifications(view: Pick<OrchestratorRunView, "blackboard
 
   return verifications.filter((v) => {
     const laterNonSalvaged = view.blackboard.filter((later) => later.wave > v.wave && !later.salvagedPartial);
-    // 1. Explicitly verified cleanly in a subsequent wave (either original target or a refined descendant)
+    // Only a fresh non-salvaged verification artifact returning `verified` on the original target or a
+    // refined/debated descendant referencing this critique resolves a contradiction or issues-found verdict.
     const verifiedLater = laterNonSalvaged.some((later) => {
-      if (later.verdict !== "verified") return false;
+      if (later.verifiedArtifactId === null || later.verdict !== "verified") return false;
       if (later.verifiedArtifactId === v.verifiedArtifactId) return true;
-      if (later.verifiedArtifactId) {
-        const refinedDeps = depsByArtifact.get(later.verifiedArtifactId);
-        if (refinedDeps && (refinedDeps.has(v.artifactId) || (v.verifiedArtifactId !== null && refinedDeps.has(v.verifiedArtifactId)))) {
-          return true;
-        }
+      const refinedDeps = depsByArtifact.get(later.verifiedArtifactId);
+      if (
+        refinedDeps &&
+        (refinedDeps.has(v.artifactId) || (v.verifiedArtifactId !== null && refinedDeps.has(v.verifiedArtifactId)))
+      ) {
+        return true;
       }
       return false;
     });
-    if (verifiedLater) return false;
-
-    // 2. Resolved by a later clean debate wave with >= 2 non-salvaged participating agents (none returning contradicted/issues-found)
-    const debateWaves = new Set<number>();
-    for (const later of laterNonSalvaged) {
-      if (waveKindByNumber.get(later.wave) !== "debate") continue;
-      const deps = depsByArtifact.get(later.artifactId);
-      if (deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId)))) {
-        debateWaves.add(later.wave);
-      }
-    }
-    for (const dw of debateWaves) {
-      const debateArts = laterNonSalvaged.filter((a) => a.wave === dw);
-      const hasNegativeVerdict = debateArts.some((a) => a.verdict === "contradicted" || a.verdict === "issues-found");
-      if (!hasNegativeVerdict && debateArts.length >= 2) {
-        return false;
-      }
-    }
-
-    // 3. Resolved by a later clean non-salvaged refine wave artifact referencing this verification (that did not itself fail verification)
-    const cleanRefines = laterNonSalvaged.filter((later) => {
-      if (waveKindByNumber.get(later.wave) !== "refine") return false;
-      const deps = depsByArtifact.get(later.artifactId);
-      return Boolean(deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId))));
-    });
-    if (cleanRefines.length > 0) {
-      const latestRefine = cleanRefines[cleanRefines.length - 1]!;
-      const refineContradicted = laterNonSalvaged.some(
-        (later) =>
-          later.wave > latestRefine.wave &&
-          later.verifiedArtifactId === latestRefine.artifactId &&
-          (later.verdict === "contradicted" || later.verdict === "issues-found"),
-      );
-      if (!refineContradicted) return false;
-    }
-
-    return true;
+    return !verifiedLater;
   });
 }
 
@@ -799,6 +789,7 @@ function buildAutoVerificationDecision(
   executors: readonly CompiledExecutorSpec[],
   opts: {
     onlyCertaintyUncertain?: boolean;
+    priorityArtifactIds?: ReadonlySet<string>;
     attemptedVerifyArtifactIds?: ReadonlySet<string>;
     maxDispatches?: number;
   } = {},
@@ -849,9 +840,9 @@ function buildAutoVerificationDecision(
     return ranked[0] ?? null;
   };
 
-  // Prioritize unverified artifacts flagged by native token logprobs certainty gating (highest entropy first).
+  // Prioritize unverified artifacts flagged by native token logprobs certainty gating, Harbor failures/tampering, or Bayesian VoC.
   const uncertainCandidates = candidates
-    .filter((a) => a.certainty?.shouldVerify === true)
+    .filter((a) => a.certainty?.shouldVerify === true || Boolean(opts.priorityArtifactIds?.has(a.artifactId)))
     .sort((a, b) => (b.certainty?.meanEntropyNats ?? 0) - (a.certainty?.meanEntropyNats ?? 0));
 
   const maxDispatches = Math.max(1, opts.maxDispatches ?? 4);
@@ -1301,6 +1292,11 @@ export async function runOrchestratorEngine(
   tm.setRegime(regimeChoice.regime, regimeChoice.rationale);
   tm.setHedgeDriftSuspended(hedgeController.getState().hedgingSuspended);
 
+  const budgetLedger = createBudgetLedger({
+    maxTotalTokens: config.maxTotalTokens ?? null,
+    maxCostUsd: config.maxCostUsd ?? null,
+  });
+
   const view: OrchestratorRunView = {
     runId: input.runId,
     sessionId: input.sessionId,
@@ -1316,6 +1312,9 @@ export async function runOrchestratorEngine(
     synergiesTriggered: [],
     convergence: null,
     resilience: tm.buildSummary(),
+    txnMode: null,
+    harborSummary: null,
+    budgetLedger,
     missionChecklist: [],
     hypotheses: [],
     synthesis: null,
@@ -1327,14 +1326,50 @@ export async function runOrchestratorEngine(
     endedAt: null,
   };
 
+  let streamThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  let streamLastEmittedAt = 0;
+  let streamUpdatePending = false;
+  const STREAM_THROTTLE_MS = 100;
+
+  const clearStreamThrottle = (): void => {
+    if (streamThrottleTimer) {
+      clearTimeout(streamThrottleTimer);
+      streamThrottleTimer = null;
+    }
+    streamUpdatePending = false;
+  };
+
   const emitUpdate = (): void => {
+    clearStreamThrottle();
+    streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
     deps.onUpdate(cloneView(view));
   };
 
+  const emitStreamUpdate = (): void => {
+    const elapsed = deps.now() - streamLastEmittedAt;
+    if (!streamThrottleTimer && elapsed >= STREAM_THROTTLE_MS) {
+      emitUpdate();
+      return;
+    }
+    streamUpdatePending = true;
+    if (!streamThrottleTimer) {
+      const waitMs = Math.max(10, STREAM_THROTTLE_MS - Math.max(0, elapsed));
+      streamThrottleTimer = setTimeout(() => {
+        streamThrottleTimer = null;
+        if (streamUpdatePending) {
+          emitUpdate();
+        }
+      }, waitMs);
+      streamThrottleTimer.unref?.();
+    }
+  };
+
   const checkpoint = async (): Promise<void> => {
+    clearStreamThrottle();
+    streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
@@ -1353,6 +1388,7 @@ export async function runOrchestratorEngine(
   }
 
   const writeMutex = new AsyncMutex();
+  const promoteMutex = new AsyncMutex();
   const attemptedVerifyArtifactIds = new Set<string>();
   const attemptedRefineVerificationIds = new Set<string>();
   const activeLeases = new Map<string, DispatchLease>();
@@ -1388,6 +1424,108 @@ export async function runOrchestratorEngine(
   let partialReason: string | null = null;
   let activeSynthesisAbort: AbortController | null = null;
   let synthesisInvalidatedByChange = false;
+  let txnRun: TxnRunHandle | null = null;
+  const promotedWaveCandidates: CandidatePatchBundle[] = [];
+
+  const isTierCUntrustedAcp = (providerId: CompiledExecutorSpec["providerId"]): boolean =>
+    providerId === "acp-custom" || providerId.startsWith("acp:");
+
+  const resolveEffectiveDispatchMode = (rawMode: ExecutorMode, ex: CompiledExecutorSpec): ExecutorMode => {
+    const clamped = clampModeToAccess(rawMode, tm.getWorkspaceAccess());
+    if (clamped === "workspace-write" && !config.allowUntrustedAcpWrites && isTierCUntrustedAcp(ex.providerId)) {
+      deps.log?.(
+        `orchestrator: capping Tier C ACP executor ${ex.callsign} (${ex.providerId}) from workspace-write to read-only (set allowUntrustedAcpWrites to override).`,
+      );
+      return "read-only";
+    }
+    return clamped;
+  };
+
+  const recordCalibrationOutcome = (params: {
+    ex: CompiledExecutorSpec;
+    mode: ExecutorMode;
+    passed: boolean;
+    confidence: "high" | "medium" | "low" | null;
+    certainty?: OrchestratorArtifact["certainty"];
+    tokens: number;
+    timestamp: string;
+  }): void => {
+    if (!deps.recordCalibration) return;
+    const domain = inferCalibrationDomain(params.mode, input.hasWorkspace, params.ex.profile.domains);
+    const predictedConfidence =
+      params.certainty && params.certainty.tokenCount > 0
+        ? Math.max(0.05, Math.min(0.99, 1 - params.certainty.lowConfidenceRatio))
+        : params.confidence === "high"
+          ? 0.85
+          : params.confidence === "low"
+            ? 0.35
+            : 0.65;
+    const keys = [
+      makeCalibrationKey(params.ex.providerId, params.ex.modelId, domain),
+      makeCalibrationKey(params.ex.providerId, params.ex.modelId, "*"),
+      makeCalibrationKey("family", params.ex.profile.family, domain),
+    ];
+    for (const key of keys) {
+      deps.recordCalibration({
+        key,
+        passed: params.passed,
+        predictedConfidence,
+        tokens: params.tokens,
+        updatedAt: params.timestamp,
+      });
+    }
+  };
+
+  // Hydrate persisted state when resuming an interrupted or partial run.
+  if (input.resumeFromView) {
+    const prior = input.resumeFromView;
+    view.waves = prior.waves.map((w) => JSON.parse(JSON.stringify(w)) as OrchestratorWaveRecord);
+    view.blackboard = prior.blackboard.map((a) => JSON.parse(JSON.stringify(a)) as OrchestratorArtifact);
+    view.missionChecklist = (prior.missionChecklist ?? []).map((m) => ({ ...m }));
+    view.hypotheses = (prior.hypotheses ?? []).map((h) => ({ ...h }));
+    view.usage = prior.usage ? { ...prior.usage } : { ...ZERO_USAGE };
+    view.harborSummary = prior.harborSummary ?? null;
+    if (prior.usage) {
+      recordBudgetUsage(budgetLedger, {
+        usage: prior.usage,
+        locality: blueprint.orchestrator.locality,
+        isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+        family: blueprint.orchestrator.profile.family,
+      });
+    }
+    for (const art of view.blackboard) {
+      const m = /^A(\d+)$/.exec(art.artifactId);
+      if (m) nextArtifactNumber = Math.max(nextArtifactNumber, Number(m[1]) + 1);
+      if (art.verifiedArtifactId !== null && !art.salvagedPartial) {
+        hasVerificationWave = true;
+      }
+      if (isArtifactActive(art)) {
+        const resSnap = tm.snapshotPremises(["req:mission", "perm:workspace"]);
+        tm.registerArtifact(art, {
+          premiseIds: ["req:mission", "perm:workspace"],
+          premiseSnapshot: resSnap.versions,
+          premiseDigests: resSnap.digests,
+          dependsOnArtifacts: [],
+          correlationGroups: [`family:${art.providerId}`],
+          actionFingerprint: art.actionFingerprint ?? `resumed:${art.artifactId}`,
+          justificationKind: "primary",
+          costCategory: art.costCategory ?? "primary",
+          timestamp: art.createdAt,
+        });
+      }
+    }
+    for (const w of view.waves) {
+      for (const d of w.dispatches) {
+        const m = /^d(\d+)$/.exec(d.dispatchId);
+        if (m) nextDispatchNumber = Math.max(nextDispatchNumber, Number(m[1]) + 1);
+        if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
+      }
+    }
+    view.wave = view.waves.length;
+    deps.log?.(
+      `orchestrator: resumed run ${input.runId} with ${view.waves.length} prior wave(s) and ${view.blackboard.length} artifact(s).`,
+    );
+  }
 
   const processChangeEvent = (ev: OrchestratorChangeEvent): void => {
     const prevAccess = tm.getWorkspaceAccess();
@@ -1485,6 +1623,43 @@ export async function runOrchestratorEngine(
   await checkpoint();
 
   try {
+    deps.onEvent?.("run_started", {
+      strategy: config.strategy,
+      regime: tm.getRegime(),
+      resumed: Boolean(input.resumeFromView),
+      priorWaves: view.waves.length,
+    });
+
+    if (
+      deps.txnManager &&
+      deps.repoRoot &&
+      input.hasWorkspace &&
+      config.txnIsolation !== "off" &&
+      config.workspaceAccess !== "read-only"
+    ) {
+      try {
+        txnRun = await deps.txnManager.beginRun({
+          runId: input.runId,
+          repoRoot: deps.repoRoot,
+          preferredMode: config.txnIsolation === "worktree" ? "git-worktree" : "auto",
+          baselineTestCommand: config.harborTestCommand,
+          signal,
+        });
+        view.txnMode = txnRun.txnMode;
+        deps.onEvent?.("txn_initialized", {
+          txnMode: txnRun.txnMode,
+          baselineTestCount: Object.keys(txnRun.baselineTestManifest).length,
+          bwrapAvailable: deps.txnManager.isBwrapAvailable(),
+        });
+      } catch (err) {
+        deps.log?.(
+          `orchestrator: transactional snapshot initialization failed (${err instanceof Error ? err.message : String(err)}); falling back to serialized in-place mode.`,
+        );
+        view.txnMode = "degraded-in-place";
+        txnRun = null;
+      }
+    }
+
     drainPendingChanges();
 
     // Optional proactive preparation (canary probing or VoI-gated anticipatory substitutable evidence)
@@ -1516,39 +1691,51 @@ export async function runOrchestratorEngine(
         });
 
         if (prepDecision.action === "canary" && deps.probePremise) {
-          view.phase = "probing";
-          emitUpdate();
           try {
             const probeRes = await deps.probePremise(prem, signal);
-            const probeTok = probeRes.costTokens ?? canaryCost;
-            tm.recordCost("canary", probeTok, 1);
-            view.usage = addUsage(view.usage, {
-              inputTokens: Math.round(probeTok * 0.7),
-              outputTokens: Math.round(probeTok * 0.3),
-              cachedInputTokens: 0,
-              totalTokens: probeTok,
-            });
-            tm.recordDecision({
-              epoch: tm.getStateEpoch(),
-              action: "canary-probe",
-              blastRadius: 0,
-              affectedArtifactIds: [],
-              preservedArtifactIds: [],
-              rationale: `${prepDecision.rationale} -> probe result: ${probeRes.fresh && !probeRes.changed ? "fresh" : "STALE/CHANGED"}.`,
-              timestamp: isoAt(deps.now()),
-            });
-            if (!probeRes.fresh || probeRes.changed) {
-              processChangeEvent({
-                eventId: `canary:${prem.id}:e${tm.getStateEpoch() + 1}`,
-                kind: prem.kind,
-                premiseId: prem.id,
-                action: probeRes.newDigest ? "update" : "invalidate",
-                summary: `Proactive canary detected stale premise "${prem.id}" before fan-out.`,
-                newDigest: probeRes.newDigest,
-                correlationGroup: prem.correlationGroup,
-                correlationScope: "premise-only",
+            if (probeRes.supported === false) {
+              tm.recordDecision({
+                epoch: tm.getStateEpoch(),
+                action: hedgeController.getState().hedgingSuspended ? "hedge-skip-drift" : "hedge-skip-voi",
+                blastRadius: 0,
+                affectedArtifactIds: [],
+                preservedArtifactIds: [],
+                rationale: `${prepDecision.rationale} (pre-flight canary probe unsupported for "${prem.id}"; speculative hedge skipped).`,
                 timestamp: isoAt(deps.now()),
               });
+            } else {
+              view.phase = "probing";
+              emitUpdate();
+              const probeTok = probeRes.costTokens ?? canaryCost;
+              tm.recordCost("canary", probeTok, 1);
+              view.usage = addUsage(view.usage, {
+                inputTokens: Math.round(probeTok * 0.7),
+                outputTokens: Math.round(probeTok * 0.3),
+                cachedInputTokens: 0,
+                totalTokens: probeTok,
+              });
+              tm.recordDecision({
+                epoch: tm.getStateEpoch(),
+                action: "canary-probe",
+                blastRadius: 0,
+                affectedArtifactIds: [],
+                preservedArtifactIds: [],
+                rationale: `${prepDecision.rationale} -> probe result: ${probeRes.fresh && !probeRes.changed ? "fresh" : "STALE/CHANGED"}.`,
+                timestamp: isoAt(deps.now()),
+              });
+              if (!probeRes.fresh || probeRes.changed) {
+                processChangeEvent({
+                  eventId: `canary:${prem.id}:e${tm.getStateEpoch() + 1}`,
+                  kind: prem.kind,
+                  premiseId: prem.id,
+                  action: probeRes.newDigest ? "update" : "invalidate",
+                  summary: `Proactive canary detected stale premise "${prem.id}" before fan-out.`,
+                  newDigest: probeRes.newDigest,
+                  correlationGroup: prem.correlationGroup,
+                  correlationScope: "premise-only",
+                  timestamp: isoAt(deps.now()),
+                });
+              }
             }
           } catch (err) {
             deps.log?.(`orchestrator: canary probe for ${prem.id} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1630,7 +1817,7 @@ export async function runOrchestratorEngine(
       }
     }
 
-    let waveNum = 1;
+    let waveNum = Math.max(1, view.waves.length + 1);
     let lastRestartEpoch = -1;
     let finalSynthesis: string | null = null;
 
@@ -1639,6 +1826,17 @@ export async function runOrchestratorEngine(
         drainPendingChanges();
         if (signal.aborted) {
           partialReason = "Run stopped by user.";
+          break;
+        }
+        if (budgetLedger.exceeded && view.blackboard.length > 0) {
+          deps.log?.(`orchestrator: halting before wave ${waveNum} — ${budgetLedger.exceededReason}`);
+          partialReason = budgetLedger.exceededReason ?? "Budget limit reached.";
+          deps.onEvent?.("budget_exceeded", {
+            wave: waveNum,
+            totalTokens: budgetLedger.totalTokens,
+            estimatedCostUsd: budgetLedger.estimatedCostUsd,
+            reason: partialReason,
+          });
           break;
         }
 
@@ -1839,6 +2037,12 @@ export async function runOrchestratorEngine(
           });
           if (firstRes.usage) {
             view.usage = addUsage(view.usage, firstRes.usage);
+            recordBudgetUsage(budgetLedger, {
+              usage: firstRes.usage,
+              locality: blueprint.orchestrator.locality,
+              isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+              family: blueprint.orchestrator.profile.family,
+            });
             tm.recordCost("coordination", firstRes.usage.totalTokens, 1);
           } else {
             tm.recordCost("coordination", 0, 1);
@@ -1864,6 +2068,12 @@ export async function runOrchestratorEngine(
             });
             if (retryRes.usage) {
               view.usage = addUsage(view.usage, retryRes.usage);
+              recordBudgetUsage(budgetLedger, {
+                usage: retryRes.usage,
+                locality: blueprint.orchestrator.locality,
+                isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+                family: blueprint.orchestrator.profile.family,
+              });
               tm.recordCost("coordination", retryRes.usage.totalTokens, 1);
             } else {
               tm.recordCost("coordination", 0, 1);
@@ -2012,26 +2222,91 @@ export async function runOrchestratorEngine(
 
       // Enforce cross-model verification AND closed-loop reflexive refinement/debate before synthesizing:
       const activeBoardForVerify = view.blackboard.filter((a) => isArtifactActive(a));
-      const hasUnauditedUncertainArtifact = activeBoardForVerify.some(
-        (a) =>
-          a.mode !== "visual" &&
-          a.verdict === null &&
-          a.certainty?.shouldVerify === true &&
-          !attemptedVerifyArtifactIds.has(a.artifactId) &&
-          !activeBoardForVerify.some((v) => v.verifiedArtifactId === a.artifactId),
+      const unresolvedVerifications = findUnresolvedVerifications(view);
+      const hasUnverifiedPostResolutionArtifact = unresolvedVerifications.some((uv) =>
+        activeBoardForVerify.some((later) => {
+          if (later.wave <= uv.wave || later.salvagedPartial || later.verdict !== null || later.mode === "visual") {
+            return false;
+          }
+          if (attemptedVerifyArtifactIds.has(later.artifactId)) return false;
+          if (activeBoardForVerify.some((vv) => vv.verifiedArtifactId === later.artifactId)) return false;
+          const depsList = view.waves
+            .flatMap((w) => w.dispatches)
+            .find((d) => d.artifactId === later.artifactId)?.dependsOnArtifacts;
+          if (!depsList) return false;
+          return depsList.includes(uv.artifactId) || (uv.verifiedArtifactId !== null && depsList.includes(uv.verifiedArtifactId));
+        }),
       );
+      const priorityVerifyIds = new Set<string>();
+      for (const a of activeBoardForVerify) {
+        if (
+          a.mode === "visual" ||
+          a.verdict !== null ||
+          attemptedVerifyArtifactIds.has(a.artifactId) ||
+          activeBoardForVerify.some((v) => v.verifiedArtifactId === a.artifactId)
+        ) {
+          continue;
+        }
+        if (
+          a.certainty?.shouldVerify === true ||
+          a.hostEscapeDetected ||
+          a.harbor?.status === "tampered" ||
+          a.harbor?.status === "failed"
+        ) {
+          priorityVerifyIds.add(a.artifactId);
+          continue;
+        }
+        if (config.verificationPolicy === "auto" && deps.getCalibration && blueprint.capabilities.hasCrossFamilyVerification) {
+          const exSpec = executorByKey.get(a.agentKey);
+          if (exSpec) {
+            const isCodingWrite = a.mode === "workspace-write" && a.filesModified.length > 0;
+            const highStakes = Boolean(input.taskProfile?.highStakes);
+            const domain = inferCalibrationDomain(a.mode, input.hasWorkspace, exSpec.profile.domains);
+            const posterior = computeCompetencePosterior({
+              exact: deps.getCalibration(makeCalibrationKey(exSpec.providerId, exSpec.modelId, domain)),
+              modelFallback: deps.getCalibration(makeCalibrationKey(exSpec.providerId, exSpec.modelId, "*")),
+              familyFallback: deps.getCalibration(makeCalibrationKey("family", exSpec.profile.family, domain)),
+            });
+            const hasRiskSignal =
+              isCodingWrite ||
+              highStakes ||
+              a.confidence === "low" ||
+              Boolean(a.verdictParseFallback) ||
+              Boolean(a.taintTags?.length) ||
+              Boolean(a.certainty) ||
+              !posterior.coldStartLocked;
+            if (hasRiskSignal) {
+              const voc = evaluateVerificationVoC({
+                posterior,
+                certainty: a.certainty ?? null,
+                harbor: a.harbor ?? null,
+                highStakes,
+                isCodingWrite,
+              });
+              if (voc.shouldVerify) {
+                priorityVerifyIds.add(a.artifactId);
+              }
+            }
+          }
+        }
+      }
+      const hasUnauditedUncertainArtifact = priorityVerifyIds.size > 0;
       if (
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
+        !budgetLedger.exceeded &&
         activeBoardForVerify.length > 0 &&
         waveNum <= config.maxWaves &&
-        (((config.verificationPolicy === "strict" || config.strategy === "emergent-convergence") && !hasVerificationWave) ||
+        (((config.verificationPolicy === "strict" || config.strategy === "emergent-convergence") &&
+          (!hasVerificationWave || hasUnverifiedPostResolutionArtifact)) ||
           hasUnauditedUncertainArtifact)
       ) {
         const onlyCertaintyUncertain =
-          (config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence") || hasVerificationWave;
+          (config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence") ||
+          (hasVerificationWave && !hasUnverifiedPostResolutionArtifact);
         const autoVerify = buildAutoVerificationDecision(activeBoardForVerify, blueprint.executors, {
           onlyCertaintyUncertain,
+          priorityArtifactIds: priorityVerifyIds,
           attemptedVerifyArtifactIds,
           maxDispatches: config.maxParallel,
         });
@@ -2142,9 +2417,6 @@ export async function runOrchestratorEngine(
                     : decision.dispatches.some((d) => d.verifyArtifactId !== null)
                       ? "verify"
                       : "dispatch";
-      if (waveKind === "verify" || decision.dispatches.some((d) => d.verifyArtifactId !== null)) {
-        hasVerificationWave = true;
-      }
       for (const d of decision.dispatches) {
         if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
       }
@@ -2176,7 +2448,10 @@ export async function runOrchestratorEngine(
         dispatches: decision.dispatches.map((d) => {
           const ex = executorByKey.get(d.agentKey)!;
           const dispatchId = `d${nextDispatchNumber++}`;
-          const effectiveMode = clampModeToAccess(d.mode, tm.getWorkspaceAccess());
+          const effectiveMode = resolveEffectiveDispatchMode(d.mode, ex);
+          const isolationTier = classifyProviderIsolationProfile(ex.providerId, {
+            bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
+          }).tier;
           const rawPremiseIds = d.premiseIds && d.premiseIds.length > 0 ? [...d.premiseIds] : [...validPremisesNow];
           // Drop already-invalidated/revoked premises from earlier epochs when launching fresh/restarted dispatches.
           const premiseIds = rawPremiseIds.filter((pid) => {
@@ -2232,6 +2507,7 @@ export async function runOrchestratorEngine(
             premiseSnapshot: snap.versions,
             actionFingerprint: fp,
             costCategory: dispatchCostCategory,
+            isolationTier,
             status: "queued",
             activity: "Queued",
             preview: null,
@@ -2261,7 +2537,7 @@ export async function runOrchestratorEngine(
                   : "executing";
       await checkpoint();
 
-      const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; mediaMarkdown?: string[] }>();
+      const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; filesRead?: string[]; mediaMarkdown?: string[] }>();
 
       const executeSingleDispatch = async (rec: OrchestratorDispatchRecord, isSerialRetry = false): Promise<void> => {
         const ex = executorByKey.get(rec.agentKey)!;
@@ -2462,35 +2738,237 @@ export async function runOrchestratorEngine(
             perspective: rec.perspective ?? null,
           });
 
+          const useIsolatedWorktree = Boolean(
+            rec.mode === "workspace-write" &&
+              txnRun &&
+              txnRun.txnMode !== "degraded-in-place" &&
+              deps.txnManager,
+          );
+          let wtLease: TxnWorktreeLease | null = null;
+          let warmLeaseKey: string | null = null;
+          let beforeHostSnap: HostIntegritySnapshot | null = null;
+
           try {
+            if (useIsolatedWorktree && txnRun && deps.txnManager) {
+              rec.activity = "Preparing isolated worktree";
+              emitUpdate();
+              wtLease = await deps.txnManager.acquireWorktree(txnRun, rec.dispatchId);
+              rec.worktreeSlot = wtLease.slot;
+              rec.warmTurnIndex = 0;
+              beforeHostSnap = await deps.txnManager.snapshotHostIntegrity(txnRun.repoRoot);
+              const maxWarm = config.warmMicroLoopMaxTurns ?? 2;
+              if (maxWarm > 0 && rec.verifyArtifactId === null) {
+                warmLeaseKey = `${input.runId}:${rec.dispatchId}`;
+              }
+            }
+
             const inputMedia = referencedArtifacts.flatMap((a) => a.mediaMarkdown);
-            const result = await deps.runExecutor({
-              runId: input.runId,
-              wave: waveNum,
-              dispatchId: rec.dispatchId,
-              executor: ex,
-              mode: rec.mode,
-              workspaceAccess: tm.getWorkspaceAccess(),
-              getWorkspaceAccess: () => tm.getWorkspaceAccess(),
-              taskTitle: rec.taskTitle,
-              prompt: promptText,
-              rawInstructions: rec.instructions,
-              ...(inputMedia.length > 0 ? { inputMedia } : {}),
-              startEpoch,
-              premiseIds,
-              correlationGroup: rec.correlationGroup,
-              actionFingerprint: actionFp,
-              costCategory: costCat,
-              timeoutMs: config.executorTimeoutMs,
-              signal: dispatchSignal,
-              onProgress: (upd) => {
-                if (rec.status !== "running") return;
-                if (upd.activity !== undefined) rec.activity = upd.activity;
-                if (upd.preview !== undefined) rec.preview = upd.preview;
-                if (upd.toolCalls !== undefined) rec.toolCalls = upd.toolCalls;
+            const isVerifyDispatch = rec.verifyArtifactId !== null;
+            // Fresh Verifier Invariant: never pass a warmLeaseKey on verify dispatches!
+            const effectiveWarmKey = isVerifyDispatch ? null : warmLeaseKey;
+            const executeTurn = (turnPrompt: string) =>
+              deps.runExecutor({
+                runId: input.runId,
+                wave: waveNum,
+                dispatchId: rec.dispatchId,
+                executor: ex,
+                mode: rec.mode,
+                workspaceAccess: tm.getWorkspaceAccess(),
+                getWorkspaceAccess: () => tm.getWorkspaceAccess(),
+                taskTitle: rec.taskTitle,
+                prompt: turnPrompt,
+                rawInstructions: rec.instructions,
+                ...(inputMedia.length > 0 ? { inputMedia } : {}),
+                startEpoch,
+                premiseIds,
+                correlationGroup: rec.correlationGroup,
+                actionFingerprint: actionFp,
+                costCategory: costCat,
+                ...(wtLease
+                  ? {
+                      worktreePath: wtLease.worktreePath,
+                      worktreeTmpDir: wtLease.tmpDir,
+                      allowedReadOnlyLinkRoots: wtLease.allowedReadOnlyLinkRoots,
+                      preserveSymlinks: wtLease.preserveSymlinks,
+                    }
+                  : {}),
+                ...(effectiveWarmKey ? { warmLeaseKey: effectiveWarmKey } : {}),
+                ...(isVerifyDispatch
+                  ? { expectJsonSchema: ORCHESTRATOR_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown> }
+                  : {}),
+                disableWeb: rec.mode === "workspace-write" || isVerifyDispatch,
+                timeoutMs: config.executorTimeoutMs,
+                signal: dispatchSignal,
+                onProgress: (upd) => {
+                  if (rec.status !== "running") return;
+                  if (upd.activity !== undefined) rec.activity = upd.activity;
+                  if (upd.preview !== undefined) rec.preview = upd.preview;
+                  if (upd.toolCalls !== undefined) rec.toolCalls = upd.toolCalls;
+                  emitStreamUpdate();
+                },
+              });
+
+            let result = await executeTurn(promptText);
+            let totalCallTokens = result.usage?.totalTokens ?? 0;
+            let totalToolCalls = result.toolCalls;
+            if (result.usage) {
+              rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
+              view.usage = addUsage(view.usage, result.usage);
+              recordBudgetUsage(budgetLedger, {
+                usage: result.usage,
+                locality: ex.locality,
+                isLocalWeight: ex.profile.isLocalWeight,
+                family: ex.profile.family,
+              });
+            }
+
+            let candidateBundle: CandidatePatchBundle | null = null;
+            let harborOutcome: HarborVerificationSummary | null = null;
+            let hostEscapeDetected = Boolean(result.hostEscapeDetected);
+            const mergedFilesModified = new Set<string>(result.filesModified ?? []);
+
+            // Authoritative ground-truth diff extraction + Host Integrity Sentinel + E_strict Harbor + Warm Micro-Loop
+            if (wtLease && txnRun && deps.txnManager && result.status === "completed") {
+              if (beforeHostSnap) {
+                const hostCheck = await deps.txnManager.verifyHostIntegrity(txnRun.repoRoot, beforeHostSnap);
+                if (!hostCheck.intact) {
+                  hostEscapeDetected = true;
+                  deps.log?.(
+                    `orchestrator: HOST ESCAPE detected after ${rec.callsign} (${rec.dispatchId}): ${hostCheck.violations.join("; ")}`,
+                  );
+                }
+              }
+
+              candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease);
+              for (const f of candidateBundle.filesModified) {
+                mergedFilesModified.add(f);
+              }
+
+              const harborEnabled = config.harborPolicy !== "off";
+              if (harborEnabled && !hostEscapeDetected && candidateBundle.filesModified.length > 0 && !dispatchSignal.aborted) {
+                rec.activity = "Verifying in E_strict Harbor";
                 emitUpdate();
-              },
-            });
+                harborOutcome = await deps.txnManager.runHarborCheck({
+                  run: txnRun,
+                  candidate: candidateBundle,
+                  stage: "E_strict",
+                  command: config.harborTestCommand,
+                  signal: dispatchSignal,
+                });
+                view.harborSummary = harborOutcome;
+                if (harborOutcome.hostEscapeDetected) {
+                  hostEscapeDetected = true;
+                }
+                deps.onEvent?.("harbor_checked", {
+                  dispatchId: rec.dispatchId,
+                  stage: harborOutcome.stage,
+                  status: harborOutcome.status,
+                  exitCode: harborOutcome.exitCode,
+                  executedTests: harborOutcome.executedTests,
+                  passedTests: harborOutcome.passedTests,
+                  tamperedPaths: harborOutcome.tamperedPaths,
+                  hostEscapeDetected: harborOutcome.hostEscapeDetected,
+                });
+
+                // Bounded Warm Micro-Loop (<= 4 turns) with Lyapunov Monotonic-Progress Livelock Guard
+                const maxWarmTurns = Math.max(0, Math.min(4, config.warmMicroLoopMaxTurns ?? 2));
+                if (
+                  harborOutcome.status === "failed" &&
+                  !hostEscapeDetected &&
+                  result.warmSessionEligible !== false &&
+                  maxWarmTurns > 0 &&
+                  !budgetLedger.exceeded &&
+                  !dispatchSignal.aborted
+                ) {
+                  const lyapunov = new LyapunovProgressGuard();
+                  const failingCountOf = (h: HarborVerificationSummary): number =>
+                    h.executedTests !== null && h.passedTests !== null
+                      ? Math.max(1, h.executedTests - h.passedTests)
+                      : h.exitCode
+                        ? 1
+                        : 0;
+                  let lyap = lyapunov.observe({
+                    iteration: 0,
+                    failingChecks: failingCountOf(harborOutcome),
+                    exitCodeNonZero: harborOutcome.exitCode ? 1 : 0,
+                    unresolvedContradictions: 0,
+                    diffHash: candidateBundle.diffHash,
+                  });
+
+                  for (let mTurn = 1; mTurn <= maxWarmTurns && lyap.continueRepair; mTurn += 1) {
+                    if (dispatchSignal.aborted || budgetLedger.exceeded) break;
+                    rec.warmTurnIndex = mTurn;
+                    rec.activity = `Warm micro-loop repair (${mTurn}/${maxWarmTurns})`;
+                    emitUpdate();
+                    const repairPrompt = [
+                      `E_strict Harbor verification failed (exit code ${harborOutcome.exitCode ?? "unknown"}).`,
+                      `Fix ONLY the production code in your isolated worktree without modifying, skipping, or weakening baseline tests.`,
+                      harborOutcome.outputExcerpt ? `\nHarbor output:\n\`\`\`\n${harborOutcome.outputExcerpt.slice(-2400)}\n\`\`\`` : "",
+                    ].join("\n");
+                    const microRes = await executeTurn(repairPrompt);
+                    totalToolCalls += microRes.toolCalls;
+                    totalCallTokens += microRes.usage?.totalTokens ?? 0;
+                    if (microRes.usage) {
+                      rec.usage = rec.usage ? addUsage(rec.usage, microRes.usage) : microRes.usage;
+                      view.usage = addUsage(view.usage, microRes.usage);
+                      recordBudgetUsage(budgetLedger, {
+                        usage: microRes.usage,
+                        locality: ex.locality,
+                        isLocalWeight: ex.profile.isLocalWeight,
+                        family: ex.profile.family,
+                      });
+                    }
+                    if (microRes.status !== "completed" || !microRes.text.trim()) {
+                      break;
+                    }
+                    result = microRes;
+                    if (beforeHostSnap) {
+                      const hc = await deps.txnManager.verifyHostIntegrity(txnRun.repoRoot, beforeHostSnap);
+                      if (!hc.intact) {
+                        hostEscapeDetected = true;
+                        break;
+                      }
+                    }
+                    candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease);
+                    for (const f of candidateBundle.filesModified) mergedFilesModified.add(f);
+
+                    rec.activity = `Re-verifying in E_strict Harbor (${mTurn}/${maxWarmTurns})`;
+                    emitUpdate();
+                    harborOutcome = await deps.txnManager.runHarborCheck({
+                      run: txnRun,
+                      candidate: candidateBundle,
+                      stage: "E_strict",
+                      command: config.harborTestCommand,
+                      signal: dispatchSignal,
+                    });
+                    view.harborSummary = harborOutcome;
+                    if (harborOutcome.hostEscapeDetected) {
+                      hostEscapeDetected = true;
+                      break;
+                    }
+                    if (harborOutcome.status === "passed" || harborOutcome.status === "tampered") {
+                      break;
+                    }
+                    lyap = lyapunov.observe({
+                      iteration: mTurn,
+                      failingChecks: failingCountOf(harborOutcome),
+                      exitCodeNonZero: harborOutcome.exitCode ? 1 : 0,
+                      unresolvedContradictions: 0,
+                      diffHash: candidateBundle.diffHash,
+                    });
+                    if (lyap.livelockDetected) {
+                      deps.log?.(`orchestrator: ${lyap.reason}`);
+                      deps.onEvent?.("livelock_preempted", {
+                        dispatchId: rec.dispatchId,
+                        iteration: mTurn,
+                        reason: lyap.reason,
+                      });
+                      break;
+                    }
+                  }
+                }
+              }
+            }
 
             activeLeases.delete(rec.dispatchId);
             drainPendingChanges();
@@ -2499,12 +2977,9 @@ export async function runOrchestratorEngine(
             rec.endedAt = isoAt(t1);
             rec.durationMs = (isSerialRetry && rec.durationMs ? rec.durationMs : 0) + Math.max(0, t1 - t0);
             const prevToolCalls = isSerialRetry ? rec.toolCalls : 0;
-            rec.toolCalls = result.status === "completed" ? result.toolCalls : Math.max(prevToolCalls, result.toolCalls);
-            const callTokens = result.usage?.totalTokens ?? 0;
-            if (result.usage) {
-              rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
-              view.usage = addUsage(view.usage, result.usage);
-            }
+            rec.toolCalls = result.status === "completed" ? totalToolCalls : Math.max(prevToolCalls, totalToolCalls);
+            const callTokens = totalCallTokens;
+            const authoritativeFilesModified = [...mergedFilesModified];
 
             if (leaseAbort.signal.aborted && !signal.aborted) {
               rec.abortedStale = true;
@@ -2542,7 +3017,7 @@ export async function runOrchestratorEngine(
                 }
               }
 
-              const admission = tm.evaluateCommitAdmission(lease, result.filesModified ?? []);
+              const admission = tm.evaluateCommitAdmission(lease, authoritativeFilesModified);
               if (admission.decision === "reject-duplicate") {
                 rec.duplicateRejected = true;
                 rec.status = "cancelled";
@@ -2580,6 +3055,46 @@ export async function runOrchestratorEngine(
                 return;
               }
 
+              // Promote verified candidate patch into canonical workspace M (never promoting tampered/escaped/failed patches!)
+              let promotionNote: string | null = null;
+              if (candidateBundle && txnRun && deps.txnManager && candidateBundle.filesModified.length > 0) {
+                const harborAllowsPromotion =
+                  !hostEscapeDetected &&
+                  (!harborOutcome ||
+                    harborOutcome.status === "passed" ||
+                    (harborOutcome.status === "skipped" && config.harborPolicy !== "strict"));
+                if (harborAllowsPromotion) {
+                  await promoteMutex.run(signal, async () => {
+                    if (!txnRun || !deps.txnManager || !candidateBundle) return;
+                    const compat = await deps.txnManager.checkMergeCompatibility(txnRun, [
+                      ...promotedWaveCandidates,
+                      candidateBundle,
+                    ]);
+                    if (!compat.compatible) {
+                      promotionNote = `Skipped main-workspace promotion due to merge conflict: ${compat.conflicts.join("; ")}`;
+                      deps.log?.(`orchestrator: ${promotionNote}`);
+                      return;
+                    }
+                    const promo = await deps.txnManager.promoteCandidate(txnRun, candidateBundle);
+                    if (promo.promoted) {
+                      promotedWaveCandidates.push(candidateBundle);
+                      deps.onEvent?.("candidate_promoted", {
+                        dispatchId: rec.dispatchId,
+                        filesPromoted: promo.filesPromoted,
+                      });
+                    } else {
+                      promotionNote = promo.reason ?? `Promotion blocked (${promo.conflicts.join(", ")})`;
+                      deps.log?.(`orchestrator: ${promotionNote}`);
+                    }
+                  });
+                } else {
+                  promotionNote = hostEscapeDetected
+                    ? "Candidate blocked from promotion: host integrity escape detected."
+                    : `Candidate blocked from promotion: E_strict Harbor status was "${harborOutcome?.status ?? "failed"}".`;
+                  deps.log?.(`orchestrator: ${promotionNote}`);
+                }
+              }
+
               tm.recordCost(costCat, callTokens, 1);
               if (admission.decision === "late-admit") {
                 rec.lateAdmitted = true;
@@ -2596,6 +3111,26 @@ export async function runOrchestratorEngine(
 
               partialSalvageCandidates.delete(rec.dispatchId);
               const artifactId = `A${nextArtifactNumber++}`;
+              const inheritedExternalTaint: TaintTag[] = referencedArtifacts
+                .flatMap((a) => a.taintTags ?? [])
+                .filter((t) => t.startsWith("external:"));
+              const combinedTaintTags: TaintTag[] = [
+                ...new Set<TaintTag>([
+                  ...(result.taintTags ?? []),
+                  ...inheritedExternalTaint,
+                  ...(rec.mode === "workspace-write" ? (["trusted:workspace"] as TaintTag[]) : []),
+                ]),
+              ];
+              const effectiveIsolationTier =
+                result.isolationTier ??
+                rec.isolationTier ??
+                classifyProviderIsolationProfile(ex.providerId, {
+                  bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
+                }).tier;
+              const rawArtifactText = promotionNote
+                ? `${result.text.trimEnd()}\n\n### Transactional Refinery Notice\n- ${promotionNote}`
+                : result.text;
+
               const artifact = buildBlackboardArtifact({
                 artifactId,
                 wave: waveNum,
@@ -2603,16 +3138,66 @@ export async function runOrchestratorEngine(
                 executor: ex,
                 mode: rec.mode,
                 taskTitle: rec.taskTitle,
-                rawText: result.text,
+                rawText: rawArtifactText,
                 verifyArtifactId: rec.verifyArtifactId,
                 extraMediaMarkdown: result.mediaMarkdown,
-                extraFilesModified: result.filesModified,
+                extraFilesModified: authoritativeFilesModified,
                 extraFilesRead: result.filesRead,
                 explicitDecisionDigest: result.decisionDigest ?? null,
                 certainty: result.certainty ?? null,
                 perspective: rec.perspective ?? null,
+                harbor: harborOutcome,
+                taintTags: combinedTaintTags,
+                isolationTier: effectiveIsolationTier,
+                hostEscapeDetected,
                 createdAt: rec.endedAt,
               });
+
+              if (harborOutcome && deps.recordHarborRun) {
+                deps.recordHarborRun({
+                  id: harborOutcome.id,
+                  runId: input.runId,
+                  artifactId,
+                  stage: harborOutcome.stage,
+                  isolationTier: harborOutcome.isolationTier,
+                  status: harborOutcome.status,
+                  exitCode: harborOutcome.exitCode,
+                  executedTests: harborOutcome.executedTests,
+                  passedTests: harborOutcome.passedTests,
+                  baselineTests: harborOutcome.baselineTests,
+                  tamperedPaths: harborOutcome.tamperedPaths,
+                  hostEscapeDetected: harborOutcome.hostEscapeDetected,
+                  durationMs: harborOutcome.durationMs,
+                  createdAt: rec.endedAt,
+                });
+              }
+
+              // Update online calibration ledger from deterministic Harbor outcomes or independent verification verdicts.
+              if (harborOutcome && (harborOutcome.status === "passed" || harborOutcome.status === "failed" || harborOutcome.status === "tampered")) {
+                recordCalibrationOutcome({
+                  ex,
+                  mode: rec.mode,
+                  passed: harborOutcome.status === "passed" && !hostEscapeDetected,
+                  confidence: artifact.confidence,
+                  certainty: artifact.certainty,
+                  tokens: callTokens,
+                  timestamp: rec.endedAt,
+                });
+              } else if (artifact.verifiedArtifactId && artifact.verdict) {
+                const targetArt = view.blackboard.find((a) => a.artifactId === artifact.verifiedArtifactId);
+                const targetEx = targetArt ? executorByKey.get(targetArt.agentKey) : undefined;
+                if (targetArt && targetEx) {
+                  recordCalibrationOutcome({
+                    ex: targetEx,
+                    mode: targetArt.mode,
+                    passed: artifact.verdict === "verified",
+                    confidence: targetArt.confidence,
+                    certainty: targetArt.certainty,
+                    tokens: callTokens,
+                    timestamp: rec.endedAt,
+                  });
+                }
+              }
 
               const autoEvents = tm.registerArtifact(artifact, {
                 premiseIds: lease.premiseIds,
@@ -2727,15 +3312,42 @@ export async function runOrchestratorEngine(
               }
 
               view.blackboard.push(artifact);
+              if (
+                artifact.verifiedArtifactId !== null &&
+                !artifact.salvagedPartial &&
+                !artifact.hostEscapeDetected &&
+                artifact.harbor?.status !== "tampered"
+              ) {
+                hasVerificationWave = true;
+              }
+              deps.onEvent?.("artifact_committed", {
+                artifactId,
+                wave: waveNum,
+                dispatchId: rec.dispatchId,
+                agentKey: ex.agentKey,
+                mode: rec.mode,
+                verdict: artifact.verdict,
+                harborStatus: harborOutcome?.status ?? null,
+                hostEscapeDetected,
+                filesModified: artifact.filesModified,
+              });
               rec.artifactId = artifactId;
               rec.status = "completed";
-              rec.activity = artifact.verdict
-                ? `Verdict: ${artifact.verdict}`
-                : rec.lateAdmitted
-                  ? "Completed (late-admitted)"
-                  : artifact.certainty?.shouldVerify
-                    ? "Completed (low token certainty)"
-                    : "Completed";
+              rec.activity = hostEscapeDetected
+                ? "Blocked (host escape detected)"
+                : harborOutcome?.status === "tampered"
+                  ? "Blocked (Harbor tamper detected)"
+                  : harborOutcome?.status === "passed"
+                    ? "Completed (E_strict ✓)"
+                    : harborOutcome?.status === "failed"
+                      ? "Completed (E_strict failed)"
+                      : artifact.verdict
+                        ? `Verdict: ${artifact.verdict}`
+                        : rec.lateAdmitted
+                          ? "Completed (late-admitted)"
+                          : artifact.certainty?.shouldVerify
+                            ? "Completed (low token certainty)"
+                            : "Completed";
               rec.preview = artifact.summary;
             } else {
               tm.recordCost("wasted-stale", callTokens, 1);
@@ -2754,7 +3366,8 @@ export async function runOrchestratorEngine(
                   partialSalvageCandidates.set(rec.dispatchId, {
                     text: partialBody,
                     toolTrace: trace,
-                    filesModified: result.filesModified,
+                    filesModified: authoritativeFilesModified,
+                    filesRead: result.filesRead,
                     mediaMarkdown: result.mediaMarkdown,
                   });
                 }
@@ -2775,11 +3388,20 @@ export async function runOrchestratorEngine(
               rec.error = err instanceof Error ? err.message : String(err);
               rec.activity = rec.status === "cancelled" ? "Cancelled" : "Failed";
             }
+          } finally {
+            // Strict Windows-safe teardown order: ALWAYS release warm session & await process-tree exit BEFORE removing worktree!
+            if (warmLeaseKey) {
+              await deps.releaseWarmSession?.(warmLeaseKey).catch(() => undefined);
+            }
+            if (wtLease && deps.txnManager) {
+              await deps.txnManager.releaseWorktree(wtLease).catch(() => undefined);
+            }
           }
           emitUpdate();
         };
 
-        if (rec.mode === "workspace-write") {
+        const runSerializedInPlace = rec.mode === "workspace-write" && (!txnRun || txnRun.txnMode === "degraded-in-place");
+        if (runSerializedInPlace) {
           rec.activity = "Waiting for workspace write slot";
           emitUpdate();
           try {
@@ -2946,14 +3568,32 @@ export async function runOrchestratorEngine(
         if (rec.abortedStale || rec.staleRejected || rec.duplicateRejected) continue;
         const salvage = partialSalvageCandidates.get(rec.dispatchId);
         if (!salvage) continue;
-        if (
-          config.epochFencing !== false &&
-          (!tm.isModeAllowedByCurrentPermissions(rec.mode) ||
-            (tm.getWorkspaceAccess() === "read-only" && (salvage.filesModified?.length ?? 0) > 0))
-        ) {
+        const ex = executorByKey.get(rec.agentKey)!;
+        const salvagePremiseIds = rec.premiseIds && rec.premiseIds.length > 0 ? rec.premiseIds : ["req:mission", "perm:workspace"];
+        const salvageSnap = tm.snapshotPremises(salvagePremiseIds);
+        const salvageCostCat = rec.costCategory ?? defaultWaveCostCategory;
+        const salvageCorrGroups = [...new Set([rec.correlationGroup ?? `family:${ex.profile.family}`, ...salvageSnap.correlationGroups])];
+        const salvageLease: DispatchLease = {
+          dispatchId: rec.dispatchId,
+          agentKey: rec.agentKey,
+          taskTitle: rec.taskTitle,
+          mode: rec.mode,
+          startEpoch: rec.startEpoch ?? tm.getStateEpoch(),
+          premiseIds: [...salvagePremiseIds],
+          premiseSnapshot: rec.premiseSnapshot ?? salvageSnap.versions,
+          premiseDigests: plannedDigestsByDispatch.get(rec.dispatchId) ?? salvageSnap.digests,
+          dependsOnArtifacts: [...rec.dependsOnArtifacts],
+          correlationGroups: salvageCorrGroups,
+          actionFingerprint: rec.actionFingerprint ?? `${rec.dispatchId}:salvage`,
+          costCategory: salvageCostCat,
+          hedgeForArtifactId: rec.hedgeForArtifactId ?? null,
+          supersedesArtifactId: rec.supersedesArtifactId ?? null,
+          abortController: new AbortController(),
+        };
+        const salvageAdmission = tm.evaluateCommitAdmission(salvageLease, salvage.filesModified ?? []);
+        if (salvageAdmission.decision !== "admit" && salvageAdmission.decision !== "late-admit") {
           continue;
         }
-        const ex = executorByKey.get(rec.agentKey)!;
         const sections: string[] = [
           `> **Partial Salvage Notice**: Executor \`${rec.callsign}\` stopped early (${rec.error ?? rec.status}) after ${rec.toolCalls} tool call(s). Preserved partial observations below:`,
         ];
@@ -2977,23 +3617,31 @@ export async function runOrchestratorEngine(
           verifyArtifactId: null,
           extraMediaMarkdown: salvage.mediaMarkdown,
           extraFilesModified: salvage.filesModified,
+          extraFilesRead: salvage.filesRead,
           perspective: rec.perspective ?? null,
           salvagedPartial: true,
           createdAt: salvagedAt,
         });
-        const salvagePremiseIds = rec.premiseIds && rec.premiseIds.length > 0 ? rec.premiseIds : ["req:mission", "perm:workspace"];
-        const salvageSnap = tm.snapshotPremises(salvagePremiseIds);
-        tm.registerArtifact(artifact, {
-          premiseIds: salvagePremiseIds,
-          premiseSnapshot: rec.premiseSnapshot ?? salvageSnap.versions,
-          premiseDigests: plannedDigestsByDispatch.get(rec.dispatchId) ?? salvageSnap.digests,
-          dependsOnArtifacts: rec.dependsOnArtifacts,
-          correlationGroups: [...new Set([rec.correlationGroup ?? `family:${ex.profile.family}`, ...salvageSnap.correlationGroups])],
+        const justificationKind =
+          salvageCostCat === "preparation"
+            ? "anticipatory-hedge"
+            : salvageCostCat === "repair"
+              ? "repaired"
+              : "primary";
+        const autoEvents = tm.registerArtifact(artifact, {
+          premiseIds: salvageLease.premiseIds,
+          premiseSnapshot: salvageLease.premiseSnapshot,
+          premiseDigests: salvageLease.premiseDigests,
+          dependsOnArtifacts: salvageLease.dependsOnArtifacts,
+          correlationGroups: salvageCorrGroups,
           actionFingerprint: `${rec.actionFingerprint ?? rec.dispatchId}:salvage`,
-          justificationKind: "primary",
-          costCategory: rec.costCategory ?? defaultWaveCostCategory,
+          justificationKind,
+          costCategory: salvageCostCat,
           timestamp: salvagedAt,
         });
+        if (autoEvents.length > 0 || artifact.filesModified.length > 0) {
+          recentlyChangedArtifactIds.add(artifactId);
+        }
         view.blackboard.push(artifact);
         rec.artifactId = artifactId;
         rec.preview = artifact.summary;
@@ -3113,6 +3761,12 @@ export async function runOrchestratorEngine(
               !tm.certifyCompletionValidity().valid);
           if (synthRes.usage) {
             view.usage = addUsage(view.usage, synthRes.usage);
+            recordBudgetUsage(budgetLedger, {
+              usage: synthRes.usage,
+              locality: blueprint.orchestrator.locality,
+              isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+              family: blueprint.orchestrator.profile.family,
+            });
             tm.recordCost(staleAfterSynth ? "wasted-stale" : "coordination", synthRes.usage.totalTokens, 1);
           } else {
             tm.recordCost(staleAfterSynth ? "wasted-stale" : "coordination", 0, 1);
@@ -3202,6 +3856,11 @@ export async function runOrchestratorEngine(
     }
 
     finalizeEpisodeLearning();
+    const activeArts = view.blackboard.filter((a) => isArtifactActive(a));
+    const hadTamperOrEscape = activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
+    if (hadTamperOrEscape && !partialReason) {
+      partialReason = "One or more candidate patches were blocked by E_strict Harbor tamper or host-integrity checks.";
+    }
     const hadFailures = view.waves.some((w) => w.dispatches.some((d) => d.status === "failed" || d.status === "timed_out"));
     const finalStatus: "completed" | "partial" = partialReason || hadFailures ? "partial" : "completed";
     view.synthesis = finalSynthesis;
@@ -3210,6 +3869,53 @@ export async function runOrchestratorEngine(
     view.failure = partialReason;
     view.endedAt = isoAt(deps.now());
     await checkpoint();
+
+    deps.onEvent?.("run_completed", {
+      status: finalStatus,
+      waves: view.waves.length,
+      artifacts: view.blackboard.length,
+      harborStatus: view.harborSummary?.status ?? null,
+      totalTokens: budgetLedger.totalTokens,
+      estimatedCostUsd: budgetLedger.estimatedCostUsd,
+    });
+
+    // Phase 4 E_strict-Gated Procedural Skill Distillation:
+    // Emit skill candidates ONLY when the run completed cleanly with Harbor-passed, tamper-free, escape-free artifacts.
+    if (finalStatus === "completed" && !hadTamperOrEscape && deps.recordVerifiedSkill) {
+      const verifiedHarborArts = activeArts.filter(
+        (a) =>
+          a.harbor?.stage === "E_strict" &&
+          a.harbor.status === "passed" &&
+          !a.harbor.hostEscapeDetected &&
+          a.harbor.tamperedPaths.length === 0 &&
+          !a.hostEscapeDetected,
+      );
+      if (verifiedHarborArts.length > 0) {
+        const primary = verifiedHarborArts[verifiedHarborArts.length - 1]!;
+        deps.recordVerifiedSkill({
+          runId: input.runId,
+          sessionId: input.sessionId,
+          repoRoot: deps.repoRoot ?? null,
+          prompt: input.prompt,
+          strategy: config.strategy,
+          topologyId: blueprint.topologyId,
+          harborDigest: primary.harbor!.digest,
+          isolationTier: primary.harbor!.isolationTier,
+          verifiedChecks: primary.harbor!.command,
+          steps: view.waves.flatMap((w) =>
+            w.dispatches
+              .filter((d) => d.status === "completed")
+              .map((d) => ({
+                title: d.taskTitle,
+                stepKind: d.mode,
+                prompt: d.instructions.slice(0, 400),
+                verifier: d.verifyArtifactId ? { verifyArtifactId: d.verifyArtifactId } : undefined,
+              })),
+          ),
+          createdAt: view.endedAt,
+        });
+      }
+    }
 
     return {
       status: finalStatus,
@@ -3225,6 +3931,7 @@ export async function runOrchestratorEngine(
     view.failure = message;
     view.endedAt = isoAt(deps.now());
     await checkpoint();
+    deps.onEvent?.("run_failed", { status: view.status, error: message });
     return {
       status: view.status,
       view: cloneView(view),
@@ -3232,6 +3939,10 @@ export async function runOrchestratorEngine(
       failure: message,
     };
   } finally {
+    clearStreamThrottle();
     unsubscribeChanges?.();
+    if (txnRun && deps.txnManager) {
+      await deps.txnManager.endRun(txnRun).catch(() => undefined);
+    }
   }
 }

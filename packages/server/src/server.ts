@@ -74,10 +74,12 @@ import {
   probeProviderBinary,
   type ApiProviderKind,
   type BuiltinProviderId,
+  type ExecutorMode,
   type ProviderAccountRecord,
   type ProviderBinaryProbe,
   type ProviderCapabilities,
   type ProviderId,
+  type SessionExecutionPolicy,
   DEFAULT_ORCHESTRATOR_LIMITS,
   ZERO_USAGE,
   compileTeamBlueprint,
@@ -96,6 +98,7 @@ import {
 
 import {
   MultiProviderOrchestratorRunner,
+  NodeWorkspaceTxnManager,
   OrchestratorJobManager,
   buildOrchestratorCatalog,
   directEndpointFromAccount,
@@ -104,6 +107,7 @@ import {
 } from "./orchestrator/index.js";
 
 import { ApiAgentHost, extractKnownModelMeta } from "./providers/apiAgentHost.js";
+import { evaluateCertaintyGate } from "./providers/localHarness.js";
 import { extractLoginFailureMessage, parseProviderLoginOutput } from "./providers/loginParser.js";
 import {
   META_MUSE_CODE_MODEL_IDS,
@@ -292,6 +296,7 @@ export interface HostHandle {
   close(): Promise<unknown>;
   onExit?(listener: (exitInfo: HostExit) => void): void;
   forgetSession?(sessionId: string): void;
+  forgetSessionAsync?(sessionId: string): Promise<void>;
   readonly recentStderr?: string;
   readonly capabilities?: ProviderCapabilities;
 }
@@ -1311,6 +1316,7 @@ export class AncillaServer {
   private readonly museCliAuthCache = new Map<string, { at: number; ok: boolean }>();
   private resolvedAutoProvider: { providerId: ProviderId; accountId: string | null } | null = null;
   private voiceExtraFlagsUnsupported = false;
+  private orchestratorExtraFlagsUnsupported = false;
   private focusedUiContext: { sessionId: string | null; projectCwd: string | null; route: string | null; updatedAt: number } = {
     sessionId: null,
     projectCwd: null,
@@ -2422,13 +2428,61 @@ export class AncillaServer {
       writeReport: (thread, run, report, state) => this.writeResearchReport(thread, run, report, state),
       log: (message) => this.log(message),
     });
+    const orchestratorTxnManager =
+      this.options.dataDir !== ":memory:"
+        ? new NodeWorkspaceTxnManager({
+            dataDir: this.options.dataDir,
+            store: this.store,
+            log: (message) => this.log(message),
+          })
+        : null;
+    const cleanupOrchestratorSession = async (sid: string, control: boolean): Promise<void> => {
+      if (control) this.orchestratorControlSessions.delete(sid);
+      const hk = this.sessionHosts.get(sid);
+      const h = hk ? this.hosts.get(hk)?.handle : undefined;
+      if (h) {
+        await (h.forgetSessionAsync ? h.forgetSessionAsync(sid) : Promise.resolve(h.forgetSession?.(sid))).catch(() => undefined);
+      }
+      this.sessionHosts.delete(sid);
+      this.live.delete(sid);
+      this.researchOrigins.delete(sid);
+      this.approvalModeApplied.delete(sid);
+      this.effortApplied.delete(sid);
+      this.modelTrials.delete(sid);
+      this.notifyStats.delete(sid);
+    };
     this.orchestratorJobs = new OrchestratorJobManager({
       store: this.store,
+      txnManager: orchestratorTxnManager,
+      onVerifiedSkill: (candidate) => {
+        const assistant = this.assistantFor(false);
+        assistant?.enqueueVerifiedOrchestratorSkill(candidate);
+      },
       createRunner: (_record, thread) =>
         new MultiProviderOrchestratorRunner({
           startSession: (spec) => this.startOrchestratorSession(thread, spec),
           cleanupSession: (sid, control) => {
-            if (control) this.orchestratorControlSessions.delete(sid);
+            void cleanupOrchestratorSession(sid, control);
+          },
+          cleanupSessionAsync: (sid, control) => cleanupOrchestratorSession(sid, control),
+          getSessionCertainty: (sid) => {
+            const hk = this.sessionHosts.get(sid);
+            const h = hk ? this.hosts.get(hk)?.handle : undefined;
+            if (!(h instanceof ApiAgentHost)) return null;
+            const metrics = h.getLastRoundCertainty(sid);
+            if (!metrics) return null;
+            const gate = h.getLastCertaintyGate(sid) ?? evaluateCertaintyGate(metrics);
+            return {
+              tokenCount: metrics.tokenCount,
+              meanLogprob: metrics.meanLogprob,
+              perplexity: metrics.perplexity,
+              meanEntropyNats: metrics.meanEntropyNats,
+              meanMargin: metrics.meanMargin,
+              lowConfidenceTokens: metrics.lowConfidenceTokens,
+              lowConfidenceRatio: metrics.tokenCount > 0 ? metrics.lowConfidenceTokens / metrics.tokenCount : 0,
+              shouldVerify: gate.shouldVerify,
+              reasons: [...gate.reasons],
+            };
           },
           subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
           getDirectOpenAiEndpoint: (providerId, accountId) => {
@@ -9526,10 +9580,14 @@ export class AncillaServer {
   private hostKey(cwd: string, accountId: string | null, providerId: ProviderId = "muse", posture: HostPosture = "coding"): string {
     if (providerId === "muse") {
       const base = `${accountId ?? "default"}::${this.hostPathFor(cwd) || "__default__"}`;
-      return posture === "voice" ? `voice::${base}` : base;
+      return posture === "coding" ? base : `${posture}::${base}`;
     }
     const workspaceKey = providerId === "api" ? (cwd ? normalizeCwd(cwd) : "") : this.cliHostPathFor(cwd, providerId);
-    return `${providerId}::${accountId ?? "default"}::${workspaceKey || "__default__"}`;
+    const base = `${providerId}::${accountId ?? "default"}::${workspaceKey || "__default__"}`;
+    if (providerId !== "api" && (posture === "orchestrator-ro" || posture === "orchestrator-rw")) {
+      return `${posture}::${base}`;
+    }
+    return base;
   }
 
 
@@ -12367,12 +12425,25 @@ export class AncillaServer {
     }
     const threadContext = contextParts.length > 0 ? contextParts.join("\n\n").slice(0, 2800) : null;
 
+    let localRepoRoot: string | null = null;
+    if (hasWorkspace && found.cwd) {
+      try {
+        const resolvedLocal = await this.localRootFor(found.cwd);
+        if (resolvedLocal && existsSync(resolvedLocal)) {
+          localRepoRoot = resolvedLocal;
+        }
+      } catch {
+        localRepoRoot = null;
+      }
+    }
+
     return {
       sessionId,
       cwd: found.cwd,
       hasWorkspace,
       workspaceSnapshot,
       threadContext,
+      localRepoRoot,
     };
   }
 
@@ -12384,6 +12455,9 @@ export class AncillaServer {
       modelId: string;
       title: string;
       control: boolean;
+      mode?: ExecutorMode;
+      worktreePath?: string | null;
+      sessionPolicy?: SessionExecutionPolicy;
       giveUp?: AbortSignal;
     },
   ): Promise<TurnSession> {
@@ -12391,7 +12465,9 @@ export class AncillaServer {
       throw new Error("Ancilla is shutting down.");
     }
     const providerId = this.normalizeProviderId(spec.providerId);
-    const hostPosture: HostPosture = providerId === "muse" && spec.control ? "voice" : "coding";
+    const isReadOnly = spec.control || spec.mode === "pure-inference" || spec.mode === "read-only";
+    const hostPosture: HostPosture =
+      providerId === "api" ? "coding" : isReadOnly ? "orchestrator-ro" : "orchestrator-rw";
     const key = this.hostKey(thread.cwd, spec.accountId, providerId, hostPosture);
     await this.waitForStartSlot(key, spec.giveUp);
     if (this.closed) {
@@ -12418,16 +12494,33 @@ export class AncillaServer {
       if (spec.giveUp?.aborted) {
         throw new Error("Orchestrator stopped waiting for session start.");
       }
+      const targetCwd = spec.worktreePath?.trim() ? spec.worktreePath.trim() : thread.cwd;
       const workspaceRoot =
         providerId === "muse"
-          ? this.hostPathFor(thread.cwd)
+          ? this.hostPathFor(targetCwd)
           : providerId === "api"
-            ? await this.localRootFor(thread.cwd)
-            : this.cliHostPathFor(thread.cwd, providerId);
+            ? spec.worktreePath?.trim()
+              ? spec.worktreePath.trim()
+              : await this.localRootFor(thread.cwd)
+            : this.cliHostPathFor(targetCwd, providerId);
+      const effectivePolicy: SessionExecutionPolicy | undefined =
+        providerId === "muse"
+          ? undefined
+          : {
+              ...(spec.sessionPolicy ?? {
+                mode: spec.control
+                  ? "pure-inference"
+                  : spec.mode === "workspace-write"
+                    ? "workspace-write"
+                    : "read-only",
+              }),
+              explicitWorkspaceRoot: !thread.hasWorkspace ? "" : workspaceRoot,
+            };
       started = await host.manager.startSession({
         workspaceRoot,
         ...(spec.modelId ? { modelId: spec.modelId } : {}),
-        ...(spec.control && providerId !== "api" ? { approvalMode: "denyUnmatched" as const } : {}),
+        ...(isReadOnly ? { approvalMode: "denyUnmatched" as const } : {}),
+        ...(effectivePolicy ? { sessionPolicy: effectivePolicy } : {}),
       });
     } finally {
       spec.giveUp?.removeEventListener("abort", onGiveUp);
@@ -12460,7 +12553,7 @@ export class AncillaServer {
       sandboxDisabled: providerId === "muse" ? host.target.args.includes("--disable-sandbox") : null,
       providerId,
       accountId: spec.accountId,
-      ...(hostPosture === "voice" ? { hostPosture: "voice" as const } : {}),
+      ...(hostPosture !== "coding" ? { hostPosture } : {}),
     });
     this.store.updateSession(started.sessionId, { archived: true });
     if (spec.control) {
@@ -12533,6 +12626,12 @@ export class AncillaServer {
       return true;
     }
 
+    if (method === "GET" && path === "/api/orchestrator/calibration") {
+      const calibrations = this.store.listOrchestratorCalibrations(200);
+      this.json(res, 200, { calibrations });
+      return true;
+    }
+
     if (method === "POST" && path === "/api/orchestrator/blueprint") {
       const body = await this.readBody(req);
       const orchestrator = this.parseOrchestratorSelection(body["orchestrator"], "orchestrator");
@@ -12559,6 +12658,17 @@ export class AncillaServer {
           correlationAware: typeof body["correlationAware"] === "boolean" ? body["correlationAware"] : undefined,
           dependencyAudit: typeof body["dependencyAudit"] === "boolean" ? body["dependencyAudit"] : undefined,
           epochFencing: typeof body["epochFencing"] === "boolean" ? body["epochFencing"] : undefined,
+          txnIsolation: body["txnIsolation"] as OrchestratorConfig["txnIsolation"],
+          harborPolicy: body["harborPolicy"] as OrchestratorConfig["harborPolicy"],
+          harborTestCommand: Array.isArray(body["harborTestCommand"])
+            ? body["harborTestCommand"].filter((s): s is string => typeof s === "string")
+            : undefined,
+          warmMicroLoopMaxTurns:
+            typeof body["warmMicroLoopMaxTurns"] === "number" ? body["warmMicroLoopMaxTurns"] : undefined,
+          allowUntrustedAcpWrites:
+            typeof body["allowUntrustedAcpWrites"] === "boolean" ? body["allowUntrustedAcpWrites"] : undefined,
+          maxTotalTokens: typeof body["maxTotalTokens"] === "number" ? body["maxTotalTokens"] : undefined,
+          maxCostUsd: typeof body["maxCostUsd"] === "number" ? body["maxCostUsd"] : undefined,
         },
         hasWorkspace,
       );
@@ -12651,6 +12761,17 @@ export class AncillaServer {
           correlationAware: typeof rawConfig["correlationAware"] === "boolean" ? rawConfig["correlationAware"] : undefined,
           dependencyAudit: typeof rawConfig["dependencyAudit"] === "boolean" ? rawConfig["dependencyAudit"] : undefined,
           epochFencing: typeof rawConfig["epochFencing"] === "boolean" ? rawConfig["epochFencing"] : undefined,
+          txnIsolation: rawConfig["txnIsolation"] as OrchestratorConfig["txnIsolation"],
+          harborPolicy: rawConfig["harborPolicy"] as OrchestratorConfig["harborPolicy"],
+          harborTestCommand: Array.isArray(rawConfig["harborTestCommand"])
+            ? rawConfig["harborTestCommand"].filter((s): s is string => typeof s === "string")
+            : undefined,
+          warmMicroLoopMaxTurns:
+            typeof rawConfig["warmMicroLoopMaxTurns"] === "number" ? rawConfig["warmMicroLoopMaxTurns"] : undefined,
+          allowUntrustedAcpWrites:
+            typeof rawConfig["allowUntrustedAcpWrites"] === "boolean" ? rawConfig["allowUntrustedAcpWrites"] : undefined,
+          maxTotalTokens: typeof rawConfig["maxTotalTokens"] === "number" ? rawConfig["maxTotalTokens"] : undefined,
+          maxCostUsd: typeof rawConfig["maxCostUsd"] === "number" ? rawConfig["maxCostUsd"] : undefined,
         },
         thread.hasWorkspace,
       );
@@ -12771,7 +12892,7 @@ export class AncillaServer {
       return true;
     }
 
-    const runMatch = path.match(/^\/api\/orchestrator\/runs\/([^/]+)(?:\/(stop|events))?$/);
+    const runMatch = path.match(/^\/api\/orchestrator\/runs\/([^/]+)(?:\/(stop|events|resume))?$/);
     if (!runMatch) return false;
 
     const runId = this.segment(runMatch[1] as string);
@@ -12783,6 +12904,34 @@ export class AncillaServer {
 
     if (method === "GET" && !action) {
       this.json(res, 200, { run: this.orchestratorJobs.view(record) });
+      return true;
+    }
+
+    if (method === "GET" && action === "events") {
+      const afterSeq = Number(url.searchParams.get("afterSeq") ?? 0);
+      const events = this.store.listOrchestratorEvents(runId, Number.isFinite(afterSeq) ? afterSeq : 0);
+      const harborRuns = this.store.listOrchestratorHarborRuns(runId);
+      this.json(res, 200, { events, harborRuns });
+      return true;
+    }
+
+    if (method === "POST" && action === "resume") {
+      if (this.orchestratorJobs.isActive(runId)) {
+        this.json(res, 200, { run: this.orchestratorJobs.view(record) });
+        return true;
+      }
+      if (this.orchestratorJobs.hasLiveRun(record.sessionId)) {
+        throw new HttpError(409, "This thread already has an orchestration run in progress.");
+      }
+      if (record.status !== "interrupted" && record.status !== "partial" && record.status !== "failed") {
+        throw new HttpError(409, `Cannot resume orchestration run in status "${record.status}".`);
+      }
+      const thread = await this.buildOrchestratorThreadContext(record.sessionId);
+      if (!thread) {
+        throw new HttpError(404, "Unknown session.");
+      }
+      const resumed = this.orchestratorJobs.resume(record, thread);
+      this.json(res, 200, { run: resumed });
       return true;
     }
 
@@ -12882,8 +13031,13 @@ export class AncillaServer {
     }
     const sessionMatch = this.store.findSession(targetSessionId);
     const resolvedProvider = this.normalizeProviderId(sessionMatch?.session.providerId);
+    const savedPosture = sessionMatch?.session.hostPosture;
     const hostPosture: HostPosture =
-      resolvedProvider === "muse" && sessionMatch?.session.hostPosture === "voice" ? "voice" : "coding";
+      resolvedProvider === "api" || !savedPosture
+        ? "coding"
+        : resolvedProvider !== "muse" && savedPosture === "voice"
+          ? "coding"
+          : savedPosture;
     return this.hostFor(
       sessionMatch?.cwd ?? "",
       sessionMatch?.session.accountId ?? null,
@@ -12907,7 +13061,14 @@ export class AncillaServer {
     targetProviderId: ProviderId = "muse",
     targetPosture: HostPosture = "coding",
   ): Promise<ManagedHost> {
-    const effectivePosture: HostPosture = targetProviderId === "muse" ? targetPosture : "coding";
+    const effectivePosture: HostPosture =
+      targetProviderId === "api"
+        ? "coding"
+        : targetProviderId === "muse"
+          ? targetPosture
+          : targetPosture === "orchestrator-ro" || targetPosture === "orchestrator-rw"
+            ? targetPosture
+            : "coding";
     if (targetProviderId === "muse") {
       await this.ensureLinuxMuseStorage(targetAccountId);
       await this.museRuntime();
@@ -12936,7 +13097,14 @@ export class AncillaServer {
     const startupPromise =
       targetProviderId === "muse"
         ? this.spawnHost(hostRegistrationKey, workspaceCwd, targetAccountId, lifecycleToken, effectivePosture)
-        : this.spawnProviderHost(hostRegistrationKey, workspaceCwd, targetAccountId, targetProviderId, lifecycleToken);
+        : this.spawnProviderHost(
+            hostRegistrationKey,
+            workspaceCwd,
+            targetAccountId,
+            targetProviderId,
+            lifecycleToken,
+            effectivePosture,
+          );
 
     this.starting.set(hostRegistrationKey, startupPromise);
     this.startTokens.set(hostRegistrationKey, lifecycleToken);
@@ -12960,8 +13128,14 @@ export class AncillaServer {
     hostPosture: HostPosture = "coding",
   ): Promise<ManagedHost> {
     const quotaGen = profileAccountId ? this.quotaAccountGenerations.get(profileAccountId) ?? 0 : 0;
-    const voiceFlagsActive = hostPosture === "voice" && !this.voiceExtraFlagsUnsupported;
-    let serveTargetConfig = await this.serveTargetFor(workspaceCwd, profileAccountId, hostPosture, !voiceFlagsActive);
+    const isVoicePosture = hostPosture === "voice";
+    const isOrchestratorPosture = hostPosture === "orchestrator-ro" || hostPosture === "orchestrator-rw";
+    const extraFlagsActive = isVoicePosture
+      ? !this.voiceExtraFlagsUnsupported
+      : isOrchestratorPosture
+        ? !this.orchestratorExtraFlagsUnsupported
+        : false;
+    let serveTargetConfig = await this.serveTargetFor(workspaceCwd, profileAccountId, hostPosture, !extraFlagsActive);
     if (profileAccountId) {
       this.removedQuotaAccounts.delete(profileAccountId);
     }
@@ -12981,8 +13155,8 @@ export class AncillaServer {
       initResultData = (await hostProcessHandle.start(ANCILLA_VERSION)) as typeof initResultData;
     } catch (startErr) {
       if (
-        hostPosture === "voice" &&
-        voiceFlagsActive &&
+        (isVoicePosture || isOrchestratorPosture) &&
+        extraFlagsActive &&
         !(startErr instanceof HostStartTimeoutError) &&
         !startTokenObj.abandoned &&
         !this.closed
@@ -12990,7 +13164,7 @@ export class AncillaServer {
         startTokenObj.handle = null;
         closeInBackground(hostProcessHandle);
         const errMsg = startErr instanceof Error ? startErr.message : String(startErr);
-        this.log(`voice host rejected extended CLI flags (${errMsg}); retrying with degraded voice flags`);
+        this.log(`${hostPosture} host rejected extended CLI flags (${errMsg}); retrying with degraded flags`);
 
         serveTargetConfig = await this.serveTargetFor(workspaceCwd, profileAccountId, hostPosture, true);
         this.assertStartWanted(startTokenObj, "Muse");
@@ -12998,7 +13172,11 @@ export class AncillaServer {
         startTokenObj.handle = hostProcessHandle;
         try {
           initResultData = (await hostProcessHandle.start(ANCILLA_VERSION)) as typeof initResultData;
-          this.voiceExtraFlagsUnsupported = true;
+          if (isVoicePosture) {
+            this.voiceExtraFlagsUnsupported = true;
+          } else {
+            this.orchestratorExtraFlagsUnsupported = true;
+          }
         } catch (degradedErr) {
           if (!startTokenObj.closing) {
             startTokenObj.closing = true;
@@ -13465,20 +13643,43 @@ export class AncillaServer {
       profileEnvMap = this.profiles.envFor(prof);
     }
 
-    const sandboxIsDisabled = Boolean(this.store.getSandboxSettings().disabled);
-    const yoloEnabled = hostPosture === "voice" ? false : this.store.getYoloSettings().enabled;
-    const extraArgsList: readonly string[] =
-      hostPosture === "voice" && !degradeVoiceFlags && !this.voiceExtraFlagsUnsupported
-        ? [
-            "--preset",
-            "empty",
-            "--disable-write",
-            "--disable-shell",
-            "--disable-request-user-input",
-            "-c",
-            'runtime_capabilities={"plugin:tbh-reminders:reminder:memory-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:skill-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:goal-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:todo-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:scope-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:verify-reminder":{"enabled":false}}',
-          ]
-        : [];
+    const sandboxIsDisabled = hostPosture === "coding" && Boolean(this.store.getSandboxSettings().disabled);
+    const yoloEnabled = hostPosture === "coding" && this.store.getYoloSettings().enabled;
+    const disableRemindersCfg =
+      'runtime_capabilities={"plugin:tbh-reminders:reminder:memory-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:skill-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:goal-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:todo-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:scope-reminder":{"enabled":false},"plugin:tbh-reminders:reminder:verify-reminder":{"enabled":false}}';
+    let extraArgsList: readonly string[] = [];
+    if (hostPosture === "voice" && !degradeVoiceFlags && !this.voiceExtraFlagsUnsupported) {
+      extraArgsList = [
+        "--preset",
+        "empty",
+        "--disable-write",
+        "--disable-shell",
+        "--disable-request-user-input",
+        "-c",
+        disableRemindersCfg,
+      ];
+    } else if (hostPosture === "orchestrator-ro") {
+      extraArgsList =
+        !degradeVoiceFlags && !this.orchestratorExtraFlagsUnsupported
+          ? [
+              "--preset",
+              "empty",
+              "--disable-write",
+              "--disable-shell",
+              "--disable-request-user-input",
+              "--sandbox-network",
+              "restricted",
+              "--no-session-log",
+              "-c",
+              disableRemindersCfg,
+            ]
+          : ["--preset", "empty", "--disable-write", "--disable-shell", "--disable-request-user-input"];
+    } else if (hostPosture === "orchestrator-rw") {
+      extraArgsList =
+        !degradeVoiceFlags && !this.orchestratorExtraFlagsUnsupported
+          ? ["--disable-request-user-input", "--sandbox-network", "restricted", "--no-session-log", "-c", disableRemindersCfg]
+          : ["--disable-request-user-input"];
+    }
 
     const constructedServeArgs = [
       "serve",
@@ -15378,6 +15579,7 @@ export class AncillaServer {
     accountId: string | null,
     providerId: ProviderId,
     token: StartToken,
+    hostPosture: HostPosture = "coding",
   ): Promise<ManagedHost> {
     const descriptor = descriptorForProvider(providerId);
     const label = descriptor.displayName;
@@ -15459,6 +15661,7 @@ export class AncillaServer {
       const runtime =
         (account?.runtimeOverride as MuseRuntime | null) ??
         (probe && probe.runtime !== "builtin" ? probe.runtime : (this.options.platform === "win32" ? "native" : "posix"));
+      const isOrchestratorPosture = hostPosture === "orchestrator-ro" || hostPosture === "orchestrator-rw";
       const plan = planProviderServe({
         providerId,
         platform: this.options.platform,
@@ -15467,9 +15670,12 @@ export class AncillaServer {
         binaryPath: account?.binaryPath ?? probe?.binaryPath ?? null,
         customArgs: account && account.customArgs.length > 0 ? account.customArgs : null,
         cwd: this.spawnCwdFor(cwd),
-        sandboxDisabled: this.store.getSandboxSettings().disabled,
-        yoloEnabled: this.store.getYoloSettings().enabled,
+        sandboxDisabled: isOrchestratorPosture ? false : this.store.getSandboxSettings().disabled,
+        yoloEnabled: isOrchestratorPosture ? false : this.store.getYoloSettings().enabled,
       });
+      if (providerId === "copilot" && hostPosture === "orchestrator-ro") {
+        plan.args.push("--deny-tool", "write", "--deny-tool", "shell", "--deny-tool", "url");
+      }
       const env = isolator.buildCliEnv({
         providerId,
         accountId,
@@ -15479,7 +15685,7 @@ export class AncillaServer {
       const boundAddr = this.server?.address();
       const mcpPort = boundAddr && typeof boundAddr === "object" ? boundAddr.port : this.options.port;
       const mcpEnv: Record<string, string> =
-        mcpPort > 0
+        !isOrchestratorPosture && mcpPort > 0
           ? {
               ANCILLA_ASSISTANT_MCP_URL: `http://127.0.0.1:${mcpPort}/api/assistant/mcp`,
               ANCILLA_ASSISTANT_MCP_TOKEN: this.assistantMcpToken,
@@ -15488,7 +15694,7 @@ export class AncillaServer {
       const baseCliEnv = Object.fromEntries(
         Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
       );
-      if (plan.viaWsl && mcpPort > 0) {
+      if (plan.viaWsl && !isOrchestratorPosture && mcpPort > 0) {
         const existingWslEnv = baseCliEnv["WSLENV"] ? `${baseCliEnv["WSLENV"]}:` : "";
         baseCliEnv["WSLENV"] = `${existingWslEnv}ANCILLA_ASSISTANT_MCP_URL/u:ANCILLA_ASSISTANT_MCP_TOKEN/u`;
       }

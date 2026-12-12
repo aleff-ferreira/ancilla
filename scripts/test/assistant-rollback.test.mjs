@@ -40,7 +40,7 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     const dir = await makeData();
     const out = run(dir, "--status");
     assert.equal(out.status, 0, out.stderr);
-    assert.match(out.stdout, /schema version 11/);
+    assert.match(out.stdout, /schema version 12/);
     assert.match(out.stdout, /1: memory and profile/);
     assert.match(out.stdout, /2: tasks and schedules/);
     assert.match(out.stdout, /3: conversations/);
@@ -51,11 +51,24 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
     assert.match(out.stdout, /8: cls bi-temporal graph and user model/);
     assert.match(out.stdout, /9: camel dag executive stigmergy and skills/);
     assert.match(out.stdout, /10: companion devices and bidirectional sync/);
+    assert.match(out.stdout, /11: voice task assignments/);
+    assert.match(out.stdout, /12: orchestrator verified skill provenance/);
   });
 
-  test("steps back cleanly across v11 -> v10 -> v9 -> v8 -> v7 -> v6 under foreign_keys = ON while preserving notes and exports", async () => {
+  test("steps back cleanly across v12 -> v11 -> v10 -> v9 -> v8 -> v7 -> v6 under foreign_keys = ON while preserving notes and exports", async () => {
     const dir = await makeData();
-    assert.equal(tables(dir).version, 11);
+    assert.equal(tables(dir).version, 12);
+    const db12 = new DatabaseSync(join(dir, "assistant.db"));
+    const cols12 = db12.prepare("PRAGMA table_info(procedural_skills)").all().map((c) => c.name);
+    db12.close();
+    assert.ok(cols12.includes("source_run_id") && cols12.includes("harbor_digest") && cols12.includes("isolation_tier"));
+    assert.equal(run(dir, "11").status, 0);
+    const eleven = tables(dir);
+    assert.equal(eleven.version, 11);
+    const db11 = new DatabaseSync(join(dir, "assistant.db"));
+    const cols11 = db11.prepare("PRAGMA table_info(procedural_skills)").all().map((c) => c.name);
+    db11.close();
+    assert.ok(!cols11.includes("source_run_id") && !cols11.includes("harbor_digest") && !cols11.includes("isolation_tier"));
     assert.equal(run(dir, "10").status, 0);
     const ten = tables(dir);
     assert.equal(ten.version, 10);
@@ -153,13 +166,13 @@ describe("rolling the assistant's database back", { skip: built ? false : "the s
 
   test("refuses a version it is not at or above, a missing file and a missing argument", async () => {
     const dir = await makeData();
+    assert.equal(run(dir, "13").status, 2);
     assert.equal(run(dir, "12").status, 2);
-    assert.equal(run(dir, "11").status, 2);
     assert.equal(run(dir, "x").status, 2);
     assert.equal(run(dir).status, 2);
     const empty = mkdtempSync(join(tmpdir(), "ancilla-rollback-empty-"));
     dirs.push(empty);
     assert.equal(run(empty, "0").status, 1);
-    assert.equal(tables(dir).version, 11, "nothing was changed by the refusals");
+    assert.equal(tables(dir).version, 12, "nothing was changed by the refusals");
   });
 });

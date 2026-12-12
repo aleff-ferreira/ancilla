@@ -635,6 +635,58 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           {run.blueprint.executors.length} executor{run.blueprint.executors.length === 1 ? "" : "s"}
         </span>
 
+        {run.txnMode ? (
+          <span
+            className={cn(
+              "rounded-md px-2 py-0.5 font-mono text-[10px]",
+              run.txnMode === "degraded-in-place"
+                ? "bg-warn-soft/80 text-warn-text"
+                : "bg-sunken text-muted",
+            )}
+            title={`Transactional workspace mode: ${run.txnMode}`}
+          >
+            {run.txnMode === "git-worktree" ? "Worktree" : run.txnMode === "nongit-shadow" ? "Shadow" : "In-Place"}
+          </span>
+        ) : null}
+
+        {run.harborSummary ? (
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-medium",
+              run.harborSummary.status === "passed"
+                ? "bg-ok-soft text-ok-text"
+                : run.harborSummary.status === "tampered" || run.harborSummary.hostEscapeDetected
+                  ? "bg-danger-soft text-danger-text"
+                  : run.harborSummary.status === "failed"
+                    ? "bg-warn-soft text-warn-text"
+                    : "bg-sunken text-subtle",
+            )}
+            title={run.harborSummary.outputExcerpt?.slice(0, 240) ?? `Harbor ${run.harborSummary.stage}: ${run.harborSummary.status}`}
+          >
+            <ShieldCheckIcon size={10} />
+            {run.harborSummary.stage}
+            {run.harborSummary.status === "passed"
+              ? run.harborSummary.executedTests !== null
+                ? ` ${run.harborSummary.passedTests ?? 0}/${run.harborSummary.executedTests}`
+                : " pass"
+              : ` ${run.harborSummary.status}`}
+          </span>
+        ) : null}
+
+        {run.budgetLedger && (run.budgetLedger.maxTotalTokens !== null || run.budgetLedger.maxCostUsd !== null) ? (
+          <span
+            className={cn(
+              "rounded-md px-2 py-0.5 font-mono text-[10px] tabular-nums",
+              run.budgetLedger.exceeded ? "bg-warn-soft text-warn-text" : "bg-sunken text-subtle",
+            )}
+            title={run.budgetLedger.exceededReason ?? "Orchestrator budget ledger"}
+          >
+            {run.budgetLedger.maxCostUsd !== null
+              ? `$${run.budgetLedger.estimatedCostUsd.toFixed(3)}/$${run.budgetLedger.maxCostUsd.toFixed(2)}`
+              : `${formatTokens(run.budgetLedger.totalTokens)}/${formatTokens(run.budgetLedger.maxTotalTokens ?? 0)}`}
+          </span>
+        ) : null}
+
         <span className="min-w-0 flex-1" />
 
         <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
@@ -699,6 +751,15 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               </MenuItem>
             </MenuContent>
           </Menu>
+        ) : run.status === "interrupted" ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void controller.resumeOrchestratorRun(run.runId)}
+            className="h-7 gap-1 px-2 text-xs text-brand-text hover:bg-brand-soft"
+          >
+            <span>Resume</span>
+          </Button>
         ) : null}
       </header>
 

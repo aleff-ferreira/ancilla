@@ -1,4 +1,5 @@
 import { computeSemanticDigest, extractFileReferencesFromText } from "./resilience.js";
+import type { ProviderIsolationTier } from "../providers/types.js";
 import type {
   CompiledExecutorSpec,
   ExecutorMode,
@@ -11,6 +12,21 @@ import type {
   PlannedDispatch,
   VerificationVerdict,
 } from "./types.js";
+import type { HarborVerificationSummary, TaintTag } from "./txnTypes.js";
+
+/** Strict JSON Schema for structured independent verification verdicts (`outputSchema` / `--json-schema`). */
+export const ORCHESTRATOR_VERDICT_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "rationale", "keyFindings", "counterexamples", "confidence"],
+  properties: {
+    verdict: { type: "string", enum: ["verified", "issues-found", "contradicted"] },
+    rationale: { type: "string" },
+    keyFindings: { type: "array", items: { type: "string" } },
+    counterexamples: { type: "array", items: { type: "string" } },
+    confidence: { type: "string", enum: ["high", "medium", "low"] },
+  },
+} as const;
 
 export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
   type: "object",
@@ -643,7 +659,7 @@ function extractSectionLines(text: string, headingPattern: RegExp): string[] {
 }
 
 function extractConfidence(text: string): "high" | "medium" | "low" | null {
-  const inline = /(?:\*{1,2})?\bconfidence(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?(high|medium|low)\b/i.exec(text);
+  const inline = /(?:\*{1,2})?\bconfidence(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?\s*(high|medium|low)\b/i.exec(text);
   if (inline) {
     const v = inline[1]!.toLowerCase();
     return v === "high" || v === "medium" || v === "low" ? v : null;
@@ -656,24 +672,81 @@ function extractConfidence(text: string): "high" | "medium" | "low" | null {
   return null;
 }
 
-function extractVerdict(text: string, isVerification: boolean): VerificationVerdict | null {
-  if (!isVerification) return null;
-  const inline = /(?:\*{1,2})?\bverdict(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?(verified|issues[-_\s]?found|contradicted|pass|fail)\b/i.exec(text);
-  const heading = /^#{1,4}\s*verdict\s*\n+\s*(?:[-*]\s*)?(?:\*{1,2})?(verified|issues[-_\s]?found|contradicted|pass|fail)\b/im.exec(text);
+const NEGATED_OR_RESOLVED_FINDING_RE =
+  /(?:^|\b)(?:(?:no|zero|0|without|neither|none of the)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|issues?|flaws?|bugs?|warnings?|gaps?|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?)(?:\s*(?:,|or|and|nor)\s*(?:no\s+)?(?:[a-z0-9_-]+\s+){0,2}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|issues?|flaws?|bugs?|warnings?|gaps?|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?))*|(?:fixed|resolved|addressed|cleared|corrected|eliminated)\s+(?:all\s+|every\s+|the\s+|this\s+|that\s+)?(?:contradict\w*|issues?|flaws?|bugs?|warnings?|gaps?|edge\s+cases?)|(?:not|never|isn't|aren't|wasn't|weren't)\s+(?:contradict\w*|falsif\w*|incorrect|flaw\w*|missing\b))\b/gi;
+
+function normalizeParsedVerdict(raw: string): VerificationVerdict | null {
+  const lower = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (lower === "verified" || lower === "pass" || lower === "passed") return "verified";
+  if (lower === "contradicted") return "contradicted";
+  if (lower === "issues-found" || lower === "fail" || lower === "failed") return "issues-found";
+  return null;
+}
+
+function tryExtractJsonVerdict(text: string): VerificationVerdict | null {
+  const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  const candidates: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = fencedRegex.exec(text)) !== null) {
+    if (match[1]) candidates.push(match[1].trim());
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  }
+  for (const candidate of candidates) {
+    if (!candidate.includes("{") || !candidate.includes("verdict")) continue;
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && typeof parsed["verdict"] === "string") {
+        const normalized = normalizeParsedVerdict(parsed["verdict"]);
+        if (normalized) return normalized;
+      }
+    } catch {
+      /* ignore malformed JSON candidates */
+    }
+  }
+  return null;
+}
+
+export function extractVerdictWithMeta(
+  text: string,
+  isVerification: boolean,
+): { verdict: VerificationVerdict | null; fallback: boolean } {
+  if (!isVerification) return { verdict: null, fallback: false };
+  const jsonVerdict = tryExtractJsonVerdict(text);
+  if (jsonVerdict) return { verdict: jsonVerdict, fallback: false };
+
+  const inline = /(?:\*{1,2})?\bverdict(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?\s*(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b/i.exec(text);
+  const heading = /^#{1,4}\s*verdict\s*\n+\s*(?:[-*]\s*)?(?:\*{1,2})?(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b/im.exec(text);
   const m = inline ?? heading;
   if (m) {
-    const raw = m[1]!.toLowerCase();
-    if (raw === "verified" || raw === "pass") return "verified";
-    if (raw === "contradicted") return "contradicted";
-    return "issues-found";
+    const normalized = normalizeParsedVerdict(m[1]!);
+    if (normalized) return { verdict: normalized, fallback: false };
   }
-  if (/\b(?:contradict|falsif|incorrect|critical bug|fatal flaw)\b/i.test(text)) {
-    return "contradicted";
+
+  // Strip explicitly negated or resolved findings before scanning heuristic issue keywords
+  // so phrases like "No contradictions or incorrect claims found" or "fixed the bug" never trigger false failures.
+  const stripped = stripThinkBlocks(text).replace(NEGATED_OR_RESOLVED_FINDING_RE, " ");
+  if (/\b(?:contradict\w*|falsif\w*|incorrect|critical bug\w*|fatal flaw\w*)\b/i.test(stripped)) {
+    return { verdict: "contradicted", fallback: true };
   }
-  if (/\b(?:issue|flaw|bug|warning|gap|missing|edge case)\b/i.test(text)) {
-    return "issues-found";
+  if (/\b(?:issue\w*|flaw\w*|bug\w*|warning\w*|gap\w*|missing|edge case\w*)\b/i.test(stripped)) {
+    return { verdict: "issues-found", fallback: true };
   }
-  return "verified";
+  if (
+    /\b(?:verified|confirmed accurate|all checks pass(?:ed)?|passes? all checks|no contradictions|no issues found|zero issues|looks good|lgtm)\b/i.test(
+      text,
+    )
+  ) {
+    return { verdict: "verified", fallback: true };
+  }
+  // Ambiguous prose with no explicit verdict or clean confirmation defaults conservatively to issues-found.
+  return { verdict: "issues-found", fallback: true };
+}
+
+export function extractVerdict(text: string, isVerification: boolean): VerificationVerdict | null {
+  return extractVerdictWithMeta(text, isVerification).verdict;
 }
 
 function buildCompactSummary(text: string, keyFindings: readonly string[]): string {
@@ -707,6 +780,10 @@ export function buildBlackboardArtifact(params: {
   certainty?: OrchestratorCertaintyMetrics | null;
   perspective?: string | null;
   salvagedPartial?: boolean;
+  harbor?: HarborVerificationSummary | null;
+  taintTags?: readonly TaintTag[];
+  isolationTier?: ProviderIsolationTier;
+  hostEscapeDetected?: boolean;
   createdAt: string;
 }): OrchestratorArtifact {
   const content = stripThinkBlocks(params.rawText);
@@ -734,7 +811,8 @@ export function buildBlackboardArtifact(params: {
 
   const certainty = params.certainty ?? null;
   const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : extractConfidence(content);
-  const verdict = extractVerdict(content, Boolean(params.verifyArtifactId));
+  const verdictMeta = extractVerdictWithMeta(content, Boolean(params.verifyArtifactId));
+  const verdict = verdictMeta.verdict;
   const summary = buildCompactSummary(content, keyFindings);
   const filesModified = [...filesSet];
   const filesRead = [...filesReadSet];
@@ -772,6 +850,11 @@ export function buildBlackboardArtifact(params: {
     verifiedArtifactId: params.verifyArtifactId,
     ...(params.perspective ? { perspective: params.perspective } : {}),
     ...(params.salvagedPartial ? { salvagedPartial: true } : {}),
+    ...(params.harbor ? { harbor: params.harbor } : {}),
+    ...(params.taintTags && params.taintTags.length > 0 ? { taintTags: [...new Set(params.taintTags)] } : {}),
+    ...(params.isolationTier ? { isolationTier: params.isolationTier } : {}),
+    ...(params.hostEscapeDetected ? { hostEscapeDetected: true } : {}),
+    ...(verdictMeta.fallback ? { verdictParseFallback: true } : {}),
     decisionDigest,
     createdAt: params.createdAt,
   };

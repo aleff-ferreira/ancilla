@@ -10,6 +10,7 @@ import {
   type CanonicalTurnContext,
 } from "./canonicalRuntime.js";
 import { StdioJsonRpcPeer, type StdioJsonRpcPeerOptions } from "./jsonRpcStdio.js";
+import { buildBwrapArgs, isProtectedProjectPath, killProcessTree, probeBwrapAvailability } from "./processTree.js";
 import {
   projectWorkingMemoryPacket,
   renderWorkingMemoryPacket,
@@ -21,6 +22,7 @@ import {
   type AgentHostStartResult,
   type ProviderCapabilities,
   type ProviderId,
+  type SessionExecutionPolicy,
   type SessionJournal,
 } from "./types.js";
 
@@ -30,6 +32,7 @@ const MAX_TERMINAL_BUFFER = 256 * 1024;
 interface ManagedTerminal {
   id: string;
   sessionId: string;
+  canonicalSessionId: string;
   child: ChildProcess;
   output: string;
   truncated: boolean;
@@ -58,20 +61,47 @@ function str(value: unknown): string | null {
 const SENSITIVE_TERMINAL_ENV_RE =
   /(?:^ANCILLA_|_API_KEY$|_API_TOKEN$|_SECRET$|_SECRET_ACCESS_KEY$|_SESSION_TOKEN$|_AUTH_TOKEN$|_ACCESS_TOKEN$|_REFRESH_TOKEN$|_PRIVATE_KEY$|_PASSWORD$|^GH_TOKEN$|^GITHUB_TOKEN$|^COPILOT_GITHUB_TOKEN$|^HF_TOKEN$|^NPM_TOKEN$)/i;
 
-function scrubbedTerminalEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+function scrubbedTerminalEnv(
+  policy?: SessionExecutionPolicy,
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
     if (SENSITIVE_TERMINAL_ENV_RE.test(key)) continue;
     clean[key] = value;
   }
+  if (policy?.preserveSymlinks) {
+    clean["NODE_PRESERVE_SYMLINKS"] = "1";
+    clean["NODE_PRESERVE_SYMLINKS_MAIN"] = "1";
+  }
+  if (policy?.worktreeTmpDir) {
+    clean["TMPDIR"] = policy.worktreeTmpDir;
+    clean["TEMP"] = policy.worktreeTmpDir;
+    clean["TMP"] = policy.worktreeTmpDir;
+  }
+  if (policy?.disableNetwork || policy?.worktreeTmpDir) {
+    clean["npm_config_offline"] = "true";
+  }
   return clean;
+}
+
+async function isPathWithinRoots(candidateReal: string, allowedRoots: readonly string[]): Promise<boolean> {
+  for (const allowed of allowedRoots) {
+    const allowedReal = await realpath(resolve(allowed)).catch(() => null);
+    if (!allowedReal) continue;
+    const prefix = allowedReal.endsWith(sep) ? allowedReal : `${allowedReal}${sep}`;
+    if (candidateReal === allowedReal || candidateReal.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function confinePath(
   workspaceRoot: string,
   targetPath: string,
-  options: { allowMissingLeaf?: boolean } = {},
+  options: { allowMissingLeaf?: boolean; allowedReadOnlyLinkRoots?: readonly string[] } = {},
 ): Promise<string> {
   const root = resolve(workspaceRoot);
   const resolved = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
@@ -82,6 +112,7 @@ async function confinePath(
 
   const realRoot = await realpath(root).catch(() => root);
   const realRootPrefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  const readOnlyLinkRoots = !options.allowMissingLeaf ? (options.allowedReadOnlyLinkRoots ?? []) : [];
 
   const segments = rel ? rel.split(sep).filter((s) => s.length > 0 && s !== ".") : [];
   let cursor = root;
@@ -91,7 +122,12 @@ async function confinePath(
     if (!info) continue;
     if (info.isSymbolicLink()) {
       const targetReal = await realpath(cursor).catch(() => null);
-      if (!targetReal || (targetReal !== realRoot && !targetReal.startsWith(realRootPrefix))) {
+      if (
+        !targetReal ||
+        (targetReal !== realRoot &&
+          !targetReal.startsWith(realRootPrefix) &&
+          !(await isPathWithinRoots(targetReal, readOnlyLinkRoots)))
+      ) {
         throw new Error(`Path "${targetPath}" resolves outside workspace "${realRoot}".`);
       }
     }
@@ -99,7 +135,11 @@ async function confinePath(
 
   if (!options.allowMissingLeaf) {
     const realTarget = await realpath(resolved);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) {
+    if (
+      realTarget !== realRoot &&
+      !realTarget.startsWith(realRootPrefix) &&
+      !(await isPathWithinRoots(realTarget, readOnlyLinkRoots))
+    ) {
       throw new Error(`Path "${targetPath}" resolves outside workspace "${realRoot}".`);
     }
     return realTarget;
@@ -148,6 +188,7 @@ export class AcpAgentHost implements AgentHost {
   private modelConfigOptionId: string | null = null;
   private thoughtLevelConfigOptionId: string | null = null;
   private discoveredEfforts: string[] = [];
+  private availableModes: string[] = [];
   private modelProbeInFlight: Promise<void> | null = null;
   private readonly activeTurns = new Map<string, ActiveAcpTurn>();
   private readonly terminals = new Map<string, ManagedTerminal>();
@@ -171,7 +212,7 @@ export class AcpAgentHost implements AgentHost {
       onSetModel: (session, modelId) => this.handleSetModel(session, modelId),
       onSetApprovalMode: (session, mode) => this.handleSetApprovalMode(session, mode),
       onSetReasoningEffort: (session, effort) => this.handleSetReasoningEffort(session, effort),
-      onForkSession: (source) => this.handleForkSession(source),
+      onForkSession: (source, newSessionId) => this.handleForkSession(source, newSessionId),
     });
 
     this.peer.onProtocolError((err) => this.runtime.reportProtocolError(err));
@@ -234,15 +275,26 @@ export class AcpAgentHost implements AgentHost {
   }
 
   async close(): Promise<ServeExit> {
+    const kills: Promise<void>[] = [];
     for (const term of this.terminals.values()) {
-      try {
-        term.child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
+      kills.push(killProcessTree(term.child, { detached: process.platform !== "win32" }));
     }
     this.terminals.clear();
+    await Promise.allSettled(kills);
     return this.peer.close();
+  }
+
+  private collectSessionTerminals(sessionId: string): ManagedTerminal[] {
+    const existing = this.runtime.getSession(sessionId);
+    const extId = existing?.externalSessionId ?? null;
+    const matched: ManagedTerminal[] = [];
+    for (const [termId, term] of this.terminals) {
+      if (term.canonicalSessionId === sessionId || term.sessionId === sessionId || (extId !== null && term.sessionId === extId)) {
+        this.terminals.delete(termId);
+        matched.push(term);
+      }
+    }
+    return matched;
   }
 
   forgetSession(sessionId: string): void {
@@ -251,16 +303,20 @@ export class AcpAgentHost implements AgentHost {
       this.activeTurns.delete(existing.externalSessionId);
     }
     this.needsHistorySeed.delete(sessionId);
-    for (const [termId, term] of this.terminals) {
-      if (term.sessionId === sessionId) {
-        this.terminals.delete(termId);
-        try {
-          term.child.kill("SIGTERM");
-        } catch {
-          /* ignore */
-        }
-      }
+    for (const term of this.collectSessionTerminals(sessionId)) {
+      void killProcessTree(term.child, { detached: process.platform !== "win32" });
     }
+    this.runtime.forgetSession(sessionId);
+  }
+
+  async forgetSessionAsync(sessionId: string): Promise<void> {
+    const existing = this.runtime.getSession(sessionId);
+    if (existing?.externalSessionId) {
+      this.activeTurns.delete(existing.externalSessionId);
+    }
+    this.needsHistorySeed.delete(sessionId);
+    const matched = this.collectSessionTerminals(sessionId);
+    await Promise.allSettled(matched.map((term) => killProcessTree(term.child, { detached: process.platform !== "win32" })));
     this.runtime.forgetSession(sessionId);
   }
 
@@ -271,6 +327,7 @@ export class AcpAgentHost implements AgentHost {
     workspaceRoot: string;
     approvalMode: ApprovalMode;
     modelId: string | null;
+    sessionPolicy?: SessionExecutionPolicy;
   }): Promise<{ externalSessionId?: string | null; modelId?: string | null }> {
     const res = asRecord(
       await this.peer.request("session/new", {
@@ -283,6 +340,17 @@ export class AcpAgentHost implements AgentHost {
     const chosenModel = opts.modelId ?? currentModel;
     if (extId && opts.modelId && opts.modelId !== currentModel) {
       await this.peer.request("session/set_model", { sessionId: extId, modelId: opts.modelId }).catch(() => undefined);
+    }
+    if (
+      extId &&
+      (opts.approvalMode === "denyUnmatched" ||
+        opts.sessionPolicy?.mode === "read-only" ||
+        opts.sessionPolicy?.mode === "pure-inference")
+    ) {
+      const targetModeId = this.resolveModeForPolicy(opts.approvalMode, opts.sessionPolicy);
+      if (targetModeId) {
+        await this.peer.request("session/set_mode", { sessionId: extId, modeId: targetModeId }).catch(() => undefined);
+      }
     }
     return {
       externalSessionId: extId,
@@ -314,6 +382,7 @@ export class AcpAgentHost implements AgentHost {
         workspaceRoot: session.workspaceRoot,
         approvalMode: session.approvalMode,
         modelId: session.modelId,
+        ...(session.sessionPolicy ? { sessionPolicy: session.sessionPolicy } : {}),
       });
       if ((session.turnCount > 0 || session.items.size > 0) && created.externalSessionId) {
         this.needsHistorySeed.add(session.sessionId);
@@ -323,13 +392,20 @@ export class AcpAgentHost implements AgentHost {
     return { externalSessionId: session.externalSessionId, modelId: session.modelId };
   }
 
-  private async handleForkSession(source: CanonicalSessionState): Promise<{ externalSessionId?: string | null }> {
+  private async handleForkSession(
+    source: CanonicalSessionState,
+    newSessionId: string,
+  ): Promise<{ externalSessionId?: string | null }> {
     const created = await this.handleStartSession({
-      sessionId: randomUUID(),
+      sessionId: newSessionId,
       workspaceRoot: source.workspaceRoot,
       approvalMode: source.approvalMode,
       modelId: source.modelId,
+      ...(source.sessionPolicy ? { sessionPolicy: source.sessionPolicy } : {}),
     });
+    if ((source.turnCount > 0 || source.items.size > 0) && created.externalSessionId) {
+      this.needsHistorySeed.add(newSessionId);
+    }
     return { externalSessionId: created.externalSessionId };
   }
 
@@ -343,6 +419,7 @@ export class AcpAgentHost implements AgentHost {
         workspaceRoot: session.workspaceRoot,
         approvalMode: session.approvalMode,
         modelId: session.modelId,
+        ...(session.sessionPolicy ? { sessionPolicy: session.sessionPolicy } : {}),
       });
       session.externalSessionId = started.externalSessionId ?? null;
       newlyStarted = true;
@@ -515,9 +592,24 @@ export class AcpAgentHost implements AgentHost {
     });
   }
 
+  private resolveModeForPolicy(mode: ApprovalMode, policy?: SessionExecutionPolicy): string | null {
+    const isRestricted =
+      policy?.mode === "read-only" || policy?.mode === "pure-inference" || mode === "denyUnmatched";
+    if (this.availableModes.length > 0) {
+      const candidates = isRestricted
+        ? ["plan", "read-only", "readonly", "default"]
+        : mode === "allowAll"
+          ? ["bypassPermissions", "yolo", "auto_edit", "build", "default"]
+          : ["default", "ask", "build"];
+      return candidates.find((c) => this.availableModes.includes(c)) ?? (isRestricted ? null : this.availableModes[0] ?? null);
+    }
+    return "default";
+  }
+
   private async handleSetApprovalMode(session: CanonicalSessionState, mode: ApprovalMode): Promise<void> {
     if (!session.externalSessionId) return;
-    const modeId = mode === "allowAll" ? "bypassPermissions" : "default";
+    const modeId = this.resolveModeForPolicy(mode, session.sessionPolicy);
+    if (!modeId) return;
     await this.peer.request("session/set_mode", { sessionId: session.externalSessionId, modeId }).catch(() => undefined);
   }
 
@@ -727,10 +819,20 @@ export class AcpAgentHost implements AgentHost {
       case "fs/read_text_file": {
         const extId = str(params["sessionId"]);
         const session = extId ? this.runtime.findByExternalSessionId(extId) : null;
+        if (session?.sessionPolicy?.mode === "pure-inference") {
+          throw new Error("Pure-inference orchestrator session cannot read workspace files.");
+        }
         const root = session?.workspaceRoot ?? this.target.cwd;
         const path = str(params["path"]);
         if (!path) throw new Error("path is required.");
-        const safe = await confinePath(root, path);
+        const safe = await confinePath(root, path, {
+          allowedReadOnlyLinkRoots: session?.sessionPolicy?.allowedReadOnlyLinkRoots,
+        });
+        const realRoot = await realpath(resolve(root)).catch(() => resolve(root));
+        const protectedReason = isProtectedProjectPath(relative(realRoot, safe));
+        if (protectedReason) {
+          throw new Error(protectedReason);
+        }
         const text = await readFile(safe, "utf8");
         const line = typeof params["line"] === "number" ? Math.max(1, params["line"]) : null;
         const limit = typeof params["limit"] === "number" ? Math.max(1, params["limit"]) : null;
@@ -746,11 +848,24 @@ export class AcpAgentHost implements AgentHost {
       case "fs/write_text_file": {
         const extId = str(params["sessionId"]);
         const session = extId ? this.runtime.findByExternalSessionId(extId) : null;
+        if (
+          session &&
+          (session.sessionPolicy?.mode === "read-only" ||
+            session.sessionPolicy?.mode === "pure-inference" ||
+            session.approvalMode === "denyUnmatched")
+        ) {
+          throw new Error("File writes are disabled in read-only or pure-inference mode.");
+        }
         const root = session?.workspaceRoot ?? this.target.cwd;
         const path = str(params["path"]);
         const content = typeof params["content"] === "string" ? params["content"] : "";
         if (!path) throw new Error("path is required.");
         const safe = await confinePath(root, path, { allowMissingLeaf: true });
+        const realRoot = await realpath(resolve(root)).catch(() => resolve(root));
+        const protectedReason = isProtectedProjectPath(relative(realRoot, safe));
+        if (protectedReason) {
+          throw new Error(protectedReason);
+        }
         if (session) {
           const decision = await this.runtime.requestApproval(session, session.activeTurnId ?? "turn", {
             toolName: "fs/write_text_file",
@@ -769,6 +884,14 @@ export class AcpAgentHost implements AgentHost {
       case "terminal/create": {
         const extId = str(params["sessionId"]) ?? "";
         const session = extId ? this.runtime.findByExternalSessionId(extId) : null;
+        if (
+          session &&
+          (session.sessionPolicy?.mode === "read-only" ||
+            session.sessionPolicy?.mode === "pure-inference" ||
+            session.approvalMode === "denyUnmatched")
+        ) {
+          throw new Error("Terminal execution is disabled in read-only or pure-inference mode.");
+        }
         const root = session?.workspaceRoot ?? this.target.cwd;
         const command = str(params["command"]);
         if (!command) throw new Error("command is required.");
@@ -788,7 +911,32 @@ export class AcpAgentHost implements AgentHost {
           }
         }
         const terminalId = `term_${randomUUID()}`;
-        const child = spawn(command, args, { cwd, env: scrubbedTerminalEnv(), windowsHide: true });
+        const policy = session?.sessionPolicy;
+        const useBwrap =
+          process.platform === "linux" &&
+          Boolean(policy?.disableNetwork || policy?.worktreeTmpDir) &&
+          probeBwrapAvailability();
+        const realRoot = await realpath(resolve(root)).catch(() => resolve(root));
+        const spawnCmd = useBwrap ? "bwrap" : command;
+        const spawnArgs = useBwrap
+          ? buildBwrapArgs(
+              {
+                writableRoot: realRoot,
+                roLinkRoots: policy?.allowedReadOnlyLinkRoots,
+                extraWritableDirs: policy?.worktreeTmpDir ? [policy.worktreeTmpDir] : undefined,
+                unshareNet: policy?.disableNetwork !== false,
+                chdir: cwd,
+              },
+              command,
+              args,
+            )
+          : args;
+        const child = spawn(spawnCmd, spawnArgs, {
+          cwd,
+          env: scrubbedTerminalEnv(policy),
+          windowsHide: true,
+          detached: process.platform !== "win32",
+        });
         let resolveExit!: (val: { exitCode: number | null; signal: string | null }) => void;
         const exited = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
           resolveExit = r;
@@ -796,6 +944,7 @@ export class AcpAgentHost implements AgentHost {
         const managed: ManagedTerminal = {
           id: terminalId,
           sessionId: extId,
+          canonicalSessionId: session?.sessionId ?? extId,
           child,
           output: "",
           truncated: false,
@@ -858,11 +1007,7 @@ export class AcpAgentHost implements AgentHost {
         const terminalId = str(params["terminalId"]);
         const term = terminalId ? this.terminals.get(terminalId) : undefined;
         if (term) {
-          try {
-            term.child.kill("SIGTERM");
-          } catch {
-            /* ignore */
-          }
+          await killProcessTree(term.child, { detached: process.platform !== "win32" });
         }
         return {};
       }
@@ -871,12 +1016,8 @@ export class AcpAgentHost implements AgentHost {
         const terminalId = str(params["terminalId"]);
         const term = terminalId ? this.terminals.get(terminalId) : undefined;
         if (term) {
-          try {
-            term.child.kill("SIGTERM");
-          } catch {
-            /* ignore */
-          }
           this.terminals.delete(terminalId!);
+          void killProcessTree(term.child, { detached: process.platform !== "win32" });
         }
         return {};
       }
@@ -893,6 +1034,24 @@ export class AcpAgentHost implements AgentHost {
       return null;
     }
     let currentModelId: string | null = null;
+    const modesBlock = asRecord(reply["modes"]);
+    if (modesBlock) {
+      const rawModes = Array.isArray(modesBlock["availableModes"]) ? modesBlock["availableModes"] : [];
+      const nextModes: string[] = [];
+      for (const entry of rawModes) {
+        const rec = asRecord(entry);
+        const modeId =
+          str(rec?.["id"]) ??
+          str(rec?.["modeId"]) ??
+          (typeof entry === "string" && entry.length > 0 ? entry : null);
+        if (modeId && !nextModes.includes(modeId)) {
+          nextModes.push(modeId);
+        }
+      }
+      if (nextModes.length > 0) {
+        this.availableModes = nextModes;
+      }
+    }
     const configOptions = Array.isArray(reply["configOptions"]) ? reply["configOptions"] : [];
 
     // Extract reasoning / thought level stops if advertised via ACP configOptions

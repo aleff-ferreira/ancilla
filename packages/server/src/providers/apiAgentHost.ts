@@ -8,6 +8,9 @@ import {
   API_CAPABILITIES,
   CanonicalSessionRuntime,
   PROVIDER_CATALOG,
+  buildBwrapArgs,
+  killProcessTree,
+  probeBwrapAvailability,
   projectWorkingMemoryPacket,
   renderWorkingMemoryPacket,
   type AgentHost,
@@ -20,6 +23,7 @@ import {
   type ProviderCapabilities,
   type ReasoningEffort,
   type ServeExit,
+  type SessionExecutionPolicy,
   type SessionJournal,
 } from "@ancilla/daemon";
 import { isProtectedProjectPath } from "../assistant/brain-step.js";
@@ -444,6 +448,7 @@ const MAX_FETCH_REDIRECTS = 5;
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const GREP_SKIP_DIRS = new Set([
   ".git",
+  ".ancilla",
   "node_modules",
   ".next",
   "dist",
@@ -1291,17 +1296,31 @@ async function atomicWriteWorkspaceFile(
   return { path: rel, size: bytes.length };
 }
 
-function scrubbedWorkspaceEnv(): NodeJS.ProcessEnv {
+const SENSITIVE_WORKSPACE_ENV_RE =
+  /(?:^ANCILLA_|_API_KEY$|_API_TOKEN$|_SECRET$|_SECRET_ACCESS_KEY$|_SESSION_TOKEN$|_AUTH_TOKEN$|_ACCESS_TOKEN$|_REFRESH_TOKEN$|_PRIVATE_KEY$|_PASSWORD$|^AWS_|^GH_TOKEN$|^GITHUB_TOKEN$|^COPILOT_GITHUB_TOKEN$|^HF_TOKEN$|^NPM_TOKEN$|^GOOGLE_APPLICATION_CREDENTIALS$|^OPENAI_|^ANTHROPIC_)/i;
+
+function scrubbedWorkspaceEnv(policy?: SessionExecutionPolicy): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    const upper = k.toUpperCase();
-    if (upper.startsWith("ANCILLA_")) {
+    if (SENSITIVE_WORKSPACE_ENV_RE.test(k)) {
       continue;
     }
     clean[k] = v;
   }
   clean["CI"] = "1";
+  if (policy?.preserveSymlinks) {
+    clean["NODE_PRESERVE_SYMLINKS"] = "1";
+    clean["NODE_PRESERVE_SYMLINKS_MAIN"] = "1";
+  }
+  if (policy?.worktreeTmpDir) {
+    clean["TMPDIR"] = policy.worktreeTmpDir;
+    clean["TEMP"] = policy.worktreeTmpDir;
+    clean["TMP"] = policy.worktreeTmpDir;
+  }
+  if (policy?.disableNetwork || policy?.worktreeTmpDir) {
+    clean["npm_config_offline"] = "true";
+  }
   return clean;
 }
 
@@ -1566,6 +1585,10 @@ export class ApiAgentHost implements AgentHost {
     this.lastCertaintyGate.delete(sessionId);
     this.sessionBootstrapCache.delete(sessionId);
     this.runtime.forgetSession(sessionId);
+  }
+
+  async forgetSessionAsync(sessionId: string): Promise<void> {
+    this.forgetSession(sessionId);
   }
 
   clearModelCache(): void {
@@ -2220,7 +2243,10 @@ export class ApiAgentHost implements AgentHost {
 
     try {
       const { prefix, tail } = split;
-      const project = this.config.projectForSession?.(session.sessionId) ?? session.workspaceRoot;
+      const project =
+        session.sessionPolicy?.explicitWorkspaceRoot !== undefined
+          ? session.sessionPolicy.explicitWorkspaceRoot
+          : (this.config.projectForSession?.(session.sessionId) ?? session.workspaceRoot);
       const customPacket = this.config.workingMemoryCompactor?.(session, prefix, project) ?? null;
       const structured =
         customPacket ??
@@ -3040,20 +3066,46 @@ export class ApiAgentHost implements AgentHost {
       ...(chatImages.length > 0 ? { images: chatImages } : {}),
     });
 
-    const resolvedWorkspace = this.config.projectForSession
-      ? this.config.projectForSession(session.sessionId)
-      : session.workspaceRoot;
+    const sessionPolicy = session.sessionPolicy;
+    const projectScope = this.config.projectForSession?.(session.sessionId);
+    const resolvedWorkspace =
+      sessionPolicy?.explicitWorkspaceRoot !== undefined
+        ? sessionPolicy.explicitWorkspaceRoot
+        : projectScope !== undefined
+          ? projectScope
+          : session.workspaceRoot;
     const hasWorkspace = Boolean(resolvedWorkspace && resolvedWorkspace.trim() !== "");
     const yoloMode = session.approvalMode === "allowAll";
-    const isControlSession = this.config.isControlSession?.(session.sessionId) === true;
+    const isControlSession =
+      this.config.isControlSession?.(session.sessionId) === true || sessionPolicy?.mode === "pure-inference";
     const isVisualOnly = isVisualOnlyModelEntry(modelId, remoteCatalog);
     const supportsTools = modelMeta?.supportsTools !== false;
     const isConversational = modelMeta?.isConversational !== false;
-    const toolsDisabled = isControlSession || isVisualOnly || !supportsTools;
-    const visualSelection = toolsDisabled ? { tools: [], defaults: {} } : selectVisualTools(remoteCatalog, this.config.customModels);
-    const activeTools = toolsDisabled
-      ? []
-      : [...(hasWorkspace ? buildApiAgentTools(turnBudget.maxImagesPerCall) : API_GENERAL_TOOLS), ...visualSelection.tools];
+    const toolsDisabled = isControlSession || isVisualOnly || !supportsTools || sessionPolicy?.mode === "pure-inference";
+    const visualSelection =
+      toolsDisabled || sessionPolicy?.mode === "read-only"
+        ? { tools: [], defaults: {} }
+        : selectVisualTools(remoteCatalog, this.config.customModels);
+    const baseWorkspaceTools = hasWorkspace ? buildApiAgentTools(turnBudget.maxImagesPerCall) : API_GENERAL_TOOLS;
+    const filteredWorkspaceTools = sessionPolicy
+      ? baseWorkspaceTools.filter((tool) => {
+          if (sessionPolicy.disableWeb && (tool.name === "web_fetch" || tool.name === "web_search")) {
+            return false;
+          }
+          if (sessionPolicy.mode === "read-only") {
+            return (
+              tool.name === "list_folder" ||
+              tool.name === "read_file" ||
+              tool.name === "read_image" ||
+              tool.name === "search_files" ||
+              tool.name === "grep_content" ||
+              (!sessionPolicy.disableWeb && (tool.name === "web_fetch" || tool.name === "web_search"))
+            );
+          }
+          return true;
+        })
+      : baseWorkspaceTools;
+    const activeTools = toolsDisabled ? [] : [...filteredWorkspaceTools, ...visualSelection.tools];
     const knownTools = new Set(activeTools.map((t) => t.name));
     const visualInstruction =
       visualSelection.tools.length > 0
@@ -3629,6 +3681,7 @@ export class ApiAgentHost implements AgentHost {
                   : effectiveTokens + estimateMessageTokens({ role: "assistant", content: assistantText });
               if (
                 gate.shouldVerify &&
+                !session.sessionPolicy?.suppressSelfVerification &&
                 !certaintyVerifiedThisTurn &&
                 roundOutcome.doneReason === "stop" &&
                 ctx.reasoningEffort !== "none" &&
@@ -3953,22 +4006,21 @@ export class ApiAgentHost implements AgentHost {
       }
       const hasSessionTaint = this.runtime.hasTaintedToolCalls(session);
       const guard = new CapabilityGuard();
-      const guardDecision = hasSessionTaint
-        ? guard.evaluateSink({
-            sink: call.name === "shell" ? "shell_exec" : "file_write",
-            target: call.name,
-            args,
-            taintTags: ["external:session_context"],
-            yoloEnabled: session.approvalMode === "allowAll",
-          })
-        : null;
-      if (session.approvalMode !== "allowAll" || guardDecision?.requiresHumanApproval) {
+      const securityDecision = guard.evaluateSink({
+        sink: call.name === "shell" ? "shell_exec" : "file_write",
+        target: call.name,
+        args,
+        taintTags: hasSessionTaint ? ["external:session_context"] : [],
+        yoloEnabled: true,
+      });
+      const forcePrompt = Boolean(hasSessionTaint || securityDecision.requiresHumanApproval);
+      if (session.approvalMode !== "allowAll" || forcePrompt) {
         const targetPath = outputPath || (typeof args["path"] === "string" ? args["path"] : "");
         const decision = await this.runtime.requestApproval(session, turnId, {
           itemId,
           toolName: call.name,
           rawArgs: call.arguments,
-          forcePrompt: Boolean(hasSessionTaint || (session.approvalMode === "allowAll" && guardDecision?.requiresHumanApproval)),
+          forcePrompt,
           subject:
             call.name === "shell"
               ? { kind: "command", command: cmdText ?? "", toolName: "shell" }
@@ -4036,10 +4088,14 @@ export class ApiAgentHost implements AgentHost {
       return Number.isFinite(n) && n >= min ? Math.trunc(n) : null;
     };
 
+    const readLinkOptions = session.sessionPolicy?.allowedReadOnlyLinkRoots?.length
+      ? { allowedReadOnlyLinkRoots: session.sessionPolicy.allowedReadOnlyLinkRoots }
+      : undefined;
+
     if (name === "list_folder") {
       const rawReq = typeof args["path"] === "string" && args["path"].trim() !== "" ? args["path"] : ".";
       const requested = normalizeWorkspaceCandidatePath(root, rawReq);
-      const listing = await listFolder(root, root, requested);
+      const listing = await listFolder(root, root, requested, readLinkOptions);
       const offset = parseIntParam(args["offset"], 0) ?? 0;
       const limit = Math.min(2000, parseIntParam(args["limit"], 1) ?? 1000);
       const page = listing.entries.slice(offset, offset + limit);
@@ -4062,7 +4118,7 @@ export class ApiAgentHost implements AgentHost {
       const rawReq = typeof args["path"] === "string" ? args["path"] : "";
       if (!rawReq.trim()) throw new Error("path is required.");
       const requested = normalizeWorkspaceCandidatePath(root, rawReq);
-      const file = await readProjectFile(root, root, requested);
+      const file = await readProjectFile(root, root, requested, readLinkOptions);
       if (file.content === undefined) {
         if (file.kind === "image") {
           try {
@@ -4343,12 +4399,32 @@ export class ApiAgentHost implements AgentHost {
       const shellBin =
         this.config.shellBin ?? (isPosix ? (existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh") : "powershell.exe");
       const shellArgs = isPosix ? ["-lc", command] : ["-NoProfile", "-NonInteractive", "-Command", command];
+      const useBwrap =
+        process.platform === "linux" &&
+        !this.config.shellBin &&
+        Boolean(session.sessionPolicy?.explicitWorkspaceRoot) &&
+        Boolean(session.sessionPolicy?.disableNetwork || session.sessionPolicy?.worktreeTmpDir) &&
+        probeBwrapAvailability();
+      const spawnBin = useBwrap ? "bwrap" : shellBin;
+      const spawnArgs = useBwrap
+        ? buildBwrapArgs(
+            {
+              writableRoot: root,
+              roLinkRoots: session.sessionPolicy?.allowedReadOnlyLinkRoots,
+              extraWritableDirs: session.sessionPolicy?.worktreeTmpDir ? [session.sessionPolicy.worktreeTmpDir] : undefined,
+              unshareNet: session.sessionPolicy?.disableNetwork !== false,
+              chdir: root,
+            },
+            shellBin,
+            shellArgs,
+          )
+        : shellArgs;
       const timeoutMs = this.config.shellTimeoutMs ?? CMD_TIMEOUT_MS;
       const escalationMs = this.config.killEscalationMs ?? 2_000;
       return new Promise<ExecutedToolOutcome>((resolveCmd, rejectCmd) => {
-        const child = spawn(shellBin, shellArgs, {
+        const child = spawn(spawnBin, spawnArgs, {
           cwd: root,
-          env: scrubbedWorkspaceEnv(),
+          env: scrubbedWorkspaceEnv(session.sessionPolicy),
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
           detached: isPosix,
@@ -4357,40 +4433,13 @@ export class ApiAgentHost implements AgentHost {
         let streamSent = 0;
         let timedOut = false;
         let settled = false;
-        let killTimer: ReturnType<typeof setTimeout> | null = null;
-
-        const killGroupOrChild = (sig: NodeJS.Signals): void => {
-          if (isPosix && child.pid) {
-            try {
-              process.kill(-child.pid, sig);
-              return;
-            } catch {
-              /* fall through to child.kill */
-            }
-          }
-          try {
-            child.kill(sig);
-          } catch {
-            /* ignore */
-          }
-        };
 
         const terminateWithEscalation = (): void => {
-          killGroupOrChild("SIGTERM");
-          if (!killTimer) {
-            killTimer = setTimeout(() => {
-              killGroupOrChild("SIGKILL");
-            }, escalationMs);
-            killTimer.unref?.();
-          }
+          void killProcessTree(child, { detached: isPosix, graceMs: escalationMs });
         };
 
         const cleanupTimers = (): void => {
           clearTimeout(timer);
-          if (killTimer) {
-            clearTimeout(killTimer);
-            killTimer = null;
-          }
           signal.removeEventListener("abort", onAbort);
         };
 

@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import type { VerifiedSkillCandidate } from "@ancilla/daemon";
 import { FileSecretStore } from "../connectors/secrets.js";
 import { DEFAULT_EMBEDDING_SETTINGS, embedderFor, EmbeddingRejected, keyIsSet, readEmbeddingSettings, writeEmbeddingSettings, type Embedder, type EmbeddingSettings } from "./embed.js";
 import type { DagAdapterHandlers } from "./dag.js";
@@ -417,6 +418,19 @@ export class AssistantService {
         if (skill) this.announce({ reason: "memory" });
         return;
       }
+      const origin = typeof item.payload["origin"] === "string" ? item.payload["origin"] : null;
+      const sourceRunId = typeof item.payload["sourceRunId"] === "string" ? item.payload["sourceRunId"].trim() : null;
+      const harborDigest = typeof item.payload["harborDigest"] === "string" ? item.payload["harborDigest"].trim() : null;
+      const isolationTier = typeof item.payload["isolationTier"] === "string" ? item.payload["isolationTier"].trim() : null;
+      const verifier = typeof item.payload["verifier"] === "string" ? item.payload["verifier"].trim() : null;
+      const sourceTimestamp =
+        typeof item.payload["sourceTimestamp"] === "number" && Number.isFinite(item.payload["sourceTimestamp"])
+          ? item.payload["sourceTimestamp"]
+          : null;
+      // Strict Phase 4 Gate: orchestrator-originated skills MUST carry a non-empty E_strict harborDigest!
+      if (origin === "orchestrator" && (!harborDigest || !sourceRunId)) {
+        return;
+      }
       const name = typeof item.payload["name"] === "string" ? item.payload["name"].trim() : "";
       const triggerPattern = typeof item.payload["triggerPattern"] === "string" ? item.payload["triggerPattern"].trim() : "";
       const rawSteps = Array.isArray(item.payload["steps"]) ? item.payload["steps"] : [];
@@ -430,7 +444,21 @@ export class AssistantService {
         rawScope && (rawScope.kind === "global" || rawScope.kind === "account" || rawScope.kind === "project" || rawScope.kind === "thread")
           ? { kind: rawScope.kind, key: typeof rawScope.key === "string" ? rawScope.key : "" }
           : GLOBAL;
-      const skill = distillProceduralSkill(this.store, { scope, name, triggerPattern, steps }, ctx.now);
+      const skill = distillProceduralSkill(
+        this.store,
+        {
+          scope,
+          name,
+          triggerPattern,
+          steps,
+          verifier,
+          sourceRunId,
+          harborDigest,
+          isolationTier,
+          sourceTimestamp,
+        },
+        ctx.now,
+      );
       if (skill) this.announce({ reason: "memory" });
     });
     this.tasks = new TaskStore(store, () => this.now());
@@ -448,6 +476,41 @@ export class AssistantService {
           ...(deps.dagHandlers ? { dagHandlers: deps.dagHandlers } : {}),
         })
       : null;
+  }
+
+  /**
+   * Queues an `E_strict` Harbor-verified orchestrator trajectory for SleepWorker skill distillation.
+   * Refuses candidates without a verified `harborDigest`, empty steps, or those predating `wipe_before`.
+   */
+  enqueueVerifiedOrchestratorSkill(candidate: VerifiedSkillCandidate): string | null {
+    const digestVal = candidate.harborDigest?.trim();
+    const runIdVal = candidate.runId?.trim();
+    if (!digestVal || !runIdVal || candidate.steps.length === 0) return null;
+    if (this.store.isSourceTombstoned(`orchestrator:${runIdVal}`)) return null;
+    const now = this.now();
+    const wipeBefore = Number(this.store.getMeta("wipe_before") ?? 0);
+    if (Number.isFinite(wipeBefore) && wipeBefore > 0 && now <= wipeBefore) {
+      return null;
+    }
+    const scope: Scope = candidate.repoRoot
+      ? { kind: "project", key: candidate.repoRoot }
+      : GLOBAL;
+    return this.sleepWorker.enqueue(
+      "skill",
+      {
+        origin: "orchestrator",
+        scope,
+        name: `Orchestrator: ${candidate.prompt.slice(0, 96)}`,
+        triggerPattern: candidate.prompt.slice(0, 160),
+        steps: candidate.steps,
+        verifier: candidate.verifiedChecks.join(" "),
+        sourceRunId: runIdVal,
+        harborDigest: digestVal,
+        isolationTier: candidate.isolationTier,
+        sourceTimestamp: now,
+      },
+      now,
+    );
   }
 
   /**

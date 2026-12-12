@@ -13,7 +13,15 @@ import {
   type OrchestratorRunView,
   type OrchestratorTaskProfile,
   type OrchestratorWorkspaceAccess,
+  type VerifiedSkillCandidate,
+  type WorkspaceTxnManager,
 } from "@ancilla/daemon";
+import {
+  attachWorkspaceChangeWatcher,
+  captureWorkspacePremises,
+  createWorkspacePremiseProber,
+  type WorkspaceWatcherHandle,
+} from "./envSensor.js";
 import type { MultiProviderOrchestratorRunner } from "./runner.js";
 
 export const ORCHESTRATOR_BROADCAST_DEBOUNCE_MS = 100;
@@ -28,6 +36,8 @@ export interface OrchestratorThreadContext {
   threadContext: string | null;
   initialPremises?: OrchestratorPremise[];
   taskProfile?: OrchestratorTaskProfile;
+  /** Optional local filesystem path corresponding to `cwd` (resolved for transactional worktrees & env sensor). */
+  localRepoRoot?: string | null;
 }
 
 export interface OrchestratorJobManagerOptions {
@@ -35,6 +45,8 @@ export interface OrchestratorJobManagerOptions {
   createRunner(record: OrchestratorRunRecord, thread: OrchestratorThreadContext): MultiProviderOrchestratorRunner;
   broadcast(run: OrchestratorRunView): void;
   writeSynthesis?(thread: OrchestratorThreadContext, record: OrchestratorRunRecord, synthesis: string): Promise<string | null>;
+  txnManager?: WorkspaceTxnManager | null;
+  onVerifiedSkill?(candidate: VerifiedSkillCandidate): void;
   now?(): number;
   log?(message: string): void;
 }
@@ -193,10 +205,58 @@ export class OrchestratorJobManager {
         swept += 1;
       }
     }
+    if (this.options.txnManager) {
+      void this.reapOrphanedTxnLeases().catch(() => undefined);
+    }
     return swept;
   }
 
-  start(record: OrchestratorRunRecord, thread: OrchestratorThreadContext): OrchestratorRunView {
+  async reapOrphanedTxnLeases(): Promise<{ reaped: number; failed: number }> {
+    if (!this.options.txnManager) return { reaped: 0, failed: 0 };
+    const result = await this.options.txnManager.reapOrphanedLeases();
+    if (result.reaped > 0 || result.failed > 0) {
+      this.options.log?.(
+        `orchestrator: boot-time worktree reaper cleaned ${result.reaped} orphaned lease(s) (${result.failed} failed).`,
+      );
+    }
+    return result;
+  }
+
+  resume(record: OrchestratorRunRecord, thread: OrchestratorThreadContext): OrchestratorRunView {
+    if (this.jobs.has(record.id)) {
+      return this.jobs.get(record.id)!.latestView;
+    }
+    if (record.status !== "interrupted" && record.status !== "partial" && record.status !== "failed") {
+      throw new Error(`Cannot resume orchestration run in status "${record.status}".`);
+    }
+    const resumedState: OrchestratorRunView = {
+      ...record.state,
+      status: "running",
+      phase: "initializing",
+      failure: null,
+      endedAt: null,
+    };
+    this.options.store.updateOrchestratorRun(record.id, {
+      status: "running",
+      state: resumedState,
+      failure: null,
+      endedAt: null,
+    });
+    const refreshedRecord: OrchestratorRunRecord = {
+      ...record,
+      status: "running",
+      state: resumedState,
+      failure: null,
+      endedAt: null,
+    };
+    return this.start(refreshedRecord, thread, { resumeFromView: record.state });
+  }
+
+  start(
+    record: OrchestratorRunRecord,
+    thread: OrchestratorThreadContext,
+    startOptions: { resumeFromView?: OrchestratorRunView | null } = {},
+  ): OrchestratorRunView {
     if (this.closing || this.closed) {
       throw new Error("Ancilla is shutting down; cannot start a new orchestration run.");
     }
@@ -223,6 +283,7 @@ export class OrchestratorJobManager {
       stopWritesSynthesis: true,
       ...(thread.initialPremises ? { initialPremises: thread.initialPremises } : {}),
       ...(thread.taskProfile ? { taskProfile: thread.taskProfile } : {}),
+      ...(startOptions.resumeFromView ? { resumeFromView: startOptions.resumeFromView } : {}),
     };
 
     const job: ActiveOrchestratorJob = {
@@ -272,7 +333,32 @@ export class OrchestratorJobManager {
 
     job.done = (async () => {
       const willWriteSynthesis = Boolean(this.options.writeSynthesis && thread.hasWorkspace);
+      const localRepoRoot = thread.hasWorkspace ? (thread.localRepoRoot ?? thread.cwd ?? null) : null;
+      let watcher: WorkspaceWatcherHandle | null = null;
       try {
+        // Populate live workspace premises (git:head, workspace:dirty-digest, workspace:lockfile) and attach watcher.
+        let effectiveInitialPremises = input.initialPremises ? [...input.initialPremises] : [];
+        if (localRepoRoot) {
+          const sensed = await captureWorkspacePremises(
+            localRepoRoot,
+            new Date(this.now()).toISOString(),
+            controller.signal,
+          ).catch(() => []);
+          const existingIds = new Set(effectiveInitialPremises.map((p) => p.id));
+          for (const p of sensed) {
+            if (!existingIds.has(p.id)) {
+              effectiveInitialPremises.push(p);
+            }
+          }
+          if (effectiveInitialPremises.length > 0) {
+            input.initialPremises = effectiveInitialPremises;
+          }
+          watcher = await attachWorkspaceChangeWatcher(localRepoRoot, job.changeChannel, {
+            initialPremises: effectiveInitialPremises,
+            now: () => this.now(),
+          }).catch(() => null);
+        }
+
         const outcome = await runOrchestratorEngine(
           input,
           {
@@ -308,7 +394,62 @@ export class OrchestratorJobManager {
             onPermissionChange: (access) => {
               job.effectiveWorkspaceAccess = access;
             },
+            ...(localRepoRoot ? { probePremise: createWorkspacePremiseProber(localRepoRoot) } : {}),
             policyState,
+            ...(this.options.txnManager && localRepoRoot
+              ? { txnManager: this.options.txnManager, repoRoot: localRepoRoot }
+              : {}),
+            releaseWarmSession: (key) =>
+              typeof runner.releaseWarmSession === "function" ? runner.releaseWarmSession(key) : Promise.resolve(),
+            recordHarborRun: (hr) => {
+              if (this.closed) return;
+              try {
+                this.options.store.insertOrchestratorHarborRun?.(hr);
+              } catch {
+                /* best-effort persistence */
+              }
+            },
+            getCalibration: (key) => {
+              if (this.closed) return null;
+              try {
+                return this.options.store.getOrchestratorCalibration?.(key) ?? null;
+              } catch {
+                return null;
+              }
+            },
+            recordCalibration: (upd) => {
+              if (this.closed) return;
+              try {
+                this.options.store.recordOrchestratorCalibration?.(upd);
+              } catch {
+                /* best-effort persistence */
+              }
+            },
+            onEvent: (kind, payload) => {
+              if (this.closed) return;
+              try {
+                this.options.store.appendOrchestratorEvent?.(
+                  record.id,
+                  kind,
+                  payload,
+                  new Date(this.now()).toISOString(),
+                );
+              } catch {
+                /* best-effort event log */
+              }
+            },
+            ...(this.options.onVerifiedSkill
+              ? {
+                  recordVerifiedSkill: (candidate) => {
+                    if (this.closed) return;
+                    try {
+                      this.options.onVerifiedSkill?.(candidate);
+                    } catch {
+                      /* best-effort skill distillation */
+                    }
+                  },
+                }
+              : {}),
           },
           controller.signal,
           hardStop.signal,
@@ -368,6 +509,10 @@ export class OrchestratorJobManager {
           job.latestView = failedView;
         }
       } finally {
+        watcher?.stop();
+        if (typeof runner.releaseAllWarmSessions === "function") {
+          await runner.releaseAllWarmSessions().catch(() => undefined);
+        }
         job.finished = true;
         if (job.timer) {
           clearTimeout(job.timer);

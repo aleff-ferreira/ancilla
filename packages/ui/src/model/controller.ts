@@ -6246,6 +6246,23 @@ this.addShellRun(sessionId, shellResult);
     }
   }
 
+  async resumeOrchestratorRun(runId: string): Promise<boolean> {
+    if (!this.client.resumeOrchestratorRun) return false;
+    const key = `orchestrator-resume:${runId}`;
+    if (this.state.busy[key]) return false;
+    this.setBusy(key, true);
+    try {
+      const run = await this.client.resumeOrchestratorRun(runId);
+      this.applyOrchestratorRuns(run.sessionId, [run]);
+      return true;
+    } catch (error) {
+      this.toast("error", "Could not resume orchestration run", errorMessage(error));
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
   async injectOrchestratorChange(runId: string, change: OrchestratorChangeEventInput): Promise<boolean> {
     if (!this.client.injectOrchestratorChange) return false;
     const key = `orchestrator-change:${runId}`;

@@ -17,6 +17,7 @@ import {
 import {
   type ProviderCapabilities,
   type ProviderId,
+  type SessionExecutionPolicy,
   type SessionJournal,
   UnsupportedCapabilityError,
   capabilitiesForProvider,
@@ -65,6 +66,7 @@ export interface CanonicalSessionState {
   cumulativeOutputTokens: number;
   contextWindowTokens: number | null;
   lastUsedTokens: number;
+  sessionPolicy?: SessionExecutionPolicy;
 }
 
 export interface CanonicalTurnContext {
@@ -86,6 +88,7 @@ export interface CanonicalDriverHooks {
     workspaceRoot: string;
     approvalMode: ApprovalMode;
     modelId: string | null;
+    sessionPolicy?: SessionExecutionPolicy;
   }): Promise<{ externalSessionId?: string | null; modelId?: string | null; contextWindowTokens?: number | null } | void>;
   onResumeSession?(
     session: CanonicalSessionState,
@@ -114,6 +117,33 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function parseSessionExecutionPolicy(raw: unknown): SessionExecutionPolicy | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const mode = rec["mode"];
+  if (mode !== "pure-inference" && mode !== "read-only" && mode !== "workspace-write") {
+    return undefined;
+  }
+  const policy: SessionExecutionPolicy = { mode };
+  if (typeof rec["disableWeb"] === "boolean") policy.disableWeb = rec["disableWeb"];
+  if (rec["jsonSchema"] === null || asRecord(rec["jsonSchema"])) {
+    policy.jsonSchema = (rec["jsonSchema"] as Record<string, unknown> | null) ?? null;
+  }
+  if (typeof rec["ephemeral"] === "boolean") policy.ephemeral = rec["ephemeral"];
+  if (typeof rec["explicitWorkspaceRoot"] === "string") {
+    policy.explicitWorkspaceRoot = rec["explicitWorkspaceRoot"];
+  }
+  if (typeof rec["suppressSelfVerification"] === "boolean") {
+    policy.suppressSelfVerification = rec["suppressSelfVerification"];
+  }
+  if (Array.isArray(rec["allowedReadOnlyLinkRoots"])) {
+    policy.allowedReadOnlyLinkRoots = rec["allowedReadOnlyLinkRoots"].filter(
+      (entry): entry is string => typeof entry === "string" && entry.length > 0,
+    );
+  }
+  return policy;
 }
 
 export function computeContextPressure(usedTokens: number, windowTokens: number): "normal" | "warning" | "blocked" {
@@ -248,11 +278,13 @@ export class CanonicalSessionRuntime implements CommandConnection {
         const workspaceRoot = str(params["workspaceRoot"]) ?? process.cwd();
         const approvalMode = isApprovalMode(params["approvalMode"]) ? params["approvalMode"] : "onRequest";
         const requestedModel = str(params["modelId"]) ?? null;
+        const sessionPolicy = parseSessionExecutionPolicy(params["sessionPolicy"]);
         const created = await this.hooks.onStartSession?.({
           sessionId,
           workspaceRoot,
           approvalMode,
           modelId: requestedModel,
+          ...(sessionPolicy ? { sessionPolicy } : {}),
         });
         const now = new Date().toISOString();
         const modelId = created && created.modelId !== undefined ? created.modelId : requestedModel;
@@ -287,6 +319,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
           cumulativeOutputTokens: 0,
           contextWindowTokens,
           lastUsedTokens: 0,
+          ...(sessionPolicy ? { sessionPolicy } : {}),
         };
         this.sessions.set(sessionId, session);
         const snap = this.sessionSnapshot(session);
@@ -749,6 +782,7 @@ export class CanonicalSessionRuntime implements CommandConnection {
           cumulativeOutputTokens: source.cumulativeOutputTokens,
           contextWindowTokens: source.contextWindowTokens,
           lastUsedTokens: source.lastUsedTokens,
+          ...(source.sessionPolicy ? { sessionPolicy: { ...source.sessionPolicy } } : {}),
         };
         this.sessions.set(newSessionId, clone);
         this.emitDurable(clone, "session/started", { session: this.sessionSnapshot(clone) });

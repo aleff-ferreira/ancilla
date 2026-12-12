@@ -10,17 +10,22 @@ import {
 } from "../mspHost.js";
 
 export interface SpawnedStdioProcess {
+  readonly pid?: number;
+  readonly exitCode?: number | null;
+  readonly signalCode?: NodeJS.Signals | null;
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
   kill(signal?: NodeJS.Signals | number): boolean;
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
   on(event: "error", listener: (err: Error) => void): this;
+  off?(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  removeListener?(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
 }
 
 export type SpawnStdioFn = (target: ServeTarget) => SpawnedStdioProcess;
 
-export function defaultSpawnStdio(target: ServeTarget): SpawnedStdioProcess {
+export function defaultSpawnStdio(target: ServeTarget, opts: { detached?: boolean } = {}): SpawnedStdioProcess {
   const env = target.env
     ? Object.fromEntries(
         Object.entries(target.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
@@ -31,6 +36,7 @@ export function defaultSpawnStdio(target: ServeTarget): SpawnedStdioProcess {
     env,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
+    ...(opts.detached ? { detached: true } : {}),
   }) as ChildProcessWithoutNullStreams;
 }
 

@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./processTree.js";
 export * from "./jsonRpcStdio.js";
 export * from "./canonicalRuntime.js";
 export * from "./museDriver.js";

@@ -36,6 +36,9 @@ export interface ProceduralSkillView {
   stepsJson: string;
   verifier: string | null;
   sourceTaskId: string | null;
+  sourceRunId?: string | null;
+  harborDigest?: string | null;
+  isolationTier?: string | null;
   verifiedRuns: number;
   failedRuns: number;
   status: "active" | "demoted" | "deleted";
@@ -50,6 +53,10 @@ function makeId(prefix: string): string {
 
 function hasV9(store: MemoryStore): boolean {
   return store.schema().version >= 9;
+}
+
+function hasV12(store: MemoryStore): boolean {
+  return store.schema().version >= 12;
 }
 
 export function createProEvent(
@@ -275,13 +282,42 @@ export function distillProceduralSkill(
     steps: ReadonlyArray<{ title: string; stepKind?: string; prompt?: string | null; verifier?: unknown }>;
     verifier?: string | null;
     sourceTaskId?: string | null;
+    sourceRunId?: string | null;
+    harborDigest?: string | null;
+    isolationTier?: string | null;
     sourceItemIds?: readonly string[];
+    sourceTimestamp?: number | null;
   },
   now = store.now(),
 ): ProceduralSkillView | null {
   if (!hasV9(store) || input.steps.length === 0) return null;
   const trigger = fold(input.triggerPattern).slice(0, 160);
   if (!trigger) return null;
+
+  // Enforce cryptographic wipe_before and memory_tombstones invariants before writing any derived skill.
+  const wipeBeforeRaw = Number(store.getMeta("wipe_before") ?? 0);
+  const wipeBefore = Number.isFinite(wipeBeforeRaw) ? wipeBeforeRaw : 0;
+  const effectiveTs = typeof input.sourceTimestamp === "number" && Number.isFinite(input.sourceTimestamp)
+    ? input.sourceTimestamp
+    : now;
+  if (wipeBefore > 0 && effectiveTs <= wipeBefore) {
+    return null;
+  }
+  if (input.sourceRunId && store.isSourceTombstoned(`orchestrator:${input.sourceRunId}`)) {
+    return null;
+  }
+  if (
+    store.isContentTombstoned(input.name, input.scope) ||
+    store.isContentTombstoned(input.triggerPattern, input.scope) ||
+    store.isContentTombstoned(trigger, GLOBAL)
+  ) {
+    return null;
+  }
+
+  const v12 = hasV12(store);
+  const sourceRunId = input.sourceRunId ?? null;
+  const harborDigest = input.harborDigest ?? null;
+  const isolationTier = input.isolationTier ?? null;
 
   return store.write(() => {
     const existing = store.get(
@@ -298,10 +334,27 @@ export function distillProceduralSkill(
         prevIds = [];
       }
       const mergedSourceIds = [...new Set([...prevIds, ...(input.sourceItemIds ?? [])])];
-      store.run(
-        "UPDATE procedural_skills SET steps_json = ?, verifier = ?, verified_runs = ?, source_item_ids = ?, updated_at = ? WHERE id = ?",
-        [JSON.stringify(input.steps), input.verifier ?? null, verifiedRuns, JSON.stringify(mergedSourceIds), now, id],
-      );
+      if (v12) {
+        store.run(
+          "UPDATE procedural_skills SET steps_json = ?, verifier = ?, verified_runs = ?, source_item_ids = ?, source_run_id = COALESCE(?, source_run_id), harbor_digest = COALESCE(?, harbor_digest), isolation_tier = COALESCE(?, isolation_tier), updated_at = ? WHERE id = ?",
+          [
+            JSON.stringify(input.steps),
+            input.verifier ?? null,
+            verifiedRuns,
+            JSON.stringify(mergedSourceIds),
+            sourceRunId,
+            harborDigest,
+            isolationTier,
+            now,
+            id,
+          ],
+        );
+      } else {
+        store.run(
+          "UPDATE procedural_skills SET steps_json = ?, verifier = ?, verified_runs = ?, source_item_ids = ?, updated_at = ? WHERE id = ?",
+          [JSON.stringify(input.steps), input.verifier ?? null, verifiedRuns, JSON.stringify(mergedSourceIds), now, id],
+        );
+      }
       return {
         id,
         scope: input.scope,
@@ -310,6 +363,13 @@ export function distillProceduralSkill(
         stepsJson: JSON.stringify(input.steps),
         verifier: input.verifier ?? null,
         sourceTaskId: input.sourceTaskId ?? null,
+        ...(v12
+          ? {
+              sourceRunId: sourceRunId ?? (existing.source_run_id ? String(existing.source_run_id) : null),
+              harborDigest: harborDigest ?? (existing.harbor_digest ? String(existing.harbor_digest) : null),
+              isolationTier: isolationTier ?? (existing.isolation_tier ? String(existing.isolation_tier) : null),
+            }
+          : {}),
         verifiedRuns,
         failedRuns: Number(existing.failed_runs ?? 0),
         status: "active",
@@ -322,22 +382,44 @@ export function distillProceduralSkill(
     const id = makeId("sk");
     const sourceItemIds = [...(input.sourceItemIds ?? [])];
     const stepsJson = JSON.stringify(input.steps);
-    store.run(
-      "INSERT INTO procedural_skills (id, scope_kind, scope_key, name, trigger_pattern, steps_json, verifier, source_task_id, superseded_by, verified_runs, failed_runs, status, source_item_ids, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 0, 'active', ?, ?, ?)",
-      [
-        id,
-        input.scope.kind,
-        input.scope.key,
-        input.name.slice(0, 120),
-        trigger,
-        stepsJson,
-        input.verifier ?? null,
-        input.sourceTaskId ?? null,
-        JSON.stringify(sourceItemIds),
-        now,
-        now,
-      ],
-    );
+    if (v12) {
+      store.run(
+        "INSERT INTO procedural_skills (id, scope_kind, scope_key, name, trigger_pattern, steps_json, verifier, source_task_id, superseded_by, verified_runs, failed_runs, status, source_item_ids, source_run_id, harbor_digest, isolation_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 0, 'active', ?, ?, ?, ?, ?, ?)",
+        [
+          id,
+          input.scope.kind,
+          input.scope.key,
+          input.name.slice(0, 120),
+          trigger,
+          stepsJson,
+          input.verifier ?? null,
+          input.sourceTaskId ?? null,
+          JSON.stringify(sourceItemIds),
+          sourceRunId,
+          harborDigest,
+          isolationTier,
+          now,
+          now,
+        ],
+      );
+    } else {
+      store.run(
+        "INSERT INTO procedural_skills (id, scope_kind, scope_key, name, trigger_pattern, steps_json, verifier, source_task_id, superseded_by, verified_runs, failed_runs, status, source_item_ids, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 0, 'active', ?, ?, ?)",
+        [
+          id,
+          input.scope.kind,
+          input.scope.key,
+          input.name.slice(0, 120),
+          trigger,
+          stepsJson,
+          input.verifier ?? null,
+          input.sourceTaskId ?? null,
+          JSON.stringify(sourceItemIds),
+          now,
+          now,
+        ],
+      );
+    }
     return {
       id,
       scope: input.scope,
@@ -346,6 +428,7 @@ export function distillProceduralSkill(
       stepsJson,
       verifier: input.verifier ?? null,
       sourceTaskId: input.sourceTaskId ?? null,
+      ...(v12 ? { sourceRunId, harborDigest, isolationTier } : {}),
       verifiedRuns: 1,
       failedRuns: 0,
       status: "active",
@@ -358,6 +441,7 @@ export function distillProceduralSkill(
 
 export function matchProceduralSkill(store: MemoryStore, goal: string, scope: Scope): ProceduralSkillView | null {
   if (!hasV9(store)) return null;
+  const v12 = hasV12(store);
   const rows = store.all(
     "SELECT * FROM procedural_skills WHERE status = 'active' AND ((scope_kind = 'global' AND scope_key = '') OR (scope_kind = ? AND scope_key = ?)) ORDER BY verified_runs DESC, updated_at DESC LIMIT 20",
     [scope.kind, scope.key],
@@ -385,6 +469,13 @@ export function matchProceduralSkill(store: MemoryStore, goal: string, scope: Sc
     stepsJson: String(r.steps_json),
     verifier: r.verifier ? String(r.verifier) : null,
     sourceTaskId: r.source_task_id ? String(r.source_task_id) : null,
+    ...(v12
+      ? {
+          sourceRunId: r.source_run_id ? String(r.source_run_id) : null,
+          harborDigest: r.harbor_digest ? String(r.harbor_digest) : null,
+          isolationTier: r.isolation_tier ? String(r.isolation_tier) : null,
+        }
+      : {}),
     verifiedRuns: Number(r.verified_runs ?? 0),
     failedRuns: Number(r.failed_runs ?? 0),
     status: "active",

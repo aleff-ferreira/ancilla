@@ -373,6 +373,7 @@ export interface AncillaClient {
     generatedCommandId: string,
   ): Promise<OrchestratorRunView>;
   stopOrchestratorRun?(runId: string, writeSynthesis: boolean): Promise<OrchestratorRunView>;
+  resumeOrchestratorRun?(runId: string): Promise<OrchestratorRunView>;
   injectOrchestratorChange?(runId: string, change: OrchestratorChangeEventInput): Promise<{ accepted: boolean; run: OrchestratorRunView }>;
   listOrchestratorRuns?(targetSessionId: string): Promise<OrchestratorRunView[]>;
   getOrchestratorRun?(runId: string): Promise<OrchestratorRunView>;
