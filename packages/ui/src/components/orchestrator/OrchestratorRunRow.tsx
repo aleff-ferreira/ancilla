@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useId, useMemo, useState } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { durationText } from "../../model/crew.js";
 import { formatTokens } from "../../model/format.js";
@@ -35,6 +35,7 @@ import {
 import { CopyButton, Markdown } from "../ui/Markdown.js";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "../ui/overlays.js";
 import { Button, Spinner, cn } from "../ui/primitives.js";
+import { PixelLoader } from "../ui/sourced.js";
 
 const FOLD_SYNTHESIS_LINES = 26;
 
@@ -567,6 +568,557 @@ function WaveSection({
   );
 }
 
+function clipFlowLabel(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 1).replace(/[-_\s]+$/, "")}…`;
+}
+
+function dispatchNodeStroke(status: OrchestratorDispatchView["status"], mode: OrchestratorDispatchView["mode"]): string {
+  if (status === "failed" || status === "timed_out") return "var(--danger)";
+  if (status === "completed") return "var(--ok)";
+  if (status === "running") return "var(--cyber)";
+  if (mode === "workspace-write") return "var(--brand)";
+  if (mode === "pure-inference") return "var(--ion)";
+  if (mode === "visual") return "var(--warn)";
+  return "var(--border-strong)";
+}
+
+/**
+ * Living Neural Intelligence Emergence Flow diagram for OrchestratorRunRow.
+ * Visualizes Lead -> Multi-Wave Parallel Specialists -> Artifact Dependencies -> Emergent Synthesis
+ * as animated light and electric currents. Clicking any specialist node inspects its artifact.
+ */
+function OrchestratorLiveFlow({
+  run,
+  live,
+  selectedDispatchId,
+  onSelectDispatch,
+}: {
+  run: OrchestratorRunView;
+  live: boolean;
+  selectedDispatchId: string | null;
+  onSelectDispatch: (dispatchId: string) => void;
+}) {
+  const rawUid = useId();
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "flow";
+  const glowId = `orch-live-glow-${uid}`;
+  const liveGradId = `orch-live-grad-${uid}`;
+  const doneGradId = `orch-done-grad-${uid}`;
+  const synthGradId = `orch-synth-grad-${uid}`;
+
+  // Show up to the latest 3 waves in the visual canvas so geometry stays airy and instantly legible
+  const shownWaves = run.waves.slice(-3);
+  const hiddenPriorWaves = Math.max(0, run.waves.length - shownWaves.length);
+  const hasWaves = shownWaves.length > 0;
+  const maxNodesInWave = hasWaves
+    ? Math.max(1, ...shownWaves.map((w) => Math.min(4, Math.max(1, w.dispatches.length))))
+    : Math.min(4, Math.max(1, run.blueprint.executors.length));
+
+  const svgW = 700;
+  const rowPitch = 38;
+  const topPad = 28;
+  const botPad = 24;
+  const svgH = Math.max(114, topPad + botPad + maxNodesInWave * rowPitch);
+  const midY = svgH / 2;
+
+  const leadX = 62;
+  const leadW = 112;
+  const synthX = svgW - 62;
+  const synthW = 108;
+
+  type PlacedDispatch = {
+    dispatch: OrchestratorDispatchView;
+    waveIdx: number;
+    x: number;
+    y: number;
+  };
+
+  const waveCols = hasWaves ? shownWaves.length : 1;
+  const nodeW = waveCols >= 3 ? 106 : waveCols === 2 ? 122 : 152;
+  const nodeH = 28;
+  const edgeGap = waveCols >= 3 ? 36 : 52;
+  const stageLeft = leadX + leadW / 2 + edgeGap + nodeW / 2;
+  const stageRight = synthX - synthW / 2 - edgeGap - nodeW / 2;
+
+  const colX = (idx: number): number => {
+    if (waveCols <= 1) return (stageLeft + stageRight) / 2;
+    const step = (stageRight - stageLeft) / (waveCols - 1);
+    return stageLeft + idx * step;
+  };
+
+  const placedByWave: PlacedDispatch[][] = [];
+  const placedByArtifact = new Map<string, PlacedDispatch>();
+
+  if (hasWaves) {
+    shownWaves.forEach((wave, wIdx) => {
+      const x = colX(wIdx);
+      const visible = wave.dispatches.slice(0, 4);
+      const n = visible.length;
+      const totalH = (n - 1) * rowPitch;
+      const startY = midY - totalH / 2;
+      const colItems: PlacedDispatch[] = visible.map((d, dIdx) => ({
+        dispatch: d,
+        waveIdx: wIdx,
+        x,
+        y: startY + dIdx * rowPitch,
+      }));
+      placedByWave.push(colItems);
+      for (const item of colItems) {
+        if (item.dispatch.artifactId) {
+          placedByArtifact.set(item.dispatch.artifactId, item);
+        }
+      }
+    });
+  }
+
+  const synthActive = live && run.phase === "synthesizing";
+  const synthDone = Boolean(run.synthesis) || run.status === "completed";
+  const synthLabel = synthDone ? "Synthesis" : synthActive ? "Synthesizing" : "Synthesis";
+
+  // Build cubic edges
+  type FlowEdge = {
+    key: string;
+    d: string;
+    state: "live" | "done" | "fail" | "idle" | "verify";
+    delay: number;
+  };
+  const edges: FlowEdge[] = [];
+
+  if (hasWaves) {
+    const firstCol = placedByWave[0] ?? [];
+    firstCol.forEach((item, idx) => {
+      const sx = leadX + leadW / 2;
+      const ex = item.x - nodeW / 2;
+      const cx = (sx + ex) / 2;
+      const st = item.dispatch.status;
+      edges.push({
+        key: `lead-${item.dispatch.dispatchId}`,
+        d: `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${item.y}, ${ex} ${item.y}`,
+        state: st === "running" ? "live" : st === "completed" ? "done" : st === "failed" || st === "timed_out" ? "fail" : "idle",
+        delay: idx * 0.35,
+      });
+    });
+
+    for (let wIdx = 1; wIdx < placedByWave.length; wIdx++) {
+      const prevCol = placedByWave[wIdx - 1] ?? [];
+      const curCol = placedByWave[wIdx] ?? [];
+      curCol.forEach((target, idx) => {
+        const depSources = target.dispatch.dependsOnArtifacts
+          .map((id) => placedByArtifact.get(id))
+          .filter((p): p is PlacedDispatch => Boolean(p && p.waveIdx < wIdx));
+        const sources = depSources.length > 0 ? depSources : prevCol.slice(0, 2);
+        sources.forEach((src, sIdx) => {
+          const sx = src.x + nodeW / 2;
+          const ex = target.x - nodeW / 2;
+          const cx = (sx + ex) / 2;
+          const isVerify = Boolean(target.dispatch.verifyArtifactId) || shownWaves[wIdx]?.kind === "verify";
+          const st = target.dispatch.status;
+          edges.push({
+            key: `w-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}`,
+            d: `M ${sx} ${src.y} C ${cx} ${src.y}, ${cx} ${target.y}, ${ex} ${target.y}`,
+            state: st === "running" ? (isVerify ? "verify" : "live") : st === "completed" ? "done" : st === "failed" || st === "timed_out" ? "fail" : "idle",
+            delay: (idx + sIdx) * 0.28,
+          });
+        });
+      });
+    }
+
+    const lastCol = placedByWave[placedByWave.length - 1] ?? [];
+    lastCol.forEach((item, idx) => {
+      const sx = item.x + nodeW / 2;
+      const ex = synthX - synthW / 2;
+      const cx = (sx + ex) / 2;
+      const st = item.dispatch.status;
+      const edgeState = synthActive
+        ? "live"
+        : synthDone && st === "completed"
+          ? "done"
+          : st === "completed" && live
+            ? "live"
+            : "idle";
+      edges.push({
+        key: `synth-${item.dispatch.dispatchId}`,
+        d: `M ${sx} ${item.y} C ${cx} ${item.y}, ${cx} ${midY}, ${ex} ${midY}`,
+        state: edgeState,
+        delay: idx * 0.32,
+      });
+    });
+  } else {
+    // Planning stage: Lead radiating exploratory electric streams to standby ensemble nodes
+    const standbyExecs = run.blueprint.executors.slice(0, 4);
+    const n = Math.max(1, standbyExecs.length);
+    const totalH = (n - 1) * rowPitch;
+    const startY = midY - totalH / 2;
+    const centerX = colX(0);
+    standbyExecs.forEach((exObj, idx) => {
+      const y = startY + idx * rowPitch;
+      const sx = leadX + leadW / 2;
+      const ex = centerX - nodeW / 2;
+      const cx = (sx + ex) / 2;
+      edges.push({
+        key: `plan-${exObj.agentKey}`,
+        d: `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${y}, ${ex} ${y}`,
+        state: live ? "live" : "idle",
+        delay: idx * 0.4,
+      });
+      const sx2 = centerX + nodeW / 2;
+      const ex2 = synthX - synthW / 2;
+      const cx2 = (sx2 + ex2) / 2;
+      edges.push({
+        key: `plan-synth-${exObj.agentKey}`,
+        d: `M ${sx2} ${y} C ${cx2} ${y}, ${cx2} ${midY}, ${ex2} ${midY}`,
+        state: "idle",
+        delay: idx * 0.4,
+      });
+    });
+  }
+
+  return (
+    <div
+      className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 px-3 py-2"
+      data-orchestrator-flow="true"
+    >
+      <div className="mb-1 flex items-center justify-between gap-2 px-1">
+        <span className="inline-flex items-center gap-1.5 font-mono text-[9.5px] font-semibold tracking-[0.1em] text-cyber-text uppercase">
+          <span
+            className={cn(
+              "size-1.5 rounded-full",
+              live ? "orchestrator-pulse-dot bg-cyber" : synthDone ? "bg-ok" : "bg-subtle",
+            )}
+            aria-hidden="true"
+          />
+          Intelligence Emergence Flow
+        </span>
+        <span className="font-mono text-[9.5px] text-subtle">
+          {hiddenPriorWaves > 0 ? `+${hiddenPriorWaves} prior wave${hiddenPriorWaves === 1 ? "" : "s"} · ` : ""}
+          {hasWaves ? "Click node to inspect artifact" : live ? "Planning optimal wave routing…" : "Standby"}
+        </span>
+      </div>
+
+      <svg
+        viewBox={`0 0 ${svgW} ${svgH}`}
+        fill="none"
+        className="block w-full select-none"
+        style={{ height: `${Math.min(184, svgH)}px` }}
+        role="img"
+        aria-label={`Orchestrator intelligence flow for ${run.blueprint.topologyName}`}
+      >
+        <defs>
+          <filter id={glowId} x="-35%" y="-35%" width="170%" height="170%">
+            <feGaussianBlur stdDeviation="2.4" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+          <linearGradient id={liveGradId} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="var(--brand)" />
+            <stop offset="55%" stopColor="var(--cyber)" />
+            <stop offset="100%" stopColor="var(--brand-text)" />
+          </linearGradient>
+          <linearGradient id={doneGradId} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.72" />
+            <stop offset="100%" stopColor="var(--ok)" stopOpacity="0.88" />
+          </linearGradient>
+          <linearGradient id={synthGradId} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="var(--cyber)" />
+            <stop offset="100%" stopColor="var(--ok)" />
+          </linearGradient>
+        </defs>
+
+        {/* Wave column headers */}
+        {hasWaves ? (
+          shownWaves.map((wave, wIdx) => (
+            <text
+              key={`hdr-${wave.wave}`}
+              x={colX(wIdx)}
+              y={14}
+              textAnchor="middle"
+              fill="var(--fg-subtle)"
+              fontSize="9"
+              fontWeight="600"
+              fontFamily="var(--font-mono)"
+            >
+              {`WAVE ${wave.wave} · ${wave.kind.toUpperCase()}`}
+            </text>
+          ))
+        ) : (
+          <text
+            x={colX(0)}
+            y={14}
+            textAnchor="middle"
+            fill="var(--fg-subtle)"
+            fontSize="9"
+            fontWeight="600"
+            fontFamily="var(--font-mono)"
+          >
+            ENSEMBLE SPECIALISTS
+          </text>
+        )}
+
+        {/* Electric & photonic flow conduits */}
+        {edges.map((edge) => {
+          const isEnergized = edge.state === "live" || edge.state === "verify";
+          const stroke =
+            edge.state === "fail"
+              ? "var(--danger)"
+              : edge.state === "verify"
+                ? `url(#${synthGradId})`
+                : edge.state === "live"
+                  ? `url(#${liveGradId})`
+                  : edge.state === "done"
+                    ? `url(#${doneGradId})`
+                    : "var(--border-strong)";
+
+          return (
+            <g key={edge.key}>
+              {isEnergized || edge.state === "done" ? (
+                <path
+                  d={edge.d}
+                  stroke={stroke}
+                  strokeWidth={isEnergized ? 5 : 3.2}
+                  strokeOpacity={isEnergized ? 0.16 : 0.1}
+                  strokeLinecap="round"
+                />
+              ) : null}
+              <path
+                d={edge.d}
+                stroke={stroke}
+                strokeWidth={isEnergized ? 1.5 : 1.15}
+                strokeOpacity={edge.state === "idle" ? 0.32 : isEnergized ? 0.72 : 0.65}
+                strokeDasharray={edge.state === "idle" ? "3 4" : undefined}
+                strokeLinecap="round"
+              />
+              {isEnergized ? (
+                <>
+                  <path
+                    d={edge.d}
+                    stroke={stroke}
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    className="orch-elec-stream"
+                  />
+                  <circle r="2.7" fill="#ffffff" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
+                    <animateMotion dur="1.65s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" path={edge.d} />
+                    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.65s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" />
+                  </circle>
+                  <circle r="1.7" fill="var(--cyber-text)" opacity="0" className="orch-photon-packet">
+                    <animateMotion dur="1.65s" begin={`${(edge.delay + 0.36).toFixed(2)}s`} repeatCount="indefinite" path={edge.d} />
+                    <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="1.65s" begin={`${(edge.delay + 0.36).toFixed(2)}s`} repeatCount="indefinite" />
+                  </circle>
+                </>
+              ) : edge.state === "done" && live ? (
+                <circle r="1.8" fill="var(--ok)" opacity="0" className="orch-photon-packet">
+                  <animateMotion dur="3.1s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" path={edge.d} />
+                  <animate attributeName="opacity" values="0;0.82;0.82;0" keyTimes="0;0.12;0.88;1" dur="3.1s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" />
+                </circle>
+              ) : null}
+            </g>
+          );
+        })}
+
+        {/* Lead Coordinator Nucleus */}
+        <g transform={`translate(${leadX}, ${midY})`}>
+          {live ? (
+            <rect
+              x={-leadW / 2 - 3}
+              y={-21}
+              width={leadW + 6}
+              height={42}
+              rx={13}
+              stroke="var(--brand)"
+              strokeOpacity="0.34"
+              strokeWidth="1.2"
+              className="orch-nucleus-halo"
+            />
+          ) : null}
+          <rect
+            x={-leadW / 2}
+            y={-18}
+            width={leadW}
+            height={36}
+            rx={10}
+            fill="var(--bg-raised)"
+            stroke="var(--brand)"
+            strokeWidth="1.45"
+          />
+          <circle cx={-leadW / 2 + 12} cy={-5} r={2.6} fill="var(--brand)" filter={live ? `url(#${glowId})` : undefined} />
+          <text x={-leadW / 2 + 20} y={-2} fill="var(--brand-text)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+            LEAD
+          </text>
+          <text x={-leadW / 2 + 11} y={11} fill="var(--fg)" fontSize="10" fontWeight="600" fontFamily="var(--font-mono)">
+            {clipFlowLabel(run.blueprint.orchestrator.displayLabel, 14)}
+          </text>
+          <circle cx={leadW / 2} cy={0} r={2.6} fill="var(--brand)" />
+        </g>
+
+        {/* Wave Executor Nodes (clickable!) or Planning Standby Nodes */}
+        {hasWaves ? (
+          placedByWave.flat().map(({ dispatch, x, y }) => {
+            const stroke = dispatchNodeStroke(dispatch.status, dispatch.mode);
+            const isSelected = selectedDispatchId === dispatch.dispatchId;
+            const isRunning = dispatch.status === "running";
+            return (
+              <g
+                key={dispatch.dispatchId}
+                transform={`translate(${x}, ${y})`}
+                onClick={() => onSelectDispatch(dispatch.dispatchId)}
+                className="cursor-pointer"
+                role="button"
+                tabIndex={0}
+                aria-label={`Inspect ${dispatch.callsign} (${dispatch.status})`}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectDispatch(dispatch.dispatchId);
+                  }
+                }}
+              >
+                {isRunning || isSelected ? (
+                  <rect
+                    x={-nodeW / 2 - 2.5}
+                    y={-nodeH / 2 - 2.5}
+                    width={nodeW + 5}
+                    height={nodeH + 5}
+                    rx={10.5}
+                    stroke={stroke}
+                    strokeOpacity={isSelected ? "0.65" : "0.35"}
+                    strokeWidth="1.15"
+                    className={isRunning ? "orch-nucleus-halo" : undefined}
+                  />
+                ) : null}
+                <rect
+                  x={-nodeW / 2}
+                  y={-nodeH / 2}
+                  width={nodeW}
+                  height={nodeH}
+                  rx={8}
+                  fill="var(--bg-raised)"
+                  stroke={stroke}
+                  strokeWidth={isSelected ? "1.65" : "1.25"}
+                  strokeOpacity={dispatch.status === "queued" ? "0.55" : "0.92"}
+                />
+                <circle
+                  cx={-nodeW / 2 + 10}
+                  cy={0}
+                  r={2.5}
+                  fill={stroke}
+                  filter={isRunning ? `url(#${glowId})` : undefined}
+                />
+                <text
+                  x={-nodeW / 2 + 18}
+                  y={3.5}
+                  fill="var(--fg)"
+                  fontSize="9.5"
+                  fontWeight="600"
+                  fontFamily="var(--font-mono)"
+                >
+                  {clipFlowLabel(dispatch.callsign, waveCols >= 3 ? 9 : 13)}
+                </text>
+                {dispatch.artifactId ? (
+                  <text
+                    x={nodeW / 2 - 8}
+                    y={3.5}
+                    textAnchor="end"
+                    fill="var(--brand-text)"
+                    fontSize="8.5"
+                    fontWeight="700"
+                    fontFamily="var(--font-mono)"
+                  >
+                    {dispatch.artifactId}
+                  </text>
+                ) : null}
+              </g>
+            );
+          })
+        ) : (
+          (() => {
+            const standby = run.blueprint.executors.slice(0, 4);
+            const n = Math.max(1, standby.length);
+            const startY = midY - ((n - 1) * rowPitch) / 2;
+            const centerX = colX(0);
+            return standby.map((ex, idx) => {
+              const y = startY + idx * rowPitch;
+              const stroke = dispatchNodeStroke("queued", ex.executionMode);
+              return (
+                <g key={ex.agentKey} transform={`translate(${centerX}, ${y})`}>
+                  <rect
+                    x={-nodeW / 2}
+                    y={-nodeH / 2}
+                    width={nodeW}
+                    height={nodeH}
+                    rx={8}
+                    fill="var(--bg-raised)"
+                    stroke={stroke}
+                    strokeWidth="1.2"
+                    strokeOpacity="0.65"
+                  />
+                  <circle cx={-nodeW / 2 + 10} cy={0} r={2.3} fill={stroke} />
+                  <text x={-nodeW / 2 + 18} y={3.5} fill="var(--fg)" fontSize="9.5" fontWeight="600" fontFamily="var(--font-mono)">
+                    {clipFlowLabel(ex.callsign, 15)}
+                  </text>
+                </g>
+              );
+            });
+          })()
+        )}
+
+        {/* Right: Emergent Synthesis Core */}
+        <g transform={`translate(${synthX}, ${midY})`}>
+          {synthActive ? (
+            <rect
+              x={-synthW / 2 - 3}
+              y={-21}
+              width={synthW + 6}
+              height={42}
+              rx={13}
+              stroke="var(--cyber)"
+              strokeOpacity="0.45"
+              strokeWidth="1.3"
+              className="orch-nucleus-halo"
+            />
+          ) : null}
+          <rect
+            x={-synthW / 2}
+            y={-18}
+            width={synthW}
+            height={36}
+            rx={10}
+            fill="var(--bg-raised)"
+            stroke={synthDone ? "var(--ok)" : synthActive ? "var(--cyber)" : "var(--border-strong)"}
+            strokeWidth={synthDone || synthActive ? "1.45" : "1.15"}
+            strokeDasharray={!synthDone && !synthActive ? "3 3" : undefined}
+          />
+          <circle cx={-synthW / 2} cy={0} r={2.4} fill={synthDone ? "var(--ok)" : synthActive ? "var(--cyber)" : "var(--border-strong)"} />
+          <text
+            x={0}
+            y={-2}
+            textAnchor="middle"
+            fill={synthDone ? "var(--ok-text)" : synthActive ? "var(--cyber-text)" : "var(--fg-subtle)"}
+            fontSize="8.5"
+            fontWeight="700"
+            fontFamily="var(--font-mono)"
+          >
+            {synthDone ? "CONVERGED" : synthActive ? "MERGING" : "EMERGENCE"}
+          </text>
+          <text
+            x={0}
+            y={11}
+            textAnchor="middle"
+            fill={synthDone || synthActive ? "var(--fg)" : "var(--fg-muted)"}
+            fontSize="10"
+            fontWeight="600"
+            fontFamily="var(--font-mono)"
+          >
+            {synthLabel}
+          </text>
+        </g>
+      </svg>
+    </div>
+  );
+}
+
 /**
  * Live Neural DAG Orchestration card rendered chronologically inside the thread transcript.
  */
@@ -614,7 +1166,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
       <header className="flex flex-wrap items-center gap-2.5 border-b border-line/65 pb-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.1em] text-brand-text uppercase">
           {live ? (
-            <Spinner size={12} className="text-brand-text" />
+            <PixelLoader small />
           ) : (
             <TreeStructureIcon size={14} className="text-brand-text" />
           )}
@@ -1008,6 +1560,16 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
         </div>
       ) : null}
 
+      {/* Live / Recorded Neural Intelligence Emergence Flow */}
+      {run.waves.length > 0 || live ? (
+        <OrchestratorLiveFlow
+          run={run}
+          live={live}
+          selectedDispatchId={selectedDispatchId}
+          onSelectDispatch={toggleSelect}
+        />
+      ) : null}
+
       {/* Live / Recorded Multi-Wave DAG */}
       {run.waves.length > 0 ? (
         <div className="flex flex-col gap-2.5">
@@ -1026,22 +1588,28 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           </div>
 
           {!wavesCollapsed ? (
-            <div className="flex flex-col gap-3">
-              {run.waves.map((wave) => (
-                <WaveSection
-                  key={wave.wave}
-                  wave={wave}
-                  artifactsById={artifactsById}
-                  selectedDispatchId={selectedDispatchId}
-                  onSelectDispatch={toggleSelect}
-                />
+            <div className="flex flex-col gap-0">
+              {run.waves.map((wave, idx) => (
+                <Fragment key={wave.wave}>
+                  <WaveSection
+                    wave={wave}
+                    artifactsById={artifactsById}
+                    selectedDispatchId={selectedDispatchId}
+                    onSelectDispatch={toggleSelect}
+                  />
+                  {idx < run.waves.length - 1 ? (
+                    <div className="orch-wave-connector" aria-hidden="true">
+                      <span className={cn("orch-wave-beam", live && "live")} />
+                    </div>
+                  ) : null}
+                </Fragment>
               ))}
             </div>
           ) : null}
         </div>
       ) : live ? (
-        <div className="flex items-center gap-2 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted">
-          <Spinner size={12} className="text-brand-text" />
+        <div className="flex items-center gap-2.5 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted">
+          <PixelLoader small />
           <span>
             {run.blueprint.orchestrator.displayLabel} is analyzing your mission against the compiled {run.blueprint.executors.length}-agent Synergy Blueprint…
           </span>

@@ -327,8 +327,8 @@ function ComposerActionTrigger({
           canStopTurn
             ? "bg-inverse text-inverse-fg shadow-sm"
             : isOrchestratorActive
-              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklch,var(--cyber)_62%,transparent)] disabled:bg-active disabled:from-active disabled:to-active disabled:text-subtle"
-              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle",
+              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklch,var(--cyber)_62%,transparent)] disabled:bg-cyber-soft/50 disabled:from-transparent disabled:to-transparent disabled:text-cyber-text/65 disabled:ring-1 disabled:ring-cyber-line/45"
+              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle disabled:ring-1 disabled:ring-line/70",
         )}>
         <SwapIcon value={iconState}>
           {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isOrchestratorActive ? <TreeStructureIcon size={15} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
@@ -616,12 +616,12 @@ export function Composer(props: ComposerProps) {
 
   const computedPlaceholder = (() => {
     if (props.readOnly) return "Read-only while another session has this thread open";
-    if (isOrchestratorEnabled) return "Define the mission for your orchestrated ensemble… Enter launches multi-model orchestration";
-    if (isResearchEnabled) return "What should the workers find out? Enter starts the research";
+    if (isOrchestratorEnabled) return "Describe the mission for your ensemble…";
+    if (isResearchEnabled) return "What should the research team investigate?";
     if (props.running) return `Queue a follow-up, or press ${MOD}+Enter to add it to this turn`;
     if (!props.cwd) return props.sessionId ? "Reply in General" : "Ask a question or start a conversation";
     if (props.variant === "home") return "Describe a change, a fix, or a question about the code. Use @path to point at files.";
-    return "Reply, or ask for the next change";
+    return "Type a message or describe the next task…";
   })();
 
   const actionButtonDisabled = showHaltButton
@@ -680,42 +680,77 @@ export function Composer(props: ComposerProps) {
 
       <AttachmentTray files={stagedFiles} onRemove={handleFileRemoval} />
 
-      <textarea
-        id={elementId}
-        ref={textAreaRef}
-        value={composerText}
-        rows={props.variant === "home" ? 3 : 1}
-        disabled={props.readOnly}
-        placeholder={computedPlaceholder}
-        spellCheck
-        role={activeMenu ? "combobox" : undefined}
-        aria-expanded={activeMenu ? true : undefined}
-        aria-controls={activeMenu ? dropdownMenuId : undefined}
-        aria-autocomplete={activeMenu ? "list" : undefined}
-        aria-activedescendant={activeMenu ? slashOptionId(dropdownMenuId, boundedActiveRow) : undefined}
-        onChange={(e) => {
-          setComposerText(e.currentTarget.value);
-          setCursorOffset(e.currentTarget.selectionStart);
-          if (!e.currentTarget.value.startsWith("/")) {
-            setDismissedWord(null);
+      <div
+        className={cn(
+          "composer-prompt-well relative flex items-start gap-2.5 px-4 pt-4 pb-3.5",
+          props.variant === "home" && "pt-4.5 pb-4",
+        )}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            textAreaRef.current?.focus();
           }
         }}
-        onSelect={(e) => setCursorOffset(e.currentTarget.selectionStart)}
-        onKeyDown={handleKeyEvents}
-        className={cn(
-          "max-h-[40vh] min-h-[48px] w-full resize-none bg-transparent px-[18px] pt-3.5 pb-3 text-[15px] leading-relaxed text-fg outline-none placeholder:text-subtle",
-          props.variant === "home" && "min-h-[88px]",
-        )} />
+      >
+        <span
+          aria-hidden="true"
+          className={cn(
+            "composer-prompt-chevron mt-[3px] inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[13px] font-semibold transition-all duration-200 select-none",
+            isOrchestratorEnabled
+              ? "bg-cyber-soft/75 text-cyber-text"
+              : isCommandPrefix
+                ? "bg-warn-soft/80 text-warn-text"
+                : "bg-brand-soft/65 text-brand-text",
+          )}
+        >
+          {isCommandPrefix ? "!" : "›"}
+        </span>
+        <textarea
+          id={elementId}
+          ref={textAreaRef}
+          value={composerText}
+          rows={props.variant === "home" ? 3 : 1}
+          disabled={props.readOnly}
+          placeholder={computedPlaceholder}
+          spellCheck
+          role={activeMenu ? "combobox" : undefined}
+          aria-expanded={activeMenu ? true : undefined}
+          aria-controls={activeMenu ? dropdownMenuId : undefined}
+          aria-autocomplete={activeMenu ? "list" : undefined}
+          aria-activedescendant={activeMenu ? slashOptionId(dropdownMenuId, boundedActiveRow) : undefined}
+          onChange={(e) => {
+            setComposerText(e.currentTarget.value);
+            setCursorOffset(e.currentTarget.selectionStart);
+            if (!e.currentTarget.value.startsWith("/")) {
+              setDismissedWord(null);
+            }
+          }}
+          onSelect={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+          onKeyDown={handleKeyEvents}
+          className={cn(
+            "composer-textarea max-h-[40vh] min-h-[30px] w-full flex-1 resize-none bg-transparent pr-1 text-[15px] leading-relaxed text-fg outline-none",
+            props.variant === "home" && "min-h-[82px]",
+          )}
+        />
+      </div>
 
-      <div className="flex items-end justify-between gap-2 rounded-b-[20px] border-t border-line/60 bg-sunken/35 px-3.5 py-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+      <div className="composer-toolbar flex items-center justify-between gap-2 rounded-b-[20px] border-t border-line/55 bg-sunken/30 px-3.5 py-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
           <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
-          <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-          <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
-          <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
+          {!isOrchestratorEnabled ? (
+            <>
+              <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+              <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
+              <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
+            </>
+          ) : null}
           <OrchestratorTrigger sessionId={props.sessionId} disabled={props.readOnly} />
-          <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
-          <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+          {!isOrchestratorEnabled ? (
+            <>
+              <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
+              <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+            </>
+          ) : null}
           <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
         </div>
 

@@ -225,6 +225,9 @@ export interface CrewCardProps {
   readonly stale?: boolean;
   readonly compact?: boolean;
   readonly sheen?: boolean;
+  readonly earlierRunsCount?: number;
+  readonly earlierRunsOpen?: boolean;
+  readonly earlierRunsSummary?: string | null;
   outputOf?(taskId: string): string | null;
   onToggle(): void;
   onOpenPhase(name: string | null): void;
@@ -237,6 +240,7 @@ export interface CrewCardProps {
   onReview(requestId: string): void;
   onSelect?(id: string): void;
   onOpenTranscript?(): void;
+  onToggleEarlierRuns?(): void;
 }
 
 interface RunHeadProps {
@@ -1063,6 +1067,26 @@ function TaskSectionHeading({
         {primaryBodyContent}
         {visibleSummaryLines}
         {remainingCountPill}
+        {props.earlierRunsCount && props.earlierRunsCount > 0 && props.onToggleEarlierRuns ? (
+          <button
+            type="button"
+            className="crew-history-toggle"
+            aria-expanded={Boolean(props.earlierRunsOpen)}
+            onClick={props.onToggleEarlierRuns}
+          >
+            <span className="crew-history-dot" aria-hidden="true" />
+            <span className="font-medium text-muted">
+              {plural(props.earlierRunsCount, "earlier run")}
+            </span>
+            {props.earlierRunsSummary ? (
+              <span className="truncate text-subtle">· {props.earlierRunsSummary}</span>
+            ) : null}
+            <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-subtle">
+              <span>{props.earlierRunsOpen ? "Hide" : "Show"}</span>
+              {props.earlierRunsOpen ? <CaretUpIcon size={10} /> : <CaretDownIcon size={10} />}
+            </span>
+          </button>
+        ) : null}
       </section>
       {run ? (
         <StopRunConfirmationModal
@@ -1116,7 +1140,30 @@ export function CrewDockCard(props: CrewDockCardProps): ReactElement | null {
     [topPrimaryRun, sessionId, pendingActionsStore],
   );
 
-  const secondaryRunsList = activeVisibleRuns.filter((r) => r !== topPrimaryRun);
+  const secondaryLiveRuns = activeVisibleRuns.filter((r) => r !== topPrimaryRun && runLive(r));
+  const secondaryHistoryRuns = activeVisibleRuns.filter((r) => r !== topPrimaryRun && !runLive(r));
+  const [earlierRunsOpen, setEarlierRunsOpen] = useState(false);
+
+  const earlierRunsSummary = useMemo(() => {
+    if (secondaryHistoryRuns.length === 0) return null;
+    let doneCount = 0;
+    let failCount = 0;
+    let stopCount = 0;
+    for (const r of secondaryHistoryRuns) {
+      if (r.status === "stopped") stopCount += 1;
+      else if (r.status === "failed" || r.counts.failed > 0) failCount += 1;
+      else doneCount += 1;
+    }
+    const parts: string[] = [];
+    if (doneCount > 0) parts.push(`${doneCount} done`);
+    if (failCount > 0) parts.push(`${failCount} with failures`);
+    if (stopCount > 0) parts.push(`${stopCount} stopped`);
+    return parts.join(" · ");
+  }, [secondaryHistoryRuns]);
+
+  const secondaryRunsList = earlierRunsOpen
+    ? [...secondaryLiveRuns, ...secondaryHistoryRuns]
+    : secondaryLiveRuns;
   const isAgentRecent = (agent: AgentVM): boolean => {
     return taskLive(agent) || (agent.endedAt !== null && referenceTime - agent.endedAt < TASK_SHOWN_MS);
   };
@@ -1243,6 +1290,10 @@ export function CrewDockCard(props: CrewDockCardProps): ReactElement | null {
         stale={props.stale}
         compact={props.compact}
         sheen={shouldPlaySheen}
+        earlierRunsCount={secondaryHistoryRuns.length}
+        earlierRunsOpen={earlierRunsOpen}
+        earlierRunsSummary={earlierRunsSummary}
+        onToggleEarlierRuns={() => setEarlierRunsOpen((v) => !v)}
         outputOf={fetchOutputForTask}
         onToggle={() => dockController.setCardExpanded(storageCardKey, !isCardExpanded)}
         onOpenPhase={(phName) => targetRun && setActivePhaseOverride({ runId: targetRun.itemId, name: phName })}

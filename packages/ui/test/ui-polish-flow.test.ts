@@ -1,0 +1,583 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import { ControllerProvider } from "../src/app/context.js";
+import { Composer } from "../src/components/composer/Composer.js";
+import { CrewCard, CrewDockCard } from "../src/components/crew/CrewCard.js";
+import { PhaseRail } from "../src/components/crew/PhaseRail.js";
+import { OrchestratorBar } from "../src/components/orchestrator/OrchestratorBar.js";
+import { OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
+import { TooltipProvider } from "../src/components/ui/overlays.js";
+import { PixelLoader } from "../src/components/ui/sourced.js";
+import type { AncillaController } from "../src/model/controller.js";
+import { crewView, type PhaseVM } from "../src/model/crew.js";
+import { emptyFold } from "../src/model/fold.js";
+import { selectionRefKey } from "../src/model/orchestrator.js";
+import { defaultPrefs, initialState, Store, type AppState } from "../src/model/store.js";
+import type {
+  OrchestratorAgentProfileView,
+  OrchestratorCatalogEntry,
+  OrchestratorCatalogSnapshot,
+  OrchestratorConfigView,
+  OrchestratorRunView,
+  OrchestratorTeamBlueprint,
+  SessionSummary,
+} from "../src/types.js";
+
+function loadThemeCss(): string {
+  const rel = join("apps", "web", "src", "theme.css");
+  let cur = dirname(fileURLToPath(import.meta.url));
+  while (!existsSync(join(cur, rel)) && dirname(cur) !== cur) {
+    cur = dirname(cur);
+  }
+  return readFileSync(join(cur, rel), "utf-8");
+}
+
+const PROFILE: OrchestratorAgentProfileView = {
+  family: "gemma",
+  tier: "specialist",
+  domains: ["biomedical"],
+  contextWindowTokens: 128_000,
+  supportsTools: true,
+  isConversational: true,
+  supportsReasoning: true,
+  supportedReasoningEfforts: ["medium", "high"],
+  defaultReasoningEffort: "high",
+  hasVision: true,
+  visualCapabilities: [],
+  canOrchestrate: true,
+  orchestratorWarning: null,
+  estimatedVramMiB: 24_000,
+  residentGpus: [0],
+  isLocalWeight: true,
+  isMoe: false,
+  strengths: ["analysis"],
+  constraints: [],
+  optimalPromptingStyle: "direct",
+  defaultRole: "Specialist",
+  defaultExecutionMode: "read-only",
+};
+
+function makeCatalogEntries(count: number): OrchestratorCatalogEntry[] {
+  const modes = ["workspace-write", "pure-inference", "read-only", "visual"] as const;
+  return Array.from({ length: count }, (_, i) => {
+    const mode = modes[i % modes.length]!;
+    const providerId = i === 0 ? "codex" : "api";
+    const modelId = `model-${i + 1}`;
+    return {
+      refKey: selectionRefKey({ providerId, accountId: i === 0 ? null : "cw", modelId }),
+      providerId,
+      providerDisplayName: i === 0 ? "Codex" : "Workstation",
+      accountId: i === 0 ? null : "cw",
+      accountLabel: i === 0 ? "Codex" : "Workstation",
+      modelId,
+      canonicalId: modelId,
+      displayLabel: i === 0 ? "GPT-6.3-Astra" : `Specialist-${i}`,
+      description: "Test model",
+      locality: i === 0 ? "cloud" : "local",
+      available: true,
+      unavailableReason: null,
+      isCanonicalDuplicate: false,
+      aliasFor: null,
+      profile: {
+        ...PROFILE,
+        family: i % 2 === 0 ? "openai" : "gemma",
+        defaultExecutionMode: mode,
+      },
+    };
+  });
+}
+
+function makeBlueprintFor(execCount: number): {
+  catalog: OrchestratorCatalogSnapshot;
+  config: OrchestratorConfigView;
+  blueprint: OrchestratorTeamBlueprint;
+} {
+  const models = makeCatalogEntries(Math.max(2, execCount + 1));
+  const lead = models[0]!;
+  const execModels = models.slice(1, 1 + execCount);
+  const catalog: OrchestratorCatalogSnapshot = {
+    models,
+    presets: [],
+    hardware: { gpuCount: 1, totalGpuVramMiB: 24_576, gpus: [] },
+    updatedAt: Date.now(),
+  };
+  const config: OrchestratorConfigView = {
+    orchestrator: { providerId: lead.providerId, accountId: lead.accountId, modelId: lead.modelId },
+    executors: execModels.map((m) => ({
+      providerId: m.providerId,
+      accountId: m.accountId,
+      modelId: m.modelId,
+      executionMode: m.profile.defaultExecutionMode,
+    })),
+    strategy: "adaptive",
+    verificationPolicy: "auto",
+    workspaceAccess: "workspace-write",
+    maxWaves: 4,
+    maxParallel: 4,
+    executorTimeoutMs: 60_000,
+    orchestratorTimeoutMs: 60_000,
+  };
+  const blueprint: OrchestratorTeamBlueprint = {
+    version: 1,
+    topologyId: "mesh",
+    topologyName: "Cross-Family Specialist Mesh",
+    topologySummary: "Lead + parallel executors",
+    orchestrator: {
+      refKey: lead.refKey,
+      providerId: lead.providerId,
+      providerDisplayName: lead.providerDisplayName,
+      accountId: lead.accountId,
+      accountLabel: lead.accountLabel,
+      modelId: lead.modelId,
+      canonicalId: lead.canonicalId,
+      displayLabel: lead.displayLabel,
+      locality: lead.locality,
+      reasoningEffort: "high",
+      profile: lead.profile,
+    },
+    executors: execModels.map((m, idx) => ({
+      agentKey: `exec-${idx + 1}`,
+      callsign: `SPEC-${idx + 1}`,
+      refKey: m.refKey,
+      providerId: m.providerId,
+      providerDisplayName: m.providerDisplayName,
+      accountId: m.accountId,
+      accountLabel: m.accountLabel,
+      modelId: m.modelId,
+      canonicalId: m.canonicalId,
+      displayLabel: m.displayLabel,
+      locality: m.locality,
+      role: m.profile.defaultRole,
+      executionMode: m.profile.defaultExecutionMode,
+      reasoningEffort: null,
+      profile: m.profile,
+      gpuGroupKey: null,
+      canRunInParallelWithLead: true,
+      verifierCandidates: [],
+    })),
+    families: ["openai", "gemma"],
+    distinctFamilyCount: execCount > 0 ? 2 : 1,
+    synergies: [
+      {
+        id: "syn-1",
+        kind: "cross-family-verification",
+        title: "Cross-Family Verification",
+        summary: "Independent verification",
+        agents: [],
+        directive: "",
+      },
+    ],
+    warnings: [],
+    gpuSchedule: {
+      totalGpuVramMiB: 24_576,
+      gpuCount: 1,
+      cohostGroups: [],
+      localBatchingActive: false,
+      estimatedPeakLocalVramMiB: 0,
+    },
+    capabilities: {
+      hasTools: true,
+      hasVision: true,
+      hasVisualGen: false,
+      hasDomainSpecialists: true,
+      hasCrossFamilyVerification: execCount > 0,
+      maxContextTokens: 128_000,
+    },
+    compiledSystemBriefing: "",
+  };
+  return { catalog, config, blueprint };
+}
+
+function makeRun(runId: string, status: OrchestratorRunView["status"], waveCount: number, offsetMs = 0): OrchestratorRunView {
+  const base = Date.UTC(2026, 11, 12, 12, 0, 0) + offsetMs;
+  const iso = (d: number) => new Date(base + d).toISOString();
+  const { config, blueprint } = makeBlueprintFor(2);
+  const waves: OrchestratorRunView["waves"] = Array.from({ length: waveCount }, (_, idx) => {
+    const waveNum = idx + 1;
+    const isLast = waveNum === waveCount;
+    const liveWave = status === "running" && isLast;
+    return {
+      wave: waveNum,
+      kind: waveNum === 1 ? "dispatch" : "verify",
+      goal: `Wave ${waveNum} objective`,
+      orchestratorThought: `Plan for wave ${waveNum}`,
+      startedAt: iso(waveNum * 5_000),
+      endedAt: liveWave ? null : iso(waveNum * 5_000 + 3_000),
+      dispatches: [
+        {
+          dispatchId: `${runId}-w${waveNum}-d1`,
+          wave: waveNum,
+          agentKey: "exec-1",
+          callsign: "SPEC-1",
+          modelId: "model-2",
+          displayLabel: "Specialist-1",
+          providerId: "api",
+          accountId: "cw",
+          role: "Specialist",
+          mode: "read-only",
+          taskTitle: `Task W${waveNum}`,
+          instructions: "Inspect",
+          dependsOnArtifacts: waveNum > 1 ? [`A${waveNum - 1}`] : [],
+          verifyArtifactId: waveNum > 1 ? `A${waveNum - 1}` : null,
+          expectedOutput: null,
+          status: liveWave ? "running" : status === "failed" && isLast ? "failed" : "completed",
+          activity: liveWave ? "Analyzing" : "Done",
+          preview: liveWave ? null : "Completed",
+          toolCalls: 1,
+          startedAt: iso(waveNum * 5_000 + 500),
+          endedAt: liveWave ? null : iso(waveNum * 5_000 + 2_500),
+          durationMs: liveWave ? null : 2_000,
+          usage: null,
+          artifactId: liveWave ? null : `A${waveNum}`,
+          error: status === "failed" && isLast ? "boom" : null,
+        },
+      ],
+    };
+  });
+
+  return {
+    runId,
+    sessionId: "s1",
+    status,
+    phase: status === "running" ? (waveCount === 0 ? "planning" : "executing") : "done",
+    prompt: `Run ${runId}`,
+    wave: waveCount,
+    maxWaves: 4,
+    blueprint,
+    config,
+    waves,
+    blackboard: waves
+      .flatMap((w) => w.dispatches)
+      .filter((d) => d.artifactId)
+      .map((d) => ({
+        artifactId: d.artifactId!,
+        wave: d.wave,
+        dispatchId: d.dispatchId,
+        agentKey: d.agentKey,
+        callsign: d.callsign,
+        modelId: d.modelId,
+        displayLabel: d.displayLabel,
+        providerId: d.providerId,
+        role: d.role,
+        mode: d.mode,
+        taskTitle: d.taskTitle,
+        summary: "Summary",
+        content: "Body",
+        keyFindings: [],
+        filesModified: [],
+        mediaMarkdown: [],
+        uncertainties: [],
+        confidence: "high",
+        verdict: "verified",
+        verifiedArtifactId: null,
+        createdAt: iso(10_000),
+      })),
+    synergiesTriggered: [],
+    synthesis: status === "completed" ? "Synthesized conclusion" : null,
+    synthesisPath: null,
+    failure: status === "failed" ? "Run failed" : null,
+    usage: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, totalTokens: 150 },
+    createdAt: iso(0),
+    startedAt: iso(500),
+    endedAt: status === "running" ? null : iso(20_000),
+  };
+}
+
+describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail, and neural flow", () => {
+  it("defines infinite continuous orbiting perimeter light without abrupt top-edge cutoffs", () => {
+    const css = loadThemeCss();
+    assert.match(css, /@property --ancilla-orbit\s*\{[\s\S]*syntax:\s*"<angle>"/);
+    assert.match(css, /@keyframes ancilla-perimeter-orbit\s*\{[\s\S]*--ancilla-orbit:\s*360deg/);
+
+    for (const selector of [
+      ".run-card[data-live=\"true\"]::after",
+      ".orchestrator-card[data-live=\"true\"]::before",
+      ".composer-surface[data-running=\"true\"]::after",
+    ]) {
+      const idx = css.indexOf(selector);
+      assert.ok(idx !== -1, `Expected selector ${selector}`);
+      const end = css.indexOf("}", idx);
+      assert.ok(end !== -1, `Expected closing brace for ${selector}`);
+      const block = css.slice(idx, end + 1);
+      assert.match(block, /conic-gradient\([\s\S]*from var\(--ancilla-orbit\)/, `${selector} must orbit around the full perimeter`);
+      assert.match(block, /ancilla-perimeter-orbit/, `${selector} must animate --ancilla-orbit`);
+    }
+
+    // Orphan collapsed grey diamond must be gone: active segment indicator only applies when card is expanded
+    assert.doesNotMatch(css, /\.crew-seg\.open::after\s*\{[^}]*rotate\(45deg\)/);
+    assert.match(css, /\.crew-card\[data-open="true"\] \.crew-seg\.open::after/);
+
+    // Wave rail live cells must use Ancilla's emerald-cyan tokens, not legacy blue var(--accent)
+    const railWorkIdx = css.indexOf(".crew-strip.rail .crew-cell.work::before");
+    assert.ok(railWorkIdx !== -1);
+    const railWorkBlock = css.slice(railWorkIdx, railWorkIdx + 600);
+    assert.match(railWorkBlock, /var\(--brand\)/);
+    assert.match(railWorkBlock, /var\(--cyber\)/);
+    assert.doesNotMatch(railWorkBlock, /var\(--accent\)/);
+  });
+
+  it("renders multidimensional Photonic Singularity Orb with ripples, 3 orbital shells, and dual satellites", () => {
+    const html = renderToStaticMarkup(createElement(PixelLoader));
+    assert.match(html, /viewBox="0 0 32 32"/);
+    for (const cls of [
+      "pixel-loader-halo",
+      "pixel-loader-ripple",
+      "pixel-loader-ripple-b",
+      "pixel-loader-ring",
+      "pixel-loader-orbit-a",
+      "pixel-loader-orbit-b",
+      "pixel-loader-orbit-c",
+      "pixel-loader-satellite",
+      "pixel-loader-satellite-b",
+      "pixel-loader-core",
+    ]) {
+      assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing orb layer ${cls}`);
+    }
+  });
+
+  it("renders wave-to-wave flow bridges in PhaseRail and collapses older ended runs in CrewDockCard", () => {
+    const mkPhase = (name: string, state: PhaseVM["state"], failed = 0): PhaseVM => ({
+      name,
+      state,
+      counts: {
+        total: 1,
+        done: state === "done" && failed === 0 ? 1 : 0,
+        working: state === "live" ? 1 : 0,
+        finishing: 0,
+        noUpdate: 0,
+        waiting: 0,
+        failed,
+        skipped: 0,
+        scheduled: 0,
+        planned: state === "planned" ? 1 : 0,
+        unknown: 0,
+      },
+      agents: [
+        {
+          id: `${name}-a`,
+          kind: "orchestrator",
+          name: "SPEC-1",
+          label: "SPEC-1",
+          display: { prefix: null, short: "SPEC-1" },
+          phase: name,
+          state: state === "live" ? "working" : failed > 0 ? "failed" : state === "planned" ? "planned" : "done",
+          attempt: 1,
+          attempts: [],
+          runningMs: null,
+          durationMs: null,
+          silenceMs: null,
+          lastEventAt: null,
+          startedAt: null,
+          endedAt: null,
+          approx: false,
+          tokens: null,
+          toolCalls: null,
+          task: null,
+          shareOfLongest: null,
+          failure: null,
+          needs: null,
+          quiet: null,
+          skippedBy: null,
+          pending: null,
+          runItemId: null,
+          workflowRunId: null,
+          sourceTurnId: null,
+        },
+      ],
+      startedAt: null,
+      endedAt: null,
+      durationMs: null,
+      tokens: null,
+    });
+
+    const singleHtml = renderToStaticMarkup(
+      createElement(PhaseRail, { phases: [mkPhase("Wave 1 · Dispatch", "live")], openPhase: null, finale: false, stale: false, onOpen: () => {} }),
+    );
+    assert.doesNotMatch(singleHtml, /crew-rail-bridge/, "single-wave rail should have no inter-wave bridge");
+
+    const multiHtml = renderToStaticMarkup(
+      createElement(PhaseRail, {
+        phases: [mkPhase("Wave 1 · Dispatch", "done"), mkPhase("Wave 2 · Verify", "live"), mkPhase("Wave 3 · Audit", "planned")],
+        openPhase: "Wave 2 · Verify",
+        finale: false,
+        stale: false,
+        onOpen: () => {},
+      }),
+    );
+    assert.match(multiHtml, /crew-rail-bridge live/);
+    assert.equal((multiHtml.match(/crew-rail-bridge/g) ?? []).length, 2);
+
+    // CrewDockCard keeps 1 live run primary and tucks 2 ended earlier runs behind crew-history-toggle
+    const oldDone = makeRun("r-old-1", "completed", 1, -60_000);
+    const oldFail = makeRun("r-old-2", "failed", 1, -30_000);
+    const liveNow = makeRun("r-live", "running", 2, 0);
+    const sess: SessionSummary = {
+      sessionId: "s1", cwd: "/work", title: "Test", titleSource: "user", turnCount: 1,
+      modelId: "gpt-6.3-astra", origin: "ancilla", archived: false,
+      createdAt: "2026-12-12T12:00:00.000Z", activityAt: "2026-12-12T12:01:00.000Z",
+      settled: false, settledAt: null, unsettledAt: null, sandboxDisabled: false, accountId: null, live: null,
+    };
+    const vm = crewView(emptyFold(), sess, Date.UTC(2026, 11, 12, 12, 1, 0), { orchestratorRuns: [oldDone, oldFail, liveNow] });
+    const store = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+      sessions: { s1: sess },
+    });
+    const dockHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(CrewDockCard, { sessionId: "s1", view: vm, stale: false, readOnly: false, compact: false }),
+        }),
+      }),
+    );
+    assert.match(dockHtml, /crew-history-toggle/);
+    assert.match(dockHtml, /2 earlier runs/);
+    assert.doesNotMatch(dockHtml, /class="crew-line folded"/, "ended earlier runs stay collapsed until expanded");
+
+    // CrewCard direct prop still renders explicit earlierRunsCount toggle when passed
+    const directCardHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, {
+        children: createElement(CrewCard, {
+          sessionId: "s1", run: vm.runs[2]!, tasks: [], expanded: false, readOnly: false,
+          openPhase: null, selectedId: null, completion: null, sinceYouLeft: null,
+          earlierRunsCount: 3, earlierRunsOpen: false, earlierRunsSummary: "2 done · 1 stopped",
+          onToggleEarlierRuns: () => {},
+          onToggle: () => {}, onOpenPhase: () => {}, onInspect: () => {}, onOpenPanel: () => {},
+          onAction: () => {}, onStopRun: () => {}, onDismissReport: () => {}, onDismissRecap: () => {}, onReview: () => {},
+        }),
+      }),
+    );
+    assert.match(directCardHtml, /3 earlier runs/);
+    assert.match(directCardHtml, /2 done · 1 stopped/);
+  });
+
+  it("renders OrchestratorBar electric neural flow cleanly across 0, 1, 2, 3, 4, and 6 executors with zero stray photons", () => {
+    for (const count of [0, 1, 2, 3, 4, 6]) {
+      const { catalog, config, blueprint } = makeBlueprintFor(count);
+      const store = new Store<AppState>({
+        ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+        connection: "open",
+        orchestratorMode: true,
+        orchestratorCatalog: catalog,
+        orchestratorBlueprint: blueprint,
+        orchestratorDraft: {
+          orchestrator: config.orchestrator,
+          executors: config.executors,
+          strategy: config.strategy,
+          verificationPolicy: config.verificationPolicy,
+          workspaceAccess: config.workspaceAccess,
+          maxWaves: config.maxWaves,
+          maxParallel: config.maxParallel,
+        },
+      });
+      const html = renderToStaticMarkup(
+        createElement(ControllerProvider, {
+          controller: { store } as unknown as AncillaController,
+          children: createElement(TooltipProvider, { children: createElement(OrchestratorBar) }),
+        }),
+      );
+      assert.match(html, /data-orchestrator-bar="true"/);
+      assert.match(html, /orch-flow-bus/);
+      if (count === 0) {
+        assert.match(html, /Add Executor models/);
+      } else {
+        assert.match(html, /orch-elec-stream/);
+      }
+      if (count >= 3) {
+        assert.match(html, /orch-center-backbone/, `count=${count} should wire center electric backbone to col 2`);
+      }
+      if (count === 6) {
+        assert.match(html, /\+2 more/, "overflow executors must show +2 more badge");
+      }
+      // Every animated photon circle must start at opacity="0" so nothing parks visibly at SVG (0,0)
+      const photonCircles = html.match(/<circle[^>]*class="orch-photon-packet"[^>]*>/g) ?? [];
+      for (const circleTag of photonCircles) {
+        assert.match(circleTag, /opacity="0"/, `photon packet must start hidden before animateMotion: ${circleTag}`);
+      }
+    }
+  });
+
+  it("streamlines Composer toolbar in Orchestrator mode and renders unmistakable Prompt Well", () => {
+    const { catalog, config, blueprint } = makeBlueprintFor(3);
+    const baseState: AppState = {
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+      orchestratorCatalog: catalog,
+      orchestratorBlueprint: blueprint,
+      orchestratorDraft: {
+        orchestrator: config.orchestrator,
+        executors: config.executors,
+        strategy: config.strategy,
+        verificationPolicy: config.verificationPolicy,
+        workspaceAccess: config.workspaceAccess,
+        maxWaves: config.maxWaves,
+        maxParallel: config.maxParallel,
+      },
+    };
+
+    const orchStore = new Store<AppState>({ ...baseState, orchestratorMode: true });
+    const orchComposer = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: orchStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(Composer, { sessionId: null, cwd: "/work", running: false, readOnly: false, variant: "thread" }),
+        }),
+      }),
+    );
+    assert.match(orchComposer, /composer-prompt-well/);
+    assert.match(orchComposer, /composer-prompt-chevron/);
+    assert.match(orchComposer, /Describe the mission for your ensemble/);
+    assert.match(orchComposer, /Orchestrate/);
+    assert.doesNotMatch(orchComposer, /aria-label="Research mode"/, "Orchestrator mode hides redundant Research trigger from toolbar");
+
+    const normalStore = new Store<AppState>({ ...baseState, orchestratorMode: false });
+    const normalComposer = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: normalStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(Composer, { sessionId: null, cwd: "/work", running: false, readOnly: false, variant: "thread" }),
+        }),
+      }),
+    );
+    assert.match(normalComposer, /composer-prompt-well/);
+    assert.match(normalComposer, /aria-label="Research mode"/, "Normal mode preserves full toolbar controls");
+  });
+
+  it("renders OrchestratorRunRow live emergence flow across 0, 2, and 4 waves with clamped indicator and wave connectors", () => {
+    const store = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+    });
+    const renderRow = (run: OrchestratorRunView) =>
+      renderToStaticMarkup(
+        createElement(ControllerProvider, {
+          controller: { store } as unknown as AncillaController,
+          children: createElement(TooltipProvider, {
+            children: createElement(OrchestratorRunRow, { run, sessionId: "s1", latest: true }),
+          }),
+        }),
+      );
+
+    const zeroWave = renderRow(makeRun("r0", "running", 0));
+    assert.match(zeroWave, /data-orchestrator-flow="true"/);
+    assert.match(zeroWave, /pixel-loader/);
+    assert.match(zeroWave, /ENSEMBLE SPECIALISTS/);
+
+    const twoWave = renderRow(makeRun("r2", "running", 2));
+    assert.match(twoWave, /data-orchestrator-flow="true"/);
+    assert.match(twoWave, /orch-wave-connector/);
+    assert.match(twoWave, /WAVE 1/);
+    assert.match(twoWave, /WAVE 2/);
+
+    const fourWave = renderRow(makeRun("r4", "completed", 4));
+    assert.match(fourWave, /\+1 prior wave/);
+    assert.match(fourWave, /CONVERGED/);
+  });
+});

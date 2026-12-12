@@ -644,7 +644,7 @@ function Dock(props: {
   const resolvedPlanPlacement = isPlanSuppressed ? "none" : planPlace(mainRun, derivedPlan);
 
   return ( <div className="shrink-0">
-      <div className="mx-auto flex w-full max-w-[776px] flex-col gap-2 px-4 pb-2 @min-[520px]:px-6">
+      <div className="mx-auto flex w-full max-w-[776px] flex-col gap-3.5 px-4 pb-3 @min-[520px]:px-6">
         <ThreadStatusNotices thread={thread} sessionId={session.sessionId} running={props.running} />
 
         {props.crew ? (

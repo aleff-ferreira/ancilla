@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import {
   EXECUTOR_MODE_OPTIONS,
@@ -55,18 +55,23 @@ function truncateLabel(text: string, maxChars: number): string {
 }
 
 /**
- * Minimalist cyberpunk-refined SVG Neural Topology Graph illustrating the live Lead -> Executors
- * architecture, callsigns, modes, and cross-family diversity links with guaranteed non-overlapping
- * 1-tier (1-4 agents) and balanced 2-tier (5-8 agents) geometry.
+ * Living Neural Topology Graph illustrating the Lead -> Executors intelligence flow
+ * with animated electrical filaments, photonic energy packets, synthesis feedback sparks,
+ * and shimmering cross-family verification resonance arcs.
  */
 function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBlueprint }) {
+  const rawUid = useId();
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "topo";
+  const edgeGradId = `orch-edge-grad-${uid}`;
+  const glowId = `orch-topo-glow-${uid}`;
+
   const execs = blueprint.executors;
   const count = execs.length;
   const width = 500;
   const twoTier = count >= 5;
-  const height = twoTier ? 224 : 168;
+  const height = twoTier ? 228 : 172;
   const leadX = width / 2;
-  const leadY = 34;
+  const leadY = 36;
 
   const nodeW = count <= 3 ? 116 : 106;
   const nodeH = 28;
@@ -85,76 +90,142 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
   const execPositions = (() => {
     if (count === 0) return [];
     if (!twoTier) {
-      const coords = layoutRow(count, 126);
-      return execs.map((ex, i) => ({ ex, x: coords[i]!.x, y: coords[i]!.y, row: 0 }));
+      const coords = layoutRow(count, 130);
+      return execs.map((ex, i) => ({ ex, x: coords[i]!.x, y: coords[i]!.y, row: 0, idx: i }));
     }
     const topCount = Math.ceil(count / 2);
     const botCount = count - topCount;
-    const topCoords = layoutRow(topCount, 120);
-    const botCoords = layoutRow(botCount, 186);
+    const topCoords = layoutRow(topCount, 122);
+    const botCoords = layoutRow(botCount, 188);
     return execs.map((ex, i) => {
-      if (i < topCount) return { ex, x: topCoords[i]!.x, y: topCoords[i]!.y, row: 0 };
+      if (i < topCount) return { ex, x: topCoords[i]!.x, y: topCoords[i]!.y, row: 0, idx: i };
       const bi = i - topCount;
-      return { ex, x: botCoords[bi]!.x, y: botCoords[bi]!.y, row: 1 };
+      return { ex, x: botCoords[bi]!.x, y: botCoords[bi]!.y, row: 1, idx: i };
     });
   })();
+
+  const modeColor = (mode: OrchestratorExecutorMode): string =>
+    mode === "visual"
+      ? "var(--warn)"
+      : mode === "pure-inference"
+        ? "var(--ion)"
+        : mode === "workspace-write"
+          ? "var(--brand)"
+          : "var(--cyber)";
 
   return (
     <div className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-3 py-2.5">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className={cn("block w-full select-none", twoTier ? "h-[208px]" : "h-[164px]")}
+        className={cn("block w-full select-none", twoTier ? "h-[212px]" : "h-[168px]")}
         role="img"
         aria-label={`Neural topology: ${blueprint.orchestrator.displayLabel} orchestrating ${count} executor models`}
       >
         <defs>
-          <linearGradient id="orch-edge-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.85" />
-            <stop offset="100%" stopColor="var(--cyber)" stopOpacity="0.85" />
+          <linearGradient id={edgeGradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
+            <stop offset="55%" stopColor="var(--cyber)" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.9" />
           </linearGradient>
+          <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
+            <feGaussianBlur stdDeviation="2.4" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
         </defs>
 
-        {/* Cross-family verification subtle lateral links within the same tier */}
+        {/* Cross-family verification shimmering lateral resonance arcs */}
         {execPositions.length >= 2 &&
           execPositions.slice(0, -1).map((left, idx) => {
             const right = execPositions[idx + 1]!;
             if (left.row !== right.row) return null;
             if (left.ex.profile.family === right.ex.profile.family) return null;
+            const x1 = left.x + nodeW / 2;
+            const x2 = right.x - nodeW / 2;
+            const mx = (x1 + x2) / 2;
+            const arcD = `M ${x1} ${left.y} Q ${mx} ${left.y - 8}, ${x2} ${right.y}`;
             return (
-              <line
-                key={`cross-${left.ex.agentKey}-${right.ex.agentKey}`}
-                x1={left.x + nodeW / 2}
-                y1={left.y}
-                x2={right.x - nodeW / 2}
-                y2={right.y}
-                stroke="var(--cyber)"
-                strokeOpacity="0.38"
-                strokeWidth="1.2"
-                strokeDasharray="3 3"
-              />
+              <g key={`cross-${left.ex.agentKey}-${right.ex.agentKey}`}>
+                <path
+                  d={arcD}
+                  fill="none"
+                  stroke="var(--ok)"
+                  strokeOpacity="0.55"
+                  strokeWidth="1.25"
+                  strokeDasharray="3 3"
+                  className="orch-verify-arc"
+                />
+                <circle cx={mx} cy={left.y - 4} r={2} fill="var(--ok)" opacity="0.8" />
+              </g>
             );
           })}
 
-        {/* Primary Lead -> Executor neural vectors */}
-        {execPositions.map(({ ex, x, y, row }) => {
+        {/* Primary Lead -> Executor living electric & photonic conduits */}
+        {execPositions.map(({ ex, x, y, row, idx }) => {
           const startY = leadY + 16;
           const endY = y - nodeH / 2;
           const c1Y = row === 1 ? startY + 26 : (startY + endY) / 2;
           const c2Y = row === 1 ? endY - 38 : (startY + endY) / 2;
+          const pathD = `M ${leadX} ${startY} C ${leadX} ${c1Y}, ${x} ${c2Y}, ${x} ${endY}`;
+          const stroke = modeColor(ex.executionMode);
+          const delay = `${(idx * 0.38).toFixed(2)}s`;
+          const returnDelay = `${(idx * 0.45 + 0.9).toFixed(2)}s`;
           return (
-            <path
-              key={`edge-${ex.agentKey}`}
-              d={`M ${leadX} ${startY} C ${leadX} ${c1Y}, ${x} ${c2Y}, ${x} ${endY}`}
-              fill="none"
-              stroke="url(#orch-edge-grad)"
-              strokeWidth="1.5"
-              strokeOpacity={row === 1 ? "0.52" : "0.78"}
-            />
+            <g key={`edge-${ex.agentKey}`}>
+              <path
+                d={pathD}
+                fill="none"
+                stroke={`url(#${edgeGradId})`}
+                strokeWidth="4.5"
+                strokeOpacity={row === 1 ? "0.1" : "0.16"}
+                strokeLinecap="round"
+              />
+              <path
+                d={pathD}
+                fill="none"
+                stroke={`url(#${edgeGradId})`}
+                strokeWidth="1.25"
+                strokeOpacity={row === 1 ? "0.45" : "0.68"}
+                strokeLinecap="round"
+              />
+              <path
+                d={pathD}
+                fill="none"
+                stroke={`url(#${edgeGradId})`}
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
+              />
+              {/* Outbound photonic packet */}
+              <circle r="2.6" fill="#ffffff" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
+                <animateMotion dur="1.85s" begin={delay} repeatCount="indefinite" path={pathD} />
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.85s" begin={delay} repeatCount="indefinite" />
+              </circle>
+              {/* Return synthesis resonance spark */}
+              <circle r="1.65" fill={stroke} opacity="0" className="orch-photon-packet">
+                <animateMotion dur="3.0s" begin={returnDelay} repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" path={pathD} />
+                <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={returnDelay} repeatCount="indefinite" />
+              </circle>
+            </g>
           );
         })}
 
-        {/* Orchestrator Lead node */}
+        {/* Orchestrator Lead Nucleus */}
         <g transform={`translate(${leadX}, ${leadY})`}>
+          <rect
+            x={-115}
+            y={-19}
+            width={230}
+            height={38}
+            rx={13}
+            fill="none"
+            stroke="var(--brand)"
+            strokeOpacity="0.34"
+            strokeWidth="1.2"
+            className="orch-nucleus-halo"
+          />
           <rect
             x={-112}
             y={-16}
@@ -165,7 +236,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
             stroke="var(--brand)"
             strokeWidth="1.5"
           />
-          <circle cx={-96} cy={0} r={3.5} fill="var(--brand)" />
+          <circle cx={-96} cy={0} r={3.5} fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
           <text
             x={-84}
             y={4}
@@ -176,19 +247,13 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
           >
             {truncateLabel(blueprint.orchestrator.displayLabel, 24)}
           </text>
+          <circle cx={0} cy={16} r={2.8} fill="var(--cyber-text)" filter={`url(#${glowId})`} />
         </g>
 
-        {/* Executor nodes */}
+        {/* Executor specialist nodes */}
         {execPositions.map(({ ex, x, y }) => {
           const shortName = truncateLabel(ex.callsign, 11);
-          const stroke =
-            ex.executionMode === "visual"
-              ? "var(--warn)"
-              : ex.executionMode === "pure-inference"
-                ? "var(--accent)"
-                : ex.executionMode === "workspace-write"
-                  ? "var(--brand)"
-                  : "var(--cyber)";
+          const stroke = modeColor(ex.executionMode);
           return (
             <g key={`node-${ex.agentKey}`} transform={`translate(${x}, ${y})`}>
               <rect
@@ -199,10 +264,11 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
                 rx={8}
                 fill="var(--bg-raised)"
                 stroke={stroke}
-                strokeWidth="1.25"
-                strokeOpacity="0.85"
+                strokeWidth="1.3"
+                strokeOpacity="0.88"
               />
-              <circle cx={-nodeW / 2 + 10} cy={0} r={2.5} fill={stroke} />
+              <circle cx={0} cy={-nodeH / 2} r={2.1} fill={stroke} />
+              <circle cx={-nodeW / 2 + 10} cy={0} r={2.5} fill={stroke} filter={`url(#${glowId})`} />
               <text
                 x={5}
                 y={3.5}
@@ -221,7 +287,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
         {count === 0 ? (
           <text
             x={width / 2}
-            y={122}
+            y={124}
             textAnchor="middle"
             fill="var(--fg-subtle)"
             fontSize="11.5"

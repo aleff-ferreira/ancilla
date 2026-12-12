@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import type { PhaseVM } from "../../model/crew.js";
 import { CheckCircleIcon, ClockCounterClockwiseIcon, MinusCircleIcon, WarningCircleIcon } from "../ui/icons.js";
 import { Spinner, cn } from "../ui/primitives.js";
@@ -68,7 +68,7 @@ export function PhaseRail(props: PhaseRailProps) {
 
   return (
     <div role="tablist" aria-label="Phases" className="crew-rail">
-      {phases.map((entry) => {
+      {phases.map((entry, idx) => {
         const isCurrentOpen = openPhase === entry.name;
         const segmentStatus = entry.state === "planned" ? "planned" : entry.state === "live" ? "live" : "done";
         const tallyText = railCount(entry, finale);
@@ -76,28 +76,43 @@ export function PhaseRail(props: PhaseRailProps) {
         const screenReaderLabel = `${entry.name}, ${tallyText}${doneTag}`;
         const onTabClick = () => onOpen(isCurrentOpen ? null : entry.name);
         const matrixGroups = [entry.agents.map((ag) => ag.state)];
+        const nextEntry = phases[idx + 1] ?? null;
+        const bridgeLive = !stale && entry.state !== "planned" && nextEntry?.state === "live";
+        const bridgeDone = entry.state === "done" && nextEntry !== null && nextEntry.state !== "planned";
 
         return (
-          <button
-            key={entry.name}
-            type="button"
-            role="tab"
-            aria-selected={isCurrentOpen}
-            aria-label={screenReaderLabel}
-            aria-controls={isCurrentOpen ? rowsId : undefined}
-            tabIndex={isCurrentOpen ? 0 : -1}
-            data-crew-focus="seg"
-            data-phase={entry.name}
-            onClick={onTabClick}
-            className={cn("crew-seg", segmentStatus, isCurrentOpen && "open")}
-          >
-            <span className="lbl">
-              <PhaseIndicatorSymbol phase={entry} stale={stale} />
-              <b>{entry.name}</b>
-              <span>{rolling(tallyText)}</span>
-            </span>
-            <Strip decorative size="rail" finale={finale} sheen={sheen} stale={stale} groups={matrixGroups} />
-          </button>
+          <Fragment key={entry.name}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isCurrentOpen}
+              aria-label={screenReaderLabel}
+              aria-controls={isCurrentOpen ? rowsId : undefined}
+              tabIndex={isCurrentOpen ? 0 : -1}
+              data-crew-focus="seg"
+              data-phase={entry.name}
+              data-has-fail={entry.counts.failed > 0 ? "true" : undefined}
+              onClick={onTabClick}
+              className={cn("crew-seg", segmentStatus, isCurrentOpen && "open")}
+            >
+              <span className="lbl">
+                <PhaseIndicatorSymbol phase={entry} stale={stale} />
+                <b>{entry.name}</b>
+                <span>{rolling(tallyText)}</span>
+              </span>
+              <Strip decorative size="rail" finale={finale} sheen={sheen} stale={stale} groups={matrixGroups} />
+            </button>
+            {nextEntry ? (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "crew-rail-bridge",
+                  bridgeLive && "live",
+                  !bridgeLive && bridgeDone && "done",
+                )}
+              />
+            ) : null}
+          </Fragment>
         );
       })}
     </div>
