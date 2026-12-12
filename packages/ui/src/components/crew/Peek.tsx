@@ -58,6 +58,19 @@ function compileAgentMetrics(agent: AgentVM, run: RunVM | null, clockTime: numbe
     details.push({ k: "Tool calls", v: String(agent.toolCalls ?? 0) });
   }
 
+  if (agent.orchestrator) {
+    details.push({ k: "Model", v: agent.orchestrator.displayLabel });
+    if (agent.orchestrator.mode) {
+      details.push({ k: "Mode", v: agent.orchestrator.mode });
+    }
+    if (agent.orchestrator.kind === "dispatch") {
+      details.push({ k: "Tool calls", v: String(agent.toolCalls ?? 0) });
+    }
+    if (agent.orchestrator.verdict) {
+      details.push({ k: "Verdict", v: agent.orchestrator.verdict });
+    }
+  }
+
   return details;
 }
 

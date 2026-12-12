@@ -130,6 +130,8 @@ export interface FleetModelDetails {
   supportsTools?: boolean;
   isConversational?: boolean;
   modelFamily?: string;
+  hasVision?: boolean;
+  parallelSlots?: number;
 }
 
 export interface FleetModelServer {
@@ -359,6 +361,7 @@ interface KnownLocalModelProfile {
   supportedReasoningEfforts: ReasoningEffort[];
   defaultReasoningEffort: ReasoningEffort | null;
   modelFamily: string;
+  hasVision?: boolean;
 }
 
 function normalizeModelProfileKey(rawId: string): string {
@@ -419,6 +422,7 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         supportedReasoningEfforts: ["none", "low", "medium", "high", "max"],
         defaultReasoningEffort: null,
         modelFamily: "gemma4",
+        hasVision: true,
       };
     default:
       return null;
@@ -542,6 +546,15 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
         : typeof rec["modelFamily"] === "string" && rec["modelFamily"].trim()
           ? rec["modelFamily"].trim()
           : undefined;
+    const hasVision =
+      typeof rec["has_vision"] === "boolean"
+        ? rec["has_vision"]
+        : typeof rec["hasVision"] === "boolean"
+          ? rec["hasVision"]
+          : rawCapabilities.some((c) => c === "vision" || c === "image-text-to-text")
+            ? true
+            : undefined;
+    const parallelSlots = positiveInt(rec["parallel_slots"]) ?? positiveInt(rec["parallelSlots"]);
 
     const descriptionParts: string[] = [];
     if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
@@ -566,6 +579,8 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (supportsTools !== undefined) details.supportsTools = supportsTools;
     if (isConversational !== undefined) details.isConversational = isConversational;
     if (modelFamily !== undefined) details.modelFamily = modelFamily;
+    if (hasVision !== undefined) details.hasVision = hasVision;
+    if (parallelSlots !== undefined) details.parallelSlots = parallelSlots;
     if (Object.keys(details).length > 0) {
       modelDetails[rawId] = details;
     }
@@ -613,6 +628,14 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     }
     if (target.modelFamily === undefined && source.modelFamily !== undefined) {
       target.modelFamily = source.modelFamily;
+      changed = true;
+    }
+    if (target.hasVision === undefined && source.hasVision !== undefined) {
+      target.hasVision = source.hasVision;
+      changed = true;
+    }
+    if (target.parallelSlots === undefined && source.parallelSlots !== undefined) {
+      target.parallelSlots = source.parallelSlots;
       changed = true;
     }
     return changed;
@@ -703,6 +726,10 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     }
     if (next.modelFamily === undefined) {
       next.modelFamily = profile.modelFamily;
+      changed = true;
+    }
+    if (next.hasVision === undefined && profile.hasVision !== undefined) {
+      next.hasVision = profile.hasVision;
       changed = true;
     }
     if (changed) {

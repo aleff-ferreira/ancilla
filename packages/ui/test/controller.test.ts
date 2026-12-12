@@ -4,10 +4,10 @@ import { AncillaError, type EventHandler, type AncillaClient } from "../src/clie
 import { AncillaController, hashToRoute, routeToHash, staleThreadReason, type Platform } from "../src/model/controller.js";
 import { buildTurns } from "../src/model/fold.js";
 import { DEFAULT_CREW_WIDTH, ZOOM_MAX, ZOOM_MIN, defaultPrefs, revivePrefs } from "../src/model/store.js";
-import { crewBusy, crewView, type AgentVM } from "../src/model/crew.js";
+import { crewBusy, crewView, orchestratorItemId, type AgentVM } from "../src/model/crew.js";
 import { takeWantedTab } from "../src/model/wantedTab.js";
 import { modelIdError, modelMenu, modelsShown, offeredByAnother, tryTypedModel } from "../src/model/models.js";
-import type { AncillaEvent, ModelCatalog, ModelOption, ProjectView, ProviderId, SessionSummary, SkillEntry, TranscriptLoad, UserInputRequest, ViewEvent, ResearchConfig, ResearchExport, ResearchExportFormat, ResearchRunView, ResearchSettings } from "../src/types.js";
+import type { AncillaEvent, ModelCatalog, ModelOption, OrchestratorRunView, ProjectView, ProviderId, SessionSummary, SkillEntry, TranscriptLoad, UserInputRequest, ViewEvent, ResearchConfig, ResearchExport, ResearchExportFormat, ResearchRunView, ResearchSettings } from "../src/types.js";
 import { historyEvents } from "./fixtures/probe.js";
 import { fakeResearchRun, runningResearch } from "./fixtures/research.js";
 import { LIVE_1_4_0, LIVE_1_4_7, answer } from "./fixtures/picker-catalogs.js";
@@ -96,6 +96,8 @@ export class MockAncillaRpcClient implements AncillaClient {
   public researchRuns: ResearchRunView[] = [];
   public researchStarts: Array<{ sessionId: string; question: string; config: Partial<ResearchConfig> | null; commandId: string }> = [];
   public researchStops: Array<{ runId: string; writeReport: boolean }> = [];
+  public orchestratorRuns: OrchestratorRunView[] = [];
+  public orchestratorStops: Array<{ runId: string; writeSynthesis: boolean }> = [];
   public researchSettings: ResearchSettings = { enabled: true, config: fakeResearchRun({}).config };
   public researchPatches: Array<{ enabled?: boolean; config?: Partial<ResearchConfig> }> = [];
   public startResearchError: Error | null = null;
@@ -275,6 +277,12 @@ export class MockAncillaRpcClient implements AncillaClient {
     const run = this.researchRuns.find((r) => r.runId === runId);
     if (!run) throw new Error("Unknown run.");
     return { ...run, status: writeReport ? "partial" : "cancelled", phase: "done", reportAvailable: writeReport };
+  }
+  async stopOrchestratorRun(runId: string, writeSynthesis: boolean): Promise<OrchestratorRunView> {
+    this.orchestratorStops.push({ runId, writeSynthesis });
+    const run = this.orchestratorRuns.find((r) => r.runId === runId);
+    if (!run) throw new Error("Unknown orchestrator run.");
+    return { ...run, status: writeSynthesis ? "partial" : "cancelled", phase: "done" };
   }
   async listResearch(sessionId: string): Promise<ResearchRunView[]> {
     return this.researchRuns.filter((r) => r.sessionId === sessionId);
@@ -6052,6 +6060,105 @@ describe("crew controls", () => {
       assert.strictEqual(threadOf().researchRuns.find((run) => run.runId === "run-2")?.status, "cancelled");
       assert.strictEqual(await controller.stopRun("s1", "research:missing"), false, "an unknown run is refused with a toast");
       assert.strictEqual(controller.store.get().toasts.at(-1)?.title, "Could not stop the research run");
+    } finally {
+      stopController();
+    }
+  });
+
+  it("routes a Crew stopRun on an orchestrator run to stopOrchestratorRun and refuses per-dispatch stops", async () => {
+    const client = new MockAncillaRpcClient();
+    const orchRun: OrchestratorRunView = {
+      runId: "orch-stop-1",
+      sessionId: "s1",
+      status: "running",
+      phase: "planning",
+      prompt: "Analyze Rosalva CT images",
+      wave: 0,
+      maxWaves: 4,
+      blueprint: {
+        version: 1,
+        topologyId: "mesh",
+        topologyName: "Mesh",
+        topologySummary: "Lead",
+        orchestrator: {
+          refKey: "codex::gpt-5.4",
+          providerId: "codex",
+          providerDisplayName: "Codex",
+          accountId: null,
+          accountLabel: "Default",
+          modelId: "gpt-5.4",
+          canonicalId: "gpt-5.4",
+          displayLabel: "GPT-5.4",
+          locality: "cloud",
+          reasoningEffort: "high",
+          profile: {
+            family: "openai",
+            tier: "frontier",
+            domains: ["code"],
+            contextWindowTokens: 400_000,
+            supportsTools: true,
+            isConversational: true,
+            supportsReasoning: true,
+            supportedReasoningEfforts: ["high"],
+            defaultReasoningEffort: "high",
+            hasVision: false,
+            visualCapabilities: [],
+            canOrchestrate: true,
+            orchestratorWarning: null,
+            estimatedVramMiB: null,
+            residentGpus: [],
+            isLocalWeight: false,
+            isMoe: false,
+            strengths: [],
+            constraints: [],
+            optimalPromptingStyle: "direct",
+            defaultRole: "Lead",
+            defaultExecutionMode: "read-only",
+          },
+        },
+        executors: [],
+        families: ["openai"],
+        distinctFamilyCount: 1,
+        synergies: [],
+        warnings: [],
+        gpuSchedule: { totalGpuVramMiB: 0, gpuCount: 0, cohostGroups: [], localBatchingActive: false, estimatedPeakLocalVramMiB: 0 },
+        capabilities: { hasTools: true, hasVision: false, hasVisualGen: false, hasDomainSpecialists: false, hasCrossFamilyVerification: false, maxContextTokens: 400_000 },
+        compiledSystemBriefing: "",
+      },
+      config: {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-5.4" },
+        executors: [],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 4,
+        maxParallel: 2,
+        executorTimeoutMs: 60_000,
+        orchestratorTimeoutMs: 60_000,
+      },
+      waves: [],
+      blackboard: [],
+      synergiesTriggered: [],
+      synthesis: null,
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+      createdAt: "2026-09-26T14:02:00.000Z",
+      startedAt: "2026-09-26T14:02:01.000Z",
+      endedAt: null,
+    };
+    client.orchestratorRuns.push(orchRun);
+    client.transcript = async () => load({ orchestratorRuns: [orchRun] });
+    const { controller, stop: stopController } = await started(client);
+    try {
+      await settleController();
+      const th = controller.store.get().threads["s1"]!;
+      const vm = crewView(th.fold, SESSION, Date.now(), { orchestratorRuns: th.orchestratorRuns });
+      const orchAgent = vm.runs.find((r) => r.kind === "orchestrator")?.agents[0];
+      assert.ok(orchAgent);
+      assert.strictEqual(await controller.crewAction("s1", orchAgent, "stop"), false, "individual orchestrator agents refuse per-agent stop");
+      assert.strictEqual(await controller.stopRun("s1", orchestratorItemId("orch-stop-1")), true);
+      assert.deepStrictEqual(client.orchestratorStops, [{ runId: "orch-stop-1", writeSynthesis: true }]);
     } finally {
       stopController();
     }

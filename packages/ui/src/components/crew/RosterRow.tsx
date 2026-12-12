@@ -4,7 +4,7 @@ import { canStopAgent, durationText, type AgentState, type AgentVM, type RunNeed
 import { Button, Spinner, cn } from "../ui/primitives.js";
 import { Peek } from "./Peek.js";
 import { Sigil } from "./Sigil.js";
-import { RESEARCH_OWN } from "./cardCopy.js";
+import { ORCHESTRATOR_OWN, RESEARCH_OWN } from "./cardCopy.js";
 import { isTall, rowLabel, subline, timeText, tokensText, type Subline } from "./panel.js";
 
 export const ROSTER_COLUMNS = "grid-cols-[16px_8px_18px_8px_minmax(0,1fr)_12px_56px_10px_56px_12px_44px]";
@@ -258,7 +258,7 @@ function ActionControlsPlate(props: {
 
   const actionControls: ReactNode[] = [];
   const buttonStyle = "h-6 gap-1 px-2 text-xs";
-  const canPerformCommands = !readOnly && agent.pending === null && agent.kind !== "research";
+  const canPerformCommands = !readOnly && agent.pending === null && agent.kind !== "research" && agent.kind !== "orchestrator";
 
   if (canPerformCommands) {
     const isFailedWorkflow = agent.kind === "workflow" && agent.state === "failed";
@@ -304,7 +304,7 @@ function ActionControlsPlate(props: {
   }
 
   const plateClasses = "absolute right-3 z-[1] inline-flex items-center gap-0.5 rounded-md bg-raised p-px shadow-btn";
-  const researchTooltip = agent.kind === "research" ? RESEARCH_OWN : undefined;
+  const researchTooltip = agent.kind === "research" ? RESEARCH_OWN : agent.kind === "orchestrator" ? ORCHESTRATOR_OWN : undefined;
 
   return (
     <span className={plateClasses} title={researchTooltip}>

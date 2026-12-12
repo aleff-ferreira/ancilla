@@ -199,10 +199,11 @@ export function inferModelContextWindowTokens(modelId: string): number | null {
  * before persisting assistant responses into active replay history.
  */
 export function stripResidualThinkTags(text: string): string {
-  if (!text || !/<\/?think>/i.test(text)) return text;
+  if (!text || (!/<\/?think>/i.test(text) && !/<\|channel>thought|<channel\|>/i.test(text))) return text;
   let cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
-  cleaned = cleaned.replace(/<think>[\s\S]*$/gi, "");
-  cleaned = cleaned.replace(/<\/think>/gi, "");
+  cleaned = cleaned.replace(/<\|channel>thought[\s\S]*?<channel\|>/gi, "");
+  cleaned = cleaned.replace(/<(?:think|\|channel>thought)[\s\S]*$/gi, "");
+  cleaned = cleaned.replace(/<\/think>|<channel\|>/gi, "");
   return cleaned.replace(/\n{3,}/g, "\n\n").trim();
 }
 

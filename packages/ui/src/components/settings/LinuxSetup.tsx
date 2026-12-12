@@ -28,7 +28,7 @@ function LinuxDesktopSetup(props: { firstRun: boolean }) {
   const version = useApp((s) => s.env?.version);
   const installing = useApp((s) => Boolean(s.busy["linux-desktop:install"]));
   const restarting = useApp((s) => Boolean(s.busy["linux-desktop:relaunch"]));
-  const running = useApp((s) => s.linuxSetup?.installation.status === "installing" || Object.values(s.threads).some((thread) => crewBusy(thread.fold, thread.researchRuns)) || Object.values(s.sessions).some((session) => Boolean(session.live?.activeTurnId)));
+  const running = useApp((s) => s.linuxSetup?.installation.status === "installing" || Object.values(s.threads).some((thread) => crewBusy(thread.fold, thread.researchRuns, thread.orchestratorRuns)) || Object.values(s.sessions).some((session) => Boolean(session.live?.activeTurnId)));
   const [shortcut, setShortcut] = useState(true);
   if (!desktop && !error || desktop?.kind === "development") return null;
   const installed = desktop?.menuInstalled === true;

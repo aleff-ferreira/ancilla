@@ -423,6 +423,8 @@ export interface MeshModelRoute {
   supportsTools?: boolean;
   isConversational?: boolean;
   modelFamily?: string;
+  hasVision?: boolean;
+  parallelSlots?: number;
 }
 
 export interface MeshInfoSnapshot {
@@ -495,6 +497,8 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
           ...(detail?.supportsTools !== undefined ? { supportsTools: detail.supportsTools } : {}),
           ...(detail?.isConversational !== undefined ? { isConversational: detail.isConversational } : {}),
           ...(detail?.modelFamily !== undefined ? { modelFamily: detail.modelFamily } : {}),
+          ...(detail?.hasVision !== undefined ? { hasVision: detail.hasVision } : {}),
+          ...(detail?.parallelSlots !== undefined ? { parallelSlots: detail.parallelSlots } : {}),
         });
       }
     }
@@ -956,6 +960,8 @@ export async function handleMeshRequest(
           ...(route?.supportsTools !== undefined ? { supports_tools: route.supportsTools } : {}),
           ...(route?.isConversational !== undefined ? { is_conversational: route.isConversational } : {}),
           ...(route?.modelFamily !== undefined ? { model_family: route.modelFamily } : {}),
+          ...(route?.hasVision !== undefined ? { has_vision: route.hasVision } : {}),
+          ...(route?.parallelSlots !== undefined ? { parallel_slots: route.parallelSlots } : {}),
         };
       }),
     });

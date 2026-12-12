@@ -611,8 +611,16 @@ function isRestrictedHostnameSyntax(hostname: string): boolean {
 }
 
 function normalizeWorkspaceCandidatePath(root: string, requested: string): string {
-  const raw = requested.trim();
+  let raw = requested.trim();
+  while (raw.startsWith("./")) {
+    raw = raw.slice(2);
+  }
+  if (!raw) return ".";
   if (process.platform !== "win32") return raw;
+  const wslMatch = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(raw.replace(/\\/g, "/"));
+  if (wslMatch) {
+    raw = `${wslMatch[1]!.toUpperCase()}:/${wslMatch[2] ?? ""}`;
+  }
   const normReq = raw.replace(/\\/g, "/");
   const normRoot = root.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   if (!normRoot) return raw;
@@ -625,12 +633,21 @@ function normalizeWorkspaceCandidatePath(root: string, requested: string): strin
   return raw;
 }
 
-async function loadWorkspaceImageFile(root: string, requestedPath: string): Promise<LoadedWorkspaceImage> {
+async function loadWorkspaceImageFile(
+  root: string,
+  requestedPath: string,
+  readLinkOptions?: { allowedReadOnlyLinkRoots?: readonly string[] },
+): Promise<LoadedWorkspaceImage> {
   const candidate = normalizeWorkspaceCandidatePath(root, requestedPath);
   if (!candidate.trim()) {
     throw new Error("image path is required.");
   }
-  const resolved = await resolveInRoot(root, candidate, root, { mustExist: true });
+  const resolved = await resolveInRoot(root, candidate, root, {
+    mustExist: true,
+    ...(readLinkOptions?.allowedReadOnlyLinkRoots
+      ? { allowedReadOnlyLinkRoots: readLinkOptions.allowedReadOnlyLinkRoots }
+      : {}),
+  });
   const info = await stat(resolved.abs);
   if (!info.isFile()) {
     throw new Error(`'${resolved.rel}' is not a regular file.`);
@@ -1501,6 +1518,10 @@ export class ApiAgentHost implements AgentHost {
     if (typeof matched["supportsTools"] === "boolean") out.supportsTools = matched["supportsTools"];
     if (typeof matched["isConversational"] === "boolean") out.isConversational = matched["isConversational"];
     if (typeof matched["modelFamily"] === "string") out.modelFamily = matched["modelFamily"];
+    if (typeof matched["hasVision"] === "boolean") out.hasVision = matched["hasVision"];
+    if (typeof matched["parallelSlots"] === "number" && Number.isFinite(matched["parallelSlots"])) {
+      out.parallelSlots = Math.trunc(matched["parallelSlots"]);
+    }
     if (Array.isArray(matched["capabilities"])) out.capabilities = matched["capabilities"] as string[];
     return out;
   }
@@ -1818,6 +1839,12 @@ export class ApiAgentHost implements AgentHost {
     if (out["modelFamily"] === undefined && meta.modelFamily !== undefined) {
       out["modelFamily"] = meta.modelFamily;
     }
+    if (out["hasVision"] === undefined && meta.hasVision !== undefined) {
+      out["hasVision"] = meta.hasVision;
+    }
+    if (out["parallelSlots"] === undefined && meta.parallelSlots !== undefined) {
+      out["parallelSlots"] = meta.parallelSlots;
+    }
     if (out["capabilities"] === undefined && meta.capabilities !== undefined) {
       out["capabilities"] = meta.capabilities;
     }
@@ -2063,6 +2090,8 @@ export class ApiAgentHost implements AgentHost {
             ...(metaDetail?.supportsTools !== undefined ? { supportsTools: metaDetail.supportsTools } : {}),
             ...(metaDetail?.isConversational !== undefined ? { isConversational: metaDetail.isConversational } : {}),
             ...(metaDetail?.modelFamily !== undefined ? { modelFamily: metaDetail.modelFamily } : {}),
+            ...(metaDetail?.hasVision !== undefined ? { hasVision: metaDetail.hasVision } : {}),
+            ...(metaDetail?.parallelSlots !== undefined ? { parallelSlots: metaDetail.parallelSlots } : {}),
           });
         }
         if (out.length > 0) {
@@ -2917,7 +2946,13 @@ export class ApiAgentHost implements AgentHost {
     }
 
     let visibleText = assistantText;
-    if (toolCalls.length > 0 && visibleText.includes("<tool_call>")) {
+    if (
+      toolCalls.length > 0 &&
+      (visibleText.includes("<tool_call>") ||
+        visibleText.includes("<|tool_call>") ||
+        visibleText.includes("<|call:") ||
+        visibleText.includes("<function="))
+    ) {
       visibleText = extractInlineToolCalls(visibleText, params.knownTools).cleanedText;
     }
     if (msgItemId) {
@@ -3215,7 +3250,7 @@ export class ApiAgentHost implements AgentHost {
       this.config.apiKind === "openai" &&
       !this.config.brainFactory;
     const isLocalMeshBase = isLocalOpenAi && /\/api\/mesh\/v1$/i.test(this.config.baseUrl.replace(/\/+$/, ""));
-    const slotCount = this.liveSlotCounts.get(modelId) ?? 2;
+    const slotCount = this.liveSlotCounts.get(modelId) ?? modelMeta?.parallelSlots ?? 2;
     const pinnedSlot = isLocalOpenAi ? this.acquireLocalSlot(modelId, session.sessionId, slotCount) : undefined;
     let releasedPinnedSlot = false;
     const releaseSlotOnce = (): void => {
@@ -3261,7 +3296,10 @@ export class ApiAgentHost implements AgentHost {
         if (signal.aborted) return;
 
         let windowTokens = getEffectiveWindowTokens();
-        let budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+        let budget = computeHarnessBudget(windowTokens, {
+          thinkingEnabled,
+          effort: ctx.reasoningEffort,
+        });
 
         const measuredEstimate =
           lastMeasuredPromptTokens > 0 ? lastMeasuredPromptTokens + lastMeasuredOutputTokens + unmeasuredAddedTokens : 0;
@@ -3342,7 +3380,10 @@ export class ApiAgentHost implements AgentHost {
           for (let attempt = 0; attempt < 10; attempt += 1) {
             if (signal.aborted) return;
             windowTokens = getEffectiveWindowTokens();
-            budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+            budget = computeHarnessBudget(windowTokens, {
+              thinkingEnabled,
+              effort: ctx.reasoningEffort,
+            });
             const hasToolLoadedImages = history.some(
               (m) => m.role === "user" && m.content.startsWith(WORKSPACE_IMAGES_PREFIX) && Boolean(m.images && m.images.length > 0),
             );
@@ -3832,7 +3873,10 @@ export class ApiAgentHost implements AgentHost {
 
       if (!didFinishWithoutTools && executedAnyTools && !signal.aborted) {
         const windowTokens = getEffectiveWindowTokens();
-        const budget = computeHarnessBudget(windowTokens, { thinkingEnabled, effort: ctx.reasoningEffort });
+        const budget = computeHarnessBudget(windowTokens, {
+          thinkingEnabled,
+          effort: ctx.reasoningEffort,
+        });
         const measuredEstimate =
           lastMeasuredPromptTokens > 0 ? lastMeasuredPromptTokens + lastMeasuredOutputTokens + unmeasuredAddedTokens : 0;
         const preflight = await this.ensureContextBudgetBeforeRound({
@@ -4127,7 +4171,7 @@ export class ApiAgentHost implements AgentHost {
       if (file.content === undefined) {
         if (file.kind === "image") {
           try {
-            const loaded = await loadWorkspaceImageFile(root, file.path || requested);
+            const loaded = await loadWorkspaceImageFile(root, file.path || requested, readLinkOptions);
             const dims = loaded.width && loaded.height ? `, ${loaded.width}×${loaded.height}` : "";
             const kb = Math.max(1, Math.round(loaded.sizeBytes / 1024));
             return {
@@ -4182,19 +4226,26 @@ export class ApiAgentHost implements AgentHost {
         seenPaths.add(trimmed);
         candidateItems.push({ path: trimmed, dirIndex });
       };
-      if (Array.isArray(args["paths"])) {
-        for (const entry of args["paths"]) {
+      const rawPathArray = Array.isArray(args["paths"])
+        ? args["paths"]
+        : Array.isArray(args["images"])
+          ? args["images"]
+          : Array.isArray(args["files"])
+            ? args["files"]
+            : null;
+      if (rawPathArray) {
+        for (const entry of rawPathArray) {
           pushCandidate(entry);
         }
       }
-      pushCandidate(args["path"]);
+      for (const key of ["path", "file_path", "image_path", "file"] as const) {
+        pushCandidate(args[key]);
+      }
 
       const rawDir =
-        typeof args["directory"] === "string" && args["directory"].trim() !== ""
-          ? args["directory"]
-          : typeof args["folder"] === "string" && args["folder"].trim() !== ""
-            ? args["folder"]
-            : "";
+        ["directory", "folder", "dir"]
+          .map((key) => (typeof args[key] === "string" ? args[key].trim() : ""))
+          .find((v) => v.length > 0) ?? "";
       let dirMeta: {
         label: string;
         totalImages: number;
@@ -4205,14 +4256,53 @@ export class ApiAgentHost implements AgentHost {
       } | null = null;
       if (rawDir) {
         const dirReq = normalizeWorkspaceCandidatePath(root, rawDir);
-        const listing = await listFolder(root, root, dirReq);
+        const listing = await listFolder(root, root, dirReq, readLinkOptions);
         const imageEntries = listing.entries.filter(
           (e) => e.kind === "file" && SUPPORTED_RASTER_IMAGE_EXT_RE.test(e.name),
         );
         const dirLabel = listing.path || ".";
         if (imageEntries.length === 0) {
+          const queue: Array<{ path: string; depth: number }> = listing.entries
+            .filter((e) => e.kind === "dir")
+            .slice(0, 12)
+            .map((e) => ({ path: e.path, depth: 1 }));
+          const imageSubdirs: Array<{ path: string; count: number; sample: string[] }> = [];
+          let scanned = 0;
+          while (queue.length > 0 && scanned < 24) {
+            const sub = queue.shift()!;
+            scanned += 1;
+            const subList = await listFolder(root, root, sub.path, readLinkOptions).catch(() => null);
+            if (!subList) continue;
+            const subImages = subList.entries.filter(
+              (e) => e.kind === "file" && SUPPORTED_RASTER_IMAGE_EXT_RE.test(e.name),
+            );
+            if (subImages.length > 0) {
+              imageSubdirs.push({
+                path: subList.path || sub.path,
+                count: subImages.length,
+                sample: subImages.slice(0, 3).map((e) => e.name),
+              });
+            }
+            if (sub.depth < 2) {
+              for (const childDir of subList.entries.filter((e) => e.kind === "dir").slice(0, 8)) {
+                queue.push({ path: childDir.path, depth: sub.depth + 1 });
+              }
+            }
+          }
+          if (imageSubdirs.length > 0) {
+            const dirLines = imageSubdirs.map(
+              (s) => `- ${s.path} (${s.count} image${s.count === 1 ? "" : "s"}, e.g. ${s.sample.join(", ")})`,
+            );
+            return {
+              output: [
+                `No image files directly inside '${dirLabel}', but found supported images in subdirectories:`,
+                ...dirLines,
+                `Call read_image with \`directory: "<subdir>"\` (plus optional \`offset\` and \`limit\`, up to ${maxImagesPerCall} per call) or list_folder first to inspect them.`,
+              ].join("\n"),
+            };
+          }
           const hasSubdirs = listing.entries.some((e) => e.kind === "dir");
-          const hint = hasSubdirs ? " (subdirectories present — call read_image on a subdirectory or list_folder first)" : "";
+          const hint = hasSubdirs ? " (subdirectories present — call list_folder or read_image on a subdirectory)" : "";
           throw new Error(`No supported image files (.png, .jpg, .jpeg, .webp, .gif) found in '${dirLabel}'${hint}.`);
         }
         const offset = parseIntParam(args["offset"], 0) ?? 0;
@@ -4260,7 +4350,7 @@ export class ApiAgentHost implements AgentHost {
           continue;
         }
         try {
-          const loaded = await loadWorkspaceImageFile(root, item.path);
+          const loaded = await loadWorkspaceImageFile(root, item.path, readLinkOptions);
           if (loadedImages.length > 0 && totalBytes + loaded.sizeBytes > maxBatchImageBytes) {
             deferred.push(item.path);
             if (item.dirIndex !== null) {

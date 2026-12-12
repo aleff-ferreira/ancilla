@@ -15525,6 +15525,8 @@ export class AncillaServer {
       const supportsTools = seed.supportsTools !== undefined ? seed.supportsTools : knownMeta?.supportsTools;
       const isConversational = seed.isConversational !== undefined ? seed.isConversational : knownMeta?.isConversational;
       const modelFamily = seed.modelFamily !== undefined ? seed.modelFamily : knownMeta?.modelFamily;
+      const hasVision = seed.hasVision !== undefined ? seed.hasVision : knownMeta?.hasVision;
+      const parallelSlots = seed.parallelSlots !== undefined ? seed.parallelSlots : knownMeta?.parallelSlots;
       models.push({
         modelId: seed.modelId,
         displayLabel: seed.displayLabel,
@@ -15542,6 +15544,8 @@ export class AncillaServer {
         ...(supportsTools !== undefined ? { supportsTools } : {}),
         ...(isConversational !== undefined ? { isConversational } : {}),
         ...(modelFamily !== undefined ? { modelFamily } : {}),
+        ...(hasVision !== undefined ? { hasVision } : {}),
+        ...(parallelSlots !== undefined ? { parallelSlots } : {}),
       });
     }
     if (account) {
@@ -15570,6 +15574,8 @@ export class AncillaServer {
           ...(knownMeta?.supportsTools !== undefined ? { supportsTools: knownMeta.supportsTools } : {}),
           ...(knownMeta?.isConversational !== undefined ? { isConversational: knownMeta.isConversational } : {}),
           ...(knownMeta?.modelFamily !== undefined ? { modelFamily: knownMeta.modelFamily } : {}),
+          ...(knownMeta?.hasVision !== undefined ? { hasVision: knownMeta.hasVision } : {}),
+          ...(knownMeta?.parallelSlots !== undefined ? { parallelSlots: knownMeta.parallelSlots } : {}),
         });
       }
     }

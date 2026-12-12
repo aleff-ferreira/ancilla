@@ -1430,8 +1430,29 @@ export async function runOrchestratorEngine(
   const isTierCUntrustedAcp = (providerId: CompiledExecutorSpec["providerId"]): boolean =>
     providerId === "acp-custom" || providerId.startsWith("acp:");
 
-  const resolveEffectiveDispatchMode = (rawMode: ExecutorMode, ex: CompiledExecutorSpec): ExecutorMode => {
-    const clamped = clampModeToAccess(rawMode, tm.getWorkspaceAccess());
+  const VISUAL_INSPECTION_CUE_RE =
+    /\b(image|images|jpeg|jpg|png|webp|gif|ct|mri|xray|x-ray|radiograph|scan|scans|slice|slices|screenshot|screenshots|visual|photo|photos|folder|directory|project)\b/i;
+
+  const resolveEffectiveDispatchMode = (
+    rawMode: ExecutorMode,
+    ex: CompiledExecutorSpec,
+    contextText?: string,
+  ): ExecutorMode => {
+    let adjustedMode = rawMode;
+    if (
+      rawMode === "pure-inference" &&
+      ex.profile.hasVision &&
+      ex.profile.supportsTools &&
+      ex.executionMode !== "pure-inference" &&
+      input.hasWorkspace &&
+      VISUAL_INSPECTION_CUE_RE.test(contextText ?? input.prompt)
+    ) {
+      adjustedMode = "read-only";
+      deps.log?.(
+        `orchestrator: upgrading ${ex.callsign} (${ex.displayLabel}) from pure-inference to read-only so vision+tools executor can invoke read_image.`,
+      );
+    }
+    const clamped = clampModeToAccess(adjustedMode, tm.getWorkspaceAccess());
     if (clamped === "workspace-write" && !config.allowUntrustedAcpWrites && isTierCUntrustedAcp(ex.providerId)) {
       deps.log?.(
         `orchestrator: capping Tier C ACP executor ${ex.callsign} (${ex.providerId}) from workspace-write to read-only (set allowUntrustedAcpWrites to override).`,
@@ -2476,7 +2497,11 @@ export async function runOrchestratorEngine(
         dispatches: decision.dispatches.map((d) => {
           const ex = executorByKey.get(d.agentKey)!;
           const dispatchId = `d${nextDispatchNumber++}`;
-          const effectiveMode = resolveEffectiveDispatchMode(d.mode, ex);
+          const effectiveMode = resolveEffectiveDispatchMode(
+            d.mode,
+            ex,
+            `${d.taskTitle}\n${d.instructions}\n${input.prompt}`,
+          );
           const isolationTier = classifyProviderIsolationProfile(ex.providerId, {
             bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
           }).tier;

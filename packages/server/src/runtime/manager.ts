@@ -910,7 +910,9 @@ export class LocalRuntimeManager {
       ids.push(m.id);
       const baseDetails = discoveredModelToFleetDetails(m);
       const liveInst = this.getResidentInstance(m.id);
-      details[m.id] = liveInst ? { ...baseDetails, contextLength: liveInst.contextLength } : baseDetails;
+      details[m.id] = liveInst
+        ? { ...baseDetails, contextLength: liveInst.contextLength, parallelSlots: liveInst.parallelSlots }
+        : baseDetails;
     }
     const activeResident = [...this.instances.values()].find((i) => i.status === "ready");
     return {

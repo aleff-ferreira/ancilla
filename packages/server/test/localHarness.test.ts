@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, it } from "node:test";
@@ -33,6 +33,7 @@ import {
   OpenAiCompatibleProvider,
   parseContextLimitFromError,
   repairToolCallArguments,
+  ThinkTagFilter,
   type BrainEvent,
   type BrainProvider,
   type BrainRequest,
@@ -2147,6 +2148,202 @@ describe("Hardened local harness compaction budget, loop guard, and token certai
       assert.equal(host.getLastCertaintyGate(r7.sid)?.shouldVerify, true);
     } finally {
       await host.close();
+    }
+  });
+
+  it("filters Gemma 4 channel tags, caps local vision batches, skips conditional logprobs poisoning, and supports symlinked/nested read_image", async () => {
+    // 1. Gemma 4 channel tags across chunks and residual stripping
+    assert.equal(
+      stripResidualThinkTags("<|channel>thought\nhidden cot<channel|>\n\nVisible verdict."),
+      "Visible verdict.",
+    );
+    const filter = new ThinkTagFilter();
+    let streamedText = "";
+    let streamedThought = "";
+    for (const chunk of ["<|chan", "nel>thought\ninter", "nal scan<chan", "nel|>\n\nClear findings."]) {
+      const res = filter.pushWithThought(chunk);
+      streamedText += res.text;
+      streamedThought += res.thought;
+    }
+    const tail = filter.finishWithThought();
+    streamedText += tail.text;
+    streamedThought += tail.thought;
+    assert.equal(streamedText, "Clear findings.");
+    assert.equal(streamedThought, "\ninternal scan");
+
+    // 2. Window-scaled vision budget caps
+    const smallBudget = computeHarnessBudget(16_384, { thinkingEnabled: true });
+    const medBudget = computeHarnessBudget(131_072, { thinkingEnabled: true });
+    const largeBudget = computeHarnessBudget(262_144, { thinkingEnabled: true });
+    assert.equal(smallBudget.maxImagesPerCall, 6);
+    assert.equal(medBudget.maxImagesPerCall, 24);
+    assert.equal(largeBudget.maxImagesPerCall, 32);
+
+    // 3. Metadata propagation for has_vision and parallel_slots
+    const parsedMeta = extractModelMetadataFromOpenAiPayload(
+      JSON.stringify({
+        object: "list",
+        data: [
+          { id: "medgemma", has_vision: true, parallel_slots: 2 },
+          { id: "custom-vl", hasVision: true, parallelSlots: 4 },
+        ],
+      }),
+    );
+    assert.equal(parsedMeta.modelDetails["medgemma"]?.hasVision, true);
+    assert.equal(parsedMeta.modelDetails["medgemma"]?.parallelSlots, 2);
+    assert.equal(parsedMeta.modelDetails["custom-vl"]?.hasVision, true);
+    assert.equal(parsedMeta.modelDetails["custom-vl"]?.parallelSlots, 4);
+
+    // 4. Conditional logprobs refusal ('logprobs is not supported with tools + stream') caches per-(model, with-tools) and does NOT poison tools-free logprobs
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const provider = new OpenAiCompatibleProvider({
+      baseUrl: "http://127.0.0.1:18080/v1",
+      model: "medgemma-conditional-test",
+      local: true,
+      fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        sentPayloads.push(parsed);
+        if (parsed["logprobs"] && Array.isArray(parsed["tools"]) && parsed["tools"].length > 0) {
+          return new Response(
+            JSON.stringify({ error: { code: 400, message: "logprobs is not supported with tools + stream" } }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return sseResponse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }]);
+      }) as unknown as typeof fetch,
+    });
+    const listTool = [{ name: "list_folder", description: "list", parameters: { type: "object", properties: {} } }];
+    await collectBrain(provider, { logprobs: true, topLogprobs: 4, tools: listTool });
+    assert.equal(sentPayloads[0]?.["logprobs"], true);
+    assert.equal(sentPayloads[1]?.["logprobs"], undefined);
+    // Subsequent call with tools skips logprobs immediately (only 1 request emitted)
+    await collectBrain(provider, { logprobs: true, topLogprobs: 4, tools: listTool });
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(sentPayloads[2]?.["logprobs"], undefined);
+    // Subsequent call without tools still requests logprobs
+    await collectBrain(provider, { logprobs: true, topLogprobs: 4, tools: [] });
+    assert.equal(sentPayloads.length, 4);
+    assert.equal(sentPayloads[3]?.["logprobs"], true, "conditional tools+stream 400 must not disable future logprobs without tools");
+
+    // 5. ApiAgentHost mesh calls transparently recover from conditional 400 logprobs+tools, cache it for later rounds, and support subdirs, aliases, and allowedReadOnlyLinkRoots symlinks
+    const rootDir = await mkdtemp(join(tmpdir(), "ancilla-medgemma-vis-"));
+    const wsDir = join(rootDir, "ws");
+    const extDir = join(rootDir, "ext-dicom");
+    await mkdir(join(wsDir, "series01"), { recursive: true });
+    await mkdir(extDir, { recursive: true });
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    await writeFile(join(wsDir, "series01", "slice_01.png"), tinyPng);
+    await writeFile(join(extDir, "ext_slice.png"), tinyPng);
+    await symlink(extDir, join(wsDir, "linked-scans"), process.platform === "win32" ? "junction" : "dir");
+
+    const meshBodies: Array<Record<string, unknown>> = [];
+    let meshRound = 0;
+    const host = new ApiAgentHost({
+      accountName: "local-medgemma",
+      apiKind: "openai",
+      baseUrl: "http://127.0.0.1:8787/api/mesh/v1",
+      defaultModelId: "medgemma",
+      local: true,
+      resolveApiKey: () => null,
+      fetchImpl: (async (url: unknown, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith("/models")) {
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              data: [{ id: "medgemma", has_vision: true, supports_tools: true, context_length: 131072, parallel_slots: 2 }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        meshBodies.push(body);
+        if (body["logprobs"] && Array.isArray(body["tools"]) && body["tools"].length > 0) {
+          return new Response(
+            JSON.stringify({ error: { code: 400, message: "logprobs is not supported with tools + stream" } }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        meshRound += 1;
+        if (meshRound === 1) {
+          return sseResponse([
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "call_1", type: "function", function: { name: "read_image", arguments: JSON.stringify({ dir: "." }) } },
+                    ],
+                  },
+                },
+              ],
+            },
+            { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+          ]);
+        }
+        if (meshRound === 2) {
+          return sseResponse([
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_2",
+                        type: "function",
+                        function: { name: "read_image", arguments: JSON.stringify({ file_path: "linked-scans/ext_slice.png" }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+          ]);
+        }
+        return sseResponse([{ choices: [{ delta: { content: "Inspected slice cleanly." }, finish_reason: "stop" }] }]);
+      }) as unknown as typeof fetch,
+    });
+    await host.start("0.45.1");
+    const events: Array<{ method: string; params: Record<string, unknown> }> = [];
+    host.connection.onNotification((n) => events.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> }));
+    try {
+      const started = (await host.connection.command("session/start", {
+        workspaceRoot: wsDir,
+        modelId: "medgemma",
+        sessionPolicy: { mode: "read-only", allowedReadOnlyLinkRoots: [extDir] },
+      })) as { session: { sessionId: string } };
+      await host.connection.command("turn/start", {
+        sessionId: started.session.sessionId,
+        input: [{ type: "text", text: "Inspect workspace scans." }],
+      });
+      await waitFor(
+        () => events.some((e) => e.method === "turn/completed" && e.params["sessionId"] === started.session.sessionId),
+        "medgemma tool+vision turn",
+      );
+      assert.equal(meshBodies.length >= 4, true);
+      assert.equal(meshBodies[0]?.["logprobs"], true);
+      assert.equal(meshBodies[1]?.["logprobs"], undefined, "transparent retry after conditional 400 must omit logprobs");
+      assert.equal(meshBodies[2]?.["logprobs"], undefined, "subsequent tool rounds must keep omitting logprobs without extra 400");
+      assert.equal(meshBodies[3]?.["logprobs"], undefined);
+      assert.ok(Array.isArray(meshBodies[0]?.["tools"]) && meshBodies[0]!["tools"].length > 0);
+      // Confirm round 2 tool response reported subdirectory image hints (rather than throwing an error)
+      const round2Msgs = meshBodies[2]?.["messages"] as Array<{ role: string; content: unknown }>;
+      const toolReplyText = round2Msgs.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+      assert.match(toolReplyText, /series01/);
+      // Confirm round 3 attached the symlinked PNG image
+      const round3Msgs = meshBodies[3]?.["messages"] as Array<{ role: string; content: unknown }>;
+      const hasAttachedImage = round3Msgs.some(
+        (m) => Array.isArray(m.content) && m.content.some((part) => typeof part === "object" && part !== null && (part as Record<string, unknown>)["type"] === "image_url"),
+      );
+      assert.equal(hasAttachedImage, true, "read_image via file_path alias on allowedReadOnlyLinkRoots symlink must attach image");
+    } finally {
+      await host.close();
+      await rm(rootDir, { recursive: true, force: true });
     }
   });
 });

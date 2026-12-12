@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { ServeExit, ServeTarget } from "../mspHost.js";
 import type { ApprovalMode, CommandConnection, ReasoningEffort } from "../sessions.js";
 import {
@@ -14,7 +14,7 @@ import {
   type SpawnStdioFn,
   type SpawnedStdioProcess,
 } from "./jsonRpcStdio.js";
-import { killProcessTree } from "./processTree.js";
+import { isProtectedProjectPath, killProcessTree } from "./processTree.js";
 import {
   CLAUDE_CAPABILITIES,
   type AgentHost,
@@ -41,6 +41,8 @@ function num(value: unknown): number | null {
 interface SessionProcessState {
   child: SpawnedStdioProcess;
   stdoutBuffer: string;
+  stderrTail: string[];
+  sawProtocolEvent: boolean;
   spawnedEffort: string | null;
   settingsFilePath: string | null;
   activeTurn: {
@@ -107,10 +109,190 @@ export interface ClaudeCliStreamHostOptions {
   journal?: SessionJournal;
   onStderr?: (chunk: string) => void;
   initTimeoutMs?: number;
+  platform?: NodeJS.Platform;
 }
 
 const CLAUDE_CLI_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const CLAUDE_CATALOG_TTL_MS = 5 * 60_000;
+const CLAUDE_READ_ONLY_TOOLS = new Set(["read", "glob", "grep", "ls", "listdir", "list_dir", "view", "notebookread"]);
+const CLAUDE_PURE_INFERENCE_DISALLOWED = [
+  "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
+  "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Task", "Agent",
+] as const;
+const CLAUDE_READ_ONLY_DISALLOWED = [
+  "Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "WebFetch", "WebSearch",
+] as const;
+const OPTIONAL_CLAUDE_POLICY_FLAGS = [
+  "--restricted",
+  "--permission-prompts",
+  "--effort",
+  "--json-schema",
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--no-session-persistence",
+  "--tools",
+] as const;
+const VALUE_TAKING_OPTIONAL_FLAGS = new Set(["--permission-prompts", "--effort", "--json-schema", "--tools"]);
+const CLI_FLAG_ERROR_RE = /unknown\s+option|unrecognized\s+(?:option|argument|flag)|invalid\s+option|unexpected\s+(?:argument|option|flag)/i;
+
+function detectRejectedCliFlags(stderrText: string): string[] {
+  if (!stderrText.trim()) return [];
+  const rejected = new Set<string>();
+  const lines = stderrText.split(/\r?\n/);
+  const fullMatchesError = CLI_FLAG_ERROR_RE.test(stderrText);
+  for (const flag of OPTIONAL_CLAUDE_POLICY_FLAGS) {
+    const lineHit = lines.some((l) => CLI_FLAG_ERROR_RE.test(l) && l.includes(flag));
+    if (lineHit || (fullMatchesError && stderrText.includes(flag))) {
+      rejected.add(flag);
+    }
+  }
+  return [...rejected];
+}
+
+function stripUnsupportedCliFlags(args: string[], unsupported: ReadonlySet<string>): void {
+  if (unsupported.size === 0) return;
+  for (let i = 0; i < args.length; ) {
+    const arg = args[i]!;
+    const matchedFlag = [...unsupported].find((f) => arg === f || arg.startsWith(`${f}=`));
+    if (!matchedFlag) {
+      i += 1;
+      continue;
+    }
+    const takesValue = VALUE_TAKING_OPTIONAL_FLAGS.has(matchedFlag);
+    if (arg === matchedFlag && takesValue && i + 1 < args.length) {
+      args.splice(i, 2);
+    } else {
+      args.splice(i, 1);
+    }
+  }
+}
+
+function isWslServeTarget(target: ServeTarget, platform: NodeJS.Platform): boolean {
+  return platform === "win32" && /(?:^|[\\/])wsl(?:\.exe)?$/i.test(target.command);
+}
+
+function isCmdServeTarget(target: ServeTarget, platform: NodeJS.Platform): boolean {
+  if (platform !== "win32") return false;
+  return /(?:^|[\\/])cmd(?:\.exe)?$/i.test(target.command) || /\.(?:cmd|bat)$/i.test(target.command);
+}
+
+function injectWslWorkingDirectory(args: string[], workspaceRoot: string): void {
+  if (!workspaceRoot.startsWith("/") || args.includes("--cd")) return;
+  const dashDashIdx = args.indexOf("--");
+  if (dashDashIdx >= 0) {
+    args.splice(dashDashIdx, 0, "--cd", workspaceRoot);
+    return;
+  }
+  const cmdIdx = args.findIndex((a) => /(?:^|\/)claude$/i.test(a));
+  if (cmdIdx >= 0) {
+    args.splice(cmdIdx, 0, "--cd", workspaceRoot);
+  }
+}
+
+function isLexicallyWithin(target: string, root: string, sepChar: string): boolean {
+  const prefix = root.endsWith(sepChar) ? root : `${root}${sepChar}`;
+  return target === root || target.startsWith(prefix);
+}
+
+function resolveRealpathOrAncestor(target: string, pathApi: typeof posix | typeof import("node:path")): string | null {
+  try {
+    return realpathSync(target);
+  } catch {
+    let cursor = target;
+    const tail: string[] = [];
+    for (let depth = 0; depth < 64; depth += 1) {
+      const parent = pathApi.dirname(cursor);
+      if (parent === cursor) break;
+      tail.unshift(pathApi.basename(cursor));
+      cursor = parent;
+      try {
+        const realBase = realpathSync(cursor);
+        return pathApi.resolve(realBase, ...tail);
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+}
+
+function isReadOnlyPathAllowed(
+  session: CanonicalSessionState,
+  rawPath: string,
+  hostPlatform: NodeJS.Platform,
+): { allow: boolean; reason?: string } {
+  const wsRoot = session.workspaceRoot;
+  if (!wsRoot) return { allow: true };
+  const usePosix = wsRoot.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(wsRoot);
+  const pathApi = usePosix ? posix : { resolve, relative, isAbsolute, sep, dirname, basename };
+  const sepChar = usePosix ? "/" : sep;
+  const root = pathApi.resolve(wsRoot);
+  const resolvedTarget = pathApi.isAbsolute(rawPath) ? pathApi.resolve(rawPath) : pathApi.resolve(root, rawPath);
+  const relToRoot = pathApi.relative(root, resolvedTarget);
+  const lexicallyInRoot = relToRoot !== ".." && !relToRoot.startsWith(`..${sepChar}`) && !pathApi.isAbsolute(relToRoot);
+
+  if (lexicallyInRoot && relToRoot.length > 0) {
+    const protectedReason = isProtectedProjectPath(relToRoot);
+    if (protectedReason) {
+      return { allow: false, reason: `Read access blocked on protected path (${protectedReason}).` };
+    }
+  }
+
+  const allowedRoots = session.sessionPolicy?.allowedReadOnlyLinkRoots ?? [];
+  const maskDir = session.sessionPolicy?.maskDataDir;
+  const resolvedMask = maskDir ? pathApi.resolve(maskDir) : null;
+  if (resolvedMask && isLexicallyWithin(resolvedTarget, resolvedMask, sepChar)) {
+    return { allow: false, reason: "Read access blocked on restricted Ancilla data directory." };
+  }
+
+  const lexicallyAllowed =
+    lexicallyInRoot ||
+    allowedRoots.some((allowed) => isLexicallyWithin(resolvedTarget, pathApi.resolve(allowed), sepChar));
+  if (!lexicallyAllowed) {
+    return { allow: false, reason: `Path "${rawPath}" is outside workspace "${root}".` };
+  }
+
+  // On host platforms matching the path semantics, also inspect realpath/symlinks.
+  const canInspectFs = !(hostPlatform === "win32" && usePosix);
+  if (canInspectFs) {
+    const realRoot = resolveRealpathOrAncestor(root, pathApi as typeof posix) ?? root;
+    const realTarget = resolveRealpathOrAncestor(resolvedTarget, pathApi as typeof posix);
+    if (realTarget) {
+      if (resolvedMask) {
+        const realMask = resolveRealpathOrAncestor(resolvedMask, pathApi as typeof posix) ?? resolvedMask;
+        if (isLexicallyWithin(realTarget, realMask, sepChar)) {
+          return { allow: false, reason: "Read access blocked on restricted Ancilla data directory." };
+        }
+      }
+      const realAllowed =
+        isLexicallyWithin(realTarget, realRoot, sepChar) ||
+        allowedRoots.some((allowed) => {
+          const realAllowedRoot = resolveRealpathOrAncestor(pathApi.resolve(allowed), pathApi as typeof posix) ?? pathApi.resolve(allowed);
+          return isLexicallyWithin(realTarget, realAllowedRoot, sepChar);
+        });
+      if (!realAllowed) {
+        return { allow: false, reason: `Path "${rawPath}" resolves via symlink outside allowed roots.` };
+      }
+      const relRealRoot = pathApi.relative(realRoot, realTarget);
+      if (relRealRoot && !relRealRoot.startsWith("..") && !pathApi.isAbsolute(relRealRoot)) {
+        const protectedRealReason = isProtectedProjectPath(relRealRoot);
+        if (protectedRealReason) {
+          return { allow: false, reason: `Read access blocked on protected path (${protectedRealReason}).` };
+        }
+      }
+    }
+    try {
+      const info = lstatSync(resolvedTarget);
+      if (info.isSymbolicLink() && !realTarget) {
+        return { allow: false, reason: `Symlink "${rawPath}" could not be verified inside workspace.` };
+      }
+    } catch {
+      /* path may be virtual/non-existent in Glob/Grep or unit tests */
+    }
+  }
+
+  return { allow: true };
+}
 
 function upsertCliFlag(args: string[], flag: string, value: string | null): void {
   const prefix = `${flag}=`;
@@ -205,10 +387,12 @@ export class ClaudeCliStreamHost implements AgentHost {
   private readonly spawnFn: SpawnStdioFn;
   private readonly onStderr: (chunk: string) => void;
   private readonly initTimeoutMs: number;
+  private readonly hostPlatform: NodeJS.Platform;
   private readonly runtime: CanonicalSessionRuntime;
   private readonly processes = new Map<string, SessionProcessState>();
   private readonly pendingForkFrom = new Map<string, string>();
   private readonly resolvedModelMap = new Map<string, string>();
+  private readonly unsupportedFlags = new Set<string>();
   private readonly stderrTail: string[] = [];
   private readonly exitHandlers: ((exit: ServeExit) => void)[] = [];
   private cachedCatalog: { models: Record<string, unknown>[]; source: string; fetchedAtMs: number } | null = null;
@@ -220,9 +404,10 @@ export class ClaudeCliStreamHost implements AgentHost {
     private readonly target: ServeTarget,
     options: ClaudeCliStreamHostOptions = {},
   ) {
+    this.hostPlatform = options.platform ?? process.platform;
     this.spawnFn =
       options.spawnFn ??
-      ((spawnTarget) => defaultSpawnStdio(spawnTarget, { detached: process.platform !== "win32" }));
+      ((spawnTarget) => defaultSpawnStdio(spawnTarget, { detached: this.hostPlatform !== "win32" }));
     this.onStderr = options.onStderr ?? (() => {});
     this.initTimeoutMs = options.initTimeoutMs ?? 6_000;
     this.runtime = new CanonicalSessionRuntime({
@@ -560,6 +745,12 @@ export class ClaudeCliStreamHost implements AgentHost {
     }
 
     const args = [...this.target.args];
+    const isWsl = isWslServeTarget(this.target, this.hostPlatform);
+    const isCmd = isCmdServeTarget(this.target, this.hostPlatform);
+    if (isWsl && session.workspaceRoot) {
+      injectWslWorkingDirectory(args, session.workspaceRoot);
+    }
+
     const forkSource = this.pendingForkFrom.get(session.sessionId);
     if (forkSource) {
       this.pendingForkFrom.delete(session.sessionId);
@@ -574,24 +765,38 @@ export class ClaudeCliStreamHost implements AgentHost {
 
     const policy: SessionExecutionPolicy | undefined = session.sessionPolicy;
     let settingsFilePath: string | null = null;
+    let deferredDisallowed: string[] | null = null;
     if (policy) {
       addBooleanFlagOnce(args, "--no-session-persistence");
       addBooleanFlagOnce(args, "--strict-mcp-config");
       addBooleanFlagOnce(args, "--disable-slash-commands");
       if (policy.mode === "pure-inference") {
         upsertCliFlag(args, "--permission-mode", null);
-        upsertCliFlag(args, "--tools", "");
+        if (isCmd) {
+          upsertCliFlag(args, "--tools", null);
+          deferredDisallowed = [...CLAUDE_PURE_INFERENCE_DISALLOWED];
+        } else {
+          upsertCliFlag(args, "--tools", "");
+        }
         upsertCliFlag(args, "--permission-prompts", "none");
       } else if (policy.mode === "read-only") {
         upsertCliFlag(args, "--permission-mode", null);
         addBooleanFlagOnce(args, "--restricted");
-        upsertCliFlag(args, "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch");
+        if (isCmd) {
+          deferredDisallowed = [...CLAUDE_READ_ONLY_DISALLOWED];
+        } else {
+          upsertCliFlag(args, "--disallowedTools", CLAUDE_READ_ONLY_DISALLOWED.join(","));
+        }
       } else if (policy.disableWeb !== false) {
-        upsertCliFlag(args, "--disallowedTools", "WebFetch,WebSearch");
+        if (isCmd) {
+          deferredDisallowed = ["WebFetch", "WebSearch"];
+        } else {
+          upsertCliFlag(args, "--disallowedTools", "WebFetch,WebSearch");
+        }
       }
       const settingsPatch: Record<string, unknown> = {
         ...(effortState.disableThinking ? { alwaysThinkingEnabled: false } : {}),
-        ...(policy.mode === "workspace-write" && process.platform !== "win32"
+        ...(policy.mode === "workspace-write" && this.hostPlatform !== "win32"
           ? {
               sandbox: {
                 enabled: true,
@@ -602,10 +807,14 @@ export class ClaudeCliStreamHost implements AgentHost {
           : {}),
       };
       if (Object.keys(settingsPatch).length > 0) {
-        settingsFilePath = writeClaudeSettingsTempFile(session.sessionId, settingsPatch, args);
-        upsertCliFlag(args, "--settings", settingsFilePath);
+        if (isWsl) {
+          upsertClaudeSettings(args, settingsPatch);
+        } else {
+          settingsFilePath = writeClaudeSettingsTempFile(session.sessionId, settingsPatch, args);
+          upsertCliFlag(args, "--settings", settingsFilePath);
+        }
       }
-      if (policy.jsonSchema && process.platform !== "win32") {
+      if (policy.jsonSchema && this.hostPlatform !== "win32") {
         upsertCliFlag(args, "--json-schema", JSON.stringify(policy.jsonSchema));
       }
     } else if (effortState.disableThinking) {
@@ -616,16 +825,24 @@ export class ClaudeCliStreamHost implements AgentHost {
       upsertCliFlag(args, "--permission-mode", "bypassPermissions");
     }
 
+    stripUnsupportedCliFlags(args, this.unsupportedFlags);
+    if (deferredDisallowed && deferredDisallowed.length > 0) {
+      args.push("--disallowedTools", ...deferredDisallowed);
+    }
+
+    const spawnCwd = isWsl ? this.target.cwd : (session.workspaceRoot || this.target.cwd);
     const child = this.spawnFn({
       command: this.target.command,
       args,
-      cwd: session.workspaceRoot || this.target.cwd,
+      cwd: spawnCwd,
       env: this.target.env,
     });
 
     const proc: SessionProcessState = {
       child,
       stdoutBuffer: "",
+      stderrTail: [],
+      sawProtocolEvent: false,
       spawnedEffort: effortState.spawnedEffort,
       settingsFilePath,
       activeTurn: null,
@@ -648,11 +865,17 @@ export class ClaudeCliStreamHost implements AgentHost {
 
     child.stderr.on("data", (chunk: Buffer | string) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      proc.stderrTail.push(...lines);
+      if (proc.stderrTail.length > 32) {
+        proc.stderrTail.splice(0, proc.stderrTail.length - 32);
+      }
       this.rememberStderr(text);
       this.onStderr(text);
     });
 
     child.on("error", (err) => {
+      proc.stderrTail.push(err.message);
       this.rememberStderr(err.message);
       this.processes.delete(session.sessionId);
       safeUnlinkFile(proc.settingsFilePath);
@@ -678,7 +901,7 @@ export class ClaudeCliStreamHost implements AgentHost {
         if (code === 0) {
           active.resolve();
         } else {
-          const tail = this.recentStderr;
+          const tail = proc.stderrTail.join("\n").trim() || this.recentStderr;
           active.reject(
             new Error(
               `Claude CLI exited (${code ?? signal ?? "unknown"})${tail ? `: ${tail}` : ""}`,
@@ -693,26 +916,6 @@ export class ClaudeCliStreamHost implements AgentHost {
 
   private async handleRunTurn(ctx: CanonicalTurnContext): Promise<void> {
     const { session, turnId, prompt, images, reasoningEffort } = ctx;
-    const proc = this.ensureProcess(session, reasoningEffort);
-
-    let resolveTurn!: () => void;
-    let rejectTurn!: (err: Error) => void;
-    const done = new Promise<void>((res, rej) => {
-      resolveTurn = res;
-      rejectTurn = rej;
-    });
-
-    proc.activeTurn = {
-      turnId,
-      startedAtMs: Date.now(),
-      messageItemId: null,
-      reasoningItemId: null,
-      blockItems: new Map(),
-      toolUseItems: new Map(),
-      resolve: resolveTurn,
-      reject: rejectTurn,
-    };
-
     const content: unknown =
       images.length === 0
         ? prompt
@@ -728,22 +931,58 @@ export class ClaudeCliStreamHost implements AgentHost {
             })),
           ];
 
-    const userEnvelope = {
-      type: "user",
-      session_id: session.externalSessionId ?? "",
-      parent_tool_use_id: null,
-      message: {
-        role: "user",
-        content,
-      },
-    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const proc = this.ensureProcess(session, reasoningEffort);
 
-    try {
-      proc.child.stdin.write(`${JSON.stringify(userEnvelope)}\n`, "utf8");
-      await done;
-    } finally {
-      if (proc.activeTurn?.turnId === turnId) {
-        proc.activeTurn = null;
+      let resolveTurn!: () => void;
+      let rejectTurn!: (err: Error) => void;
+      const done = new Promise<void>((res, rej) => {
+        resolveTurn = res;
+        rejectTurn = rej;
+      });
+
+      proc.activeTurn = {
+        turnId,
+        startedAtMs: Date.now(),
+        messageItemId: null,
+        reasoningItemId: null,
+        blockItems: new Map(),
+        toolUseItems: new Map(),
+        resolve: resolveTurn,
+        reject: rejectTurn,
+      };
+
+      const userEnvelope = {
+        type: "user",
+        session_id: session.externalSessionId ?? "",
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content,
+        },
+      };
+
+      try {
+        proc.child.stdin.write(`${JSON.stringify(userEnvelope)}\n`, "utf8");
+        await done;
+        return;
+      } catch (err) {
+        if (attempt === 0 && !this.closed && !proc.sawProtocolEvent) {
+          const procStderr = proc.stderrTail.join("\n");
+          const newlyRejected = detectRejectedCliFlags(procStderr).filter((f) => !this.unsupportedFlags.has(f));
+          if (newlyRejected.length > 0) {
+            for (const f of newlyRejected) {
+              this.unsupportedFlags.add(f);
+            }
+            this.recycleProcess(session.sessionId);
+            continue;
+          }
+        }
+        throw err;
+      } finally {
+        if (proc.activeTurn?.turnId === turnId) {
+          proc.activeTurn = null;
+        }
       }
     }
   }
@@ -850,6 +1089,7 @@ export class ClaudeCliStreamHost implements AgentHost {
     }
     const msg = asRecord(parsed);
     if (!msg) return;
+    proc.sawProtocolEvent = true;
 
     const extSid = str(msg["session_id"]);
     if (extSid && extSid !== session.externalSessionId) {
@@ -1247,9 +1487,51 @@ export class ClaudeCliStreamHost implements AgentHost {
     }
 
     const commandText = str(input["command"]);
-    const filePath = str(input["file_path"]) ?? str(input["path"]);
+    const filePath = str(input["file_path"]) ?? str(input["path"]) ?? str(input["notebook_path"]);
     const urlText = str(input["url"]);
     const normalizedTool = normalizeClaudeToolName(toolName);
+    const isReadOnlyTool = CLAUDE_READ_ONLY_TOOLS.has(toolName.trim().toLowerCase());
+    const policy = session.sessionPolicy;
+
+    const writeControlReply = (decisionPayload: Record<string, unknown>) => {
+      const responseFrame = {
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: requestId,
+          response: decisionPayload,
+        },
+      };
+      proc.child.stdin.write(`${JSON.stringify(responseFrame)}\n`, "utf8");
+    };
+
+    if (policy?.mode === "pure-inference") {
+      writeControlReply({ behavior: "deny", message: "Tools are disabled in pure-inference mode." });
+      return;
+    }
+
+    if (policy?.mode === "read-only") {
+      if (!isReadOnlyTool) {
+        writeControlReply({
+          behavior: "deny",
+          message: `Tool "${toolName}" is not allowed in read-only verification mode.`,
+        });
+        return;
+      }
+      if (filePath) {
+        const pathCheck = isReadOnlyPathAllowed(session, filePath, this.hostPlatform);
+        if (!pathCheck.allow) {
+          writeControlReply({
+            behavior: "deny",
+            message: pathCheck.reason ?? "Read access denied outside allowed workspace roots.",
+          });
+          return;
+        }
+      }
+      writeControlReply({ behavior: "allow", updatedInput: input });
+      return;
+    }
+
     const isTaintedSource = normalizedTool === "web_fetch" || normalizedTool === "web_search";
     const forcePrompt = isTaintedSource || this.runtime.hasTaintedToolCalls(session);
 
@@ -1260,23 +1542,17 @@ export class ClaudeCliStreamHost implements AgentHost {
       subject: commandText
         ? { kind: "command", command: commandText, toolName }
         : filePath
-          ? { kind: "fileWrite", path: filePath, toolName }
+          ? { kind: isReadOnlyTool ? "fileAccess" : "fileWrite", path: filePath, toolName }
           : urlText
             ? { kind: "network", host: urlText, toolName }
             : { kind: "tool", toolName },
     });
 
-    const responseFrame = {
-      type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: requestId,
-        response: decision.allow
-          ? { behavior: "allow", updatedInput: input }
-          : { behavior: "deny", message: decision.feedback ?? "Denied by user in Ancilla." },
-      },
-    };
-    proc.child.stdin.write(`${JSON.stringify(responseFrame)}\n`, "utf8");
+    writeControlReply(
+      decision.allow
+        ? { behavior: "allow", updatedInput: input }
+        : { behavior: "deny", message: decision.feedback ?? "Denied by user in Ancilla." },
+    );
   }
 
   private rememberStderr(text: string): void {

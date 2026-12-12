@@ -24,6 +24,8 @@ export const STATE_WORD: Record<AgentState, string> = Object.freeze(
 export const NO_REASON = "Muse has not reported a reason yet. The run's report may explain it when it finishes.";
 export const RESEARCH_NO_REASON = "The run does not report why a worker failed. Its report may say.";
 export const RESEARCH_OWN = "Research workers run on their own";
+export const ORCHESTRATOR_NO_REASON = "The run does not report why this dispatch failed.";
+export const ORCHESTRATOR_OWN = "Managed by the orchestrator lead; stop the run instead";
 export const NOT_ATTRIBUTED = "Muse does not say which agent asked.";
 export const NOTHING_TO_COMPARE = "No agent has finished yet, so there is nothing to compare with.";
 export const NOT_CONFIRMED = "Muse has not confirmed yet.";
@@ -33,14 +35,28 @@ export function plural(count: number, singular: string, customPlural?: string): 
   return `${count} ${count === 1 ? singular : pluralForm}`;
 }
 
+export function orchestratorCounters(
+  info: Pick<NonNullable<AgentVM["orchestrator"]>, "displayLabel" | "verdict">,
+  toolCalls: number | null,
+): string {
+  const parts: string[] = [info.displayLabel];
+  if (toolCalls !== null && toolCalls > 0) parts.push(plural(toolCalls, "tool"));
+  if (info.verdict === "verified") parts.push("verified");
+  else if (info.verdict === "issues-found") parts.push("issues");
+  else if (info.verdict === "contradicted") parts.push("contradicted");
+  return parts.join(" · ");
+}
+
 export function runKindWord(run: Pick<RunVM, "kind">): string {
   if (run.kind === "research") return "Deep research";
+  if (run.kind === "orchestrator") return "Orchestrator";
   if (run.kind === "turn") return "Prompt execution";
   return "Workflow";
 }
 
 export function noReason(agent: Pick<AgentVM, "kind" | "actor">): string {
   if (agent.kind === "research") return RESEARCH_NO_REASON;
+  if (agent.kind === "orchestrator") return ORCHESTRATOR_NO_REASON;
   const actor = agent.actor ?? "Muse";
   return `${actor} has not reported a reason yet. The run's report may explain it when it finishes.`;
 }
@@ -107,6 +123,17 @@ export function compactState(agent: AgentVM, isStale = false): StateCopy {
       return { text: isTimeout ? "Timed out" : "Failed", dim: metricsLabel, tone: "fail" };
     }
     if (researchState === "working") return { text: "Working", dim: metricsLabel, tone: "work" };
+  }
+
+  if (agent.orchestrator) {
+    const metricsLabel = `· ${orchestratorCounters(agent.orchestrator, agent.toolCalls)}`;
+    const orchState = agent.state;
+    if (orchState === "done") return { text: "Done", dim: metricsLabel, tone: null };
+    if (orchState === "failed") {
+      const isTimeout = agent.orchestrator.wireState === "timed_out";
+      return { text: isTimeout ? "Timed out" : "Failed", dim: metricsLabel, tone: "fail" };
+    }
+    if (orchState === "working") return { text: "Working", dim: metricsLabel, tone: "work" };
   }
 
   const st = agent.state;

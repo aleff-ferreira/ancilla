@@ -1,11 +1,15 @@
 import type {
-  ApprovalRequest, LiveView, ModelOption, MspItem, ProviderId, ProviderView, ResearchPhase, ResearchRunView, ResearchStatus, ResearchWorkerState, ResearchWorkerView,
+  ApprovalRequest, LiveView, ModelOption, MspItem,
+  OrchestratorDispatchStatus, OrchestratorDispatchView, OrchestratorHarborSummaryView,
+  OrchestratorRunPhase, OrchestratorRunStatus, OrchestratorRunView, OrchestratorWaveView,
+  ProviderId, ProviderView, ResearchPhase, ResearchRunView, ResearchStatus, ResearchWorkerState, ResearchWorkerView,
   SessionSummary, TokenUsage, UserInputRequest, WorkflowChild,
 } from "../types.js";
 import { actorLeadName, actorObjectName, providerActorName, sessionActorName } from "./actor.js";
 import { agentNumbers, type AgentNumbers } from "./agents.js";
 import { uuidTime, type ChildTrace, type RequestTrace, type RunTrace, type TaskTrace, type ThreadFold, type TurnInfo } from "./fold.js";
 import { describeApproval, describeTool, formatClock, formatTokens, lastLine, parseArgs, type ToolDescription } from "./format.js";
+import { ORCHESTRATOR_PHASE_LABEL, orchestratorEnded, orchestratorLive } from "./orchestrator.js";
 import { costOf, formatCost, priceOf } from "./pricing.js";
 import { interruptedLine, phaseLine, researchEnded, researchLive, researchThreadTitle, sourcesLine } from "./research.js";
 import { projectForCwd } from "./status.js";
@@ -21,10 +25,54 @@ export type AgentState =
   | "planned" | "scheduled" | "working" | "finishing" | "no-update"
   | "waiting-on-you" | "failed" | "skipped" | "done" | "unknown";
 
-export type AgentKind = "workflow" | "subagent" | "task" | "research" | "lead";
+export type AgentKind = "workflow" | "subagent" | "task" | "research" | "orchestrator" | "lead";
 
-/** Kind of background execution: workflow swarm, deep research, or conversational turn. */
-export type RunKind = "workflow" | "research" | "turn";
+/** Kind of background execution: workflow swarm, deep research, multi-model orchestrator, or conversational turn. */
+export type RunKind = "workflow" | "research" | "orchestrator" | "turn";
+
+/** Telemetry and metadata reported for an Orchestrator lead or executor agent. */
+export type OrchestratorAgentInfo = {
+  kind: "lead" | "dispatch" | "synthesis";
+  callsign: string;
+  role: string;
+  model: string | null;
+  displayLabel: string;
+  providerId: ProviderId;
+  wave: number;
+  waveKind: OrchestratorWaveView["kind"] | "plan" | "synthesis";
+  mode: string | null;
+  wireState: OrchestratorDispatchStatus | "running" | "completed" | "failed" | "stopped";
+  activity: string | null;
+  preview: string | null;
+  verdict: "verified" | "issues-found" | "contradicted" | null;
+  confidence: "high" | "medium" | "low" | null;
+  filesModified: string[];
+  artifactSummary: string | null;
+  isolationTier: string | null;
+  harborStatus: string | null;
+};
+
+/** Orchestrator run metadata and lifecycle progress details. */
+export interface OrchestratorRunInfo {
+  runId: string;
+  status: OrchestratorRunStatus;
+  phase: OrchestratorRunPhase;
+  wave: number;
+  maxWaves: number;
+  topologyName: string;
+  strategy: string;
+  leadLabel: string;
+  leadModel: string;
+  leadProviderId: ProviderId;
+  executorCount: number;
+  artifactCount: number;
+  synergyCount: number;
+  convergenceScore: number | null;
+  estimatedCostUsd: number;
+  txnMode: string | null;
+  harbor: OrchestratorHarborSummaryView | null;
+  synthesisAvailable: boolean;
+}
 
 /** Telemetry and stats reported for a Deep Research worker agent. */
 export type ResearchAgentInfo = {
@@ -105,6 +153,7 @@ export interface AgentVM {
     look?: Pick<ToolDescription, "kind" | "verb" | "subject" | "mono" | "note">;
   };
   research?: ResearchAgentInfo;
+  orchestrator?: OrchestratorAgentInfo;
   actor?: string;
 }
 
@@ -149,6 +198,7 @@ export interface RunVM {
   name: string;
   kind: RunKind;
   research: ResearchRunInfo | null;
+  orchestrator?: OrchestratorRunInfo | null;
   status: RunStatus;
   revision: number;
   startedAt: number | null;
@@ -280,6 +330,7 @@ export interface CrewOptions {
   models?: readonly ModelOption[];
   numbers?: AgentNumbers;
   researchRuns?: readonly ResearchRunView[];
+  orchestratorRuns?: readonly OrchestratorRunView[];
   providerId?: ProviderId | null;
   providers?: readonly ProviderView[] | null;
 }
@@ -300,13 +351,27 @@ export function researchRunIdOf(itemId: string): string | null {
   return itemId.startsWith(RESEARCH_ITEM_PREFIX) ? itemId.slice(RESEARCH_ITEM_PREFIX.length) : null;
 }
 
+export const ORCHESTRATOR_ITEM_PREFIX = "orchestrator:";
+
+export function orchestratorItemId(runId: string): string {
+  return `${ORCHESTRATOR_ITEM_PREFIX}${runId}`;
+}
+
+export function orchestratorRunIdOf(itemId: string): string | null {
+  return itemId.startsWith(ORCHESTRATOR_ITEM_PREFIX) ? itemId.slice(ORCHESTRATOR_ITEM_PREFIX.length) : null;
+}
+
+export function orchestratorAgentId(runId: string, id: string): string {
+  return `${orchestratorItemId(runId)}:${id}`;
+}
+
 export const TURN_ITEM_PREFIX = "turn:";
 export function turnIdOf(itemId: string): string | null {
   return itemId.startsWith(TURN_ITEM_PREFIX) ? itemId.slice(TURN_ITEM_PREFIX.length) : null;
 }
 
 export function canStopAgent(agent: Pick<AgentVM, "kind" | "taskInfo">): boolean {
-  return agent.kind !== "research" && !(agent.kind === "task" && agent.taskInfo?.stoppable === false);
+  return agent.kind !== "research" && agent.kind !== "orchestrator" && !(agent.kind === "task" && agent.taskInfo?.stoppable === false);
 }
 
 export function researchAgentId(runId: string, agentId: number): string {
@@ -874,6 +939,18 @@ function sameOptional<T extends Record<string, unknown>>(firstRec: T | null | un
   return firstKeys.every((propKey) => firstRec[propKey] === secondRec[propKey]);
 }
 
+function sameArray<T>(a: readonly T[] | undefined, b: readonly T[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((item, idx) => item === b[idx]);
+}
+
+function sameOrchestratorInfo(a: OrchestratorAgentInfo | undefined, b: OrchestratorAgentInfo | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return sameOptional(a, { ...b, filesModified: a.filesModified }) && sameArray(a.filesModified, b.filesModified);
+}
+
 function sameAgent(a: AgentVM, b: AgentVM): boolean {
   return a.id === b.id && a.attempt === b.attempt && a.name === b.name && a.label === b.label && a.phase === b.phase && a.kind === b.kind
     && a.state === b.state && a.pending === b.pending && a.skippedBy === b.skippedBy && a.startedAt === b.startedAt && a.endedAt === b.endedAt
@@ -881,7 +958,8 @@ function sameAgent(a: AgentVM, b: AgentVM): boolean {
     && a.approx === b.approx && a.tokens === b.tokens && a.toolCalls === b.toolCalls && a.attempts === b.attempts
     && a.shareOfLongest === b.shareOfLongest && a.runItemId === b.runItemId && a.workflowRunId === b.workflowRunId && a.actor === b.actor
     && sameOptional(a.display, b.display) && sameOptional(a.failure, b.failure) && sameOptional(a.task, b.task)
-    && sameOptional(a.quiet, b.quiet) && sameOptional(a.needs, b.needs) && sameOptional(a.taskInfo, b.taskInfo) && sameOptional(a.research, b.research);
+    && sameOptional(a.quiet, b.quiet) && sameOptional(a.needs, b.needs) && sameOptional(a.taskInfo, b.taskInfo)
+    && sameOptional(a.research, b.research) && sameOrchestratorInfo(a.orchestrator, b.orchestrator);
 }
 
 function attemptEvents(entry: WorkflowChild | undefined, trace: ChildTrace | undefined, outcome: Outcome | null, terminalAt: number | null, actor = "Muse"): AttemptEventVM[] {
@@ -968,6 +1046,7 @@ interface RunContext {
   models: readonly ModelOption[];
   numbers: AgentNumbers;
   actor: string;
+  providers?: readonly ProviderView[] | null;
 }
 
 function assignPhases(children: DurableChild[]): Map<string, string> {
@@ -1923,6 +2002,528 @@ function researchAttempt(worker: ResearchWorkerView, state: AgentState, startedA
   return { attempt: 1, events: attemptEventsList, startedAt, endedAt, outcome: terminalOutcome };
 }
 
+function orchestratorTitle(prompt: string, fallback: string): string {
+  const firstLineText = prompt
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLineText) return fallback;
+  return firstLineText.length > 68 ? `${firstLineText.slice(0, 65).trimEnd()}…` : firstLineText;
+}
+
+function orchestratorDispatchAgentState(status: OrchestratorDispatchStatus): AgentState {
+  switch (status) {
+    case "queued":
+      return "scheduled";
+    case "running":
+      return "working";
+    case "completed":
+      return "done";
+    case "failed":
+    case "timed_out":
+      return "failed";
+    case "cancelled":
+      return "skipped";
+  }
+}
+
+function orchestratorRunStatus(run: OrchestratorRunView, totalAgents: number): RunStatus {
+  switch (run.status) {
+    case "queued":
+      return "starting";
+    case "running":
+      return totalAgents === 0 ? "starting" : "running";
+    case "completed":
+      return "finished";
+    case "partial":
+      return "finished-with-failures";
+    case "failed":
+      return "failed";
+    case "cancelled":
+    case "interrupted":
+      return "stopped";
+  }
+}
+
+function orchestratorPhaseName(wave: OrchestratorWaveView): string {
+  return `Wave ${wave.wave} · ${capitalize(wave.kind)}`;
+}
+
+function orchestratorAttempt(
+  state: AgentState,
+  wireState: OrchestratorAgentInfo["wireState"],
+  startedAt: number | null,
+  endedAt: number | null,
+  durationMs: number | null,
+): AttemptVM {
+  const events: AttemptEventVM[] = [{ kind: "scheduled", at: null, detail: null }];
+  if (state !== "scheduled") {
+    events.push({ kind: "started", at: startedAt, detail: null });
+  }
+  const outcome: AttemptVM["outcome"] =
+    state === "done" ? "done" : state === "failed" ? "failed" : state === "skipped" ? "skipped" : null;
+  if (outcome !== null) {
+    const afterNotice = durationMs !== null ? `after ${durationText(durationMs)}` : null;
+    events.push({
+      kind: outcome === "done" ? "completed" : outcome === "failed" ? "failed" : "cancelled",
+      at: endedAt,
+      detail: wireState === "timed_out" ? "timed out" : afterNotice,
+    });
+  }
+  return { attempt: 1, events, startedAt, endedAt, outcome };
+}
+
+function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
+  const { clock } = ctx;
+  const itemKey = orchestratorItemId(run.runId);
+  const isConcluded = orchestratorEnded(run);
+  const startEpoch = isoMs(run.startedAt) ?? isoMs(run.createdAt);
+
+  let latestActivityEpoch: number | null = isoMs(run.endedAt);
+  for (const w of run.waves) {
+    for (const candidate of [isoMs(w.endedAt), isoMs(w.startedAt)]) {
+      if (candidate !== null && (latestActivityEpoch === null || candidate > latestActivityEpoch)) latestActivityEpoch = candidate;
+    }
+    for (const d of w.dispatches) {
+      for (const candidate of [isoMs(d.endedAt), isoMs(d.startedAt)]) {
+        if (candidate !== null && (latestActivityEpoch === null || candidate > latestActivityEpoch)) latestActivityEpoch = candidate;
+      }
+    }
+  }
+  const endEpoch = isConcluded ? (isoMs(run.endedAt) ?? latestActivityEpoch ?? startEpoch) : null;
+
+  const artifactById = new Map(run.blackboard.map((a) => [a.artifactId, a] as const));
+  const leadActor = providerActorName(run.blueprint.orchestrator.providerId, ctx.providers);
+  const runCache = runCacheFor(`${ctx.sessionId ?? ""}:${itemKey}`);
+  const nextCacheChildren = new Map<string, ChildCacheEntry>();
+  const agentsList: AgentVM[] = [];
+  const eventMinuteStamps: number[] = [];
+  let maxCompletedDuration: number | null = null;
+  let totalDispatchesWithUsage = 0;
+  let totalDispatchCount = 0;
+  let retriedCount = 0;
+
+  interface OrchestratorFact {
+    id: string;
+    name: string;
+    display: AgentVM["display"];
+    phase: string;
+    state: AgentState;
+    startedAt: number | null;
+    endedAt: number | null;
+    durationMs: number | null;
+    tokens: TokenUsage | null;
+    toolCalls: number | null;
+    failureText: string | null;
+    taskText: string;
+    actor: string;
+    info: OrchestratorAgentInfo;
+    sig: string;
+  }
+  const facts: OrchestratorFact[] = [];
+
+  if (run.waves.length === 0) {
+    const planState: AgentState =
+      run.status === "queued"
+        ? "scheduled"
+        : run.status === "running"
+          ? "working"
+          : run.status === "completed"
+            ? "done"
+            : run.status === "cancelled" || run.status === "interrupted"
+              ? "skipped"
+              : "failed";
+    const pStart = planState === "scheduled" ? null : startEpoch;
+    const pEnd = LIVE_STATES.has(planState) || planState === "scheduled" ? null : endEpoch;
+    const pDur = pStart !== null && pEnd !== null ? Math.max(0, pEnd - pStart) : null;
+    const leadLabel = run.blueprint.orchestrator.displayLabel;
+    const phaseTask = ORCHESTRATOR_PHASE_LABEL[run.phase] ?? "Planning first execution wave";
+    facts.push({
+      id: orchestratorAgentId(run.runId, "lead-plan"),
+      name: `${leadLabel} · Plan`,
+      display: { prefix: leadLabel, short: "Plan" },
+      phase: "Plan",
+      state: planState,
+      startedAt: pStart,
+      endedAt: pEnd,
+      durationMs: pDur,
+      tokens: null,
+      toolCalls: null,
+      failureText: planState === "failed" ? (run.failure ?? "Orchestrator lead failed before scheduling wave 1") : null,
+      taskText: phaseTask,
+      actor: leadActor,
+      info: {
+        kind: "lead",
+        callsign: "LEAD",
+        role: "Orchestrator Lead",
+        model: run.blueprint.orchestrator.modelId,
+        displayLabel: leadLabel,
+        providerId: run.blueprint.orchestrator.providerId,
+        wave: 0,
+        waveKind: "plan",
+        mode: null,
+        wireState: planState === "done" ? "completed" : planState === "failed" ? "failed" : planState === "skipped" ? "stopped" : "running",
+        activity: phaseTask,
+        preview: run.blueprint.topologySummary ?? null,
+        verdict: null,
+        confidence: null,
+        filesModified: [],
+        artifactSummary: null,
+        isolationTier: null,
+        harborStatus: run.harborSummary?.status ?? null,
+      },
+      sig: `plan|${planState}|${run.phase}|${pStart ?? ""}|${pEnd ?? ""}|${phaseTask}`,
+    });
+  } else {
+    for (const wave of run.waves) {
+      const wavePhase = orchestratorPhaseName(wave);
+      const wStart = isoMs(wave.startedAt) ?? startEpoch;
+      const wEnd = isoMs(wave.endedAt);
+
+      if (wave.dispatches.length === 0) {
+        const waveState: AgentState =
+          wEnd !== null
+            ? "done"
+            : run.status === "cancelled" || run.status === "interrupted"
+              ? "skipped"
+              : run.status === "failed"
+                ? "failed"
+                : "working";
+        const aEnd = LIVE_STATES.has(waveState) ? null : (wEnd ?? endEpoch);
+        const aDur = wStart !== null && aEnd !== null ? Math.max(0, aEnd - wStart) : null;
+        const leadLabel = run.blueprint.orchestrator.displayLabel;
+        facts.push({
+          id: orchestratorAgentId(run.runId, `wave-${wave.wave}-plan`),
+          name: `${leadLabel} · ${wave.goal || wavePhase}`,
+          display: { prefix: leadLabel, short: wave.goal || "Plan" },
+          phase: wavePhase,
+          state: waveState,
+          startedAt: wStart,
+          endedAt: aEnd,
+          durationMs: aDur,
+          tokens: null,
+          toolCalls: null,
+          failureText: waveState === "failed" ? run.failure : null,
+          taskText: wave.goal || ORCHESTRATOR_PHASE_LABEL[run.phase],
+          actor: leadActor,
+          info: {
+            kind: "lead",
+            callsign: "LEAD",
+            role: "Wave Planner",
+            model: run.blueprint.orchestrator.modelId,
+            displayLabel: leadLabel,
+            providerId: run.blueprint.orchestrator.providerId,
+            wave: wave.wave,
+            waveKind: wave.kind,
+            mode: null,
+            wireState: waveState === "done" ? "completed" : waveState === "failed" ? "failed" : waveState === "skipped" ? "stopped" : "running",
+            activity: wave.goal || ORCHESTRATOR_PHASE_LABEL[run.phase],
+            preview: wave.orchestratorThought || null,
+            verdict: null,
+            confidence: null,
+            filesModified: [],
+            artifactSummary: null,
+            isolationTier: null,
+            harborStatus: null,
+          },
+          sig: `wplan|${wave.wave}|${waveState}|${wStart ?? ""}|${aEnd ?? ""}`,
+        });
+        continue;
+      }
+
+      for (const d of wave.dispatches) {
+        totalDispatchCount += 1;
+        if (d.retried) retriedCount += 1;
+        const dState = orchestratorDispatchAgentState(d.status);
+        const isDispatchLive = LIVE_STATES.has(dState);
+        const dStart = dState === "scheduled" ? null : (isoMs(d.startedAt) ?? wStart);
+        const dEnd = isDispatchLive ? null : (isoMs(d.endedAt) ?? wEnd ?? endEpoch);
+        const dDur = typeof d.durationMs === "number" && Number.isFinite(d.durationMs)
+          ? Math.max(0, d.durationMs)
+          : dStart !== null && dEnd !== null
+            ? Math.max(0, dEnd - dStart)
+            : null;
+        const art = d.artifactId ? (artifactById.get(d.artifactId) ?? null) : null;
+        const dUsage: TokenUsage | null =
+          d.usage && d.usage.totalTokens > 0
+            ? {
+                inputTokens: d.usage.inputTokens,
+                outputTokens: d.usage.outputTokens,
+                cachedTokens: d.usage.cachedInputTokens,
+              }
+            : null;
+        if (dUsage) totalDispatchesWithUsage += 1;
+        const dispatchActor = providerActorName(d.providerId, ctx.providers);
+        const dispatchTitle = d.taskTitle.trim() || d.role.trim() || d.displayLabel;
+        const agentName = `${d.callsign} · ${dispatchTitle}`;
+        const filesMod = art?.filesModified ?? [];
+        const failureMsg =
+          dState === "failed"
+            ? (d.error ?? (d.status === "timed_out" ? "Timed out" : null))
+            : null;
+
+        facts.push({
+          id: orchestratorAgentId(run.runId, d.dispatchId),
+          name: agentName,
+          display: { prefix: d.callsign, short: dispatchTitle },
+          phase: wavePhase,
+          state: dState,
+          startedAt: dStart,
+          endedAt: dEnd,
+          durationMs: dDur,
+          tokens: dUsage,
+          toolCalls: typeof d.toolCalls === "number" ? d.toolCalls : 0,
+          failureText: failureMsg,
+          taskText: dispatchTitle,
+          actor: dispatchActor,
+          info: {
+            kind: "dispatch",
+            callsign: d.callsign,
+            role: d.role,
+            model: d.modelId,
+            displayLabel: d.displayLabel,
+            providerId: d.providerId,
+            wave: wave.wave,
+            waveKind: wave.kind,
+            mode: d.mode,
+            wireState: d.status,
+            activity: d.activity,
+            preview: d.preview,
+            verdict: art?.verdict ?? null,
+            confidence: art?.confidence ?? null,
+            filesModified: filesMod,
+            artifactSummary: art?.summary ?? null,
+            isolationTier: d.isolationTier ?? art?.isolationTier ?? null,
+            harborStatus: art?.harbor?.status ?? null,
+          },
+          sig: `${d.status}|${dStart ?? ""}|${dEnd ?? ""}|${d.toolCalls}|${dUsage?.inputTokens ?? 0}|${dUsage?.outputTokens ?? 0}|${d.activity ?? ""}|${d.preview ?? ""}|${art?.verdict ?? ""}|${filesMod.length}`,
+        });
+      }
+    }
+
+    if (run.phase === "synthesizing" || run.synthesis !== null) {
+      let synStart = startEpoch;
+      for (const f of facts) {
+        const candidate = f.endedAt ?? f.startedAt;
+        if (candidate !== null && (synStart === null || candidate > synStart)) {
+          synStart = candidate;
+        }
+      }
+      if (synStart !== null && endEpoch !== null && synStart > endEpoch) {
+        synStart = endEpoch;
+      }
+      const synState: AgentState =
+        run.synthesis !== null
+          ? "done"
+          : run.status === "running"
+            ? "working"
+            : run.status === "cancelled" || run.status === "interrupted"
+              ? "skipped"
+              : "failed";
+      const synEnd = LIVE_STATES.has(synState) ? null : endEpoch;
+      const synDur = synStart !== null && synEnd !== null ? Math.max(0, synEnd - synStart) : null;
+      const leadLabel = run.blueprint.orchestrator.displayLabel;
+      const synTask = run.synthesis !== null ? "Final synthesis published" : ORCHESTRATOR_PHASE_LABEL.synthesizing;
+      facts.push({
+        id: orchestratorAgentId(run.runId, "lead-synthesis"),
+        name: `${leadLabel} · Synthesis`,
+        display: { prefix: leadLabel, short: "Synthesis" },
+        phase: "Synthesis",
+        state: synState,
+        startedAt: synStart,
+        endedAt: synEnd,
+        durationMs: synDur,
+        tokens: null,
+        toolCalls: null,
+        failureText: synState === "failed" ? run.failure : null,
+        taskText: synTask,
+        actor: leadActor,
+        info: {
+          kind: "synthesis",
+          callsign: "LEAD",
+          role: "Synthesizer",
+          model: run.blueprint.orchestrator.modelId,
+          displayLabel: leadLabel,
+          providerId: run.blueprint.orchestrator.providerId,
+          wave: run.wave,
+          waveKind: "synthesis",
+          mode: null,
+          wireState: synState === "done" ? "completed" : synState === "failed" ? "failed" : synState === "skipped" ? "stopped" : "running",
+          activity: synTask,
+          preview: firstLines(run.synthesis, 3, 240),
+          verdict: null,
+          confidence: null,
+          filesModified: [],
+          artifactSummary: null,
+          isolationTier: null,
+          harborStatus: run.harborSummary?.status ?? null,
+        },
+        sig: `syn|${synState}|${synStart ?? ""}|${synEnd ?? ""}|${run.synthesis ? run.synthesis.length : 0}`,
+      });
+    }
+  }
+
+  for (const f of facts) {
+    if (f.state === "done" && f.durationMs !== null && (maxCompletedDuration === null || f.durationMs > maxCompletedDuration)) {
+      maxCompletedDuration = f.durationMs;
+    }
+    if (f.startedAt !== null) eventMinuteStamps.push(Math.floor(f.startedAt / 60_000));
+    if (f.endedAt !== null) eventMinuteStamps.push(Math.floor(f.endedAt / 60_000));
+  }
+  eventMinuteStamps.sort((a, b) => a - b);
+
+  for (const f of facts) {
+    const isAgentLive = LIVE_STATES.has(f.state);
+    const runningElapsed = isAgentLive && f.startedAt !== null ? Math.max(0, clock - f.startedAt) : null;
+    const measurement = f.durationMs ?? runningElapsed;
+    const cachedEntry = runCache.children.get(f.id);
+    const attemptsArray =
+      cachedEntry && cachedEntry.signature === f.sig
+        ? cachedEntry.vm.attempts
+        : [orchestratorAttempt(f.state, f.info.wireState, f.startedAt, f.endedAt, f.durationMs)];
+
+    const candidateAgent: AgentVM = {
+      id: f.id,
+      attempt: 1,
+      name: f.name,
+      label: f.name,
+      display: f.display,
+      actor: f.actor,
+      phase: f.phase,
+      kind: "orchestrator",
+      state: f.state,
+      pending: null,
+      skippedBy: f.state === "skipped" ? "run" : null,
+      startedAt: f.startedAt,
+      endedAt: f.endedAt,
+      lastEventAt: f.endedAt ?? f.startedAt,
+      silenceMs: null,
+      runningMs: runningElapsed,
+      durationMs: f.durationMs,
+      approx: false,
+      tokens: f.tokens,
+      toolCalls: f.toolCalls,
+      attempts: attemptsArray,
+      failure: f.state === "failed" ? { text: f.failureText, at: f.endedAt } : null,
+      task: { text: f.taskText, source: "objective" },
+      shareOfLongest:
+        measurement !== null && maxCompletedDuration !== null && maxCompletedDuration > 0
+          ? measurement / maxCompletedDuration
+          : null,
+      quiet: null,
+      needs: null,
+      runItemId: itemKey,
+      workflowRunId: null,
+      orchestrator: f.info,
+    };
+
+    const finalAgentVM = cachedEntry && sameAgent(cachedEntry.vm, candidateAgent) ? cachedEntry.vm : candidateAgent;
+    nextCacheChildren.set(f.id, { vm: finalAgentVM, traces: [], signature: f.sig });
+    agentsList.push(finalAgentVM);
+  }
+  runCache.children = nextCacheChildren;
+
+  const phasesList = phasesOf(agentsList);
+  const counts = runCounts({ phases: phasesList });
+  const totalElapsed = startEpoch !== null ? Math.max(0, (endEpoch ?? clock) - startEpoch) : null;
+  const runTotalTokens = Math.max(run.usage.totalTokens, run.budgetLedger?.totalTokens ?? 0);
+  const estimatedCost = run.budgetLedger?.estimatedCostUsd ?? 0;
+
+  let totalAgentTime: number | null = null;
+  for (const ag of agentsList) {
+    if (ag.durationMs !== null) totalAgentTime = (totalAgentTime ?? 0) + ag.durationMs;
+  }
+
+  const livePhase = phasesList.find((p) => p.agents.some((ag) => LIVE_STATES.has(ag.state))) ?? null;
+  const fallbackTitle = run.blueprint.topologyName || "Orchestrator run";
+  const summaryPartsList: string[] = [];
+  if (isConcluded) {
+    summaryPartsList.push(
+      `${run.waves.length} ${run.waves.length === 1 ? "wave" : "waves"} · ${run.blackboard.length} ${run.blackboard.length === 1 ? "artifact" : "artifacts"}`,
+    );
+    if (run.convergence) {
+      summaryPartsList.push(`Convergence ${Math.round(run.convergence.score * 100)}%`);
+    }
+    if (run.synthesis) {
+      summaryPartsList.push("The synthesis report is in the transcript.");
+    }
+  }
+
+  return {
+    itemId: itemKey,
+    runId: run.runId,
+    name: orchestratorTitle(run.prompt, fallbackTitle),
+    actor: leadActor,
+    kind: "orchestrator",
+    research: null,
+    orchestrator: {
+      runId: run.runId,
+      status: run.status,
+      phase: run.phase,
+      wave: run.wave,
+      maxWaves: run.maxWaves,
+      topologyName: run.blueprint.topologyName,
+      strategy: run.config.strategy,
+      leadLabel: run.blueprint.orchestrator.displayLabel,
+      leadModel: run.blueprint.orchestrator.modelId,
+      leadProviderId: run.blueprint.orchestrator.providerId,
+      executorCount: run.blueprint.executors.length,
+      artifactCount: run.blackboard.length,
+      synergyCount: run.synergiesTriggered.length,
+      convergenceScore: run.convergence?.score ?? null,
+      estimatedCostUsd: estimatedCost,
+      txnMode: run.txnMode ?? null,
+      harbor: run.harborSummary ?? null,
+      synthesisAvailable: Boolean(run.synthesis),
+    },
+    status: orchestratorRunStatus(run, agentsList.length),
+    revision: run.waves.length,
+    startedAt: startEpoch,
+    endedAt: endEpoch,
+    elapsedMs: totalElapsed,
+    elapsedApprox: false,
+    partialHistory: false,
+    phases: phasesList,
+    agents: agentsList,
+    counts,
+    attention: attentionOrder(agentsList),
+    runNeeds: [],
+    currentPhase: livePhase?.name ?? ORCHESTRATOR_PHASE_LABEL[run.phase] ?? null,
+    plannedKnown: false,
+    tokens:
+      runTotalTokens > 0
+        ? {
+            total: runTotalTokens,
+            reported: totalDispatchesWithUsage,
+            of: Math.max(totalDispatchCount, 1),
+          }
+        : null,
+    cost: estimatedCost > 0 ? { usd: estimatedCost, model: run.blueprint.orchestrator.displayLabel } : null,
+    priceModel: run.blueprint.orchestrator.modelId,
+    mixedModels: run.blueprint.executors.some((ex) => ex.modelId !== run.blueprint.orchestrator.modelId),
+    slots:
+      run.config.maxParallel > 0
+        ? { used: counts.working + counts.finishing + counts.noUpdate, max: run.config.maxParallel }
+        : null,
+    pulse: binsOf(eventMinuteStamps, clock),
+    longestFinishedMs: maxCompletedDuration,
+    agentTimeMs: totalAgentTime,
+    peakConcurrency: peakOf(agentsList, clock),
+    waitedOnYouMs: null,
+    retried: retriedCount,
+    report: isConcluded
+      ? {
+          summary: run.synthesis ? `${summaryPartsList.join(" · ")}\n${firstLines(run.synthesis, 2, 240) ?? ""}`.trim() : summaryPartsList.join(" · ") || null,
+          failure: run.failure,
+          handoffs: [],
+        }
+      : null,
+    stale: ctx.stale,
+    staleAt: ctx.stale ? ctx.staleAt : null,
+    clockAt: clock,
+  };
+}
+
 function researchRunView(run: ResearchRunView, ctx: RunContext): RunVM {
   const { clock } = ctx;
   const researchItemKey = researchItemId(run.runId);
@@ -2295,6 +2896,7 @@ export function crewView(fold: ThreadFold, session: SessionSummary | null, now: 
     models: opts.models ?? [],
     numbers: opts.numbers ?? (sessionId ? agentNumbers(sessionId) : new Map()),
     actor,
+    providers: opts.providers,
   };
 
   const runsOutput: RunVM[] = [];
@@ -2306,10 +2908,33 @@ export function crewView(fold: ThreadFold, session: SessionSummary | null, now: 
   for (const run of opts.researchRuns ?? []) {
     runsOutput.push(researchRunView(run, runContext));
   }
+  for (const run of opts.orchestratorRuns ?? []) {
+    runsOutput.push(orchestratorRunView(run, runContext));
+  }
 
   const currentTurn = monitoredTurn(fold);
   const workflowsInCurrentTurn = currentTurn ? threadIndexData.workflows.filter((item) => item.turnId === currentTurn.turnId) : [];
-  if (currentTurn && (workflowsInCurrentTurn.length === 0 || (fold.activeTurnId === currentTurn.turnId && workflowsInCurrentTurn.every((item) => item.status !== "inProgress"))) && !(opts.researchRuns?.some(researchLive))) {
+  const isCurrentTurnLive = Boolean(currentTurn && fold.activeTurnId === currentTurn.turnId && !currentTurn.terminal);
+  const latestAsyncRunTime = runsOutput.reduce<number | null>((acc, r) => {
+    if (r.kind !== "research" && r.kind !== "orchestrator") return acc;
+    const t = r.endedAt ?? r.startedAt;
+    return t !== null && (acc === null || t > acc) ? t : acc;
+  }, null);
+  const currentTurnTime = currentTurn
+    ? (currentTurn.completedAt ?? currentTurn.startedAt ?? uuidTime(currentTurn.turnId) ?? 0)
+    : null;
+  const supersededByAsyncRun =
+    !isCurrentTurnLive &&
+    latestAsyncRunTime !== null &&
+    currentTurnTime !== null &&
+    latestAsyncRunTime >= currentTurnTime;
+  if (
+    currentTurn &&
+    (workflowsInCurrentTurn.length === 0 || (fold.activeTurnId === currentTurn.turnId && workflowsInCurrentTurn.every((item) => item.status !== "inProgress"))) &&
+    !(opts.researchRuns?.some(researchLive)) &&
+    !(opts.orchestratorRuns?.some(orchestratorLive)) &&
+    !supersededByAsyncRun
+  ) {
     runsOutput.push(turnRunView(currentTurn, threadIndexData.foreground.get(currentTurn.turnId) ?? [], runContext));
   }
 
@@ -2362,9 +2987,14 @@ export function runLive(run: Pick<RunVM, "status">): boolean {
   return run.status === "starting" || run.status === "running";
 }
 
-export function crewBusy(fold: ThreadFold, researchRuns?: readonly ResearchRunView[]): boolean {
+export function crewBusy(
+  fold: ThreadFold,
+  researchRuns?: readonly ResearchRunView[],
+  orchestratorRuns?: readonly OrchestratorRunView[],
+): boolean {
   if (fold.activeTurnId && !fold.turns[fold.activeTurnId]?.terminal) return true;
   if (researchRuns?.some(researchLive)) return true;
+  if (orchestratorRuns?.some(orchestratorLive)) return true;
 
   const idx = threadIndex(fold);
   if (idx.workflows.some((w) => w.status === "inProgress")) return true;
@@ -2404,6 +3034,9 @@ export function summaryLine(run: RunVM): { progress: string; chips: SummaryChip[
     if (run.research) {
       const inFlight = counts.working + counts.finishing + counts.noUpdate;
       progressDescription = `${phaseLine(run.research)} · ${counts.done} done · ${inFlight} working`;
+    } else if (run.orchestrator) {
+      const inFlight = counts.working + counts.finishing + counts.noUpdate;
+      progressDescription = `${ORCHESTRATOR_PHASE_LABEL[run.orchestrator.phase]} · ${counts.done} done · ${inFlight} working`;
     } else if (run.plannedKnown) {
       progressDescription = `${run.currentPhase ?? "Finishing"} · ${counts.done} of ${totalCount}`;
     } else {
@@ -2470,8 +3103,8 @@ function shortDuration(ms: number | null): string {
   return `${hrs}h ${leftMins}m`;
 }
 
-function stoppedWord(run: Pick<RunVM, "research">): "Interrupted" | "Stopped" {
-  return run.research?.status === "interrupted" ? "Interrupted" : "Stopped";
+function stoppedWord(run: Pick<RunVM, "research" | "orchestrator">): "Interrupted" | "Stopped" {
+  return run.research?.status === "interrupted" || run.orchestrator?.status === "interrupted" ? "Interrupted" : "Stopped";
 }
 
 export function headline(counts: Counts, status: RunStatus, elapsedMs: number | null, interrupted = false): string {
@@ -2509,7 +3142,7 @@ function factLine(run: RunVM): string {
   const unknownList = run.agents.filter((a) => a.state === "unknown");
   const attemptsDescription = (ag: AgentVM) => `after ${plural(ag.attempt - (ag.state === "skipped" ? 1 : 0), "failed attempt")}`;
 
-  if (run.research && run.report?.failure) {
+  if ((run.research || run.orchestrator) && run.report?.failure) {
     gatheredFacts.push(run.report.failure);
   } else if (run.status === "stopped") {
     gatheredFacts.push(unknownList.length > 0 ? `${plural(unknownList.length, "agent was", "agents were")} still working` : "Nothing was still working");
@@ -2519,8 +3152,10 @@ function factLine(run: RunVM): string {
     gatheredFacts.push("No source could be cited for this report");
   } else if (run.research && run.status === "finished-with-failures") {
     gatheredFacts.push("The run ended before every round was done");
+  } else if (run.orchestrator && run.status === "finished-with-failures") {
+    gatheredFacts.push("The run ended with partial synthesis");
   } else if (skippedList.length === 0 && failedList.length === 0 && unknownList.length === 0) {
-    gatheredFacts.push(run.research ? "Every round reached its end" : "Every phase reached its end");
+    gatheredFacts.push(run.research ? "Every round reached its end" : run.orchestrator ? "Every wave reached its end" : "Every phase reached its end");
   }
 
   for (const ag of skippedList) {
@@ -2772,7 +3407,7 @@ export function completionView(run: RunVM): CompletionVM | null {
     run.tokens
       ? {
           value: formatTokens(run.tokens.total),
-          label: run.research ? "tokens, the run's own count" : `tokens, reported by ${runActorObj}${run.retried > 0 ? RETRIED_TOKENS_NOTE : ""}`,
+          label: run.research || run.orchestrator ? "tokens, the run's own count" : `tokens, reported by ${runActorObj}${run.retried > 0 ? RETRIED_TOKENS_NOTE : ""}`,
         }
       : { value: "—", label: "tokens not reported" },
   ];
@@ -2788,7 +3423,12 @@ export function completionView(run: RunVM): CompletionVM | null {
     else if (run.agents[0]?.state === "done") computedHeadline = "Turn finished";
     else computedHeadline = "Turn ended";
   } else {
-    computedHeadline = headline(run.counts, run.status, run.elapsedMs, run.research?.status === "interrupted");
+    computedHeadline = headline(
+      run.counts,
+      run.status,
+      run.elapsedMs,
+      run.research?.status === "interrupted" || run.orchestrator?.status === "interrupted",
+    );
   }
 
   let computedFactLine = "";
@@ -2875,7 +3515,14 @@ export function announcements(prev: CrewVM | null, next: CrewVM): string[] {
     }
 
     if (priorRun && runLive(priorRun) && !runLive(currentRun)) {
-      announcementsList.push(headline(currentRun.counts, currentRun.status, currentRun.elapsedMs, currentRun.research?.status === "interrupted"));
+      announcementsList.push(
+        headline(
+          currentRun.counts,
+          currentRun.status,
+          currentRun.elapsedMs,
+          currentRun.research?.status === "interrupted" || currentRun.orchestrator?.status === "interrupted",
+        ),
+      );
     }
     if (priorRun && !priorRun.stale && currentRun.stale) {
       announcementsList.push("Connection stale; showing last known state.");
@@ -2904,6 +3551,7 @@ export interface SidebarSummaryOptions {
   stale?: boolean;
   staleAt?: number | null;
   researchRuns?: readonly ResearchRunView[];
+  orchestratorRuns?: readonly OrchestratorRunView[];
 }
 
 export function sidebarCrewSummary(fold: ThreadFold | null, _live: LiveView | null, now: number, opts: SidebarSummaryOptions = {}): SidebarCrewSummary | null {
@@ -2913,6 +3561,7 @@ export function sidebarCrewSummary(fold: ThreadFold | null, _live: LiveView | nu
     staleAt: opts.staleAt,
     numbers: opts.sessionId ? agentNumbers(opts.sessionId) : undefined,
     researchRuns: opts.researchRuns,
+    orchestratorRuns: opts.orchestratorRuns,
   });
 
   const activeRuns = currentCrewView.runs.filter(runLive);
@@ -3103,6 +3752,7 @@ export function activityView(state: AppState, now: number): ActivityVM {
       skipped: state.crew.skipped,
       models: state.models,
       researchRuns: threadStateObj.researchRuns,
+      orchestratorRuns: threadStateObj.orchestratorRuns,
       providerId: sess.providerId ?? (sess.modelId?.toLowerCase().startsWith("muse") ? "muse" : state.threadProvider.providerId),
       providers: state.providers,
     });
@@ -3217,7 +3867,7 @@ export function activityView(state: AppState, now: number): ActivityVM {
 
   for (const s of Object.values(state.sessions)) {
     const th = state.threads[s.sessionId];
-    if (th?.stale && (s.live?.activeTurnId || crewBusy(th.fold, th.researchRuns))) {
+    if (th?.stale && (s.live?.activeTurnId || crewBusy(th.fold, th.researchRuns, th.orchestratorRuns))) {
       hasUntrackedActivity = true;
     }
   }

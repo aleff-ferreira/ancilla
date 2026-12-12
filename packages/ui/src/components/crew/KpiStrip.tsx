@@ -28,7 +28,7 @@ export function tokensCell(run: RunVM, live: boolean): Cell {
   if (!run.tokens) {
     return { key: "tokens", label: header, value: "—", sub: "not reported yet" };
   }
-  if (run.research) {
+  if (run.research || run.orchestrator) {
     return { key: "tokens", label: header, value: formatTokens(run.tokens.total), sub: "the run's own count" };
   }
   const isFullyReported = run.tokens.reported >= run.tokens.of;
@@ -137,7 +137,7 @@ function buildTurnKpiCells(run: RunVM, live: boolean): Cell[] {
 
 function assembleSlotsCell(run: RunVM): Cell | null {
   if (!run.slots) return null;
-  const slotContext = run.research ? "run config" : "launch policy";
+  const slotContext = run.research || run.orchestrator ? "run config" : "launch policy";
   return {
     key: "slots",
     label: "Slots",

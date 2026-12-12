@@ -50,12 +50,15 @@ export const CrewAnchorRow = memo(function CrewAnchorRow(props: { item: MspItem;
   const matchingRun = useMemo(() => {
     if (!sessionId) return null;
     const stateTree = controller.store.get();
-    const threadFold = stateTree.threads[sessionId]?.fold;
+    const threadState = stateTree.threads[sessionId];
+    const threadFold = threadState?.fold;
     const sessionRecord = stateTree.sessions[sessionId] ?? null;
     if (!threadFold) return null;
 
     const inspected = crewView(threadFold, sessionRecord, Date.now(), {
       models: stateTree.models,
+      researchRuns: threadState?.researchRuns,
+      orchestratorRuns: threadState?.orchestratorRuns,
       providerId: sessionRecord?.providerId ?? (sessionRecord?.modelId?.toLowerCase().startsWith("muse") ? "muse" : stateTree.threadProvider.providerId),
       providers: stateTree.providers,
     });

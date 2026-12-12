@@ -4,6 +4,7 @@ import type {
   ModelCatalogInfo,
   ModelOption,
   ModelsStatus,
+  OrchestratorRunView,
   PlanAccountUsage,
   ProviderAccountView,
   ProviderId,
@@ -921,11 +922,11 @@ export function restartAction(workRunning: boolean, restarting: boolean): { disa
  */
 export function anyWorkRunning(state: {
   sessions: Readonly<Record<string, { live?: { activeTurnId: string | null } | null }>>;
-  threads: Readonly<Record<string, { fold: ThreadFold; researchRuns?: readonly ResearchRunView[] }>>;
+  threads: Readonly<Record<string, { fold: ThreadFold; researchRuns?: readonly ResearchRunView[]; orchestratorRuns?: readonly OrchestratorRunView[] }>>;
 }): boolean {
   return (
     Object.values(state.sessions).some((session) => Boolean(session.live?.activeTurnId)) ||
-    Object.values(state.threads).some((thread) => thread.fold.activeTurnId !== null || crewBusy(thread.fold, thread.researchRuns))
+    Object.values(state.threads).some((thread) => thread.fold.activeTurnId !== null || crewBusy(thread.fold, thread.researchRuns, thread.orchestratorRuns))
   );
 }
 

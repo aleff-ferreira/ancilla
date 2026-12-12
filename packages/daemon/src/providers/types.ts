@@ -79,6 +79,8 @@ export interface ProviderModelSeed {
   supportsTools?: boolean;
   isConversational?: boolean;
   modelFamily?: string;
+  hasVision?: boolean;
+  parallelSlots?: number;
 }
 
 export interface ModelOption {
@@ -98,6 +100,8 @@ export interface ModelOption {
   supportsTools?: boolean;
   isConversational?: boolean;
   modelFamily?: string;
+  hasVision?: boolean;
+  parallelSlots?: number;
   [key: string]: unknown;
 }
 

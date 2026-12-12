@@ -405,6 +405,7 @@ export function buildOrchestratorWavePrompt(params: {
         ]
       : []),
     `- For \`tools=NO\` executors, always use \`mode: "pure-inference"\` and embed all necessary facts/data directly in \`instructions\` or \`dependsOnArtifacts\`.`,
+    `- For \`vision=YES | tools=YES\` executors on any task involving workspace images, scans, screenshots, or visual inspection, ALWAYS assign \`mode: "read-only"\` (or \`"workspace-write"\` if editing), NEVER \`"pure-inference"\`, so they can invoke \`read_image\` directly.`,
     `- Do NOT invoke any tools yourself during this planning turn; output ONLY the JSON object.`,
   );
 
@@ -459,6 +460,11 @@ export function buildExecutorTaskPrompt(params: {
     `# DELEGATED MISSION — ${executor.callsign} (${executor.role})`,
     `You are operating inside an orchestrated multi-model team (${topologyName}) led by ${orchestratorLabel}.`,
     `Execution Mode: \`${mode}\`${perspective ? ` | Epistemic Lens: **${perspective}**` : ""}${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
+    ...(executor.profile.hasVision && executor.profile.supportsTools && mode !== "pure-inference"
+      ? [
+          `Visual Tool Guidance: You have multimodal vision + workspace tools (\`list_folder\`, \`read_image\`). Always inspect the relevant workspace images directly via \`list_folder\` and \`read_image\` (using bounded batches) before issuing any visual verdict.`,
+        ]
+      : []),
     ``,
     `## OVERALL USER OBJECTIVE`,
     truncateBlock(objective, 2000),

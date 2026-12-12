@@ -150,6 +150,17 @@ function resolveFailureNarrative(agent: AgentVM): AttentionNarrative {
       actions: [],
     };
   }
+  if (agent.orchestrator) {
+    const label = agent.orchestrator.wireState === "timed_out" ? "Timed out" : "Failed";
+    const spanInfo = agent.durationMs !== null ? ` after ${durationText(agent.durationMs)}` : "";
+    return {
+      l1: <><b>{label}</b>{spanInfo}</>,
+      tone: "fail",
+      l2: expl,
+      mono: Boolean(agent.failure?.text),
+      actions: [],
+    };
+  }
 
   const attemptSummary = `after ${plural(agent.attempt, "attempt")}`;
   const durSummary = agent.durationMs !== null ? ` · ${durationText(agent.durationMs)}` : "";

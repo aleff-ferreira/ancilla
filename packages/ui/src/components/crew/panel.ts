@@ -1,7 +1,8 @@
 import { actorLeadName, actorObjectName } from "../../model/actor.js";
 import { formatClock, formatTokens } from "../../model/format.js";
+import { ORCHESTRATOR_PHASE_LABEL } from "../../model/orchestrator.js";
 import { phaseLine } from "../../model/research.js";
-import { initiatorText, plural } from "./cardCopy.js";
+import { initiatorText, orchestratorCounters, plural } from "./cardCopy.js";
 import type { CrewFilter } from "../../model/store.js";
 import { durationText, pendingKey, phasesOf, researchCounters, runLive, usageTotal, type AgentState, type AgentVM, type PendingAction, type PhaseVM, type RunNeedVM, type RunVM } from "../../model/crew.js";
 
@@ -22,11 +23,12 @@ export function isEnded(agent: Pick<AgentVM, "state">): boolean {
   return TERMINAL_AGENT_STATES.has(agent.state);
 }
 
-export function isTall(agent: Pick<AgentVM, "state" | "pending" | "research">): boolean {
+export function isTall(agent: Pick<AgentVM, "state" | "pending" | "research" | "orchestrator">): boolean {
   const hasQueuedAction = agent.pending !== null;
   const isMultiLine = TWO_LINE_ROW_STATES.has(agent.state);
   const isLiveResearch = agent.research !== undefined && agent.state !== "scheduled";
-  return hasQueuedAction || isMultiLine || isLiveResearch;
+  const isLiveOrchestrator = agent.orchestrator !== undefined && agent.state !== "scheduled";
+  return hasQueuedAction || isMultiLine || isLiveResearch || isLiveOrchestrator;
 }
 
 export function withPending(run: RunVM, sessionId: string, pending: Readonly<Record<string, PendingAction>>): RunVM {
@@ -386,6 +388,25 @@ function formatResearchWorkerSubline(agent: AgentVM): Subline | null {
   return null;
 }
 
+function formatOrchestratorSubline(agent: AgentVM): Subline | null {
+  if (!agent.orchestrator) return null;
+  const info = agent.orchestrator;
+  const metrics = orchestratorCounters(info, agent.toolCalls);
+  const st = agent.state;
+  if (st === "working") {
+    const restParts = info.activity ? [info.displayLabel, info.activity] : [metrics];
+    return { word: "Working", tone: "work", rest: restParts };
+  }
+  if (st === "failed") {
+    const failLabel = info.wireState === "timed_out" ? "Timed out" : "Failed";
+    const causeDesc = agent.failure?.text ?? "the run does not say why";
+    return { word: failLabel, tone: "fail", rest: [info.displayLabel, causeDesc] };
+  }
+  if (st === "done") return { word: "Done", tone: "mute", rest: [metrics] };
+  if (st === "skipped") return { word: skippedWord(agent), tone: "mute", rest: [info.displayLabel] };
+  return null;
+}
+
 export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFinishedMs" | "actor"> | null): Subline | null {
   const clockReference = run?.clockAt ?? agent.lastEventAt ?? 0;
   const actor = agent.actor ?? run?.actor ?? "Muse";
@@ -399,6 +420,9 @@ export function subline(agent: AgentVM, run: Pick<RunVM, "clockAt" | "longestFin
 
   if (agent.research) {
     return formatResearchWorkerSubline(agent);
+  }
+  if (agent.orchestrator) {
+    return formatOrchestratorSubline(agent);
   }
 
   const st = agent.state;
@@ -552,6 +576,13 @@ export function summaryParts(run: RunVM): SummaryPart[] {
     } else if (run.research) {
       const activeResearchWorkers = counts.working + counts.finishing + counts.noUpdate;
       segments.push({ text: phaseLine(run.research), strong: true }, { text: `${counts.done} done` }, { text: `${activeResearchWorkers} working` });
+    } else if (run.orchestrator) {
+      const activeOrchWorkers = counts.working + counts.finishing + counts.noUpdate;
+      segments.push(
+        { text: ORCHESTRATOR_PHASE_LABEL[run.orchestrator.phase], strong: true },
+        { text: `${counts.done} done` },
+        { text: `${activeOrchWorkers} working` },
+      );
     } else if (run.plannedKnown) {
       segments.push({ text: `${counts.done} of ${counts.total} done`, strong: true });
       if (run.currentPhase) segments.push({ text: run.currentPhase });
@@ -563,7 +594,7 @@ export function summaryParts(run: RunVM): SummaryPart[] {
     if (run.kind === "turn" && run.agents[0]?.state === "unknown") {
       segments.push({ text: "Turn ended", strong: true }, { text: "outcome not reported" });
     } else {
-      const unitLabels = run.research ? ["round", "rounds"] : ["phase", "phases"];
+      const unitLabels = run.research ? ["round", "rounds"] : run.orchestrator ? ["wave", "waves"] : ["phase", "phases"];
       const totalPhases = run.phases.length;
       const phaseSuffix = totalPhases === 1 ? unitLabels[0] : unitLabels[1];
       const entityLabel = run.kind === "turn" ? "activities finished" : "agents finished";

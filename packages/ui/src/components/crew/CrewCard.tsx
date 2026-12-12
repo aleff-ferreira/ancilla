@@ -726,7 +726,7 @@ export function CrewCard(props: CrewCardProps): ReactElement {
     skip: (id) => setActiveConfirmation({ id, action: "skip" }),
     stop: (id) => {
       const targetAgent = lookupAgentsMap.get(id);
-      if (targetAgent?.kind === "research") {
+      if (targetAgent?.kind === "research" || targetAgent?.kind === "orchestrator") {
         return;
       }
       if (targetAgent && (targetAgent.kind === "task" || targetAgent.kind === "subagent")) {
@@ -1185,7 +1185,7 @@ export function CrewDockCard(props: CrewDockCardProps): ReactElement | null {
         focusRequestPanel(targetAgent.needs?.requestId ?? null);
         return;
       }
-      if (targetAgent.kind === "research") {
+      if (targetAgent.kind === "research" || targetAgent.kind === "orchestrator") {
         return;
       }
       const mappedAction = action === "stop" && targetAgent.kind === "workflow" ? "skip" : action;

@@ -19,6 +19,7 @@ import {
 } from "../../model/status.js";
 import { CODE_THEMES, DEFAULT_SIDEBAR_WIDTH, type CodeTheme } from "../../model/store.js";
 import { providerBadgeName } from "../../model/models.js";
+import { orchestratorLive } from "../../model/orchestrator.js";
 import { researchLive } from "../../model/research.js";
 import type { UpdateState } from "../../model/updates.js";
 import type { ProjectFolder, ProjectView, ProviderId, SessionSummary } from "../../types.js";
@@ -495,7 +496,10 @@ function ThreadActionMenu({
   onTriggerRename: () => void;
 }) {
   const ctrl = useController();
-  const hasLiveResearch = useApp((s) => Boolean(s.threads[session.sessionId]?.researchRuns.some(researchLive)));
+  const hasLiveResearch = useApp((s) => {
+    const t = s.threads[session.sessionId];
+    return Boolean(t?.researchRuns.some(researchLive) || t?.orchestratorRuns?.some(orchestratorLive));
+  });
   const isTurnBusy = isLive(status) || hasLiveResearch;
   const supportsFork = session.capabilities?.supportsFork !== false;
 

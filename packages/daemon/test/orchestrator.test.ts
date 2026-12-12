@@ -3433,4 +3433,114 @@ describe("CALM-V Phase 1 orchestrator correctness & verdict parsing", () => {
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(updates.length, countAfterFinish, "clearStreamThrottle must cancel pending throttle timers on finish");
   });
+
+  it("upgrades vision+tools executors from pure-inference to read-only on image tasks and guides read_image usage", async () => {
+    const lead = makeCatalogEntry({
+      providerId: "codex",
+      providerDisplayName: "Codex",
+      modelId: "gpt-5.4",
+      supportsTools: true,
+      contextLimit: 400_000,
+    });
+    const medgemma = makeCatalogEntry({
+      providerId: "api",
+      providerDisplayName: "calderon-workstation",
+      modelId: "medgemma",
+      supportsTools: true,
+      hasVision: true,
+      contextLimit: 131_072,
+    });
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-5.4" },
+        executors: [{ agentKey: "exec_1", providerId: "api", accountId: null, modelId: "medgemma", executionMode: "read-only" }],
+        strategy: "adaptive",
+        executionRegime: "coordinated-team",
+        verificationPolicy: "off",
+        workspaceAccess: "read-only",
+        maxWaves: 2,
+        maxParallel: 2,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog: [lead, medgemma],
+      hardware: HARDWARE_2X4090,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+
+    const seenExecRequests: ExecutorRunRequest[] = [];
+    let leadTurn = 0;
+    const nowMs = 1_700_000_000_000;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-vision-upgrade-1",
+        sessionId: "s-vis",
+        prompt: "Inspect the CT scan JPEG slices in the project folder.",
+        blueprint,
+        hasWorkspace: true,
+        config,
+        workspaceSnapshot: null,
+        threadContext: null,
+        createdAt: new Date(nowMs).toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "## Final Report\nVerified.", usage: null };
+          }
+          leadTurn += 1;
+          if (leadTurn === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Ask MedGemma to analyze slices",
+                action: "dispatch",
+                waveGoal: "Visual slice review",
+                dispatches: [
+                  {
+                    agentKey: blueprint.executors[0]!.agentKey,
+                    taskTitle: "Inspect chest CT slices",
+                    instructions: "Check all JPEG slices in series01/",
+                    mode: "pure-inference",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "Visual findings",
+                  },
+                ],
+                convergenceAssessment: "Waiting",
+              }),
+              usage: null,
+            };
+          }
+          return {
+            text: JSON.stringify({
+              thought: "Synthesize findings",
+              action: "synthesize",
+              waveGoal: "Done",
+              dispatches: [],
+              convergenceAssessment: "Complete",
+            }),
+            usage: null,
+          };
+        },
+        runExecutor: async (req) => {
+          seenExecRequests.push(req);
+          return { status: "completed", text: "No acute findings across 8 slices.", toolCalls: 2, usage: null, error: null };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(seenExecRequests.length, 1);
+    assert.equal(seenExecRequests[0]!.mode, "read-only", "vision+tools executor must not stay stripped in pure-inference on image task");
+    assert.match(seenExecRequests[0]!.prompt, /read_image/);
+  });
 });

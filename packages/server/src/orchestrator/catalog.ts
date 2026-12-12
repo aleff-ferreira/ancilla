@@ -341,7 +341,12 @@ export async function buildOrchestratorCatalog(
         defaultReasoningEffort: rawDefaultEffort ?? localMeta?.defaultReasoningEffort ?? null,
         modelFamily: typeof raw["modelFamily"] === "string" ? raw["modelFamily"] : localMeta?.modelFamily,
         capabilities,
-        hasVision: localMeta?.hasVision,
+        hasVision:
+          typeof raw["hasVision"] === "boolean"
+            ? raw["hasVision"]
+            : typeof raw["has_vision"] === "boolean"
+              ? raw["has_vision"]
+              : localMeta?.hasVision,
         isMoe: localMeta?.isMoe,
         sizeBytes: localMeta?.sizeBytes ?? null,
         estimatedVramMiB,

@@ -139,6 +139,7 @@ interface ThreadCrewStateSubset {
   approvalsList: ThreadFold["approvals"];
   userInputsList: ThreadFold["userInputs"];
   researchRunsCollection: ThreadState["researchRuns"];
+  orchestratorRunsCollection: ThreadState["orchestratorRuns"];
   isActivelyBusy: boolean;
   isStaleFeed: boolean;
   computedTurnKey: string;
@@ -164,6 +165,7 @@ function areSubsetPartsIdentical(
     first.approvalsList === second.approvalsList &&
     first.userInputsList === second.userInputsList &&
     first.researchRunsCollection === second.researchRunsCollection &&
+    first.orchestratorRunsCollection === second.orchestratorRunsCollection &&
     first.isActivelyBusy === second.isActivelyBusy &&
     first.computedTurnKey === second.computedTurnKey &&
     first.isStaleFeed === second.isStaleFeed
@@ -185,7 +187,7 @@ export function useSidebarCrew(
     }
 
     const threadFold = threadRecord.fold;
-    const isThreadBusy = crewBusy(threadFold, threadRecord.researchRuns);
+    const isThreadBusy = crewBusy(threadFold, threadRecord.researchRuns, threadRecord.orchestratorRuns);
     const isFeedStale = isThreadBusy && !verifyFoldLiveness(stateSnapshot, threadRecord);
 
     return {
@@ -195,6 +197,7 @@ export function useSidebarCrew(
       approvalsList: threadFold.approvals,
       userInputsList: threadFold.userInputs,
       researchRunsCollection: threadRecord.researchRuns,
+      orchestratorRunsCollection: threadRecord.orchestratorRuns,
       isActivelyBusy: isThreadBusy,
       computedTurnKey: crewTurnKey(threadFold),
       isStaleFeed: isFeedStale,
@@ -214,6 +217,7 @@ export function useSidebarCrew(
         sessionId: currentSessionId,
         stale: crewStateParts.isStaleFeed,
         researchRuns: crewStateParts.researchRunsCollection,
+        orchestratorRuns: crewStateParts.orchestratorRunsCollection,
       },
     );
 

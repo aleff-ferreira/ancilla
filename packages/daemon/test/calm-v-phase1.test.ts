@@ -443,6 +443,292 @@ describe("CALM-V Phase 1 daemon & driver security hardening", () => {
     }
   });
 
+  it("ClaudeCliStreamHost auto-allows workspace read-only tools under denyUnmatched, rejects pure-inference/escapes, retries rejected CLI flags, and adapts WSL/cmd.exe spawns", async () => {
+    const baseDir = makeTempDir("ancilla-claude-hardening-");
+    const realWs = join(baseDir, "ws");
+    const extDocs = join(baseDir, "ext-docs");
+    const extForbidden = join(baseDir, "ext-forbidden");
+    const dataDir = join(realWs, ".data");
+    mkdirSync(join(realWs, "src"), { recursive: true });
+    mkdirSync(extDocs, { recursive: true });
+    mkdirSync(extForbidden, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(realWs, "src", "app.ts"), "export const x = 1;\n", "utf8");
+    writeFileSync(join(realWs, ".env"), "SECRET=1\n", "utf8");
+    writeFileSync(join(dataDir, "auth.token"), "tok\n", "utf8");
+    writeFileSync(join(extDocs, "scan.png"), "png", "utf8");
+    writeFileSync(join(extForbidden, "secret.txt"), "nope", "utf8");
+    symlinkSync(extDocs, join(realWs, "docs-link"), process.platform === "win32" ? "junction" : "dir");
+    symlinkSync(extForbidden, join(realWs, "bad-link"), process.platform === "win32" ? "junction" : "dir");
+
+    // 1. read-only + denyUnmatched auto-allows safe Read/Glob/Grep while denying Write/Bash/.env/maskDataDir/outside paths
+    {
+      const observedDecisions: Array<{ tool: string; behavior: string }> = [];
+      let spawnedCount = 0;
+      const roSpawn: SpawnStdioFn = () => {
+        spawnedCount += 1;
+        const h = createFakeStdioHarness();
+        const pending = new Map<string, (resp: Record<string, unknown>) => void>();
+        h.onClientLine((line) => {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (msg["type"] === "control_response") {
+            const inner = (msg["response"] as Record<string, unknown>) ?? {};
+            const reqId = String(inner["request_id"] ?? "");
+            pending.get(reqId)?.((inner["response"] as Record<string, unknown>) ?? {});
+            pending.delete(reqId);
+            return;
+          }
+          if (msg["type"] !== "user") return;
+          void (async () => {
+            const ask = (id: string, toolName: string, input: Record<string, unknown>) =>
+              new Promise<Record<string, unknown>>((resolve) => {
+                pending.set(id, resolve);
+                h.sendLine({
+                  type: "control_request",
+                  request_id: id,
+                  session_id: "c_ro",
+                  request: { subtype: "can_use_tool", tool_name: toolName, input },
+                });
+              });
+            const checks: Array<[string, string, Record<string, unknown>]> = [
+              ["r_ok", "Read", { file_path: join(realWs, "src", "app.ts") }],
+              ["r_glob", "Glob", { pattern: "**/*.png" }],
+              ["r_link_ok", "Read", { file_path: join(realWs, "docs-link", "scan.png") }],
+              ["r_env", "Read", { file_path: join(realWs, ".env") }],
+              ["r_mask", "Read", { file_path: join(dataDir, "auth.token") }],
+              ["r_badlink", "Read", { file_path: join(realWs, "bad-link", "secret.txt") }],
+              ["r_outside", "Grep", { pattern: "root", path: "/etc/passwd" }],
+              ["r_write", "Write", { file_path: join(realWs, "src", "app.ts"), content: "x" }],
+              ["r_bash", "Bash", { command: "rm -rf ." }],
+              ["r_web", "WebFetch", { url: "https://example.com" }],
+            ];
+            for (const [id, tool, input] of checks) {
+              const dec = await ask(id, tool, input);
+              observedDecisions.push({ tool: `${id}:${tool}`, behavior: String(dec["behavior"] ?? "") });
+            }
+            h.sendLine({
+              type: "assistant",
+              session_id: "c_ro",
+              message: { role: "assistant", content: [{ type: "text", text: "Verified." }] },
+            });
+            h.sendLine({ type: "result", subtype: "success", is_error: false, session_id: "c_ro" });
+          })();
+        });
+        return h.proc;
+      };
+
+      const host = new ClaudeCliStreamHost(
+        { command: "claude", args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json"], cwd: realWs },
+        { spawnFn: roSpawn },
+      );
+      await host.start("0.45.1");
+      try {
+        const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+        const notifications: MspNotification[] = [];
+        manager.onNotification((n) => notifications.push(n));
+        const roSess = await manager.startSession({
+          workspaceRoot: realWs,
+          approvalMode: "denyUnmatched",
+          sessionPolicy: { mode: "read-only", maskDataDir: dataDir, allowedReadOnlyLinkRoots: [extDocs] },
+        });
+        await manager.sendTurn(roSess.sessionId, "verify workspace");
+        await waitForNotification(
+          notifications,
+          (n) => n.method === "turn/completed" && (n.params as Record<string, unknown>)?.["sessionId"] === roSess.sessionId,
+        );
+        assert.equal(spawnedCount, 1);
+        assert.equal(
+          notifications.some((n) => n.method === "approval/requested"),
+          false,
+          "read-only checks must not prompt user under denyUnmatched",
+        );
+        assert.deepEqual(observedDecisions, [
+          { tool: "r_ok:Read", behavior: "allow" },
+          { tool: "r_glob:Glob", behavior: "allow" },
+          { tool: "r_link_ok:Read", behavior: "allow" },
+          { tool: "r_env:Read", behavior: "deny" },
+          { tool: "r_mask:Read", behavior: "deny" },
+          { tool: "r_badlink:Read", behavior: "deny" },
+          { tool: "r_outside:Grep", behavior: "deny" },
+          { tool: "r_write:Write", behavior: "deny" },
+          { tool: "r_bash:Bash", behavior: "deny" },
+          { tool: "r_web:WebFetch", behavior: "deny" },
+        ]);
+
+        // 2. pure-inference denies even safe Read
+        const pureDecisions: string[] = [];
+        const pureHost = new ClaudeCliStreamHost(
+          { command: "claude", args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json"], cwd: realWs },
+          {
+            spawnFn: () => {
+              const h = createFakeStdioHarness();
+              h.onClientLine((line) => {
+                const msg = JSON.parse(line) as Record<string, unknown>;
+                if (msg["type"] === "control_response") {
+                  const inner = (msg["response"] as Record<string, unknown>) ?? {};
+                  const resp = (inner["response"] as Record<string, unknown>) ?? {};
+                  pureDecisions.push(String(resp["behavior"] ?? ""));
+                  h.sendLine({ type: "assistant", session_id: "c_pure", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } });
+                  h.sendLine({ type: "result", subtype: "success", is_error: false, session_id: "c_pure" });
+                  return;
+                }
+                if (msg["type"] === "user") {
+                  h.sendLine({
+                    type: "control_request",
+                    request_id: "p1",
+                    session_id: "c_pure",
+                    request: { subtype: "can_use_tool", tool_name: "Read", input: { file_path: join(realWs, "src", "app.ts") } },
+                  });
+                }
+              });
+              return h.proc;
+            },
+          },
+        );
+        await pureHost.start("0.45.1");
+        try {
+          const pureMgr = new SessionManager(pureHost.connection, { providerId: pureHost.providerId, capabilities: pureHost.capabilities });
+          const pureNotes: MspNotification[] = [];
+          pureMgr.onNotification((n) => pureNotes.push(n));
+          const ps = await pureMgr.startSession({ workspaceRoot: realWs, approvalMode: "denyUnmatched", sessionPolicy: { mode: "pure-inference" } });
+          await pureMgr.sendTurn(ps.sessionId, "pure");
+          await waitForNotification(pureNotes, (n) => n.method === "turn/completed");
+          assert.deepEqual(pureDecisions, ["deny"]);
+        } finally {
+          await pureHost.close();
+        }
+      } finally {
+        await host.close();
+      }
+    }
+
+    // 3. Startup CLI flag fallback retry on unknown option '--restricted'
+    {
+      const attemptArgs: string[][] = [];
+      const fallbackSpawn: SpawnStdioFn = (target) => {
+        attemptArgs.push([...target.args]);
+        const h = createFakeStdioHarness();
+        const attemptNum = attemptArgs.length;
+        h.onClientLine((line) => {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (msg["type"] !== "user") return;
+          if (attemptNum === 1) {
+            queueMicrotask(() => {
+              h.sendStderr("error: unknown option '--restricted'\n");
+              h.exit(1);
+            });
+          } else {
+            h.sendLine({ type: "assistant", session_id: "c_retry", message: { role: "assistant", content: [{ type: "text", text: "Recovered." }] } });
+            h.sendLine({ type: "result", subtype: "success", is_error: false, session_id: "c_retry" });
+          }
+        });
+        return h.proc;
+      };
+      const host = new ClaudeCliStreamHost(
+        { command: "claude", args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json"], cwd: realWs },
+        { spawnFn: fallbackSpawn },
+      );
+      await host.start("0.45.1");
+      try {
+        const manager = new SessionManager(host.connection, { providerId: host.providerId, capabilities: host.capabilities });
+        const notes: MspNotification[] = [];
+        manager.onNotification((n) => notes.push(n));
+        const sess = await manager.startSession({
+          workspaceRoot: realWs,
+          approvalMode: "denyUnmatched",
+          sessionPolicy: { mode: "read-only" },
+        });
+        await manager.sendTurn(sess.sessionId, "audit");
+        const completed = await waitForNotification(notes, (n) => n.method === "turn/completed");
+        assert.equal((completed.params as Record<string, unknown>)["terminal"] ?? (completed.params as Record<string, unknown>)["status"], "completed");
+        assert.equal(attemptArgs.length, 2);
+        assert.equal(attemptArgs[0]!.includes("--restricted"), true);
+        assert.equal(attemptArgs[1]!.includes("--restricted"), false);
+      } finally {
+        await host.close();
+      }
+    }
+
+    // 4. Windows WSL and cmd.exe target handling
+    {
+      const wslSpawns: Array<{ cwd: string; args: string[] }> = [];
+      const baseFake = createFakeClaudeSpawn();
+      const wslHost = new ClaudeCliStreamHost(
+        {
+          command: "C:\\Windows\\System32\\wsl.exe",
+          args: ["-d", "Ubuntu", "--", "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json"],
+          cwd: "C:\\Users\\calderon",
+        },
+        {
+          platform: "win32",
+          spawnFn: (target) => {
+            wslSpawns.push({ cwd: target.cwd, args: [...target.args] });
+            return baseFake(target);
+          },
+        },
+      );
+      await wslHost.start("0.45.1");
+      try {
+        const manager = new SessionManager(wslHost.connection, { providerId: wslHost.providerId, capabilities: wslHost.capabilities });
+        const notes: MspNotification[] = [];
+        manager.onNotification((n) => notes.push(n));
+        const wsSess = await manager.startSession({
+          workspaceRoot: "/mnt/c/Users/calderon/Rosalva",
+          approvalMode: "denyUnmatched",
+          sessionPolicy: { mode: "read-only" },
+        });
+        await manager.setReasoningEffort(wsSess.sessionId, "none");
+        await manager.sendTurn(wsSess.sessionId, "inspect");
+        await waitForNotification(notes, (n) => n.method === "turn/completed");
+        assert.equal(wslSpawns[0]!.cwd, "C:\\Users\\calderon", "WSL spawn must use Windows cwd, not POSIX /mnt/... path");
+        const ddIdx = wslSpawns[0]!.args.indexOf("--");
+        const cdIdx = wslSpawns[0]!.args.indexOf("--cd");
+        assert.ok(cdIdx >= 0 && cdIdx < ddIdx, "WSL must receive --cd before --");
+        assert.equal(wslSpawns[0]!.args[cdIdx + 1], "/mnt/c/Users/calderon/Rosalva");
+        const settingsIdx = wslSpawns[0]!.args.indexOf("--settings");
+        assert.ok(settingsIdx >= 0 && wslSpawns[0]!.args[settingsIdx + 1]!.startsWith("{"), "WSL must use inline JSON --settings, not Windows temp path");
+      } finally {
+        await wslHost.close();
+      }
+
+      const cmdSpawns: string[][] = [];
+      const cmdHost = new ClaudeCliStreamHost(
+        {
+          command: "C:\\Windows\\System32\\cmd.exe",
+          args: ["/d", "/s", "/c", "claude.cmd", "-p", "--input-format", "stream-json", "--output-format", "stream-json"],
+          cwd: "C:\\ws",
+        },
+        {
+          platform: "win32",
+          spawnFn: (target) => {
+            cmdSpawns.push([...target.args]);
+            return baseFake(target);
+          },
+        },
+      );
+      await cmdHost.start("0.45.1");
+      try {
+        const manager = new SessionManager(cmdHost.connection, { providerId: cmdHost.providerId, capabilities: cmdHost.capabilities });
+        const notes: MspNotification[] = [];
+        manager.onNotification((n) => notes.push(n));
+        const pureCmd = await manager.startSession({
+          workspaceRoot: "C:\\ws",
+          approvalMode: "denyUnmatched",
+          sessionPolicy: { mode: "pure-inference" },
+        });
+        await manager.sendTurn(pureCmd.sessionId, "pure");
+        await waitForNotification(notes, (n) => n.method === "turn/completed");
+        assert.equal(cmdSpawns[0]!.includes("--tools"), false, "cmd.exe target must avoid --tools ''");
+        const disIdx = cmdSpawns[0]!.indexOf("--disallowedTools");
+        assert.ok(disIdx >= 0);
+        const disallowedArgs = cmdSpawns[0]!.slice(disIdx + 1);
+        assert.ok(disallowedArgs.includes("Bash") && !disallowedArgs.some((a) => a.includes(",")), "cmd.exe target must pass variadic --disallowedTools without commas");
+      } finally {
+        await cmdHost.close();
+      }
+    }
+  });
+
   it("AcpAgentHost enforces dynamic modes, protected paths, read-only/pure-inference gates, symlink read roots, terminal cleanup, and fork history seeding", async () => {
     const baseDir = makeTempDir("ancilla-acp-calm-v-");
     const extDir = join(baseDir, "external-docs");

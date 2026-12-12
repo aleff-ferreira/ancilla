@@ -19,7 +19,7 @@ import {
 } from "./orchestrator.js";
 import { digestLine, nextDigestAt, routeDesktop } from "./desktop.js";
 import { basename, describeTool, formatTokens, modelDisplayName } from "./format.js";
-import { canStopAgent, pendingKey, researchRunIdOf, turnIdOf, runLive, crewBusy, crewView, type AgentVM } from "./crew.js";
+import { canStopAgent, orchestratorRunIdOf, pendingKey, researchRunIdOf, turnIdOf, runLive, crewBusy, crewView, type AgentVM } from "./crew.js";
 import { fileKey, fileTarget, type LineRange } from "./files.js";
 import { goalPrompt } from "./goal.js";
 import { EMPTY_RESEARCH_CONFIG, mintCommandId, reconcileResearchRuns, researchLive, settleStopping, type ResearchStopAction, type ResearchTyped, researchThreadTitle } from "./research.js";
@@ -799,7 +799,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
 
   async relaunchLinuxDesktop(): Promise<void> {
     if (!this.platform.linuxDesktop || this.state.busy["linux-desktop:relaunch"]) return;
-    if (this.state.linuxSetup?.installation.status === "installing" || Object.values(this.state.threads).some((thread) => crewBusy(thread.fold, thread.researchRuns)) || Object.values(this.state.sessions).some((session) => Boolean(session.live?.activeTurnId))) {
+    if (this.state.linuxSetup?.installation.status === "installing" || Object.values(this.state.threads).some((thread) => crewBusy(thread.fold, thread.researchRuns, thread.orchestratorRuns)) || Object.values(this.state.sessions).some((session) => Boolean(session.live?.activeTurnId))) {
       this.update((s) => ({ ...s, linuxDesktopError: "Let installation, running threads and background tasks finish before relaunching Ancilla." }));
       return;
     }
@@ -1622,7 +1622,7 @@ if (rev === this.yoloSettingsRev) {
       return true;
     }
 
-    return crewBusy(currentFold);
+    return crewBusy(currentFold, thread?.researchRuns, thread?.orchestratorRuns);
   }
 
   private async reloadThread(sessionId: string, resume = false, read = false): Promise<void> {
@@ -6873,7 +6873,10 @@ this.upsertSession(forkedSession);
 
       if (parsedTurnId === null && !workflowAttemptInfo && !itemDirect && cachedNativeStates === null) {
         const sess = this.state.sessions[sessionId] ?? null;
+        const threadState = this.state.threads[sessionId];
         const projection = crewView(fold, sess, this.platform.now(), {
+          researchRuns: threadState?.researchRuns,
+          orchestratorRuns: threadState?.orchestratorRuns,
           providerId: sess?.providerId ?? (sess?.modelId?.toLowerCase().startsWith("muse") ? "muse" : this.state.threadProvider.providerId),
           providers: this.state.providers,
         });
@@ -6902,9 +6905,10 @@ this.upsertSession(forkedSession);
   }
   async crewAction(sessionId: string, agent: AgentVM, action: "retry" | "skip" | "stop"): Promise<boolean> {
     const key = pendingKey(sessionId, agent.id, agent.attempt);    if (agent.kind === "lead") return action === "stop" ? this.stopRun(sessionId, agent.id) : false;
-    if (agent.kind === "research") {
-      // The daemon's supervisor runs research workers; only the run as a whole can be stopped.
-      return false;    }    if (agent.kind === "workflow") {      if (!agent.workflowRunId) {        this.toast("error", "The workflow did not take that", "This run's id is not known here.");        return false;      }      if (agent.state === "planned") {        return false;      }      const flag = action === "retry" ? "retry" : "stop";      this.setPending(key, flag);      if (action !== "retry") {        this.update((s) => (s.crew.skipped.includes(key) ? s : { ...s, crew: { ...s.crew, skipped: [...s.crew.skipped, key].slice(-300) } }));
+    if (agent.kind === "research" || agent.kind === "orchestrator") {
+      // Research workers and orchestrator dispatches are managed by their coordinator; stop the run instead.
+      return false;
+    }    if (agent.kind === "workflow") {      if (!agent.workflowRunId) {        this.toast("error", "The workflow did not take that", "This run's id is not known here.");        return false;      }      if (agent.state === "planned") {        return false;      }      const flag = action === "retry" ? "retry" : "stop";      this.setPending(key, flag);      if (action !== "retry") {        this.update((s) => (s.crew.skipped.includes(key) ? s : { ...s, crew: { ...s.crew, skipped: [...s.crew.skipped, key].slice(-300) } }));
       }      const ok = await this.workflowAction(sessionId, action === "retry" ? "retry" : "skip", agent.workflowRunId, { childId: agent.id, attempt: agent.attempt });      if (!ok) {        this.setPending(key, null);      }      return ok;    }    if (agent.kind === "task") {      if (action !== "stop" || !canStopAgent(agent)) {
         return false;      }      this.setPending(key, "stop");      const ok = await this.taskAction(sessionId, "stop", agent.id);      if (!ok) {        this.setPending(key, null);      }      return ok;    }    if (action !== "stop") {      return false;    }    this.setPending(key, "stop");    const ok = await this.subagentAction(sessionId, "stop", agent.id);    if (!ok) {      this.setPending(key, null);    }    return ok;  }  /**    * Stops one run by its item; the confirm copy comes from the run's own view-model. A research run's item id
    * carries its prefix, and stops the way the composer's switch says: with a report from what it has, or without.
@@ -6929,6 +6933,11 @@ return true;
       return this.stopResearch(rId, this.state.researchStopWrites);
     }
 
+    const oId = orchestratorRunIdOf(itemId);
+    if (oId !== null) {
+      return this.stopOrchestratorRun(oId, true);
+    }
+
     const targetItem = this.state.threads[sessionId]?.fold.items[itemId];
     const wRunId = typeof targetItem?.workflowRunId === "string" ? targetItem.workflowRunId : null;
     if (!wRunId) {
@@ -6948,6 +6957,7 @@ return true;
       skipped: this.state.crew.skipped,
       models: this.state.models,
       researchRuns: thread.researchRuns,
+      orchestratorRuns: thread.orchestratorRuns,
       providerId: session?.providerId ?? (session?.modelId?.toLowerCase().startsWith("muse") ? "muse" : this.state.threadProvider.providerId),
       providers: this.state.providers,
     });

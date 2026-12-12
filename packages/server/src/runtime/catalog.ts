@@ -810,6 +810,8 @@ export function discoveredModelToFleetDetails(m: DiscoveredLocalModel): FleetMod
     isConversational: m.isConversational,
     supportedReasoningEfforts: [...m.supportedReasoningEfforts],
     defaultReasoningEffort: m.defaultReasoningEffort,
+    hasVision: m.hasVision,
+    ...(m.loadSettings.parallelSlots !== undefined ? { parallelSlots: m.loadSettings.parallelSlots } : {}),
     ...(m.modelFamily ? { modelFamily: m.modelFamily } : {}),
   };
 }

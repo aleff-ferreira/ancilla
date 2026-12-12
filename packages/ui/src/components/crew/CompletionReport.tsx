@@ -326,7 +326,7 @@ export function CompletionReport(props: CompletionReportProps) {
     ? (completion.stats[1]?.value ?? durationText(run.elapsedMs))
     : durationText(run.elapsedMs);
 
-  const outcomeWord = resolveOutcomeTitle(run.status, run.research?.status, isFinishedCleanly);
+  const outcomeWord = resolveOutcomeTitle(run.status, run.research?.status ?? run.orchestrator?.status, isFinishedCleanly);
 
   const startFormatted = run.startedAt !== null ? formatClock(run.startedAt, run.clockAt) : null;
   const endFormatted = run.endedAt !== null ? formatClock(run.endedAt, run.clockAt) : null;

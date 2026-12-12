@@ -215,6 +215,7 @@ const maxTokensUnsupported = new Set<string>();
 const temperatureUnsupported = new Set<string>();
 const continueFinalUnsupported = new Set<string>();
 const logprobsUnsupported = new Set<string>();
+const logprobsUnsupportedWithTools = new Set<string>();
 const idSlotUnsupported = new Set<string>();
 const responsesOnlyModels = new Set<string>();
 
@@ -1023,9 +1024,14 @@ function normalizeGoogleBaseUrl(rawBase: string): string {
  * content stream. Speaking those thoughts aloud or showing them as answers ruins a call or a task, so this filter strips
  * them as chunks arrive while letting ordinary text pass without waiting.
  */
+const THINK_TAG_PAIRS = [
+  { open: "<think>", close: "</think>" },
+  { open: "<|channel>thought", close: "<channel|>" },
+] as const;
+
 export class ThinkTagFilter {
   private buffer = "";
-  private thinking = false;
+  private activeCloseTag: string | null = null;
   private trimLeading = false;
 
   push(delta: string): string {
@@ -1038,19 +1044,20 @@ export class ThinkTagFilter {
     let text = "";
     let thought = "";
     for (;;) {
-      if (this.thinking) {
-        const close = this.buffer.toLowerCase().indexOf("</think>");
+      if (this.activeCloseTag !== null) {
+        const closeTag = this.activeCloseTag;
+        const close = this.buffer.toLowerCase().indexOf(closeTag);
         if (close < 0) {
-          // Keep only a possible partial `</think>` tail.
-          const tail = partialTagTail(this.buffer, "</think>");
+          // Keep only a possible partial closing tag tail.
+          const tail = partialTagTail(this.buffer, closeTag);
           const emitLen = this.buffer.length - tail.length;
           if (emitLen > 0) thought += this.buffer.slice(0, emitLen);
           this.buffer = tail;
           return { text, thought };
         }
         if (close > 0) thought += this.buffer.slice(0, close);
-        this.buffer = this.buffer.slice(close + "</think>".length);
-        this.thinking = false;
+        this.buffer = this.buffer.slice(close + closeTag.length);
+        this.activeCloseTag = null;
         this.trimLeading = true;
       }
       if (this.trimLeading) {
@@ -1058,19 +1065,32 @@ export class ThinkTagFilter {
         if (this.buffer === "") return { text, thought };
         this.trimLeading = false;
       }
-      const open = this.buffer.toLowerCase().indexOf("<think>");
-      if (open < 0) {
-        const tail = partialTagTail(this.buffer, "<think>");
-        const emitLen = this.buffer.length - tail.length;
+      const lower = this.buffer.toLowerCase();
+      let matchedPair: (typeof THINK_TAG_PAIRS)[number] | null = null;
+      let earliestOpen = -1;
+      for (const pair of THINK_TAG_PAIRS) {
+        const idx = lower.indexOf(pair.open);
+        if (idx >= 0 && (earliestOpen < 0 || idx < earliestOpen)) {
+          earliestOpen = idx;
+          matchedPair = pair;
+        }
+      }
+      if (!matchedPair || earliestOpen < 0) {
+        let longestTail = "";
+        for (const pair of THINK_TAG_PAIRS) {
+          const tail = partialTagTail(this.buffer, pair.open);
+          if (tail.length > longestTail.length) longestTail = tail;
+        }
+        const emitLen = this.buffer.length - longestTail.length;
         if (emitLen > 0) {
           text += this.buffer.slice(0, emitLen);
-          this.buffer = tail;
+          this.buffer = longestTail;
         }
         return { text, thought };
       }
-      if (open > 0) text += this.buffer.slice(0, open);
-      this.buffer = this.buffer.slice(open + "<think>".length);
-      this.thinking = true;
+      if (earliestOpen > 0) text += this.buffer.slice(0, earliestOpen);
+      this.buffer = this.buffer.slice(earliestOpen + matchedPair.open.length);
+      this.activeCloseTag = matchedPair.close;
     }
   }
 
@@ -1079,10 +1099,11 @@ export class ThinkTagFilter {
   }
 
   finishWithThought(): { text: string; thought: string } {
-    const text = this.thinking ? "" : this.trimLeading ? this.buffer.replace(/^\s+/, "") : this.buffer;
-    const thought = this.thinking ? this.buffer : "";
+    const isThinking = this.activeCloseTag !== null;
+    const text = isThinking ? "" : this.trimLeading ? this.buffer.replace(/^\s+/, "") : this.buffer;
+    const thought = isThinking ? this.buffer : "";
     this.buffer = "";
-    this.thinking = false;
+    this.activeCloseTag = null;
     this.trimLeading = false;
     return { text, thought };
   }
@@ -4440,7 +4461,11 @@ export class OpenAiCompatibleProvider implements BrainProvider {
 
     let useKwargs = o.local === true && !templateKwargsUnsupported.has(initialModelKey);
     let useContinueFinal = o.local === true && !continueFinalUnsupported.has(initialModelKey);
-    let useLogprobs = request.logprobs === true && !logprobsUnsupported.has(initialModelKey);
+    const hasRequestTools = request.tools.length > 0;
+    let useLogprobs =
+      request.logprobs === true &&
+      !logprobsUnsupported.has(initialModelKey) &&
+      !(hasRequestTools && logprobsUnsupportedWithTools.has(initialModelKey));
     let useSlotPinning = o.local === true && !idSlotUnsupported.has(initialModelKey);
     let useReasoningEffort =
       trimmedEffort !== "" &&
@@ -4691,7 +4716,11 @@ export class OpenAiCompatibleProvider implements BrainProvider {
               useContinueFinal = false;
             }
             if (logprobsRefused) {
-              logprobsUnsupported.add(modelKey);
+              if (hasRequestTools && /\bwith\s+tools\b|tools\s*\+\s*stream|\btools\b.*\bstream\b/i.test(detail)) {
+                logprobsUnsupportedWithTools.add(modelKey);
+              } else {
+                logprobsUnsupported.add(modelKey);
+              }
               useLogprobs = false;
             }
             if (slotRefused) {
@@ -6022,6 +6051,8 @@ export function forgetToolModes(): void {
   maxTokensUnsupported.clear();
   temperatureUnsupported.clear();
   continueFinalUnsupported.clear();
+  logprobsUnsupported.clear();
+  logprobsUnsupportedWithTools.clear();
   responsesOnlyModels.clear();
 }
 

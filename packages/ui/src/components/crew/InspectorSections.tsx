@@ -24,7 +24,7 @@ import {
   type RunVM,
 } from "../../model/crew.js";
 import { Button, cn } from "../ui/primitives.js";
-import { RESEARCH_NO_REASON, RESEARCH_OWN } from "./cardCopy.js";
+import { ORCHESTRATOR_NO_REASON, ORCHESTRATOR_OWN, RESEARCH_NO_REASON, RESEARCH_OWN, orchestratorCounters } from "./cardCopy.js";
 import { Sigil } from "./Sigil.js";
 import {
   clockSeconds,
@@ -59,7 +59,7 @@ export interface LifeItem {
   readonly attempt: number;
 }
 
-function resolveAgentClassification(agent: Pick<AgentVM, "kind" | "taskInfo">): string {
+function resolveAgentClassification(agent: Pick<AgentVM, "kind" | "taskInfo" | "orchestrator">): string {
   if (agent.kind === "lead") {
     return "Lead agent";
   }
@@ -72,7 +72,95 @@ function resolveAgentClassification(agent: Pick<AgentVM, "kind" | "taskInfo">): 
   if (agent.kind === "research") {
     return "Research worker";
   }
+  if (agent.kind === "orchestrator") {
+    if (agent.orchestrator?.kind === "lead") return "Orchestrator lead";
+    if (agent.orchestrator?.kind === "synthesis") return "Synthesis lead";
+    return "Orchestrator executor";
+  }
   return "Workflow agent";
+}
+
+function produceOrchestratorLifeItems(agent: AgentVM): LifeItem[] {
+  const orch = agent.orchestrator;
+  if (!orch) return [];
+  const metrics = orchestratorCounters(orch, agent.toolCalls);
+  if (agent.state === "scheduled") {
+    return [
+      {
+        key: "queued",
+        glyph: "scheduled",
+        title: "Queued",
+        sub: `${agent.phase} · ${orch.displayLabel}`,
+        at: null,
+        approx: false,
+        mute: false,
+        attempt: 1,
+      },
+    ];
+  }
+
+  const entries: LifeItem[] = [
+    {
+      key: "start",
+      glyph: "working",
+      title: "Started",
+      sub: `${agent.phase} · ${orch.displayLabel}`,
+      at: agent.startedAt,
+      approx: false,
+      mute: false,
+      attempt: 1,
+    },
+  ];
+
+  if (agent.state === "done") {
+    const elapsedSuffix = agent.durationMs !== null ? ` after ${durationText(agent.durationMs)}` : "";
+    entries.push({
+      key: "end",
+      glyph: "done",
+      title: `Done${elapsedSuffix}`,
+      sub: metrics,
+      at: agent.endedAt,
+      approx: false,
+      mute: false,
+      attempt: 1,
+    });
+  } else if (agent.state === "failed") {
+    const isTimeout = orch.wireState === "timed_out";
+    entries.push({
+      key: "end",
+      glyph: "failed",
+      title: isTimeout ? "Timed out" : "Failed",
+      sub: agent.failure?.text ?? ORCHESTRATOR_NO_REASON,
+      at: agent.endedAt,
+      approx: false,
+      mute: false,
+      attempt: 1,
+    });
+  } else if (agent.state === "skipped") {
+    entries.push({
+      key: "end",
+      glyph: "skipped",
+      title: skippedWord(agent),
+      sub: metrics,
+      at: agent.endedAt,
+      approx: false,
+      mute: false,
+      attempt: 1,
+    });
+  } else {
+    entries.push({
+      key: "tail",
+      glyph: "no-update",
+      title: `Working · ${orch.activity ?? metrics}`,
+      sub: "Live state updates as the dispatch calls tools and publishes to the blackboard",
+      at: "now",
+      approx: false,
+      mute: true,
+      attempt: 1,
+    });
+  }
+
+  return entries;
 }
 
 function produceResearchLifeItems(agent: AgentVM): LifeItem[] {
@@ -417,6 +505,9 @@ export function lifecycleItems(agent: AgentVM, run: RunVM | null): LifeItem[] {
   if (agent.kind === "research") {
     return produceResearchLifeItems(agent);
   }
+  if (agent.kind === "orchestrator") {
+    return produceOrchestratorLifeItems(agent);
+  }
   if (agent.kind !== "workflow") {
     return produceNonWorkflowLifeItems(agent);
   }
@@ -624,6 +715,16 @@ function computeTokenUsageFact(agent: AgentVM, isLive: boolean): Fact {
       nr: true,
     };
   }
+  if (agent.kind === "orchestrator") {
+    return {
+      key: "tokens",
+      label: "Tokens",
+      value: agent.orchestrator?.kind === "dispatch"
+        ? (isLive ? "Reported on dispatch completion" : NOT_REPORTED)
+        : "Included in run's total usage",
+      nr: true,
+    };
+  }
   if (agent.kind === "lead") {
     return {
       key: "tokens",
@@ -811,13 +912,43 @@ function appendResearchMetricsFacts(agent: AgentVM, catalog: Fact[]): void {
   }
 }
 
+function appendOrchestratorMetricsFacts(agent: AgentVM, catalog: Fact[]): void {
+  if (agent.kind === "orchestrator" && agent.orchestrator) {
+    const orch = agent.orchestrator;
+    catalog.push({ key: "model", label: "Model", value: orch.displayLabel || orch.model || NOT_REPORTED });
+    catalog.push({ key: "provider", label: "Provider", value: agent.actor ?? orch.providerId });
+    catalog.push({ key: "wave", label: "Wave", value: orch.wave > 0 ? `Wave ${orch.wave} (${orch.waveKind})` : orch.waveKind });
+    if (orch.mode) {
+      catalog.push({ key: "mode", label: "Mode", value: orch.mode });
+    }
+    if (orch.kind === "dispatch") {
+      catalog.push({ key: "tool-calls", label: "Tool calls", value: String(agent.toolCalls ?? 0) });
+    }
+    if (orch.verdict) {
+      catalog.push({ key: "verdict", label: "Verdict", value: orch.verdict });
+    }
+    if (orch.confidence) {
+      catalog.push({ key: "confidence", label: "Confidence", value: orch.confidence });
+    }
+    if (orch.isolationTier) {
+      catalog.push({ key: "isolation", label: "Isolation", value: orch.isolationTier });
+    }
+    if (orch.harborStatus) {
+      catalog.push({ key: "harbor", label: "Harbor", value: orch.harborStatus });
+    }
+    if (orch.filesModified.length > 0) {
+      catalog.push({ key: "files", label: "Files", value: orch.filesModified.join(", "), mono: true });
+    }
+  }
+}
+
 function appendGeneralToolModelFacts(
   agent: AgentVM,
   runGoing: boolean,
   model: string | null,
   catalog: Fact[],
 ): void {
-  if (agent.kind === "research" && agent.research) {
+  if ((agent.kind === "research" && agent.research) || (agent.kind === "orchestrator" && agent.orchestrator)) {
     return;
   }
   if (agent.kind !== "task") {
@@ -911,6 +1042,7 @@ export function factsOf(agent: AgentVM, run: RunVM | null, model: string | null)
   appendLongestSiblingFact(agent, longestAgent, catalog);
   catalog.push(computeTokenUsageFact(agent, isAgentActive));
   appendResearchMetricsFacts(agent, catalog);
+  appendOrchestratorMetricsFacts(agent, catalog);
   appendGeneralToolModelFacts(agent, isRunActive, model, catalog);
   appendWorkflowResultFacts(agent, catalog);
 
@@ -1138,7 +1270,10 @@ function FailureStateCallout({
 
   const isWorkflow = agent.kind === "workflow";
   const isResearch = agent.kind === "research";
-  const isTimedOut = isResearch && agent.research?.wireState === "timed_out";
+  const isOrchestrator = agent.kind === "orchestrator";
+  const isTimedOut =
+    (isResearch && agent.research?.wireState === "timed_out") ||
+    (isOrchestrator && agent.orchestrator?.wireState === "timed_out");
 
   let titlePhrase = `Failed${durationLabel}`;
   if (isWorkflow) {
@@ -1156,6 +1291,8 @@ function FailureStateCallout({
     fallbackMessage = `${actor} has not reported a reason yet. Workflow agents report reasons only in the run's final report, if at all.`;
   } else if (isResearch) {
     fallbackMessage = RESEARCH_NO_REASON;
+  } else if (isOrchestrator) {
+    fallbackMessage = ORCHESTRATOR_NO_REASON;
   }
 
   const timePreamble = agent.failure?.at !== null && agent.failure?.at !== undefined
@@ -1374,6 +1511,8 @@ export function TaskSection(props: { agent: AgentVM }): ReactElement | null {
     sourceLabel = "from the workflow script";
   } else if (activeAgent.kind === "research") {
     sourceLabel = "the topic the supervisor gave it";
+  } else if (activeAgent.kind === "orchestrator") {
+    sourceLabel = "assigned by the orchestrator lead";
   }
 
   const asideContent = activeAgent.task && activeAgent.kind !== "lead" ? (
@@ -1502,6 +1641,8 @@ export function HonestyNote(props: {
     disclosureMessage = `What ${actorObj} does not stream: a subagent's tool calls or transcript. Its summary arrives when the lead waits on it.`;
   } else if (props.agent.kind === "research") {
     disclosureMessage = "What the run reports for a worker: its state and its counters. Its findings and its tokens go into the run's report and the run's own usage.";
+  } else if (props.agent.kind === "orchestrator") {
+    disclosureMessage = "What the orchestrator reports for a dispatch: its model, wave, tool-call count, token usage, and blackboard summary.";
   } else if (props.agent.kind === "lead") {
     disclosureMessage = `What ${actorObj} reports: this turn's status, tool activity and usage. Its messages and response appear in the transcript.`;
   }
@@ -1595,6 +1736,27 @@ export function ResultTab(props: {
         </p>
         {isParentRunSettled ? (
           <p className="m-0 mt-1 text-sm leading-5 text-muted">{reportSummary}</p>
+        ) : null}
+      </Section>
+    );
+  }
+
+  if (currentAgent.kind === "orchestrator") {
+    const orch = currentAgent.orchestrator;
+    const summaryText = orch?.artifactSummary ?? orch?.preview ?? null;
+    const hasSynthesis = props.run?.orchestrator?.synthesisAvailable === true;
+    return (
+      <Section title="Result">
+        <p className={cn("m-0 text-sm leading-5", summaryText ? "text-fg" : "text-subtle")}>
+          {summaryText ?? "No blackboard summary recorded yet."}
+        </p>
+        {currentAgent.failure?.text ? (
+          <p className="m-0 mt-2 font-mono text-xs text-danger-text [overflow-wrap:anywhere]">
+            {currentAgent.failure.text}
+          </p>
+        ) : null}
+        {isParentRunSettled && hasSynthesis ? (
+          <p className="m-0 mt-1.5 text-sm leading-5 text-muted">The final synthesis report is in the transcript.</p>
         ) : null}
       </Section>
     );

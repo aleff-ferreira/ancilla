@@ -465,6 +465,7 @@ function crewOf(state: AppState, sessionId: string, now: number) {
     skipped: state.crew.skipped,
     models: (state as AppState).models,
     researchRuns: currentThread.researchRuns,
+    orchestratorRuns: currentThread.orchestratorRuns,
     providerId: sess?.providerId ?? (sess?.modelId?.toLowerCase().startsWith("muse") ? "muse" : state.threadProvider.providerId),
     providers: state.providers,
   });

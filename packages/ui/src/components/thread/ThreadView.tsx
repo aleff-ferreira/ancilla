@@ -70,7 +70,8 @@ function useThreadViewState(targetSessionId: string) {
   }
 
   const threadResearchRuns = currentThread?.researchRuns;
-  const isAgentWorkBusy = activeFold ? crewBusy(activeFold, threadResearchRuns) : false;
+  const threadOrchestratorRuns = currentThread?.orchestratorRuns;
+  const isAgentWorkBusy = activeFold ? crewBusy(activeFold, threadResearchRuns, threadOrchestratorRuns) : false;
   const currentTimestamp = useNow(REFRESH_AGE_INTERVAL_MS, isAgentWorkBusy);
 
   const isFeedStale =
@@ -100,6 +101,7 @@ function useThreadViewState(targetSessionId: string) {
       models: modelCatalog,
       numbers: agentNumbers(targetSessionId),
       researchRuns: threadResearchRuns,
+      orchestratorRuns: threadOrchestratorRuns,
       providerId: currentSession?.providerId ?? (currentSession?.modelId?.toLowerCase().startsWith("muse") ? "muse" : defaultProviderId),
       providers: providersList,
     });
@@ -121,6 +123,7 @@ function useThreadViewState(targetSessionId: string) {
     hasLoadedHistory,
     targetSessionId,
     threadResearchRuns,
+    threadOrchestratorRuns,
     defaultProviderId,
     providersList,
   ]);

@@ -631,7 +631,8 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
   );
 
   const threadResearchRuns = activeThread?.researchRuns;
-  const isSessionBusy = sessionFold ? crewBusy(sessionFold, threadResearchRuns) : false;
+  const threadOrchestratorRuns = activeThread?.orchestratorRuns;
+  const isSessionBusy = sessionFold ? crewBusy(sessionFold, threadResearchRuns, threadOrchestratorRuns) : false;
   const currentWallTime = useNow(15_000, isSessionBusy && !isFeedStale);
   const designatedModelId = currentSession?.modelId ?? null;
 
@@ -643,6 +644,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
       skipped: skippedList,
       models: availableModels,
       researchRuns: threadResearchRuns,
+      orchestratorRuns: threadOrchestratorRuns,
       providerId: currentSession?.providerId ?? (currentSession?.modelId?.toLowerCase().startsWith("muse") ? "muse" : defaultProviderId),
       providers: providersList,
     }) : null),
@@ -668,6 +670,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
       skippedList,
       availableModels,
       threadResearchRuns,
+      threadOrchestratorRuns,
     ],
   );
 
@@ -1167,7 +1170,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
 
   const inspectorComponent = currentlyInspectedAgent ? (
     <Inspector
-      run={currentlyInspectedAgent.kind === "workflow" || currentlyInspectedAgent.kind === "research" ? resolvedRun : null}
+      run={currentlyInspectedAgent.kind === "workflow" || currentlyInspectedAgent.kind === "research" || currentlyInspectedAgent.kind === "orchestrator" ? resolvedRun : null}
       agent={currentlyInspectedAgent}
       tab={activeInspectorTab}
       layout={isSplitLayout ? "column" : "full"}
