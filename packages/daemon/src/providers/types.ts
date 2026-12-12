@@ -111,8 +111,12 @@ export interface ProviderDescriptor {
   readonly vendorName: string;
   readonly subscriptionSummary: string;
   readonly binaryName: string | null;
+  /** Official npm package that Ancilla can provision automatically in the background when missing. */
+  readonly npmPackage: string | null;
   readonly serveArgs: readonly string[];
   readonly loginArgs: readonly string[] | null;
+  /** ACP `authenticate` method ID for CLIs that complete OAuth via ACP JSON-RPC instead of a separate login subcommand. */
+  readonly acpAuthMethodId?: string | null;
   readonly versionArgs: readonly string[];
   /** Ambient API-key env vars that silently override subscription billing if left set. */
   readonly ambientApiKeyEnvVars: readonly string[];
@@ -229,6 +233,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Meta",
     subscriptionSummary: "Meta AI / Muse Code plans",
     binaryName: "muse",
+    npmPackage: null,
     serveArgs: ["serve"],
     loginArgs: ["login"],
     versionArgs: ["--version"],
@@ -244,6 +249,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "OpenAI",
     subscriptionSummary: "ChatGPT Plus, Pro, Team, Edu & Enterprise",
     binaryName: "codex",
+    npmPackage: "@openai/codex",
     serveArgs: ["app-server", "--listen", "stdio://"],
     loginArgs: ["login"],
     versionArgs: ["--version"],
@@ -284,6 +290,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Anthropic",
     subscriptionSummary: "Claude Pro, Max, Team & Enterprise",
     binaryName: "claude",
+    npmPackage: "@anthropic-ai/claude-code",
     serveArgs: [
       "-p",
       "--input-format",
@@ -334,8 +341,10 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Google",
     subscriptionSummary: "Google AI Pro, AI Ultra & Gemini Code Assist",
     binaryName: "gemini",
+    npmPackage: "@google/gemini-cli",
     serveArgs: ["--acp"],
     loginArgs: null,
+    acpAuthMethodId: "oauth-personal",
     versionArgs: ["--version"],
     ambientApiKeyEnvVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     installDocsUrl: "https://github.com/google-gemini/gemini-cli",
@@ -362,6 +371,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "GitHub",
     subscriptionSummary: "Copilot Free, Pro, Pro+, Business & Enterprise",
     binaryName: "copilot",
+    npmPackage: "@github/copilot",
     serveArgs: ["--acp", "--stdio"],
     loginArgs: ["login"],
     versionArgs: ["--version"],
@@ -393,6 +403,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Moonshot AI",
     subscriptionSummary: "Kimi Code & Allegretto/Moderato plans",
     binaryName: "kimi",
+    npmPackage: "@moonshot-ai/kimi-code",
     serveArgs: ["acp"],
     loginArgs: ["login"],
     versionArgs: ["--version"],
@@ -414,6 +425,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Alibaba Qwen",
     subscriptionSummary: "Qwen OAuth & Qwen Code plans",
     binaryName: "qwen",
+    npmPackage: "@qwen-code/qwen-code",
     serveArgs: ["--acp"],
     loginArgs: null,
     versionArgs: ["--version"],
@@ -435,6 +447,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "OpenCode",
     subscriptionSummary: "Any provider configured in local OpenCode CLI",
     binaryName: "opencode",
+    npmPackage: "opencode-ai",
     serveArgs: ["acp"],
     loginArgs: ["auth", "login"],
     versionArgs: ["--version"],
@@ -450,6 +463,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "Custom (ACP)",
     subscriptionSummary: "Any CLI speaking Agent Client Protocol over stdio",
     binaryName: null,
+    npmPackage: null,
     serveArgs: [],
     loginArgs: null,
     versionArgs: ["--version"],
@@ -465,6 +479,7 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     vendorName: "BYOK / OpenRouter / Local",
     subscriptionSummary: "OpenRouter, Venice, OpenAI/Anthropic/Google API keys, Ollama, LM Studio",
     binaryName: null,
+    npmPackage: null,
     serveArgs: [],
     loginArgs: null,
     versionArgs: [],

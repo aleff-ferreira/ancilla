@@ -132,12 +132,18 @@ function isProviderAccount(a: ProviderAccountView | AccountView): a is ProviderA
   return "providerId" in a;
 }
 
-function authBadge(auth: ProviderAuthStatus | null | undefined, binaryAvailable: boolean): { tone: "ok" | "warn" | "neutral"; label: string } {
+function authBadge(
+  auth: ProviderAuthStatus | null | undefined,
+  binaryAvailable: boolean,
+  autoProvision = false,
+): { tone: "ok" | "warn" | "neutral"; label: string } {
   if (!binaryAvailable) {
-    return { tone: "neutral", label: "Not installed" };
+    return autoProvision
+      ? { tone: "neutral", label: "Ready to connect" }
+      : { tone: "neutral", label: "Not installed" };
   }
   if (!auth) {
-    return { tone: "neutral", label: "CLI ready" };
+    return { tone: "neutral", label: "Ready to connect" };
   }
   switch (auth.state) {
     case "authenticated":
@@ -148,7 +154,7 @@ function authBadge(auth: ProviderAuthStatus | null | undefined, binaryAvailable:
     case "missing-key":
       return { tone: "warn", label: "Sign in required" };
     default:
-      return { tone: "neutral", label: "CLI manages login" };
+      return { tone: "neutral", label: "Ready to connect" };
   }
 }
 
@@ -704,17 +710,36 @@ export function ProviderLoginBody() {
           <p className="text-xs leading-relaxed text-muted">
             Select {providerName} from the Provider &amp; Account menu beside the model picker when starting a new thread.
           </p>
-          <div className="flex justify-end">
+          <div className="flex flex-wrap justify-end gap-2">
+            {typeof controller.setThreadProvider === "function" ? (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  void controller.setThreadProvider(login.providerId, login.accountId);
+                  controller.cancelProviderLogin();
+                }}
+              >
+                Use for new threads
+              </Button>
+            ) : null}
             <Button variant="primary" onClick={() => controller.cancelProviderLogin()}>
               Continue
             </Button>
           </div>
         </>
-      ) : login.status === "starting" ? (
+      ) : login.status === "starting" || login.status === "preparing" ? (
         <>
-          <p role="status" className="flex items-center gap-2 text-sm text-muted">
-            <Spinner size={14} /> Starting {providerName} sign-in…
+          <p role="status" className="flex items-center gap-2 text-sm text-fg">
+            <Spinner size={14} />{" "}
+            {login.status === "preparing"
+              ? (login.message ?? `Setting up ${providerName} automatically…`)
+              : `Starting ${providerName} sign-in…`}
           </p>
+          {login.status === "preparing" ? (
+            <p className="text-xs leading-relaxed text-muted">
+              Ancilla sets up {provider?.vendorName ?? providerName}&apos;s official runtime automatically in the background. You&apos;ll only be asked to sign in.
+            </p>
+          ) : null}
           <div className="flex justify-end">
             <Button variant="ghost" onClick={() => controller.cancelProviderLogin()}>
               Cancel
@@ -790,7 +815,7 @@ export function ProviderLoginBody() {
               </div>
             </form>
           ) : null}
-          {login.terminalCommand ? (
+          {login.terminalCommand && login.status === "interactive" ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Terminal sign-in command</span>
               <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-fg">
@@ -820,6 +845,14 @@ export function ProviderLoginBody() {
               </Button>
             ) : (
               <>
+                {login.canSwitchToCodeFlow && !login.url ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() => void controller.beginProviderLogin(login.providerId, login.accountId, { codeFlow: true })}
+                  >
+                    Use link &amp; code instead
+                  </Button>
+                ) : null}
                 <Button variant="secondary" onClick={() => void controller.checkProviderLogin()}>
                   <ArrowsClockwiseIcon size={14} /> Check sign-in
                 </Button>
@@ -851,7 +884,7 @@ export function ProviderLoginModal() {
   const providerName = provider?.displayName ?? (login ? providerBadgeName(login.providerId) : "Provider");
   const accountLabel = login?.accountId
     ? (provider?.accounts.find((a) => a.id === login.accountId)?.name ?? login.accountId)
-    : "Default CLI login";
+    : "Default account";
 
   return (
     <Modal
@@ -1438,11 +1471,11 @@ export function ProvidersSettings() {
     <>
       <Section title="AI subscriptions">
         <Row
-          label="Official subscription CLIs"
-          description="Use ChatGPT Plus/Pro, Claude Pro/Max, Google AI Pro/Ultra, GitHub Copilot, Kimi, Qwen, OpenCode, or Meta Muse. Ancilla invokes each vendor's unmodified official CLI over stdio and never reads or copies OAuth tokens."
+          label="Connected subscriptions"
+          description="Use ChatGPT Plus/Pro, Claude Pro/Max, Google AI Pro/Ultra, GitHub Copilot, Kimi, Qwen, OpenCode, or Meta Muse. Just sign in — Ancilla sets up each vendor's official runtime automatically and never reads or copies OAuth tokens."
         >
           <Button size="sm" variant="secondary" onClick={() => void controller.loadProviders(true)}>
-            <ArrowsClockwiseIcon size={13} /> Refresh CLIs
+            <ArrowsClockwiseIcon size={13} /> Refresh
           </Button>
         </Row>
         {ambientVars.length > 0 ? (
@@ -1458,8 +1491,22 @@ export function ProvidersSettings() {
           </div>
         ) : null}
         {cliProviders.map((provider) => {
-          const badge = authBadge(provider.defaultAuth, provider.binary.available);
+          const canAutoProvision = provider.autoProvision === true;
+          const canConnect = provider.binary.available || canAutoProvision;
+          const badge = authBadge(provider.defaultAuth, provider.binary.available, canAutoProvision);
           const accounts = provider.accounts.filter(isProviderAccount);
+          const isAuthenticated = provider.binary.available && provider.defaultAuth?.state === "authenticated";
+          const description = provider.binary.available
+            ? `${provider.subscriptionSummary}.${
+                provider.defaultAuth?.email
+                  ? ` Signed in as ${provider.defaultAuth.email}.`
+                  : provider.binary.managed
+                    ? " Managed automatically by Ancilla."
+                    : ` Ready at ${provider.binary.binaryPath ?? provider.binaryName ?? provider.id}.`
+              }`
+            : canAutoProvision
+              ? `${provider.subscriptionSummary}. Sign in with ${provider.vendorName} — Ancilla sets up everything automatically.`
+              : `${provider.subscriptionSummary}.`;
           return (
             <div key={provider.id} className="border-t border-line">
               <Row
@@ -1469,21 +1516,18 @@ export function ProvidersSettings() {
                     <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
                   </span>
                 }
-                description={
-                  provider.binary.available
-                    ? `${provider.subscriptionSummary}. Found at ${provider.binary.binaryPath ?? provider.binaryName ?? provider.id}.`
-                    : `${provider.subscriptionSummary}. Install the official ${provider.vendorName} CLI to use this subscription.`
-                }
+                description={description}
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  {provider.binary.available ? (
+                  {canConnect ? (
                     <>
                       <Button
                         size="sm"
-                        variant={provider.defaultAuth?.state === "authenticated" ? "secondary" : "primary"}
+                        variant={isAuthenticated ? "secondary" : "primary"}
                         onClick={() => void controller.beginProviderLogin(provider.id, null)}
                       >
-                        <SignInIcon size={13} /> {provider.defaultAuth?.state === "authenticated" ? "Sign in again" : "Sign in"}
+                        <SignInIcon size={13} />{" "}
+                        {isAuthenticated ? "Sign in again" : provider.binary.available ? "Sign in" : "Connect"}
                       </Button>
                       <Button size="sm" variant="secondary" onClick={() => setAddingCliFor(provider)}>
                         <PlusIcon size={13} /> Add profile
@@ -1496,13 +1540,13 @@ export function ProvidersSettings() {
                       rel="noreferrer"
                       className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sunken px-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover"
                     >
-                      Install CLI <ArrowSquareOutIcon size={12} />
+                      Setup guide <ArrowSquareOutIcon size={12} />
                     </a>
                   ) : null}
                 </div>
               </Row>
               {accounts.map((acct) => {
-                const acctBadge = authBadge(acct.auth, provider.binary.available);
+                const acctBadge = authBadge(acct.auth, provider.binary.available, canAutoProvision);
                 return (
                   <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/40 px-6 py-2.5">
                     <div className="min-w-0 flex-1">
@@ -1526,7 +1570,7 @@ export function ProvidersSettings() {
                       >
                         {acct.stripAmbientKeys === false ? "Block env keys" : "Allow env keys"}
                       </Button>
-                      {provider.binary.available ? (
+                      {canConnect ? (
                         <Button size="sm" variant="secondary" onClick={() => void controller.beginProviderLogin(provider.id, acct.id)}>
                           <SignInIcon size={12} /> Sign in
                         </Button>

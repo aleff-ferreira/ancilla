@@ -4563,7 +4563,11 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
     }
   }
 
-  async beginProviderLogin(providerId: ProviderId, accountId: string | null = null): Promise<void> {
+  async beginProviderLogin(
+    providerId: ProviderId,
+    accountId: string | null = null,
+    options?: { codeFlow?: boolean },
+  ): Promise<void> {
     if (!this.client.loginProvider) {
       return;
     }
@@ -4574,7 +4578,9 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
       providerLogin: { providerId, accountId, status: "starting", url: null, code: null },
     }));
     try {
-      const res = await this.client.loginProvider(providerId, accountId);
+      const res = options
+        ? await this.client.loginProvider(providerId, accountId, options)
+        : await this.client.loginProvider(providerId, accountId);
       if (rev !== this.providerLoginRev) {
         if (res.loginId) {
           void this.client.cancelProviderLogin?.(providerId, res.loginId, accountId).catch(() => undefined);
@@ -4590,6 +4596,7 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
           url: res.url,
           code: res.code,
           ...(res.needsCodeInput !== undefined ? { needsCodeInput: res.needsCodeInput } : {}),
+          ...(res.canSwitchToCodeFlow !== undefined ? { canSwitchToCodeFlow: res.canSwitchToCodeFlow } : {}),
           ...(res.loginId ? { loginId: res.loginId } : {}),
           ...(res.terminalCommand ? { terminalCommand: res.terminalCommand } : {}),
           ...(res.message ? { message: res.message } : {}),
@@ -4600,7 +4607,7 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
         void this.refreshModels({ providerId, accountId, force: true, watch: true });
         return;
       }
-      if (res.status === "waiting" && res.loginId) {
+      if ((res.status === "waiting" || res.status === "preparing") && res.loginId) {
         this.providerLoginPollAttempts = 0;
         this.scheduleProviderLoginPoll(res.loginId, rev);
       }
@@ -4679,6 +4686,10 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
               providerLogin: {
                 ...s.providerLogin,
                 submittingCode: false,
+                ...(res.url !== undefined ? { url: res.url } : {}),
+                ...(res.code !== undefined ? { code: res.code } : {}),
+                ...(res.needsCodeInput !== undefined ? { needsCodeInput: res.needsCodeInput } : {}),
+                ...(res.canSwitchToCodeFlow !== undefined ? { canSwitchToCodeFlow: res.canSwitchToCodeFlow } : {}),
                 ...(res.message ? { message: res.message } : {}),
               },
             }
@@ -4710,7 +4721,7 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
     this.providerLoginRev += 1;
     this.stopProviderLoginPoll();
     this.update((s) => ({ ...s, providerLogin: null }));
-    if (current?.loginId && current.status === "waiting") {
+    if (current?.loginId && (current.status === "waiting" || current.status === "preparing")) {
       void this.client.cancelProviderLogin?.(current.providerId, current.loginId, current.accountId).catch(() => undefined);
     }
   }
@@ -4750,9 +4761,15 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
 
   private async pollProviderLogin(loginId: string, rev: number): Promise<void> {
     const current = this.state.providerLogin;
-    if (rev !== this.providerLoginRev || !current || current.loginId !== loginId || current.status !== "waiting") {
+    if (
+      rev !== this.providerLoginRev ||
+      !current ||
+      current.loginId !== loginId ||
+      (current.status !== "waiting" && current.status !== "preparing")
+    ) {
       return;
     }
+    const wasPreparing = current.status === "preparing";
     this.providerLoginPollAttempts += 1;
     if (!this.client.providerLoginProgress) {
       return;
@@ -4764,10 +4781,29 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
       }
       if (res.status === "done") {
         this.update((s) =>
-          s.providerLogin ? { ...s, providerLogin: { ...s.providerLogin, status: "done" } } : s,
+          s.providerLogin ? { ...s, providerLogin: { ...s.providerLogin, status: "done", message: undefined } } : s,
         );
         await Promise.all([this.loadProviders(true), this.loadPlanUsage({ background: true })]);
         void this.refreshModels({ providerId: current.providerId, accountId: current.accountId, force: true, watch: true });
+        return;
+      }
+      if (res.status === "interactive") {
+        this.update((s) =>
+          s.providerLogin
+            ? {
+                ...s,
+                providerLogin: {
+                  ...s.providerLogin,
+                  status: "interactive",
+                  ...(res.terminalCommand !== undefined ? { terminalCommand: res.terminalCommand } : {}),
+                  ...(res.message !== undefined ? { message: res.message } : {}),
+                },
+              }
+            : s,
+        );
+        if (wasPreparing) {
+          void this.loadProviders(true);
+        }
         return;
       }
       if (res.status === "error" || res.status === "idle") {
@@ -4785,19 +4821,27 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
         );
         return;
       }
+      const nextStatus = res.status === "preparing" ? "preparing" : "waiting";
       this.update((s) =>
         s.providerLogin
           ? {
               ...s,
               providerLogin: {
                 ...s.providerLogin,
-                url: res.url ?? s.providerLogin.url,
-                code: res.code ?? s.providerLogin.code,
+                status: nextStatus,
+                url: res.url !== undefined ? res.url : s.providerLogin.url,
+                code: res.code !== undefined ? res.code : s.providerLogin.code,
                 needsCodeInput: res.needsCodeInput ?? s.providerLogin.needsCodeInput,
+                canSwitchToCodeFlow: res.canSwitchToCodeFlow ?? s.providerLogin.canSwitchToCodeFlow,
+                ...(res.terminalCommand !== undefined ? { terminalCommand: res.terminalCommand } : {}),
+                message: res.message !== undefined ? res.message : (nextStatus === "waiting" && wasPreparing ? undefined : s.providerLogin.message),
               },
             }
           : s,
       );
+      if (wasPreparing && nextStatus === "waiting") {
+        void this.loadProviders(true);
+      }
       if (this.providerLoginPollAttempts < LOGIN_POLL_MAX_ATTEMPTS) {
         this.scheduleProviderLoginPoll(loginId, rev);
       }

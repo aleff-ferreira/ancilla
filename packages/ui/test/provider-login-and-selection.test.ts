@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ControllerProvider } from "../src/app/context.js";
 import type { AncillaClient } from "../src/client.js";
 import { NewThread } from "../src/components/home/Home.js";
-import { ProviderLoginBody } from "../src/components/settings/ProvidersSettings.js";
+import { ProviderLoginBody, ProvidersSettings } from "../src/components/settings/ProvidersSettings.js";
 import { ModelPick } from "../src/components/settings/SettingsPage.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
 import { AncillaController, type Platform } from "../src/model/controller.js";
@@ -317,5 +317,235 @@ describe("ModelPick one-click sign-in, Home provider card scoping, and uncached 
       },
     );
     assert.ok(!html.includes("Sign in with Meta"), "Muse onboarding card must not appear when project uses Claude Code");
+  });
+});
+
+function makeGeminiProviderView(opts: { available: boolean; authenticated?: boolean; autoProvision?: boolean }): ProviderView {
+  return {
+    id: "gemini",
+    displayName: "Gemini CLI",
+    vendorName: "Google",
+    subscriptionSummary: "Google AI Pro, AI Ultra & Gemini Code Assist",
+    binaryName: "gemini",
+    serveArgs: ["--acp"],
+    loginArgs: null,
+    installDocsUrl: "https://github.com/google-gemini/gemini-cli",
+    usageDashboardUrl: "https://one.google.com/ai",
+    autoProvision: opts.autoProvision ?? true,
+    supportsInAppLogin: true,
+    capabilities: {
+      transport: "acp",
+      authKind: "cli-oauth",
+      supportsResume: true,
+      supportsFork: true,
+      supportsCompact: false,
+      supportsSteer: false,
+      supportsReasoningEffort: true,
+      supportsApprovalModes: ["allowAll", "onRequest", "promptUnmatched"],
+      supportsInteractiveQuestions: false,
+      supportsSkills: false,
+      supportsGoals: false,
+      supportsSubagents: false,
+      supportsOutputPaging: true,
+      supportsImageAttachments: true,
+      supportsNativeWebSearch: true,
+      quotaSupport: "tier-only",
+    },
+    binary: {
+      providerId: "gemini",
+      available: opts.available,
+      runtime: "posix",
+      binaryPath: opts.available ? "/home/user/.ancilla/provider-clis/gemini/bin/gemini" : null,
+      distro: null,
+      version: opts.available ? "0.73.0" : null,
+      managed: opts.available,
+    },
+    ambientKeyOverrides: [],
+    defaultAuth: opts.authenticated
+      ? { state: "authenticated", summary: "Signed in with Google", email: null, planTier: null, authMethod: "oauth-personal" }
+      : { state: "unauthenticated", summary: "Sign in with Google", email: null, planTier: null, authMethod: null },
+    accounts: [],
+  };
+}
+
+describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
+  it("renders Connect and Ready to connect instead of Not installed / Install CLI when autoProvision is true", () => {
+    const html = renderWithState(ProvidersSettings, {}, {
+      providers: [makeGeminiProviderView({ available: false, autoProvision: true })],
+    });
+    assert.ok(html.includes("Gemini CLI"));
+    assert.ok(html.includes("Google AI Pro, AI Ultra"));
+    assert.ok(html.includes("Ready to connect"));
+    assert.ok(html.includes("Connect"));
+    assert.ok(!html.includes("Not installed"), "must never show Not installed for auto-provisionable providers");
+    assert.ok(!html.includes("Install CLI"), "must never dump users to Install CLI external links");
+    assert.ok(!html.includes("github.com/google-gemini/gemini-cli"), "must not render GitHub install link");
+  });
+
+  it("renders calm preparing state, browser-to-code fallback button, and hides terminal command during OAuth waiting", () => {
+    const preparingHtml = renderWithState(ProviderLoginBody, {}, {
+      providers: [makeGeminiProviderView({ available: false })],
+      providerLogin: {
+        providerId: "gemini",
+        accountId: null,
+        status: "preparing",
+        url: null,
+        code: null,
+        loginId: "gem-prep-1",
+        message: "Downloading official Gemini CLI…",
+      },
+    });
+    assert.ok(preparingHtml.includes("Downloading official Gemini CLI…"));
+    assert.ok(preparingHtml.includes("automatically in the background"));
+    assert.ok(preparingHtml.includes("Cancel"));
+
+    const browserOpenHtml = renderWithState(ProviderLoginBody, {}, {
+      providers: [makeGeminiProviderView({ available: true })],
+      providerLogin: {
+        providerId: "gemini",
+        accountId: null,
+        status: "waiting",
+        url: null,
+        code: null,
+        canSwitchToCodeFlow: true,
+        loginId: "gem-wait-1",
+        terminalCommand: "gemini",
+        message: "Sign-in opened in your browser.",
+      },
+    });
+    assert.ok(browserOpenHtml.includes("Use link &amp; code instead"));
+    assert.ok(!browserOpenHtml.includes("Terminal sign-in command"));
+  });
+
+  it("renders one-click Sign in to Gemini CLI in ModelPick even when loginArgs is null", () => {
+    const html = renderWithState(
+      ModelPick,
+      {
+        value: null,
+        onChange: () => {},
+        full: true,
+        scope: { providerId: "gemini", accountId: null },
+      },
+      {
+        providers: [makeGeminiProviderView({ available: true, authenticated: false })],
+        accountModels: { "prov:gemini:default": [] },
+        modelsStatus: {
+          "prov:gemini:default": {
+            status: "ready",
+            error: null,
+            loadedAt: 1000,
+            catalog: { source: "bundledCatalog", providerId: "gemini", profileId: "default", hostVersion: "0.73.0" },
+          },
+        },
+      },
+    );
+    assert.ok(html.includes("Sign in to Gemini CLI"));
+  });
+
+  it("polls preparing -> waiting -> retry URL update -> done seamlessly in AncillaController", async () => {
+    let pollStep = 0;
+    let authed = false;
+    const url1 = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=s1";
+    const url2 = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=s2";
+
+    const platform: Platform = {
+      loadPrefs: () => null,
+      savePrefs: () => {},
+      readHash: () => "",
+      writeHash: () => {},
+      onHashChange: () => () => {},
+      now: () => Date.now(),
+      schedule: (fn) => setTimeout(fn, 15),
+      cancel: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      focused: () => true,
+    };
+
+    const client = ({
+      listProviders: async (): Promise<ProvidersCatalogView> => ({
+        providers: [makeGeminiProviderView({ available: pollStep >= 1, authenticated: authed })],
+        accounts: [],
+        ambientKeyOverrides: {},
+        remoteDeployment: false,
+        license: "AGPL-3.0-only",
+        sourceOfferUrl: "https://github.com/aleff-ferreira/ancilla",
+      }),
+      planUsage: async () => ({
+        usage: null,
+        accountId: null,
+        saved: false,
+        savedAccounts: [],
+        byAccount: {},
+        accounts: [],
+        providerQuotas: [],
+      }),
+      loginProvider: async (): Promise<ProviderLoginResult> => ({
+        status: "preparing",
+        url: null,
+        code: null,
+        needsCodeInput: false,
+        loginId: "gem-auto-1",
+        terminalCommand: "",
+        message: "Setting up Gemini CLI automatically…",
+      }),
+      providerLoginProgress: async (): Promise<AccountLoginProgress> => {
+        pollStep += 1;
+        return {
+          status: "waiting",
+          url: url1,
+          code: null,
+          needsCodeInput: true,
+        };
+      },
+      submitProviderLoginCode: async (_p: ProviderId, _id: string, code: string): Promise<AccountLoginProgress> => {
+        if (code === "bad") {
+          return { status: "waiting", url: url2, needsCodeInput: true, message: "Invalid code." };
+        }
+        authed = true;
+        return { status: "done" };
+      },
+      listModelCatalog: async (): Promise<ModelCatalog> => ({
+        models: authed
+          ? [{
+              modelId: "gemini-2.5-pro",
+              displayLabel: "Gemini 2.5 Pro",
+              description: "Flagship",
+              isDefault: true,
+              isActive: true,
+              contextLimit: 1_000_000,
+              outputLimit: null,
+              cost: null,
+              contributor: false,
+              efforts: [],
+            }]
+          : [],
+        source: authed ? "providerCatalog" : "bundledCatalog",
+        providerId: "gemini",
+        profileId: "default",
+        hostVersion: "0.73.0",
+      }),
+      listModels: async () => [],
+    } as unknown) as AncillaClient;
+
+    const controller = new AncillaController(client, platform);
+    try {
+      await controller.beginProviderLogin("gemini", null);
+      assert.equal(controller.store.get().providerLogin?.status, "preparing");
+
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(controller.store.get().providerLogin?.status, "waiting");
+      assert.equal(controller.store.get().providerLogin?.url, url1);
+      assert.equal(controller.store.get().providerLogin?.needsCodeInput, true);
+
+      const firstSubmit = await controller.submitProviderLoginCode("bad");
+      assert.equal(firstSubmit, false);
+      assert.equal(controller.store.get().providerLogin?.url, url2, "must update modal link to fresh Google retry URL");
+      assert.equal(controller.store.get().providerLogin?.message, "Invalid code.");
+
+      const secondSubmit = await controller.submitProviderLoginCode("valid_code");
+      assert.equal(secondSubmit, true);
+      assert.equal(controller.store.get().providerLogin?.status, "done");
+    } finally {
+      controller.dispose();
+    }
   });
 });

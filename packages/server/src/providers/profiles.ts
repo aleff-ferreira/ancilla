@@ -1,5 +1,6 @@
-import { mkdirSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import {
   defaultExec,
   descriptorForProvider,
@@ -12,6 +13,24 @@ import {
 } from "@ancilla/daemon";
 import type { SecretStore } from "../connectors/secrets.js";
 import { isLocalOrPrivateNetworkUrl } from "../companion/fleet.js";
+
+function readGeminiSelectedAuthType(homeRoot: string): string | null {
+  try {
+    const settingsPath = join(homeRoot, ".gemini", "settings.json");
+    if (!existsSync(settingsPath)) return null;
+    const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    const security = raw["security"] as Record<string, unknown> | undefined;
+    const auth = security?.["auth"] as Record<string, unknown> | undefined;
+    const selected = typeof auth?.["selectedType"] === "string"
+      ? auth["selectedType"].trim()
+      : typeof raw["selectedAuthType"] === "string"
+        ? (raw["selectedAuthType"] as string).trim()
+        : "";
+    return selected || null;
+  } catch {
+    return null;
+  }
+}
 
 function windowsToWslPath(p: string): string | null {
   try {
@@ -154,6 +173,17 @@ export class ProfileIsolator {
       }
     }
 
+    if (!options.viaWsl) {
+      const nodeDir = dirname(process.execPath);
+      const pathKey = "PATH" in env ? "PATH" : "Path" in env ? "Path" : "PATH";
+      const existingPath = env[pathKey] ?? "";
+      const pathEntries = existingPath.split(delimiter).filter(Boolean);
+      if (nodeDir && !pathEntries.includes(nodeDir)) {
+        env[pathKey] = existingPath ? `${nodeDir}${delimiter}${existingPath}` : nodeDir;
+      }
+      env["ANCILLA_NODE"] = process.execPath;
+    }
+
     if (!options.accountId || options.providerId === "muse" || options.providerId === "api") {
       return env;
     }
@@ -218,6 +248,7 @@ export class ProfileIsolator {
     account?: ProviderAccountRecord | null;
     binaryAvailable: boolean;
     binaryPath?: string | null;
+    nodeEntryPath?: string | null;
     runtime?: MuseRuntime | "builtin";
     distro?: string | null;
     platform?: string;
@@ -257,6 +288,16 @@ export class ProfileIsolator {
     }
 
     if (!options.binaryAvailable) {
+      const descriptor = descriptorForProvider(providerId);
+      if (descriptor.npmPackage) {
+        return {
+          state: "unauthenticated",
+          summary: `Sign in with ${descriptor.vendorName} — Ancilla sets up everything automatically.`,
+          email: null,
+          planTier: null,
+          authMethod: null,
+        };
+      }
       return {
         state: "unknown",
         summary: "CLI not installed",
@@ -279,6 +320,7 @@ export class ProfileIsolator {
           runtime,
           distro: options.distro,
           binaryPath: account?.binaryPath ?? options.binaryPath,
+          nodeEntryPath: options.nodeEntryPath,
           args: ["auth", "status", "--json"],
         });
         const res = await exec(plan.command, plan.args, { env, timeoutMs: 6_000 });
@@ -296,7 +338,7 @@ export class ProfileIsolator {
               : null;
           return {
             state: loggedIn ? "authenticated" : "unauthenticated",
-            summary: loggedIn ? `Signed in${subType ? ` (${subType})` : ""}` : "Run `claude auth login` to sign in",
+            summary: loggedIn ? `Signed in${subType ? ` (${subType})` : ""}` : "Sign in to connect Claude Code",
             email,
             planTier: subType,
             authMethod,
@@ -315,6 +357,7 @@ export class ProfileIsolator {
           runtime,
           distro: options.distro,
           binaryPath: account?.binaryPath ?? options.binaryPath,
+          nodeEntryPath: options.nodeEntryPath,
           args: ["login", "status"],
         });
         const res = await exec(plan.command, plan.args, { env, timeoutMs: 6_000 });
@@ -331,7 +374,7 @@ export class ProfileIsolator {
         if (/not logged in/i.test(combined) || res.exitCode !== 0) {
           return {
             state: "unauthenticated",
-            summary: "Run `codex login` to sign in with ChatGPT",
+            summary: "Sign in to connect your ChatGPT subscription",
             email: null,
             planTier: null,
             authMethod: null,
@@ -340,6 +383,45 @@ export class ProfileIsolator {
       } catch {
         /* fall through */
       }
+    }
+
+    if (providerId === "gemini" && !viaWsl) {
+      const geminiHome = env["GEMINI_CLI_HOME"]?.trim() || homedir();
+      const selectedType = readGeminiSelectedAuthType(geminiHome);
+      if (selectedType === "oauth-personal") {
+        return {
+          state: "authenticated",
+          summary: "Signed in with Google",
+          email: null,
+          planTier: null,
+          authMethod: "oauth-personal",
+        };
+      }
+      if (selectedType) {
+        return {
+          state: "ready",
+          summary: "Configured in Gemini CLI",
+          email: null,
+          planTier: null,
+          authMethod: selectedType,
+        };
+      }
+      if (env["GEMINI_API_KEY"]?.trim() || env["GOOGLE_API_KEY"]?.trim()) {
+        return {
+          state: "ready",
+          summary: "Using ambient Google API key",
+          email: null,
+          planTier: null,
+          authMethod: "api-key",
+        };
+      }
+      return {
+        state: "unauthenticated",
+        summary: "Sign in with Google to use AI Pro, AI Ultra, or Gemini Code Assist",
+        email: null,
+        planTier: null,
+        authMethod: null,
+      };
     }
 
     // For ACP CLIs without a non-interactive JSON status flag, check only directory emptiness on named profiles

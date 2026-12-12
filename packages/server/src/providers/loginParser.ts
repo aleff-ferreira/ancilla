@@ -28,23 +28,36 @@ function isValidDeviceCode(candidate: string | null | undefined): candidate is s
   return /^[A-Z0-9]{3,12}(?:-[A-Z0-9]{3,12})+$/i.test(trimmed) || /^[A-Z0-9]{6,12}$/i.test(trimmed);
 }
 
+const AUTH_URL_HINT_RE =
+  /(?:oauth|authorize|\/login\b|\/auth\b|\/device\b|accounts\.google\.com|codeassist\.google\.com|claude\.com|auth\.openai\.com|github\.com\/login)/i;
+
 /**
- * Parses stdout/stderr from CLI sign-in commands (`claude auth login`, `codex login`, `copilot login`, etc.).
+ * Parses stdout/stderr from CLI sign-in commands (`claude auth login`, `codex login`, `copilot login`, `gemini --acp`, etc.).
  * Preserves full OAuth query strings (`&client_id=...&state=...`), ignores `?code=true` / `response_type=code`,
- * extracts genuine device codes (`ABCD-1234`), and detects interactive paste-code prompts.
+ * extracts genuine device codes (`ABCD-1234`), prefers the newest OAuth URL on retries, and detects interactive paste-code prompts.
  */
 export function parseProviderLoginOutput(raw: string): ParsedProviderLoginOutput {
   const cleaned = stripTerminalAnsi(raw);
   const urlRegex = /https:\/\/[^\s"'<>)\]`]+/gi;
-  const match = urlRegex.exec(cleaned);
+  const matches: { raw: string; index: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = urlRegex.exec(cleaned)) !== null) {
+    if (m[0]) {
+      matches.push({ raw: m[0], index: m.index });
+    }
+  }
+
+  const chosen =
+    [...matches].reverse().find((entry) => AUTH_URL_HINT_RE.test(entry.raw)) ??
+    matches[0] ??
+    null;
 
   let url: string | null = null;
   let urlComplete = false;
-  if (match && match[0]) {
-    const rawMatched = match[0];
-    const afterIdx = match.index + rawMatched.length;
+  if (chosen) {
+    const afterIdx = chosen.index + chosen.raw.length;
     urlComplete = afterIdx < cleaned.length && /\s/.test(cleaned[afterIdx] ?? "");
-    url = rawMatched.replace(/[.,;:!?]+$/, "");
+    url = chosen.raw.replace(/[.,;:!?]+$/, "");
   }
 
   let code: string | null = null;
@@ -80,7 +93,8 @@ export function parseProviderLoginOutput(raw: string): ParsedProviderLoginOutput
     const lowerUrl = decodeURIComponentSafe(url).toLowerCase();
     callbackNeedsCode =
       lowerUrl.includes("platform.claude.com/oauth/code/callback") ||
-      lowerUrl.includes("console.anthropic.com/oauth/code/callback");
+      lowerUrl.includes("console.anthropic.com/oauth/code/callback") ||
+      lowerUrl.includes("codeassist.google.com/authcode");
   }
 
   const promptNeedsCode =
@@ -104,12 +118,15 @@ function decodeURIComponentSafe(value: string): string {
   }
 }
 
+const IGNORED_LOGIN_STDERR_RE =
+  /^(?:at\s+|paste\s+code\s+here|if\s+(?:the\s+|your\s+)?browser|error\s+accessing\s+installation\s+id\s+file|ripgrep\s+is\s+not\s+available|skipping\s+project\s+agents|project\s+hooks\s+disabled)/i;
+
 export function extractLoginFailureMessage(raw: string): string | null {
   const cleaned = stripTerminalAnsi(raw).replace(/\r/g, "");
   const lines = cleaned
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !/^paste\s+code\s+here/i.test(line) && !/^if\s+(?:the\s+|your\s+)?browser/i.test(line));
+    .filter((line) => line.length > 0 && !IGNORED_LOGIN_STDERR_RE.test(line));
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
     if (/(?:error|failed|invalid|expired|denied|unauthorized|unable\s+to)/i.test(line)) {

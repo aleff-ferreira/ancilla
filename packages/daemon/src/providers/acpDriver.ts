@@ -335,12 +335,25 @@ export class AcpAgentHost implements AgentHost {
     modelId: string | null;
     sessionPolicy?: SessionExecutionPolicy;
   }): Promise<{ externalSessionId?: string | null; modelId?: string | null }> {
-    const res = asRecord(
-      await this.peer.request("session/new", {
+    let rawRes: unknown;
+    try {
+      rawRes = await this.peer.request("session/new", {
         cwd: opts.workspaceRoot,
         mcpServers: [],
-      }),
-    );
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        this.providerId === "gemini" &&
+        /Gemini API key is missing|Authentication required|Please set an Auth method/i.test(msg)
+      ) {
+        throw new Error(
+          "Sign in with your Google account in Settings -> Providers (Gemini CLI) to use Google AI Pro, AI Ultra, or Gemini Code Assist.",
+        );
+      }
+      throw error;
+    }
+    const res = asRecord(rawRes);
     const extId = str(res?.["sessionId"]);
     const currentModel = this.captureModelsFromSessionReply(res);
     const chosenModel = opts.modelId ?? currentModel;

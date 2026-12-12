@@ -369,10 +369,11 @@ export type AccountLoginState =
 export interface ProviderAccountLoginState {
   readonly providerId: import("../types.js").ProviderId;
   readonly accountId: string | null;
-  readonly status: "starting" | "waiting" | "done" | "interactive" | "error";
+  readonly status: "starting" | "preparing" | "waiting" | "done" | "interactive" | "error";
   readonly url: string | null;
   readonly code: string | null;
   readonly needsCodeInput?: boolean;
+  readonly canSwitchToCodeFlow?: boolean;
   readonly submittingCode?: boolean;
   readonly loginId?: string;
   readonly terminalCommand?: string;

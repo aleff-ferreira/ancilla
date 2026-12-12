@@ -721,8 +721,8 @@ export function modelMenu(source: ModelMenuSource, options: ModelMenuOptions): M
   const providerUnauthed = Boolean(
     !isMuse &&
     scopeProvider !== "api" &&
-    providerView?.binary.available &&
-    providerView.loginArgs &&
+    (providerView?.binary.available || providerView?.autoProvision) &&
+    (providerView?.loginArgs || providerView?.supportsInAppLogin || providerView?.autoProvision) &&
     providerAuth?.state === "unauthenticated",
   );
   const account = isMuse && effectiveAccountId

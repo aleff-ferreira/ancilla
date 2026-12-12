@@ -882,9 +882,14 @@ export class WebAncillaClient implements AncillaClient {
     await callDaemon("DELETE", `/api/providers/accounts/${uriEncode(targetId)}`);
   }
 
-  public async loginProvider(targetProvider: ProviderId, targetAccount: string | null = null): Promise<ProviderLoginResult> {
+  public async loginProvider(
+    targetProvider: ProviderId,
+    targetAccount: string | null = null,
+    options?: { codeFlow?: boolean },
+  ): Promise<ProviderLoginResult> {
     return callDaemon<ProviderLoginResult>("POST", `/api/providers/${uriEncode(targetProvider)}/login`, {
       ...(targetAccount ? { accountId: targetAccount } : {}),
+      ...(options?.codeFlow ? { codeFlow: true } : {}),
     });
   }
 

@@ -320,7 +320,11 @@ export interface AncillaClient {
   createProviderAccount?(rawPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   updateProviderAccount?(targetId: string, deltaPayload: Record<string, unknown>): Promise<ProviderAccountView>;
   deleteProviderAccount?(targetId: string): Promise<void>;
-  loginProvider?(targetProviderId: ProviderId, targetAccountId?: string | null): Promise<ProviderLoginResult>;
+  loginProvider?(
+    targetProviderId: ProviderId,
+    targetAccountId?: string | null,
+    options?: { codeFlow?: boolean },
+  ): Promise<ProviderLoginResult>;
   providerLoginProgress?(targetProviderId: ProviderId, currentLoginId: string, targetAccountId?: string | null): Promise<AccountLoginProgress>;
   submitProviderLoginCode?(
     targetProviderId: ProviderId,

@@ -55,6 +55,7 @@ export interface ProviderBinaryInfo {
   binaryPath: string | null;
   distro: string | null;
   version: string | null;
+  managed?: boolean;
 }
 
 export interface ProviderAccountView {
@@ -85,6 +86,8 @@ export interface ProviderView {
   loginArgs: readonly string[] | null;
   installDocsUrl: string | null;
   usageDashboardUrl: string | null;
+  autoProvision?: boolean;
+  supportsInAppLogin?: boolean;
   capabilities: ProviderCapabilities;
   binary: ProviderBinaryInfo;
   ambientKeyOverrides: string[];
@@ -113,10 +116,11 @@ export interface ProviderQuotaView {
 }
 
 export interface ProviderLoginResult {
-  status: "waiting" | "done" | "interactive" | "error";
+  status: "preparing" | "waiting" | "done" | "interactive" | "error";
   url: string | null;
   code: string | null;
   needsCodeInput?: boolean;
+  canSwitchToCodeFlow?: boolean;
   loginId: string;
   terminalCommand: string;
   message?: string;
@@ -848,10 +852,12 @@ export type AccountLoginResult =
   | { fallback: string };
 
 export interface AccountLoginProgress {
-  status: "waiting" | "done" | "error" | "idle";
+  status: "preparing" | "waiting" | "interactive" | "done" | "error" | "idle";
   url?: string | null;
   code?: string | null;
   needsCodeInput?: boolean;
+  canSwitchToCodeFlow?: boolean;
+  terminalCommand?: string;
   message?: string;
 }
 

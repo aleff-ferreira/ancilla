@@ -109,6 +109,7 @@ import {
 import { ApiAgentHost, extractKnownModelMeta } from "./providers/apiAgentHost.js";
 import { evaluateCertaintyGate } from "./providers/localHarness.js";
 import { extractLoginFailureMessage, parseProviderLoginOutput } from "./providers/loginParser.js";
+import { managedCliRootForDataDir, ProviderCliInstaller } from "./providers/cliInstaller.js";
 import {
   META_MUSE_CODE_MODEL_IDS,
   buildAuthenticatedMuseFallbackCatalog,
@@ -325,10 +326,10 @@ export interface LoginChild {
 export type LoginSpawn = (cmd: string, args: string[], options: { env: Record<string, string> }) => LoginChild;
 
 const defaultLoginSpawn: LoginSpawn = (cmd, args, opts) => {
-  const mergedEnv = { ...process.env, ...opts.env };
+  const effectiveEnv = Object.keys(opts.env).length > 0 ? opts.env : process.env;
   return spawn(cmd, args, {
     cwd: homedir(),
-    env: mergedEnv,
+    env: effectiveEnv,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   }) as unknown as LoginChild;
@@ -364,6 +365,7 @@ export interface ServerOptions {
   shellRunner?: ShellRunner;
   loginSpawn?: LoginSpawn;
   linuxInstaller?: LinuxMuseInstaller;
+  providerCliInstaller?: ProviderCliInstaller;
   subscriptionReader?: MuseSubscriptionReader;
   wslQuota?: {
     localPath?: (distro: string, linuxPath: string) => string | null | Promise<string | null>;
@@ -1105,6 +1107,7 @@ export class AncillaServer {
   private store!: AncillaStore;
   private readonly profiles: ProfileManager;
   private readonly linuxInstaller: LinuxMuseInstaller;
+  private readonly providerCliInstaller: ProviderCliInstaller;
   private readonly hosts = new Map<string, ManagedHost>();
   private readonly temporaryGeneralWorkspaces = new Set<string>();
   private readonly starting = new Map<string, Promise<ManagedHost>>();
@@ -1192,6 +1195,7 @@ export class AncillaServer {
       | "profiles"
       | "loginSpawn"
       | "linuxInstaller"
+      | "providerCliInstaller"
       | "subscriptionReader"
       | "wslQuota"
       | "researchEngine"
@@ -1262,11 +1266,14 @@ export class AncillaServer {
     string,
     {
       loginId: string;
-      status: "waiting" | "done" | "error";
+      status: "preparing" | "waiting" | "interactive" | "done" | "error";
       message?: string;
       url?: string | null;
       code?: string | null;
       needsCodeInput?: boolean;
+      canSwitchToCodeFlow?: boolean;
+      terminalCommand?: string;
+      abortPrepare?: AbortController;
       waiters?: (() => void)[];
     }
   >();
@@ -1427,6 +1434,16 @@ export class AncillaServer {
     this.linuxInstaller =
       serverOpts.linuxInstaller ??
       new LinuxMuseInstaller({ platform: this.options.platform, home: this.options.home });
+
+    this.providerCliInstaller =
+      serverOpts.providerCliInstaller ??
+      new ProviderCliInstaller({
+        managedCliRoot: managedCliRootForDataDir(this.options.dataDir),
+        platform:
+          this.options.platform === "win32" || this.options.platform === "darwin" || this.options.platform === "linux"
+            ? this.options.platform
+            : process.platform,
+      });
 
     this.subscriptionReader =
       serverOpts.subscriptionReader ??
@@ -5876,6 +5893,10 @@ export class AncillaServer {
     this.wakeStartWaiters();
     this.subscriptionReader.close();
     await this.linuxInstaller.close();
+    await this.providerCliInstaller.close();
+    for (const attempt of this.loginAttempts.values()) {
+      attempt.abortPrepare?.abort();
+    }
     for (const child of this.loginChildren.values()) child.kill();
     this.loginChildren.clear();
     if (this.changeTimer !== null) {
@@ -8523,6 +8544,8 @@ export class AncillaServer {
         ...(attempt.url !== undefined ? { url: attempt.url } : {}),
         ...(attempt.code !== undefined ? { code: attempt.code } : {}),
         ...(attempt.needsCodeInput !== undefined ? { needsCodeInput: attempt.needsCodeInput } : {}),
+        ...(attempt.canSwitchToCodeFlow !== undefined ? { canSwitchToCodeFlow: attempt.canSwitchToCodeFlow } : {}),
+        ...(attempt.terminalCommand !== undefined ? { terminalCommand: attempt.terminalCommand } : {}),
         ...(attempt.message ? { message: attempt.message } : {}),
       });
       return true;
@@ -8541,9 +8564,10 @@ export class AncillaServer {
           const attempt = this.loginAttempts.get(key);
           const matches = attempt && attempt.loginId === url.searchParams.get("loginId");
           if (method === "DELETE") {
-            if (matches && attempt.status === "waiting") {
+            if (matches && (attempt.status === "waiting" || attempt.status === "preparing")) {
               attempt.status = "error";
               attempt.message = "Sign-in was cancelled. Start again for a new code.";
+              attempt.abortPrepare?.abort();
               this.loginChildren.get(key)?.kill();
             }
             this.json(res, 200, { ok: true });
@@ -8570,9 +8594,10 @@ export class AncillaServer {
           const attempt = this.loginAttempts.get(key);
           const matches = attempt && attempt.loginId === url.searchParams.get("loginId");
           if (method === "DELETE") {
-            if (matches && attempt.status === "waiting") {
+            if (matches && (attempt.status === "waiting" || attempt.status === "preparing")) {
               attempt.status = "error";
               attempt.message = "Sign-in was cancelled.";
+              attempt.abortPrepare?.abort();
               this.loginChildren.get(key)?.kill();
             }
             this.json(res, 200, { ok: true });
@@ -8586,6 +8611,8 @@ export class AncillaServer {
                     ...(attempt.url !== undefined ? { url: attempt.url } : {}),
                     ...(attempt.code !== undefined ? { code: attempt.code } : {}),
                     ...(attempt.needsCodeInput !== undefined ? { needsCodeInput: attempt.needsCodeInput } : {}),
+                    ...(attempt.canSwitchToCodeFlow !== undefined ? { canSwitchToCodeFlow: attempt.canSwitchToCodeFlow } : {}),
+                    ...(attempt.terminalCommand !== undefined ? { terminalCommand: attempt.terminalCommand } : {}),
                     ...(attempt.message ? { message: attempt.message } : {}),
                   }
                 : { status: "idle" },
@@ -8596,10 +8623,11 @@ export class AncillaServer {
         if (method === "POST") {
           const body = await this.readBody(req);
           const accountId = str(body["accountId"]) ?? accountIdParam;
+          const codeFlow = body["codeFlow"] === true;
           const key = `provider:${rawProvider}:${accountId ?? ""}`;
           const generation = (this.loginStartGenerations.get(key) ?? 0) + 1;
           this.loginStartGenerations.set(key, generation);
-          this.json(res, 200, await this.runProviderLogin(rawProvider, accountId, generation));
+          this.json(res, 200, await this.runProviderLogin(rawProvider, accountId, generation, { codeFlow }));
           return true;
         }
       }
@@ -15046,6 +15074,10 @@ export class AncillaServer {
     this.notifySessionsChange();
   }
 
+  private managedCliRoot(): string | null {
+    return this.providerCliInstaller.rootDir();
+  }
+
   private async probeProvidersCached(refresh: boolean): Promise<Record<string, ProviderBinaryProbe>> {
     const now = Date.now();
     if (!refresh && this.providerProbeCache && now - this.providerProbeCache.at < 30_000) {
@@ -15056,6 +15088,7 @@ export class AncillaServer {
       platform: this.options.platform,
       preference: this.options.runtime,
       distro: this.options.distro,
+      managedCliRoot: this.managedCliRoot(),
     });
     const probes: Record<string, ProviderBinaryProbe> = { ...builtins };
     // Align Muse availability with `environment()` so explicit missing `--muse` paths never report available,
@@ -15110,6 +15143,7 @@ export class AncillaServer {
             preference: this.options.runtime,
             distro: this.options.distro,
             configuredPath: customAccount?.binaryPath ?? undefined,
+            managedCliRoot: this.managedCliRoot(),
           });
         }
 
@@ -15124,6 +15158,8 @@ export class AncillaServer {
             loginArgs: descriptor.loginArgs,
             installDocsUrl: descriptor.installDocsUrl,
             usageDashboardUrl: descriptor.usageDashboardUrl,
+            autoProvision: this.options.platform === "linux",
+            supportsInAppLogin: true,
             capabilities: {
               ...descriptor.capabilities,
               quotaSupport: mapQuotaSupportForUi(descriptor.capabilities.quotaSupport),
@@ -15155,6 +15191,7 @@ export class AncillaServer {
                 account: null,
                 binaryAvailable: probe.available,
                 binaryPath: probe.binaryPath,
+                nodeEntryPath: probe.nodeEntryPath,
                 runtime: probe.runtime,
                 distro: probe.distro,
                 platform: this.options.platform,
@@ -15169,6 +15206,7 @@ export class AncillaServer {
               account: acc,
               binaryAvailable: Boolean(acc.binaryPath) || probe.available,
               binaryPath: acc.binaryPath ?? probe.binaryPath,
+              nodeEntryPath: acc.binaryPath ? null : probe.nodeEntryPath,
               runtime: (acc.runtimeOverride as MuseRuntime | null) ?? probe.runtime,
               distro: probe.distro,
               platform: this.options.platform,
@@ -15194,6 +15232,8 @@ export class AncillaServer {
           loginArgs: descriptor.loginArgs,
           installDocsUrl: descriptor.installDocsUrl,
           usageDashboardUrl: descriptor.usageDashboardUrl,
+          autoProvision: this.providerCliInstaller.canInstall(providerId),
+          supportsInAppLogin: Boolean((descriptor.loginArgs && descriptor.loginArgs.length > 0) || descriptor.acpAuthMethodId),
           capabilities: {
             ...descriptor.capabilities,
             quotaSupport: mapQuotaSupportForUi(descriptor.capabilities.quotaSupport),
@@ -15473,6 +15513,7 @@ export class AncillaServer {
         preference: (account?.runtimeOverride as RuntimePreference | null) ?? this.options.runtime,
         distro: this.options.distro,
         configuredPath: account?.binaryPath ?? undefined,
+        managedCliRoot: this.managedCliRoot(),
       });
     }
     if (!probe.available && !account?.binaryPath) {
@@ -15485,6 +15526,7 @@ export class AncillaServer {
       account,
       binaryAvailable: true,
       binaryPath: account?.binaryPath ?? probe.binaryPath,
+      nodeEntryPath: account?.binaryPath ? null : probe.nodeEntryPath,
       runtime: (account?.runtimeOverride as MuseRuntime | null) ?? probe.runtime,
       distro: probe.distro,
       platform: this.options.platform,
@@ -15667,7 +15709,24 @@ export class AncillaServer {
           preference: (account?.runtimeOverride as RuntimePreference | null) ?? this.options.runtime,
           distro: this.options.distro,
           configuredPath: account?.binaryPath ?? undefined,
+          managedCliRoot: this.managedCliRoot(),
         });
+        if (!probe.available && !account?.binaryPath && this.providerCliInstaller.canInstall(providerId)) {
+          try {
+            await this.providerCliInstaller.ensureInstalled(providerId);
+            this.providerProbeCache = null;
+            probe = await probeProviderBinary(providerId, {
+              exec: this.options.exec,
+              platform: this.options.platform,
+              preference: (account?.runtimeOverride as RuntimePreference | null) ?? this.options.runtime,
+              distro: this.options.distro,
+              managedCliRoot: this.managedCliRoot(),
+            });
+          } catch (installErr) {
+            const detail = installErr instanceof Error ? installErr.message : String(installErr);
+            throw new HttpError(503, `Could not set up ${label} automatically: ${detail}`);
+          }
+        }
         if (!probe.available && !account?.binaryPath) {
           const docsHint = descriptor.installDocsUrl ? ` See ${descriptor.installDocsUrl}.` : "";
           throw new HttpError(
@@ -15686,6 +15745,7 @@ export class AncillaServer {
         runtime,
         distro: probe?.distro ?? this.wslDistro(),
         binaryPath: account?.binaryPath ?? probe?.binaryPath ?? null,
+        nodeEntryPath: account?.binaryPath ? null : (probe?.nodeEntryPath ?? null),
         customArgs: account && account.customArgs.length > 0 ? account.customArgs : null,
         cwd: this.spawnCwdFor(cwd),
         sandboxDisabled: isOrchestratorPosture ? false : this.store.getSandboxSettings().disabled,
@@ -15803,6 +15863,7 @@ export class AncillaServer {
     providerId: ProviderId,
     accountId: string | null,
     generation: number,
+    options: { codeFlow?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     if (providerId === "api") {
       throw new HttpError(400, "API providers authenticate with an API key in Settings -> Providers.");
@@ -15813,14 +15874,178 @@ export class AncillaServer {
       throw new HttpError(400, `Unknown ${descriptor.displayName} account "${accountId}".`);
     }
 
-    const isolator = this.profilesFor();
+    const key = `provider:${providerId}:${accountId ?? ""}`;
     const probe = await probeProviderBinary(providerId, {
       exec: this.options.exec,
       platform: this.options.platform,
       preference: (account?.runtimeOverride as RuntimePreference | null) ?? this.options.runtime,
       distro: this.options.distro,
       configuredPath: account?.binaryPath ?? undefined,
+      managedCliRoot: this.managedCliRoot(),
     });
+
+    if (this.closed || this.loginStartGenerations.get(key) !== generation) {
+      throw new HttpError(409, "A newer sign-in request replaced this one.");
+    }
+
+    const previousAttempt = this.loginAttempts.get(key);
+    if (previousAttempt?.abortPrepare) {
+      previousAttempt.abortPrepare.abort();
+    }
+    const previousChild = this.loginChildren.get(key);
+    if (previousChild) {
+      previousChild.kill();
+      this.loginChildren.delete(key);
+    }
+
+    if (!probe.available && !account?.binaryPath) {
+      if (!this.providerCliInstaller.canInstall(providerId)) {
+        throw new HttpError(
+          503,
+          `${descriptor.displayName} (${descriptor.binaryName ?? providerId}) is not available on this host.`,
+        );
+      }
+      const abortPrepare = new AbortController();
+      const attempt = {
+        loginId: randomUUID(),
+        status: "preparing" as "preparing" | "waiting" | "interactive" | "done" | "error",
+        message: `Setting up ${descriptor.displayName} automatically… You'll be asked to sign in in a moment.`,
+        url: null as string | null,
+        code: null as string | null,
+        needsCodeInput: false,
+        canSwitchToCodeFlow: false,
+        terminalCommand: "",
+        abortPrepare: abortPrepare as AbortController | undefined,
+        waiters: [] as (() => void)[],
+      };
+      this.loginAttempts.set(key, attempt);
+
+      void (async () => {
+        try {
+          await this.providerCliInstaller.ensureInstalled(providerId, {
+            signal: abortPrepare.signal,
+            onProgress: (msg) => {
+              if (attempt.status === "preparing") {
+                attempt.message = msg;
+              }
+            },
+          });
+          if (
+            this.closed ||
+            abortPrepare.signal.aborted ||
+            this.loginStartGenerations.get(key) !== generation ||
+            attempt.status !== "preparing"
+          ) {
+            return;
+          }
+          this.providerProbeCache = null;
+          const readyProbe = await probeProviderBinary(providerId, {
+            exec: this.options.exec,
+            platform: this.options.platform,
+            preference: (account?.runtimeOverride as RuntimePreference | null) ?? this.options.runtime,
+            distro: this.options.distro,
+            managedCliRoot: this.managedCliRoot(),
+          });
+          if (
+            this.closed ||
+            abortPrepare.signal.aborted ||
+            this.loginStartGenerations.get(key) !== generation ||
+            attempt.status !== "preparing"
+          ) {
+            return;
+          }
+          attempt.abortPrepare = undefined;
+          if (!readyProbe.available) {
+            attempt.status = "error";
+            attempt.message = `${descriptor.displayName} finished setting up, but could not be verified. Choose Try again.`;
+            return;
+          }
+          attempt.status = "waiting";
+          attempt.message = `Starting ${descriptor.displayName} sign-in…`;
+          await this.launchProviderLoginProcess({
+            key,
+            providerId,
+            accountId,
+            account,
+            probe: readyProbe,
+            generation,
+            attempt,
+            codeFlow: options.codeFlow === true,
+          }).catch((err) => {
+            if (attempt.status === "waiting" || attempt.status === "preparing") {
+              attempt.status = "error";
+              attempt.message = err instanceof Error ? err.message : String(err);
+            }
+          });
+        } catch (err) {
+          if (attempt.status === "preparing" && !abortPrepare.signal.aborted) {
+            const detail = err instanceof Error ? err.message : String(err);
+            attempt.status = "error";
+            attempt.message = `Could not set up ${descriptor.displayName} automatically: ${detail}`;
+          }
+        }
+      })();
+
+      return {
+        status: "preparing",
+        url: null,
+        code: null,
+        needsCodeInput: false,
+        canSwitchToCodeFlow: false,
+        loginId: attempt.loginId,
+        terminalCommand: "",
+        message: attempt.message,
+      };
+    }
+
+    const attempt = {
+      loginId: randomUUID(),
+      status: "waiting" as "preparing" | "waiting" | "interactive" | "done" | "error",
+      message: undefined as string | undefined,
+      url: null as string | null,
+      code: null as string | null,
+      needsCodeInput: false,
+      canSwitchToCodeFlow: false,
+      terminalCommand: "",
+      waiters: [] as (() => void)[],
+    };
+    this.loginAttempts.set(key, attempt);
+    return this.launchProviderLoginProcess({
+      key,
+      providerId,
+      accountId,
+      account,
+      probe,
+      generation,
+      attempt,
+      codeFlow: options.codeFlow === true,
+    });
+  }
+
+  private async launchProviderLoginProcess(ctx: {
+    key: string;
+    providerId: ProviderId;
+    accountId: string | null;
+    account: ProviderAccountRecord | null;
+    probe: ProviderBinaryProbe;
+    generation: number;
+    attempt: {
+      loginId: string;
+      status: "preparing" | "waiting" | "interactive" | "done" | "error";
+      message?: string;
+      url?: string | null;
+      code?: string | null;
+      needsCodeInput?: boolean;
+      canSwitchToCodeFlow?: boolean;
+      terminalCommand?: string;
+      waiters?: (() => void)[];
+    };
+    codeFlow: boolean;
+    retriedCodeFlow?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const { key, providerId, accountId, account, probe, generation, attempt } = ctx;
+    const descriptor = descriptorForProvider(providerId);
+    const isolator = this.profilesFor();
     const runtime =
       (account?.runtimeOverride as MuseRuntime | null) ??
       (probe.runtime !== "builtin" ? probe.runtime : "posix");
@@ -15835,16 +16060,30 @@ export class AncillaServer {
       this.options.platform !== "darwin" &&
       !process.env["DISPLAY"] &&
       !process.env["WAYLAND_DISPLAY"];
-    if (viaWsl || headlessPosix || remoteDeployment) {
-      loginEnv["BROWSER"] = "/bin/true";
-      if (viaWsl) {
-        const currentWslEnv = loginEnv["WSLENV"]?.trim();
-        const entries = currentWslEnv ? currentWslEnv.split(":").filter(Boolean) : [];
-        if (!entries.some((e) => e === "BROWSER" || e.startsWith("BROWSER/"))) {
-          entries.push("BROWSER");
-        }
-        loginEnv["WSLENV"] = entries.join(":");
+
+    const appendWslVar = (name: string) => {
+      const currentWslEnv = loginEnv["WSLENV"]?.trim();
+      const entries = currentWslEnv ? currentWslEnv.split(":").filter(Boolean) : [];
+      if (!entries.some((e) => e === name || e.startsWith(`${name}/`))) {
+        entries.push(name);
       }
+      loginEnv["WSLENV"] = entries.join(":");
+    };
+
+    const acpAuthMethodId = descriptor.acpAuthMethodId ?? null;
+    const isAcpOAuth = Boolean(acpAuthMethodId);
+    const useCodeFlow = isAcpOAuth && (ctx.codeFlow || viaWsl || headlessPosix || remoteDeployment);
+
+    if (isAcpOAuth) {
+      if (useCodeFlow) {
+        loginEnv["NO_BROWSER"] = "true";
+        if (viaWsl) appendWslVar("NO_BROWSER");
+      } else {
+        delete loginEnv["NO_BROWSER"];
+      }
+    } else if (viaWsl || headlessPosix || remoteDeployment) {
+      loginEnv["BROWSER"] = "/bin/true";
+      if (viaWsl) appendWslVar("BROWSER");
     }
 
     const binaryDisplay = account?.binaryPath ?? probe.binaryPath ?? descriptor.binaryName ?? providerId;
@@ -15871,44 +16110,36 @@ export class AncillaServer {
     const terminalCommand = loginArgs && loginArgs.length > 0
       ? `${envPrefix}${binaryDisplay} ${loginArgs.join(" ")}`
       : `${envPrefix}${binaryDisplay}`;
+    attempt.terminalCommand = terminalCommand;
 
-    const key = `provider:${providerId}:${accountId ?? ""}`;
     if (this.closed || this.loginStartGenerations.get(key) !== generation) {
       throw new HttpError(409, "A newer sign-in request replaced this one.");
     }
 
-    if (!loginArgs || loginArgs.length === 0) {
-      const loginId = randomUUID();
-      this.loginAttempts.set(key, {
-        loginId,
-        status: "done",
-        message: `Run \`${terminalCommand}\` in a terminal once to complete interactive sign-in.`,
-      });
+    if (!isAcpOAuth && (!loginArgs || loginArgs.length === 0)) {
+      attempt.status = "interactive";
+      attempt.message = `Run \`${terminalCommand}\` in a terminal once to complete interactive sign-in.`;
       return {
         status: "interactive",
         url: null,
         code: null,
         needsCodeInput: false,
-        loginId,
+        canSwitchToCodeFlow: false,
+        loginId: attempt.loginId,
         terminalCommand,
-        message: `Run \`${terminalCommand}\` in a terminal once to complete interactive sign-in.`,
+        message: attempt.message,
       };
     }
 
-    if (!probe.available && !account?.binaryPath) {
-      throw new HttpError(
-        503,
-        `${descriptor.displayName} CLI (${descriptor.binaryName ?? providerId}) is not installed. Run \`${terminalCommand}\` once installed.`,
-      );
-    }
-
+    const effectiveArgs = isAcpOAuth ? [...descriptor.serveArgs] : [...(loginArgs ?? [])];
     const plan = planProviderCli({
       providerId,
       platform: this.options.platform,
       runtime,
       distro: probe.distro ?? this.wslDistro(),
       binaryPath: account?.binaryPath ?? probe.binaryPath ?? null,
-      args: loginArgs,
+      nodeEntryPath: account?.binaryPath ? null : (probe.nodeEntryPath ?? null),
+      args: effectiveArgs,
     });
 
     const previous = this.loginChildren.get(key);
@@ -15917,28 +16148,19 @@ export class AncillaServer {
       this.loginChildren.delete(key);
     }
 
-    const attempt = {
-      loginId: randomUUID(),
-      status: "waiting" as "waiting" | "done" | "error",
-      message: undefined as string | undefined,
-      url: null as string | null,
-      code: null as string | null,
-      needsCodeInput: false,
-      waiters: [] as (() => void)[],
-    };
     const notifyWaiters = () => {
-      const list = attempt.waiters.splice(0, attempt.waiters.length);
+      const list = (attempt.waiters ?? []).splice(0, (attempt.waiters ?? []).length);
       for (const fn of list) {
         fn();
       }
     };
-    this.loginAttempts.set(key, attempt);
+
     let child: LoginChild;
     try {
       child = this.options.loginSpawn(plan.command, plan.args, { env: loginEnv });
     } catch {
       attempt.status = "error";
-      attempt.message = `${descriptor.displayName} could not start sign-in. You can also run \`${terminalCommand}\` in a terminal.`;
+      attempt.message = `${descriptor.displayName} could not start sign-in.`;
       throw new HttpError(503, attempt.message);
     }
     this.loginChildren.set(key, child);
@@ -15947,7 +16169,13 @@ export class AncillaServer {
     return new Promise((resolvePromise, reject) => {
       let settled = false;
       let accumulated = "";
+      let stdoutLineBuf = "";
+      let acpAuthSent = false;
+      let acpCompleted = false;
+      let retryingCodeFlow = false;
       let urlSettleTimer: ReturnType<typeof setTimeout> | null = null;
+      let browserOpenSettleTimer: ReturnType<typeof setTimeout> | null = null;
+      let stderrNotifyTimer: ReturnType<typeof setTimeout> | null = null;
       let completionTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         if (attempt.status === "waiting") {
           attempt.status = "error";
@@ -15958,19 +16186,32 @@ export class AncillaServer {
       }, LOGIN_COMPLETE_TIMEOUT_MS);
       completionTimer.unref?.();
 
-      const resolveWaiting = () => {
-        if (settled) return;
-        settled = true;
+      const clearTimers = () => {
         clearTimeout(timer);
         if (urlSettleTimer) {
           clearTimeout(urlSettleTimer);
           urlSettleTimer = null;
         }
+        if (browserOpenSettleTimer) {
+          clearTimeout(browserOpenSettleTimer);
+          browserOpenSettleTimer = null;
+        }
+        if (stderrNotifyTimer) {
+          clearTimeout(stderrNotifyTimer);
+          stderrNotifyTimer = null;
+        }
+      };
+
+      const resolveWaiting = () => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
         resolvePromise({
           status: "waiting",
-          url: attempt.url,
-          code: attempt.code,
-          needsCodeInput: attempt.needsCodeInput,
+          url: attempt.url ?? null,
+          code: attempt.code ?? null,
+          needsCodeInput: attempt.needsCodeInput ?? false,
+          canSwitchToCodeFlow: attempt.canSwitchToCodeFlow ?? false,
           loginId: attempt.loginId,
           terminalCommand,
           ...(attempt.message ? { message: attempt.message } : {}),
@@ -15979,22 +16220,196 @@ export class AncillaServer {
 
       const timer = setTimeout(() => {
         if (settled) return;
-        attempt.message = `Finish sign-in in your browser or run \`${terminalCommand}\` in a terminal.`;
+        attempt.message = isAcpOAuth
+          ? `Waiting for ${descriptor.displayName} sign-in…`
+          : `Finish sign-in in your browser or run \`${terminalCommand}\` in a terminal.`;
+        if (isAcpOAuth && !useCodeFlow) {
+          attempt.canSwitchToCodeFlow = true;
+        }
         resolveWaiting();
       }, 12_000);
       timer.unref?.();
 
-      const onData = (chunk: unknown) => {
-        accumulated = (accumulated + String(chunk)).slice(-32_768);
+      const completeSuccessfully = () => {
+        if (acpCompleted) return;
+        acpCompleted = true;
+        clearTimers();
+        if (completionTimer) {
+          clearTimeout(completionTimer);
+          completionTimer = null;
+        }
+        if (this.loginChildren.get(key) === child) this.loginChildren.delete(key);
+        this.providerProbeCache = null;
+        attempt.status = "done";
+        attempt.message = undefined;
+        notifyWaiters();
+        void this.onLoginCompleted(providerId, accountId);
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        if (!settled) {
+          settled = true;
+          resolvePromise({
+            status: "done",
+            url: attempt.url ?? null,
+            code: attempt.code ?? null,
+            needsCodeInput: attempt.needsCodeInput ?? false,
+            canSwitchToCodeFlow: false,
+            loginId: attempt.loginId,
+            terminalCommand,
+          });
+        }
+      };
+
+      const handleAcpJsonLine = (rawLine: string) => {
+        const cleaned = rawLine.replace(/\x1b\[[0-9;?<>]*[ -/]*[@-~]/g, "").trim();
+        const jsonMatch = /\{\s*"jsonrpc"\s*:\s*"2\.0"/.exec(cleaned);
+        if (!jsonMatch) return;
+        const candidate = cleaned.slice(jsonMatch.index);
+        if (!candidate.endsWith("}")) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(candidate) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (msg["jsonrpc"] !== "2.0") return;
+
+        if (msg["id"] === 1 && "result" in msg && !acpAuthSent) {
+          acpAuthSent = true;
+          const resultObj = asRecord(msg["result"]);
+          const methods = Array.isArray(resultObj?.["authMethods"]) ? resultObj["authMethods"] : [];
+          const hasPreferred = methods.some((m) => asRecord(m)?.["id"] === acpAuthMethodId);
+          const methodId = hasPreferred ? acpAuthMethodId! : (acpAuthMethodId ?? "oauth-personal");
+          if (child.stdin && !child.stdin.destroyed) {
+            const authReq = JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "authenticate",
+              params: { methodId },
+            });
+            child.stdin.write(`${authReq}\n`, "utf8");
+          }
+          if (!useCodeFlow) {
+            attempt.canSwitchToCodeFlow = true;
+            attempt.message =
+              `Sign-in opened in your browser. Choose your ${descriptor.vendorName} account and approve access — Ancilla will finish automatically.`;
+            browserOpenSettleTimer = setTimeout(() => {
+              browserOpenSettleTimer = null;
+              if (!settled && attempt.status === "waiting") {
+                resolveWaiting();
+              }
+            }, 1_500);
+            browserOpenSettleTimer.unref?.();
+          }
+          return;
+        }
+
+        if (msg["id"] === 2) {
+          if ("error" in msg) {
+            const errObj = asRecord(msg["error"]);
+            const errMsg = str(errObj?.["message"]) ?? `${descriptor.displayName} authentication failed.`;
+            if (!useCodeFlow && !ctx.retriedCodeFlow && /browser|xdg-open|display|ENOENT|open/i.test(errMsg)) {
+              retryingCodeFlow = true;
+              clearTimers();
+              if (completionTimer) {
+                clearTimeout(completionTimer);
+                completionTimer = null;
+              }
+              try {
+                child.kill();
+              } catch {
+                /* ignore */
+              }
+              attempt.message = undefined;
+              attempt.canSwitchToCodeFlow = false;
+              const fallbackPromise = this.launchProviderLoginProcess({
+                ...ctx,
+                codeFlow: true,
+                retriedCodeFlow: true,
+              });
+              if (!settled) {
+                settled = true;
+                resolvePromise(fallbackPromise);
+              } else {
+                void fallbackPromise.catch((err) => {
+                  if (attempt.status === "waiting") {
+                    attempt.status = "error";
+                    attempt.message = err instanceof Error ? err.message : String(err);
+                    notifyWaiters();
+                  }
+                });
+              }
+              return;
+            }
+            clearTimers();
+            if (completionTimer) {
+              clearTimeout(completionTimer);
+              completionTimer = null;
+            }
+            if (this.loginChildren.get(key) === child) this.loginChildren.delete(key);
+            attempt.status = "error";
+            attempt.message = errMsg;
+            notifyWaiters();
+            try {
+              child.kill();
+            } catch {
+              /* ignore */
+            }
+            if (!settled) {
+              settled = true;
+              resolvePromise({
+                status: "error",
+                url: attempt.url ?? null,
+                code: attempt.code ?? null,
+                needsCodeInput: attempt.needsCodeInput ?? false,
+                canSwitchToCodeFlow: false,
+                loginId: attempt.loginId,
+                terminalCommand,
+                message: attempt.message,
+              });
+            }
+            return;
+          }
+          if ("result" in msg) {
+            completeSuccessfully();
+          }
+        }
+      };
+
+      const onData = (chunk: unknown, isStdout: boolean) => {
+        if (acpCompleted || retryingCodeFlow) return;
+        const text = String(chunk);
+        if (isAcpOAuth && isStdout) {
+          stdoutLineBuf += text;
+          const lines = stdoutLineBuf.split(/\r?\n/);
+          stdoutLineBuf = lines.pop() ?? "";
+          for (const line of lines) {
+            handleAcpJsonLine(line);
+            if (acpCompleted || retryingCodeFlow) return;
+          }
+        }
+        accumulated = (accumulated + text).slice(-32_768);
         const parsed = parseProviderLoginOutput(accumulated);
+        const prevUrl = attempt.url ?? null;
         if (parsed.url) {
           attempt.url = parsed.url;
+          if (!prevUrl && attempt.message?.startsWith("Starting ")) {
+            attempt.message = undefined;
+          }
         }
         if (parsed.code) {
           attempt.code = parsed.code;
         }
         if (parsed.needsCodeInput) {
           attempt.needsCodeInput = true;
+        }
+        if (isAcpOAuth && parsed.url && parsed.url !== prevUrl && settled && stderrNotifyTimer) {
+          clearTimeout(stderrNotifyTimer);
+          stderrNotifyTimer = null;
+          notifyWaiters();
         }
         if (!settled && attempt.url) {
           if (parsed.urlComplete && (attempt.code !== null || attempt.needsCodeInput)) {
@@ -16005,41 +16420,49 @@ export class AncillaServer {
           }
         }
       };
-      child.stdout.on("data", onData);
+
+      child.stdout.on("data", (chunk: unknown) => onData(chunk, true));
       child.stderr.on("data", (chunk: unknown) => {
-        onData(chunk);
+        onData(chunk, false);
         if (settled && attempt.status === "waiting") {
           const errMsg = extractLoginFailureMessage(String(chunk));
           if (errMsg) {
             attempt.message = errMsg;
-            notifyWaiters();
+            if (isAcpOAuth) {
+              if (stderrNotifyTimer) clearTimeout(stderrNotifyTimer);
+              stderrNotifyTimer = setTimeout(() => {
+                stderrNotifyTimer = null;
+                notifyWaiters();
+              }, 120);
+              stderrNotifyTimer.unref?.();
+            } else {
+              notifyWaiters();
+            }
           }
         }
       });
       child.on("close", (exitCode) => {
+        if (acpCompleted || retryingCodeFlow) return;
         if (completionTimer) {
           clearTimeout(completionTimer);
           completionTimer = null;
         }
-        if (urlSettleTimer) {
-          clearTimeout(urlSettleTimer);
-          urlSettleTimer = null;
-        }
+        clearTimers();
         if (this.loginChildren.get(key) === child) this.loginChildren.delete(key);
         this.providerProbeCache = null;
-        if (exitCode === 0) {
+        if (exitCode === 0 && !isAcpOAuth) {
           attempt.status = "done";
           attempt.message = undefined;
           notifyWaiters();
           void this.onLoginCompleted(providerId, accountId);
           if (!settled) {
             settled = true;
-            clearTimeout(timer);
             resolvePromise({
               status: "done",
-              url: attempt.url,
-              code: attempt.code,
-              needsCodeInput: attempt.needsCodeInput,
+              url: attempt.url ?? null,
+              code: attempt.code ?? null,
+              needsCodeInput: attempt.needsCodeInput ?? false,
+              canSwitchToCodeFlow: false,
               loginId: attempt.loginId,
               terminalCommand,
             });
@@ -16050,18 +16473,18 @@ export class AncillaServer {
           attempt.status = "error";
           const detail = extractLoginFailureMessage(accumulated);
           attempt.message = detail
-            ? `${detail} You can retry sign-in or run \`${terminalCommand}\` in a terminal.`
-            : `Sign-in exited before completing. Run \`${terminalCommand}\` in a terminal if needed.`;
+            ? `${detail} Choose Try again to retry sign-in.`
+            : `${descriptor.displayName} sign-in closed before completing. Choose Try again.`;
         }
         notifyWaiters();
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
           resolvePromise({
-            status: "interactive",
-            url: attempt.url,
-            code: attempt.code,
-            needsCodeInput: attempt.needsCodeInput,
+            status: isAcpOAuth ? "error" : "interactive",
+            url: attempt.url ?? null,
+            code: attempt.code ?? null,
+            needsCodeInput: attempt.needsCodeInput ?? false,
+            canSwitchToCodeFlow: false,
             loginId: attempt.loginId,
             terminalCommand,
             message: attempt.message,
@@ -16069,24 +16492,35 @@ export class AncillaServer {
         }
       });
       child.on("error", () => {
+        if (acpCompleted || retryingCodeFlow) return;
         if (completionTimer) {
           clearTimeout(completionTimer);
           completionTimer = null;
         }
-        if (urlSettleTimer) {
-          clearTimeout(urlSettleTimer);
-          urlSettleTimer = null;
-        }
+        clearTimers();
         if (this.loginChildren.get(key) === child) this.loginChildren.delete(key);
         attempt.status = "error";
-        attempt.message = `Could not launch ${descriptor.displayName} login.`;
+        attempt.message = `Could not launch ${descriptor.displayName} sign-in.`;
         notifyWaiters();
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
           reject(new HttpError(503, attempt.message));
         }
       });
+
+      if (isAcpOAuth && child.stdin && !child.stdin.destroyed) {
+        const initReq = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: 1,
+            clientInfo: { name: "ancilla", title: "Ancilla", version: ANCILLA_VERSION },
+            clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+          },
+        });
+        child.stdin.write(`${initReq}\n`, "utf8");
+      }
     });
   }
 

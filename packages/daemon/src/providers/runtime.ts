@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { win32 } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { findNativeMuse, type MuseRuntime, type RuntimePreference } from "../native.js";
 import {
   defaultDistro,
@@ -18,6 +18,18 @@ import {
   type ProviderId,
 } from "./types.js";
 
+export const MANAGED_CLI_MANIFEST_FILE = "ancilla-managed.json";
+
+export interface ManagedProviderCliInfo {
+  providerId: ProviderId;
+  packageName: string;
+  version: string | null;
+  entryKind: "node-script" | "native-binary";
+  entryPath: string;
+  binPath: string;
+  installDir: string;
+}
+
 export interface ProviderBinaryProbe {
   providerId: ProviderId;
   available: boolean;
@@ -25,6 +37,74 @@ export interface ProviderBinaryProbe {
   binaryPath: string | null;
   distro: string | null;
   version: string | null;
+  /** True when provisioned automatically in Ancilla's managed CLI directory. */
+  managed?: boolean;
+  /** Absolute JS entrypoint when a managed CLI should be launched directly via Ancilla's Node runtime. */
+  nodeEntryPath?: string | null;
+}
+
+function isInsideDir(parentDir: string, candidatePath: string): boolean {
+  const root = resolve(parentDir);
+  const target = resolve(candidatePath);
+  const rel = relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Resolves a provider CLI provisioned by Ancilla inside `<managedCliRoot>/<providerId>`.
+ * Returns null if missing, malformed, or if any manifest path attempts to escape the install directory.
+ */
+export function resolveManagedProviderCli(
+  managedCliRoot: string | null | undefined,
+  providerId: ProviderId,
+  exists: (p: string) => boolean = existsSync,
+): ManagedProviderCliInfo | null {
+  const root = managedCliRoot?.trim();
+  if (!root || !/^[a-z0-9][a-z0-9_-]*$/i.test(providerId)) {
+    return null;
+  }
+  const installDir = resolve(root, providerId);
+  const manifestPath = join(installDir, MANAGED_CLI_MANIFEST_FILE);
+  if (!exists(manifestPath)) {
+    return null;
+  }
+  try {
+    const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    const relEntry = typeof raw["entryPath"] === "string" ? raw["entryPath"].trim() : "";
+    if (!relEntry || isAbsolute(relEntry)) {
+      return null;
+    }
+    const entryPath = resolve(installDir, relEntry);
+    if (!isInsideDir(installDir, entryPath) || !exists(entryPath)) {
+      return null;
+    }
+    const entryKind = raw["entryKind"] === "node-script" ? "node-script" : "native-binary";
+    const relBin = typeof raw["binPath"] === "string" ? raw["binPath"].trim() : "";
+    let binPath = entryPath;
+    if (relBin && !isAbsolute(relBin)) {
+      const candidateBin = resolve(installDir, relBin);
+      if (isInsideDir(installDir, candidateBin) && exists(candidateBin)) {
+        binPath = candidateBin;
+      }
+    }
+    const packageName = typeof raw["packageName"] === "string" && raw["packageName"].trim()
+      ? raw["packageName"].trim()
+      : (descriptorForProvider(providerId).npmPackage ?? providerId);
+    const version = typeof raw["version"] === "string" && raw["version"].trim()
+      ? raw["version"].trim()
+      : null;
+    return {
+      providerId,
+      packageName,
+      version,
+      entryKind,
+      entryPath,
+      binPath,
+      installDir,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function findWindowsCliOnPath(
@@ -95,6 +175,7 @@ export async function probeProviderBinary(
     distro?: string;
     configuredPath?: string | null;
     env?: NodeJS.ProcessEnv;
+    managedCliRoot?: string | null;
   } = {},
 ): Promise<ProviderBinaryProbe> {
   const exec = options.exec ?? defaultExec;
@@ -124,6 +205,26 @@ export async function probeProviderBinary(
     };
   }
 
+  const probeManagedFallback = (): ProviderBinaryProbe | null => {
+    if (options.configuredPath || !options.managedCliRoot) {
+      return null;
+    }
+    const managed = resolveManagedProviderCli(options.managedCliRoot, providerId);
+    if (!managed) {
+      return null;
+    }
+    return {
+      providerId,
+      available: true,
+      runtime: platform === "win32" ? "native" : "posix",
+      binaryPath: managed.binPath,
+      distro: null,
+      version: managed.version,
+      managed: true,
+      nodeEntryPath: managed.entryKind === "node-script" ? managed.entryPath : null,
+    };
+  };
+
   if (platform !== "win32") {
     const checkCmd = binaryName.includes("/")
       ? `test -x "${binaryName.replace(/"/g, '\\"')}" && printf '%s\\n' "${binaryName.replace(/"/g, '\\"')}"`
@@ -133,6 +234,12 @@ export async function probeProviderBinary(
       found.exitCode === 0
         ? (found.stdout.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? null)
         : null;
+    if (!resolved) {
+      const managed = probeManagedFallback();
+      if (managed) {
+        return managed;
+      }
+    }
     let version: string | null = null;
     if (resolved && descriptor.versionArgs.length > 0) {
       const ver = await exec(resolved, [...descriptor.versionArgs], { timeoutMs: 4000, ...(options.env ? { env: options.env } : {}) });
@@ -170,6 +277,10 @@ export async function probeProviderBinary(
       };
     }
     if (preference === "native") {
+      const managed = probeManagedFallback();
+      if (managed) {
+        return managed;
+      }
       return {
         providerId,
         available: false,
@@ -185,6 +296,10 @@ export async function probeProviderBinary(
   const execOpts = { timeoutMs: 6000, ...(options.env ? { env: options.env } : {}) };
   const listed = await exec("wsl", ["-l", "-v"], execOpts);
   if (listed.exitCode !== 0) {
+    const managed = probeManagedFallback();
+    if (managed) {
+      return managed;
+    }
     return {
       providerId,
       available: false,
@@ -220,6 +335,11 @@ export async function probeProviderBinary(
     }
   }
 
+  const managed = probeManagedFallback();
+  if (managed) {
+    return managed;
+  }
+
   return {
     providerId,
     available: false,
@@ -236,6 +356,7 @@ export async function probeAllBuiltinProviders(options: {
   preference?: RuntimePreference;
   distro?: string;
   env?: NodeJS.ProcessEnv;
+  managedCliRoot?: string | null;
 } = {}): Promise<Record<BuiltinProviderId, ProviderBinaryProbe>> {
   const entries = await Promise.all(
     BUILTIN_PROVIDER_IDS.map(async (id) => [id, await probeProviderBinary(id, options)] as const),
@@ -252,6 +373,8 @@ export function planProviderServe(options: {
   runtime?: MuseRuntime;
   distro?: string | null;
   binaryPath?: string | null;
+  nodeEntryPath?: string | null;
+  nodeExecPath?: string;
   customArgs?: readonly string[] | null;
   cwd: string;
   sandboxDisabled?: boolean;
@@ -291,6 +414,19 @@ export function planProviderServe(options: {
     };
   }
 
+  const directNodeEntry =
+    options.nodeEntryPath?.trim() ||
+    (options.binaryPath && /\.(?:m|c)?js$/i.test(options.binaryPath) ? options.binaryPath : null);
+  if (directNodeEntry) {
+    return {
+      command: options.nodeExecPath ?? process.execPath,
+      args: [directNodeEntry, ...baseArgs],
+      cwd: options.cwd,
+      viaWsl: false,
+      distro: null,
+    };
+  }
+
   if (platform === "win32" && /\.(cmd|bat)$/i.test(program)) {
     return {
       command: "cmd.exe",
@@ -319,11 +455,26 @@ export function planProviderCli(options: {
   runtime?: MuseRuntime;
   distro?: string | null;
   binaryPath?: string | null;
+  nodeEntryPath?: string | null;
+  nodeExecPath?: string;
   args: readonly string[];
 }): { command: string; args: string[] } {
   const descriptor = descriptorForProvider(options.providerId);
   const program = options.binaryPath || descriptor.binaryName || "cli";
   const platform = options.platform ?? process.platform;
+  const viaWsl = platform === "win32" && options.runtime === "wsl";
+
+  const directNodeEntry =
+    !viaWsl
+      ? (options.nodeEntryPath?.trim() ||
+          (options.binaryPath && /\.(?:m|c)?js$/i.test(options.binaryPath) ? options.binaryPath : null))
+      : null;
+  if (directNodeEntry) {
+    return {
+      command: options.nodeExecPath ?? process.execPath,
+      args: [directNodeEntry, ...options.args],
+    };
+  }
 
   if (platform === "win32" && options.runtime === "native") {
     if (/\.(cmd|bat)$/i.test(program)) {
