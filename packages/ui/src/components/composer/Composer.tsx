@@ -1600,7 +1600,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
               }}
               className="relative flex h-5 w-full touch-none select-none items-center">
               <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken">
-                <Slider.Range className={cn("absolute h-full rounded-full", auto ? "bg-subtle" : "bg-accent")} />
+                <Slider.Range className={cn("absolute h-full rounded-full", auto ? "bg-subtle" : "bg-brand")} />
               </Slider.Track>
               <Slider.Thumb
                 aria-label="Reasoning effort"
@@ -1630,7 +1630,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
             <label htmlFor={switchElemId} className="text-xs text-muted">
               Let {providerName} decide
             </label>
-            <Switch.Root id={switchElemId} checked={auto} onCheckedChange={(on) => controller.setEffort(on ? null : (levels[position]?.value ?? "medium"))} className="relative h-5 w-9 cursor-pointer rounded-full bg-sunken transition-colors data-[state=checked]:bg-accent">
+            <Switch.Root id={switchElemId} checked={auto} onCheckedChange={(on) => controller.setEffort(on ? null : (levels[position]?.value ?? "medium"))} className="relative h-5 w-9 cursor-pointer rounded-full bg-sunken transition-colors data-[state=checked]:bg-brand">
               <Switch.Thumb className="block size-3.5 translate-x-0.5 rounded-full bg-white shadow-sm transition-transform duration-150 data-[state=checked]:translate-x-4" />
             </Switch.Root></div></Popover.Content></Popover.Portal>
     </Popover.Root>
@@ -1822,7 +1822,7 @@ function AccessPicker(props: { sessionId: string | null; cwd?: string | null; si
             <label htmlFor={bypassSwitchId} className="text-xs text-muted">
               Auto-approve for this session
             </label>
-            <Switch.Root id={bypassSwitchId} checked={isBypassActive} onCheckedChange={handleBypassToggle} className="relative h-5 w-9 cursor-pointer rounded-full bg-sunken transition-colors data-[state=checked]:bg-accent">
+            <Switch.Root id={bypassSwitchId} checked={isBypassActive} onCheckedChange={handleBypassToggle} className="relative h-5 w-9 cursor-pointer rounded-full bg-sunken transition-colors data-[state=checked]:bg-brand">
               <Switch.Thumb className="block size-3.5 translate-x-0.5 rounded-full bg-white shadow-sm transition-transform duration-150 data-[state=checked]:translate-x-4" />
             </Switch.Root></div></MenuContent></Menu>
 
@@ -1922,7 +1922,7 @@ export function ComposerFooter(props: { cwd: string | null; branch: string | nul
       {props.cwd ? <FooterCwdPill path={props.cwd} /> : null}
       {props.branch ? <FooterBranchPill branchName={props.branch} /> : null}
       <span className="flex-1" />
-      <span className="hidden truncate font-mono text-[11px] tracking-[0.01em] opacity-85 md:inline">{footerHint}</span>
+      <span className="hidden truncate font-mono text-[11px] tracking-[0.01em] opacity-55 transition-opacity hover:opacity-90 md:inline">{footerHint}</span>
     </div>
   );
 }

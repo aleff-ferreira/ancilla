@@ -617,7 +617,7 @@ function formatTimelineTimestamp(entry: LifeItem): string {
 function TimelineGlyphIcon({ glyph }: { readonly glyph: LifeItem["glyph"] }): ReactElement {
   if (glyph === "retry") {
     return (
-      <span className="flex size-4 items-center justify-center text-accent-text">
+      <span className="flex size-4 items-center justify-center text-cyber-text">
         <ArrowCounterClockwiseIcon size={14} />
       </span>
     );
@@ -1106,7 +1106,7 @@ export function Section(props: {
 const STATE_TONE_CLASS_MAP: Readonly<Record<string, string>> = Object.freeze({
   fail: "text-danger-text",
   need: "text-warn-text",
-  work: "text-accent-text",
+  work: "text-cyber-text",
   ok: "text-ok-text",
   mute: "text-subtle",
 });
@@ -1233,7 +1233,7 @@ function PendingStateCallout({
     return (
       <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-[inset_0_0_0_1px_var(--border)]")} role="status">
         <div className="flex items-center gap-[7px] font-medium text-fg">
-          <ArrowCounterClockwiseIcon size={14} className="text-accent-text" />
+          <ArrowCounterClockwiseIcon size={14} className="text-cyber-text" />
           Retrying · attempt {agent.attempt + 1} starting
         </div>
         <p className="m-0 mt-1 text-fg">{actor} has not confirmed yet.</p>
@@ -1562,7 +1562,9 @@ export function Compared(props: { agent: AgentVM; run: RunVM }): ReactElement | 
     agent.state === "finishing" ||
     agent.state === "no-update"
   ) {
-    barFill = "bg-accent";
+    barFill = "monitor-share-live";
+  } else if (agent.state === "done") {
+    barFill = "monitor-share-done";
   }
 
   if (
@@ -1606,7 +1608,7 @@ export function Compared(props: { agent: AgentVM; run: RunVM }): ReactElement | 
         {metricsList.map((metric) => (
           <div key={metric.key} className="contents" data-compare={metric.key}>
             <span className="text-subtle">{metric.label}</span>
-            <span className="relative h-1.5 overflow-hidden rounded-full bg-active" aria-hidden="true">
+            <span className="monitor-share-track relative h-1.5 overflow-hidden rounded-full" aria-hidden="true">
               <span
                 className={cn("absolute inset-y-0 left-0 rounded-full", metric.fill)}
                 style={{ width: `${Math.min(100, Math.round(metric.share * 100))}%` }}

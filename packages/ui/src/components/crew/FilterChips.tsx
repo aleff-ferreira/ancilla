@@ -98,8 +98,10 @@ export function FilterChips(props: FilterChipsProps) {
         const colorAccent = resolveFilterColorStyle(category);
         const inactiveVisuals = cn("text-muted hover:bg-hover", colorAccent);
         const buttonCls = cn(
-          "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors duration-100",
-          isCurrent ? "bg-active text-fg" : inactiveVisuals
+          "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap transition-colors duration-100",
+          isCurrent
+            ? "border border-brand-line/45 bg-brand-soft/65 text-fg"
+            : cn("border border-transparent", inactiveVisuals),
         );
         const countVisuals = cn("tabular-nums", isCurrent ? "text-muted" : "text-subtle");
         const tallyNumber = filterCount(counts, category);

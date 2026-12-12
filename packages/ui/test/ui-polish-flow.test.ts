@@ -8,8 +8,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { ControllerProvider } from "../src/app/context.js";
 import { Composer } from "../src/components/composer/Composer.js";
+import { AgentName as CompactAgentName } from "../src/components/crew/AgentName.js";
 import { CrewCard, CrewDockCard } from "../src/components/crew/CrewCard.js";
 import { PhaseRail } from "../src/components/crew/PhaseRail.js";
+import { Roster } from "../src/components/crew/Roster.js";
+import { AgentName as RosterAgentName, ROSTER_COLUMNS } from "../src/components/crew/RosterRow.js";
+import { timelineLayout } from "../src/components/crew/Timeline.js";
+import { rosterEntries } from "../src/components/crew/panel.js";
 import { OrchestratorBar } from "../src/components/orchestrator/OrchestratorBar.js";
 import { OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
@@ -324,31 +329,48 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     // Theme-aware photonic crest & spark tokens prevent light-mode white holes and mid-bar resets
     assert.match(css, /--orbit-crest:/);
     assert.match(css, /--photon-core:/);
-    assert.match(css, /@keyframes ancilla-backbone-flow\s*\{[\s\S]*translateX\(395%\)/);
+    assert.doesNotMatch(css, /\.orch-center-backbone/, "fragile CSS backbone hack must stay removed");
+    assert.match(css, /\.orch-lead-port-l/);
+    assert.match(css, /\.orch-transistor-via/);
+    assert.match(css, /\.monitor-progress-track/);
+    assert.match(css, /\.monitor-progress-live/);
+    assert.match(css, /\.monitor-share-live/);
     assert.match(css, /\.crew-rail\[data-wrap="true"\]\s*\{[\s\S]*display:\s*grid/);
     assert.match(css, /\.crew-wave-beacon::before/);
     assert.match(css, /\.composer-shell\s*\{[\s\S]*overflow:\s*hidden/);
   });
 
-  it("renders multidimensional Photonic Singularity Orb with ripples, 3 orbital shells, and dual satellites", () => {
+  it("renders Synaptic Silicon Neural Orb with hexagonal die, 6 dendritic-transistor traces, igniting terminals, and zero atom ellipses", () => {
     const html = renderToStaticMarkup(createElement(PixelLoader));
     assert.match(html, /viewBox="0 0 32 32"/);
+    assert.doesNotMatch(html, /<ellipse/, "loading orb must be synaptic-transistor inspired rather than Bohr atom ellipses");
     for (const cls of [
       "pixel-loader-halo",
       "pixel-loader-ripple",
       "pixel-loader-ripple-b",
       "pixel-loader-ring",
-      "pixel-loader-orbit-a",
-      "pixel-loader-orbit-b",
-      "pixel-loader-orbit-c",
-      "pixel-loader-satellite",
-      "pixel-loader-satellite-b",
-      "pixel-loader-satellite-c",
+      "pixel-loader-perim-cw",
+      "pixel-loader-perim-ccw",
+      "pixel-loader-lattice",
+      "pixel-loader-synapse-net",
+      "pixel-loader-trace-0",
+      "pixel-loader-trace-5",
+      "pixel-loader-impulses",
+      "pixel-loader-terminals",
+      "pixel-loader-node-0",
+      "pixel-loader-node-5",
+      "pixel-loader-gate",
       "pixel-loader-core",
     ]) {
-      assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing orb layer ${cls}`);
+      assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing synaptic orb layer ${cls}`);
     }
-    // Star-prism core must use its dedicated centered radial gradient (never alpha-0 linear ring gradient)
+    // Every traveling charge packet starts hidden at opacity="0" so nothing parks at SVG (0,0)
+    const impulseCircles = html.match(/<circle[^>]*class="pixel-loader-impulse"[^>]*>/g) ?? [];
+    assert.ok(impulseCircles.length >= 6, "synaptic orb should animate at least 6 axonal charge packets");
+    for (const circleTag of impulseCircles) {
+      assert.match(circleTag, /opacity="0"/, `orb impulse must start hidden before animateMotion: ${circleTag}`);
+    }
+    // Incandescent soma core uses its dedicated centered radial gradient
     assert.match(html, /id="ancilla-pl-st-[^"]+"/);
     assert.match(html, /fill="url\(#ancilla-pl-st-[^"]+\)"/);
   });
@@ -491,7 +513,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(directCardHtml, /2 done · 1 stopped/);
   });
 
-  it("renders OrchestratorBar electric neural flow cleanly across 0, 1, 2, 3, 4, and 6 executors with zero stray photons", () => {
+  it("renders OrchestratorBar bilateral synaptic-transistor topology cleanly across 0, 1, 2, 3, 4, and 6 executors with zero stray wires or photons", () => {
     for (const count of [0, 1, 2, 3, 4, 6]) {
       const { catalog, config, blueprint } = makeBlueprintFor(count);
       const store = new Store<AppState>({
@@ -518,15 +540,20 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       );
       assert.match(html, /data-orchestrator-bar="true"/);
       assert.match(html, /orch-flow-bus/);
-      assert.match(html, /@min-\[620px\]:flex-row/, "OrchestratorBar must use container queries instead of viewport sm: breakpoints");
+      assert.doesNotMatch(html, /orch-center-backbone/, "broken HTML center backbone must never reappear");
       if (count === 0) {
         assert.match(html, /Add Executor models/);
       } else {
+        assert.match(html, /orch-synapse-bus/);
+        assert.match(html, /orch-transistor-via/);
         assert.match(html, /orch-elec-stream/);
-        assert.match(html, /orch-flow-bus-vertical/, "OrchestratorBar must provide vertical electric cascade bus for split-pane containers");
+        assert.match(html, /orch-flow-bus-vertical/, "OrchestratorBar must provide vertical synaptic bus for narrow split-pane containers");
+        assert.match(html, /orch-lead-port-r/);
+        assert.match(html, /orch-port-left/);
       }
-      if (count >= 3) {
-        assert.match(html, /orch-center-backbone/, `count=${count} should wire center electric backbone to col 2`);
+      if (count >= 2) {
+        assert.match(html, /orch-lead-port-l/, `count=${count} uses bilateral hemispheres radiating left and right from Lead Nucleus`);
+        assert.match(html, /orch-port-right/);
       }
       if (count === 6) {
         assert.match(html, /\+2 more/, "overflow executors must show +2 more badge");
@@ -610,11 +637,86 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     const twoWave = renderRow(makeRun("r2", "running", 2));
     assert.match(twoWave, /data-orchestrator-flow="true"/);
     assert.match(twoWave, /orch-wave-connector/);
+    assert.match(twoWave, /orch-transistor-via/, "live orchestrator flow should show midpoint micro-transistor vias");
+    assert.match(twoWave, /class="block h-auto w-full select-none"/, "live orchestrator SVG should preserve natural aspect ratio");
     assert.match(twoWave, /WAVE 1/);
     assert.match(twoWave, /WAVE 2/);
 
     const fourWave = renderRow(makeRun("r4", "completed", 4));
     assert.match(fourWave, /\+1 prior wave/);
     assert.match(fourWave, /CONVERGED/);
+  });
+
+  it("prevents Run Monitor name collisions, compacts wave gutter labels cleanly, and aligns PhaseHead onto ROSTER_COLUMNS", () => {
+    // 1. AgentName separates non-punctuated prefix and short name (e.g. GPT-6.3-Astra · Synthesis)
+    const orchAgent = {
+      name: "GPT-6.3-Astra · Synthesis",
+      kind: "orchestrator" as const,
+      display: { prefix: "GPT-6.3-Astra", short: "Synthesis" },
+    };
+    const rosterNameHtml = renderToStaticMarkup(createElement(RosterAgentName, { agent: orchAgent }));
+    assert.match(rosterNameHtml, />GPT-6\.3-Astra<\/span><span[^>]*>·<\/span>Synthesis/);
+    const compactNameHtml = renderToStaticMarkup(createElement(CompactAgentName, { agent: orchAgent }));
+    assert.match(compactNameHtml, />GPT-6\.3-Astra<\/span><span[^>]*>·<\/span>Synthesis/);
+
+    // Workflow prefix ending in ":" must not gain a duplicate separator
+    const wfAgent = {
+      name: "research:field-notes",
+      kind: "workflow" as const,
+      display: { prefix: "research:", short: "field-notes" },
+    };
+    const wfHtml = renderToStaticMarkup(createElement(RosterAgentName, { agent: wfAgent }));
+    assert.match(wfHtml, />research:<\/span>field-notes/);
+    assert.doesNotMatch(wfHtml, />·<\/span>/);
+
+    // 2. Timeline compacts multi-wave orchestrator labels cleanly without ugly ellipsis
+    const sess: SessionSummary = {
+      sessionId: "s1", cwd: "/work", title: "Test", titleSource: "user", turnCount: 1,
+      modelId: "gpt-6.3-astra", origin: "ancilla", archived: false,
+      createdAt: "2026-12-12T12:00:00.000Z", activityAt: "2026-12-12T12:02:00.000Z",
+      settled: false, settledAt: null, unsettledAt: null, sandboxDisabled: false, accountId: null, live: null,
+    };
+    const orchRun = makeRun("r-waves", "running", 3);
+    const vm = crewView(emptyFold(), sess, Date.UTC(2026, 11, 12, 12, 2, 0), { orchestratorRuns: [orchRun] });
+    const run = vm.runs[0]!;
+    const layout = timelineLayout(run, 488);
+    assert.ok(layout, "layout should compute for orchestrator run");
+    const waveLabels = layout.phases.map((p) => p.label);
+    assert.ok(waveLabels.includes("W1 Dispatch"), `expected compact W1 Dispatch, got ${JSON.stringify(waveLabels)}`);
+    assert.ok(waveLabels.includes("W2 Verify"), `expected compact W2 Verify, got ${JSON.stringify(waveLabels)}`);
+    assert.ok(waveLabels.includes("W3 Verify"), `expected compact W3 Verify, got ${JSON.stringify(waveLabels)}`);
+    for (const lbl of waveLabels) {
+      assert.doesNotMatch(lbl, /…/, `wave gutter label should not truncate with ellipsis: ${lbl}`);
+    }
+
+    // 3. Roster PhaseHead uses ROSTER_COLUMNS grid with aligned Tokens (col-start-7), Time (col-start-9), and Share bar (col-start-11)
+    const entries = rosterEntries(run, { query: "", filter: "all", sort: "order", openPhases: [], unfolded: new Set() });
+    const rosterHtml = renderToStaticMarkup(
+      createElement(Roster, {
+        entries,
+        sort: "order",
+        onSort: () => {},
+        focusId: null,
+        onFocus: () => {},
+        run,
+        onInspect: () => {},
+        readOnly: false,
+        onAction: () => {},
+        onConfirm: () => {},
+        stale: false,
+        onTogglePhase: () => {},
+        finale: false,
+        onUnfold: () => {},
+        confirm: null,
+        onReview: () => {},
+        register: () => {},
+      }),
+    );
+    const firstPhaseRow = rosterHtml.match(/<div[^>]*id="crew-row-phase:[^"]*"[\s\S]*?<\/div>/)?.[0] ?? "";
+    assert.ok(firstPhaseRow.includes(ROSTER_COLUMNS), "PhaseHead must share exact ROSTER_COLUMNS grid template");
+    assert.match(firstPhaseRow, /col-start-7/);
+    assert.match(firstPhaseRow, /col-start-9/);
+    assert.match(firstPhaseRow, /col-start-11/);
+    assert.match(firstPhaseRow, /monitor-share-track/);
   });
 });

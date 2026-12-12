@@ -63,10 +63,10 @@ function resolveGlyphDescriptor(
     return { colorModifier: "text-subtle", glyphElement: <ClockCounterClockwiseIcon size={14} /> };
   }
   if (pending === "retry") {
-    return { colorModifier: "text-accent-text", glyphElement: <ArrowCounterClockwiseIcon size={14} /> };
+    return { colorModifier: "text-cyber-text", glyphElement: <ArrowCounterClockwiseIcon size={14} /> };
   }
   if (pending === "stop") {
-    return { colorModifier: "text-accent-text", glyphElement: <Spinner size={11} /> };
+    return { colorModifier: "text-cyber-text", glyphElement: <Spinner size={11} /> };
   }
 
   switch (state) {
@@ -85,7 +85,7 @@ function resolveGlyphDescriptor(
       return { colorModifier: "text-subtle", glyphElement: <CircleDashedIcon size={14} /> };
     case "working":
     case "finishing":
-      return { colorModifier: "text-accent-text", glyphElement: <Spinner size={11} /> };
+      return { colorModifier: "text-cyber-text", glyphElement: <Spinner size={11} /> };
     case "planned":
       return { colorModifier: "", glyphElement: <PlannedDotSymbol /> };
     case "scheduled":
@@ -115,14 +115,20 @@ export function RowGlyph(props: {
   return <span className={wrapperStyle}>{descriptor.glyphElement}</span>;
 }
 
+const PREFIX_ENDS_SEP = /[:/\s·–—-]$/;
+const SHORT_STARTS_SEP = /^[:/\s·–—-]/;
+
 export function AgentName(props: { className?: string; agent: Pick<AgentVM, "display" | "kind"> }) {
   const { className, agent } = props;
   const fontStyle = agent.kind === "task" ? "font-mono text-xs" : "text-sm leading-[18px] font-medium";
   const nameWrapper = cn("truncate", fontStyle, className);
+  const prefix = agent.display.prefix;
+  const needsSep = Boolean(prefix) && !PREFIX_ENDS_SEP.test(prefix!) && !SHORT_STARTS_SEP.test(agent.display.short);
 
   return (
     <span className={nameWrapper}>
-      {agent.display.prefix ? <span className="text-subtle">{agent.display.prefix}</span> : null}
+      {prefix ? <span className="text-subtle">{prefix}</span> : null}
+      {needsSep ? <span className="mx-1 text-subtle/55" aria-hidden="true">·</span> : null}
       {agent.display.short}
     </span>
   );
@@ -133,16 +139,16 @@ function resolveShareBarFillClass(agentState: AgentState, isFinale: boolean): st
     return "bg-danger";
   }
   if (agentState === "no-update") {
-    return "bg-[repeating-linear-gradient(135deg,var(--accent)_0_2px,color-mix(in_oklab,var(--accent)_30%,var(--bg-raised))_2px_4px)]";
+    return "bg-[repeating-linear-gradient(135deg,var(--cyber)_0_2px,color-mix(in_oklab,var(--cyber)_26%,var(--bg-raised))_2px_4px)]";
   }
   if (agentState === "waiting-on-you") {
     return "bg-warn";
   }
   if (agentState === "working" || agentState === "finishing") {
-    return "bg-accent";
+    return "monitor-share-live";
   }
   if (isFinale && agentState === "done") {
-    return "bg-[var(--lane-done)]";
+    return "monitor-share-done";
   }
   return "bg-[var(--bar-fill)]";
 }
@@ -155,7 +161,7 @@ export function ShareBar(props: { className?: string; finale: boolean; agent: Ag
 
   const fractionRatio = agent.shareOfLongest;
   const fillToneClass = resolveShareBarFillClass(agent.state, finale);
-  const containerClasses = cn("relative block h-1.5 overflow-hidden rounded-full bg-active", className);
+  const containerClasses = cn("monitor-share-track relative block h-1.5 overflow-hidden rounded-full", className);
 
   return (
     <span className={containerClasses} aria-hidden="true">
@@ -175,7 +181,7 @@ export function ShareBar(props: { className?: string; finale: boolean; agent: Ag
 const SUBLINE_TONE_MAP: Readonly<Record<Subline["tone"], string>> = Object.freeze({
   fail: "text-danger-text",
   need: "text-warn-text",
-  work: "text-accent-text",
+  work: "text-cyber-text",
   mute: "text-muted",
 });
 

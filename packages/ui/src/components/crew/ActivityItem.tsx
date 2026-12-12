@@ -93,7 +93,7 @@ function renderStatusIcon(state: ActivityItemVM["state"], label: string): ReactN
       : <ShieldWarningIcon size={14} className="text-warn" />;
   }
   if (state === "working" || state === "scheduled" || state === "finishing") {
-    return <Spinner size={11} className="text-accent-text" />;
+    return <Spinner size={11} className="text-cyber-text" />;
   }
   if (state === "no-update") {
     return <CircleDashedIcon size={14} className="text-subtle" />;

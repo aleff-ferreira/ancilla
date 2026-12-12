@@ -188,7 +188,7 @@ describe("ThreadView Dock & Crew Card Integration", () => {
     const html = renderThreadView({
       threads: { s1: createThreadState({ fold: createActiveWorkflowFold() }) },
     });
-    const crewButtonIndex = html.indexOf('aria-label="Show the Crew panel"');
+    const crewButtonIndex = html.indexOf('aria-label="Show Run Monitor"');
     const filesButtonIndex = html.indexOf('aria-label="Show files"');
     assert.ok(crewButtonIndex > 0 && filesButtonIndex > crewButtonIndex);
 
@@ -227,11 +227,11 @@ describe("ThreadView Dock & Crew Card Integration", () => {
 
     const filesOpened = renderThreadView(threadData, { sidePanel: "files", filesOpen: true });
     assert.match(filesOpened, /<aside/);
-    assert.doesNotMatch(filesOpened, /aria-label="Crew"/);
+    assert.doesNotMatch(filesOpened, /aria-label="Run Monitor"/);
 
     const crewOpened = renderThreadView(threadData, { sidePanel: "crew" });
-    assert.match(crewOpened, /<aside[^>]*aria-label="Crew"/);
-    assert.match(crewOpened, /aria-label="Hide the Crew panel"/);
+    assert.match(crewOpened, /<aside[^>]*aria-label="Run Monitor"/);
+    assert.match(crewOpened, /aria-label="Hide Run Monitor"/);
 
     const collapsed = renderThreadView(threadData, { sidePanel: "none" });
     assert.doesNotMatch(collapsed, /<aside/);

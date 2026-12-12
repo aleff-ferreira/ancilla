@@ -7,7 +7,7 @@ const PANEL_HANDLE_CLS = "absolute top-0 left-[-3px] z-[var(--z-resize)] h-full 
 
 export function PanelResize(props: { label?: string } = {}) {
   const controllerInstance = useController();
-  const screenReaderText = props.label ?? "Resize the Crew panel";
+  const screenReaderText = props.label ?? "Resize Run Monitor";
 
   const onHandleDragStart = (dragStartEvt: PointerEvent<HTMLDivElement>) => {
     dragStartEvt.preventDefault();

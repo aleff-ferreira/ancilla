@@ -72,7 +72,7 @@ export function CrewStatus(props: CrewStatusProps) {
     case "working": {
       const liveDelta = props.live && props.at !== undefined ? Math.max(0, nowTicks - props.at) : 0;
       const computedRunningMs = props.ms !== null && props.ms !== undefined ? props.ms + liveDelta : null;
-      statusIcon = <Spinner size={12} className="text-accent-text" />;
+      statusIcon = <Spinner size={12} className="text-cyber-text" />;
       statusText = "Working";
       if (computedRunningMs !== null) {
         durationElement = <span className="t">{durationText(computedRunningMs)}</span>;
@@ -82,7 +82,7 @@ export function CrewStatus(props: CrewStatusProps) {
     case "landed": {
       statusClass = "crew-status ok";
       statusIcon = <SealCheckIcon size={14} aria-hidden="true" />;
-      statusText = "Crew landed";
+      statusText = "Run complete";
       if (props.ms !== null && props.ms !== undefined) {
         durationElement = <span className="t">{durationText(props.ms)}</span>;
       }
@@ -111,7 +111,7 @@ export function CrewStatus(props: CrewStatusProps) {
 }
 
 export function CrewToggle(props: { active: boolean; count: number | null; onClick: () => void }) {
-  const buttonLabel = props.active ? "Hide the Crew panel" : "Show the Crew panel";
+  const buttonLabel = props.active ? "Hide Run Monitor" : "Show Run Monitor";
   const agentBadge = props.count !== null && props.count > 0 ? (
     <span className="n @max-[700px]:hidden" aria-hidden="true">
       {props.count}
@@ -126,7 +126,7 @@ export function CrewToggle(props: { active: boolean; count: number | null; onCli
   );
 
   return (
-    <Tip label="Crew panel" shortcut={[MOD, "Shift", "M"]}>
+    <Tip label="Run Monitor" shortcut={[MOD, "Shift", "M"]}>
       {innerToggle}
     </Tip>
   );

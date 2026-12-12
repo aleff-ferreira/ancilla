@@ -269,7 +269,7 @@ export function PlanSteps({ view }: { view: TaskPlanView }) {
 // ---------------------------------------------------------------- the latest calls
 
 function CallMark({ tone }: { tone: ActionLook["tone"] }) {
-  if (tone === "work") return <Spinner size={11} className="text-accent-text" />;
+  if (tone === "work") return <Spinner size={11} className="text-cyber-text" />;
   if (tone === "need") return <ShieldWarningIcon size={13} className="text-warn" />;
   return <span className={cn("run-dot", tone === "fail" && "fail", tone === "idle" && "idle")} />;
 }

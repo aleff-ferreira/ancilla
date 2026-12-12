@@ -247,16 +247,18 @@ describe("the spine, the hairline, the heartbeat and the steps as markup", () =>
     assert.doesNotMatch(markup, /class="[^"]*run-pop/, "opening the card plays nothing: only a step that lands while it is open earns the pop");
   });
 
-  it("renders PixelLoader as the multi-layer orbital resonance sigil in normal and compact sizes", () => {
+  it("renders PixelLoader as the synaptic silicon neural orb in normal and compact sizes", () => {
     const standard = renderToStaticMarkup(createElement(PixelLoader));
     assert.match(standard, /^<span aria-hidden="true" class="pixel-loader /);
     assert.match(standard, /size-\[19px\]/);
+    assert.doesNotMatch(standard, /<ellipse/, "synaptic neural orb must not use Bohr-atom ellipses");
     for (const cls of [
       "pixel-loader-halo",
       "pixel-loader-ring",
-      "pixel-loader-orbit-a",
-      "pixel-loader-orbit-b",
-      "pixel-loader-satellite",
+      "pixel-loader-lattice",
+      "pixel-loader-synapse-net",
+      "pixel-loader-terminals",
+      "pixel-loader-gate",
       "pixel-loader-core",
     ]) {
       assert.match(standard, new RegExp(`class="[^"]*${cls}`));

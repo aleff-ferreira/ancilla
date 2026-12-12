@@ -45,10 +45,80 @@ export function Collapse({
 }
 
 /**
- * Ancilla Quantum Harmonic Singularity Orb: layered 3D-precessing gyroscopic shells,
- * staggered expanding resonance ripples, parallax counter-orbiting photonic comets with
- * curved plasma trails, and a symmetrical incandescent faceted crystal core.
+ * Ancilla Synaptic Transistor Neural Orb: a living hexagonal silicon-neural processor core
+ * with branching dendritic-PCB synaptic pathways, polyrhythmic firing action potentials,
+ * igniting peripheral transistor pads, counter-flowing perimeter current traces, and an
+ * incandescent chamfered CMOS-soma nucleus. Zero atom-model ellipses.
  */
+const SYNAPSE_ARMS = [
+  {
+    id: "0",
+    d: "M 16 11.8 C 16 9.3, 14.3 7.5, 16 3.2",
+    tx: 16,
+    ty: 3.2,
+    dur: "1.45s",
+    begin: "0s",
+    inward: false,
+    tone: "cyber" as const,
+  },
+  {
+    id: "1",
+    d: "M 19.6 13.9 C 21.8 12.6, 23.1 10.6, 27.1 9.6",
+    tx: 27.1,
+    ty: 9.6,
+    dur: "1.82s",
+    begin: "0.34s",
+    inward: false,
+    tone: "brand" as const,
+  },
+  {
+    id: "2",
+    d: "M 19.6 18.1 C 21.9 19.4, 23.8 19.9, 27.1 22.4",
+    tx: 27.1,
+    ty: 22.4,
+    dur: "2.18s",
+    begin: "0.68s",
+    inward: true,
+    tone: "ion" as const,
+  },
+  {
+    id: "3",
+    d: "M 16 20.2 C 16 22.7, 17.7 24.5, 16 28.8",
+    tx: 16,
+    ty: 28.8,
+    dur: "1.62s",
+    begin: "0.96s",
+    inward: false,
+    tone: "cyber" as const,
+  },
+  {
+    id: "4",
+    d: "M 12.4 18.1 C 10.2 19.4, 8.9 21.4, 4.9 22.4",
+    tx: 4.9,
+    ty: 22.4,
+    dur: "1.98s",
+    begin: "0.52s",
+    inward: false,
+    tone: "brand" as const,
+  },
+  {
+    id: "5",
+    d: "M 12.4 13.9 C 10.1 12.6, 8.2 12.1, 4.9 9.6",
+    tx: 4.9,
+    ty: 9.6,
+    dur: "2.34s",
+    begin: "1.22s",
+    inward: true,
+    tone: "ion" as const,
+  },
+] as const;
+
+const HEX_DIE_PATH = "M 16 3.2 L 27.1 9.6 L 27.1 22.4 L 16 28.8 L 4.9 22.4 L 4.9 9.6 Z";
+const HEX_RIPPLE_PATH = "M 16 5.2 L 25.4 10.6 L 25.4 21.4 L 16 26.8 L 6.6 21.4 L 6.6 10.6 Z";
+const INNER_GATE_LATTICE = "M 16 8.2 L 22.8 12.1 L 22.8 19.9 L 16 23.8 L 9.2 19.9 L 9.2 12.1 Z";
+const SOMA_COLLAR_PATH = "M 16 11.1 L 19.5 12.5 L 20.9 16 L 19.5 19.5 L 16 20.9 L 12.5 19.5 L 11.1 16 L 12.5 12.5 Z";
+const SOMA_CORE_PATH = "M 16 12.5 L 19.5 16 L 16 19.5 L 12.5 16 Z";
+
 export function PixelLoader({
   className,
   small = false,
@@ -59,16 +129,20 @@ export function PixelLoader({
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "ancilla";
   const ringGradId = `ancilla-pl-g-${uid}`;
-  const arcTailGradId = `ancilla-pl-t-${uid}`;
-  const innerTailGradId = `ancilla-pl-it-${uid}`;
-  const orbitGradAId = `ancilla-pl-oa-${uid}`;
-  const orbitGradBId = `ancilla-pl-ob-${uid}`;
-  const orbitGradCId = `ancilla-pl-oc-${uid}`;
+  const ringRevGradId = `ancilla-pl-gr-${uid}`;
+  const traceGradCyberId = `ancilla-pl-tc-${uid}`;
+  const traceGradBrandId = `ancilla-pl-tb-${uid}`;
+  const traceGradIonId = `ancilla-pl-ti-${uid}`;
   const haloGradId = `ancilla-pl-h-${uid}`;
   const coreCoronaId = `ancilla-pl-c-${uid}`;
   const coreStarId = `ancilla-pl-st-${uid}`;
   const sparkGlowId = `ancilla-pl-s-${uid}`;
   const sizeClass = small ? "size-[15px]" : "size-[19px]";
+
+  const toneGradient = (tone: "cyber" | "brand" | "ion"): string =>
+    tone === "brand" ? `url(#${traceGradBrandId})` : tone === "ion" ? `url(#${traceGradIonId})` : `url(#${traceGradCyberId})`;
+  const toneColor = (tone: "cyber" | "brand" | "ion"): string =>
+    tone === "brand" ? "var(--brand)" : tone === "ion" ? "var(--ion)" : "var(--cyber)";
 
   return (
     <span
@@ -81,188 +155,202 @@ export function PixelLoader({
         className="pixel-loader-svg size-full overflow-visible"
       >
         <defs>
-          <linearGradient id={ringGradId} x1="4" y1="6" x2="28" y2="26" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0" />
-            <stop offset="42%" stopColor="var(--brand)" stopOpacity="0.86" />
-            <stop offset="80%" stopColor="var(--cyber)" stopOpacity="0.98" />
-            <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="0.98" />
+          <linearGradient id={ringGradId} x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
+            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="1" />
+            <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="0.95" />
           </linearGradient>
-          <linearGradient id={arcTailGradId} x1="4" y1="16" x2="16" y2="1.9" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0" />
-            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.78" />
+          <linearGradient id={ringRevGradId} x1="28" y1="4" x2="4" y2="28" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--ion)" stopOpacity="0.88" />
+            <stop offset="50%" stopColor="var(--cyber)" stopOpacity="0.95" />
+            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.85" />
+          </linearGradient>
+          <linearGradient id={traceGradCyberId} x1="16" y1="16" x2="16" y2="2" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
+            <stop offset="58%" stopColor="var(--cyber)" stopOpacity="1" />
             <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="1" />
           </linearGradient>
-          <linearGradient id={innerTailGradId} x1="24" y1="13" x2="16" y2="7.8" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0" />
-            <stop offset="55%" stopColor="var(--brand-text)" stopOpacity="0.72" />
-            <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="0.96" />
+          <linearGradient id={traceGradBrandId} x1="4" y1="16" x2="28" y2="16" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.92" />
+            <stop offset="50%" stopColor="var(--cyber)" stopOpacity="0.98" />
+            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.95" />
           </linearGradient>
-          <linearGradient id={orbitGradAId} x1="4" y1="11" x2="28" y2="21" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.14" />
-            <stop offset="38%" stopColor="var(--brand)" stopOpacity="0.88" />
-            <stop offset="72%" stopColor="var(--cyber)" stopOpacity="0.94" />
-            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.18" />
-          </linearGradient>
-          <linearGradient id={orbitGradBId} x1="28" y1="11" x2="4" y2="21" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.14" />
-            <stop offset="40%" stopColor="var(--cyber)" stopOpacity="0.92" />
-            <stop offset="76%" stopColor="var(--brand-text)" stopOpacity="0.84" />
-            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.14" />
-          </linearGradient>
-          <linearGradient id={orbitGradCId} x1="16" y1="6" x2="16" y2="26" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.16" />
-            <stop offset="45%" stopColor="var(--ion)" stopOpacity="0.74" />
-            <stop offset="75%" stopColor="var(--cyber)" stopOpacity="0.68" />
-            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.14" />
+          <linearGradient id={traceGradIonId} x1="4" y1="9" x2="28" y2="23" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--ion)" stopOpacity="0.92" />
+            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.96" />
+            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.9" />
           </linearGradient>
           <radialGradient id={haloGradId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.46" />
-            <stop offset="40%" stopColor="var(--brand)" stopOpacity="0.24" />
-            <stop offset="74%" stopColor="var(--ion)" stopOpacity="0.08" />
+            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.44" />
+            <stop offset="44%" stopColor="var(--brand)" stopOpacity="0.24" />
+            <stop offset="76%" stopColor="var(--ion)" stopOpacity="0.09" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id={coreCoronaId} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="0.96" />
-            <stop offset="40%" stopColor="var(--cyber)" stopOpacity="0.72" />
-            <stop offset="74%" stopColor="var(--brand)" stopOpacity="0.28" />
+            <stop offset="42%" stopColor="var(--cyber)" stopOpacity="0.72" />
+            <stop offset="76%" stopColor="var(--brand)" stopOpacity="0.28" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id={coreStarId} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="1" />
-            <stop offset="46%" stopColor="var(--cyber)" stopOpacity="0.96" />
-            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.9" />
+            <stop offset="48%" stopColor="var(--cyber)" stopOpacity="0.96" />
+            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.94" />
           </radialGradient>
           <radialGradient id={sparkGlowId} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="1" />
-            <stop offset="45%" stopColor="var(--cyber)" stopOpacity="0.88" />
+            <stop offset="48%" stopColor="var(--cyber)" stopOpacity="0.9" />
             <stop offset="100%" stopColor="var(--cyber)" stopOpacity="0" />
           </radialGradient>
         </defs>
 
-        {/* Ambient iridescent plasma field */}
-        <circle cx="16" cy="16" r="14.6" fill={`url(#${haloGradId})`} className="pixel-loader-halo" />
+        {/* Ambient bio-silicon luminescence field */}
+        <circle cx="16" cy="16" r="15" fill={`url(#${haloGradId})`} className="pixel-loader-halo" />
 
-        {/* Dual staggered expanding resonance ripples */}
-        <circle
-          cx="16"
-          cy="16"
-          r="12.4"
+        {/* Dual staggered hexagonal action-potential wavefronts */}
+        <path
+          d={HEX_RIPPLE_PATH}
           stroke="var(--cyber)"
           strokeWidth={small ? 0.9 : 0.8}
+          strokeLinejoin="round"
           className="pixel-loader-ripple"
         />
-        <circle
-          cx="16"
-          cy="16"
-          r="12.4"
+        <path
+          d={HEX_RIPPLE_PATH}
           stroke="var(--brand)"
           strokeWidth={small ? 0.85 : 0.75}
+          strokeLinejoin="round"
           className="pixel-loader-ripple-b"
         />
 
-        {/* Delicate optical containment rim */}
-        <circle
-          cx="16"
-          cy="16"
-          r="12.4"
-          stroke="var(--brand)"
-          strokeWidth="0.6"
-          strokeOpacity="0.24"
-        />
-
-        {/* Luminous twin opposing outer photonic comet arcs */}
+        {/* Silicon die transistor perimeter frame + counter-flowing bus currents */}
         <g className="pixel-loader-ring">
           <path
-            d="M 5.8 9.2 A 12.4 12.4 0 0 1 25.5 8.0"
-            stroke={`url(#${ringGradId})`}
-            strokeWidth={small ? 1.55 : 1.4}
-            strokeLinecap="round"
+            d={HEX_DIE_PATH}
+            stroke="var(--brand)"
+            strokeWidth={small ? 0.75 : 0.65}
+            strokeOpacity="0.28"
+            strokeLinejoin="round"
           />
           <path
-            d="M 26.2 22.8 A 12.4 12.4 0 0 1 6.5 24.0"
-            stroke={`url(#${orbitGradBId})`}
+            d={HEX_DIE_PATH}
+            stroke={`url(#${ringGradId})`}
             strokeWidth={small ? 1.35 : 1.2}
             strokeLinecap="round"
-            strokeOpacity="0.88"
+            strokeLinejoin="round"
+            className="pixel-loader-perim-cw"
           />
-        </g>
-
-        {/* Three non-commensurate smooth 3D-precessing gyroscopic orbital shells */}
-        <g className="pixel-loader-orbit-a">
-          <ellipse
-            cx="16"
-            cy="16"
-            rx="11.0"
-            ry="4.2"
-            transform="rotate(-32 16 16)"
-            stroke={`url(#${orbitGradAId})`}
-            strokeWidth={small ? 1.25 : 1.15}
-            strokeLinecap="round"
-          />
-        </g>
-        <g className="pixel-loader-orbit-b">
-          <ellipse
-            cx="16"
-            cy="16"
-            rx="11.0"
-            ry="4.2"
-            transform="rotate(32 16 16)"
-            stroke={`url(#${orbitGradBId})`}
-            strokeWidth={small ? 1.25 : 1.15}
-            strokeLinecap="round"
-          />
-        </g>
-        <g className="pixel-loader-orbit-c">
-          <ellipse
-            cx="16"
-            cy="16"
-            rx="9.4"
-            ry="3.6"
-            transform="rotate(86 16 16)"
-            stroke={`url(#${orbitGradCId})`}
+          <path
+            d={HEX_DIE_PATH}
+            stroke={`url(#${ringRevGradId})`}
             strokeWidth={small ? 1.05 : 0.95}
             strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeOpacity="0.82"
+            className="pixel-loader-perim-ccw"
           />
         </g>
 
-        {/* Outer parallax photonic comet (distinct outer orbit r=14.1, zero collision with inner ring) */}
-        <g className="pixel-loader-satellite">
-          <path
-            d="M 4.4 8.2 A 14.1 14.1 0 0 1 16 1.9"
-            stroke={`url(#${arcTailGradId})`}
-            strokeWidth={small ? 1.45 : 1.3}
-            strokeLinecap="round"
-          />
-          <circle cx="16" cy="1.9" r={small ? 2.7 : 2.5} fill={`url(#${sparkGlowId})`} />
-          <circle cx="16" cy="1.9" r={small ? 1.15 : 1.05} fill="var(--orb-core-hi)" />
+        {/* Inner micro-transistor gate coupling lattice */}
+        <path
+          d={INNER_GATE_LATTICE}
+          stroke="var(--cyber)"
+          strokeWidth={small ? 0.6 : 0.55}
+          strokeOpacity="0.22"
+          strokeDasharray="1.8 2.4"
+          strokeLinejoin="round"
+          className="pixel-loader-lattice"
+        />
+
+        {/* Six branching dendritic-transistor synaptic pathways + polyrhythmic discharge waves */}
+        <g className="pixel-loader-synapse-net">
+          {SYNAPSE_ARMS.map((arm) => (
+            <g key={arm.id}>
+              <path
+                d={arm.d}
+                stroke={toneColor(arm.tone)}
+                strokeWidth={small ? 0.95 : 0.85}
+                strokeOpacity="0.28"
+                strokeLinecap="round"
+              />
+              <path
+                d={arm.d}
+                stroke={toneGradient(arm.tone)}
+                strokeWidth={small ? 1.35 : 1.2}
+                strokeLinecap="round"
+                className={`pixel-loader-trace pixel-loader-trace-${arm.id}`}
+              />
+            </g>
+          ))}
         </g>
 
-        {/* Counter-orbiting inner emerald-aqua photonic comet */}
-        <g className="pixel-loader-satellite-b">
-          <path
-            d="M 22.8 11.4 A 8.2 8.2 0 0 0 16 7.8"
-            stroke={`url(#${innerTailGradId})`}
-            strokeWidth={small ? 1.25 : 1.1}
-            strokeLinecap="round"
-          />
-          <circle cx="16" cy="7.8" r={small ? 1.9 : 1.75} fill={`url(#${sparkGlowId})`} opacity="0.92" />
-          <circle cx="16" cy="7.8" r={small ? 0.9 : 0.85} fill="var(--orb-core-hi)" />
+        {/* Blazing action-potential charge packets zipping along synaptic pathways */}
+        <g className="pixel-loader-impulses">
+          {SYNAPSE_ARMS.map((arm) => (
+            <circle
+              key={`imp-${arm.id}`}
+              r={small ? 1.55 : 1.45}
+              fill="var(--orb-core-hi)"
+              stroke={toneColor(arm.tone)}
+              strokeWidth={small ? 0.85 : 0.75}
+              opacity="0"
+              className="pixel-loader-impulse"
+            >
+              <animateMotion
+                dur={arm.dur}
+                begin={arm.begin}
+                repeatCount="indefinite"
+                calcMode="linear"
+                keyPoints={arm.inward ? "1;0" : "0;1"}
+                keyTimes="0;1"
+                path={arm.d}
+              />
+              <animate
+                attributeName="opacity"
+                values="0;1;1;0"
+                keyTimes="0;0.14;0.84;1"
+                dur={arm.dur}
+                begin={arm.begin}
+                repeatCount="indefinite"
+              />
+            </circle>
+          ))}
         </g>
 
-        {/* Third subtle iridescent harmonic glint */}
-        <g className="pixel-loader-satellite-c">
-          <circle cx="25.2" cy="21.4" r={small ? 1.45 : 1.3} fill="var(--ion)" opacity="0.45" />
-          <circle cx="25.2" cy="21.4" r={small ? 0.7 : 0.65} fill="var(--orb-core-hi)" opacity="0.92" />
+        {/* Six peripheral synaptic terminal boutons / transistor gate contact pads */}
+        <g className="pixel-loader-terminals">
+          {SYNAPSE_ARMS.map((arm) => (
+            <g key={`term-${arm.id}`} className={`pixel-loader-terminal pixel-loader-node-${arm.id}`}>
+              <circle cx={arm.tx} cy={arm.ty} r={small ? 2.4 : 2.2} fill={`url(#${sparkGlowId})`} opacity="0.68" />
+              <circle
+                cx={arm.tx}
+                cy={arm.ty}
+                r={small ? 1.25 : 1.1}
+                fill={toneColor(arm.tone)}
+                stroke="var(--orb-core-hi)"
+                strokeWidth="0.45"
+              />
+            </g>
+          ))}
         </g>
 
-        {/* Symmetrical incandescent faceted singularity core */}
+        {/* Central chamfered CMOS Transistor Gate / Neural Soma Core */}
         <g className="pixel-loader-core">
-          <circle cx="16" cy="16" r="5.4" fill={`url(#${coreCoronaId})`} />
+          <circle cx="16" cy="16" r="5.6" fill={`url(#${coreCoronaId})`} />
           <path
-            d="M16 10.6 Q17.1 14.9 21.4 16 Q17.1 17.1 16 21.4 Q14.9 17.1 10.6 16 Q14.9 14.9 16 10.6 Z"
+            d={SOMA_COLLAR_PATH}
+            fill="var(--bg-raised)"
+            fillOpacity="0.42"
+            stroke={`url(#${ringGradId})`}
+            strokeWidth={small ? 1.05 : 0.95}
+            strokeLinejoin="round"
+            className="pixel-loader-gate"
+          />
+          <path
+            d={SOMA_CORE_PATH}
             fill={`url(#${coreStarId})`}
           />
-          <circle cx="16" cy="16" r={small ? 1.65 : 1.5} fill="var(--orb-core-hi)" fillOpacity="0.98" />
+          <circle cx="16" cy="16" r={small ? 1.55 : 1.4} fill="var(--orb-core-hi)" fillOpacity="0.98" />
         </g>
       </svg>
     </span>

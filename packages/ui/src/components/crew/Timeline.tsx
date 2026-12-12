@@ -115,8 +115,22 @@ function computeLaneBounds(lane: Lane): { x0: number; x1: number } {
 }
 
 function truncateGutterText(rawName: string): string {
-  if (rawName.length <= GUTTER_CHARS) return rawName;
-  const slicedPrefix = rawName.slice(0, GUTTER_CHARS - 1).trimEnd();
+  const trimmed = rawName.trim();
+  if (trimmed.length <= GUTTER_CHARS) return trimmed;
+  // Compact orchestrator waves ("Wave 1 · Dispatch" -> "W1 Dispatch") and research rounds ("Round 2 of 12" -> "R2 / 12")
+  // so every label stays legible inside the 74px gutter without ugly truncation.
+  const waveMatch = /^Wave\s+(\d+)\s*·\s*(.+)$/i.exec(trimmed);
+  if (waveMatch) {
+    const compact = `W${waveMatch[1]} ${waveMatch[2]!.trim()}`;
+    if (compact.length <= GUTTER_CHARS) return compact;
+    return `${compact.slice(0, GUTTER_CHARS - 1).trimEnd()}…`;
+  }
+  const roundMatch = /^Round\s+(\d+)\s+of\s+(\d+)$/i.exec(trimmed);
+  if (roundMatch) {
+    const compact = `R${roundMatch[1]} / ${roundMatch[2]}`;
+    if (compact.length <= GUTTER_CHARS) return compact;
+  }
+  const slicedPrefix = trimmed.slice(0, GUTTER_CHARS - 1).trimEnd();
   return `${slicedPrefix}…`;
 }
 
@@ -486,7 +500,7 @@ export interface TimelineProps {
 }
 
 const FILL_COLOR_TOKENS: Record<LaneFill, string> = {
-  work: "var(--accent)",
+  work: "var(--cyber)",
   done: "var(--lane-done)",
   stale: "var(--cell-done)",
   neutral: "var(--bar-fill)",
@@ -524,8 +538,8 @@ export function legendStates(layout: TimelineLayout): ("done" | "work" | "quiet"
 
 const LEGEND_SPECS: Record<ReturnType<typeof legendStates>[number], { word: string; swatch: string }> = {
   done: { word: "Done", swatch: "bg-[var(--lane-done)]" },
-  work: { word: "Working", swatch: "bg-accent" },
-  quiet: { word: "No update", swatch: "bg-[repeating-linear-gradient(135deg,var(--accent)_0_2px,color-mix(in_oklab,var(--accent)_30%,var(--bg-raised))_2px_4px)]" },
+  work: { word: "Working", swatch: "bg-gradient-to-r from-brand to-cyber" },
+  quiet: { word: "No update", swatch: "bg-[repeating-linear-gradient(135deg,var(--cyber)_0_2px,color-mix(in_oklab,var(--cyber)_26%,var(--bg-raised))_2px_4px)]" },
   need: { word: "Waiting on you", swatch: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--warn)]" },
   fail: { word: "Failed", swatch: "bg-[repeating-linear-gradient(45deg,var(--danger)_0_2px,var(--hatch-fail)_2px_4px)]" },
 };
@@ -550,23 +564,23 @@ function TimelineLegendView({ layout }: { layout: TimelineLayout }) {
   );
 }
 
-function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[] }) {
-  const { layout, live, lanes } = props;
+function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[]; workGradId?: string }) {
+  const { layout, live, lanes, workGradId } = props;
   const currentTickTime = useNow(1000, live);
   const animatedEndX = live
     ? layout.endX + Math.max(0, currentTickTime - layout.clock) * layout.scale
     : layout.endX;
 
   const displayElapsed = live ? `now ${durationText(currentTickTime - layout.start)}` : layout.endLabel;
-  const strokeColor = layout.finished ? "var(--ok)" : layout.stale ? "var(--border-strong)" : "var(--accent)";
-  const textColor = layout.finished ? "var(--ok-text)" : layout.stale ? "var(--fg-subtle)" : "var(--accent-text)";
+  const strokeColor = layout.finished ? "var(--ok)" : layout.stale ? "var(--border-strong)" : "var(--cyber)";
+  const textColor = layout.finished ? "var(--ok-text)" : layout.stale ? "var(--fg-subtle)" : "var(--cyber-text)";
 
   return (
     <g data-end-line="">
       {live && animatedEndX > layout.endX &&
         lanes.map((curLane) => {
           const box = laneBox(layout.laneHeight, curLane);
-          const rectFill = curLane.quiet ? "var(--hatch)" : "var(--accent)";
+          const rectFill = curLane.quiet ? "var(--hatch)" : workGradId ? `url(#${workGradId})` : "var(--cyber)";
           return (
             <rect
               key={curLane.id}
@@ -588,6 +602,15 @@ function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: La
         strokeWidth={1.25}
         strokeDasharray={layout.stale ? "3 2" : undefined}
       />
+      {live && (
+        <circle
+          cx={animatedEndX}
+          cy={layout.axisHeight - 4}
+          r={5}
+          fill={strokeColor}
+          opacity={0.22}
+        />
+      )}
       <circle cx={animatedEndX} cy={layout.axisHeight - 4} r={2.5} fill={strokeColor} />
       <text
         x={animatedEndX - 7}
@@ -608,11 +631,15 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
   const sanitizedId = useId().replace(/:/g, "");
   const quietPatternId = `pq${sanitizedId}`;
   const failPatternId = `pf${sanitizedId}`;
+  const workGradId = `gw${sanitizedId}`;
+  const doneGradId = `gd${sanitizedId}`;
   const horizontalPlotArea = layout.width - layout.gutter;
 
   const resolveFillUrl = (fill: LaneFill): string => {
     if (fill === "fail") return `url(#${failPatternId})`;
     if (fill === "quiet") return `url(#${quietPatternId})`;
+    if (fill === "work") return `url(#${workGradId})`;
+    if (fill === "done") return `url(#${doneGradId})`;
     return FILL_COLOR_TOKENS[fill];
   };
 
@@ -627,13 +654,22 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
       className="block font-sans"
     >
       <defs>
+        <linearGradient id={workGradId} x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stopColor="var(--brand)" />
+          <stop offset="70%" stopColor="var(--cyber)" />
+          <stop offset="100%" stopColor="color-mix(in oklch, var(--cyber) 82%, white)" />
+        </linearGradient>
+        <linearGradient id={doneGradId} x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stopColor="color-mix(in oklch, var(--lane-done) 82%, var(--brand))" />
+          <stop offset="100%" stopColor="var(--lane-done)" />
+        </linearGradient>
         <pattern id={failPatternId} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect x={0} width={2} height={4} fill="var(--danger)" />
           <rect x={2} width={2} height={4} fill="var(--hatch-fail)" />
         </pattern>
         <pattern id={quietPatternId} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
-          <rect x={0} width={2} height={4} fill="var(--accent)" />
-          <rect x={2} width={2} height={4} fill="color-mix(in oklab, var(--accent) 30%, var(--bg))" />
+          <rect x={0} width={2} height={4} fill="var(--cyber)" />
+          <rect x={2} width={2} height={4} fill="color-mix(in oklab, var(--cyber) 26%, var(--bg))" />
         </pattern>
       </defs>
 
@@ -685,7 +721,7 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
                   <g key={rowItem.id} data-band={rowItem.name}>
                     {rowItem.cells.map((cl, cellIndex) => {
                       const cellWidth = Math.max(1, cl.x1 - cl.x0);
-                      const bandColor = cl.live ? "var(--accent)" : "var(--lane-done)";
+                      const bandColor = cl.live ? `url(#${workGradId})` : "var(--lane-done)";
                       const bandOpacity = 0.25 + 0.75 * cl.alpha;
 
                       return (
@@ -861,6 +897,7 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
         layout={layout}
         live={runLive(run) && !run.stale}
         lanes={activeLiveLanes}
+        workGradId={workGradId}
       />
     </svg>
   );
@@ -890,7 +927,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
 
     const palette = {
       done: readCssToken("--lane-done", "#6a6"),
-      work: readCssToken("--accent", "#48f"),
+      work: readCssToken("--cyber", "#18c8d8"),
       danger: readCssToken("--danger", "#d44"),
       hatchFail: readCssToken("--hatch-fail", "#844"),
       neutral: readCssToken("--bar-fill", "#888"),

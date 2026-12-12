@@ -264,11 +264,11 @@ export function CommandPalette() {
     },
     {
       id: "action-crew-panel",
-      title: "Crew panel",
+      title: "Run Monitor",
       icon: <GitForkIcon size={15} />,
       execute: () => controller.toggleCrewPanel(),
       shortcutKeys: [MOD, "Shift", "M"],
-      searchTerms: ["agents", "workflow", "timeline", "roster"],
+      searchTerms: ["crew", "monitor", "agents", "workflow", "timeline", "roster"],
     },
     {
       id: "action-toggle-orchestrator",

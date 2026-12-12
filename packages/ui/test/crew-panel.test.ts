@@ -52,8 +52,8 @@ const SAMPLE_BACKGROUND_TASK: ViewEvent = {
 describe("CrewPanel layout, docking geometry, and overlay presentation", () => {
   it("mounts docked aside at designated 520px narrow default width", () => {
     const markup = renderPanel();
-    assert.match(markup, /^<aside id="crew-panel" aria-label="Crew" aria-modal="false" tabindex="-1" data-mode="roster" data-layout="narrow" style="--pane-bg:var\(--bg\);width:520px" class="[^"]*relative border-l border-line bg-bg narrow"/);
-    assert.match(markup, /aria-label="Resize the Crew panel"/);
+    assert.match(markup, /^<aside id="crew-panel" aria-label="Run Monitor" aria-modal="false" tabindex="-1" data-mode="roster" data-layout="narrow" style="--pane-bg:var\(--bg\);width:520px" class="[^"]*relative border-l border-line bg-bg narrow"/);
+    assert.match(markup, /aria-label="Resize Run Monitor"/);
     assert.doesNotMatch(markup, /data-overlay/);
 
     const widePane = renderPanel({ prefs: { crewWidth: 800, sidebarCollapsed: true } });
@@ -65,7 +65,7 @@ describe("CrewPanel layout, docking geometry, and overlay presentation", () => {
     const overlayMarkup = renderPanel({ prefs: { crewWidth: 800, sidebarWidth: 480 } });
     assert.match(overlayMarkup, /^<div class="relative w-0 shrink-0 self-stretch" data-overlay=""><div aria-hidden="true" class="absolute inset-y-0 right-0 z-\[var\(--z-overlay\)\] bg-\[oklch\(0\.1_0\.01_255\/0\.32\)\]" style="width:960px"><\/div><aside/);
     assert.match(overlayMarkup, /--pane-bg:var\(--bg-raised\);width:800px" class="[^"]*overlay absolute inset-y-0 right-0/);
-    assert.doesNotMatch(overlayMarkup, /Resize the Crew panel/);
+    assert.doesNotMatch(overlayMarkup, /Resize Run Monitor/);
 
     const restoredMarkup = renderPanel({ prefs: { crewWidth: 800, sidebarWidth: 480, sidebarCollapsed: true } });
     assert.doesNotMatch(restoredMarkup, /data-overlay/);
@@ -76,8 +76,10 @@ describe("CrewPanel layout, docking geometry, and overlay presentation", () => {
     const visibleText = textOf(activeHtml);
 
     assert.match(visibleText, /^offline-sync-research-design Running Stop run/);
-    assert.match(activeHtml, /aria-label="Crew panel actions"/);
-    assert.match(activeHtml, /aria-label="Close the Crew panel"/);
+    assert.match(activeHtml, /aria-label="Run Monitor actions"/);
+    assert.match(activeHtml, /aria-label="Close Run Monitor"/);
+    assert.match(activeHtml, /data-run-progress="true"/);
+    assert.match(activeHtml, /monitor-progress-track/);
 
     const completedHtml = renderPanel({ fold: lanternFold(S(46, 0), [], lanternDone()) }, S(46, 0));
     assert.match(textOf(completedHtml), /^offline-sync-research-design Finished /);

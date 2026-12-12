@@ -5,7 +5,6 @@ import { providerBadgeName } from "../../model/models.js";
 import {
   ArrowsClockwiseIcon,
   BrainIcon,
-  CpuIcon,
   LightningIcon,
   PlusIcon,
   ShieldCheckIcon,
@@ -48,32 +47,37 @@ function modeStrokeVar(tone: ModeTone): string {
 }
 
 /**
- * Animated SVG Neural Conduit Bus fanning living electrical filaments and photonic intelligence
- * pulses horizontally from the Lead Coordinator Nucleus out to parallel Executor tiers.
+ * Precision SVG Synaptic-Transistor Conduit Bus connecting the central Lead Nucleus directly
+ * to 1 or 2 specialist nodes on either the left or right hemisphere.
+ *
+ * Geometry is locked to exact chip centers (single-row y=17; two-row y=17 and y=61 on a 78px
+ * stack = 34px + 10px + 34px, with Lead centered at y=39). Every trace originates at the Lead
+ * port, switches through a micro-transistor gate diamond, and terminates flush into the chip's
+ * synaptic receptor pin — zero CSS seams, zero floating bridges, zero crossing gaps.
  */
-function OrchestratorNeuralBus({
+function SynapseBranchBus({
+  side,
   twoRow,
-  hasCol2,
   topTone,
   bottomTone,
-  crossVerified,
-  empty,
+  hasBottomActive,
+  empty = false,
 }: {
+  side: "left" | "right";
   twoRow: boolean;
-  hasCol2: boolean;
   topTone: ModeTone;
-  bottomTone: ModeTone;
-  crossVerified: boolean;
-  empty: boolean;
+  bottomTone: ModeTone | null;
+  hasBottomActive: boolean;
+  empty?: boolean;
 }) {
   const rawUid = useId();
-  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "bus";
-  const topGradId = `orch-bus-top-${uid}`;
-  const botGradId = `orch-bus-bot-${uid}`;
-  const glowId = `orch-bus-glow-${uid}`;
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "sbus";
+  const topGradId = `orch-sb-t-${uid}`;
+  const botGradId = `orch-sb-b-${uid}`;
+  const glowId = `orch-sb-g-${uid}`;
 
   const topColor = modeStrokeVar(topTone);
-  const botColor = modeStrokeVar(bottomTone);
+  const botColor = bottomTone ? modeStrokeVar(bottomTone) : "var(--border-strong)";
 
   if (empty) {
     return (
@@ -81,37 +85,62 @@ function OrchestratorNeuralBus({
         viewBox="0 0 48 34"
         fill="none"
         aria-hidden="true"
-        className="orch-flow-bus hidden h-[34px] w-[48px] shrink-0 overflow-visible @min-[620px]:block"
+        className="orch-flow-bus orch-synapse-bus hidden h-[34px] w-[48px] shrink-0 overflow-visible @min-[620px]:block"
       >
         <path
-          d="M 2 17 L 46 17"
+          d="M 0 17 L 18 17 L 24 17 L 48 17"
           stroke="var(--border-strong)"
           strokeWidth="1.25"
           strokeDasharray="3 4"
           strokeLinecap="round"
         />
+        <rect
+          x="21.5"
+          y="14.5"
+          width="5"
+          height="5"
+          rx="1"
+          transform="rotate(45 24 17)"
+          fill="var(--bg-raised)"
+          stroke="var(--border-strong)"
+          strokeWidth="1.1"
+        />
       </svg>
     );
   }
 
+  // Signal direction always radiates OUTWARD from the Lead Nucleus toward the specialist chip.
+  const isLeft = side === "left";
+  const leadX = isLeft ? 48 : 0;
+  const chipX = isLeft ? 0 : 48;
+  const gateX = isLeft ? 32 : 16;
+
   if (!twoRow) {
-    const singlePath = "M 2 18 C 16 18, 34 18, 48 18";
-    const arcSpark = "M 5 18 Q 17 12.5, 27 18 T 46 18";
+    // Exact height 34px -> single-row chip center is y=17
+    const mainPath = `M ${leadX} 17 L ${gateX} 17 C ${isLeft ? 20 : 28} 17, ${isLeft ? 12 : 36} 17, ${chipX} 17`;
+    const pcbSubPath = isLeft
+      ? "M 46 20 L 34 20 L 29 17 L 2 17"
+      : "M 2 20 L 14 20 L 19 17 L 46 17";
+    const durOut = isLeft ? "1.62s" : "1.84s";
+    const beginOut = isLeft ? "0.18s" : "0s";
+    const durBack = isLeft ? "2.85s" : "3.15s";
+
     return (
       <svg
-        viewBox="0 0 50 36"
+        viewBox="0 0 48 34"
         fill="none"
         aria-hidden="true"
-        className="orch-flow-bus hidden h-[36px] w-[50px] shrink-0 overflow-visible @min-[620px]:block"
+        data-bus-side={side}
+        className="orch-flow-bus orch-synapse-bus hidden h-[34px] w-[48px] shrink-0 overflow-visible @min-[620px]:block"
       >
         <defs>
-          <linearGradient id={topGradId} x1="0" y1="18" x2="50" y2="18" gradientUnits="userSpaceOnUse">
+          <linearGradient id={topGradId} x1={leadX} y1="17" x2={chipX} y2="17" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="var(--brand)" />
-            <stop offset="55%" stopColor="var(--cyber)" />
+            <stop offset="52%" stopColor="var(--cyber)" />
             <stop offset="100%" stopColor={topColor} />
           </linearGradient>
-          <filter id={glowId} x="-40%" y="-60%" width="180%" height="220%">
-            <feGaussianBlur stdDeviation="2.1" result="b" />
+          <filter id={glowId} x="-50%" y="-60%" width="200%" height="220%">
+            <feGaussianBlur stdDeviation="2" result="b" />
             <feMerge>
               <feMergeNode in="b" />
               <feMergeNode in="SourceGraphic" />
@@ -119,57 +148,101 @@ function OrchestratorNeuralBus({
           </filter>
         </defs>
 
-        <path d={singlePath} stroke={`url(#${topGradId})`} strokeWidth="5" strokeOpacity="0.18" strokeLinecap="round" />
-        <path d={singlePath} stroke={`url(#${topGradId})`} strokeWidth="1.25" strokeOpacity="0.68" strokeLinecap="round" />
-        <path d={arcSpark} stroke="var(--cyber)" strokeWidth="0.95" strokeOpacity="0.52" strokeLinecap="round" className="orch-elec-crackle" />
-        <path
-          d={singlePath}
-          stroke={`url(#${topGradId})`}
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          className="orch-elec-stream"
+        {/* Optical bloom under-trace */}
+        <path d={mainPath} stroke={`url(#${topGradId})`} strokeWidth="5.2" strokeOpacity="0.16" strokeLinecap="round" />
+        {/* Precision 45°-beveled secondary silicon micro-trace */}
+        <path d={pcbSubPath} stroke="var(--cyber)" strokeWidth="0.7" strokeOpacity="0.28" strokeLinecap="round" strokeLinejoin="round" />
+        {/* Conductive axon substrate */}
+        <path d={mainPath} stroke={`url(#${topGradId})`} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
+        {/* Live flowing synaptic current stream */}
+        <path d={mainPath} stroke={`url(#${topGradId})`} strokeWidth="1.75" strokeLinecap="round" className="orch-elec-stream" />
+
+        {/* Micro-transistor switching gate via */}
+        <rect
+          x={gateX - 2.6}
+          y={17 - 2.6}
+          width="5.2"
+          height="5.2"
+          rx="1"
+          transform={`rotate(45 ${gateX} 17)`}
+          fill="var(--bg-raised)"
+          stroke="var(--cyber)"
+          strokeWidth="1.15"
+          className="orch-transistor-via"
         />
-        <circle cx="2" cy="18" r="3" fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
-        <circle cx="48" cy="18" r="2.2" fill={topColor} opacity="0.92" />
-        <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.9" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-          <animateMotion dur="1.65s" repeatCount="indefinite" path={singlePath} />
-          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.65s" repeatCount="indefinite" />
+        <circle cx={gateX} cy="17" r="1.2" fill="var(--orbit-crest)" className="orch-spark-node" />
+
+        {/* Outbound action-potential photon (Lead -> Specialist) */}
+        <circle
+          r="2.4"
+          fill="var(--photon-core)"
+          stroke="var(--cyber)"
+          strokeWidth="0.85"
+          opacity="0"
+          filter={`url(#${glowId})`}
+          className="orch-photon-packet"
+        >
+          <animateMotion dur={durOut} begin={beginOut} repeatCount="indefinite" path={mainPath} />
+          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.12;0.86;1" dur={durOut} begin={beginOut} repeatCount="indefinite" />
         </circle>
-        <circle r="1.5" fill="var(--brand-text)" opacity="0" className="orch-photon-packet">
-          <animateMotion dur="2.5s" begin="0.8s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" path={singlePath} />
-          <animate attributeName="opacity" values="0;0.85;0.85;0" keyTimes="0;0.12;0.88;1" dur="2.5s" begin="0.8s" repeatCount="indefinite" />
+
+        {/* Subtle return synthesis echo (Specialist -> Lead) */}
+        <circle r="1.45" fill={topColor} opacity="0" className="orch-photon-packet">
+          <animateMotion
+            dur={durBack}
+            begin="0.9s"
+            repeatCount="indefinite"
+            calcMode="linear"
+            keyPoints="1;0"
+            keyTimes="0;1"
+            path={mainPath}
+          />
+          <animate attributeName="opacity" values="0;0.82;0.82;0" keyTimes="0;0.14;0.86;1" dur={durBack} begin="0.9s" repeatCount="indefinite" />
         </circle>
       </svg>
     );
   }
 
-  const upperPath = "M 2 39 C 17 39, 19 17, 48 17";
-  const lowerPath = "M 2 39 C 17 39, 19 61, 48 61";
-  const upperArc = "M 6 38 Q 20 26, 30 22 T 47 17";
-  const lowerArc = "M 6 40 Q 20 52, 30 56 T 47 61";
-  const centerTrunk = "M 2 39 L 50 39";
-  const bridgePath = "M 39 21 Q 30 39, 39 57";
+  // Two-row bilateral fanout: exact height 78px (top chip center y=17, Lead center y=39, bottom chip center y=61)
+  const ctrl1X = isLeft ? 21 : 27;
+  const ctrl2X = isLeft ? 21 : 27;
+  const upperPath = `M ${leadX} 39 L ${gateX} 39 C ${ctrl1X} 39, ${ctrl2X} 17, ${chipX} 17`;
+  const lowerPath = `M ${leadX} 39 L ${gateX} 39 C ${ctrl1X} 39, ${ctrl2X} 61, ${chipX} 61`;
+
+  // Delicate parallel 45°-chamfered microprocessor silicon traces framing the organic axon curves
+  const upperPcb = isLeft
+    ? "M 46 36 L 35 36 L 21 20 L 2 20"
+    : "M 2 36 L 13 36 L 27 20 L 46 20";
+  const lowerPcb = isLeft
+    ? "M 46 42 L 35 42 L 21 58 L 2 58"
+    : "M 2 42 L 13 42 L 27 58 L 46 58";
+
+  const durTop = isLeft ? "1.68s" : "1.82s";
+  const durBot = isLeft ? "2.06s" : "1.94s";
+  const beginTop = isLeft ? "0.14s" : "0s";
+  const beginBot = isLeft ? "0.62s" : "0.44s";
 
   return (
     <svg
-      viewBox="0 0 50 78"
+      viewBox="0 0 48 78"
       fill="none"
       aria-hidden="true"
-      className="orch-flow-bus hidden h-[78px] w-[50px] shrink-0 overflow-visible @min-[620px]:block"
+      data-bus-side={side}
+      className="orch-flow-bus orch-synapse-bus hidden h-[78px] w-[48px] shrink-0 overflow-visible @min-[620px]:block"
     >
       <defs>
-        <linearGradient id={topGradId} x1="0" y1="39" x2="50" y2="17" gradientUnits="userSpaceOnUse">
+        <linearGradient id={topGradId} x1={leadX} y1="39" x2={chipX} y2="17" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="var(--brand)" />
-          <stop offset="52%" stopColor="var(--cyber)" />
+          <stop offset="50%" stopColor="var(--cyber)" />
           <stop offset="100%" stopColor={topColor} />
         </linearGradient>
-        <linearGradient id={botGradId} x1="0" y1="39" x2="50" y2="61" gradientUnits="userSpaceOnUse">
+        <linearGradient id={botGradId} x1={leadX} y1="39" x2={chipX} y2="61" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="var(--brand)" />
-          <stop offset="52%" stopColor="var(--cyber)" />
+          <stop offset="50%" stopColor="var(--cyber)" />
           <stop offset="100%" stopColor={botColor} />
         </linearGradient>
         <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur stdDeviation="2.1" result="b" />
+          <feGaussianBlur stdDeviation="2" result="b" />
           <feMerge>
             <feMergeNode in="b" />
             <feMergeNode in="SourceGraphic" />
@@ -177,98 +250,137 @@ function OrchestratorNeuralBus({
         </filter>
       </defs>
 
-      {/* Cross-family verification resonance arc between parallel tiers */}
-      {crossVerified ? (
-        <path
-          d={bridgePath}
-          stroke="var(--ok)"
-          strokeWidth="1.15"
-          strokeOpacity="0.54"
-          strokeDasharray="2 3"
-          strokeLinecap="round"
-          className="orch-verify-arc"
-        />
+      {/* Precision 45°-beveled secondary PCB traces */}
+      <path d={upperPcb} stroke="var(--cyber)" strokeWidth="0.7" strokeOpacity="0.24" strokeLinecap="round" strokeLinejoin="round" />
+      {hasBottomActive ? (
+        <path d={lowerPcb} stroke="var(--brand)" strokeWidth="0.7" strokeOpacity="0.24" strokeLinecap="round" strokeLinejoin="round" />
       ) : null}
 
-      {/* Soft optical bloom under-fibers */}
-      <path d={upperPath} stroke={`url(#${topGradId})`} strokeWidth="5" strokeOpacity="0.17" strokeLinecap="round" />
-      <path d={lowerPath} stroke={`url(#${botGradId})`} strokeWidth="5" strokeOpacity="0.17" strokeLinecap="round" />
+      {/* Upper active synaptic conduit */}
+      <path d={upperPath} stroke={`url(#${topGradId})`} strokeWidth="5" strokeOpacity="0.16" strokeLinecap="round" />
+      <path d={upperPath} stroke={`url(#${topGradId})`} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
+      <path d={upperPath} stroke={`url(#${topGradId})`} strokeWidth="1.75" strokeLinecap="round" className="orch-elec-stream" />
 
-      {/* Center backbone trunk feeding the secondary column */}
-      {hasCol2 ? (
+      {/* Lower synaptic conduit (active or quiet dashed standby trace to +Add) */}
+      {hasBottomActive ? (
         <>
-          <path d={centerTrunk} stroke="var(--cyber)" strokeWidth="3.6" strokeOpacity="0.15" strokeLinecap="round" />
-          <path d={centerTrunk} stroke="var(--cyber)" strokeWidth="1.15" strokeOpacity="0.6" strokeLinecap="round" />
-          <path d={centerTrunk} stroke="var(--cyber)" strokeWidth="1.5" strokeLinecap="round" className="orch-elec-stream" />
+          <path d={lowerPath} stroke={`url(#${botGradId})`} strokeWidth="5" strokeOpacity="0.16" strokeLinecap="round" />
+          <path d={lowerPath} stroke={`url(#${botGradId})`} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
+          <path
+            d={lowerPath}
+            stroke={`url(#${botGradId})`}
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            className="orch-elec-stream orch-elec-stream-alt"
+          />
         </>
-      ) : null}
+      ) : (
+        <path
+          d={lowerPath}
+          stroke="var(--border-strong)"
+          strokeWidth="1.15"
+          strokeOpacity="0.52"
+          strokeDasharray="2.5 3.5"
+          strokeLinecap="round"
+        />
+      )}
 
-      {/* Precision conductive base fibers */}
-      <path d={upperPath} stroke={`url(#${topGradId})`} strokeWidth="1.2" strokeOpacity="0.66" strokeLinecap="round" />
-      <path d={lowerPath} stroke={`url(#${botGradId})`} strokeWidth="1.2" strokeOpacity="0.66" strokeLinecap="round" />
-
-      {/* High-voltage organic shimmer filaments */}
-      <path d={upperArc} stroke="var(--cyber)" strokeWidth="0.85" strokeOpacity="0.45" strokeLinecap="round" className="orch-elec-crackle" />
-      <path d={lowerArc} stroke="var(--brand)" strokeWidth="0.85" strokeOpacity="0.45" strokeLinecap="round" className="orch-elec-crackle" />
-
-      {/* Live flowing electric current streams */}
-      <path
-        d={upperPath}
-        stroke={`url(#${topGradId})`}
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        className="orch-elec-stream"
+      {/* Micro-transistor bifurcation gate diamond */}
+      <rect
+        x={gateX - 3}
+        y={39 - 3}
+        width="6"
+        height="6"
+        rx="1.1"
+        transform={`rotate(45 ${gateX} 39)`}
+        fill="var(--bg-raised)"
+        stroke="var(--cyber)"
+        strokeWidth="1.2"
+        className="orch-transistor-via"
       />
-      <path
-        d={lowerPath}
-        stroke={`url(#${botGradId})`}
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        className="orch-elec-stream orch-elec-stream-alt"
-      />
+      <circle cx={gateX} cy="39" r="1.35" fill="var(--orbit-crest)" filter={`url(#${glowId})`} className="orch-spark-node" />
 
-      {/* Synaptic emitter & splitter nodes */}
-      <circle cx="2" cy="39" r="5" fill="var(--brand)" opacity="0.16" className="orch-nucleus-halo" />
-      <circle cx="2" cy="39" r="2.9" fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
-      <circle cx="14" cy="39" r="2" fill="var(--cyber)" opacity="0.92" />
-      <circle cx="48" cy="17" r="2.2" fill={topColor} opacity="0.94" />
-      <circle cx="48" cy="61" r="2.2" fill={botColor} opacity="0.94" />
+      {/* Outbound action-potential charge packets (Lead -> Top & Bottom Specialists) */}
+      <circle
+        r="2.45"
+        fill="var(--photon-core)"
+        stroke="var(--cyber)"
+        strokeWidth="0.85"
+        opacity="0"
+        filter={`url(#${glowId})`}
+        className="orch-photon-packet"
+      >
+        <animateMotion dur={durTop} begin={beginTop} repeatCount="indefinite" path={upperPath} />
+        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur={durTop} begin={beginTop} repeatCount="indefinite" />
+      </circle>
 
-      {/* Outbound photonic intelligence packets (Lead -> Executors, opacity gated so nothing parks at 0,0) */}
-      <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-        <animateMotion dur="1.75s" repeatCount="indefinite" path={upperPath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.75s" repeatCount="indefinite" />
-      </circle>
-      <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-        <animateMotion dur="2.15s" begin="0.58s" repeatCount="indefinite" path={lowerPath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="2.15s" begin="0.58s" repeatCount="indefinite" />
-      </circle>
-      {hasCol2 ? (
-        <circle r="2.2" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.8" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-          <animateMotion dur="1.55s" begin="0.28s" repeatCount="indefinite" path={centerTrunk} />
-          <animate attributeName="opacity" values="0;0.95;0.95;0" keyTimes="0;0.12;0.88;1" dur="1.55s" begin="0.28s" repeatCount="indefinite" />
+      {hasBottomActive ? (
+        <circle
+          r="2.45"
+          fill="var(--photon-core)"
+          stroke="var(--cyber)"
+          strokeWidth="0.85"
+          opacity="0"
+          filter={`url(#${glowId})`}
+          className="orch-photon-packet"
+        >
+          <animateMotion dur={durBot} begin={beginBot} repeatCount="indefinite" path={lowerPath} />
+          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur={durBot} begin={beginBot} repeatCount="indefinite" />
         </circle>
       ) : null}
 
-      {/* Return synthesis feedback sparks (Executors -> Lead) */}
-      <circle r="1.6" fill="var(--brand-text)" opacity="0" className="orch-photon-packet">
-        <animateMotion dur="2.9s" begin="1.1s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" path={upperPath} />
-        <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="2.9s" begin="1.1s" repeatCount="indefinite" />
+      {/* Return synthesis echoes (Specialists -> Lead) */}
+      <circle r="1.45" fill={topColor} opacity="0" className="orch-photon-packet">
+        <animateMotion
+          dur="2.95s"
+          begin={isLeft ? "1.25s" : "0.95s"}
+          repeatCount="indefinite"
+          calcMode="linear"
+          keyPoints="1;0"
+          keyTimes="0;1"
+          path={upperPath}
+        />
+        <animate
+          attributeName="opacity"
+          values="0;0.84;0.84;0"
+          keyTimes="0;0.12;0.88;1"
+          dur="2.95s"
+          begin={isLeft ? "1.25s" : "0.95s"}
+          repeatCount="indefinite"
+        />
       </circle>
-      <circle r="1.6" fill="var(--cyber-text)" opacity="0" className="orch-photon-packet">
-        <animateMotion dur="3.3s" begin="1.8s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" path={lowerPath} />
-        <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="3.3s" begin="1.8s" repeatCount="indefinite" />
-      </circle>
+
+      {hasBottomActive ? (
+        <circle r="1.45" fill={botColor} opacity="0" className="orch-photon-packet">
+          <animateMotion
+            dur="3.35s"
+            begin={isLeft ? "1.75s" : "1.45s"}
+            repeatCount="indefinite"
+            calcMode="linear"
+            keyPoints="1;0"
+            keyTimes="0;1"
+            path={lowerPath}
+          />
+          <animate
+            attributeName="opacity"
+            values="0;0.84;0.84;0"
+            keyTimes="0;0.12;0.88;1"
+            dur="3.35s"
+            begin={isLeft ? "1.75s" : "1.45s"}
+            repeatCount="indefinite"
+          />
+        </circle>
+      ) : null}
     </svg>
   );
 }
 
 /**
- * Compact vertical electric cascade bus shown when container width is below 620px (e.g. split-pane
- * desktop with sidebar + inspector open, or narrow viewports), preserving living electric flow
- * without ever crushing executor model names.
+ * Compact vertical synaptic-transistor cascade bus shown below 620px (e.g. split-pane desktop
+ * with sidebar + monitor open, or narrow viewports), firing clean beveled neural pathways
+ * from the Lead down to the responsive specialist grid with zero squishing.
  */
-function VerticalNeuralCascadeBus({
+function VerticalSynapticBus({
   leftTone,
   rightTone,
   hasTwoCols,
@@ -280,172 +392,92 @@ function VerticalNeuralCascadeBus({
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "vbus";
   const gradId = `orch-vbus-g-${uid}`;
-  const leftPath = hasTwoCols ? "M 120 2 C 120 12, 60 10, 60 22" : "M 120 2 L 120 22";
-  const rightPath = "M 120 2 C 120 12, 180 10, 180 22";
+  const leftPath = hasTwoCols ? "M 140 2 L 140 11 C 140 17, 70 15, 70 26" : "M 140 2 L 140 26";
+  const rightPath = "M 140 2 L 140 11 C 140 17, 210 15, 210 26";
 
   return (
     <svg
-      viewBox="0 0 240 24"
+      viewBox="0 0 280 28"
       preserveAspectRatio="none"
       fill="none"
       aria-hidden="true"
-      className="orch-flow-bus-vertical block h-[22px] w-full overflow-visible @min-[620px]:hidden"
+      className="orch-flow-bus-vertical block h-[24px] w-full overflow-visible @min-[620px]:hidden"
     >
       <defs>
-        <linearGradient id={gradId} x1="120" y1="2" x2="120" y2="22" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gradId} x1="140" y1="2" x2="140" y2="26" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="var(--brand)" />
           <stop offset="100%" stopColor="var(--cyber)" />
         </linearGradient>
       </defs>
-      <path d={leftPath} stroke={`url(#${gradId})`} strokeWidth="3.5" strokeOpacity="0.16" strokeLinecap="round" />
-      <path d={leftPath} stroke={modeStrokeVar(leftTone)} strokeWidth="1.4" strokeLinecap="round" className="orch-elec-stream" />
+      <path d={leftPath} stroke={`url(#${gradId})`} strokeWidth="4" strokeOpacity="0.16" strokeLinecap="round" />
+      <path d={leftPath} stroke={modeStrokeVar(leftTone)} strokeWidth="1.25" strokeOpacity="0.45" strokeLinecap="round" />
+      <path d={leftPath} stroke={modeStrokeVar(leftTone)} strokeWidth="1.5" strokeLinecap="round" className="orch-elec-stream" />
       <circle r="2.2" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.7" opacity="0" className="orch-photon-packet">
-        <animateMotion dur="1.5s" repeatCount="indefinite" path={leftPath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.5s" repeatCount="indefinite" />
+        <animateMotion dur="1.55s" repeatCount="indefinite" path={leftPath} />
+        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.55s" repeatCount="indefinite" />
       </circle>
+      <circle cx={hasTwoCols ? 70 : 140} cy="26" r="2.1" fill={modeStrokeVar(leftTone)} />
       {hasTwoCols && rightTone ? (
         <>
-          <path d={rightPath} stroke={`url(#${gradId})`} strokeWidth="3.5" strokeOpacity="0.16" strokeLinecap="round" />
-          <path d={rightPath} stroke={modeStrokeVar(rightTone)} strokeWidth="1.4" strokeLinecap="round" className="orch-elec-stream orch-elec-stream-alt" />
+          <path d={rightPath} stroke={`url(#${gradId})`} strokeWidth="4" strokeOpacity="0.16" strokeLinecap="round" />
+          <path d={rightPath} stroke={modeStrokeVar(rightTone)} strokeWidth="1.25" strokeOpacity="0.45" strokeLinecap="round" />
+          <path d={rightPath} stroke={modeStrokeVar(rightTone)} strokeWidth="1.5" strokeLinecap="round" className="orch-elec-stream orch-elec-stream-alt" />
           <circle r="2.2" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.7" opacity="0" className="orch-photon-packet">
-            <animateMotion dur="1.75s" begin="0.45s" repeatCount="indefinite" path={rightPath} />
-            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.75s" begin="0.45s" repeatCount="indefinite" />
+            <animateMotion dur="1.78s" begin="0.45s" repeatCount="indefinite" path={rightPath} />
+            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.78s" begin="0.45s" repeatCount="indefinite" />
           </circle>
+          <circle cx="210" cy="26" r="2.1" fill={modeStrokeVar(rightTone)} />
         </>
       ) : null}
-      <circle cx="120" cy="2" r="2.5" fill="var(--brand)" className="orch-spark-node" />
-    </svg>
-  );
-}
-
-/**
- * Secondary electric splitter feeding column-2 specialist nodes from the center horizontal backbone,
- * ensuring every parallel executor visibly receives living light & electricity from the Lead core.
- */
-function SecondaryColumnBus({
-  twoRow,
-  topTone,
-  bottomTone,
-  hasBottomExec,
-}: {
-  twoRow: boolean;
-  topTone: ModeTone;
-  bottomTone: ModeTone | null;
-  hasBottomExec: boolean;
-}) {
-  const rawUid = useId();
-  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "sbus";
-  const topGradId = `orch-sbus-t-${uid}`;
-  const botGradId = `orch-sbus-b-${uid}`;
-  const glowId = `orch-sbus-g-${uid}`;
-  const topColor = modeStrokeVar(topTone);
-  const botColor = bottomTone ? modeStrokeVar(bottomTone) : "var(--border-strong)";
-
-  if (!twoRow) {
-    const p = "M 0 17 L 24 17";
-    return (
-      <svg viewBox="0 0 24 34" fill="none" aria-hidden="true" className="hidden h-[34px] w-[24px] shrink-0 overflow-visible @min-[620px]:block">
-        <defs>
-          <linearGradient id={topGradId} x1="0" y1="17" x2="24" y2="17" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--cyber)" />
-            <stop offset="100%" stopColor={topColor} />
-          </linearGradient>
-        </defs>
-        <path d={p} stroke={`url(#${topGradId})`} strokeWidth="3.8" strokeOpacity="0.16" />
-        <path d={p} stroke={`url(#${topGradId})`} strokeWidth="1.2" strokeOpacity="0.65" />
-        <path d={p} stroke={`url(#${topGradId})`} strokeWidth="1.55" className="orch-elec-stream" />
-        <circle r="2.1" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.75" opacity="0" className="orch-photon-packet">
-          <animateMotion dur="1.45s" begin="0.35s" repeatCount="indefinite" path={p} />
-          <animate attributeName="opacity" values="0;0.95;0.95;0" keyTimes="0;0.15;0.85;1" dur="1.45s" begin="0.35s" repeatCount="indefinite" />
-        </circle>
-      </svg>
-    );
-  }
-
-  const upperBranch = "M 0 39 C 11 39, 11 17, 26 17";
-  const lowerBranch = "M 0 39 C 11 39, 11 61, 26 61";
-
-  return (
-    <svg
-      viewBox="0 0 26 78"
-      fill="none"
-      aria-hidden="true"
-      className="hidden h-[78px] w-[26px] shrink-0 overflow-visible @min-[620px]:block"
-    >
-      <defs>
-        <linearGradient id={topGradId} x1="0" y1="39" x2="26" y2="17" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="var(--cyber)" />
-          <stop offset="100%" stopColor={topColor} />
-        </linearGradient>
-        <linearGradient id={botGradId} x1="0" y1="39" x2="26" y2="61" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="var(--cyber)" />
-          <stop offset="100%" stopColor={botColor} />
-        </linearGradient>
-        <filter id={glowId} x="-50%" y="-40%" width="200%" height="180%">
-          <feGaussianBlur stdDeviation="1.8" result="b" />
-          <feMerge>
-            <feMergeNode in="b" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
-
-      <path d={upperBranch} stroke={`url(#${topGradId})`} strokeWidth="4.2" strokeOpacity="0.17" strokeLinecap="round" />
-      <path d={upperBranch} stroke={`url(#${topGradId})`} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
-      <path d={upperBranch} stroke={`url(#${topGradId})`} strokeWidth="1.65" strokeLinecap="round" className="orch-elec-stream orch-elec-stream-alt" />
-      <circle cx="0" cy="39" r="1.9" fill="var(--cyber)" opacity="0.9" />
-      <circle cx="25" cy="17" r="2.1" fill={topColor} opacity="0.94" />
-      <circle r="2.3" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.8" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-        <animateMotion dur="1.7s" begin="0.45s" repeatCount="indefinite" path={upperBranch} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.7s" begin="0.45s" repeatCount="indefinite" />
-      </circle>
-
-      {hasBottomExec ? (
-        <>
-          <path d={lowerBranch} stroke={`url(#${botGradId})`} strokeWidth="4.2" strokeOpacity="0.17" strokeLinecap="round" />
-          <path d={lowerBranch} stroke={`url(#${botGradId})`} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
-          <path d={lowerBranch} stroke={`url(#${botGradId})`} strokeWidth="1.65" strokeLinecap="round" className="orch-elec-stream" />
-          <circle cx="25" cy="61" r="2.1" fill={botColor} opacity="0.94" />
-          <circle r="2.3" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.8" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-            <animateMotion dur="2.05s" begin="0.9s" repeatCount="indefinite" path={lowerBranch} />
-            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="2.05s" begin="0.9s" repeatCount="indefinite" />
-          </circle>
-        </>
-      ) : (
-        <path
-          d={lowerBranch}
-          stroke="var(--border-strong)"
-          strokeWidth="1.1"
-          strokeOpacity="0.55"
-          strokeDasharray="2.5 3.5"
-          strokeLinecap="round"
-        />
-      )}
+      <rect
+        x="137.4"
+        y="8.4"
+        width="5.2"
+        height="5.2"
+        rx="1"
+        transform="rotate(45 140 11)"
+        fill="var(--bg-raised)"
+        stroke="var(--cyber)"
+        strokeWidth="1.15"
+        className="orch-transistor-via"
+      />
+      <circle cx="140" cy="2" r="2.3" fill="var(--brand)" className="orch-spark-node" />
     </svg>
   );
 }
 
 function ExecutorChipNode({
   item,
+  portSide,
   onRemove,
   className,
 }: {
   item: ExecutorItem;
+  portSide: "left" | "right";
   onRemove: (idx: number) => void;
   className?: string;
 }) {
   return (
     <span
       data-mode-tone={item.tone}
+      data-port-side={portSide}
       className={cn(
-        "orch-exec-node group relative inline-flex h-[34px] min-w-0 items-center gap-1.5 rounded-xl border border-line/75 bg-raised/85 pr-1.5 pl-2.5 text-xs transition-[border-color,background-color,box-shadow] duration-150",
+        "orch-exec-node group relative inline-flex h-[34px] min-w-0 items-center gap-1.5 rounded-xl border border-line/75 bg-raised/90 px-2.5 text-xs transition-[border-color,background-color,box-shadow] duration-150",
         className,
       )}
       title={item.title}
     >
-      <span className="orch-exec-port shrink-0" aria-hidden="true" />
-      <CpuIcon size={11} className="orch-exec-icon shrink-0" />
-      <span className="min-w-0 flex-1 truncate font-medium text-fg/95">{item.label}</span>
+      {/* Docked synaptic receptor pin positioned flush on the border facing the SVG conduit */}
+      <span
+        aria-hidden="true"
+        className={cn(
+          "orch-exec-port hidden @min-[620px]:block",
+          portSide === "right" ? "orch-port-right" : "orch-port-left",
+        )}
+      />
+      {/* Compact internal tone indicator dot for narrow grid layout (< 620px) */}
+      <span className="orch-exec-dot shrink-0 @min-[620px]:hidden" aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate font-medium tracking-[-0.005em] text-fg/95">{item.label}</span>
       <span className="orch-mode-pill shrink-0 rounded-md px-1.5 py-px font-mono text-[9.5px] font-medium">
         {item.shortMode}
       </span>
@@ -453,7 +485,7 @@ function ExecutorChipNode({
         type="button"
         aria-label={`Remove ${item.label}`}
         onClick={() => onRemove(item.idx)}
-        className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-subtle/80 transition-colors hover:bg-hover hover:text-fg"
+        className="inline-flex size-4 shrink-0 items-center justify-center rounded-md text-subtle/60 transition-colors hover:bg-hover hover:text-fg group-hover:text-subtle"
       >
         <XIcon size={10} />
       </button>
@@ -462,9 +494,10 @@ function ExecutorChipNode({
 }
 
 /**
- * Living Neural Circuit Flow strip mounted inside the Composer when Orchestrator Mode is armed.
- * Container-query responsive so split-pane desktop and narrow viewports never crush model names
- * or cause header collisions, while wide thread views display Lead -> Electric Bus -> Specialists.
+ * Bilateral Synaptic-Transistor Flow strip mounted inside the Composer when Orchestrator Mode is armed.
+ * Places the Lead Coordinator Nucleus at the luminous center radiating seamless SVG neural-transistor
+ * conduits symmetrically to parallel specialist hemispheres — zero inter-card seam hacks, zero clutter,
+ * and container-query responsive down to narrow split-pane widths.
  */
 export function OrchestratorBar() {
   const controller = useController();
@@ -508,20 +541,50 @@ export function OrchestratorBar() {
     };
   });
 
-  const twoRow = executorItems.length >= 3;
-  const topTone: ModeTone = executorItems[0]?.tone ?? "read";
-  const bottomTone: ModeTone = executorItems[2]?.tone ?? executorItems[1]?.tone ?? "pure";
+  const count = executorItems.length;
+  const isBilateral = count >= 2;
+  const twoRow = count >= 3;
   const crossVerified = Boolean(blueprint?.capabilities.hasCrossFamilyVerification);
-  const showInlineAddInGrid = hiddenExecutorCount === 0 && executorItems.length < 4;
   const removeExecutor = (idx: number) => controller.removeOrchestratorExecutor(idx);
   const openStudio = () => controller.setOrchestratorStudioOpen(true);
 
+  const leadNucleus = (
+    <button
+      type="button"
+      onClick={openStudio}
+      className={cn(
+        "orch-flow-lead group relative flex shrink-0 items-center gap-2 rounded-xl border border-brand-line/65 bg-raised/95 px-2.5 text-left transition-[border-color,box-shadow] duration-200 hover:border-brand",
+        twoRow ? "py-2 @min-[620px]:w-[172px]" : "h-[36px] @min-[620px]:max-w-[196px]",
+      )}
+      title="Click to change Orchestrator Lead model"
+    >
+      {/* Glowing left & right synaptic emitter pins docked on Lead Nucleus edges */}
+      {isBilateral ? (
+        <span aria-hidden="true" className="orch-lead-port orch-lead-port-l hidden @min-[620px]:block" />
+      ) : null}
+      <span aria-hidden="true" className="orch-lead-port orch-lead-port-r hidden @min-[620px]:block" />
+
+      <span className="orch-nucleus-icon relative inline-flex size-6 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-text">
+        <BrainIcon size={13} />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex items-center gap-1.5">
+          <span className="font-mono text-[9px] font-semibold tracking-[0.11em] text-brand-text uppercase">Lead</span>
+          {leadProvider ? (
+            <span className="truncate font-mono text-[9.5px] text-subtle">{leadProvider}</span>
+          ) : null}
+        </span>
+        <span className="truncate text-xs leading-tight font-semibold text-fg">{leadLabel}</span>
+      </span>
+    </button>
+  );
+
   return (
     <div
-      className="orchestrator-bar @container flex flex-col gap-2 border-b border-line/65 px-3.5 pt-2.5 pb-2.5"
-      data-orchestrator-bar
+      className="orchestrator-bar @container flex flex-col gap-2 border-b border-line/60 px-3.5 pt-2.5 pb-2.5"
+      data-orchestrator-bar="true"
     >
-      {/* Top command row: clean telemetry left (strict overflow-hidden prevents collisions), quiet actions right */}
+      {/* Quiet, focused header row: essential topology left, compact controls right */}
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-semibold tracking-[0.12em] text-brand-text uppercase">
@@ -533,7 +596,7 @@ export function OrchestratorBar() {
             <button
               type="button"
               onClick={openStudio}
-              className="inline-flex h-[22px] min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-cyber-line/45 bg-cyber-soft/55 px-2 font-mono text-[10.5px] font-medium text-fg/90 transition-colors hover:border-cyber/80 hover:bg-cyber-soft/85"
+              className="inline-flex h-[22px] min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-cyber-line/40 bg-cyber-soft/45 px-2 font-mono text-[10px] font-medium text-fg/90 transition-colors hover:border-cyber/75 hover:bg-cyber-soft/75"
               title={`${blueprint.topologyName} (${strategyLabel} · ${draft.verificationPolicy}) — ${blueprint.topologySummary}`}
             >
               <TreeStructureIcon size={11} className="shrink-0 text-cyber-text" />
@@ -552,12 +615,11 @@ export function OrchestratorBar() {
 
           {crossVerified && blueprint ? (
             <span
-              className="hidden shrink-0 items-center gap-1 rounded-full bg-ok-soft/55 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-ok-text @min-[660px]:inline-flex"
+              className="hidden shrink-0 items-center gap-1 rounded-full bg-ok-soft/50 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-ok-text @min-[680px]:inline-flex"
               title={`${blueprint.distinctFamilyCount} distinct model families independently cross-verify results`}
             >
               <ShieldCheckIcon size={10} />
-              <span className="hidden @min-[820px]:inline">{blueprint.distinctFamilyCount} families · cross-verified</span>
-              <span className="@min-[820px]:hidden">{blueprint.distinctFamilyCount}× verified</span>
+              <span>{blueprint.distinctFamilyCount}× verified</span>
             </span>
           ) : null}
 
@@ -565,7 +627,7 @@ export function OrchestratorBar() {
             <button
               type="button"
               onClick={openStudio}
-              className="inline-flex h-[22px] shrink-0 items-center rounded-full border border-cyber-line/55 bg-cyber-soft/65 px-2 font-mono text-[10px] font-medium text-cyber-text transition-colors hover:border-cyber"
+              className="inline-flex h-[22px] shrink-0 items-center rounded-full border border-cyber-line/50 bg-cyber-soft/60 px-2 font-mono text-[10px] font-medium text-cyber-text transition-colors hover:border-cyber"
               title="View and manage all executors in Orchestrator Studio"
             >
               +{hiddenExecutorCount} more
@@ -579,7 +641,7 @@ export function OrchestratorBar() {
               <MenuTrigger asChild>
                 <button
                   type="button"
-                  className="inline-flex h-[26px] items-center gap-1 rounded-lg border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-line/75 hover:bg-hover hover:text-fg"
+                  className="inline-flex h-[25px] items-center gap-1 rounded-lg border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-line/70 hover:bg-hover hover:text-fg"
                 >
                   <LightningIcon size={11} className="text-brand-text" />
                   <span>Presets</span>
@@ -610,7 +672,7 @@ export function OrchestratorBar() {
           <button
             type="button"
             onClick={openStudio}
-            className="inline-flex h-[26px] items-center gap-1.5 rounded-lg border border-brand-line/45 bg-brand-soft/55 px-2.5 text-[11.5px] font-medium text-brand-text transition-colors hover:border-brand-line hover:bg-brand-soft"
+            className="inline-flex h-[25px] items-center gap-1.5 rounded-lg border border-brand-line/45 bg-brand-soft/50 px-2.5 text-[11.5px] font-medium text-brand-text transition-colors hover:border-brand-line hover:bg-brand-soft"
           >
             <SlidersIcon size={11} />
             <span className="hidden @min-[540px]:inline">Configure Ensemble</span>
@@ -622,7 +684,7 @@ export function OrchestratorBar() {
               type="button"
               aria-label="Exit Orchestrator Mode"
               onClick={() => controller.setOrchestratorMode(false)}
-              className="inline-flex size-[26px] items-center justify-center rounded-lg text-subtle transition-colors hover:bg-hover hover:text-fg"
+              className="inline-flex size-[25px] items-center justify-center rounded-lg text-subtle transition-colors hover:bg-hover hover:text-fg"
             >
               <XIcon size={12} />
             </button>
@@ -630,128 +692,119 @@ export function OrchestratorBar() {
         </div>
       </div>
 
-      {/* Neural Emergence Flow Stage: container-query responsive Lead ===[electric conduits]===> Parallel Specialists */}
-      <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
-        {/* Lead Coordinator Nucleus */}
-        <button
-          type="button"
-          onClick={openStudio}
-          className={cn(
-            "orch-flow-lead group relative flex shrink-0 items-center gap-2 rounded-xl border border-brand-line/60 bg-raised/90 px-2.5 text-left transition-[border-color,box-shadow] duration-200 hover:border-brand",
-            twoRow ? "py-2 @min-[620px]:w-[166px]" : "h-[34px] @min-[620px]:max-w-[196px]",
-          )}
-          title="Click to change Orchestrator Lead model"
-        >
-          <span className="orch-nucleus-icon relative inline-flex size-6 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-text">
-            <BrainIcon size={13} />
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="flex items-center gap-1.5">
-              <span className="font-mono text-[9px] font-semibold tracking-[0.11em] text-brand-text uppercase">Lead</span>
-              {leadProvider ? (
-                <span className="truncate font-mono text-[9.5px] text-subtle">{leadProvider}</span>
-              ) : null}
-            </span>
-            <span className="truncate text-xs leading-tight font-semibold text-fg">{leadLabel}</span>
-          </span>
-        </button>
-
-        {/* Horizontal Electric Bus (@min-[620px] and up) */}
-        <OrchestratorNeuralBus
-          twoRow={twoRow}
-          hasCol2={executorItems.length >= 2}
-          topTone={topTone}
-          bottomTone={bottomTone}
-          crossVerified={crossVerified}
-          empty={executorItems.length === 0}
-        />
-
-        {/* Vertical Electric Cascade Bus (narrow/split-pane containers < 620px) */}
-        {executorItems.length > 0 ? (
-          <VerticalNeuralCascadeBus
-            leftTone={topTone}
-            rightTone={executorItems[1]?.tone ?? null}
-            hasTwoCols={executorItems.length >= 2}
-          />
-        ) : null}
-
-        {/* Parallel Specialist Executor Nodes */}
-        {executorItems.length === 0 ? (
+      {/* Synaptic-Transistor Emergence Stage */}
+      {count === 0 ? (
+        <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
+          {leadNucleus}
+          <SynapseBranchBus side="right" twoRow={false} topTone="read" bottomTone={null} hasBottomActive={false} empty />
           <button
             type="button"
             onClick={openStudio}
-            className="mt-2 inline-flex h-[34px] items-center gap-1.5 rounded-xl border border-dashed border-line-strong/80 bg-raised/40 px-3 text-xs text-muted transition-colors hover:border-cyber hover:text-fg @min-[620px]:mt-0"
+            className="mt-2 inline-flex h-[34px] items-center gap-1.5 rounded-xl border border-dashed border-line-strong/75 bg-raised/40 px-3 text-xs text-muted transition-colors hover:border-cyber hover:text-fg @min-[620px]:mt-0"
           >
             <PlusIcon size={12} />
             <span>Add Executor models…</span>
           </button>
-        ) : executorItems.length === 1 ? (
+        </div>
+      ) : count === 1 ? (
+        <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
+          {leadNucleus}
+          <SynapseBranchBus side="right" twoRow={false} topTone={executorItems[0]!.tone} bottomTone={null} hasBottomActive={false} />
+          <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={null} hasTwoCols={false} />
           <div className="orch-flow-execs grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5">
-            <ExecutorChipNode item={executorItems[0]!} onRemove={removeExecutor} />
+            <ExecutorChipNode item={executorItems[0]!} portSide="left" onRemove={removeExecutor} />
             <button
               type="button"
               onClick={openStudio}
-              className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
+              className="inline-flex h-[34px] items-center justify-center gap-1 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
               title="Add another Executor model"
             >
               <PlusIcon size={11} />
               <span>Add</span>
             </button>
           </div>
-        ) : executorItems.length === 2 ? (
-          <div className="orch-flow-execs grid min-w-0 flex-1 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:flex @min-[620px]:items-center @min-[620px]:gap-0">
-            {[executorItems[0]!, executorItems[1]!].map((ex, colIdx) => (
-              <div key={ex.key} className="flex min-w-0 flex-1 items-center">
-                {colIdx === 1 ? (
-                  <SecondaryColumnBus twoRow={false} topTone={ex.tone} bottomTone={null} hasBottomExec={false} />
-                ) : null}
-                <ExecutorChipNode item={ex} onRemove={removeExecutor} className="flex-1" />
-              </div>
-            ))}
-            <button
-              type="button"
-              onClick={openStudio}
-              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg @min-[420px]:col-span-2 @min-[620px]:col-span-1 @min-[620px]:ml-1.5"
-              title="Add another Executor model"
-            >
-              <PlusIcon size={11} />
-              <span className="@min-[620px]:hidden">Add</span>
-            </button>
+        </div>
+      ) : count === 2 ? (
+        /* 2 executors: serene bilateral horizontal symmetry [Exec 1] <-- [LEAD] --> [Exec 2] on >= 620px,
+           with clean vertical cascade below 620px. */
+        <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
+          {/* Desktop Left Hemisphere (hidden < 620px) */}
+          <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
+            <ExecutorChipNode item={executorItems[0]!} portSide="right" onRemove={removeExecutor} className="flex-1" />
+            <SynapseBranchBus side="left" twoRow={false} topTone={executorItems[0]!.tone} bottomTone={null} hasBottomActive={false} />
           </div>
-        ) : (
-          /* 3–4 executors: wide container uses Col1 + Center Electric Trunk -> Secondary Splitter -> Col2;
-             narrow split-pane (< 620px) cleanly falls back to a spacious 2-column grid with zero truncation. */
-          <div className="orch-flow-execs grid min-w-0 flex-1 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:flex @min-[620px]:items-center @min-[620px]:gap-0">
-            {/* Column 1 with luminous horizontal electric trunk running cleanly between Row 1 & Row 2 */}
-            <div className="relative flex min-w-0 flex-1 flex-col gap-1.5 @min-[620px]:gap-[10px]">
-              <span className="orch-center-backbone hidden @min-[620px]:block" aria-hidden="true" />
-              <ExecutorChipNode item={executorItems[0]!} onRemove={removeExecutor} />
-              <ExecutorChipNode item={executorItems[2]!} onRemove={removeExecutor} />
-            </div>
 
-            {/* Secondary Electric Splitter fanning from Center Backbone into Column 2 */}
-            <SecondaryColumnBus
+          {/* Center Lead Coordinator Nucleus */}
+          {leadNucleus}
+
+          {/* Desktop Right Hemisphere (hidden < 620px) */}
+          <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
+            <SynapseBranchBus side="right" twoRow={false} topTone={executorItems[1]!.tone} bottomTone={null} hasBottomActive={false} />
+            <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} className="flex-1" />
+            <Tip label="Add another Executor">
+              <button
+                type="button"
+                aria-label="Add another Executor model"
+                onClick={openStudio}
+                className="ml-1.5 inline-flex size-[34px] shrink-0 items-center justify-center rounded-xl border border-dashed border-line-strong/65 bg-transparent text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
+              >
+                <PlusIcon size={12} />
+              </button>
+            </Tip>
+          </div>
+
+          {/* Narrow / Split-Pane Vertical Cascade (< 620px) */}
+          <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={executorItems[1]!.tone} hasTwoCols />
+          <div className="orch-flow-execs grid min-w-0 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:hidden">
+            <ExecutorChipNode item={executorItems[0]!} portSide="left" onRemove={removeExecutor} />
+            <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} />
+          </div>
+        </div>
+      ) : (
+        /* 3-4+ executors: Balanced Bilateral Neural Butterfly — [Col L] <-- [LEAD] --> [Col R] on >= 620px.
+           Every specialist connects directly from the Lead Nucleus through a dedicated seamless SVG conduit. */
+        <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
+          {/* Desktop Left Hemisphere: Exec 0 & Exec 2 -> Left Synaptic Bus */}
+          <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
+            <div className="flex min-w-0 flex-1 flex-col gap-[10px]">
+              <ExecutorChipNode item={executorItems[0]!} portSide="right" onRemove={removeExecutor} />
+              <ExecutorChipNode item={executorItems[2]!} portSide="right" onRemove={removeExecutor} />
+            </div>
+            <SynapseBranchBus
+              side="left"
+              twoRow
+              topTone={executorItems[0]!.tone}
+              bottomTone={executorItems[2]!.tone}
+              hasBottomActive
+            />
+          </div>
+
+          {/* Center Lead Coordinator Nucleus */}
+          {leadNucleus}
+
+          {/* Desktop Right Hemisphere: Right Synaptic Bus -> Exec 1 & Exec 3 (or +Add / +more) */}
+          <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
+            <SynapseBranchBus
+              side="right"
               twoRow
               topTone={executorItems[1]!.tone}
-              bottomTone={executorItems[3]?.tone ?? null}
-              hasBottomExec={Boolean(executorItems[3])}
+              bottomTone={executorItems[3]?.tone ?? (hiddenExecutorCount > 0 ? "read" : null)}
+              hasBottomActive={Boolean(executorItems[3] || hiddenExecutorCount > 0)}
             />
-
-            {/* Column 2 */}
-            <div className="flex min-w-0 flex-1 flex-col gap-1.5 @min-[620px]:gap-[10px]">
-              <ExecutorChipNode item={executorItems[1]!} onRemove={removeExecutor} />
+            <div className="flex min-w-0 flex-1 flex-col gap-[10px]">
+              <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} />
               {executorItems[3] ? (
-                <ExecutorChipNode item={executorItems[3]!} onRemove={removeExecutor} />
+                <ExecutorChipNode item={executorItems[3]!} portSide="left" onRemove={removeExecutor} />
               ) : hiddenExecutorCount > 0 ? (
                 <button
                   type="button"
                   onClick={openStudio}
-                  className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-xl border border-cyber-line/55 bg-cyber-soft/55 px-2.5 font-mono text-[11px] font-medium text-cyber-text transition-colors hover:border-cyber hover:bg-cyber-soft"
+                  className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-xl border border-cyber-line/55 bg-cyber-soft/50 px-2.5 font-mono text-[11px] font-medium text-cyber-text transition-colors hover:border-cyber hover:bg-cyber-soft"
                   title="View and manage all executors in Orchestrator Studio"
                 >
                   <span>+{hiddenExecutorCount} more</span>
                 </button>
-              ) : showInlineAddInGrid ? (
+              ) : (
                 <button
                   type="button"
                   onClick={openStudio}
@@ -759,13 +812,32 @@ export function OrchestratorBar() {
                   title="Add another Executor model"
                 >
                   <PlusIcon size={11} />
-                  <span>Add</span>
+                  <span>Add specialist</span>
                 </button>
-              ) : null}
+              )}
             </div>
           </div>
-        )}
-      </div>
+
+          {/* Narrow / Split-Pane Vertical Cascade (< 620px) */}
+          <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={executorItems[1]!.tone} hasTwoCols />
+          <div className="orch-flow-execs grid min-w-0 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:hidden">
+            {executorItems.map((item) => (
+              <ExecutorChipNode key={item.key} item={item} portSide="left" onRemove={removeExecutor} />
+            ))}
+            {count === 3 && hiddenExecutorCount === 0 ? (
+              <button
+                type="button"
+                onClick={openStudio}
+                className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
+                title="Add another Executor model"
+              >
+                <PlusIcon size={11} />
+                <span>Add specialist</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

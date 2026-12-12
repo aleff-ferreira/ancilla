@@ -582,15 +582,37 @@
     border-top-left-radius: 20px;
     border-top-right-radius: 20px;
     background:
-      radial-gradient(58% 120% at 14% 50%, color-mix(in oklch, var(--brand) 9%, transparent) 0%, transparent 70%),
-      radial-gradient(52% 120% at 72% 45%, color-mix(in oklch, var(--cyber) 7.5%, transparent) 0%, transparent 72%),
+      radial-gradient(48% 120% at 50% 48%, color-mix(in oklch, var(--brand) 9%, transparent) 0%, transparent 72%),
+      radial-gradient(62% 115% at 18% 50%, color-mix(in oklch, var(--cyber) 6%, transparent) 0%, transparent 72%),
+      radial-gradient(62% 115% at 82% 50%, color-mix(in oklch, var(--cyber) 6%, transparent) 0%, transparent 72%),
       color-mix(in oklch, var(--bg-sunken) 84%, var(--bg-raised));
   }
   .orch-flow-lead {
     box-shadow:
       inset 0 1px 0 oklch(1 0 0 / 0.08),
-      0 2px 10px -4px oklch(0 0 0 / 0.26),
-      0 0 18px -8px color-mix(in oklch, var(--brand) 48%, transparent);
+      0 2px 12px -4px oklch(0 0 0 / 0.28),
+      0 0 20px -8px color-mix(in oklch, var(--brand) 52%, transparent);
+  }
+  /* Border-docked silicon emitter pins on Lead Nucleus: SVGs land directly onto these pins with zero seam. */
+  .orch-lead-port {
+    position: absolute;
+    top: 50%;
+    width: 6.5px;
+    height: 6.5px;
+    margin-top: -3.25px;
+    border-radius: 9999px;
+    background: radial-gradient(circle, var(--orb-core-hi) 0%, var(--cyber) 52%, var(--brand) 100%);
+    box-shadow:
+      0 0 0 1.5px color-mix(in oklch, var(--bg-raised) 88%, transparent),
+      0 0 9px color-mix(in oklch, var(--cyber) 78%, transparent);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .orch-lead-port-l {
+    left: -3.25px;
+  }
+  .orch-lead-port-r {
+    right: -3.25px;
   }
   .orch-nucleus-icon {
     box-shadow:
@@ -603,12 +625,34 @@
   .orch-exec-node:hover {
     background: var(--bg-raised);
   }
+  /* Border-docked synaptic receptor pin on specialist chips (faces inward toward Lead Nucleus). */
   .orch-exec-port {
+    position: absolute;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    margin-top: -3px;
+    border-radius: 9999px;
+    background: var(--cyber);
+    box-shadow:
+      0 0 0 1.5px color-mix(in oklch, var(--bg-raised) 90%, transparent),
+      0 0 8px color-mix(in oklch, var(--cyber) 76%, transparent);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .orch-port-left {
+    left: -3px;
+  }
+  .orch-port-right {
+    right: -3px;
+  }
+  /* Inline receptor dot for narrow stacked layout where no lateral SVG wire docks onto the edge. */
+  .orch-exec-dot {
     width: 6px;
     height: 6px;
     border-radius: 9999px;
     background: var(--cyber);
-    box-shadow: 0 0 8px color-mix(in oklch, var(--cyber) 72%, transparent);
+    box-shadow: 0 0 7px color-mix(in oklch, var(--cyber) 68%, transparent);
   }
   .orch-exec-icon {
     color: var(--cyber-text);
@@ -621,9 +665,12 @@
     border-color: var(--brand-line);
     box-shadow: 0 0 16px -8px color-mix(in oklch, var(--brand) 52%, transparent);
   }
-  .orch-exec-node[data-mode-tone="write"] .orch-exec-port {
+  .orch-exec-node[data-mode-tone="write"] .orch-exec-port,
+  .orch-exec-node[data-mode-tone="write"] .orch-exec-dot {
     background: var(--brand);
-    box-shadow: 0 0 8px color-mix(in oklch, var(--brand) 75%, transparent);
+    box-shadow:
+      0 0 0 1.5px color-mix(in oklch, var(--bg-raised) 90%, transparent),
+      0 0 8px color-mix(in oklch, var(--brand) 78%, transparent);
   }
   .orch-exec-node[data-mode-tone="write"] .orch-exec-icon {
     color: var(--brand-text);
@@ -640,9 +687,12 @@
     border-color: var(--ion-line);
     box-shadow: 0 0 16px -8px color-mix(in oklch, var(--ion) 52%, transparent);
   }
-  .orch-exec-node[data-mode-tone="pure"] .orch-exec-port {
+  .orch-exec-node[data-mode-tone="pure"] .orch-exec-port,
+  .orch-exec-node[data-mode-tone="pure"] .orch-exec-dot {
     background: var(--ion);
-    box-shadow: 0 0 8px color-mix(in oklch, var(--ion) 75%, transparent);
+    box-shadow:
+      0 0 0 1.5px color-mix(in oklch, var(--bg-raised) 90%, transparent),
+      0 0 8px color-mix(in oklch, var(--ion) 78%, transparent);
   }
   .orch-exec-node[data-mode-tone="pure"] .orch-exec-icon {
     color: var(--ion-text);
@@ -655,9 +705,12 @@
     border-color: var(--warn-line);
     box-shadow: 0 0 16px -8px color-mix(in oklch, var(--warn) 50%, transparent);
   }
-  .orch-exec-node[data-mode-tone="visual"] .orch-exec-port {
+  .orch-exec-node[data-mode-tone="visual"] .orch-exec-port,
+  .orch-exec-node[data-mode-tone="visual"] .orch-exec-dot {
     background: var(--warn);
-    box-shadow: 0 0 8px color-mix(in oklch, var(--warn) 72%, transparent);
+    box-shadow:
+      0 0 0 1.5px color-mix(in oklch, var(--bg-raised) 90%, transparent),
+      0 0 8px color-mix(in oklch, var(--warn) 74%, transparent);
   }
   .orch-exec-node[data-mode-tone="visual"] .orch-exec-icon {
     color: var(--warn-text);
@@ -667,34 +720,9 @@
     color: var(--warn-text);
   }
 
-  /* Center horizontal electric backbone carrying light through the middle channel into Column 2. */
-  .orch-center-backbone {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 50%;
-    height: 1.5px;
-    margin-top: -0.75px;
-    border-radius: 9999px;
-    background: linear-gradient(
-      90deg,
-      color-mix(in oklch, var(--cyber) 55%, transparent) 0%,
-      color-mix(in oklch, var(--brand) 52%, transparent) 50%,
-      color-mix(in oklch, var(--cyber) 68%, transparent) 100%
-    );
-    box-shadow: 0 0 8px color-mix(in oklch, var(--cyber) 44%, transparent);
-    overflow: hidden;
-    pointer-events: none;
-  }
-  .orch-center-backbone::after {
-    content: "";
-    position: absolute;
-    inset-block: 0;
-    left: -35%;
-    width: 35%;
-    border-radius: 9999px;
-    background: linear-gradient(90deg, transparent, var(--cyber), var(--photon-core));
-    animation: ancilla-backbone-flow 1.55s linear infinite;
+  /* Micro-transistor switching gate pulse at exact SVG synaptic branch junctions. */
+  .orch-transistor-via {
+    animation: ancilla-transistor-gate 2.4s var(--ease-in-out) infinite;
   }
 
   /* Living electric & photonic neural flow animations (shared by OrchestratorBar, RunRow & Studio). */
@@ -908,20 +936,17 @@
     animation: ancilla-token-in 180ms var(--ease-out) both;
   }
 
-  /* Ancilla Quantum Harmonic Singularity Orb: 3D precessing gyro shells, silky resonance ripples & multi-tier photon sparks. */
+  /* Ancilla Synaptic Silicon Neural Orb: hexagonal silicon die, counter-flowing perimeter bus,
+     polyrhythmic dendritic-transistor axonal discharges, igniting contact terminals, and CMOS soma gate. */
   .pixel-loader-svg {
-    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 46%, transparent));
+    filter: drop-shadow(0 0 5px color-mix(in oklch, var(--cyber) 48%, transparent));
   }
   :root:not([data-theme="dark"]) .pixel-loader-svg {
     filter: drop-shadow(0 0 2.5px color-mix(in oklch, var(--brand) 28%, transparent));
   }
   .pixel-loader-ring,
-  .pixel-loader-orbit-a,
-  .pixel-loader-orbit-b,
-  .pixel-loader-orbit-c,
-  .pixel-loader-satellite,
-  .pixel-loader-satellite-b,
-  .pixel-loader-satellite-c,
+  .pixel-loader-lattice,
+  .pixel-loader-gate,
   .pixel-loader-ripple,
   .pixel-loader-ripple-b,
   .pixel-loader-core,
@@ -929,26 +954,38 @@
     transform-box: view-box;
     transform-origin: 16px 16px;
   }
-  .pixel-loader-ring {
-    animation: ancilla-orbit-cw 5.1s linear infinite;
+  .pixel-loader-perim-cw {
+    stroke-dasharray: 12 24;
+    animation: ancilla-synapse-bus-cw 2.6s linear infinite;
   }
-  .pixel-loader-orbit-a {
-    animation: ancilla-precess-a 3.9s cubic-bezier(0.42, 0.06, 0.58, 0.94) infinite;
+  .pixel-loader-perim-ccw {
+    stroke-dasharray: 8 28;
+    animation: ancilla-synapse-bus-ccw 3.4s linear infinite;
   }
-  .pixel-loader-orbit-b {
-    animation: ancilla-precess-b 3.1s cubic-bezier(0.42, 0.06, 0.58, 0.94) infinite;
+  .pixel-loader-lattice {
+    animation: ancilla-lattice-shimmer 3.2s var(--ease-in-out) infinite;
   }
-  .pixel-loader-orbit-c {
-    animation: ancilla-precess-c 4.7s cubic-bezier(0.44, 0.08, 0.56, 0.92) infinite;
+  .pixel-loader-trace {
+    stroke-dasharray: 4.5 13.5;
+    animation: ancilla-axon-fire 2.1s cubic-bezier(0.32, 0.04, 0.28, 1) infinite;
   }
-  .pixel-loader-satellite {
-    animation: ancilla-orbit-cw 2.3s cubic-bezier(0.46, 0.06, 0.54, 0.94) infinite;
+  .pixel-loader-trace-0 { animation-delay: 0s; }
+  .pixel-loader-trace-1 { animation-delay: -0.35s; }
+  .pixel-loader-trace-2 { animation-delay: -0.7s; }
+  .pixel-loader-trace-3 { animation-delay: -1.05s; }
+  .pixel-loader-trace-4 { animation-delay: -1.4s; }
+  .pixel-loader-trace-5 { animation-delay: -1.75s; }
+  .pixel-loader-terminal {
+    animation: ancilla-terminal-ignite 2.1s var(--ease-in-out) infinite;
   }
-  .pixel-loader-satellite-b {
-    animation: ancilla-orbit-ccw 1.75s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
-  }
-  .pixel-loader-satellite-c {
-    animation: ancilla-orbit-cw 3.4s linear infinite;
+  .pixel-loader-node-0 { animation-delay: -0.18s; }
+  .pixel-loader-node-1 { animation-delay: -0.53s; }
+  .pixel-loader-node-2 { animation-delay: -0.88s; }
+  .pixel-loader-node-3 { animation-delay: -1.23s; }
+  .pixel-loader-node-4 { animation-delay: -1.58s; }
+  .pixel-loader-node-5 { animation-delay: -1.93s; }
+  .pixel-loader-gate {
+    animation: ancilla-gate-breathe 2.6s var(--ease-in-out) infinite;
   }
   .pixel-loader-ripple {
     opacity: 0;
@@ -1339,13 +1376,13 @@
   .crew-rail {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
     align-items: stretch;
   }
   .crew-rail[data-wrap="true"] {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
-    gap: 7px;
+    grid-template-columns: repeat(auto-fit, minmax(196px, 1fr));
+    gap: 6px;
   }
   .crew-rail-bridge {
     position: relative;
@@ -1383,7 +1420,7 @@
     background: linear-gradient(90deg, transparent, var(--brand), var(--cyber), var(--photon-core));
     animation: ancilla-bridge-flow 1.45s linear infinite;
   }
-  /* Miniature photonic wave-active indicator inside live PhaseRail capsules. */
+  /* Miniature synaptic silicon gate beacon inside live PhaseRail capsules (harmonized with PixelLoader). */
   .crew-wave-beacon {
     position: relative;
     display: inline-flex;
@@ -1395,21 +1432,73 @@
   .crew-wave-beacon::before {
     content: "";
     position: absolute;
-    inset: 0;
-    border-radius: 9999px;
-    border: 1.4px solid color-mix(in oklch, var(--cyber) 26%, transparent);
-    border-top-color: var(--cyber);
-    border-right-color: var(--brand);
-    animation: ancilla-spin 1.15s linear infinite;
+    inset: 1px;
+    border-radius: 2.5px;
+    border: 1.25px solid color-mix(in oklch, var(--cyber) 55%, var(--brand));
+    box-shadow: 0 0 6px color-mix(in oklch, var(--cyber) 44%, transparent);
+    animation: ancilla-wave-beacon-pulse 2.2s var(--ease-in-out) infinite;
   }
   .crew-wave-beacon::after {
     content: "";
-    width: 4.5px;
-    height: 4.5px;
-    border-radius: 9999px;
-    background: var(--cyber);
-    box-shadow: 0 0 7px color-mix(in oklch, var(--cyber) 85%, transparent);
-    animation: ancilla-wave-beacon-pulse 1.8s var(--ease-in-out) infinite;
+    width: 4px;
+    height: 4px;
+    border-radius: 1px;
+    transform: rotate(45deg);
+    background: var(--photon-core);
+    box-shadow: 0 0 7px color-mix(in oklch, var(--cyber) 92%, transparent);
+    animation: ancilla-wave-beacon-pulse 1.6s var(--ease-in-out) infinite;
+  }
+
+  /* Run Monitor unified optical progress conduits (banner progress bar + roster/inspector share bars). */
+  .monitor-progress-track {
+    background:
+      repeating-linear-gradient(90deg, color-mix(in oklch, var(--cyber) 11%, transparent) 0 1px, transparent 1px 14px),
+      color-mix(in oklch, var(--bg-sunken) 88%, var(--border));
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--border-strong) 82%, transparent);
+  }
+  .monitor-progress-done {
+    background: linear-gradient(
+      90deg,
+      color-mix(in oklch, var(--brand) 78%, var(--bg-raised)) 0%,
+      color-mix(in oklch, var(--ok) 88%, var(--cyber) 12%) 100%
+    );
+    box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.24);
+  }
+  .monitor-progress-live {
+    background: linear-gradient(
+      90deg,
+      var(--brand) 0%,
+      var(--cyber) 56%,
+      var(--orbit-crest) 84%,
+      var(--cyber) 100%
+    );
+    background-size: 200% 100%;
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.28),
+      0 0 10px color-mix(in oklch, var(--cyber) 58%, transparent);
+    animation: run-flow 2s linear infinite;
+  }
+  .monitor-share-track {
+    background: color-mix(in oklch, var(--bg-sunken) 86%, var(--border));
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--border) 90%, transparent);
+  }
+  .monitor-share-live {
+    background: linear-gradient(
+      90deg,
+      var(--brand) 0%,
+      var(--cyber) 68%,
+      var(--orbit-crest) 100%
+    );
+    background-size: 180% 100%;
+    box-shadow: 0 0 8px color-mix(in oklch, var(--cyber) 52%, transparent);
+    animation: run-flow 2s linear infinite;
+  }
+  .monitor-share-done {
+    background: linear-gradient(
+      90deg,
+      color-mix(in oklch, var(--brand) 68%, var(--lane-done)) 0%,
+      var(--lane-done) 100%
+    );
   }
   .crew-strip.rail {
     --ch: 5.5px;
@@ -1652,9 +1741,9 @@
   .crew-sigil.work,
   .crew-sigil.finishing,
   .crew-sigil.quiet {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    box-shadow: inset 0 0 0 1px var(--accent-line);
+    background: var(--cyber-soft);
+    color: var(--cyber-text);
+    box-shadow: inset 0 0 0 1px var(--cyber-line);
   }
   .crew-sigil.work > svg,
   .crew-sigil.finishing > svg {
@@ -1757,7 +1846,7 @@
     background: var(--lane-done);
   }
   .crew-lane.work {
-    background: var(--accent);
+    background: linear-gradient(90deg, var(--brand), var(--cyber));
   }
   .crew-lane.fail {
     background: var(--danger);
@@ -1772,7 +1861,7 @@
   }
   /* No update: a 135° hatch from where the silence began. A failed attempt: a 45° hatch. */
   .crew-lane.lane-quiet {
-    background: repeating-linear-gradient(135deg, var(--accent) 0 2px, color-mix(in oklab, var(--accent) 30%, var(--bg-raised)) 2px 4px);
+    background: repeating-linear-gradient(135deg, var(--cyber) 0 2px, color-mix(in oklab, var(--cyber) 26%, var(--bg-raised)) 2px 4px);
   }
   .crew-lane.lane-fail {
     background: repeating-linear-gradient(45deg, var(--danger) 0 2px, var(--hatch-fail) 2px 4px);
@@ -2038,7 +2127,7 @@
     justify-content: center;
     width: 20px;
     height: 20px;
-    color: var(--accent-text);
+    color: var(--cyber-text);
   }
   .crew-tile.ok {
     color: var(--ok);
@@ -2879,14 +2968,14 @@
     position: relative;
     display: flex;
     flex: 1 1 0;
-    min-width: 108px;
+    min-width: 104px;
     flex-direction: column;
-    gap: 7px;
+    gap: 5px;
     margin: 0;
-    padding: 8px 11px 9px;
-    border: 1px solid color-mix(in oklch, var(--border) 95%, transparent);
-    border-radius: 10px;
-    background: color-mix(in oklch, var(--bg-sunken) 58%, var(--bg-raised));
+    padding: 6px 10px 7px;
+    border: 1px solid color-mix(in oklch, var(--border) 92%, transparent);
+    border-radius: 9px;
+    background: color-mix(in oklch, var(--bg-sunken) 52%, var(--bg-raised));
     box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.04);
     text-align: left;
     transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
@@ -3106,7 +3195,7 @@
     color: var(--danger-text);
   }
   .crew-att > .l1 > .what.work > b {
-    color: var(--accent-text);
+    color: var(--cyber-text);
   }
   .crew-att > .l1 > .chipm {
     display: inline-flex;
@@ -3197,7 +3286,7 @@
     color: var(--warn-text);
   }
   .crew-ag > .st.work {
-    color: var(--accent-text);
+    color: var(--cyber-text);
   }
   .crew-ag > .st > .dim {
     color: var(--fg-subtle);
@@ -3241,17 +3330,18 @@
     position: relative;
     flex-shrink: 0;
     width: 44px;
-    height: 4px;
+    height: 5px;
     overflow: hidden;
-    border-radius: 9px;
-    background: var(--bg-active);
+    border-radius: 9999px;
+    background: color-mix(in oklch, var(--bg-sunken) 86%, var(--border));
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--border) 88%, transparent);
   }
   .crew-share > span {
     position: absolute;
     top: 0;
     bottom: 0;
     left: 0;
-    border-radius: 9px;
+    border-radius: 9999px;
     background: var(--bar-fill);
     transition: width var(--dur-fill) var(--ease-out);
   }
@@ -3259,10 +3349,11 @@
     background: var(--danger);
   }
   .crew-share > .work {
-    background: var(--accent);
+    background: linear-gradient(90deg, var(--brand) 0%, var(--cyber) 72%, var(--orbit-crest) 100%);
+    box-shadow: 0 0 7px color-mix(in oklch, var(--cyber) 48%, transparent);
   }
   .crew-share > .ok {
-    background: var(--cell-done-ok);
+    background: linear-gradient(90deg, color-mix(in oklch, var(--brand) 68%, var(--cell-done-ok)), var(--cell-done-ok));
   }
   .crew-share > .over {
     background: repeating-linear-gradient(135deg, var(--hatch) 0 2px, transparent 2px 4px);
@@ -3764,7 +3855,7 @@
     color: var(--fg-subtle);
   }
   .crew-anchor > .right.live {
-    color: var(--accent-text);
+    color: var(--cyber-text);
   }
   .crew-anchor > button.right:hover {
     background: var(--bg-hover);
@@ -4111,75 +4202,96 @@
   }
 }
 
-@keyframes ancilla-orbit-ccw {
+@keyframes ancilla-synapse-bus-cw {
+  from {
+    stroke-dashoffset: 36;
+  }
   to {
-    transform: rotate(-360deg);
+    stroke-dashoffset: 0;
   }
 }
 
-@keyframes ancilla-precess-a {
-  0% {
-    transform: rotate(0deg) scale(1, 0.94);
-    opacity: 0.72;
+@keyframes ancilla-synapse-bus-ccw {
+  from {
+    stroke-dashoffset: 0;
   }
-  25% {
-    transform: rotate(90deg) scale(0.95, 1.06);
-    opacity: 0.96;
+  to {
+    stroke-dashoffset: 36;
+  }
+}
+
+@keyframes ancilla-lattice-shimmer {
+  0%,
+  100% {
+    opacity: 0.42;
   }
   50% {
-    transform: rotate(180deg) scale(1.03, 0.88);
+    opacity: 0.9;
+  }
+}
+
+@keyframes ancilla-axon-fire {
+  0% {
+    stroke-dashoffset: 18;
+    opacity: 0.3;
+  }
+  38% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.92;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0.25;
+  }
+}
+
+@keyframes ancilla-terminal-ignite {
+  0%,
+  100% {
+    opacity: 0.42;
+  }
+  42% {
+    opacity: 1;
+  }
+  65% {
+    opacity: 0.88;
+  }
+}
+
+@keyframes ancilla-gate-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes ancilla-transistor-gate {
+  0%,
+  100% {
     opacity: 0.78;
   }
-  75% {
-    transform: rotate(270deg) scale(0.96, 1.04);
-    opacity: 0.95;
-  }
-  100% {
-    transform: rotate(360deg) scale(1, 0.94);
-    opacity: 0.72;
-  }
-}
-
-@keyframes ancilla-precess-b {
-  0% {
-    transform: rotate(360deg) scale(0.96, 1.05);
-    opacity: 0.88;
-  }
   50% {
-    transform: rotate(180deg) scale(1.04, 0.9);
-    opacity: 0.66;
-  }
-  100% {
-    transform: rotate(0deg) scale(0.96, 1.05);
-    opacity: 0.88;
-  }
-}
-
-@keyframes ancilla-precess-c {
-  0% {
-    transform: rotate(0deg) scale(0.92, 1.04);
-    opacity: 0.56;
-  }
-  50% {
-    transform: rotate(180deg) scale(1.05, 0.9);
-    opacity: 0.84;
-  }
-  100% {
-    transform: rotate(360deg) scale(0.92, 1.04);
-    opacity: 0.56;
+    opacity: 1;
   }
 }
 
 @keyframes ancilla-orb-ripple {
   0% {
-    transform: scale(0.32);
-    opacity: 0.6;
+    transform: scale(0.38);
+    opacity: 0.56;
   }
   65% {
-    opacity: 0.2;
+    opacity: 0.18;
   }
   100% {
-    transform: scale(1.08);
+    transform: scale(1.06);
     opacity: 0;
   }
 }
@@ -4196,11 +4308,11 @@
 @keyframes ancilla-wave-beacon-pulse {
   0%,
   100% {
-    transform: scale(0.84);
+    transform: rotate(45deg) scale(0.84);
     opacity: 0.78;
   }
   50% {
-    transform: scale(1.16);
+    transform: rotate(45deg) scale(1.16);
     opacity: 1;
   }
 }
@@ -4211,15 +4323,6 @@
   }
   to {
     transform: translateX(220%);
-  }
-}
-
-@keyframes ancilla-backbone-flow {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(395%);
   }
 }
 
@@ -4268,11 +4371,11 @@
 @keyframes ancilla-core-pulse {
   0%,
   100% {
-    transform: scale(0.86) rotate(0deg);
-    opacity: 0.84;
+    transform: scale(0.88);
+    opacity: 0.86;
   }
   50% {
-    transform: scale(1.14) rotate(45deg);
+    transform: scale(1.12);
     opacity: 1;
   }
 }
@@ -5668,7 +5771,7 @@
   .orch-elec-stream,
   .orch-elec-stream-alt,
   .orch-elec-crackle,
-  .orch-center-backbone::after,
+  .orch-transistor-via,
   .orch-spark-node,
   .orch-nucleus-halo,
   .orch-verify-arc,
@@ -5680,6 +5783,8 @@
   .crew-strip.rail .crew-cell.finishing::before,
   .crew-strip.rail .crew-cell.work::after,
   .crew-strip.rail .crew-cell.finishing::after,
+  .monitor-progress-live,
+  .monitor-share-live,
   .sheet-in,
   /* The exit rule carries an attribute, so it outranks a bare .sheet-in here. */
   .sheet-in[data-state="closed"],
@@ -5687,17 +5792,18 @@
     animation: none;
   }
   .orch-photon-packet,
+  .pixel-loader-impulses,
   .pixel-loader-ripple,
   .pixel-loader-ripple-b {
     display: none;
   }
   .pixel-loader-ring,
-  .pixel-loader-orbit-a,
-  .pixel-loader-orbit-b,
-  .pixel-loader-orbit-c,
-  .pixel-loader-satellite,
-  .pixel-loader-satellite-b,
-  .pixel-loader-satellite-c,
+  .pixel-loader-perim-cw,
+  .pixel-loader-perim-ccw,
+  .pixel-loader-lattice,
+  .pixel-loader-trace,
+  .pixel-loader-terminal,
+  .pixel-loader-gate,
   .pixel-loader-core,
   .pixel-loader-halo {
     animation: none;
@@ -5780,11 +5886,21 @@
 /* Forced colours: cells are outlined shapes in the text colour, told apart by shape alone. */
 @media (forced-colors: active) {
   .crew-cell,
-  .crew-bin > span {
+  .crew-bin > span,
+  .monitor-progress-track,
+  .monitor-share-track {
     forced-color-adjust: none;
     background: transparent;
     border: 1px solid currentColor;
     box-shadow: none;
+  }
+  .monitor-progress-done,
+  .monitor-share-done {
+    background: currentColor;
+  }
+  .monitor-progress-live,
+  .monitor-share-live {
+    background: repeating-linear-gradient(135deg, currentColor 0 2px, transparent 2px 4px);
   }
   .crew-cell.done,
   .crew-cell.need,

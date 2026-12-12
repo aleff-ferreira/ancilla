@@ -283,10 +283,10 @@ function KpiCellCard({ cell, isLive, run }: { cell: Cell; isLive: boolean; run: 
       key={cell.key}
       role="listitem"
       data-kpi={cell.key}
-      className="min-w-0 bg-[var(--pane-bg)] px-2.5 pt-[7px] pb-2 shadow-[0_0_0_1px_var(--border)]"
+      className="min-w-0 bg-[var(--pane-bg)] px-2.5 py-1.5"
     >
-      <div className={cn("flex items-center gap-1.5 truncate text-2xs text-subtle")}>{cell.label}</div>
-      <div className={cn("mt-px flex h-6 items-baseline gap-1 whitespace-nowrap text-[17px] leading-6 font-semibold tracking-[-0.01em] tabular-nums")}>
+      <div className={cn("flex items-center gap-1.5 truncate text-[10.5px] leading-4 text-subtle")}>{cell.label}</div>
+      <div className={cn("mt-0.5 flex h-[22px] items-baseline gap-1 whitespace-nowrap text-[15px] leading-[22px] font-semibold tracking-[-0.015em] tabular-nums")}>
         {cell.figure ? (
           cell.figure
         ) : (
@@ -297,12 +297,12 @@ function KpiCellCard({ cell, isLive, run }: { cell: Cell; isLive: boolean; run: 
               <RollingDigits value={cell.value} className={cn(isMissingFigure && "text-subtle")} />
             )}
             {cell.unit && (
-              <small className="text-2xs font-medium tracking-normal text-subtle">{cell.unit}</small>
+              <small className="text-[10.5px] font-medium tracking-normal text-subtle">{cell.unit}</small>
             )}
           </>
         )}
       </div>
-      <div className="line-clamp-2 break-words text-2xs text-subtle" title={tooltipText}>
+      <div className="truncate text-[10.5px] leading-4 text-subtle" title={tooltipText}>
         {cell.sub}
       </div>
     </div>
@@ -319,8 +319,17 @@ export function KpiStrip(props: KpiStripProps) {
       ? buildRunningKpiCells(runData)
       : buildFinishedKpiCells(runData);
 
-  const stripContainerStyle = { gridTemplateColumns: "repeat(auto-fit, minmax(126px, 1fr))" };
-  const stripCompositeClass = cn("mt-2 grid gap-px overflow-hidden rounded-[10px] shadow-[0_0_0_1px_var(--border)]", props.className);
+  const isSixCellGrid = displayedCells.length === 6;
+  const isThreeCellGrid = displayedCells.length === 3;
+  const stripContainerStyle = isSixCellGrid || isThreeCellGrid
+    ? undefined
+    : { gridTemplateColumns: "repeat(auto-fit, minmax(136px, 1fr))" };
+  const stripCompositeClass = cn(
+    "mt-2 grid gap-px overflow-hidden rounded-xl border border-line/70 bg-line/45",
+    isSixCellGrid && "grid-cols-2 @min-[360px]:grid-cols-3 @min-[740px]:grid-cols-6",
+    isThreeCellGrid && "grid-cols-3",
+    props.className,
+  );
 
   return (
     <div

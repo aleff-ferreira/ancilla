@@ -123,7 +123,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
         aria-label={`Neural topology: ${blueprint.orchestrator.displayLabel} orchestrating ${count} executor models`}
       >
         <defs>
-          <linearGradient id={edgeGradId} x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={edgeGradId} x1={leadX} y1={leadY + 18} x2={leadX} y2={height - 20} gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
             <stop offset="55%" stopColor="var(--cyber)" stopOpacity="0.92" />
             <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.9" />
@@ -177,6 +177,8 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
           const endY = y - nodeH / 2;
           const c1Y = row === 1 ? startY + 26 : (startY + endY) / 2;
           const c2Y = row === 1 ? endY - 38 : (startY + endY) / 2;
+          const viaX = (leadX + x) / 2;
+          const viaY = 0.125 * startY + 0.375 * c1Y + 0.375 * c2Y + 0.125 * endY;
           const pathD = `M ${leadX} ${startY} C ${leadX} ${c1Y}, ${x} ${c2Y}, ${x} ${endY}`;
           const stroke = modeColor(ex.executionMode);
           const delay = `${(idx * 0.38).toFixed(2)}s`;
@@ -207,6 +209,19 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
                 strokeLinecap="round"
                 className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
               />
+              {/* Micro-transistor switching gate via seated at exact cubic Bezier t=0.5 midpoint */}
+              <rect
+                x={viaX - 2.3}
+                y={viaY - 2.3}
+                width="4.6"
+                height="4.6"
+                rx="0.9"
+                transform={`rotate(45 ${viaX} ${viaY})`}
+                fill="var(--bg-raised)"
+                stroke={stroke}
+                strokeWidth="1.05"
+                className="orch-transistor-via"
+              />
               {/* Outbound photonic packet */}
               <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
                 <animateMotion dur="1.85s" begin={delay} repeatCount="indefinite" path={pathD} />
@@ -214,7 +229,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
               </circle>
               {/* Return synthesis resonance spark */}
               <circle r="1.65" fill={stroke} opacity="0" className="orch-photon-packet">
-                <animateMotion dur="3.0s" begin={returnDelay} repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" path={pathD} />
+                <animateMotion dur="3.0s" begin={returnDelay} repeatCount="indefinite" calcMode="linear" keyPoints="1;0" keyTimes="0;1" path={pathD} />
                 <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={returnDelay} repeatCount="indefinite" />
               </circle>
             </g>

@@ -10,7 +10,10 @@ export const VIRTUALIZE_AT = 60;
 const OVERSCAN_BUFFER_PX = 240;
 const INITIAL_VIEWPORT_HEIGHT = 640;
 
-const BASE_PHASE_HEADER_CLS = "relative flex h-[34px] cursor-default items-center gap-2 border-b border-line bg-[var(--pane-bg)] pr-4 pl-3 whitespace-nowrap outline-none select-none";
+const BASE_PHASE_HEADER_CLS = cn(
+  "relative grid h-[34px] cursor-default items-center border-b border-line bg-[var(--pane-bg)] px-4 whitespace-nowrap outline-none select-none",
+  ROSTER_COLUMNS,
+);
 const FOCUS_STRIP_CLS = "before:absolute before:top-1 before:bottom-1 before:left-0 before:w-0.5 before:rounded-sm before:bg-focus before:content-['']";
 
 type SortChangeHandler = (nextSort: RosterSort) => void;
@@ -48,7 +51,7 @@ export interface RosterProps {
 function resolvePhaseStatusGlyph(state: string, counts: PhaseVM["counts"], isStale: boolean): ReactNode {
   if (state === "planned") return null;
   if (state === "live") {
-    return isStale ? null : <Spinner size={10} className="text-accent-text" />;
+    return isStale ? null : <Spinner size={10} className="text-cyber-text" />;
   }
   if (counts.failed > 0) {
     return <WarningCircleIcon size={12} className="text-danger" />;
@@ -64,26 +67,51 @@ function resolvePhaseStatusGlyph(state: string, counts: PhaseVM["counts"], isSta
 
 function PhaseDoneBadge() {
   return (
-    <span className="inline-flex h-5 items-center gap-1 rounded-md bg-ok-soft px-1.5 text-2xs font-medium text-ok-text">
-      <CheckIcon size={11} />done
+    <span className="inline-flex h-[18px] shrink-0 items-center gap-1 rounded-full bg-ok-soft px-1.5 text-[10.5px] font-medium text-ok-text">
+      <CheckIcon size={10} />done
     </span>
   );
 }
 
-function PhaseMetricsDisplay({
-  tokens,
-  isPseudo,
-  timeString,
-}: {
-  tokens: number | null;
-  isPseudo: boolean;
-  timeString: string;
-}) {
-  const tokenString = tokens !== null && !isPseudo ? formatTokens(tokens) : "—";
+function PhaseShareMiniBar({ phase, stale }: { phase: PhaseVM; stale: boolean }) {
+  const total = phase.counts.total;
+  if (total <= 0 || phase.state === "planned") {
+    return <span className="block h-1.5" aria-hidden="true" />;
+  }
+  const donePct = Math.round((phase.counts.done / total) * 100);
+  const liveCount = phase.counts.working + phase.counts.finishing + phase.counts.noUpdate + phase.counts.waiting;
+  const activePct = phase.state === "live" && !stale
+    ? Math.max(donePct, Math.min(100, Math.round(((phase.counts.done + Math.max(liveCount, 0.45)) / total) * 100)))
+    : donePct;
+  const hasFail = phase.counts.failed > 0;
+
   return (
-    <span role="gridcell" className="ml-auto flex shrink-0 gap-2.5 text-xs text-subtle tabular-nums">
-      <span className="min-w-11 text-right">{tokenString}</span>
-      <span className="min-w-14 text-right">{timeString}</span>
+    <span className="monitor-share-track relative block h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
+      {phase.state === "live" && !stale ? (
+        <>
+          {donePct > 0 ? (
+            <span
+              className="monitor-share-done absolute inset-y-0 left-0 rounded-full"
+              style={{ width: `${donePct}%` }}
+            />
+          ) : null}
+          <span
+            className="monitor-share-live absolute inset-y-0 rounded-full"
+            style={{
+              left: `${donePct}%`,
+              width: `${Math.max(14, activePct - donePct)}%`,
+            }}
+          />
+        </>
+      ) : (
+        <span
+          className={cn(
+            "absolute inset-y-0 left-0 rounded-full transition-[width] duration-[var(--dur-fill)]",
+            hasFail ? "bg-danger" : donePct >= 100 ? "monitor-share-done" : "bg-[var(--bar-fill)]",
+          )}
+          style={{ width: `${Math.max(hasFail ? 100 : donePct, donePct > 0 ? 10 : 0)}%` }}
+        />
+      )}
     </span>
   );
 }
@@ -110,8 +138,8 @@ function PhaseHead(props: {
   const caretSymbol = props.open ? <CaretDownIcon size={11} /> : <CaretRightIcon size={11} />;
 
   const phaseTitleClass = cn(
-    "flex min-w-0 items-center gap-2 text-sm font-semibold tracking-[-0.005em]",
-    props.current ? "text-accent-text" : isPlanned ? "font-medium text-subtle" : "text-fg",
+    "col-start-3 col-end-6 flex min-w-0 items-center gap-1.5 text-sm font-semibold tracking-[-0.005em]",
+    props.current ? "text-cyber-text" : isPlanned ? "font-medium text-subtle" : "text-fg",
   );
 
   const summaryCountString = isPlanned
@@ -125,6 +153,8 @@ function PhaseHead(props: {
   );
 
   const durationFormatted = props.pseudo ? "" : phaseTime(phase, props.run);
+  const compactDuration = durationFormatted.replace(/\s+so far$/, "");
+  const tokenString = phase.tokens !== null && !props.pseudo ? formatTokens(phase.tokens) : "—";
 
   const headerAttributes = {
     ref: props.register,
@@ -145,10 +175,10 @@ function PhaseHead(props: {
 
   return (
     <div {...headerAttributes}>
-      <span className="flex w-3 shrink-0 justify-center text-subtle">{caretSymbol}</span>
+      <span className="col-start-1 flex size-4 shrink-0 items-center justify-center text-subtle">{caretSymbol}</span>
       <span role="gridcell" className={phaseTitleClass}>
         <span className="truncate">{phase.name}</span>
-        <span className="flex items-center gap-1.5 text-xs font-normal text-subtle tabular-nums">
+        <span className="flex shrink-0 items-center gap-1 text-xs font-normal text-subtle tabular-nums">
           {statusIcon}
           {summaryCountString}
           {phase.counts.failed > 0 ? (
@@ -165,11 +195,22 @@ function PhaseHead(props: {
         </span>
         {isComplete ? <PhaseDoneBadge /> : null}
       </span>
-      <PhaseMetricsDisplay
-        tokens={phase.tokens}
-        isPseudo={props.pseudo}
-        timeString={durationFormatted}
-      />
+      <span
+        role="gridcell"
+        className="col-start-7 truncate text-right text-xs text-subtle tabular-nums"
+      >
+        {tokenString}
+      </span>
+      <span
+        role="gridcell"
+        className="col-start-9 truncate text-right font-mono text-[11.5px] text-subtle tabular-nums"
+        title={durationFormatted || undefined}
+      >
+        {compactDuration}
+      </span>
+      <span role="gridcell" className="col-start-11">
+        <PhaseShareMiniBar phase={phase} stale={props.stale} />
+      </span>
     </div>
   );
 }

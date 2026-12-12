@@ -185,7 +185,7 @@ function PanelActionsDropdownMenu({
       <Tip label="More" side="bottom">
         <MenuTrigger asChild>
           <IconButton
-            label="Crew panel actions"
+            label="Run Monitor actions"
             size="sm"
             className="text-subtle hover:text-fg"
             {...disableDragAttrs}
@@ -265,7 +265,7 @@ function PanelBreadcrumbNav({
         className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-muted whitespace-nowrap"
       >
         <span className="max-w-[190px] truncate text-subtle">
-          {activeRun?.name ?? "Crew"}
+          {activeRun?.name ?? "Run Monitor"}
         </span>
         <CaretRightIcon size={10} className="shrink-0 text-subtle" />
         <b className="truncate font-semibold tracking-[-0.01em] text-fg">
@@ -292,7 +292,7 @@ function PanelDefaultHeading({
   onRequestStopRun: () => void;
 }): ReactElement {
   const disableDragAttrs = useOverlayDragProps("off");
-  let mainTitle = "Crew";
+  let mainTitle = "Run Monitor";
   if (displayRun?.name) {
     mainTitle = displayRun.name;
   } else if (hasTasksOrSubagents) {
@@ -308,13 +308,16 @@ function PanelDefaultHeading({
       {statusBadge ? (
         <span
           className={cn(
-            "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-2xs font-medium",
-            statusBadge.tone === "run" && "bg-accent-soft text-accent-text",
-            statusBadge.tone === "ok" && "bg-ok-soft text-ok-text",
+            "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full px-2 text-2xs font-medium",
+            statusBadge.tone === "run" && "border border-cyber-line/45 bg-cyber-soft/65 text-cyber-text",
+            statusBadge.tone === "ok" && "border border-ok/25 bg-ok-soft text-ok-text",
             statusBadge.tone === "mute" && "bg-active text-muted",
-            statusBadge.tone === "fail" && "bg-danger-soft text-danger-text",
+            statusBadge.tone === "fail" && "border border-danger/25 bg-danger-soft text-danger-text",
           )}
         >
+          {statusBadge.tone === "run" ? (
+            <span className="orchestrator-pulse-dot size-1.5 rounded-full bg-cyber" aria-hidden="true" />
+          ) : null}
           {statusBadge.text}
         </span>
       ) : null}
@@ -338,9 +341,9 @@ function PanelDefaultHeading({
 function PanelCloseButton({ onClose }: { readonly onClose: () => void }): ReactElement {
   const disableDragAttrs = useOverlayDragProps("off");
   return (
-    <Tip label="Close the Crew panel" shortcut={["Esc"]}>
+    <Tip label="Close Run Monitor" shortcut={["Esc"]}>
       <IconButton
-        label="Close the Crew panel"
+        label="Close Run Monitor"
         size="sm"
         onClick={onClose}
         {...disableDragAttrs}
@@ -454,13 +457,94 @@ function SummaryPartSegment({
   );
 }
 
+/**
+ * Synaptic Run Progress Conduit harmonized with Ancilla's emerald-cyan optical aesthetic.
+ * Visualizes overall phase/agent progression across done, firing/active, waiting, and failed states
+ * inside a calibrated silicon-etched rail.
+ */
+function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }): ReactElement | null {
+  const counts = runViewModel.counts;
+  const total = counts.total;
+  if (total <= 0) {
+    return null;
+  }
+
+  const isLiveRun = runLive(runViewModel) && !runViewModel.stale;
+  const activeCount = counts.working + counts.finishing + counts.noUpdate;
+  const waitingCount = counts.waiting;
+  const failedCount = counts.failed;
+  const doneCount = counts.done;
+  const skippedCount = counts.skipped + counts.unknown;
+
+  const pct = (n: number) => `${((n / total) * 100).toFixed(2)}%`;
+  const completedRatio = Math.round(((doneCount + failedCount + skippedCount) / total) * 100);
+
+  return (
+    <div
+      className="mt-2 flex items-center gap-2.5"
+      data-run-progress="true"
+    >
+      <div
+        role="progressbar"
+        aria-label="Run completion progress"
+        aria-valuemin={0}
+        aria-valuemax={total}
+        aria-valuenow={doneCount}
+        aria-valuetext={`${doneCount} of ${total} complete`}
+        className={cn(
+          "monitor-progress-track relative flex h-[6px] min-w-0 flex-1 overflow-hidden rounded-full",
+          isLiveRun && "live",
+        )}
+      >
+        {doneCount > 0 ? (
+          <span
+            className="monitor-progress-done h-full transition-[width] duration-300 ease-out"
+            style={{ width: pct(doneCount) }}
+          />
+        ) : null}
+        {activeCount > 0 ? (
+          <span
+            className={cn(
+              "h-full transition-[width] duration-300 ease-out",
+              runViewModel.stale ? "bg-[var(--cell-done)]" : "monitor-progress-live",
+            )}
+            style={{ width: pct(activeCount) }}
+          />
+        ) : null}
+        {waitingCount > 0 ? (
+          <span
+            className="h-full bg-warn transition-[width] duration-300 ease-out"
+            style={{ width: pct(waitingCount) }}
+          />
+        ) : null}
+        {failedCount > 0 ? (
+          <span
+            className="h-full bg-danger transition-[width] duration-300 ease-out"
+            style={{ width: pct(failedCount) }}
+          />
+        ) : null}
+        {skippedCount > 0 ? (
+          <span
+            className="h-full bg-[var(--bar-fill)] transition-[width] duration-300 ease-out"
+            style={{ width: pct(skippedCount) }}
+          />
+        ) : null}
+      </div>
+      <span className="shrink-0 font-mono text-[10.5px] font-medium text-subtle tabular-nums">
+        {doneCount}/{total}
+        <span className="ml-1 opacity-70">{completedRatio}%</span>
+      </span>
+    </div>
+  );
+}
+
 function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement {
   const partsList = summaryParts(runViewModel);
 
   return (
-    <div className="shrink-0 border-b border-line px-4 pt-2 pb-2.5">
+    <div className="shrink-0 border-b border-line/75 px-4 pt-2 pb-2.5">
       <p
-        className="m-0 flex items-center gap-2 truncate text-sm leading-5 whitespace-nowrap text-muted"
+        className="m-0 flex items-center gap-2 truncate text-xs leading-5 whitespace-nowrap text-muted"
         data-summary=""
       >
         {partsList.map((entry, partIdx) => (
@@ -471,6 +555,7 @@ function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement
           />
         ))}
       </p>
+      <RunProgressConduit runViewModel={runViewModel} />
       <KpiStrip run={runViewModel} />
     </div>
   );
@@ -481,9 +566,9 @@ function ShortcutKeyHint(props: {
   readonly children: ReactNode;
 }): ReactElement {
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="inline-flex shrink-0 items-center gap-1">
       {props.keys.map((k) => (
-        <Kbd key={k} className="h-4 min-w-4 text-[10.5px]">
+        <Kbd key={k} className="h-[15px] min-w-[15px] px-1 text-[10px]">
           {k}
         </Kbd>
       ))}
@@ -504,7 +589,7 @@ function ShortcutFooterTray({
   const isNarrowInspector = isInspectorMode && !isSplitLayout;
 
   return (
-    <footer className="flex h-[34px] shrink-0 items-center gap-3 overflow-hidden border-t border-line px-4 text-2xs whitespace-nowrap text-subtle">
+    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden border-t border-line/70 bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
       {isNarrowInspector ? (
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>
@@ -548,7 +633,7 @@ function ActiveWorkingAgentsList({
     <ul className="mt-3 flex list-none flex-col gap-1 pl-0 text-sm text-fg">
       {names.map((agentName) => (
         <li key={agentName} className="flex items-center gap-2">
-          <Spinner className="text-accent-text" size={10} />
+          <Spinner className="text-cyber-text" size={10} />
           <span>{agentName}</span>
         </li>
       ))}
@@ -1260,7 +1345,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
     <aside
       ref={panelAsideRef}
       id="crew-panel"
-      aria-label="Crew"
+      aria-label="Run Monitor"
       aria-modal="false"
       tabIndex={-1}
       onKeyDown={onPanelKeyDown}

@@ -32,7 +32,12 @@ export function Pulse({ bins, className }: PulseProps): ReactElement {
         return (
           <span
             key={position}
-            className={cn("block w-1 rounded-[1px]", isActiveBin ? "bg-accent" : "bg-subtle opacity-40")}
+            className={cn(
+              "block w-1 rounded-[1.5px]",
+              isActiveBin
+                ? "bg-cyber shadow-[0_0_6px_color-mix(in_oklch,var(--cyber)_65%,transparent)]"
+                : "bg-subtle/40",
+            )}
             style={inlineDimension}
           />
         );
