@@ -633,6 +633,10 @@ export interface SessionExecutionPolicy {
   worktreeTmpDir?: string;
   /** Restrict shell subprocesses to offline/no-network execution (e.g. bwrap --unshare-net + npm_config_offline). */
   disableNetwork?: boolean;
+  /** Optional Ancilla dataDir to hide inside Linux bwrap sandboxes (--tmpfs). */
+  maskDataDir?: string;
+  /** Optional git common directory to mount read-only inside Linux bwrap sandboxes. */
+  gitCommonDir?: string;
 }
 
 export interface AgentHostStartResult {

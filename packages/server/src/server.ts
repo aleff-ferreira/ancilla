@@ -7588,7 +7588,7 @@ export class AncillaServer {
         if (!sessionRecord) {
           throw new HttpError(404, "Unknown session.");
         }
-        if (this.isBusy(targetSessionId) || this.hasLiveResearch(targetSessionId)) {
+        if (this.isBusy(targetSessionId) || this.hasLiveResearch(targetSessionId) || this.orchestratorJobs?.hasLiveRun(targetSessionId)) {
           throw new HttpError(409, "Stop the running turn before deleting this thread.");
         }
         this.live.delete(targetSessionId);
@@ -7603,6 +7603,17 @@ export class AncillaServer {
         this.approvalModeApplied.delete(targetSessionId);
         this.notifyStats.delete(targetSessionId);
         this.orchestratorJobs?.clearSessionPolicy(targetSessionId);
+        // Cryptographic erasure cascade: erase any Harbor-distilled procedural skills linked to this thread's orchestrator runs.
+        const assistantSvc = this.assistantFor(false);
+        if (assistantSvc) {
+          for (const run of this.store.listOrchestratorRuns(targetSessionId)) {
+            try {
+              assistantSvc.store.eraseProceduralSkillsByRunId(run.id, "session deleted");
+            } catch {
+              /* best-effort cascade */
+            }
+          }
+        }
         this.store.deleteSession(targetSessionId);
         this.notifySessionsChange();
         this.json(res, 200, { ok: true as const });
@@ -12515,6 +12526,7 @@ export class AncillaServer {
                     : "read-only",
               }),
               explicitWorkspaceRoot: !thread.hasWorkspace ? "" : workspaceRoot,
+              ...(this.options.dataDir !== ":memory:" ? { maskDataDir: this.options.dataDir } : {}),
             };
       started = await host.manager.startSession({
         workspaceRoot,

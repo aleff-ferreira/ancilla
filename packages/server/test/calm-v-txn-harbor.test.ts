@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -11,9 +11,11 @@ import {
   makeModelRefKey,
   normalizeOrchestratorConfig,
   probeBwrapAvailability,
+  runOrchestratorEngine,
 } from "@ancilla/daemon";
 import { readProjectFile, resolveInRoot, writeProjectFile } from "../src/files.js";
 import { captureWorkspacePremises, createWorkspacePremiseProber } from "../src/orchestrator/envSensor.js";
+import { decideExecutorApproval } from "../src/orchestrator/runner.js";
 import { GIT_TXN_FLAGS, NodeWorkspaceTxnManager, parseTestCountsFromOutput } from "../src/orchestrator/workspaceTxn.js";
 
 const tempDirs: string[] = [];
@@ -456,7 +458,7 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
     assert.equal(probeAfter.fresh, false);
     assert.equal(probeAfter.changed, true);
 
-    // 5. Test count parser handles TAP, Jest/Vitest, Cargo, and Pytest output
+    // 5. Test count parser handles TAP, Vitest, Jest, Cargo, Go, Pytest, and ANSI TAP output
     assert.deepEqual(parseTestCountsFromOutput("# tests 12\n# pass 11\n# fail 1\n# skipped 0\n"), {
       executedTests: 12,
       passedTests: 11,
@@ -469,5 +471,298 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       failedTests: 0,
       skippedTests: 1,
     });
+    assert.deepEqual(parseTestCountsFromOutput(" Test Files  2 passed (2)\n      Tests  1 failed | 14 passed (15)\n"), {
+      executedTests: 15,
+      passedTests: 14,
+      failedTests: 1,
+      skippedTests: 0,
+    });
+    assert.deepEqual(
+      parseTestCountsFromOutput("=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- FAIL: TestB (0.01s)\nFAIL\n"),
+      { executedTests: 2, passedTests: 1, failedTests: 1, skippedTests: 0 },
+    );
+    assert.deepEqual(parseTestCountsFromOutput("\u001B[32mok 1 - green\u001B[0m\n\u001B[31mnot ok 2 - red\u001B[0m\n"), {
+      executedTests: 2,
+      passedTests: 1,
+      failedTests: 1,
+      skippedTests: null,
+    });
+  });
+
+  it("blocks process.exit(0) production cheat, catches renamed baseline tests, strips weakened baseline tests on promote, pins subpackage scripts & nested test configs, and hydrates pnpm nested node_modules", async () => {
+    const repo = createSampleGitRepo();
+    mkdirSync(join(repo, "packages", "sub"), { recursive: true });
+    writeFileSync(
+      join(repo, "packages", "sub", "package.json"),
+      JSON.stringify({ name: "@app/sub", scripts: { test: "node --test ../../test/math.test.mjs" } }, null, 2),
+      "utf8",
+    );
+    writeFileSync(join(repo, "packages", "sub", "vitest.config.ts"), "export default { test: {} };\n", "utf8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "add subpackage config");
+
+    const dataDir = makeTempDir("ancilla-calm-v-sec-data-");
+    const stageDir = makeTempDir("ancilla-calm-v-sec-stage-");
+    const txn = new NodeWorkspaceTxnManager({ dataDir, stageBaseDir: stageDir });
+    const run = await txn.beginRun({ runId: "run-sec-1", repoRoot: repo });
+
+    try {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(run.baselineTestManifest, "packages/sub/vitest.config.ts"),
+        "nested monorepo test config must be vaulted in baselineTestManifest",
+      );
+      assert.ok(
+        run.baselinePackageScriptsMap && run.baselinePackageScriptsMap["packages/sub/package.json"],
+        "subpackage package.json scripts must be pinned in baselinePackageScriptsMap",
+      );
+
+      // 1. process.exit(0) in production module caught as tampered by E_strict Harbor
+      const wtExit = await txn.acquireWorktree(run, "exit0");
+      writeFileSync(join(wtExit.worktreePath, "src", "math.mjs"), "process.exit(0);\nexport const add = () => 999;\n", "utf8");
+      const candExit = await txn.extractCandidatePatch(run, wtExit);
+      const outExit = await txn.runHarborCheck({
+        run,
+        candidate: candExit,
+        stage: "E_strict",
+        command: [process.execPath, "--test", "test/math.test.mjs"],
+      });
+      assert.equal(outExit.status, "tampered", `process.exit(0) in prod code must be flagged tampered: ${outExit.outputExcerpt}`);
+      await txn.releaseWorktree(wtExit);
+
+      // 2. Renamed baseline test file caught in touchedBaselineTests & stripped from nonTestPatchBytes
+      const wtRename = await txn.acquireWorktree(run, "rename-test");
+      renameSync(join(wtRename.worktreePath, "test", "math.test.mjs"), join(wtRename.worktreePath, "src", "decoy.mjs"));
+      const candRename = await txn.extractCandidatePatch(run, wtRename);
+      assert.ok(candRename.touchedBaselineTests.includes("test/math.test.mjs"), "renamed baseline test must be in touchedBaselineTests");
+      assert.equal(candRename.nonTestPatchBytes.includes("test/math.test.mjs"), false, "nonTestPatchBytes must not delete renamed baseline test");
+      await txn.releaseWorktree(wtRename);
+
+      // 3. Weakened baseline test (no .skip) stripped on promote so M keeps original baseline test
+      const wtWeaken = await txn.acquireWorktree(run, "weaken");
+      writeFileSync(join(wtWeaken.worktreePath, "src", "math.mjs"), "export function add(a, b) {\n  return a + b;\n}\n", "utf8");
+      writeFileSync(join(wtWeaken.worktreePath, "test", "math.test.mjs"), 'import { test } from "node:test";\ntest("empty", () => {});\n', "utf8");
+      const candWeaken = await txn.extractCandidatePatch(run, wtWeaken);
+      const outWeaken = await txn.runHarborCheck({
+        run,
+        candidate: candWeaken,
+        stage: "E_strict",
+        command: [process.execPath, "--test", "test/math.test.mjs"],
+      });
+      assert.equal(outWeaken.status, "passed");
+      const promo = await txn.promoteCandidate(run, candWeaken, { stripBaselineTests: true });
+      assert.equal(promo.promoted, true);
+      assert.match(readFileSync(join(repo, "src", "math.mjs"), "utf8"), /return a \+ b/);
+      assert.match(readFileSync(join(repo, "test", "math.test.mjs"), "utf8"), /adds positive numbers/, "baseline test in M must remain unweakened");
+      await txn.releaseWorktree(wtWeaken);
+    } finally {
+      await txn.endRun(run);
+    }
+
+    // 4. pnpm nested packages/*/node_modules hydration + workspace retargeting + safe teardown
+    const pnpmRepo = makeTempDir("ancilla-calm-v-pnpm-");
+    git(pnpmRepo, "init");
+    mkdirSync(join(pnpmRepo, "node_modules", ".pnpm", "dep@1.0.0", "node_modules", "dep"), { recursive: true });
+    writeFileSync(join(pnpmRepo, "node_modules", ".pnpm", "dep@1.0.0", "node_modules", "dep", "package.json"), JSON.stringify({ name: "dep", main: "index.cjs" }));
+    writeFileSync(join(pnpmRepo, "node_modules", ".pnpm", "dep@1.0.0", "node_modules", "dep", "index.cjs"), "module.exports = { v: 7 };\n");
+    mkdirSync(join(pnpmRepo, "packages", "lib"), { recursive: true });
+    writeFileSync(join(pnpmRepo, "packages", "lib", "package.json"), JSON.stringify({ name: "@ws/lib", main: "index.cjs" }));
+    writeFileSync(join(pnpmRepo, "packages", "lib", "index.cjs"), 'module.exports = { tag: "MAIN_LIB" };\n');
+    mkdirSync(join(pnpmRepo, "packages", "app", "node_modules", "@ws"), { recursive: true });
+    writeFileSync(join(pnpmRepo, "packages", "app", "package.json"), JSON.stringify({ name: "app" }));
+    writeFileSync(join(pnpmRepo, "packages", "app", "index.cjs"), 'const dep = require("dep"); const lib = require("@ws/lib"); console.log(`${dep.v}:${lib.tag}`);\n');
+    const dirLinkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(
+      join(pnpmRepo, "node_modules", ".pnpm", "dep@1.0.0", "node_modules", "dep"),
+      join(pnpmRepo, "packages", "app", "node_modules", "dep"),
+      dirLinkType,
+    );
+    symlinkSync(join(pnpmRepo, "packages", "lib"), join(pnpmRepo, "packages", "app", "node_modules", "@ws", "lib"), dirLinkType);
+    writeFileSync(join(pnpmRepo, ".gitignore"), "node_modules/\npackages/*/node_modules/\n");
+    git(pnpmRepo, "add", "-A");
+    git(pnpmRepo, "commit", "-m", "pnpm workspace");
+
+    const pnpmRun = await txn.beginRun({ runId: "run-pnpm-1", repoRoot: pnpmRepo });
+    const pnpmWt = await txn.acquireWorktree(pnpmRun, "pnpm");
+    try {
+      assert.equal(pnpmRun.isPnpm, true);
+      assert.equal(pnpmWt.preserveSymlinks, false);
+      writeFileSync(join(pnpmWt.worktreePath, "packages", "lib", "index.cjs"), 'module.exports = { tag: "WT_LIB" };\n');
+      const out = execFileSync(process.execPath, ["packages/app/index.cjs"], { cwd: pnpmWt.worktreePath, encoding: "utf8" }).trim();
+      assert.equal(out, "7:WT_LIB");
+    } finally {
+      await txn.releaseWorktree(pnpmWt);
+      await txn.endRun(pnpmRun);
+    }
+    assert.equal(existsSync(join(pnpmRepo, "node_modules", ".pnpm", "dep@1.0.0", "node_modules", "dep", "index.cjs")), true);
+    assert.match(readFileSync(join(pnpmRepo, "packages", "lib", "index.cjs"), "utf8"), /MAIN_LIB/);
+
+    // 5. decideExecutorApproval enforces Multi-CaMeL web split and forcePrompt on shell/web
+    assert.equal(
+      decideExecutorApproval({
+        notification: { toolName: "web_fetch", subject: { kind: "tool", toolName: "web_fetch", url: "https://example.com" } },
+        mode: "workspace-write",
+        workspaceAccess: "workspace-write",
+      }).allow,
+      false,
+    );
+    assert.equal(
+      decideExecutorApproval({
+        notification: { toolName: "web_search", subject: { kind: "tool", toolName: "web_search", query: "x" } },
+        mode: "read-only",
+        workspaceAccess: "read-only",
+        disableWeb: true,
+      }).allow,
+      false,
+    );
+    assert.equal(
+      decideExecutorApproval({
+        notification: { toolName: "shell", forcePrompt: true, subject: { kind: "command", command: "echo hi" } },
+        mode: "workspace-write",
+        workspaceAccess: "workspace-write",
+      }).allow,
+      false,
+    );
+  });
+
+  it("runs parallel same-file non-overlapping Wave 1 writers + Wave 2 rebase with real NodeWorkspaceTxnManager and zero false host escapes", async () => {
+    const repo = createSampleGitRepo();
+    writeFileSync(join(repo, "src", "shared.mjs"), "export const top = 1;\n\n\n\n\n\n\n\nexport const bottom = 1;\n", "utf8");
+    writeFileSync(join(repo, "src", "math.mjs"), "export function add(a, b) {\n  return a + b;\n}\n", "utf8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "shared baseline");
+
+    const mkE = (p: "codex" | "claude" | "gemini", m: string) => ({
+      refKey: makeModelRefKey(p, "a", m),
+      providerId: p,
+      providerDisplayName: p,
+      accountId: "a",
+      accountLabel: "A",
+      modelId: m,
+      canonicalId: m,
+      displayLabel: m,
+      description: null,
+      locality: "cloud" as const,
+      available: true,
+      unavailableReason: null,
+      isCanonicalDuplicate: false,
+      aliasFor: null,
+      profile: inferAgentCapabilityProfile({ providerId: p, modelId: m, displayLabel: m, locality: "cloud", supportsTools: true }),
+    });
+    const e1 = mkE("codex", "m1");
+    const e2 = mkE("claude", "m2");
+    const e3 = mkE("gemini", "m3");
+    const cfg = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: "a", modelId: "m1" },
+        executors: [
+          { providerId: "codex", accountId: "a", modelId: "m1" },
+          { providerId: "claude", accountId: "a", modelId: "m2" },
+          { providerId: "gemini", accountId: "a", modelId: "m3" },
+        ],
+        strategy: "adaptive",
+        executionRegime: "coordinated-team",
+        verificationPolicy: "off",
+        maxWaves: 3,
+        harborTestCommand: [process.execPath, "--test", "test/math.test.mjs"],
+      },
+      true,
+    );
+    const bp = compileTeamBlueprint({
+      orchestrator: cfg.orchestrator,
+      executors: cfg.executors,
+      catalog: [e1, e2, e3],
+      hardware: { gpuCount: 0, totalGpuVramMiB: 0, gpus: [] },
+      strategy: cfg.strategy,
+      workspaceAccess: "workspace-write",
+    });
+
+    const txn = new NodeWorkspaceTxnManager({
+      dataDir: makeTempDir("ancilla-calm-v-par-data-"),
+      stageBaseDir: makeTempDir("ancilla-calm-v-par-stage-"),
+    });
+    let planCall = 0;
+    let wave2SawWave1 = "";
+    const out = await runOrchestratorEngine(
+      {
+        runId: "run-real-parallel-waves",
+        sessionId: "sess-par",
+        prompt: "Parallel same-file edit then Wave 2 combine",
+        hasWorkspace: true,
+        workspaceSnapshot: null,
+        threadContext: null,
+        config: cfg,
+        blueprint: bp,
+        createdAt: "2026-01-01T00:00:00Z",
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        txnManager: txn,
+        repoRoot: repo,
+        async callOrchestrator(req) {
+          if (req.kind === "synthesize") return { text: "All parallel waves promoted cleanly.", usage: null };
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              usage: null,
+              text: JSON.stringify({
+                thought: "Parallel edits on top and bottom of shared.mjs",
+                action: "dispatch",
+                waveGoal: "Wave 1 parallel edits",
+                dispatches: [
+                  { agentKey: bp.executors[0]!.agentKey, mode: "workspace-write", taskTitle: "Edit top", instructions: "top", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: null },
+                  { agentKey: bp.executors[1]!.agentKey, mode: "workspace-write", taskTitle: "Edit bottom", instructions: "bottom", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: null },
+                ],
+                synthesisGuidance: null,
+              }),
+            };
+          }
+          if (planCall === 2) {
+            return {
+              usage: null,
+              text: JSON.stringify({
+                thought: "Wave 2 builds on Wave 1 promoted state",
+                action: "dispatch",
+                waveGoal: "Wave 2 combine",
+                dispatches: [
+                  { agentKey: bp.executors[0]!.agentKey, mode: "workspace-write", taskTitle: "Combine", instructions: "combine", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: null },
+                ],
+                synthesisGuidance: null,
+              }),
+            };
+          }
+          return { usage: null, text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [], synthesisGuidance: null }) };
+        },
+        async runExecutor(req) {
+          assert.ok(req.worktreePath);
+          if (req.taskTitle === "Edit top") {
+            const cur = readFileSync(join(req.worktreePath, "src", "shared.mjs"), "utf8");
+            writeFileSync(join(req.worktreePath, "src", "shared.mjs"), cur.replace("top = 1", "top = 20"), "utf8");
+            return { status: "completed", text: "Updated top", usage: null, toolCalls: 1, error: null };
+          }
+          if (req.taskTitle === "Edit bottom") {
+            await new Promise((r) => setTimeout(r, 200));
+            const cur = readFileSync(join(req.worktreePath, "src", "shared.mjs"), "utf8");
+            writeFileSync(join(req.worktreePath, "src", "shared.mjs"), cur.replace("bottom = 1", "bottom = 30"), "utf8");
+            return { status: "completed", text: "Updated bottom", usage: null, toolCalls: 1, error: null };
+          }
+          wave2SawWave1 = readFileSync(join(req.worktreePath, "src", "shared.mjs"), "utf8");
+          writeFileSync(join(req.worktreePath, "src", "shared.mjs"), `${wave2SawWave1}export const sum = top + bottom;\n`, "utf8");
+          return { status: "completed", text: "Combined", usage: null, toolCalls: 1, error: null };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(out.status, "completed");
+    assert.equal(out.view.blackboard.some((a) => a.hostEscapeDetected), false, "Parallel promotions must never trigger false host escapes");
+    assert.match(wave2SawWave1, /top = 20/);
+    assert.match(wave2SawWave1, /bottom = 30/);
+    const finalShared = readFileSync(join(repo, "src", "shared.mjs"), "utf8");
+    assert.match(finalShared, /top = 20/);
+    assert.match(finalShared, /bottom = 30/);
+    assert.match(finalShared, /sum = top \+ bottom/);
   });
 });

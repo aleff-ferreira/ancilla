@@ -6253,7 +6253,7 @@ this.addShellRun(sessionId, shellResult);
     this.setBusy(key, true);
     try {
       const run = await this.client.resumeOrchestratorRun(runId);
-      this.applyOrchestratorRuns(run.sessionId, [run]);
+      this.applyOrchestratorRuns(run.sessionId, [run], runId);
       return true;
     } catch (error) {
       this.toast("error", "Could not resume orchestration run", errorMessage(error));

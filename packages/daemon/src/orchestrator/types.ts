@@ -774,6 +774,8 @@ export interface ExecutorRunRequest {
   worktreePath?: string | null;
   /** Optional worktree-scoped temp directory (TMPDIR/TEMP). */
   worktreeTmpDir?: string | null;
+  /** Optional git common directory for read-only bwrap binding. */
+  gitCommonDir?: string | null;
   /** Read-only external symlink roots allowed when traversing worktree node_modules. */
   allowedReadOnlyLinkRoots?: readonly string[];
   /** True when worktree uses npm/yarn Shallow-Shadow hydration and requires NODE_PRESERVE_SYMLINKS=1. */

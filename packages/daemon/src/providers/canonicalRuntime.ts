@@ -143,6 +143,21 @@ function parseSessionExecutionPolicy(raw: unknown): SessionExecutionPolicy | und
       (entry): entry is string => typeof entry === "string" && entry.length > 0,
     );
   }
+  if (typeof rec["preserveSymlinks"] === "boolean") {
+    policy.preserveSymlinks = rec["preserveSymlinks"];
+  }
+  if (typeof rec["worktreeTmpDir"] === "string" && rec["worktreeTmpDir"].length > 0) {
+    policy.worktreeTmpDir = rec["worktreeTmpDir"];
+  }
+  if (typeof rec["disableNetwork"] === "boolean") {
+    policy.disableNetwork = rec["disableNetwork"];
+  }
+  if (typeof rec["maskDataDir"] === "string" && rec["maskDataDir"].length > 0) {
+    policy.maskDataDir = rec["maskDataDir"];
+  }
+  if (typeof rec["gitCommonDir"] === "string" && rec["gitCommonDir"].length > 0) {
+    policy.gitCommonDir = rec["gitCommonDir"];
+  }
   return policy;
 }
 

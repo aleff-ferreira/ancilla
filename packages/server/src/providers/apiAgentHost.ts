@@ -1317,6 +1317,11 @@ function scrubbedWorkspaceEnv(policy?: SessionExecutionPolicy): NodeJS.ProcessEn
     clean["TMPDIR"] = policy.worktreeTmpDir;
     clean["TEMP"] = policy.worktreeTmpDir;
     clean["TMP"] = policy.worktreeTmpDir;
+    const prevCount = Number(clean["GIT_CONFIG_COUNT"] ?? 0);
+    const idx = Number.isInteger(prevCount) && prevCount >= 0 ? prevCount : 0;
+    clean["GIT_CONFIG_COUNT"] = String(idx + 1);
+    clean[`GIT_CONFIG_KEY_${idx}`] = "core.fsmonitor";
+    clean[`GIT_CONFIG_VALUE_${idx}`] = "false";
   }
   if (policy?.disableNetwork || policy?.worktreeTmpDir) {
     clean["npm_config_offline"] = "true";
@@ -4402,7 +4407,7 @@ export class ApiAgentHost implements AgentHost {
       const useBwrap =
         process.platform === "linux" &&
         !this.config.shellBin &&
-        Boolean(session.sessionPolicy?.explicitWorkspaceRoot) &&
+        Boolean(root) &&
         Boolean(session.sessionPolicy?.disableNetwork || session.sessionPolicy?.worktreeTmpDir) &&
         probeBwrapAvailability();
       const spawnBin = useBwrap ? "bwrap" : shellBin;
@@ -4410,8 +4415,10 @@ export class ApiAgentHost implements AgentHost {
         ? buildBwrapArgs(
             {
               writableRoot: root,
+              gitCommonDir: session.sessionPolicy?.gitCommonDir ?? null,
               roLinkRoots: session.sessionPolicy?.allowedReadOnlyLinkRoots,
               extraWritableDirs: session.sessionPolicy?.worktreeTmpDir ? [session.sessionPolicy.worktreeTmpDir] : undefined,
+              maskDataDir: session.sessionPolicy?.maskDataDir ?? null,
               unshareNet: session.sessionPolicy?.disableNetwork !== false,
               chdir: root,
             },

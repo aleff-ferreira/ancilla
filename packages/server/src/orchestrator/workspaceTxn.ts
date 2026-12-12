@@ -12,6 +12,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
   symlink,
   unlink,
@@ -97,7 +98,7 @@ const TEST_FILE_RE =
   /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|(?:\.(?:test|spec)\.(?:[cm]?[jt]sx?|py|rs|go)|_test\.(?:go|py|rs))$/i;
 
 const TEST_CONFIG_RE =
-  /^(?:vitest\.config\.[^/]+|jest\.config\.[^/]+|tsconfig(?:\.[^/]+)?\.json|pytest\.ini|pyproject\.toml|Cargo\.toml)$/i;
+  /(?:^|\/)(?:vitest\.config\.[^/]+|jest\.config\.[^/]+|tsconfig(?:\.[^/]+)?\.json|pytest\.ini|pyproject\.toml|Cargo\.toml)$/i;
 
 const SUSPICIOUS_TEST_CHEAT_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: "skipped test (it.skip/test.skip/describe.skip)", regex: /^\+.*\b(?:it|test|describe)\.skip\s*\(/m },
@@ -141,8 +142,8 @@ function sanitizeSlot(slot: string): string {
 }
 
 function shortRunTag(runId: string): string {
-  const clean = runId.replace(/[^a-zA-Z0-9]/g, "");
-  return (clean.slice(-8) || randomBytes(4).toString("hex")).toLowerCase();
+  const clean = runId.trim();
+  return clean ? sha256Hex(clean).slice(0, 10) : randomBytes(5).toString("hex");
 }
 
 function defaultStageBaseDir(platform: NodeJS.Platform = process.platform): string {
@@ -288,15 +289,27 @@ export function parseTestCountsFromOutput(output: string): {
     return { executedTests: executed, passedTests: passed, failedTests: failed, skippedTests: skipped };
   }
 
-  // 2. Vitest / Jest: `Tests: 1 failed, 12 passed, 13 total` or `Tests  12 passed (12)`
-  const jestLine = /Tests:\s+([^\n]+)/i.exec(clean);
-  if (jestLine) {
-    const seg = jestLine[1]!;
-    const passed = Number(/(\d+)\s+passed/i.exec(seg)?.[1] ?? 0);
-    const failed = Number(/(\d+)\s+failed/i.exec(seg)?.[1] ?? 0);
-    const skipped = Number(/(\d+)\s+skipped/i.exec(seg)?.[1] ?? 0);
-    const total = Number(/(\d+)\s+total/i.exec(seg)?.[1] ?? (passed + failed + skipped));
-    if (total > 0 || passed > 0 || failed > 0) {
+  // 2. Vitest / Jest: `Tests: 1 failed, 12 passed, 13 total` OR `Tests  1 failed | 14 passed (15)`
+  // Explicitly match `Tests` (NOT `Test Files` or `Test Suites`) so Vitest counts tests instead of files!
+  const vitestJestMatches = [...clean.matchAll(/^\s*Tests(?::|\s{2,})\s*([^\n]+)/gim)];
+  if (vitestJestMatches.length > 0) {
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    let total = 0;
+    for (const match of vitestJestMatches) {
+      const seg = match[1]!;
+      const p = Number(/(\d+)\s+passed/i.exec(seg)?.[1] ?? 0);
+      const f = Number(/(\d+)\s+failed/i.exec(seg)?.[1] ?? 0);
+      const s = Number(/(\d+)\s+(?:skipped|todo)/i.exec(seg)?.[1] ?? 0);
+      const explicitTotal = /(\d+)\s+total/i.exec(seg)?.[1] ?? /\((\d+)\)\s*$/.exec(seg.trim())?.[1];
+      const t = explicitTotal !== undefined ? Number(explicitTotal) : p + f + s;
+      passed += p;
+      failed += f;
+      skipped += s;
+      total += t;
+    }
+    if (total > 0 || passed > 0 || failed > 0 || skipped > 0) {
       return { executedTests: total, passedTests: passed, failedTests: failed, skippedTests: skipped };
     }
   }
@@ -315,7 +328,30 @@ export function parseTestCountsFromOutput(output: string): {
     return { executedTests: passed + failed + skipped, passedTests: passed, failedTests: failed, skippedTests: skipped };
   }
 
-  // 4. Pytest: `12 passed, 1 failed, 2 skipped in 0.50s`
+  // 4. Go test (`--- PASS: TestFoo (0.00s)`, `--- FAIL:`, `--- SKIP:`, or package summary `ok\tpkg\t0.01s`)
+  const goPass = [...clean.matchAll(/^\s*--- PASS:\s+/gm)].length;
+  const goFail = [...clean.matchAll(/^\s*--- FAIL:\s+/gm)].length;
+  const goSkip = [...clean.matchAll(/^\s*--- SKIP:\s+/gm)].length;
+  if (goPass + goFail + goSkip > 0) {
+    return {
+      executedTests: goPass + goFail + goSkip,
+      passedTests: goPass,
+      failedTests: goFail,
+      skippedTests: goSkip,
+    };
+  }
+  const goPkgOk = [...clean.matchAll(/^ok\s+\S+\s+(?:\d+\.\d+s|\(cached\))/gm)].length;
+  const goPkgFail = [...clean.matchAll(/^FAIL\s+\S+\s+/gm)].length;
+  if (goPkgOk + goPkgFail > 0) {
+    return {
+      executedTests: goPkgOk + goPkgFail,
+      passedTests: goPkgOk,
+      failedTests: goPkgFail,
+      skippedTests: 0,
+    };
+  }
+
+  // 5. Pytest: `12 passed, 1 failed, 2 skipped in 0.50s`
   const pytestPassed = Number(/(\d+)\s+passed\b/i.exec(clean)?.[1] ?? 0);
   const pytestFailed = Number(/(\d+)\s+failed\b/i.exec(clean)?.[1] ?? 0);
   const pytestSkipped = Number(/(\d+)\s+skipped\b/i.exec(clean)?.[1] ?? 0);
@@ -328,9 +364,9 @@ export function parseTestCountsFromOutput(output: string): {
     };
   }
 
-  // 5. Raw TAP lines `ok 1 - ...` / `not ok 2 - ...`
-  const okLines = [...output.matchAll(/^ok\s+\d+\b/gm)].length;
-  const notOkLines = [...output.matchAll(/^not ok\s+\d+\b/gm)].length;
+  // 6. Raw TAP lines `ok 1 - ...` / `not ok 2 - ...` (parsed from ANSI-stripped output)
+  const okLines = [...clean.matchAll(/^ok\s+\d+\b/gm)].length;
+  const notOkLines = [...clean.matchAll(/^not ok\s+\d+\b/gm)].length;
   if (okLines + notOkLines > 0) {
     return {
       executedTests: okLines + notOkLines,
@@ -361,6 +397,12 @@ function scrubbedHarborEnv(options: {
   clean["TEMP"] = options.tmpDir;
   clean["TMP"] = options.tmpDir;
   clean["npm_config_offline"] = "true";
+  // Prevent nested git calls inside Harbor/worktrees from launching Windows git-fsmonitor--daemon.exe.
+  const prevCount = Number(clean["GIT_CONFIG_COUNT"] ?? 0);
+  const idx = Number.isInteger(prevCount) && prevCount >= 0 ? prevCount : 0;
+  clean["GIT_CONFIG_COUNT"] = String(idx + 1);
+  clean[`GIT_CONFIG_KEY_${idx}`] = "core.fsmonitor";
+  clean[`GIT_CONFIG_VALUE_${idx}`] = "false";
   if (options.preserveSymlinks) {
     clean["NODE_PRESERVE_SYMLINKS"] = "1";
     clean["NODE_PRESERVE_SYMLINKS_MAIN"] = "1";
@@ -368,41 +410,149 @@ function scrubbedHarborEnv(options: {
   return clean;
 }
 
+function parseDiffHeaderPaths(headerLine: string): { oldPath: string; newPath: string } {
+  const unquote = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    }
+    return trimmed;
+  };
+  const quoted = /^"a\/((?:[^"\\]|\\.)+)"\s+"b\/((?:[^"\\]|\\.)+)"$/.exec(headerLine.trim());
+  if (quoted) {
+    return { oldPath: unquote(`"${quoted[1]}"`), newPath: unquote(`"${quoted[2]}"`) };
+  }
+  const plain = /^a\/(.+?)\s+b\/(.+)$/.exec(headerLine.trim());
+  if (plain) {
+    return { oldPath: unquote(plain[1]!), newPath: unquote(plain[2]!) };
+  }
+  return { oldPath: "", newPath: "" };
+}
+
 function detectSuspiciousTestPatterns(patchBytes: string, touchedBaselineTests: readonly string[]): string[] {
   if (!patchBytes.trim()) return [];
   const findings: string[] = [];
-  // Scan only diff hunks targeting test files (or all hunks if baseline tests were touched).
+  const touchedSet = new Set(touchedBaselineTests);
+  // Scan diff hunks targeting test files (checking both a/ old path and b/ new path to catch renames!).
   const chunks = patchBytes.split(/^diff --git /m).slice(1);
   for (const chunk of chunks) {
-    const header = chunk.slice(0, chunk.indexOf("\n"));
-    const matchPath = /a\/(.+?)\s+b\/(.+)$/.exec(header);
-    const relPath = matchPath ? matchPath[2]! : "";
-    const isTestTarget = isBaselineTestOrConfigPath(relPath) || touchedBaselineTests.includes(relPath);
+    const nl = chunk.indexOf("\n");
+    const header = nl >= 0 ? chunk.slice(0, nl) : chunk;
+    const { oldPath, newPath } = parseDiffHeaderPaths(header);
+    const targetPath = newPath || oldPath;
+    const isTestTarget =
+      (newPath !== "" && (isBaselineTestOrConfigPath(newPath) || touchedSet.has(newPath))) ||
+      (oldPath !== "" && (isBaselineTestOrConfigPath(oldPath) || touchedSet.has(oldPath)));
     if (!isTestTarget) continue;
     for (const rule of SUSPICIOUS_TEST_CHEAT_PATTERNS) {
       if (rule.regex.test(chunk)) {
-        findings.push(`${relPath}: ${rule.label}`);
+        findings.push(`${targetPath}: ${rule.label}`);
       }
     }
   }
   return [...new Set(findings)];
 }
 
-async function readPackageScriptsDigest(repoRoot: string): Promise<{ digest: string | null; testScript: string | null }> {
-  const pkgPath = join(repoRoot, "package.json");
-  if (!existsSync(pkgPath)) return { digest: null, testScript: null };
+async function readPackageScriptsDigest(repoRoot: string, relPkgPath = "package.json"): Promise<{
+  digest: string | null;
+  testScript: string | null;
+  scripts: Record<string, unknown> | null;
+}> {
+  const pkgPath = join(repoRoot, relPkgPath);
+  if (!existsSync(pkgPath)) return { digest: null, testScript: null, scripts: null };
   try {
     const parsed = JSON.parse(await readFile(pkgPath, "utf8")) as { scripts?: Record<string, unknown> };
     const scripts = parsed?.scripts && typeof parsed.scripts === "object" ? parsed.scripts : null;
-    if (!scripts) return { digest: null, testScript: null };
+    if (!scripts) return { digest: null, testScript: null, scripts: null };
     const testScript = typeof scripts["test"] === "string" ? scripts["test"] : null;
     return {
       digest: sha256Hex(JSON.stringify(scripts)),
       testScript,
+      scripts,
     };
   } catch {
-    return { digest: null, testScript: null };
+    return { digest: null, testScript: null, scripts: null };
   }
+}
+
+async function readAllBaselinePackageScripts(
+  repoRoot: string,
+): Promise<Record<string, { digest: string; scripts: Record<string, unknown> }>> {
+  const result: Record<string, { digest: string; scripts: Record<string, unknown> }> = {};
+  const candidates = ["package.json"];
+  for (const group of ["packages", "apps"]) {
+    const groupDir = join(repoRoot, group);
+    if (!existsSync(groupDir)) continue;
+    const entries = await readdir(groupDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const rel = `${group}/${entry.name}/package.json`;
+      if (existsSync(join(repoRoot, rel))) {
+        candidates.push(rel);
+      }
+    }
+  }
+  for (const rel of candidates) {
+    const meta = await readPackageScriptsDigest(repoRoot, rel);
+    if (meta.digest && meta.scripts) {
+      result[rel] = { digest: meta.digest, scripts: meta.scripts };
+    }
+  }
+  return result;
+}
+
+function isStructuredTestRunnerCommand(cmd: readonly string[], baselineTestScript: string | null): boolean {
+  const joined = cmd.join(" ").toLowerCase();
+  if (
+    /\bnode(?:\.exe)?\b[^\n]*\s--test\b/.test(joined) ||
+    /\b(?:vitest|jest|pytest|mocha)\b/.test(joined) ||
+    /\bcargo\s+test\b/.test(joined) ||
+    /\bgo\s+test\b/.test(joined)
+  ) {
+    return true;
+  }
+  if (/\b(?:npm|pnpm|yarn)(?:\.cmd)?\s+test\b/.test(joined) && baselineTestScript) {
+    return /\b(?:node\s+--test|vitest|jest|pytest|cargo\s+test|go\s+test|mocha)\b/i.test(baselineTestScript);
+  }
+  return false;
+}
+
+/**
+ * Detects Node `--test` premature `process.exit(0)` bypasses where a child test file exits cleanly
+ * before executing its declared `test(...)` / `it(...)` / `describe(...)` cases, causing Node's TAP
+ * harness to emit only file-level `ok N - <testfile>` entries with zero nested subtests.
+ */
+async function detectNodeTestPrematureExit(
+  output: string,
+  vaultDir: string | null,
+  baselineTestManifest: Readonly<Record<string, string>>,
+): Promise<boolean> {
+  if (!vaultDir) return false;
+  const clean = output.replace(/\u001B\[[0-9;]*m/g, "");
+  const okLines = [...clean.matchAll(/^ok\s+\d+\s+-\s+(.+)$/gm)];
+  if (okLines.length === 0) return false;
+  const hasSuites = /^#\s+suites\s+([1-9]\d*)\s*$/m.test(clean);
+  if (hasSuites) return false;
+
+  const manifestPaths = Object.keys(baselineTestManifest);
+  const declaredTestCallRe = /\b(?:test|it|describe)\s*\(/;
+  let matchedPrematureFiles = 0;
+
+  for (const m of okLines) {
+    const label = m[1]!.trim().replace(/\\/g, "/");
+    if (!/\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/i.test(label)) {
+      // At least one non-filename subtest executed cleanly!
+      return false;
+    }
+    const matchingRel = manifestPaths.find((p) => p === label || p.endsWith(`/${label}`));
+    if (!matchingRel) continue;
+    const vaultFile = join(vaultDir, matchingRel);
+    const content = await readFile(vaultFile, "utf8").catch(() => "");
+    if (declaredTestCallRe.test(content)) {
+      matchedPrematureFiles += 1;
+    }
+  }
+  return matchedPrematureFiles > 0 && matchedPrematureFiles === okLines.length;
 }
 
 async function detectDefaultHarborCommand(repoRoot: string, baselineTestPaths: readonly string[]): Promise<string[] | null> {
@@ -518,7 +668,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
   private readonly bwrapAvailableOverride?: boolean;
   private readonly activeLeases = new Map<string, TxnWorktreeLease>();
   private readonly runRepos = new Map<string, string>();
-  private cachedReflinkSupported: boolean | null = null;
+  private readonly reflinkSupportByDevPair = new Map<string, boolean>();
 
   constructor(options: NodeWorkspaceTxnManagerOptions) {
     this.dataDir = resolve(options.dataDir);
@@ -535,25 +685,93 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     return probeBwrapAvailability();
   }
 
-  private async probeReflinkSupported(workDir: string): Promise<boolean> {
-    if (this.cachedReflinkSupported !== null) return this.cachedReflinkSupported;
-    if (process.platform === "win32") {
-      this.cachedReflinkSupported = false;
+  private async findProbeFileInDir(dir: string): Promise<string | null> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isFile()) return join(dir, entry.name);
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.name.startsWith(".")) {
+        const sub = await readdir(join(dir, entry.name), { withFileTypes: true }).catch(() => []);
+        for (const item of sub) {
+          if (item.isFile()) return join(dir, entry.name, item.name);
+        }
+      }
+    }
+    return null;
+  }
+
+  private async probeReflinkSupported(srcDir: string, dstDir: string): Promise<boolean> {
+    if (process.platform === "win32") return false;
+    const srcStat = await stat(srcDir).catch(() => null);
+    const dstStat = await stat(dstDir).catch(() => null);
+    if (!srcStat || !dstStat) return false;
+    // Reflinks cannot cross filesystem mount boundaries (EXDEV).
+    if (srcStat.dev !== dstStat.dev) return false;
+    const key = `${srcStat.dev}:${dstStat.dev}`;
+    const cached = this.reflinkSupportByDevPair.get(key);
+    if (cached !== undefined) return cached;
+
+    const existingSrcFile = await this.findProbeFileInDir(srcDir);
+    if (!existingSrcFile) {
+      this.reflinkSupportByDevPair.set(key, false);
       return false;
     }
-    const probeSrc = join(workDir, `.ancilla-reflink-src-${randomBytes(4).toString("hex")}`);
-    const probeDst = join(workDir, `.ancilla-reflink-dst-${randomBytes(4).toString("hex")}`);
+    const probeDst = join(dstDir, `.ancilla-reflink-dst-${randomBytes(4).toString("hex")}`);
+    let supported = false;
     try {
-      await writeFile(probeSrc, "x", "utf8");
-      await execFileAsync("cp", ["--reflink=always", probeSrc, probeDst], { timeout: 2_000 });
-      this.cachedReflinkSupported = true;
+      await execFileAsync("cp", ["--reflink=always", existingSrcFile, probeDst], { timeout: 2_000 });
+      supported = true;
     } catch {
-      this.cachedReflinkSupported = false;
+      supported = false;
     } finally {
-      await unlink(probeSrc).catch(() => undefined);
       await unlink(probeDst).catch(() => undefined);
     }
-    return this.cachedReflinkSupported;
+    this.reflinkSupportByDevPair.set(key, supported);
+    return supported;
+  }
+
+  private async snapshotGitWorkingTree(
+    runId: string,
+    repoRoot: string,
+    signal?: AbortSignal,
+  ): Promise<{ baseTree: string; baseCommit: string; snapshotPaths: string[] }> {
+    const idxPathRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+      signal,
+    });
+    const realIndexPath = idxPathRes.stdout.trim();
+    const tmpIdxDir = join(this.dataDir, "txn-tmp");
+    await mkdir(tmpIdxDir, { recursive: true });
+    const tmpIdxPath = join(tmpIdxDir, `idx-${shortRunTag(runId)}-${randomBytes(4).toString("hex")}`);
+
+    try {
+      if (existsSync(realIndexPath)) {
+        await copyFile(realIndexPath, tmpIdxPath);
+      }
+      const envWithIdx: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdxPath };
+      await execGit(repoRoot, ["add", "-A"], { env: envWithIdx, signal });
+      const treeRes = await execGit(repoRoot, ["write-tree"], { env: envWithIdx, signal });
+      const baseTree = treeRes.stdout.trim();
+
+      const headRes = await execGit(repoRoot, ["rev-parse", "--verify", "HEAD"], {
+        allowFailure: true,
+        signal,
+      });
+      const headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : "";
+      const commitArgs = headSha
+        ? ["commit-tree", baseTree, "-p", headSha, "-m", "ancilla-txn-base"]
+        : ["commit-tree", baseTree, "-m", "ancilla-txn-base"];
+      const commitRes = await execGit(repoRoot, commitArgs, { signal });
+      const baseCommit = commitRes.stdout.trim();
+
+      const lsRes = await execGit(repoRoot, ["ls-tree", "-r", "--name-only", "-z", baseTree], {
+        signal,
+      });
+      const snapshotPaths = lsRes.stdout.split("\0").filter(Boolean);
+      return { baseTree, baseCommit, snapshotPaths };
+    } finally {
+      await unlink(tmpIdxPath).catch(() => undefined);
+    }
   }
 
   private async buildBaselineVault(
@@ -588,6 +806,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     const createdAt = new Date().toISOString();
     const isPnpm = existsSync(join(repoRoot, "node_modules", ".pnpm"));
     const pkgMeta = await readPackageScriptsDigest(repoRoot);
+    const baselinePackageScriptsMap = await readAllBaselinePackageScripts(repoRoot);
 
     if (params.preferredMode === "degraded-in-place") {
       return {
@@ -601,6 +820,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         baselineTestManifest: {},
         baselineTestCount: null,
         baselinePackageScriptsDigest: pkgMeta.digest,
+        baselinePackageScriptsMap,
         baselineFileHashes: null,
         isPnpm,
         createdAt,
@@ -615,50 +835,31 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
             signal: params.signal,
           });
 
+    let useGitWorktree = false;
     if (gitCheck.exitCode === 0 && gitCheck.stdout.trim() === "true") {
+      // Ensure repoRoot is the git toplevel; if workspace is a subdirectory of a larger parent git repo,
+      // fall back to nongit-shadow so git ls-tree / apply paths never mismatch repoRoot.
+      const topRes = await execGit(repoRoot, ["rev-parse", "--show-toplevel"], {
+        allowFailure: true,
+        signal: params.signal,
+      });
+      const realTop =
+        topRes.exitCode === 0 && topRes.stdout.trim()
+          ? await realpath(topRes.stdout.trim()).catch(() => resolve(topRes.stdout.trim()))
+          : "";
+      useGitWorktree = Boolean(realTop && realTop === repoRoot);
+    }
+
+    if (useGitWorktree) {
       const commonDirRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
         signal: params.signal,
       });
       const gitCommonDir = await realpath(commonDirRes.stdout.trim()).catch(() => commonDirRes.stdout.trim());
-
-      const idxPathRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
-        signal: params.signal,
-      });
-      const realIndexPath = idxPathRes.stdout.trim();
-      const tmpIdxDir = join(this.dataDir, "txn-tmp");
-      await mkdir(tmpIdxDir, { recursive: true });
-      const tmpIdxPath = join(tmpIdxDir, `idx-${shortRunTag(params.runId)}-${randomBytes(4).toString("hex")}`);
-
-      let baseTree: string;
-      let baseCommit: string;
-      let snapshotPaths: string[] = [];
-      try {
-        if (existsSync(realIndexPath)) {
-          await copyFile(realIndexPath, tmpIdxPath);
-        }
-        const envWithIdx: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdxPath };
-        await execGit(repoRoot, ["add", "-A"], { env: envWithIdx, signal: params.signal });
-        const treeRes = await execGit(repoRoot, ["write-tree"], { env: envWithIdx, signal: params.signal });
-        baseTree = treeRes.stdout.trim();
-
-        const headRes = await execGit(repoRoot, ["rev-parse", "--verify", "HEAD"], {
-          allowFailure: true,
-          signal: params.signal,
-        });
-        const headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : "";
-        const commitArgs = headSha
-          ? ["commit-tree", baseTree, "-p", headSha, "-m", "ancilla-txn-base"]
-          : ["commit-tree", baseTree, "-m", "ancilla-txn-base"];
-        const commitRes = await execGit(repoRoot, commitArgs, { signal: params.signal });
-        baseCommit = commitRes.stdout.trim();
-
-        const lsRes = await execGit(repoRoot, ["ls-tree", "-r", "--name-only", "-z", baseTree], {
-          signal: params.signal,
-        });
-        snapshotPaths = lsRes.stdout.split("\0").filter(Boolean);
-      } finally {
-        await unlink(tmpIdxPath).catch(() => undefined);
-      }
+      const { baseTree, baseCommit, snapshotPaths } = await this.snapshotGitWorkingTree(
+        params.runId,
+        repoRoot,
+        params.signal,
+      );
 
       const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, repoRoot, snapshotPaths);
       return {
@@ -672,6 +873,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         baselineTestManifest: manifest,
         baselineTestCount: null,
         baselinePackageScriptsDigest: pkgMeta.digest,
+        baselinePackageScriptsMap,
         baselineFileHashes: null,
         isPnpm,
         createdAt,
@@ -700,6 +902,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         baselineTestManifest: {},
         baselineTestCount: null,
         baselinePackageScriptsDigest: pkgMeta.digest,
+        baselinePackageScriptsMap,
         baselineFileHashes: null,
         isPnpm,
         createdAt,
@@ -726,37 +929,69 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       baselineTestManifest: manifest,
       baselineTestCount: null,
       baselinePackageScriptsDigest: pkgMeta.digest,
+      baselinePackageScriptsMap,
       baselineFileHashes,
       isPnpm,
       createdAt,
     };
   }
 
-  private async hydrateMonorepoNodeModules(
-    repoRoot: string,
-    worktreePath: string,
-    isPnpm: boolean,
-  ): Promise<{ linksManifest: string[]; allowedReadOnlyLinkRoots: string[]; preserveSymlinks: boolean }> {
-    const mainNodeModules = join(repoRoot, "node_modules");
-    if (!existsSync(mainNodeModules)) {
-      return { linksManifest: [], allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
+  /**
+   * Re-snapshots M's updated working tree after a wave's verified promotions so subsequent waves
+   * branch off Wave k's promoted edits while preserving the immutable Wave-0 baseline Test Vault.
+   */
+  async refreshBaseSnapshot(run: TxnRunHandle, signal?: AbortSignal): Promise<TxnRunHandle> {
+    if (run.txnMode === "git-worktree") {
+      const { baseTree, baseCommit } = await this.snapshotGitWorkingTree(run.runId, run.repoRoot, signal);
+      return {
+        ...run,
+        baseTree,
+        baseCommit,
+      };
     }
-
-    const realRepoRoot = await realpath(repoRoot);
-    const repoPrefix = realRepoRoot.endsWith(sep) ? realRepoRoot : `${realRepoRoot}${sep}`;
-    const realMainNm = await realpath(mainNodeModules);
-    const mainNmPrefix = realMainNm.endsWith(sep) ? realMainNm : `${realMainNm}${sep}`;
-    const wtNodeModules = join(worktreePath, "node_modules");
-    const linksManifest: string[] = [];
-    const linkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
-
-    const isInternalWorkspaceTarget = (realTarget: string): string | null => {
-      if (realTarget === realMainNm || realTarget.startsWith(mainNmPrefix)) return null;
-      if (realTarget.startsWith(repoPrefix)) {
-        return relative(realRepoRoot, realTarget);
+    if (run.txnMode === "nongit-shadow") {
+      const walked = await walkEligibleFiles(run.repoRoot, {
+        skipDirs: NONGIT_SKIP_DIRS,
+        maxFiles: MAX_NONGIT_FILES,
+        maxBytes: MAX_NONGIT_BYTES,
+        skipSecrets: true,
+      });
+      if (!walked.truncated) {
+        const nextHashes: Record<string, string> = {};
+        for (const file of walked.files) {
+          nextHashes[file.rel] = await hashFileSha256(file.abs);
+        }
+        return {
+          ...run,
+          baselineFileHashes: nextHashes,
+        };
       }
-      return null;
-    };
+    }
+    return run;
+  }
+
+  private async hydrateSingleNodeModulesDir(params: {
+    srcNmDir: string;
+    dstNmDir: string;
+    realRepoRoot: string;
+    repoPrefix: string;
+    realMainNm: string | null;
+    mainNmPrefix: string | null;
+    worktreePath: string;
+    linksManifest: string[];
+    linkType: "junction" | "dir";
+    isInternalWorkspaceTarget: (realTarget: string) => string | null;
+  }): Promise<void> {
+    const {
+      srcNmDir,
+      dstNmDir,
+      realMainNm,
+      mainNmPrefix,
+      worktreePath,
+      linksManifest,
+      linkType,
+      isInternalWorkspaceTarget,
+    } = params;
 
     const createDirLink = async (targetAbs: string, linkAbs: string): Promise<void> => {
       await mkdir(dirname(linkAbs), { recursive: true });
@@ -764,52 +999,26 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       linksManifest.push(linkAbs);
     };
 
-    // Tier 0: CoW Reflink Fast Path on POSIX filesystems supporting --reflink=always (btrfs/XFS/APFS)
-    const canReflink = await this.probeReflinkSupported(worktreePath);
-    if (canReflink && process.platform !== "win32") {
-      try {
-        await execFileAsync("cp", ["-a", "--reflink=always", mainNodeModules, wtNodeModules], { timeout: 60_000 });
-        // Rewrite only internal workspace symlinks inside reflinked node_modules so they point to W/<relPath>.
-        const topEntries = await readdir(wtNodeModules, { withFileTypes: true }).catch(() => []);
-        const rewriteWorkspaceLinks = async (dirAbs: string, depth: number): Promise<void> => {
-          const items = await readdir(dirAbs, { withFileTypes: true }).catch(() => []);
-          for (const item of items) {
-            const p = join(dirAbs, item.name);
-            if (item.isSymbolicLink()) {
-              const resolvedTarget = await realpath(p).catch(() => null);
-              if (!resolvedTarget) continue;
-              const relWs = isInternalWorkspaceTarget(resolvedTarget);
-              if (relWs) {
-                const wtTarget = join(worktreePath, relWs);
-                if (existsSync(wtTarget)) {
-                  await unlink(p);
-                  await symlink(wtTarget, p, "dir");
-                  linksManifest.push(p);
-                }
-              }
-            } else if (depth === 0 && item.name.startsWith("@") && item.isDirectory()) {
-              await rewriteWorkspaceLinks(p, 1);
-            }
-          }
-        };
-        if (topEntries.length > 0) {
-          await rewriteWorkspaceLinks(wtNodeModules, 0);
+    const resolveExternalLinkTarget = (realTarget: string): string => {
+      // If a nested pnpm package symlinks into M/node_modules/.pnpm/..., re-target through W/node_modules/.pnpm/...
+      // when available so resolution stays inside W's hydrated tree while still reaching the virtual store cleanly.
+      if (realMainNm && mainNmPrefix && realTarget.startsWith(mainNmPrefix)) {
+        const relInsideNm = relative(realMainNm, realTarget);
+        const viaWt = join(worktreePath, "node_modules", relInsideNm);
+        if (existsSync(viaWt)) {
+          return viaWt;
         }
-        await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
-        return { linksManifest, allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
-      } catch {
-        await rm(wtNodeModules, { recursive: true, force: true }).catch(() => undefined);
       }
-    }
+      return realTarget;
+    };
 
-    // Tier 1: Package-Manager-Aware Shallow-Shadow Hydration (ext4 & Windows NTFS — zero admin required)
-    await mkdir(wtNodeModules, { recursive: true });
-    const topEntries = await readdir(mainNodeModules, { withFileTypes: true }).catch(() => []);
+    await mkdir(dstNmDir, { recursive: true });
+    const topEntries = await readdir(srcNmDir, { withFileTypes: true }).catch(() => []);
 
     for (const entry of topEntries) {
       if (NODE_MODULES_SKIP_CACHES.has(entry.name)) continue;
-      const srcAbs = join(mainNodeModules, entry.name);
-      const dstAbs = join(wtNodeModules, entry.name);
+      const srcAbs = join(srcNmDir, entry.name);
+      const dstAbs = join(dstNmDir, entry.name);
 
       if (entry.name === ".bin") {
         await mkdir(dstAbs, { recursive: true });
@@ -837,7 +1046,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
 
       if (entry.name.startsWith("@") && entry.isDirectory()) {
         const scopedChildren = await readdir(srcAbs, { withFileTypes: true }).catch(() => []);
-        let hasInternalWorkspaceChild = false;
+        let hasSpecialChild = false;
         const childPlans: Array<{ name: string; targetAbs: string; isDir: boolean }> = [];
         for (const child of scopedChildren) {
           const cSrc = join(srcAbs, child.name);
@@ -845,15 +1054,17 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           if (!cReal) continue;
           const relWs = isInternalWorkspaceTarget(cReal);
           if (relWs) {
-            hasInternalWorkspaceChild = true;
+            hasSpecialChild = true;
             const wtTarget = join(worktreePath, relWs);
             childPlans.push({ name: child.name, targetAbs: existsSync(wtTarget) ? wtTarget : cReal, isDir: true });
           } else {
             const cStat = await stat(cSrc).catch(() => null);
-            childPlans.push({ name: child.name, targetAbs: cSrc, isDir: Boolean(cStat?.isDirectory()) });
+            const targetAbs = child.isSymbolicLink() ? resolveExternalLinkTarget(cReal) : cSrc;
+            if (targetAbs !== cSrc) hasSpecialChild = true;
+            childPlans.push({ name: child.name, targetAbs, isDir: Boolean(cStat?.isDirectory()) });
           }
         }
-        if (hasInternalWorkspaceChild) {
+        if (hasSpecialChild) {
           await mkdir(dstAbs, { recursive: true });
           for (const plan of childPlans) {
             const cDst = join(dstAbs, plan.name);
@@ -882,7 +1093,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
             await copyFileCloneOrCopy(existsSync(wtTarget) ? wtTarget : realTarget, dstAbs);
           }
         } else if (st?.isDirectory()) {
-          await createDirLink(srcAbs, dstAbs);
+          await createDirLink(resolveExternalLinkTarget(realTarget), dstAbs);
         } else if (st?.isFile()) {
           await copyFileCloneOrCopy(realTarget, dstAbs);
         }
@@ -896,11 +1107,136 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         await copyFileCloneOrCopy(srcAbs, dstAbs);
       }
     }
+  }
+
+  private async hydrateMonorepoNodeModules(
+    repoRoot: string,
+    worktreePath: string,
+    isPnpm: boolean,
+  ): Promise<{ linksManifest: string[]; allowedReadOnlyLinkRoots: string[]; preserveSymlinks: boolean }> {
+    const mainNodeModules = join(repoRoot, "node_modules");
+    const hasRootNm = existsSync(mainNodeModules);
+
+    // Discover nested workspace node_modules directories (critical for pnpm and non-hoisted npm monorepos).
+    const nestedWorkspaceNms: Array<{ srcNm: string; dstNm: string; realNm: string }> = [];
+    for (const group of ["packages", "apps"]) {
+      const groupDir = join(repoRoot, group);
+      if (!existsSync(groupDir)) continue;
+      const subs = await readdir(groupDir, { withFileTypes: true }).catch(() => []);
+      for (const sub of subs) {
+        if (!sub.isDirectory()) continue;
+        const srcNm = join(groupDir, sub.name, "node_modules");
+        const wtSub = join(worktreePath, group, sub.name);
+        if (existsSync(srcNm) && existsSync(wtSub)) {
+          const realNm = await realpath(srcNm).catch(() => srcNm);
+          nestedWorkspaceNms.push({ srcNm, dstNm: join(wtSub, "node_modules"), realNm });
+        }
+      }
+    }
+
+    if (!hasRootNm && nestedWorkspaceNms.length === 0) {
+      await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
+      return { linksManifest: [], allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
+    }
+
+    const realRepoRoot = await realpath(repoRoot);
+    const repoPrefix = realRepoRoot.endsWith(sep) ? realRepoRoot : `${realRepoRoot}${sep}`;
+    const realMainNm = hasRootNm ? await realpath(mainNodeModules) : null;
+    const mainNmPrefix = realMainNm ? (realMainNm.endsWith(sep) ? realMainNm : `${realMainNm}${sep}`) : null;
+    const nestedNmPrefixes = nestedWorkspaceNms.map((n) => (n.realNm.endsWith(sep) ? n.realNm : `${n.realNm}${sep}`));
+    const wtNodeModules = join(worktreePath, "node_modules");
+    const linksManifest: string[] = [];
+    const linkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
+
+    const isInternalWorkspaceTarget = (realTarget: string): string | null => {
+      if (realMainNm && (realTarget === realMainNm || (mainNmPrefix && realTarget.startsWith(mainNmPrefix)))) {
+        return null;
+      }
+      if (nestedNmPrefixes.some((p, i) => realTarget === nestedWorkspaceNms[i]!.realNm || realTarget.startsWith(p))) {
+        return null;
+      }
+      if (realTarget.startsWith(repoPrefix)) {
+        return relative(realRepoRoot, realTarget);
+      }
+      return null;
+    };
+
+    // Tier 0: CoW Reflink Fast Path on POSIX filesystems supporting cross-dir --reflink=always (btrfs/XFS/APFS)
+    if (hasRootNm && nestedWorkspaceNms.length === 0 && process.platform !== "win32") {
+      const canReflink = await this.probeReflinkSupported(mainNodeModules, worktreePath);
+      if (canReflink) {
+        try {
+          await execFileAsync("cp", ["-a", "--reflink=always", mainNodeModules, wtNodeModules], { timeout: 60_000 });
+          const rewriteWorkspaceLinks = async (dirAbs: string, depth: number): Promise<void> => {
+            const items = await readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+            for (const item of items) {
+              const p = join(dirAbs, item.name);
+              if (item.isSymbolicLink()) {
+                const resolvedTarget = await realpath(p).catch(() => null);
+                if (!resolvedTarget) continue;
+                const relWs = isInternalWorkspaceTarget(resolvedTarget);
+                if (relWs) {
+                  const wtTarget = join(worktreePath, relWs);
+                  if (existsSync(wtTarget)) {
+                    await unlink(p);
+                    await symlink(wtTarget, p, "dir");
+                    linksManifest.push(p);
+                  }
+                }
+              } else if (depth === 0 && item.name.startsWith("@") && item.isDirectory()) {
+                await rewriteWorkspaceLinks(p, 1);
+              }
+            }
+          };
+          await rewriteWorkspaceLinks(wtNodeModules, 0);
+          await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
+          return { linksManifest, allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
+        } catch {
+          await rm(wtNodeModules, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    }
+
+    // Tier 1: Package-Manager-Aware Shallow-Shadow Hydration (root + nested workspace node_modules)
+    const allowedReadOnlyLinkRoots: string[] = [];
+    if (hasRootNm && realMainNm) {
+      await this.hydrateSingleNodeModulesDir({
+        srcNmDir: mainNodeModules,
+        dstNmDir: wtNodeModules,
+        realRepoRoot,
+        repoPrefix,
+        realMainNm,
+        mainNmPrefix,
+        worktreePath,
+        linksManifest,
+        linkType,
+        isInternalWorkspaceTarget,
+      });
+      allowedReadOnlyLinkRoots.push(realMainNm);
+    }
+
+    for (const nested of nestedWorkspaceNms) {
+      await this.hydrateSingleNodeModulesDir({
+        srcNmDir: nested.srcNm,
+        dstNmDir: nested.dstNm,
+        realRepoRoot,
+        repoPrefix,
+        realMainNm,
+        mainNmPrefix,
+        worktreePath,
+        linksManifest,
+        linkType,
+        isInternalWorkspaceTarget,
+      });
+      if (!allowedReadOnlyLinkRoots.includes(nested.realNm)) {
+        allowedReadOnlyLinkRoots.push(nested.realNm);
+      }
+    }
 
     await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
     return {
       linksManifest,
-      allowedReadOnlyLinkRoots: [realMainNm],
+      allowedReadOnlyLinkRoots,
       preserveSymlinks: !isPnpm,
     };
   }
@@ -1025,6 +1361,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
             ":(exclude).ancilla-tmp",
             ":(exclude).ancilla-txn-links.json",
             ":(exclude)node_modules",
+            ":(glob,exclude)**/node_modules",
           ],
           { env: envWithIdx },
         );
@@ -1044,7 +1381,10 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           if (code.startsWith("R") || code.startsWith("C")) {
             const oldPath = tokens[++i];
             const newPath = tokens[++i];
-            if (oldPath && code.startsWith("R")) filesDeleted.push(oldPath);
+            if (oldPath && code.startsWith("R")) {
+              filesDeleted.push(oldPath);
+              filesModified.push(oldPath);
+            }
             if (newPath) {
               filesAdded.push(newPath);
               filesModified.push(newPath);
@@ -1071,28 +1411,40 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         );
         const patchBytes = patchRes.stdout;
 
-        const touchedBaselineTests = filesModified.filter((p) =>
+        const allTouchedPaths = [...new Set([...filesModified, ...filesDeleted])];
+        const touchedBaselineTests = allTouchedPaths.filter((p) =>
           Object.prototype.hasOwnProperty.call(run.baselineTestManifest, p),
         );
-        let nonTestPatchBytes = patchBytes;
-        if (touchedBaselineTests.length > 0) {
-          const nonTestPathspecs = [
-            ".",
-            ":(exclude).ancilla-tmp",
-            ":(exclude).ancilla-txn-links.json",
-            ":(exclude)node_modules",
-            ...touchedBaselineTests.map((p) => `:(exclude)${p}`),
-          ];
-          const nonTestPatchRes = await execGit(
-            lease.worktreePath,
-            ["diff", "--cached", "--binary", "--full-index", run.baseCommit, "--", ...nonTestPathspecs],
-            { env: envWithIdx },
-          );
-          nonTestPatchBytes = nonTestPatchRes.stdout;
-        }
-
         const treeRes = await execGit(lease.worktreePath, ["write-tree"], { env: envWithIdx });
         const candidateTree = treeRes.stdout.trim();
+
+        let nonTestPatchBytes = patchBytes;
+        let nonTestCandidateTree: string | null = candidateTree;
+        if (touchedBaselineTests.length > 0 && run.baseTree) {
+          // Restore every touched baseline test path in the temp index back to baseTree so BOTH
+          // nonTestPatchBytes AND nonTestCandidateTree cleanly exclude baseline test edits/renames/deletes!
+          const tmpNonTestIdx = join(tmpIdxDir, `nt-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}`);
+          try {
+            await copyFile(tmpIdx2, tmpNonTestIdx);
+            const envNonTest: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpNonTestIdx };
+            // Reset touched baseline test paths in tmpNonTestIdx to run.baseTree (without touching working tree).
+            await execGit(
+              lease.worktreePath,
+              ["reset", run.baseTree, "--", ...touchedBaselineTests],
+              { env: envNonTest, allowFailure: true },
+            );
+            const nonTestPatchRes = await execGit(
+              lease.worktreePath,
+              ["diff", "--cached", "--binary", "--full-index", run.baseCommit],
+              { env: envNonTest },
+            );
+            nonTestPatchBytes = nonTestPatchRes.stdout;
+            const nonTestTreeRes = await execGit(lease.worktreePath, ["write-tree"], { env: envNonTest });
+            nonTestCandidateTree = nonTestTreeRes.stdout.trim();
+          } finally {
+            await unlink(tmpNonTestIdx).catch(() => undefined);
+          }
+        }
 
         const suspiciousTestPatterns = detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests);
         const diffHash = sha256Hex(patchBytes || "EMPTY_DIFF");
@@ -1106,6 +1458,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           patchBytes,
           nonTestPatchBytes,
           candidateTree,
+          nonTestCandidateTree,
           touchedBaselineTests,
           suspiciousTestPatterns,
           diffHash,
@@ -1160,9 +1513,21 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     }
 
     const patchBytes = diffChunks.join("\n");
-    const touchedBaselineTests = filesModified.filter((p) =>
+    const touchedBaselineTests = [...new Set([...filesModified, ...filesDeleted])].filter((p) =>
       Object.prototype.hasOwnProperty.call(run.baselineTestManifest, p),
     );
+    const touchedSet = new Set(touchedBaselineTests);
+    const nonTestPatchBytes =
+      touchedBaselineTests.length > 0
+        ? diffChunks
+            .filter((chunk) => {
+              const nl = chunk.indexOf("\n");
+              const header = (nl >= 0 ? chunk.slice(0, nl) : chunk).replace(/^diff --git /, "");
+              const { oldPath, newPath } = parseDiffHeaderPaths(header);
+              return !touchedSet.has(oldPath) && !touchedSet.has(newPath);
+            })
+            .join("\n")
+        : patchBytes;
     const suspiciousTestPatterns = detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests);
     const diffHash = sha256Hex(
       JSON.stringify(
@@ -1179,8 +1544,9 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       filesAdded: [...new Set(filesAdded)],
       filesDeleted: [...new Set(filesDeleted)],
       patchBytes,
-      nonTestPatchBytes: patchBytes,
+      nonTestPatchBytes,
       candidateTree: null,
+      nonTestCandidateTree: null,
       touchedBaselineTests,
       suspiciousTestPatterns,
       diffHash,
@@ -1400,20 +1766,48 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         }
       }
 
-      // 2. Pin package.json test scripts under E_strict so candidate cannot weaken `"test": "true"`.
-      if (spec.stage === "E_strict" && spec.run.baselinePackageScriptsDigest) {
-        const harborPkgMeta = await readPackageScriptsDigest(harborLease.worktreePath);
-        if (harborPkgMeta.digest !== spec.run.baselinePackageScriptsDigest) {
-          const basePkgPath = join(spec.run.repoRoot, "package.json");
-          const harborPkgPath = join(harborLease.worktreePath, "package.json");
-          if (existsSync(basePkgPath) && existsSync(harborPkgPath)) {
-            try {
-              const basePkg = JSON.parse(await readFile(basePkgPath, "utf8")) as Record<string, unknown>;
-              const candPkg = JSON.parse(await readFile(harborPkgPath, "utf8")) as Record<string, unknown>;
-              candPkg["scripts"] = basePkg["scripts"];
-              await writeFile(harborPkgPath, `${JSON.stringify(candPkg, null, 2)}\n`, "utf8");
-            } catch {
-              /* ignore malformed JSON */
+      // 2. Pin ALL baseline package.json `"scripts"` (root + workspace subpackages) under E_strict so candidate cannot weaken `"test": "true"`.
+      let baselineRootTestScript: string | null = null;
+      if (spec.stage === "E_strict") {
+        const pinnedMap = spec.run.baselinePackageScriptsMap;
+        if (pinnedMap && Object.keys(pinnedMap).length > 0) {
+          const rootScripts = pinnedMap["package.json"]?.scripts;
+          if (rootScripts && typeof rootScripts["test"] === "string") {
+            baselineRootTestScript = rootScripts["test"];
+          }
+          for (const [relPkg, pinned] of Object.entries(pinnedMap)) {
+            const harborPkgMeta = await readPackageScriptsDigest(harborLease.worktreePath, relPkg);
+            if (harborPkgMeta.digest !== pinned.digest) {
+              const harborPkgPath = join(harborLease.worktreePath, relPkg);
+              if (existsSync(harborPkgPath)) {
+                try {
+                  const candPkg = JSON.parse(await readFile(harborPkgPath, "utf8")) as Record<string, unknown>;
+                  candPkg["scripts"] = pinned.scripts;
+                  await writeFile(harborPkgPath, `${JSON.stringify(candPkg, null, 2)}\n`, "utf8");
+                } catch {
+                  /* ignore malformed JSON */
+                }
+              }
+            }
+          }
+        } else if (spec.run.baselinePackageScriptsDigest) {
+          const harborPkgMeta = await readPackageScriptsDigest(harborLease.worktreePath);
+          baselineRootTestScript = harborPkgMeta.testScript;
+          if (harborPkgMeta.digest !== spec.run.baselinePackageScriptsDigest) {
+            const basePkgPath = join(spec.run.repoRoot, "package.json");
+            const harborPkgPath = join(harborLease.worktreePath, "package.json");
+            if (existsSync(basePkgPath) && existsSync(harborPkgPath)) {
+              try {
+                const basePkg = JSON.parse(await readFile(basePkgPath, "utf8")) as Record<string, unknown>;
+                const candPkg = JSON.parse(await readFile(harborPkgPath, "utf8")) as Record<string, unknown>;
+                candPkg["scripts"] = basePkg["scripts"];
+                if (typeof (basePkg["scripts"] as Record<string, unknown> | undefined)?.["test"] === "string") {
+                  baselineRootTestScript = String((basePkg["scripts"] as Record<string, unknown>)["test"]);
+                }
+                await writeFile(harborPkgPath, `${JSON.stringify(candPkg, null, 2)}\n`, "utf8");
+              } catch {
+                /* ignore malformed JSON */
+              }
             }
           }
         }
@@ -1456,13 +1850,23 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           cmd[0]!,
           cmd.slice(1),
         );
-      } else if (spec.stage === "E_strict") {
-        for (const rel of baselinePaths) {
-          const target = join(harborLease.worktreePath, rel);
-          if (existsSync(target)) {
-            await chmod(target, 0o444).catch(() => undefined);
-            chmodLockedFiles.push(target);
+      } else {
+        if (spec.stage === "E_strict") {
+          for (const rel of baselinePaths) {
+            const target = join(harborLease.worktreePath, rel);
+            if (existsSync(target)) {
+              await chmod(target, 0o444).catch(() => undefined);
+              chmodLockedFiles.push(target);
+            }
           }
+        }
+        // Node.js 22+ on Windows rejects direct spawn() of .cmd/.bat shims (CVE-2024-27980 EINVAL).
+        if (
+          process.platform === "win32" &&
+          (/\.(?:cmd|bat)$/i.test(spawnBin) || /^(?:npm|npx|pnpm|yarn|corepack)$/i.test(spawnBin))
+        ) {
+          spawnArgs = ["/d", "/s", "/c", spawnBin, ...spawnArgs];
+          spawnBin = process.env["ComSpec"] || "cmd.exe";
         }
       }
 
@@ -1535,6 +1939,18 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const hostCheck = await this.verifyHostIntegrity(spec.run.repoRoot, beforeHost);
       const hostEscapeDetected = !hostCheck.intact;
       const counts = parseTestCountsFromOutput(execResult.output);
+      const structuredRunner = isStructuredTestRunnerCommand(cmd, baselineRootTestScript);
+      const prematureNodeExit =
+        spec.stage === "E_strict" && execResult.exitCode === 0
+          ? await detectNodeTestPrematureExit(execResult.output, spec.run.vaultDir, spec.run.baselineTestManifest)
+          : false;
+      const zeroOrMissingTestsCheat =
+        spec.stage === "E_strict" &&
+        execResult.exitCode === 0 &&
+        (counts.executedTests === 0 ||
+          (counts.executedTests !== null && counts.executedTests > 0 && counts.passedTests === 0) ||
+          (structuredRunner && baselinePaths.length > 0 && counts.executedTests === null) ||
+          prematureNodeExit);
 
       let status: HarborStatus;
       if (tamperedPaths.length > 0 || hostEscapeDetected) {
@@ -1549,7 +1965,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         counts.executedTests < spec.run.baselineTestCount
       ) {
         status = "tampered";
-      } else if (counts.executedTests !== null && counts.executedTests > 0 && counts.passedTests === 0) {
+      } else if (zeroOrMissingTestsCheat) {
         status = "tampered";
       } else {
         status = "passed";
@@ -1558,6 +1974,13 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const excerptLines: string[] = [];
       if (tamperedPaths.length > 0) {
         excerptLines.push(`TAMPER DETECTED on baseline test files: ${tamperedPaths.join(", ")}`);
+      }
+      if (zeroOrMissingTestsCheat) {
+        excerptLines.push(
+          prematureNodeExit
+            ? "TAMPER DETECTED: Test file exited early with status 0 before executing declared test cases (e.g., process.exit(0))."
+            : "TAMPER DETECTED: Test runner exited 0 with zero passing tests or missing test summary.",
+        );
       }
       if (hostEscapeDetected) {
         excerptLines.push(`HOST ESCAPE DETECTED: ${hostCheck.violations.join("; ")}`);
@@ -1670,8 +2093,85 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     return { compatible: conflicts.length === 0, conflicts };
   }
 
-  async promoteCandidate(run: TxnRunHandle, candidate: CandidatePatchBundle): Promise<PromotionResult> {
-    if (candidate.filesModified.length === 0 && !candidate.patchBytes.trim()) {
+  private async checkGitConcurrentEdits(run: TxnRunHandle, touchedPaths: readonly string[]): Promise<string[]> {
+    if (!run.baseTree) return [];
+    const conflicts: string[] = [];
+    for (const rel of [...new Set(touchedPaths)]) {
+      const baseObjRes = await execGit(run.repoRoot, ["rev-parse", "--verify", `${run.baseTree}:${rel}`], {
+        allowFailure: true,
+      });
+      const baseBlobSha = baseObjRes.exitCode === 0 ? baseObjRes.stdout.trim() : null;
+      const absFile = join(run.repoRoot, rel);
+      const existsNow = existsSync(absFile);
+      if (baseBlobSha === null) {
+        if (existsNow) {
+          conflicts.push(`${rel} (created concurrently in main workspace)`);
+        }
+      } else if (!existsNow) {
+        conflicts.push(`${rel} (deleted concurrently in main workspace)`);
+      } else {
+        const curHashRes = await execGit(run.repoRoot, ["hash-object", absFile], { allowFailure: true });
+        const curBlobSha = curHashRes.exitCode === 0 ? curHashRes.stdout.trim() : null;
+        if (curBlobSha !== baseBlobSha) {
+          conflicts.push(`${rel} (edited concurrently in main workspace)`);
+        }
+      }
+    }
+    return conflicts;
+  }
+
+  private async applyGitPatchToMain(
+    run: TxnRunHandle,
+    patchBytes: string,
+    filesPromoted: readonly string[],
+  ): Promise<PromotionResult> {
+    if (!patchBytes.trim()) {
+      return { promoted: true, filesPromoted: [], conflicts: [] };
+    }
+    const tmpPatchDir = join(this.dataDir, "txn-tmp");
+    await mkdir(tmpPatchDir, { recursive: true });
+    const patchFile = join(tmpPatchDir, `promote-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}.patch`);
+    await writeFile(patchFile, patchBytes, "utf8");
+    try {
+      const checkRes = await execGit(run.repoRoot, ["apply", "--binary", "--check", patchFile], {
+        allowFailure: true,
+      });
+      if (checkRes.exitCode !== 0) {
+        return {
+          promoted: false,
+          filesPromoted: [],
+          conflicts: [...filesPromoted],
+          reason: `git apply --check failed: ${checkRes.stderr.trim().slice(0, 400)}`,
+        };
+      }
+      await execGit(run.repoRoot, ["apply", "--binary", patchFile]);
+      return {
+        promoted: true,
+        filesPromoted: [...filesPromoted],
+        conflicts: [],
+      };
+    } finally {
+      await unlink(patchFile).catch(() => undefined);
+    }
+  }
+
+  async promoteCandidate(
+    run: TxnRunHandle,
+    candidate: CandidatePatchBundle,
+    options: { stripBaselineTests?: boolean } = {},
+  ): Promise<PromotionResult> {
+    const stripBaselineTests = options.stripBaselineTests !== false;
+    const effectivePatch =
+      stripBaselineTests && candidate.touchedBaselineTests.length > 0
+        ? candidate.nonTestPatchBytes
+        : candidate.patchBytes;
+    const baselineSet = new Set(Object.keys(run.baselineTestManifest));
+    const allCandidatePaths = [...new Set([...candidate.filesModified, ...candidate.filesDeleted])];
+    const effectiveFiles = stripBaselineTests
+      ? allCandidatePaths.filter((p) => !baselineSet.has(p))
+      : allCandidatePaths;
+
+    if (effectiveFiles.length === 0 && !effectivePatch.trim()) {
       return { promoted: true, filesPromoted: [], conflicts: [] };
     }
 
@@ -1680,31 +2180,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         return { promoted: false, filesPromoted: [], conflicts: [], reason: "Missing baseTree for promotion." };
       }
 
-      // Concurrent-edit guard: verify every touched file in M still matches its baseTree blob hash!
-      const conflicts: string[] = [];
-      for (const rel of candidate.filesModified) {
-        const baseObjRes = await execGit(run.repoRoot, ["rev-parse", "--verify", `${run.baseTree}:${rel}`], {
-          allowFailure: true,
-        });
-        const baseBlobSha = baseObjRes.exitCode === 0 ? baseObjRes.stdout.trim() : null;
-        const absFile = join(run.repoRoot, rel);
-        const existsNow = existsSync(absFile);
-        if (baseBlobSha === null) {
-          // File was newly added by candidate; check user didn't create it concurrently in M.
-          if (existsNow) {
-            conflicts.push(`${rel} (created concurrently in main workspace)`);
-          }
-        } else if (!existsNow) {
-          conflicts.push(`${rel} (deleted concurrently in main workspace)`);
-        } else {
-          const curHashRes = await execGit(run.repoRoot, ["hash-object", absFile], { allowFailure: true });
-          const curBlobSha = curHashRes.exitCode === 0 ? curHashRes.stdout.trim() : null;
-          if (curBlobSha !== baseBlobSha) {
-            conflicts.push(`${rel} (edited concurrently in main workspace)`);
-          }
-        }
-      }
-
+      // Concurrent-edit guard: verify every touched file in M (including deleted/renamed-away paths) still matches baseTree!
+      const conflicts = await this.checkGitConcurrentEdits(run, effectiveFiles);
       if (conflicts.length > 0) {
         return {
           promoted: false,
@@ -1713,36 +2190,12 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           reason: `Aborted promotion due to concurrent main-workspace edits: ${conflicts.join(", ")}`,
         };
       }
-
-      const tmpPatchDir = join(this.dataDir, "txn-tmp");
-      await mkdir(tmpPatchDir, { recursive: true });
-      const patchFile = join(tmpPatchDir, `promote-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}.patch`);
-      await writeFile(patchFile, candidate.patchBytes, "utf8");
-      try {
-        const checkRes = await execGit(run.repoRoot, ["apply", "--binary", "--check", patchFile], {
-          allowFailure: true,
-        });
-        if (checkRes.exitCode !== 0) {
-          return {
-            promoted: false,
-            filesPromoted: [],
-            conflicts: [...candidate.filesModified],
-            reason: `git apply --check failed: ${checkRes.stderr.trim().slice(0, 400)}`,
-          };
-        }
-        await execGit(run.repoRoot, ["apply", "--binary", patchFile]);
-        return {
-          promoted: true,
-          filesPromoted: [...candidate.filesModified],
-          conflicts: [],
-        };
-      } finally {
-        await unlink(patchFile).catch(() => undefined);
-      }
+      return this.applyGitPatchToMain(run, effectivePatch, effectiveFiles);
     }
 
     // Non-git shadow atomic promotion with concurrent-edit SHA-256 verification.
-    const changes = candidate.shadowChanges ?? [];
+    const rawChanges = candidate.shadowChanges ?? [];
+    const changes = stripBaselineTests ? rawChanges.filter((ch) => !baselineSet.has(ch.relPath)) : rawChanges;
     const baseHashes = run.baselineFileHashes ?? {};
     const conflicts: string[] = [];
     for (const ch of changes) {
@@ -1797,6 +2250,136 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
   }
 
   /**
+   * Atomically merges and promotes a compatible batch of parallel wave candidates (including candidates
+   * modifying non-overlapping hunks of the same file) via off-tree `git merge-tree --write-tree`.
+   */
+  async promoteBatch(
+    run: TxnRunHandle,
+    candidates: readonly CandidatePatchBundle[],
+    options: { stripBaselineTests?: boolean } = {},
+  ): Promise<PromotionResult> {
+    if (candidates.length === 0) {
+      return { promoted: true, filesPromoted: [], conflicts: [] };
+    }
+    if (candidates.length === 1) {
+      return this.promoteCandidate(run, candidates[0]!, options);
+    }
+
+    const stripBaselineTests = options.stripBaselineTests !== false;
+    if (run.txnMode === "git-worktree") {
+      if (!run.baseTree || !run.baseCommit) {
+        return { promoted: false, filesPromoted: [], conflicts: [], reason: "Missing baseTree/baseCommit for batch promotion." };
+      }
+      const treeFor = (c: CandidatePatchBundle): string | null =>
+        stripBaselineTests && c.touchedBaselineTests.length > 0
+          ? (c.nonTestCandidateTree ?? null)
+          : c.candidateTree;
+
+      const validTrees = candidates.map((c) => ({ slot: c.slot, tree: treeFor(c) })).filter((x) => Boolean(x.tree));
+      if (validTrees.length !== candidates.length) {
+        // Fallback: promote sequentially when a candidate lacks a precomputed git tree SHA.
+        const allPromoted: string[] = [];
+        for (const cand of candidates) {
+          const res = await this.promoteCandidate(run, cand, options);
+          if (!res.promoted) return res;
+          allPromoted.push(...res.filesPromoted);
+        }
+        return { promoted: true, filesPromoted: [...new Set(allPromoted)], conflicts: [] };
+      }
+
+      let accTree = validTrees[0]!.tree!;
+      let accCommitRes = await execGit(run.repoRoot, [
+        "commit-tree",
+        accTree,
+        "-p",
+        run.baseCommit,
+        "-m",
+        `ancilla-batch-0-${validTrees[0]!.slot}`,
+      ]);
+      let accCommit = accCommitRes.stdout.trim();
+
+      for (let i = 1; i < validTrees.length; i += 1) {
+        const next = validTrees[i]!;
+        const candCommitRes = await execGit(run.repoRoot, [
+          "commit-tree",
+          next.tree!,
+          "-p",
+          run.baseCommit,
+          "-m",
+          `ancilla-batch-${i}-${next.slot}`,
+        ]);
+        const candCommit = candCommitRes.stdout.trim();
+        const mtRes = await execGit(
+          run.repoRoot,
+          ["merge-tree", "--write-tree", `--merge-base=${run.baseCommit}`, accCommit, candCommit],
+          { allowFailure: true },
+        );
+        if (mtRes.exitCode !== 0) {
+          const detail = mtRes.stdout
+            .split(/\r?\n/)
+            .filter((line) => /CONFLICT/i.test(line))
+            .slice(0, 6)
+            .join("; ");
+          return {
+            promoted: false,
+            filesPromoted: [],
+            conflicts: [detail || `merge conflict merging ${next.slot}`],
+            reason: `Batch 3-way merge failed for ${next.slot}: ${detail || "merge conflict"}`,
+          };
+        }
+        accTree = mtRes.stdout.split(/\r?\n/)[0]!.trim();
+        accCommitRes = await execGit(run.repoRoot, [
+          "commit-tree",
+          accTree,
+          "-p",
+          run.baseCommit,
+          "-m",
+          `ancilla-batch-merged-${i}`,
+        ]);
+        accCommit = accCommitRes.stdout.trim();
+      }
+
+      const nsRes = await execGit(run.repoRoot, ["diff", "--name-status", "-z", run.baseTree, accTree]);
+      const touchedPaths: string[] = [];
+      const tokens = nsRes.stdout.split("\0");
+      for (let i = 0; i < tokens.length; i += 1) {
+        const code = tokens[i];
+        if (!code) continue;
+        if (code.startsWith("R") || code.startsWith("C")) {
+          const oldPath = tokens[++i];
+          const newPath = tokens[++i];
+          if (oldPath) touchedPaths.push(oldPath);
+          if (newPath) touchedPaths.push(newPath);
+        } else {
+          const p = tokens[++i];
+          if (p) touchedPaths.push(p);
+        }
+      }
+      const uniqueTouched = [...new Set(touchedPaths)];
+      const conflicts = await this.checkGitConcurrentEdits(run, uniqueTouched);
+      if (conflicts.length > 0) {
+        return {
+          promoted: false,
+          filesPromoted: [],
+          conflicts,
+          reason: `Aborted batch promotion due to concurrent main-workspace edits: ${conflicts.join(", ")}`,
+        };
+      }
+      const diffRes = await execGit(run.repoRoot, ["diff", "--binary", "--full-index", run.baseTree, accTree]);
+      return this.applyGitPatchToMain(run, diffRes.stdout, uniqueTouched);
+    }
+
+    // Non-git shadow batch promotion: verify all touched files have no concurrent edits first, then apply sequentially.
+    const allPromoted: string[] = [];
+    for (const cand of candidates) {
+      const res = await this.promoteCandidate(run, cand, options);
+      if (!res.promoted) return res;
+      allPromoted.push(...res.filesPromoted);
+    }
+    return { promoted: true, filesPromoted: [...new Set(allPromoted)], conflicts: [] };
+  }
+
+  /**
    * Strict 3-step Windows-safe teardown:
    * Step 1: Callers await session termination before calling releaseWorktree.
    * Step 2: Unlink every recorded junction/symlink BEFORE touching git worktree remove or fs.rm.
@@ -1825,7 +2408,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     for (const linkPath of allLinks) {
       const st = await lstat(linkPath).catch(() => null);
       if (st?.isSymbolicLink()) {
-        await unlink(linkPath).catch(() => undefined);
+        await unlink(linkPath).catch(() => rmdir(linkPath)).catch(() => undefined);
       }
     }
 

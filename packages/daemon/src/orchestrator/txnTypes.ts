@@ -65,6 +65,8 @@ export interface TxnRunHandle {
   baselineTestManifest: Record<string, string>;
   baselineTestCount: number | null;
   baselinePackageScriptsDigest: string | null;
+  /** Baseline `"scripts"` digests for root + workspace subpackage `package.json` files pinned under E_strict. */
+  baselinePackageScriptsMap?: Record<string, { digest: string; scripts: Record<string, unknown> }>;
   baselineFileHashes: Record<string, string> | null;
   isPnpm: boolean;
   createdAt: string;
@@ -92,6 +94,8 @@ export interface CandidatePatchBundle {
   patchBytes: string;
   nonTestPatchBytes: string;
   candidateTree: string | null;
+  /** Git tree SHA for candidate with baseline test paths reverted to baseTree (used for E_strict batch merge). */
+  nonTestCandidateTree?: string | null;
   touchedBaselineTests: string[];
   suspiciousTestPatterns: string[];
   diffHash: string;
@@ -140,7 +144,19 @@ export interface WorkspaceTxnManager {
   verifyHostIntegrity(repoRoot: string, before: HostIntegritySnapshot): Promise<HostIntegrityCheckResult>;
   runHarborCheck(spec: HarborCheckSpec): Promise<HarborCheckOutcome>;
   checkMergeCompatibility(run: TxnRunHandle, candidates: readonly CandidatePatchBundle[]): Promise<MergeCompatibilityResult>;
-  promoteCandidate(run: TxnRunHandle, candidate: CandidatePatchBundle): Promise<PromotionResult>;
+  promoteCandidate(
+    run: TxnRunHandle,
+    candidate: CandidatePatchBundle,
+    options?: { stripBaselineTests?: boolean },
+  ): Promise<PromotionResult>;
+  /** Atomically merges and promotes a compatible batch of wave candidates (including non-overlapping same-file edits). */
+  promoteBatch?(
+    run: TxnRunHandle,
+    candidates: readonly CandidatePatchBundle[],
+    options?: { stripBaselineTests?: boolean },
+  ): Promise<PromotionResult>;
+  /** Re-snapshots M's updated working tree for subsequent waves while preserving the original Wave-0 immutable Vault. */
+  refreshBaseSnapshot?(run: TxnRunHandle, signal?: AbortSignal): Promise<TxnRunHandle>;
   releaseWorktree(lease: TxnWorktreeLease): Promise<void>;
   endRun(run: TxnRunHandle): Promise<void>;
   reapOrphanedLeases(): Promise<{ reaped: number; failed: number }>;

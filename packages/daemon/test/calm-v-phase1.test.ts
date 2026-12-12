@@ -6,11 +6,13 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   AcpAgentHost,
+  CanonicalSessionRuntime,
   ClaudeCliStreamHost,
   CodexAppServerHost,
   SessionManager,
   isProtectedProjectPath,
   killProcessTree,
+  probeBwrapAvailability,
   type MspNotification,
   type SpawnStdioFn,
 } from "../src/index.js";
@@ -654,6 +656,108 @@ describe("CALM-V Phase 1 daemon & driver security hardening", () => {
         }
       }
       await host.close();
+    }
+  });
+
+  it("CanonicalSessionRuntime preserves disableNetwork, worktreeTmpDir, preserveSymlinks, maskDataDir, and gitCommonDir and activates Linux bwrap on ACP terminals", async () => {
+    const rt = new CanonicalSessionRuntime({ providerId: "api", onRunTurn: async () => {} });
+    const started = (await rt.request("session/start", {
+      workspaceRoot: "/tmp/wt",
+      sessionPolicy: {
+        mode: "workspace-write",
+        disableWeb: true,
+        disableNetwork: true,
+        worktreeTmpDir: "/tmp/wt/.ancilla-tmp",
+        preserveSymlinks: true,
+        maskDataDir: "/tmp/ancilla-data",
+        gitCommonDir: "/tmp/repo/.git",
+        allowedReadOnlyLinkRoots: ["/tmp/repo/node_modules"],
+      },
+    })) as { session: { sessionId: string } };
+    const sess = rt.getSession(started.session.sessionId);
+    assert.ok(sess?.sessionPolicy);
+    assert.equal(sess!.sessionPolicy!.disableNetwork, true);
+    assert.equal(sess!.sessionPolicy!.worktreeTmpDir, "/tmp/wt/.ancilla-tmp");
+    assert.equal(sess!.sessionPolicy!.preserveSymlinks, true);
+    assert.equal(sess!.sessionPolicy!.maskDataDir, "/tmp/ancilla-data");
+    assert.equal(sess!.sessionPolicy!.gitCommonDir, "/tmp/repo/.git");
+
+    if (process.platform === "linux" && probeBwrapAvailability()) {
+      const ws = makeTempDir("ancilla-acp-bwrap-ws-");
+      const wtTmp = join(ws, ".ancilla-tmp");
+      mkdirSync(wtTmp, { recursive: true });
+      const dataDir = makeTempDir("ancilla-acp-bwrap-data-");
+      writeFileSync(join(dataDir, "auth.token"), "TOP_SECRET_TOKEN\n", "utf8");
+      const outside = makeTempDir("ancilla-acp-bwrap-out-");
+      const outsideProbe = join(outside, "escaped.txt");
+
+      let termOutput = "";
+      const host = new AcpAgentHost(
+        { command: "fake-acp", args: [], cwd: ws },
+        {
+          providerId: "acp-custom",
+          spawnFn: createInspectableAcpSpawn({
+            onPrompt: async ({ sessionId, requestClient }) => {
+              const created = await requestClient("terminal/create", {
+                sessionId,
+                command: process.execPath,
+                args: [
+                  "-e",
+                  `const fs = require("node:fs");
+                   let outBlocked = false;
+                   try { fs.writeFileSync(${JSON.stringify(outsideProbe)}, "pwned"); } catch { outBlocked = true; }
+                   const tokenVisible = fs.existsSync(${JSON.stringify(join(dataDir, "auth.token"))});
+                   console.log(JSON.stringify({ outBlocked, tokenVisible, preserve: process.env.NODE_PRESERVE_SYMLINKS, tmpdir: process.env.TMPDIR, offline: process.env.npm_config_offline }));`,
+                ],
+              });
+              assert.equal(created.ok, true, created.error);
+              const tid = String(created.result?.["terminalId"]);
+              await requestClient("terminal/wait_for_exit", { sessionId, terminalId: tid });
+              const outRes = await requestClient("terminal/output", { sessionId, terminalId: tid });
+              termOutput = String(outRes.result?.["output"] ?? "");
+              await requestClient("terminal/release", { sessionId, terminalId: tid });
+              return "bwrap probed";
+            },
+          }),
+        },
+      );
+      await host.start("0.45.0");
+      try {
+        const manager = new SessionManager(host.connection);
+        const notifications: MspNotification[] = [];
+        manager.onNotification((n) => notifications.push(n));
+        const s = await manager.startSession({
+          workspaceRoot: ws,
+          approvalMode: "allowAll",
+          sessionPolicy: {
+            mode: "workspace-write",
+            disableNetwork: true,
+            worktreeTmpDir: wtTmp,
+            preserveSymlinks: true,
+            maskDataDir: dataDir,
+          },
+        });
+        await manager.sendTurn(s.sessionId, "RUN_BWRAP");
+        await waitForNotification(
+          notifications,
+          (n) => n.method === "turn/completed" && (n.params as Record<string, unknown>)?.["sessionId"] === s.sessionId,
+        );
+        const parsed = JSON.parse(termOutput.trim()) as {
+          outBlocked: boolean;
+          tokenVisible: boolean;
+          preserve: string;
+          tmpdir: string;
+          offline: string;
+        };
+        assert.equal(parsed.outBlocked, true, "Linux bwrap must block writes outside writableRoot");
+        assert.equal(parsed.tokenVisible, false, "Linux bwrap must mask maskDataDir so auth.token is invisible");
+        assert.equal(parsed.preserve, "1", "preserveSymlinks must inject NODE_PRESERVE_SYMLINKS=1");
+        assert.equal(parsed.tmpdir, wtTmp, "worktreeTmpDir must inject TMPDIR");
+        assert.equal(parsed.offline, "true", "disableNetwork must inject npm_config_offline=true");
+        assert.equal(existsSync(outsideProbe), false);
+      } finally {
+        await host.close();
+      }
     }
   });
 });

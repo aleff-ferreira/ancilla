@@ -1425,7 +1425,7 @@ export async function runOrchestratorEngine(
   let activeSynthesisAbort: AbortController | null = null;
   let synthesisInvalidatedByChange = false;
   let txnRun: TxnRunHandle | null = null;
-  const promotedWaveCandidates: CandidatePatchBundle[] = [];
+  let runHostEscapeDetected = false;
 
   const isTierCUntrustedAcp = (providerId: CompiledExecutorSpec["providerId"]): boolean =>
     providerId === "acp-custom" || providerId.startsWith("acp:");
@@ -1485,7 +1485,19 @@ export async function runOrchestratorEngine(
     view.hypotheses = (prior.hypotheses ?? []).map((h) => ({ ...h }));
     view.usage = prior.usage ? { ...prior.usage } : { ...ZERO_USAGE };
     view.harborSummary = prior.harborSummary ?? null;
-    if (prior.usage) {
+    if (prior.budgetLedger) {
+      budgetLedger.inputTokens = Math.max(0, prior.budgetLedger.inputTokens ?? 0);
+      budgetLedger.outputTokens = Math.max(0, prior.budgetLedger.outputTokens ?? 0);
+      budgetLedger.cachedInputTokens = Math.max(0, prior.budgetLedger.cachedInputTokens ?? 0);
+      budgetLedger.totalTokens = Math.max(0, prior.budgetLedger.totalTokens ?? 0);
+      budgetLedger.estimatedCostUsd = Math.max(0, prior.budgetLedger.estimatedCostUsd ?? 0);
+      recordBudgetUsage(budgetLedger, {
+        usage: null,
+        locality: blueprint.orchestrator.locality,
+        isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+        family: blueprint.orchestrator.profile.family,
+      });
+    } else if (prior.usage) {
       recordBudgetUsage(budgetLedger, {
         usage: prior.usage,
         locality: blueprint.orchestrator.locality,
@@ -1493,11 +1505,34 @@ export async function runOrchestratorEngine(
         family: blueprint.orchestrator.profile.family,
       });
     }
+    const depsByArtifactId = new Map<string, string[]>();
+    for (const w of view.waves) {
+      for (const d of w.dispatches) {
+        const m = /^d(\d+)$/.exec(d.dispatchId);
+        if (m) nextDispatchNumber = Math.max(nextDispatchNumber, Number(m[1]) + 1);
+        if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
+        if (d.artifactId && d.dependsOnArtifacts.length > 0) {
+          depsByArtifactId.set(d.artifactId, [...d.dependsOnArtifacts]);
+        }
+        if (d.status === "running" || d.status === "queued") {
+          d.status = "cancelled";
+          d.activity = "Interrupted before resume";
+        }
+      }
+    }
     for (const art of view.blackboard) {
       const m = /^A(\d+)$/.exec(art.artifactId);
       if (m) nextArtifactNumber = Math.max(nextArtifactNumber, Number(m[1]) + 1);
-      if (art.verifiedArtifactId !== null && !art.salvagedPartial) {
+      if (
+        art.verifiedArtifactId !== null &&
+        !art.salvagedPartial &&
+        !art.hostEscapeDetected &&
+        art.harbor?.status !== "tampered"
+      ) {
         hasVerificationWave = true;
+      }
+      if (art.hostEscapeDetected) {
+        runHostEscapeDetected = true;
       }
       if (isArtifactActive(art)) {
         const resSnap = tm.snapshotPremises(["req:mission", "perm:workspace"]);
@@ -1505,20 +1540,13 @@ export async function runOrchestratorEngine(
           premiseIds: ["req:mission", "perm:workspace"],
           premiseSnapshot: resSnap.versions,
           premiseDigests: resSnap.digests,
-          dependsOnArtifacts: [],
+          dependsOnArtifacts: depsByArtifactId.get(art.artifactId) ?? [],
           correlationGroups: [`family:${art.providerId}`],
           actionFingerprint: art.actionFingerprint ?? `resumed:${art.artifactId}`,
           justificationKind: "primary",
           costCategory: art.costCategory ?? "primary",
           timestamp: art.createdAt,
         });
-      }
-    }
-    for (const w of view.waves) {
-      for (const d of w.dispatches) {
-        const m = /^d(\d+)$/.exec(d.dispatchId);
-        if (m) nextDispatchNumber = Math.max(nextDispatchNumber, Number(m[1]) + 1);
-        if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
       }
     }
     view.wave = view.waves.length;
@@ -2538,6 +2566,11 @@ export async function runOrchestratorEngine(
       await checkpoint();
 
       const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; filesRead?: string[]; mediaMarkdown?: string[] }>();
+      const pendingWavePromotions: Array<{
+        rec: OrchestratorDispatchRecord;
+        artifact: OrchestratorArtifact;
+        candidate: CandidatePatchBundle;
+      }> = [];
 
       const executeSingleDispatch = async (rec: OrchestratorDispatchRecord, isSerialRetry = false): Promise<void> => {
         const ex = executorByKey.get(rec.agentKey)!;
@@ -2788,6 +2821,7 @@ export async function runOrchestratorEngine(
                   ? {
                       worktreePath: wtLease.worktreePath,
                       worktreeTmpDir: wtLease.tmpDir,
+                      ...(txnRun?.gitCommonDir ? { gitCommonDir: txnRun.gitCommonDir } : {}),
                       allowedReadOnlyLinkRoots: wtLease.allowedReadOnlyLinkRoots,
                       preserveSymlinks: wtLease.preserveSymlinks,
                     }
@@ -2827,18 +2861,26 @@ export async function runOrchestratorEngine(
             let hostEscapeDetected = Boolean(result.hostEscapeDetected);
             const mergedFilesModified = new Set<string>(result.filesModified ?? []);
 
-            // Authoritative ground-truth diff extraction + Host Integrity Sentinel + E_strict Harbor + Warm Micro-Loop
-            if (wtLease && txnRun && deps.txnManager && result.status === "completed") {
-              if (beforeHostSnap) {
-                const hostCheck = await deps.txnManager.verifyHostIntegrity(txnRun.repoRoot, beforeHostSnap);
-                if (!hostCheck.intact) {
-                  hostEscapeDetected = true;
-                  deps.log?.(
-                    `orchestrator: HOST ESCAPE detected after ${rec.callsign} (${rec.dispatchId}): ${hostCheck.violations.join("; ")}`,
-                  );
-                }
+            // Host Integrity Sentinel ALWAYS runs after isolated execution — even if the dispatch failed, timed out, or cancelled!
+            if (wtLease && txnRun && deps.txnManager && beforeHostSnap) {
+              const hostCheck = await deps.txnManager.verifyHostIntegrity(txnRun.repoRoot, beforeHostSnap);
+              if (!hostCheck.intact) {
+                hostEscapeDetected = true;
+                runHostEscapeDetected = true;
+                deps.log?.(
+                  `orchestrator: HOST ESCAPE detected after ${rec.callsign} (${rec.dispatchId}): ${hostCheck.violations.join("; ")}`,
+                );
+                deps.onEvent?.("host_escape_detected", {
+                  dispatchId: rec.dispatchId,
+                  agentKey: ex.agentKey,
+                  status: result.status,
+                  violations: hostCheck.violations,
+                });
               }
+            }
 
+            // Authoritative ground-truth diff extraction + E_strict Harbor + Warm Micro-Loop
+            if (wtLease && txnRun && deps.txnManager && result.status === "completed") {
               candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease);
               for (const f of candidateBundle.filesModified) {
                 mergedFilesModified.add(f);
@@ -2858,6 +2900,7 @@ export async function runOrchestratorEngine(
                 view.harborSummary = harborOutcome;
                 if (harborOutcome.hostEscapeDetected) {
                   hostEscapeDetected = true;
+                  runHostEscapeDetected = true;
                 }
                 deps.onEvent?.("harbor_checked", {
                   dispatchId: rec.dispatchId,
@@ -2926,6 +2969,7 @@ export async function runOrchestratorEngine(
                       const hc = await deps.txnManager.verifyHostIntegrity(txnRun.repoRoot, beforeHostSnap);
                       if (!hc.intact) {
                         hostEscapeDetected = true;
+                        runHostEscapeDetected = true;
                         break;
                       }
                     }
@@ -2944,6 +2988,7 @@ export async function runOrchestratorEngine(
                     view.harborSummary = harborOutcome;
                     if (harborOutcome.hostEscapeDetected) {
                       hostEscapeDetected = true;
+                      runHostEscapeDetected = true;
                       break;
                     }
                     if (harborOutcome.status === "passed" || harborOutcome.status === "tampered") {
@@ -3055,8 +3100,10 @@ export async function runOrchestratorEngine(
                 return;
               }
 
-              // Promote verified candidate patch into canonical workspace M (never promoting tampered/escaped/failed patches!)
+              // Evaluate promotion eligibility now, but defer applying patches to M until ALL dispatches in this wave finish
+              // so parallel sibling worktrees and Harbor checks never observe mid-wave mutations to M (zero false host escapes).
               let promotionNote: string | null = null;
+              let eligibleForWavePromotion = false;
               if (candidateBundle && txnRun && deps.txnManager && candidateBundle.filesModified.length > 0) {
                 const harborAllowsPromotion =
                   !hostEscapeDetected &&
@@ -3064,29 +3111,7 @@ export async function runOrchestratorEngine(
                     harborOutcome.status === "passed" ||
                     (harborOutcome.status === "skipped" && config.harborPolicy !== "strict"));
                 if (harborAllowsPromotion) {
-                  await promoteMutex.run(signal, async () => {
-                    if (!txnRun || !deps.txnManager || !candidateBundle) return;
-                    const compat = await deps.txnManager.checkMergeCompatibility(txnRun, [
-                      ...promotedWaveCandidates,
-                      candidateBundle,
-                    ]);
-                    if (!compat.compatible) {
-                      promotionNote = `Skipped main-workspace promotion due to merge conflict: ${compat.conflicts.join("; ")}`;
-                      deps.log?.(`orchestrator: ${promotionNote}`);
-                      return;
-                    }
-                    const promo = await deps.txnManager.promoteCandidate(txnRun, candidateBundle);
-                    if (promo.promoted) {
-                      promotedWaveCandidates.push(candidateBundle);
-                      deps.onEvent?.("candidate_promoted", {
-                        dispatchId: rec.dispatchId,
-                        filesPromoted: promo.filesPromoted,
-                      });
-                    } else {
-                      promotionNote = promo.reason ?? `Promotion blocked (${promo.conflicts.join(", ")})`;
-                      deps.log?.(`orchestrator: ${promotionNote}`);
-                    }
-                  });
+                  eligibleForWavePromotion = true;
                 } else {
                   promotionNote = hostEscapeDetected
                     ? "Candidate blocked from promotion: host integrity escape detected."
@@ -3312,6 +3337,9 @@ export async function runOrchestratorEngine(
               }
 
               view.blackboard.push(artifact);
+              if (eligibleForWavePromotion && candidateBundle) {
+                pendingWavePromotions.push({ rec, artifact, candidate: candidateBundle });
+              }
               if (
                 artifact.verifiedArtifactId !== null &&
                 !artifact.salvagedPartial &&
@@ -3560,6 +3588,94 @@ export async function runOrchestratorEngine(
             await executeSingleDispatch(rec, true);
           }
         }
+      }
+
+      // Wave-end atomic batch promotion: now that every parallel worktree and Harbor run in this wave has finished,
+      // check pairwise merge compatibility, promote compatible candidates to M, and refresh txnRun's base snapshot
+      // so subsequent waves see promoted edits while preserving the immutable Wave-0 baseline Vault!
+      if (pendingWavePromotions.length > 0 && txnRun && deps.txnManager && !signal.aborted) {
+        await promoteMutex.run(signal, async () => {
+          if (!txnRun || !deps.txnManager) return;
+          const stripBaselineTests = config.harborPolicy !== "off";
+          const acceptedEntries: typeof pendingWavePromotions = [];
+          const acceptedCandidates: CandidatePatchBundle[] = [];
+
+          for (const entry of pendingWavePromotions) {
+            const compat = await deps.txnManager.checkMergeCompatibility(txnRun, [
+              ...acceptedCandidates,
+              entry.candidate,
+            ]);
+            if (!compat.compatible) {
+              const note = `Skipped main-workspace promotion due to merge conflict: ${compat.conflicts.join("; ")}`;
+              entry.artifact.content = `${entry.artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- ${note}`;
+              deps.log?.(`orchestrator: ${note}`);
+              continue;
+            }
+            acceptedEntries.push(entry);
+            acceptedCandidates.push(entry.candidate);
+          }
+
+          let anyPromoted = false;
+          if (acceptedEntries.length === 1) {
+            const only = acceptedEntries[0]!;
+            const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests });
+            if (promo.promoted) {
+              anyPromoted = promo.filesPromoted.length > 0;
+              deps.onEvent?.("candidate_promoted", {
+                dispatchId: only.rec.dispatchId,
+                filesPromoted: promo.filesPromoted,
+              });
+            } else {
+              const note = promo.reason ?? `Promotion blocked (${promo.conflicts.join(", ")})`;
+              only.artifact.content = `${only.artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- ${note}`;
+              deps.log?.(`orchestrator: ${note}`);
+            }
+          } else if (acceptedEntries.length > 1) {
+            if (deps.txnManager.promoteBatch) {
+              const batchPromo = await deps.txnManager.promoteBatch(txnRun, acceptedCandidates, { stripBaselineTests });
+              if (batchPromo.promoted) {
+                anyPromoted = batchPromo.filesPromoted.length > 0;
+                for (const entry of acceptedEntries) {
+                  deps.onEvent?.("candidate_promoted", {
+                    dispatchId: entry.rec.dispatchId,
+                    filesPromoted: entry.candidate.filesModified,
+                  });
+                }
+              } else {
+                const note = batchPromo.reason ?? `Batch promotion blocked (${batchPromo.conflicts.join(", ")})`;
+                for (const entry of acceptedEntries) {
+                  entry.artifact.content = `${entry.artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- ${note}`;
+                }
+                deps.log?.(`orchestrator: ${note}`);
+              }
+            } else {
+              for (const entry of acceptedEntries) {
+                const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests });
+                if (promo.promoted) {
+                  if (promo.filesPromoted.length > 0) anyPromoted = true;
+                  deps.onEvent?.("candidate_promoted", {
+                    dispatchId: entry.rec.dispatchId,
+                    filesPromoted: promo.filesPromoted,
+                  });
+                } else {
+                  const note = promo.reason ?? `Promotion blocked (${promo.conflicts.join(", ")})`;
+                  entry.artifact.content = `${entry.artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- ${note}`;
+                  deps.log?.(`orchestrator: ${note}`);
+                }
+              }
+            }
+          }
+
+          if (anyPromoted && deps.txnManager.refreshBaseSnapshot) {
+            try {
+              txnRun = await deps.txnManager.refreshBaseSnapshot(txnRun, signal);
+            } catch (err) {
+              deps.log?.(
+                `orchestrator: failed to refresh transactional base snapshot after wave ${waveNum} promotion: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        });
       }
 
       // Salvage partial tool/text findings for any dispatch that still failed after retry so work isn't lost.
@@ -3857,7 +3973,8 @@ export async function runOrchestratorEngine(
 
     finalizeEpisodeLearning();
     const activeArts = view.blackboard.filter((a) => isArtifactActive(a));
-    const hadTamperOrEscape = activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
+    const hadTamperOrEscape =
+      runHostEscapeDetected || activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
     if (hadTamperOrEscape && !partialReason) {
       partialReason = "One or more candidate patches were blocked by E_strict Harbor tamper or host-integrity checks.";
     }

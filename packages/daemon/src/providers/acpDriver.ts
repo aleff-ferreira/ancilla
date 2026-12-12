@@ -80,6 +80,11 @@ function scrubbedTerminalEnv(
     clean["TMPDIR"] = policy.worktreeTmpDir;
     clean["TEMP"] = policy.worktreeTmpDir;
     clean["TMP"] = policy.worktreeTmpDir;
+    const prevCount = Number(clean["GIT_CONFIG_COUNT"] ?? 0);
+    const idx = Number.isInteger(prevCount) && prevCount >= 0 ? prevCount : 0;
+    clean["GIT_CONFIG_COUNT"] = String(idx + 1);
+    clean[`GIT_CONFIG_KEY_${idx}`] = "core.fsmonitor";
+    clean[`GIT_CONFIG_VALUE_${idx}`] = "false";
   }
   if (policy?.disableNetwork || policy?.worktreeTmpDir) {
     clean["npm_config_offline"] = "true";
@@ -923,8 +928,10 @@ export class AcpAgentHost implements AgentHost {
           ? buildBwrapArgs(
               {
                 writableRoot: realRoot,
+                gitCommonDir: policy?.gitCommonDir ?? null,
                 roLinkRoots: policy?.allowedReadOnlyLinkRoots,
                 extraWritableDirs: policy?.worktreeTmpDir ? [policy.worktreeTmpDir] : undefined,
+                maskDataDir: policy?.maskDataDir ?? null,
                 unshareNet: policy?.disableNetwork !== false,
                 chdir: cwd,
               },

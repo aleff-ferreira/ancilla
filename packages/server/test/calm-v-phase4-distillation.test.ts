@@ -325,5 +325,32 @@ describe("CALM-V Phase 4 assistant.db v12, E_strict-gated skill distillation, er
       "resumed orchestrator run completes with synthesis",
       10_000,
     );
+
+    // 4. Distill a verified procedural skill linked to runId and confirm DELETE /api/sessions/:id cryptographically erases & tombstones it!
+    const assistant = app.server["assistantFor"](true);
+    assert.ok(assistant, "assistant service should initialize for cryptographic erasure test");
+    assistant!.store.saveProfile({ enabled: true, name: "Ancilla" });
+    assistant!.enqueueVerifiedOrchestratorSkill({
+      runId,
+      sessionId,
+      repoRoot: null,
+      prompt: "Cascading erasure verification workflow",
+      strategy: "adaptive",
+      topologyId: "adaptive",
+      harborDigest: "sha256-cascade-test",
+      isolationTier: "tier-a",
+      verifiedChecks: ["npm", "test"],
+      steps: [{ title: "Run Harbor", stepKind: "workspace-write", prompt: "Fix code" }],
+      createdAt: new Date().toISOString(),
+    });
+    await assistant!.sleepWorker.runPass({ force: true });
+    const beforeDel = assistant!.store.all("SELECT id FROM procedural_skills WHERE source_run_id = ?", [runId]);
+    assert.equal(beforeDel.length, 1, "expected distilled skill row before session deletion");
+
+    const delRes = await send(app.base, `/api/sessions/${sessionId}`, undefined, "DELETE");
+    assert.equal(delRes.status, 200, JSON.stringify(delRes.json));
+    const afterDel = assistant!.store.all("SELECT id FROM procedural_skills WHERE source_run_id = ?", [runId]);
+    assert.equal(afterDel.length, 0, "DELETE /api/sessions/:id must cryptographically erase procedural_skills linked to session orchestrator runs");
+    assert.equal(assistant!.store.isSourceTombstoned(`orchestrator:${runId}`), true, "deleted session runId must be tombstoned in assistant.db");
   });
 });

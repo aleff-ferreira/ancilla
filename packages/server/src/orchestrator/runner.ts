@@ -97,10 +97,25 @@ function normalizeToolName(raw: string | null | undefined): string {
     .toLowerCase();
 }
 
+const WEB_TOOL_NAMES = new Set([
+  "web_search",
+  "websearch",
+  "search_web",
+  "internet_search",
+  "web_fetch",
+  "webfetch",
+  "fetch_url",
+  "read_url",
+  "open_url",
+  "get_url",
+  "web_get",
+]);
+
 export function decideExecutorApproval(params: {
   notification: Record<string, unknown>;
   mode: ExecutorMode;
   workspaceAccess: OrchestratorWorkspaceAccess;
+  disableWeb?: boolean;
 }): { allow: boolean; feedback: string } {
   const { notification, mode, workspaceAccess } = params;
   if (mode === "pure-inference") {
@@ -114,17 +129,39 @@ export function decideExecutorApproval(params: {
   const subject = recordOf(notification["subject"]);
   const normTool = normalizeToolName(info.toolName);
   const access = typeof subject?.["access"] === "string" ? subject["access"].toLowerCase() : null;
+  const effectiveDisableWeb = params.disableWeb ?? mode === "workspace-write";
+  const isWebAction =
+    WEB_TOOL_NAMES.has(normTool) || workerApprovalAllowed(info.kind, info.toolName, subject);
 
-  const isReadOnlyAction =
-    READ_ONLY_TOOL_NAMES.has(normTool) ||
-    workerApprovalAllowed(info.kind, info.toolName, subject) ||
-    (info.kind === "file" && access === "read");
-
-  if (!isReadOnlyAction && notification["forcePrompt"] === true) {
+  if (effectiveDisableWeb && isWebAction) {
     return {
       allow: false,
       feedback:
-        "Blocked by CaMeL taint guard (forcePrompt): a tainted or flagged session cannot auto-approve mutating file or shell actions.",
+        "Blocked by Multi-CaMeL reader/writer split: web search/fetch tools are disabled inside workspace-write and blinded verification sessions.",
+    };
+  }
+
+  const rawCommand =
+    (typeof subject?.["command"] === "string" ? subject["command"] : null) ??
+    (typeof notification["rawArgs"] === "string" ? notification["rawArgs"] : "");
+  const isShellAction = info.kind === "command" || info.kind === "shell" || normTool === "shell" || normTool === "bash";
+  if (workspaceAccess !== "full" && rawCommand && isBlockedOrchestratorShell(rawCommand)) {
+    return {
+      allow: false,
+      feedback: "Blocked potentially destructive, secret-exfiltrating, or network-installer shell command under workspace-write policy.",
+    };
+  }
+
+  const isReadOnlyFileOrSearch =
+    (READ_ONLY_TOOL_NAMES.has(normTool) && !isWebAction) ||
+    (info.kind === "file" && access === "read");
+  const isReadOnlyAction = isReadOnlyFileOrSearch || (!effectiveDisableWeb && isWebAction);
+
+  if (notification["forcePrompt"] === true && (!isReadOnlyFileOrSearch || isShellAction || isWebAction)) {
+    return {
+      allow: false,
+      feedback:
+        "Blocked by CaMeL taint guard (forcePrompt): a tainted or flagged session cannot auto-approve mutating file, shell, or web actions.",
     };
   }
 
@@ -141,16 +178,6 @@ export function decideExecutorApproval(params: {
   // workspace-write or full mode
   if (isReadOnlyAction) {
     return { allow: true, feedback: "" };
-  }
-
-  const rawCommand =
-    (typeof subject?.["command"] === "string" ? subject["command"] : null) ??
-    (typeof notification["rawArgs"] === "string" ? notification["rawArgs"] : "");
-  if (workspaceAccess !== "full" && rawCommand && isBlockedOrchestratorShell(rawCommand)) {
-    return {
-      allow: false,
-      feedback: "Blocked potentially destructive, secret-exfiltrating, or network-installer shell command under workspace-write policy.",
-    };
   }
 
   if (workspaceAccess === "full") {
@@ -876,6 +903,7 @@ export class MultiProviderOrchestratorRunner {
     getWorkspaceAccess?: () => OrchestratorWorkspaceAccess;
     worktreePath?: string | null;
     worktreeTmpDir?: string | null;
+    gitCommonDir?: string | null;
     allowedReadOnlyLinkRoots?: readonly string[];
     preserveSymlinks?: boolean;
     warmLeaseKey?: string | null;
@@ -927,6 +955,7 @@ export class MultiProviderOrchestratorRunner {
           : {}),
         ...(params.preserveSymlinks ? { preserveSymlinks: true } : {}),
         ...(params.worktreeTmpDir ? { worktreeTmpDir: params.worktreeTmpDir } : {}),
+        ...(params.gitCommonDir ? { gitCommonDir: params.gitCommonDir } : {}),
         ...(params.worktreePath ? { disableNetwork: true } : {}),
       };
       const opened = await raceStartup(
@@ -1028,6 +1057,7 @@ export class MultiProviderOrchestratorRunner {
                   notification: notif,
                   mode: params.mode,
                   workspaceAccess: liveAccess,
+                  disableWeb: params.disableWeb ?? params.mode === "workspace-write",
                 });
             const plan = planApproval(notif, decision.allow, decision.feedback);
             if (plan) {
@@ -1581,6 +1611,7 @@ export class MultiProviderOrchestratorRunner {
       ...(req.getWorkspaceAccess ? { getWorkspaceAccess: req.getWorkspaceAccess } : {}),
       ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
       ...(req.worktreeTmpDir ? { worktreeTmpDir: req.worktreeTmpDir } : {}),
+      ...(req.gitCommonDir ? { gitCommonDir: req.gitCommonDir } : {}),
       ...(req.allowedReadOnlyLinkRoots ? { allowedReadOnlyLinkRoots: req.allowedReadOnlyLinkRoots } : {}),
       ...(req.preserveSymlinks ? { preserveSymlinks: true } : {}),
       ...(req.warmLeaseKey ? { warmLeaseKey: req.warmLeaseKey } : {}),

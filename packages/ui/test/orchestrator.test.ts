@@ -1577,5 +1577,102 @@ describe("orchestrator React component rendering (SSR)", () => {
       "Custom active premises must appear before system req:mission / perm:workspace quick-pills",
     );
     assert.match(composerHtml, /Apply change/);
+
+    // 6. CALM-V OrchestratorRunRow renders txnMode, E_strict Harbor summary, budgetLedger, and Resume control + controller.resumeOrchestratorRun
+    const interruptedCalmRun: OrchestratorRunView = {
+      ...runWithDecisions,
+      runId: "orch-calmv-interrupted",
+      status: "interrupted",
+      phase: "done",
+      txnMode: "git-worktree",
+      harborSummary: {
+        id: "hrb-ui-1",
+        stage: "E_strict",
+        status: "passed",
+        isolationTier: "tier-a",
+        exitCode: 0,
+        executedTests: 14,
+        passedTests: 14,
+        baselineTests: 14,
+        tamperedPaths: [],
+        hostEscapeDetected: false,
+        durationMs: 320,
+        command: ["npm", "test"],
+        digest: "sha256-ui-1",
+      },
+      budgetLedger: {
+        maxTotalTokens: 100_000,
+        maxCostUsd: 1.5,
+        totalTokens: 12_500,
+        inputTokens: 10_000,
+        outputTokens: 2_500,
+        cachedInputTokens: 0,
+        estimatedCostUsd: 0.125,
+        exceeded: false,
+        exceededReason: null,
+      },
+    };
+    const calmRowHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: interruptedCalmRun, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(calmRowHtml, /Worktree/, "OrchestratorRunRow must render Worktree txnMode badge");
+    assert.match(calmRowHtml, /E_strict.*14\/14/, "OrchestratorRunRow must render E_strict Harbor pass badge with counts");
+    assert.match(calmRowHtml, /\$0\.125\/\$1\.50/, "OrchestratorRunRow must render USD budget ledger badge");
+    assert.match(calmRowHtml, /Resume/, "OrchestratorRunRow must render Resume button for interrupted runs");
+
+    const resumedIds: string[] = [];
+    const resumeClient = new Proxy(
+      {
+        subscribe: () => () => {},
+        async resumeOrchestratorRun(runId: string) {
+          resumedIds.push(runId);
+          return { ...interruptedCalmRun, runId, status: "running", phase: "initializing" } as OrchestratorRunView;
+        },
+      },
+      {
+        get(target, prop, recv) {
+          if (prop in target) return Reflect.get(target, prop, recv);
+          return async () => ({});
+        },
+      },
+    ) as unknown as AncillaClient;
+    const resumeCtrl = new AncillaController(resumeClient, platform);
+    resumeCtrl.store.set((s) => ({
+      ...s,
+      sessionsLoaded: true,
+      route: { kind: "thread", sessionId: "s-orch" },
+      sessions: { "s-orch": SESSION },
+      threads: {
+        "s-orch": {
+          load: "ready",
+          error: null,
+          readOnly: false,
+          readOnlyReason: null,
+          truncated: false,
+          fold: emptyFold(),
+          attachments: [],
+          shellRuns: [],
+          researchRuns: [],
+          orchestratorRuns: [interruptedCalmRun],
+          stalled: false,
+        },
+      },
+    }));
+    const okResume = await resumeCtrl.resumeOrchestratorRun("orch-calmv-interrupted");
+    assert.equal(okResume, true);
+    assert.deepEqual(resumedIds, ["orch-calmv-interrupted"]);
+    assert.equal(resumeCtrl.store.get().threads["s-orch"]?.orchestratorRuns?.[0]?.status, "running");
+
+    // SSE reconciliation must also allow an interrupted run to resume cleanly to live running (e.g. second browser tab).
+    const sseResumed = reconcileOrchestratorRuns(
+      [interruptedCalmRun],
+      [{ ...interruptedCalmRun, status: "running", phase: "planning", endedAt: null }],
+    );
+    assert.equal(sseResumed[0]?.status, "running");
   });
 });

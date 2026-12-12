@@ -427,7 +427,19 @@ function dispatchProgressScore(run: OrchestratorRunView): number {
  * (e.g., an HTTP POST response returning `queued / initializing` after SSE already delivered `running / planning`).
  */
 function isStaleRunSnapshot(current: OrchestratorRunView, candidate: OrchestratorRunView): boolean {
-  if (orchestratorEnded(current) && orchestratorLive(candidate)) return true;
+  if (orchestratorEnded(current) && orchestratorLive(candidate)) {
+    // Allow an explicitly resumed interrupted run to transition back to live running across HTTP & SSE updates.
+    if (
+      current.status === "interrupted" &&
+      candidate.status === "running" &&
+      candidate.endedAt === null &&
+      candidate.waves.length >= current.waves.length &&
+      candidate.blackboard.length >= current.blackboard.length
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (orchestratorLive(current) && orchestratorEnded(candidate)) return false;
   if (orchestratorEnded(current) && orchestratorEnded(candidate)) {
     // Prefer whichever terminal snapshot already carries synthesisPath or synthesis.
