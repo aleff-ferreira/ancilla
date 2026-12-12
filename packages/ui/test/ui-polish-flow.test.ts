@@ -320,6 +320,14 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(railWorkBlock, /var\(--brand\)/);
     assert.match(railWorkBlock, /var\(--cyber\)/);
     assert.doesNotMatch(railWorkBlock, /var\(--accent\)/);
+
+    // Theme-aware photonic crest & spark tokens prevent light-mode white holes and mid-bar resets
+    assert.match(css, /--orbit-crest:/);
+    assert.match(css, /--photon-core:/);
+    assert.match(css, /@keyframes ancilla-backbone-flow\s*\{[\s\S]*translateX\(395%\)/);
+    assert.match(css, /\.crew-rail\[data-wrap="true"\]\s*\{[\s\S]*display:\s*grid/);
+    assert.match(css, /\.crew-wave-beacon::before/);
+    assert.match(css, /\.composer-shell\s*\{[\s\S]*overflow:\s*hidden/);
   });
 
   it("renders multidimensional Photonic Singularity Orb with ripples, 3 orbital shells, and dual satellites", () => {
@@ -335,10 +343,14 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       "pixel-loader-orbit-c",
       "pixel-loader-satellite",
       "pixel-loader-satellite-b",
+      "pixel-loader-satellite-c",
       "pixel-loader-core",
     ]) {
       assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing orb layer ${cls}`);
     }
+    // Star-prism core must use its dedicated centered radial gradient (never alpha-0 linear ring gradient)
+    assert.match(html, /id="ancilla-pl-st-[^"]+"/);
+    assert.match(html, /fill="url\(#ancilla-pl-st-[^"]+\)"/);
   });
 
   it("renders wave-to-wave flow bridges in PhaseRail and collapses older ended runs in CrewDockCard", () => {
@@ -411,7 +423,28 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       }),
     );
     assert.match(multiHtml, /crew-rail-bridge live/);
+    assert.match(multiHtml, /crew-wave-beacon/);
     assert.equal((multiHtml.match(/crew-rail-bridge/g) ?? []).length, 2);
+
+    // 4+ wave rail switches to balanced grid wrapping with zero dangling inline bridges
+    const sixWaveHtml = renderToStaticMarkup(
+      createElement(PhaseRail, {
+        phases: [
+          mkPhase("Wave 1 · Plan", "done"),
+          mkPhase("Wave 2 · Dispatch", "done"),
+          mkPhase("Wave 3 · Analyze", "live"),
+          mkPhase("Wave 4 · Verify", "planned"),
+          mkPhase("Wave 5 · Refine", "planned"),
+          mkPhase("Wave 6 · Audit", "planned"),
+        ],
+        openPhase: "Wave 3 · Analyze",
+        finale: false,
+        stale: false,
+        onOpen: () => {},
+      }),
+    );
+    assert.match(sixWaveHtml, /data-wrap="true"/);
+    assert.doesNotMatch(sixWaveHtml, /crew-rail-bridge/, "4+ wrapped grid rail must not emit dangling bridges");
 
     // CrewDockCard keeps 1 live run primary and tucks 2 ended earlier runs behind crew-history-toggle
     const oldDone = makeRun("r-old-1", "completed", 1, -60_000);
@@ -485,10 +518,12 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       );
       assert.match(html, /data-orchestrator-bar="true"/);
       assert.match(html, /orch-flow-bus/);
+      assert.match(html, /@min-\[620px\]:flex-row/, "OrchestratorBar must use container queries instead of viewport sm: breakpoints");
       if (count === 0) {
         assert.match(html, /Add Executor models/);
       } else {
         assert.match(html, /orch-elec-stream/);
+        assert.match(html, /orch-flow-bus-vertical/, "OrchestratorBar must provide vertical electric cascade bus for split-pane containers");
       }
       if (count >= 3) {
         assert.match(html, /orch-center-backbone/, `count=${count} should wire center electric backbone to col 2`);
@@ -531,6 +566,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         }),
       }),
     );
+    assert.match(orchComposer, /composer-shell overflow-hidden rounded-\[20px\]/);
     assert.match(orchComposer, /composer-prompt-well/);
     assert.match(orchComposer, /composer-prompt-chevron/);
     assert.match(orchComposer, /Describe the mission for your ensemble/);
@@ -546,6 +582,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         }),
       }),
     );
+    assert.match(normalComposer, /composer-shell overflow-hidden rounded-\[20px\]/);
     assert.match(normalComposer, /composer-prompt-well/);
     assert.match(normalComposer, /aria-label="Research mode"/, "Normal mode preserves full toolbar controls");
   });

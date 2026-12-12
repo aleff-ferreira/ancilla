@@ -1,7 +1,7 @@
 import { Fragment, type ReactNode } from "react";
 import type { PhaseVM } from "../../model/crew.js";
 import { CheckCircleIcon, ClockCounterClockwiseIcon, MinusCircleIcon, WarningCircleIcon } from "../ui/icons.js";
-import { Spinner, cn } from "../ui/primitives.js";
+import { cn } from "../ui/primitives.js";
 import { rolling } from "./CrewLine.js";
 import { Strip } from "./Strip.js";
 
@@ -44,7 +44,7 @@ function PhaseIndicatorSymbol({ phase, stale }: { phase: PhaseVM; stale: boolean
       glyphContent = <ClockCounterClockwiseIcon size={13} />;
     } else {
       glyphClass = "crew-g work";
-      glyphContent = <Spinner size={10} />;
+      glyphContent = <span className="crew-wave-beacon" />;
     }
   } else if (counts.failed > 0) {
     glyphClass = "crew-g fail";
@@ -66,8 +66,15 @@ function PhaseIndicatorSymbol({ phase, stale }: { phase: PhaseVM; stale: boolean
 export function PhaseRail(props: PhaseRailProps) {
   const { phases, openPhase, finale, stale, sheen = false, rowsId, onOpen } = props;
 
+  const wrapGrid = phases.length >= 4;
+
   return (
-    <div role="tablist" aria-label="Phases" className="crew-rail">
+    <div
+      role="tablist"
+      aria-label="Phases"
+      data-wrap={wrapGrid ? "true" : undefined}
+      className="crew-rail"
+    >
       {phases.map((entry, idx) => {
         const isCurrentOpen = openPhase === entry.name;
         const segmentStatus = entry.state === "planned" ? "planned" : entry.state === "live" ? "live" : "done";
@@ -102,7 +109,7 @@ export function PhaseRail(props: PhaseRailProps) {
               </span>
               <Strip decorative size="rail" finale={finale} sheen={sheen} stale={stale} groups={matrixGroups} />
             </button>
-            {nextEntry ? (
+            {nextEntry && !wrapGrid ? (
               <span
                 aria-hidden="true"
                 className={cn(

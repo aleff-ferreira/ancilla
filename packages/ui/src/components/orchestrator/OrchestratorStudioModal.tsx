@@ -64,6 +64,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "topo";
   const edgeGradId = `orch-edge-grad-${uid}`;
   const glowId = `orch-topo-glow-${uid}`;
+  const leadAuraId = `orch-topo-aura-${uid}`;
 
   const execs = blueprint.executors;
   const count = execs.length;
@@ -134,7 +135,15 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
               <feMergeNode in="SourceGraphic" />
             </feMerge>
           </filter>
+          <radialGradient id={leadAuraId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.26" />
+            <stop offset="62%" stopColor="var(--cyber)" stopOpacity="0.08" />
+            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
+          </radialGradient>
         </defs>
+
+        {/* Ambient energy field around Lead Nucleus */}
+        <ellipse cx={leadX} cy={leadY} rx={142} ry={30} fill={`url(#${leadAuraId})`} className="orch-nucleus-halo" />
 
         {/* Cross-family verification shimmering lateral resonance arcs */}
         {execPositions.length >= 2 &&
@@ -199,7 +208,7 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
                 className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
               />
               {/* Outbound photonic packet */}
-              <circle r="2.6" fill="#ffffff" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
+              <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
                 <animateMotion dur="1.85s" begin={delay} repeatCount="indefinite" path={pathD} />
                 <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.85s" begin={delay} repeatCount="indefinite" />
               </circle>

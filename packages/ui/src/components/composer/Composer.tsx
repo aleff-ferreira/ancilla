@@ -670,114 +670,116 @@ export function Composer(props: ComposerProps) {
           onSendRaw={() => void executeImmediateCommand(composerText, true)} />
       ) : null}
 
-      <label htmlFor={elementId} className="sr-only">
-        Message {activeProviderLabel}
-      </label>
+      <div className="composer-shell overflow-hidden rounded-[20px]">
+        <label htmlFor={elementId} className="sr-only">
+          Message {activeProviderLabel}
+        </label>
 
-      {isOrchestratorEnabled ? <OrchestratorBar /> : null}
+        {isOrchestratorEnabled ? <OrchestratorBar /> : null}
 
-      {isCommandPrefix ? <ShellExecutionNotice targetCwd={props.cwd} /> : null}
+        {isCommandPrefix ? <ShellExecutionNotice targetCwd={props.cwd} /> : null}
 
-      <AttachmentTray files={stagedFiles} onRemove={handleFileRemoval} />
+        <AttachmentTray files={stagedFiles} onRemove={handleFileRemoval} />
 
-      <div
-        className={cn(
-          "composer-prompt-well relative flex items-start gap-2.5 px-4 pt-4 pb-3.5",
-          props.variant === "home" && "pt-4.5 pb-4",
-        )}
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget) {
-            e.preventDefault();
-            textAreaRef.current?.focus();
-          }
-        }}
-      >
-        <span
-          aria-hidden="true"
+        <div
           className={cn(
-            "composer-prompt-chevron mt-[3px] inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[13px] font-semibold transition-all duration-200 select-none",
-            isOrchestratorEnabled
-              ? "bg-cyber-soft/75 text-cyber-text"
-              : isCommandPrefix
-                ? "bg-warn-soft/80 text-warn-text"
-                : "bg-brand-soft/65 text-brand-text",
+            "composer-prompt-well relative flex cursor-text items-start gap-2.5 px-3.5 py-3",
+            props.variant === "home" && "py-3.5",
           )}
-        >
-          {isCommandPrefix ? "!" : "›"}
-        </span>
-        <textarea
-          id={elementId}
-          ref={textAreaRef}
-          value={composerText}
-          rows={props.variant === "home" ? 3 : 1}
-          disabled={props.readOnly}
-          placeholder={computedPlaceholder}
-          spellCheck
-          role={activeMenu ? "combobox" : undefined}
-          aria-expanded={activeMenu ? true : undefined}
-          aria-controls={activeMenu ? dropdownMenuId : undefined}
-          aria-autocomplete={activeMenu ? "list" : undefined}
-          aria-activedescendant={activeMenu ? slashOptionId(dropdownMenuId, boundedActiveRow) : undefined}
-          onChange={(e) => {
-            setComposerText(e.currentTarget.value);
-            setCursorOffset(e.currentTarget.selectionStart);
-            if (!e.currentTarget.value.startsWith("/")) {
-              setDismissedWord(null);
+          onMouseDown={(e) => {
+            if (e.target !== textAreaRef.current) {
+              e.preventDefault();
+              textAreaRef.current?.focus();
             }
           }}
-          onSelect={(e) => setCursorOffset(e.currentTarget.selectionStart)}
-          onKeyDown={handleKeyEvents}
-          className={cn(
-            "composer-textarea max-h-[40vh] min-h-[30px] w-full flex-1 resize-none bg-transparent pr-1 text-[15px] leading-relaxed text-fg outline-none",
-            props.variant === "home" && "min-h-[82px]",
-          )}
-        />
-      </div>
-
-      <div className="composer-toolbar flex items-center justify-between gap-2 rounded-b-[20px] border-t border-line/55 bg-sunken/30 px-3.5 py-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-          <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
-          {!isOrchestratorEnabled ? (
-            <>
-              <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-              <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
-              <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
-            </>
-          ) : null}
-          <OrchestratorTrigger sessionId={props.sessionId} disabled={props.readOnly} />
-          {!isOrchestratorEnabled ? (
-            <>
-              <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
-              <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
-            </>
-          ) : null}
-          <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              "composer-prompt-chevron pointer-events-none mt-[3px] inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[13px] font-semibold transition-all duration-200 select-none",
+              isOrchestratorEnabled
+                ? "bg-cyber-soft/80 text-cyber-text"
+                : isCommandPrefix
+                  ? "bg-warn-soft/80 text-warn-text"
+                  : "bg-brand-soft/75 text-brand-text",
+            )}
+          >
+            {isCommandPrefix ? "!" : "›"}
+          </span>
+          <textarea
+            id={elementId}
+            ref={textAreaRef}
+            value={composerText}
+            rows={props.variant === "home" ? 3 : 1}
+            disabled={props.readOnly}
+            placeholder={computedPlaceholder}
+            spellCheck
+            role={activeMenu ? "combobox" : undefined}
+            aria-expanded={activeMenu ? true : undefined}
+            aria-controls={activeMenu ? dropdownMenuId : undefined}
+            aria-autocomplete={activeMenu ? "list" : undefined}
+            aria-activedescendant={activeMenu ? slashOptionId(dropdownMenuId, boundedActiveRow) : undefined}
+            onChange={(e) => {
+              setComposerText(e.currentTarget.value);
+              setCursorOffset(e.currentTarget.selectionStart);
+              if (!e.currentTarget.value.startsWith("/")) {
+                setDismissedWord(null);
+              }
+            }}
+            onSelect={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+            onKeyDown={handleKeyEvents}
+            className={cn(
+              "composer-textarea max-h-[40vh] min-h-[28px] w-full flex-1 resize-none bg-transparent pr-1 text-[15px] leading-relaxed text-fg outline-none",
+              props.variant === "home" && "min-h-[82px]",
+            )}
+          />
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 self-end">
-          <ComposerToolbarMeters
-            sessionId={props.sessionId}
-            isRunning={props.running}
-            hasInput={textNonEmpty}
-            isHalting={isStoppingCurrent}
-            onHalt={() => void controller.stop(props.sessionId as string)} />
+        <div className="composer-toolbar flex items-center justify-between gap-1.5 border-t border-line/50 bg-sunken/30 px-3 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
+            <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
+            {!isOrchestratorEnabled ? (
+              <>
+                <ModelPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+                <AccountPicker sessionId={props.sessionId} cwd={props.cwd} variant={props.variant} disabled={props.running} />
+                <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line-strong/65 @min-[560px]:block" />
+              </>
+            ) : null}
+            <OrchestratorTrigger sessionId={props.sessionId} disabled={props.readOnly} />
+            {!isOrchestratorEnabled ? (
+              <>
+                <ResearchTrigger sessionId={props.sessionId} side={props.variant === "home" ? "bottom" : "top"} disabled={props.readOnly} />
+                <EffortPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+              </>
+            ) : null}
+            <AccessPicker sessionId={props.sessionId} cwd={props.cwd} side={props.variant === "home" ? "bottom" : "top"} />
+          </div>
 
-          {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isOrchestratorTurn && !isCommandPrefix && !composerText.startsWith("/") && (
-            <button type="button" className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
-              disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
-              onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
-          )}
-          <ComposerActionTrigger
-            isExecuting={isStarting}
-            isStopping={isStoppingCurrent}
-            canStopTurn={showHaltButton}
-            isResearchActive={isResearchTurn}
-            isOrchestratorActive={isOrchestratorTurn}
-            isShellCommand={isCommandPrefix}
-            hasPendingInput={props.running}
-            isDisabled={actionButtonDisabled}
-            onStop={() => void controller.stop(props.sessionId as string)}
-            onSubmit={() => void handleSendDispatch(false)} />
+          <div className="flex shrink-0 items-center gap-1 self-end">
+            <ComposerToolbarMeters
+              sessionId={props.sessionId}
+              isRunning={props.running}
+              hasInput={textNonEmpty}
+              isHalting={isStoppingCurrent}
+              onHalt={() => void controller.stop(props.sessionId as string)} />
+
+            {props.cwd && (textNonEmpty || stagedFiles.length > 0) && !isResearchTurn && !isOrchestratorTurn && !isCommandPrefix && !composerText.startsWith("/") && (
+              <button type="button" className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+                disabled={props.readOnly || isStarting} title="Start a separate general conversation with this message"
+                onClick={() => void handleSendDispatch(false, true)}>Send in General</button>
+            )}
+            <ComposerActionTrigger
+              isExecuting={isStarting}
+              isStopping={isStoppingCurrent}
+              canStopTurn={showHaltButton}
+              isResearchActive={isResearchTurn}
+              isOrchestratorActive={isOrchestratorTurn}
+              isShellCommand={isCommandPrefix}
+              hasPendingInput={props.running}
+              isDisabled={actionButtonDisabled}
+              onStop={() => void controller.stop(props.sessionId as string)}
+              onSubmit={() => void handleSendDispatch(false)} />
+          </div>
         </div>
       </div></div>
   );
@@ -789,7 +791,7 @@ export const ToolbarTrigger = forwardRef<HTMLButtonElement, ToolbarTriggerProps>
   const triggerToneClass = tone === "warn"
     ? "border-warn-line/50 bg-warn-soft/80 text-warn-text hover:border-warn-line hover:bg-warn-soft hover:text-warn-text data-[state=open]:border-warn-line"
     : "border-transparent text-muted hover:border-line/70 hover:bg-hover hover:text-fg data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg";
-  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-[30px] max-w-[228px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-150", triggerToneClass, className)}>
+  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-[30px] max-w-[168px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-150", triggerToneClass, className)}>
       <span className="shrink-0 opacity-85">{icon}</span>
       <span className="flex min-w-0 items-center truncate">{label}</span>
       <CaretDownIcon size={11} className="shrink-0 opacity-55" />
