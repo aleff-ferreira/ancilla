@@ -685,7 +685,7 @@ export function ProviderLoginBody() {
 
   useEffect(() => {
     setAuthCode("");
-  }, [login?.loginId, login?.providerId, login?.accountId]);
+  }, [login?.loginId, login?.providerId, login?.accountId, login?.url]);
 
   if (!login) {
     return null;

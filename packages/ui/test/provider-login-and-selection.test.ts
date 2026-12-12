@@ -548,4 +548,101 @@ describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
       controller.dispose();
     }
   });
+
+  it("clears stale browser-opened message on code-flow fallback poll and confirms interactive sign-in via checkProviderLogin", async () => {
+    let authed = false;
+    let pollCount = 0;
+    const platform: Platform = {
+      loadPrefs: () => null,
+      savePrefs: () => {},
+      readHash: () => "",
+      writeHash: () => {},
+      onHashChange: () => () => {},
+      now: () => Date.now(),
+      schedule: (fn) => setTimeout(fn, 15),
+      cancel: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      focused: () => true,
+    };
+
+    const client = ({
+      listProviders: async (): Promise<ProvidersCatalogView> => ({
+        providers: [makeGeminiProviderView({ available: true, authenticated: authed })],
+        accounts: [],
+        ambientKeyOverrides: {},
+        remoteDeployment: false,
+        license: "AGPL-3.0-only",
+        sourceOfferUrl: "https://github.com/aleff-ferreira/ancilla",
+      }),
+      planUsage: async () => ({
+        usage: null,
+        accountId: null,
+        saved: false,
+        savedAccounts: [],
+        byAccount: {},
+        accounts: [],
+        providerQuotas: [],
+      }),
+      loginProvider: async (): Promise<ProviderLoginResult> => ({
+        status: "waiting",
+        url: null,
+        code: null,
+        canSwitchToCodeFlow: true,
+        loginId: "gem-browser-1",
+        terminalCommand: "gemini",
+        message: "Sign-in opened in your browser.",
+      }),
+      providerLoginProgress: async (): Promise<AccountLoginProgress> => {
+        pollCount += 1;
+        return {
+          status: "waiting",
+          url: "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=fb",
+          code: null,
+          needsCodeInput: true,
+          canSwitchToCodeFlow: false,
+        };
+      },
+      listModelCatalog: async (): Promise<ModelCatalog> => ({
+        models: [],
+        source: "bundledCatalog",
+        providerId: "gemini",
+        profileId: "default",
+        hostVersion: "0.73.0",
+      }),
+      listModels: async () => [],
+    } as unknown) as AncillaClient;
+
+    const controller = new AncillaController(client, platform);
+    try {
+      await controller.beginProviderLogin("gemini", null);
+      assert.equal(controller.store.get().providerLogin?.message, "Sign-in opened in your browser.");
+
+      await new Promise((r) => setTimeout(r, 45));
+      assert.ok(pollCount >= 1);
+      assert.equal(controller.store.get().providerLogin?.needsCodeInput, true);
+      assert.equal(
+        controller.store.get().providerLogin?.message,
+        undefined,
+        "stale browser-opened message must be cleared when server switches to code flow",
+      );
+
+      // Verify checkProviderLogin works on status === 'interactive' even when loginId & providerLoginProgress exist.
+      controller.store.set((s) => ({
+        ...s,
+        providerLogin: {
+          providerId: "gemini",
+          accountId: null,
+          status: "interactive",
+          url: null,
+          code: null,
+          loginId: "interactive-1",
+          terminalCommand: "gemini",
+        },
+      }));
+      authed = true;
+      await controller.checkProviderLogin();
+      assert.equal(controller.store.get().providerLogin?.status, "done");
+    } finally {
+      controller.dispose();
+    }
+  });
 });

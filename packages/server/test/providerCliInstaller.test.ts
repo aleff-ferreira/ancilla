@@ -19,6 +19,8 @@ import {
   parseIntegrity,
   parseNpmAliasSpec,
   ProviderCliInstaller,
+  resolveSimpleSemver,
+  selectPlatformOptionalDeps,
   verifyIntegrity,
 } from "../src/providers/cliInstaller.js";
 
@@ -86,12 +88,16 @@ function makeTar(
     const mode = entry.mode ?? (typeFlag === "5" ? 0o755 : 0o644);
 
     if (entry.usePaxPath) {
-      const body = `path=${entry.name}\n`;
-      let totalLen = body.length + 2;
-      while (String(totalLen).length + 1 + body.length !== totalLen) {
-        totalLen = String(totalLen).length + 1 + body.length;
-      }
-      const paxPayload = Buffer.from(`${totalLen} ${body}`, "utf8");
+      const bodyBytes = Buffer.from(`path=${entry.name}\n`, "utf8");
+      const extraBytes = Buffer.from("mtime=1700000000\n", "utf8");
+      const encodePax = (b: Buffer) => {
+        let totalLen = b.length + 2;
+        while (String(totalLen).length + 1 + b.length !== totalLen) {
+          totalLen = String(totalLen).length + 1 + b.length;
+        }
+        return Buffer.concat([Buffer.from(`${totalLen} `, "ascii"), b]);
+      };
+      const paxPayload = Buffer.concat([encodePax(bodyBytes), encodePax(extraBytes)]);
       emitHeader({ name: "PaxHeader/entry", size: paxPayload.length, typeFlag: "x", mode: 0o644 });
       emitPayload(paxPayload);
       emitHeader({ name: "truncated", size: content.length, typeFlag, mode, linkName: entry.linkName });
@@ -376,6 +382,215 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
         }),
       );
       assert.equal(resolveManagedProviderCli(managedRoot, "gemini"), null);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles UTF-8 PAX byte lengths, semver ranges, musl fallback, native-binary direct execution, optionalDep errors, npm script env, and partial waiter abort", async () => {
+    // 1. Semver caret/tilde/gte/wildcard resolution must pick latest matching version, not oldest exact match
+    const vers = ["1.0.0", "2.0.0", "2.0.5", "2.1.2", "3.0.0"];
+    assert.equal(resolveSimpleSemver("^2.0.0", vers), "2.1.2");
+    assert.equal(resolveSimpleSemver("~2.0.0", vers), "2.0.5");
+    assert.equal(resolveSimpleSemver(">=2.0.0", vers), "3.0.0");
+    assert.equal(resolveSimpleSemver("2.x", vers), "2.1.2");
+    assert.equal(resolveSimpleSemver("=2.0.0", vers), "2.0.0");
+
+    // 2. Linux musl fallback selects unified static binary when no -musl variant exists (e.g. @openai/codex)
+    const codexOpt = {
+      "@openai/codex-linux-x64": "npm:@openai/codex@0.177.4-linux-x64",
+      "@openai/codex-win32-x64": "npm:@openai/codex@0.177.4-win32-x64",
+    };
+    assert.deepEqual(
+      selectPlatformOptionalDeps(codexOpt, "linux", "x64", true).map(([k]) => k),
+      ["@openai/codex-linux-x64"],
+    );
+    const claudeOpt = {
+      "@anthropic-ai/claude-code-linux-x64": "2.1.346",
+      "@anthropic-ai/claude-code-linux-x64-musl": "2.1.346",
+    };
+    assert.deepEqual(
+      selectPlatformOptionalDeps(claudeOpt, "linux", "x64", true).map(([k]) => k),
+      ["@anthropic-ai/claude-code-linux-x64-musl"],
+    );
+
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-cli-hardening-"));
+    try {
+      // 3. UTF-8 multi-byte PAX path followed by another PAX record must parse byte lengths accurately
+      const utf8Tar = makeTar([
+        { name: "package/café/日本語/entry.js", content: "ok-utf8", usePaxPath: true },
+      ]);
+      const utf8Out = join(dir, "utf8");
+      await extractTarBuffer(utf8Tar, utf8Out);
+      assert.equal(readFileSync(join(utf8Out, "café", "日本語", "entry.js"), "utf8"), "ok-utf8");
+
+      // 4. Native-binary managed CLIs execute entryPath directly (no cmd.exe / sh wrapper!)
+      const nativeRoot = join(dir, "native-clis");
+      const elfStub = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+      const nativeTgz = gzipSync(
+        makeTar([
+          {
+            name: "package/package.json",
+            content: JSON.stringify({
+              name: "@anthropic-ai/claude-code",
+              version: "2.1.346",
+              bin: { claude: "bin/claude.exe" },
+            }),
+          },
+          { name: "package/bin/claude.exe", content: elfStub, mode: 0o755 },
+        ]),
+      );
+      const nativeIntegrity = `sha512-${createHash("sha512").update(nativeTgz).digest("base64")}`;
+      const nativeInstaller = new ProviderCliInstaller({
+        managedCliRoot: nativeRoot,
+        npmRunner: null,
+        platform: "win32",
+        arch: "x64",
+        fetch: async (input) => {
+          if (String(input).endsWith("/latest")) {
+            return new Response(
+              JSON.stringify({
+                name: "@anthropic-ai/claude-code",
+                version: "2.1.346",
+                bin: { claude: "bin/claude.exe" },
+                dist: { tarball: "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.346.tgz", integrity: nativeIntegrity },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(nativeTgz, { status: 200 });
+        },
+      });
+      const installedNative = await nativeInstaller.ensureInstalled("claude");
+      assert.equal(installedNative.entryKind, "native-binary");
+      const probedNative = await probeProviderBinary("claude", {
+        managedCliRoot: nativeRoot,
+        platform: "win32",
+        preference: "native",
+        exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+      });
+      assert.equal(probedNative.available, true);
+      assert.equal(probedNative.binaryPath, installedNative.entryPath, "native-binary must point directly to entryPath");
+      assert.equal(probedNative.nodeEntryPath, null);
+      const winPlan = planProviderServe({
+        providerId: "claude",
+        platform: "win32",
+        runtime: "native",
+        binaryPath: probedNative.binaryPath,
+        nodeEntryPath: probedNative.nodeEntryPath,
+        cwd: dir,
+      });
+      assert.equal(winPlan.command, installedNative.entryPath, "must execute native binary directly without cmd.exe");
+
+      // 5. Failed platform optionalDependency must fail install instead of silently succeeding
+      const failOptRoot = join(dir, "fail-opt");
+      const codexRootTgz = gzipSync(
+        makeTar([
+          {
+            name: "package/package.json",
+            content: JSON.stringify({
+              name: "@openai/codex",
+              version: "0.177.4",
+              bin: { codex: "bin/codex.js" },
+              optionalDependencies: { "@openai/codex-linux-x64": "npm:@openai/codex@0.177.4-linux-x64" },
+            }),
+          },
+          { name: "package/bin/codex.js", content: "#!/usr/bin/env node\n" },
+        ]),
+      );
+      const codexRootIntegrity = `sha512-${createHash("sha512").update(codexRootTgz).digest("base64")}`;
+      const failOptInstaller = new ProviderCliInstaller({
+        managedCliRoot: failOptRoot,
+        npmRunner: null,
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.endsWith("/latest")) {
+            return new Response(
+              JSON.stringify({
+                name: "@openai/codex",
+                version: "0.177.4",
+                bin: { codex: "bin/codex.js" },
+                optionalDependencies: { "@openai/codex-linux-x64": "npm:@openai/codex@0.177.4-linux-x64" },
+                dist: { tarball: "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4.tgz", integrity: codexRootIntegrity },
+              }),
+              { status: 200 },
+            );
+          }
+          if (u.endsWith(".tgz")) {
+            return new Response(codexRootTgz, { status: 200 });
+          }
+          return new Response("upstream failure", { status: 503 });
+        },
+      });
+      await assert.rejects(() => failOptInstaller.ensureInstalled("codex"), /HTTP 503|Could not/i);
+      assert.equal(failOptInstaller.resolveInstalled("codex"), null);
+
+      // 6. Concurrent waiter abort rejects immediately while remaining waiter completes and gets progress updates
+      const concRoot = join(dir, "conc-clis");
+      let releaseDownload!: () => void;
+      const downloadGate = new Promise<void>((r) => { releaseDownload = r; });
+      const gemTgz = gzipSync(
+        makeTar([
+          { name: "package/package.json", content: JSON.stringify({ name: "@google/gemini-cli", version: "0.73.0", bin: { gemini: "bundle/gemini.js" } }) },
+          { name: "package/bundle/gemini.js", content: "#!/usr/bin/env node\n" },
+        ]),
+      );
+      const gemInt = `sha512-${createHash("sha512").update(gemTgz).digest("base64")}`;
+      const concInstaller = new ProviderCliInstaller({
+        managedCliRoot: concRoot,
+        npmRunner: null,
+        fetch: async (input) => {
+          if (String(input).endsWith("/latest")) {
+            return new Response(
+              JSON.stringify({
+                name: "@google/gemini-cli",
+                version: "0.73.0",
+                bin: { gemini: "bundle/gemini.js" },
+                dist: { tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz", integrity: gemInt },
+              }),
+              { status: 200 },
+            );
+          }
+          await downloadGate;
+          return new Response(gemTgz, { status: 200 });
+        },
+      });
+      const abort1 = new AbortController();
+      const waiter2Progress: string[] = [];
+      const p1 = concInstaller.ensureInstalled("gemini", { signal: abort1.signal });
+      const p2 = concInstaller.ensureInstalled("gemini", { onProgress: (m) => waiter2Progress.push(m) });
+      abort1.abort(new Error("caller1-cancelled"));
+      await assert.rejects(p1, /caller1-cancelled/);
+      releaseDownload();
+      const res2 = await p2;
+      assert.equal(res2.version, "0.73.0");
+      assert.ok(waiter2Progress.length > 0, "joining waiter must receive progress updates");
+
+      // 7. npmRunner receives isolated package.json + npm_config_ignore_scripts=false
+      const npmRoot = join(dir, "npm-env");
+      let seenIgnoreScripts: string | undefined;
+      let seenPrivatePkg = false;
+      const npmInstaller = new ProviderCliInstaller({
+        managedCliRoot: npmRoot,
+        npmRunner: async ({ stagingDir, env }) => {
+          seenIgnoreScripts = env["npm_config_ignore_scripts"];
+          seenPrivatePkg = existsSync(join(stagingDir, "package.json"));
+          const pkgDir = join(stagingDir, "node_modules", "opencode-ai", "bin");
+          mkdirSync(pkgDir, { recursive: true });
+          writeFileSync(
+            join(stagingDir, "node_modules", "opencode-ai", "package.json"),
+            JSON.stringify({ name: "opencode-ai", version: "1.19.6", bin: { opencode: "bin/opencode.exe" } }),
+          );
+          writeFileSync(join(pkgDir, "opencode.exe"), elfStub);
+        },
+      });
+      const npmRes = await npmInstaller.ensureInstalled("opencode");
+      assert.equal(npmRes.version, "1.19.6");
+      assert.equal(seenIgnoreScripts, "false");
+      assert.equal(seenPrivatePkg, true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

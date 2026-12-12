@@ -4731,7 +4731,11 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
     if (!login) {
       return;
     }
-    if (login.loginId && this.client.providerLoginProgress) {
+    if (
+      login.loginId &&
+      (login.status === "waiting" || login.status === "preparing") &&
+      this.client.providerLoginProgress
+    ) {
       this.stopProviderLoginPoll();
       const rev = ++this.providerLoginRev;
       await this.pollProviderLogin(login.loginId, rev);
@@ -4834,7 +4838,7 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
                 needsCodeInput: res.needsCodeInput ?? s.providerLogin.needsCodeInput,
                 canSwitchToCodeFlow: res.canSwitchToCodeFlow ?? s.providerLogin.canSwitchToCodeFlow,
                 ...(res.terminalCommand !== undefined ? { terminalCommand: res.terminalCommand } : {}),
-                message: res.message !== undefined ? res.message : (nextStatus === "waiting" && wasPreparing ? undefined : s.providerLogin.message),
+                message: res.message ?? undefined,
               },
             }
           : s,

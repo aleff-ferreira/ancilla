@@ -345,7 +345,7 @@ export class AcpAgentHost implements AgentHost {
       const msg = error instanceof Error ? error.message : String(error);
       if (
         this.providerId === "gemini" &&
-        /Gemini API key is missing|Authentication required|Please set an Auth method/i.test(msg)
+        /Gemini API key is missing|Authentication required|Please set an Auth method|invalid_grant|token.*expired|re-?authenticate|credentials.*expired/i.test(msg)
       ) {
         throw new Error(
           "Sign in with your Google account in Settings -> Providers (Gemini CLI) to use Google AI Pro, AI Ultra, or Gemini Code Assist.",
@@ -569,9 +569,14 @@ export class AcpAgentHost implements AgentHost {
       if (!this.modelProbeInFlight) {
         const cwd = session?.workspaceRoot || this.target.cwd;
         this.modelProbeInFlight = this.peer
-          .request("session/new", { cwd, mcpServers: [] }, Math.min(this.peer.startTimeoutMs, 6_000))
+          .request("session/new", { cwd, mcpServers: [] }, Math.min(this.peer.startTimeoutMs, 20_000))
           .then((res) => {
-            this.captureModelsFromSessionReply(asRecord(res));
+            const reply = asRecord(res);
+            this.captureModelsFromSessionReply(reply);
+            const probeSessionId = str(reply?.["sessionId"]);
+            if (probeSessionId) {
+              void this.peer.request("session/close", { sessionId: probeSessionId }, 3_000).catch(() => undefined);
+            }
           })
           .catch(() => undefined)
           .finally(() => {

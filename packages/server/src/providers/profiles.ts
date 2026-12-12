@@ -32,6 +32,23 @@ function readGeminiSelectedAuthType(homeRoot: string): string | null {
   }
 }
 
+/**
+ * Reads Gemini CLI's plain non-secret active-account email cache (`google_accounts.json`, containing only email strings).
+ * Returns `{ present: false, activeEmail: null }` if absent, `{ present: true, activeEmail: null }` if explicitly logged out,
+ * or `{ present: true, activeEmail }` when signed in. Never touches any OAuth credential file.
+ */
+function readGeminiCachedAccountEmail(homeRoot: string): { present: boolean; activeEmail: string | null } {
+  try {
+    const accountsPath = join(homeRoot, ".gemini", "google_accounts.json");
+    if (!existsSync(accountsPath)) return { present: false, activeEmail: null };
+    const raw = JSON.parse(readFileSync(accountsPath, "utf8")) as Record<string, unknown>;
+    const active = typeof raw["active"] === "string" && raw["active"].trim() ? raw["active"].trim() : null;
+    return { present: true, activeEmail: active };
+  } catch {
+    return { present: false, activeEmail: null };
+  }
+}
+
 function windowsToWslPath(p: string): string | null {
   try {
     return toWslPath(p);
@@ -388,11 +405,21 @@ export class ProfileIsolator {
     if (providerId === "gemini" && !viaWsl) {
       const geminiHome = env["GEMINI_CLI_HOME"]?.trim() || homedir();
       const selectedType = readGeminiSelectedAuthType(geminiHome);
+      const cachedAccount = readGeminiCachedAccountEmail(geminiHome);
       if (selectedType === "oauth-personal") {
+        if (cachedAccount.present && !cachedAccount.activeEmail) {
+          return {
+            state: "unauthenticated",
+            summary: "Sign in with Google to use AI Pro, AI Ultra, or Gemini Code Assist",
+            email: null,
+            planTier: null,
+            authMethod: null,
+          };
+        }
         return {
           state: "authenticated",
-          summary: "Signed in with Google",
-          email: null,
+          summary: cachedAccount.activeEmail ? `Signed in as ${cachedAccount.activeEmail}` : "Signed in with Google",
+          email: cachedAccount.activeEmail,
           planTier: null,
           authMethod: "oauth-personal",
         };

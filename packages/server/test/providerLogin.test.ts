@@ -726,4 +726,132 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("forces code-flow OAuth for remote/tunneled HTTP clients on a desktop loopback server and reads Gemini email/logout state", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-remote-"));
+    const managedRoot = join(dataDir, "provider-clis");
+    const gemDir = join(managedRoot, "gemini");
+    mkdirSync(join(gemDir, "bundle"), { recursive: true });
+    writeFileSync(join(gemDir, "bundle", "gemini.js"), "#!/usr/bin/env node\n");
+    writeFileSync(
+      join(gemDir, MANAGED_CLI_MANIFEST_FILE),
+      JSON.stringify({
+        providerId: "gemini",
+        packageName: "@google/gemini-cli",
+        version: "0.73.0",
+        entryKind: "node-script",
+        entryPath: "bundle/gemini.js",
+        binPath: "bundle/gemini.js",
+      }),
+    );
+
+    const connection = new FakeConnection();
+    const prevDisplay = process.env["DISPLAY"];
+    process.env["DISPLAY"] = ":1";
+    const envHistory: Array<Record<string, string>> = [];
+    const remoteUrl =
+      "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=rem_1&response_type=code";
+
+    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    try {
+      const { base, server } = await start(connection, {
+        dataDir,
+        platform: "linux",
+        token: "test-remote-tok",
+        allowHosts: ["workstation.tail123.ts.net"],
+        exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+        loginSpawn: (_cmd, _args, opts) => {
+          envHistory.push(opts.env);
+          const child = makeInteractiveLoginChild();
+          let buf = "";
+          child.stdin.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              const parsed = JSON.parse(trimmed) as { id?: number; method?: string };
+              if (parsed.method === "initialize") {
+                child.stdout.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: { protocolVersion: 1, authMethods: [{ id: "oauth-personal" }] },
+                  }) + "\n",
+                );
+              } else if (parsed.method === "authenticate") {
+                child.stdout.write(
+                  `Please visit the following URL to authorize the application:\n\n${remoteUrl}\n\nEnter the authorization code: `,
+                );
+              }
+            }
+          });
+          return child;
+        },
+      });
+      srvRef = server;
+
+      // Simulate a remote Tailscale/reverse-proxy client hitting the loopback-bound workstation server.
+      const res = await fetch(`${base}/api/providers/gemini/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-remote-tok",
+          "x-forwarded-host": "workstation.tail123.ts.net",
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as Record<string, unknown>;
+      assert.equal(body["status"], "waiting");
+      assert.equal(body["url"], remoteUrl);
+      assert.equal(body["needsCodeInput"], true);
+      assert.equal(envHistory[0]?.["NO_BROWSER"], "true", "remote tunneled client must trigger NO_BROWSER=true even with DISPLAY set");
+
+      // Verify Gemini profile email detection & explicit logout detection via plain google_accounts.json.
+      const acctRes = await fetch(`${base}/api/providers/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer test-remote-tok" },
+        body: JSON.stringify({ id: "gemini-ultra-email", providerId: "gemini", name: "Ultra Email" }),
+      });
+      assert.equal(acctRes.status, 200);
+      const profileGemDir = join(dataDir, "profiles", "gemini", "gemini-ultra-email", ".gemini");
+      mkdirSync(profileGemDir, { recursive: true });
+      writeFileSync(
+        join(profileGemDir, "settings.json"),
+        JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+      );
+      writeFileSync(
+        join(profileGemDir, "google_accounts.json"),
+        JSON.stringify({ active: "ultra@example.com", old: [] }),
+      );
+      const prov1Res = await fetch(`${base}/api/providers?refresh=1`, {
+        headers: { authorization: "Bearer test-remote-tok" },
+      });
+      const prov1 = (await prov1Res.json()) as { providers: Array<Record<string, unknown>> };
+      const gem1 = prov1.providers.find((p) => p["id"] === "gemini")!;
+      const acct1 = (gem1["accounts"] as Array<Record<string, unknown>>).find((a) => a["id"] === "gemini-ultra-email")!;
+      assert.equal((acct1["auth"] as Record<string, unknown>)["state"], "authenticated");
+      assert.equal((acct1["auth"] as Record<string, unknown>)["email"], "ultra@example.com");
+
+      // Explicit logout writes active: null to google_accounts.json; badge must revert to unauthenticated.
+      writeFileSync(
+        join(profileGemDir, "google_accounts.json"),
+        JSON.stringify({ active: null, old: ["ultra@example.com"] }),
+      );
+      const prov2Res = await fetch(`${base}/api/providers?refresh=1`, {
+        headers: { authorization: "Bearer test-remote-tok" },
+      });
+      const prov2 = (await prov2Res.json()) as { providers: Array<Record<string, unknown>> };
+      const gem2 = prov2.providers.find((p) => p["id"] === "gemini")!;
+      const acct2 = (gem2["accounts"] as Array<Record<string, unknown>>).find((a) => a["id"] === "gemini-ultra-email")!;
+      assert.equal((acct2["auth"] as Record<string, unknown>)["state"], "unauthenticated");
+    } finally {
+      if (prevDisplay === undefined) delete process.env["DISPLAY"];
+      else process.env["DISPLAY"] = prevDisplay;
+      await srvRef?.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

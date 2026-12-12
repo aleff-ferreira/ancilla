@@ -153,6 +153,25 @@ export function matchesPlatformOptionalDep(
   return true;
 }
 
+/**
+ * Selects platform-specific optionalDependencies for the current OS/arch/libc.
+ * On musl Linux, prefers musl-specific variants and falls back to generic Linux packages
+ * when a vendor (e.g. `@openai/codex`) ships a unified static Linux binary without a `-musl` suffix.
+ */
+export function selectPlatformOptionalDeps(
+  optionalDeps: Record<string, string> | null | undefined,
+  platform: string = process.platform,
+  arch: string = process.arch,
+  isMusl = false,
+): Array<[string, string]> {
+  const entries = Object.entries(optionalDeps ?? {});
+  const exact = entries.filter(([name]) => matchesPlatformOptionalDep(name, platform, arch, isMusl));
+  if (exact.length > 0 || platform !== "linux" || !isMusl) {
+    return exact;
+  }
+  return entries.filter(([name]) => matchesPlatformOptionalDep(name, platform, arch, false));
+}
+
 function readTarOctalOrBase256(buf: Uint8Array, offset: number, length: number): number {
   const first = buf[offset] ?? 0;
   if ((first & 0x80) !== 0) {
@@ -178,17 +197,21 @@ function readTarString(buf: Uint8Array, offset: number, length: number): string 
 }
 
 function parsePaxRecords(data: Uint8Array): Record<string, string> {
-  const text = Buffer.from(data).toString("utf8");
+  const buf = Buffer.from(data);
   const out: Record<string, string> = {};
   let pos = 0;
-  while (pos < text.length) {
-    const spaceIdx = text.indexOf(" ", pos);
+  while (pos < buf.length) {
+    const spaceIdx = buf.indexOf(0x20, pos);
     if (spaceIdx < 0) break;
-    const len = Number.parseInt(text.slice(pos, spaceIdx), 10);
+    const len = Number.parseInt(buf.subarray(pos, spaceIdx).toString("ascii"), 10);
     if (!Number.isFinite(len) || len <= 0) break;
     const recordEnd = pos + len;
-    if (recordEnd > text.length) break;
-    const body = text.slice(spaceIdx + 1, recordEnd).replace(/\n$/, "");
+    if (recordEnd > buf.length || recordEnd <= spaceIdx + 1) break;
+    let bodyEnd = recordEnd;
+    if (buf[bodyEnd - 1] === 0x0a) {
+      bodyEnd -= 1;
+    }
+    const body = buf.subarray(spaceIdx + 1, bodyEnd).toString("utf8");
     const eqIdx = body.indexOf("=");
     if (eqIdx > 0) {
       out[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
@@ -371,7 +394,7 @@ interface NpmPackumentDoc {
   versions?: Record<string, NpmRegistryVersionDoc>;
 }
 
-function resolveSimpleSemver(versionSpec: string, availableVersions: string[], distTags?: Record<string, string>): string | null {
+export function resolveSimpleSemver(versionSpec: string, availableVersions: string[], distTags?: Record<string, string>): string | null {
   const trimmed = versionSpec.trim();
   if (!trimmed || trimmed === "latest" || trimmed === "*") {
     return distTags?.["latest"] ?? availableVersions[availableVersions.length - 1] ?? null;
@@ -382,18 +405,22 @@ function resolveSimpleSemver(versionSpec: string, availableVersions: string[], d
   if (distTags?.[trimmed] && availableVersions.includes(distTags[trimmed]!)) {
     return distTags[trimmed]!;
   }
-  const exact = trimmed.replace(/^[=~^v]/, "");
-  if (availableVersions.includes(exact)) {
-    return exact;
+  if (/^[=v]/.test(trimmed)) {
+    const exact = trimmed.replace(/^[=v]+/, "");
+    if (availableVersions.includes(exact)) {
+      return exact;
+    }
   }
-  const m = /^(\^|~)?(\d+)\.(\d+)\.(\d+)/.exec(trimmed);
+  const m = /^(\^|~|>=)?\s*(\d+)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?/.exec(trimmed);
   if (!m) {
     return distTags?.["latest"] ?? availableVersions[availableVersions.length - 1] ?? null;
   }
   const op = m[1] ?? "";
   const reqMajor = Number(m[2]);
-  const reqMinor = Number(m[3]);
-  const reqPatch = Number(m[4]);
+  const minorWild = !m[3] || m[3] === "x" || m[3] === "*";
+  const patchWild = !m[4] || m[4] === "x" || m[4] === "*";
+  const reqMinor = minorWild ? 0 : Number(m[3]);
+  const reqPatch = patchWild ? 0 : Number(m[4]);
 
   const parsed = availableVersions
     .map((v) => {
@@ -405,12 +432,19 @@ function resolveSimpleSemver(versionSpec: string, availableVersions: string[], d
       if (v.major < reqMajor) return false;
       if (v.major === reqMajor && v.minor < reqMinor) return false;
       if (v.major === reqMajor && v.minor === reqMinor && v.patch < reqPatch) return false;
+      if (op === ">=") {
+        return true;
+      }
       if (op === "^") {
-        return reqMajor > 0 ? v.major === reqMajor : v.major === 0 && v.minor === reqMinor;
+        if (reqMajor > 0) return v.major === reqMajor;
+        if (reqMinor > 0) return v.major === 0 && v.minor === reqMinor;
+        return v.major === 0 && v.minor === 0 && v.patch === reqPatch;
       }
       if (op === "~") {
         return v.major === reqMajor && v.minor === reqMinor;
       }
+      if (minorWild) return v.major === reqMajor;
+      if (patchWild) return v.major === reqMajor && v.minor === reqMinor;
       return v.major === reqMajor && v.minor === reqMinor && v.patch === reqPatch;
     })
     .sort((a, b) => (a.major - b.major) || (a.minor - b.minor) || (a.patch - b.patch));
@@ -470,6 +504,8 @@ interface ActiveInstall {
   promise: Promise<ManagedProviderCliInfo>;
   abort: AbortController;
   waiters: number;
+  progressListeners: Set<(message: string) => void>;
+  lastProgress?: string;
 }
 
 /**
@@ -543,12 +579,24 @@ export class ProviderCliInstaller {
     let current = this.active.get(providerId);
     if (!current) {
       const abort = new AbortController();
+      const progressListeners = new Set<(message: string) => void>();
       const entry: ActiveInstall = {
         abort,
         waiters: 0,
+        progressListeners,
         promise: null as unknown as Promise<ManagedProviderCliInfo>,
       };
-      entry.promise = this.runInstall(providerId, descriptor.npmPackage, descriptor.binaryName ?? providerId, abort.signal, opts.onProgress)
+      const emitProgress = (msg: string) => {
+        entry.lastProgress = msg;
+        for (const listener of entry.progressListeners) {
+          try {
+            listener(msg);
+          } catch {
+            /* ignore listener error */
+          }
+        }
+      };
+      entry.promise = this.runInstall(providerId, descriptor.npmPackage, descriptor.binaryName ?? providerId, abort.signal, emitProgress)
         .finally(() => {
           if (this.active.get(providerId) === entry) {
             this.active.delete(providerId);
@@ -558,20 +606,46 @@ export class ProviderCliInstaller {
       current = entry;
     }
 
-    current.waiters += 1;
-    const onCallerAbort = () => {
-      if (!current) return;
-      current.waiters = Math.max(0, current.waiters - 1);
-      if (current.waiters === 0) {
-        current.abort.abort(opts.signal?.reason ?? new Error("Setup cancelled."));
+    if (opts.onProgress) {
+      current.progressListeners.add(opts.onProgress);
+      if (current.lastProgress) {
+        try {
+          opts.onProgress(current.lastProgress);
+        } catch {
+          /* ignore */
+        }
       }
+    }
+
+    current.waiters += 1;
+    let rejectOnAbort: ((reason: unknown) => void) | null = null;
+    const callerAbortPromise = opts.signal
+      ? new Promise<never>((_resolve, reject) => {
+          rejectOnAbort = reject;
+        })
+      : null;
+    const onCallerAbort = () => {
+      if (opts.onProgress) {
+        current.progressListeners.delete(opts.onProgress);
+      }
+      current.waiters = Math.max(0, current.waiters - 1);
+      const reason = opts.signal?.reason ?? new Error("Setup cancelled.");
+      if (current.waiters === 0) {
+        current.abort.abort(reason);
+      }
+      rejectOnAbort?.(reason);
     };
     opts.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
     try {
-      return await current.promise;
+      return callerAbortPromise
+        ? await Promise.race([current.promise, callerAbortPromise])
+        : await current.promise;
     } finally {
       opts.signal?.removeEventListener("abort", onCallerAbort);
+      if (opts.onProgress) {
+        current.progressListeners.delete(opts.onProgress);
+      }
       if (!opts.signal?.aborted) {
         current.waiters = Math.max(0, current.waiters - 1);
       }
@@ -674,9 +748,11 @@ export class ProviderCliInstaller {
         await writeFile(absBinPath, cmdBody, "utf8");
       } else {
         const posixEntryRel = entryRelFromRoot.replace(/\\/g, "/");
+        const dirPreamble =
+          'SCRIPT_DIR="${0%/*}"\n[ "$SCRIPT_DIR" = "$0" ] && SCRIPT_DIR="."\nDIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"\n';
         const shBody = entryIsNodeScript
-          ? `#!/bin/sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"\nexec "\${ANCILLA_NODE:-node}" "$DIR/${posixEntryRel}" "$@"\n`
-          : `#!/bin/sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"\nexec "$DIR/${posixEntryRel}" "$@"\n`;
+          ? `#!/bin/sh\n${dirPreamble}exec "\${ANCILLA_NODE:-node}" "$DIR/${posixEntryRel}" "$@"\n`
+          : `#!/bin/sh\n${dirPreamble}exec "$DIR/${posixEntryRel}" "$@"\n`;
         await writeFile(absBinPath, shBody, { mode: 0o755 });
         await chmod(absBinPath, 0o755).catch(() => undefined);
       }
@@ -746,6 +822,8 @@ export class ProviderCliInstaller {
     packageName: string,
     signal: AbortSignal,
   ): Promise<void> {
+    // Isolate stagingDir so npm never walks up into an ancestor package.json.
+    await writeFile(join(stagingDir, "package.json"), '{"private":true}\n', "utf8");
     const nodeDir = dirname(this.nodeExecPath);
     const currentPath = process.env["PATH"] ?? process.env["Path"] ?? "";
     const env: NodeJS.ProcessEnv = {
@@ -754,6 +832,8 @@ export class ProviderCliInstaller {
       npm_config_audit: "false",
       npm_config_fund: "false",
       npm_config_update_notifier: "false",
+      npm_config_ignore_scripts: "false",
+      npm_config_offline: "false",
     };
     if (this.options.npmRunner) {
       await this.options.npmRunner({ npmPath, stagingDir, packageName, env, signal });
@@ -768,12 +848,23 @@ export class ProviderCliInstaller {
         "--no-fund",
         "--omit=dev",
         "--no-save",
+        "--ignore-scripts=false",
         `${packageName}@latest`,
       ];
-      const useCmd = this.platform === "win32" && /\.(cmd|bat)$/i.test(npmPath);
+      // On Windows, prefer invoking npm-cli.js directly via Node to avoid cmd.exe quoting/space bugs
+      // when npm.cmd lives in `C:\Program Files\nodejs` or stagingDir contains spaces.
+      const npmCliJs =
+        this.platform === "win32" && /\.(cmd|bat)$/i.test(npmPath)
+          ? join(dirname(npmPath), "node_modules", "npm", "bin", "npm-cli.js")
+          : null;
+      const directNpmJs = npmCliJs && existsSync(npmCliJs) ? npmCliJs : null;
+      if (this.platform === "win32" && /\.(cmd|bat)$/i.test(npmPath) && !directNpmJs) {
+        reject(new Error("Windows npm-cli.js not found alongside npm.cmd; falling back to direct registry install."));
+        return;
+      }
       const child = spawn(
-        useCmd ? "cmd.exe" : npmPath,
-        useCmd ? ["/d", "/s", "/c", npmPath, ...args] : args,
+        directNpmJs ? this.nodeExecPath : npmPath,
+        directNpmJs ? [directNpmJs, ...args] : args,
         {
           cwd: stagingDir,
           env,
@@ -909,7 +1000,7 @@ export class ProviderCliInstaller {
       signal.throwIfAborted();
       verifyIntegrity(compressed, meta.dist?.integrity, meta.dist?.shasum);
 
-      const tarBytes = await gunzipAsync(compressed);
+      const tarBytes = await gunzipAsync(compressed, { maxOutputLength: MAX_UNPACKED_BYTES });
       signal.throwIfAborted();
       const targetDir = join(nodeModulesDir, ...installName.split("/"));
       await extractTarBuffer(tarBytes, targetDir, { stripComponents: 1 });
@@ -920,15 +1011,13 @@ export class ProviderCliInstaller {
         await installOne(parsed.installName, parsed.fetchPkg, parsed.versionSpec, false);
       }
 
-      // For packages that ship platform-specific native binaries in optionalDependencies, install only the matching platform package.
+      // For packages that ship platform-specific native binaries in optionalDependencies, install the matching platform package.
       if (isRoot && !PURE_NODE_DIRECT_PACKAGES.has(rootPackageName)) {
-        for (const [optName, optSpec] of Object.entries(meta.optionalDependencies ?? {})) {
-          if (!matchesPlatformOptionalDep(optName, this.platform, this.arch, this.isMusl)) {
-            continue;
-          }
+        const platformDeps = selectPlatformOptionalDeps(meta.optionalDependencies, this.platform, this.arch, this.isMusl);
+        for (const [optName, optSpec] of platformDeps) {
           const parsed = parseNpmAliasSpec(optName, optSpec);
           onProgress?.(`Downloading platform runtime for ${rootPackageName}…`);
-          await installOne(parsed.installName, parsed.fetchPkg, parsed.versionSpec, false).catch(() => undefined);
+          await installOne(parsed.installName, parsed.fetchPkg, parsed.versionSpec, false);
         }
       }
 

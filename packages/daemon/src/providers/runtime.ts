@@ -217,7 +217,7 @@ export async function probeProviderBinary(
       providerId,
       available: true,
       runtime: platform === "win32" ? "native" : "posix",
-      binaryPath: managed.binPath,
+      binaryPath: managed.entryKind === "native-binary" ? managed.entryPath : managed.binPath,
       distro: null,
       version: managed.version,
       managed: true,

@@ -6267,6 +6267,21 @@ export class AncillaServer {
     "via",
   ] as const;
 
+  private isRemoteClientRequest(incomingReq: IncomingMessage): boolean {
+    if (this.isRemoteOrTunneledRequest(incomingReq)) {
+      return true;
+    }
+    const reqHost = normalizeHost(headerText(incomingReq, "host") ?? "");
+    if (reqHost && !isLoopbackBind(reqHost)) {
+      return true;
+    }
+    const remoteAddr = incomingReq.socket?.remoteAddress?.replace(/^::ffff:/i, "");
+    if (remoteAddr && !isLoopbackBind(remoteAddr)) {
+      return true;
+    }
+    return false;
+  }
+
   private isRemoteOrTunneledRequest(incomingReq: IncomingMessage, opts: { isCompanionTls?: boolean } = {}): boolean {
     if (opts.isCompanionTls === true) {
       return true;
@@ -8624,10 +8639,11 @@ export class AncillaServer {
           const body = await this.readBody(req);
           const accountId = str(body["accountId"]) ?? accountIdParam;
           const codeFlow = body["codeFlow"] === true;
+          const remoteClient = this.isRemoteClientRequest(req);
           const key = `provider:${rawProvider}:${accountId ?? ""}`;
           const generation = (this.loginStartGenerations.get(key) ?? 0) + 1;
           this.loginStartGenerations.set(key, generation);
-          this.json(res, 200, await this.runProviderLogin(rawProvider, accountId, generation, { codeFlow }));
+          this.json(res, 200, await this.runProviderLogin(rawProvider, accountId, generation, { codeFlow, remoteClient }));
           return true;
         }
       }
@@ -15863,7 +15879,7 @@ export class AncillaServer {
     providerId: ProviderId,
     accountId: string | null,
     generation: number,
-    options: { codeFlow?: boolean } = {},
+    options: { codeFlow?: boolean; remoteClient?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     if (providerId === "api") {
       throw new HttpError(400, "API providers authenticate with an API key in Settings -> Providers.");
@@ -15960,7 +15976,6 @@ export class AncillaServer {
             attempt.message = `${descriptor.displayName} finished setting up, but could not be verified. Choose Try again.`;
             return;
           }
-          attempt.status = "waiting";
           attempt.message = `Starting ${descriptor.displayName} sign-in…`;
           await this.launchProviderLoginProcess({
             key,
@@ -15971,6 +15986,7 @@ export class AncillaServer {
             generation,
             attempt,
             codeFlow: options.codeFlow === true,
+            remoteClient: options.remoteClient === true,
           }).catch((err) => {
             if (attempt.status === "waiting" || attempt.status === "preparing") {
               attempt.status = "error";
@@ -16019,6 +16035,7 @@ export class AncillaServer {
       generation,
       attempt,
       codeFlow: options.codeFlow === true,
+      remoteClient: options.remoteClient === true,
     });
   }
 
@@ -16041,6 +16058,7 @@ export class AncillaServer {
       waiters?: (() => void)[];
     };
     codeFlow: boolean;
+    remoteClient?: boolean;
     retriedCodeFlow?: boolean;
   }): Promise<Record<string, unknown>> {
     const { key, providerId, accountId, account, probe, generation, attempt } = ctx;
@@ -16054,12 +16072,17 @@ export class AncillaServer {
     const loginEnv = Object.fromEntries(
       Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
     );
-    const remoteDeployment = !isLoopbackBind(this.options.host);
+    const remoteDeployment = !isLoopbackBind(this.options.host) || ctx.remoteClient === true;
     const headlessPosix =
       this.options.platform !== "win32" &&
       this.options.platform !== "darwin" &&
       !process.env["DISPLAY"] &&
       !process.env["WAYLAND_DISPLAY"];
+    const envDisablesBrowser =
+      Boolean(process.env["CI"]) ||
+      process.env["DEBIAN_FRONTEND"] === "noninteractive" ||
+      process.env["BROWSER"] === "www-browser" ||
+      (Boolean(process.env["SSH_CONNECTION"]) && this.options.platform !== "linux");
 
     const appendWslVar = (name: string) => {
       const currentWslEnv = loginEnv["WSLENV"]?.trim();
@@ -16072,7 +16095,7 @@ export class AncillaServer {
 
     const acpAuthMethodId = descriptor.acpAuthMethodId ?? null;
     const isAcpOAuth = Boolean(acpAuthMethodId);
-    const useCodeFlow = isAcpOAuth && (ctx.codeFlow || viaWsl || headlessPosix || remoteDeployment);
+    const useCodeFlow = isAcpOAuth && (ctx.codeFlow || viaWsl || headlessPosix || remoteDeployment || envDisablesBrowser);
 
     if (isAcpOAuth) {
       if (useCodeFlow) {
@@ -16177,7 +16200,7 @@ export class AncillaServer {
       let browserOpenSettleTimer: ReturnType<typeof setTimeout> | null = null;
       let stderrNotifyTimer: ReturnType<typeof setTimeout> | null = null;
       let completionTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        if (attempt.status === "waiting") {
+        if (attempt.status === "waiting" || attempt.status === "preparing") {
           attempt.status = "error";
           attempt.message = "Sign-in timed out.";
           notifyWaiters();
@@ -16206,8 +16229,11 @@ export class AncillaServer {
         if (settled) return;
         settled = true;
         clearTimers();
+        if (attempt.status === "preparing") {
+          attempt.status = "waiting";
+        }
         resolvePromise({
-          status: "waiting",
+          status: attempt.status,
           url: attempt.url ?? null,
           code: attempt.code ?? null,
           needsCodeInput: attempt.needsCodeInput ?? false,
@@ -16298,7 +16324,7 @@ export class AncillaServer {
               `Sign-in opened in your browser. Choose your ${descriptor.vendorName} account and approve access — Ancilla will finish automatically.`;
             browserOpenSettleTimer = setTimeout(() => {
               browserOpenSettleTimer = null;
-              if (!settled && attempt.status === "waiting") {
+              if (!settled && (attempt.status === "waiting" || attempt.status === "preparing")) {
                 resolveWaiting();
               }
             }, 1_500);
@@ -16335,7 +16361,7 @@ export class AncillaServer {
                 resolvePromise(fallbackPromise);
               } else {
                 void fallbackPromise.catch((err) => {
-                  if (attempt.status === "waiting") {
+                  if (attempt.status === "waiting" || attempt.status === "preparing") {
                     attempt.status = "error";
                     attempt.message = err instanceof Error ? err.message : String(err);
                     notifyWaiters();
@@ -16396,7 +16422,10 @@ export class AncillaServer {
         const prevUrl = attempt.url ?? null;
         if (parsed.url) {
           attempt.url = parsed.url;
-          if (!prevUrl && attempt.message?.startsWith("Starting ")) {
+          if (
+            !prevUrl &&
+            (attempt.message?.startsWith("Starting ") || attempt.message?.startsWith("Sign-in opened in your browser"))
+          ) {
             attempt.message = undefined;
           }
         }
@@ -16405,6 +16434,10 @@ export class AncillaServer {
         }
         if (parsed.needsCodeInput) {
           attempt.needsCodeInput = true;
+          attempt.canSwitchToCodeFlow = false;
+          if (attempt.message?.startsWith("Sign-in opened in your browser")) {
+            attempt.message = undefined;
+          }
         }
         if (isAcpOAuth && parsed.url && parsed.url !== prevUrl && settled && stderrNotifyTimer) {
           clearTimeout(stderrNotifyTimer);
@@ -16469,7 +16502,7 @@ export class AncillaServer {
           }
           return;
         }
-        if (attempt.status === "waiting") {
+        if (attempt.status === "waiting" || attempt.status === "preparing") {
           attempt.status = "error";
           const detail = extractLoginFailureMessage(accumulated);
           attempt.message = detail
