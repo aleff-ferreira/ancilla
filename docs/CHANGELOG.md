@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.47.0
+
+### New
+
+- **Synaptic Silicon Neural Orb (`packages/ui/src/components/ui/sourced.tsx`, `apps/web/src/theme.css`).** Replaced the Bohr-atom orbital loader in `PixelLoader` with a `32×32` hexagonal silicon die inspired by firing synapses and CMOS transistors, featuring counter-flowing perimeter bus currents, six staggered dendritic-transistor axonal discharge traces, traveling action-potential impulses, igniting peripheral terminals, an octagonal transistor gate collar, an incandescent diamond soma core, and full `prefers-reduced-motion` degradation.
+- **Bilateral Synaptic-Transistor Orchestrator Topology (`packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `OrchestratorRunRow.tsx`, `OrchestratorStudioModal.tsx`, `apps/web/src/theme.css`).** Rebuilt `OrchestratorBar` around a central Lead Coordinator nucleus with border-docked emitter pins radiating symmetrically to left and right specialist hemispheres via locked `SynapseBranchBus` SVGs, micro-transistor switching gate diamonds, 45°-beveled secondary PCB traces, and bidirectional photonic pulses, plus a dedicated `VerticalSynapticBus` for narrow containers; upgraded `OrchestratorLiveFlow` (`OrchestratorRunRow`) and `NeuralTopologyGraph` (`OrchestratorStudioModal`) with silicon dot-matrix substrates, midpoint micro-transistor vias, natural aspect-ratio SVG sizing, and non-overlapping two-line specialist nodes.
+
+### Changed
+
+- **Run Monitor & Unified Optical Progress System (`packages/ui/src/components/crew/*`, `packages/ui/src/components/palette/CommandPalette.tsx`, `packages/ui/src/components/composer/Composer.tsx`, `apps/web/src/theme.css`).** Renamed the Crew panel across user-facing headers, toggles, tooltips, resize handles, and the command palette to **Run Monitor** (`Mod+Shift+M`), added a proportional silicon-etched emerald-cyan `RunProgressConduit` beneath the summary banner, harmonized Timeline bars, live `now` cursors, Pulse sparklines, Sigil badges, Roster/Inspector share bars, active spinners, and Composer effort/auto-approve controls with Ancilla's emerald-cyan palette, balanced `KpiStrip` into symmetrical responsive grids (`2×3`, `3×2`, `6×1`), upgraded `PhaseRail` active beacons to miniature pulsing silicon gates, and defaulted historical completed orchestrator wave lists to collapsed while keeping live and latest runs expanded.
+
+### Fixed
+
+- **Broken orchestrator conduit seams & disappearing horizontal/vertical SVG gradients (`packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `OrchestratorRunRow.tsx`, `OrchestratorStudioModal.tsx`, `apps/web/src/theme.css`).** Permanently removed the `.orch-center-backbone` HTML hack and floating bridge path that misaligned between stacked cards, and converted SVG `<linearGradient>` strokes in `OrchestratorLiveFlow` and `NeuralTopologyGraph` to `gradientUnits="userSpaceOnUse"` so perfectly horizontal wave-to-wave edges and perfectly vertical single-specialist edges never vanish from zero-area bounding boxes.
+- **Run Monitor column misalignment, truncated wave gutter labels, concatenated names, and clipped footer hints (`packages/ui/src/components/crew/Roster.tsx`, `RosterRow.tsx`, `AgentName.tsx`, `Timeline.tsx`, `CrewPanel.tsx`).** Aligned `PhaseHead` directly onto `ROSTER_COLUMNS` so `Tokens`, `Time`, and per-phase `Share` progress bars sit strictly beneath their column headers, compacted orchestrator wave and research round gutter labels (`W1 Dispatch`, `W2 Verify`, `W3 Refine`, `R2 / 12`) to eliminate truncation inside the 74px Timeline gutter while keeping full names in tooltips, inserted a `·` separator in `AgentName` when a prefix lacks trailing punctuation, and tightened `ShortcutFooterTray` spacing so all seven keyboard hints fit cleanly inside 520px narrow panels.
+
 ## 0.46.3
 
 ### Fixed
