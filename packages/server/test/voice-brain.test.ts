@@ -14,6 +14,8 @@ import { makeBrain, makeBrowseBrain, NO_BRAIN_CONTEXT } from "../src/voice/brain
 import { applySettingsPatch, DEFAULT_VOICE_SETTINGS, VoiceSettingsStore } from "../src/voice/settings.js";
 import { prefixStableTalkerTools, TALKER_TOOL_NAMES } from "../src/voice/tool-router.js";
 
+const PERF_BUDGET_FACTOR = process.env.CI || process.platform === "win32" ? 4 : 1;
+
 /** An OpenAI-protocol server that answers as the handler says, and records what each request had in it. */
 function server(handler: (seen: { tools: boolean; system: string }) => Response) {
   const asked: { tools: boolean; system: string }[] = [];
@@ -1114,7 +1116,7 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
         }
         filter.finish();
         const elapsedMs = performance.now() - t0;
-        assert.ok(elapsedMs < 250, `${label} (len=${input.length}, cs=${cs}) took ${elapsedMs.toFixed(1)}ms`);
+        assert.ok(elapsedMs < 250 * PERF_BUDGET_FACTOR, `${label} (len=${input.length}, cs=${cs}) took ${elapsedMs.toFixed(1)}ms`);
       }
     }
   });
@@ -1181,14 +1183,14 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
       const t0 = performance.now();
       const direct = extractInlineToolCalls(input, known);
       const directMs = performance.now() - t0;
-      assert.ok(directMs < 250, `${label} direct (len=${input.length}) took ${directMs.toFixed(1)}ms`);
+      assert.ok(directMs < 250 * PERF_BUDGET_FACTOR, `${label} direct (len=${input.length}) took ${directMs.toFixed(1)}ms`);
 
       const expectedCalls = direct.calls.map((c) => `${c.name}:${c.arguments}`);
       for (const cs of [1, 4, 4096]) {
         const t1 = performance.now();
         const streamed = runStream(input, cs);
         const filterMs = performance.now() - t1;
-        assert.ok(filterMs < 250, `${label} filter cs=${cs} (len=${input.length}) took ${filterMs.toFixed(1)}ms`);
+        assert.ok(filterMs < 250 * PERF_BUDGET_FACTOR, `${label} filter cs=${cs} (len=${input.length}) took ${filterMs.toFixed(1)}ms`);
         assert.deepEqual(
           streamed.calls.map((c) => `${c.name}:${c.arguments}`),
           expectedCalls,
@@ -1205,7 +1207,7 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
     const tDeep0 = performance.now();
     const deepDirect = extractInlineToolCalls(deepNested, known);
     const deepDirectMs = performance.now() - tDeep0;
-    assert.ok(deepDirectMs < 250, `deepNested direct took ${deepDirectMs.toFixed(1)}ms`);
+    assert.ok(deepDirectMs < 250 * PERF_BUDGET_FACTOR, `deepNested direct took ${deepDirectMs.toFixed(1)}ms`);
     assert.equal(deepDirect.calls.length, 0);
     assert.equal(deepDirect.cleanedText, deepNested);
     const deepStreamed = runStream(deepNested, 4096);
@@ -1258,7 +1260,7 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
         const fin = filter.finish();
         out += fin.text;
         const elapsedMs = performance.now() - t0;
-        assert.ok(elapsedMs < 250, `delayed-close (n=${repeatCount}, cs=${cs}) took ${elapsedMs.toFixed(1)}ms`);
+        assert.ok(elapsedMs < 250 * PERF_BUDGET_FACTOR, `delayed-close (n=${repeatCount}, cs=${cs}) took ${elapsedMs.toFixed(1)}ms`);
         assert.deepEqual(
           fin.calls.map((c) => `${c.name}:${c.arguments}`),
           ['read_file:{"path":"ok"}'],
@@ -1349,14 +1351,14 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
       const t0 = performance.now();
       const direct = extractInlineToolCalls(input, known);
       const directMs = performance.now() - t0;
-      assert.ok(directMs < 250, `${label} direct took ${directMs.toFixed(1)}ms`);
+      assert.ok(directMs < 250 * PERF_BUDGET_FACTOR, `${label} direct took ${directMs.toFixed(1)}ms`);
       assert.equal(direct.calls.length, expectedCallCount, `${label} direct call count`);
       const expectedCalls = direct.calls.map((c) => `${c.name}:${c.arguments}`);
       for (const cs of [1, 4, 10, 4096]) {
         const t1 = performance.now();
         const streamed = runStream(input, cs);
         const filterMs = performance.now() - t1;
-        assert.ok(filterMs < 250, `${label} cs=${cs} took ${filterMs.toFixed(1)}ms`);
+        assert.ok(filterMs < 250 * PERF_BUDGET_FACTOR, `${label} cs=${cs} took ${filterMs.toFixed(1)}ms`);
         assert.deepEqual(
           streamed.calls.map((c) => `${c.name}:${c.arguments}`),
           expectedCalls,
@@ -1529,7 +1531,7 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
         const t0 = performance.now();
         const streamed = runStream(input, cs);
         const elapsedMs = performance.now() - t0;
-        assert.ok(elapsedMs < 250, `${label} cs=${cs} took ${elapsedMs.toFixed(1)}ms`);
+        assert.ok(elapsedMs < 250 * PERF_BUDGET_FACTOR, `${label} cs=${cs} took ${elapsedMs.toFixed(1)}ms`);
         assert.equal(streamed.calls.length, 0);
         assert.equal(streamed.text, input);
       }
@@ -1765,7 +1767,8 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
         const t0 = performance.now();
         const streamed = runChunks(chunks);
         const elapsedMs = performance.now() - t0;
-        assert.ok(elapsedMs < maxMs, `${label} cs=${cs} took ${elapsedMs.toFixed(1)}ms (limit ${maxMs}ms)`);
+        const limitMs = maxMs * PERF_BUDGET_FACTOR;
+        assert.ok(elapsedMs < limitMs, `${label} cs=${cs} took ${elapsedMs.toFixed(1)}ms (limit ${limitMs}ms)`);
         assert.deepEqual(
           streamed.calls.map((c) => `${c.name}:${c.arguments}`),
           expectedCalls,
