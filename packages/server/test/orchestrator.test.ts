@@ -25,7 +25,7 @@ import {
   resolveTrustedMediaFetchTargets,
 } from "../src/orchestrator/runner.js";
 import { extractModelMetadataFromOpenAiPayload } from "../src/companion/fleet.js";
-import { buildMeshModelCatalog } from "../src/companion/mesh.js";
+import { buildMeshModelCatalog, handleMeshRequest, MeshCache } from "../src/companion/mesh.js";
 import { discoveredModelToFleetDetails, type DiscoveredLocalModel } from "../src/runtime/catalog.js";
 import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
 import { runTurn } from "../src/research/turn.js";
@@ -4063,5 +4063,100 @@ describe("CALM-V Phase 1 server security & host hardening", () => {
     assert.equal(tailnetCanon.isCanonicalDuplicate, true, "tailnet raw canonical duplicate must be flagged when alias exists");
     assert.deepEqual(tailnetAlias.profile.residentGpus, [], "local host residentGpus must NOT leak onto tailnet peer models");
     assert.equal(tailnetAlias.profile.parallelSlots, 1, "tailnet peer must keep its own parallelSlots instead of local host's");
+
+    // 4. TRUE 5-layer live HTTP end-to-end:
+    //    discoveredModelToFleetDetails -> handleMeshRequest(GET /api/mesh/v1/models) -> ApiAgentHost(model/list) -> buildOrchestratorCatalog
+    //    including quantized canonical model IDs without explicit canonical_id on the raw entry!
+    const meshCache = new MeshCache();
+    const meshServer = createServer(async (req, res) => {
+      const urlPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      const handled = await handleMeshRequest(req, res, urlPath, {
+        version: "0.46.3",
+        cache: meshCache,
+        backendConfig: () => ({ backendApiKeys: {} }),
+        probe: async () => ({ status: 0, body: "" }),
+        localRuntime: {
+          enabled: true,
+          asFleetModelServer: async () => ({
+            id: "ancilla-local:runtime",
+            kind: "ancilla-local",
+            label: "Ancilla Local Runtime",
+            baseUrl: "http://127.0.0.1/ancilla-local/v1",
+            reachable: true,
+            models: ["medgemma", "unsloth/medgemma-26b-gguf", "unsloth/medgemma-26b-gguf:Q4_K_M"],
+            modelDetails: {
+              medgemma: fleetDetailsAlias,
+              "unsloth/medgemma-26b-gguf": fleetDetailsCanonical,
+              "unsloth/medgemma-26b-gguf:Q4_K_M": {
+                displayName: "unsloth/medgemma-26b-gguf:Q4_K_M",
+                hasVision: true,
+                supportsTools: true,
+                parallelSlots: 1,
+                contextLength: 131_072,
+              },
+            },
+            requiresAuth: false,
+          }),
+        } as any,
+      });
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    });
+    await new Promise<void>((resolve) => meshServer.listen(0, "127.0.0.1", resolve));
+    const meshAddr = meshServer.address();
+    assert.ok(meshAddr && typeof meshAddr === "object");
+    const meshBaseUrl = `http://127.0.0.1:${meshAddr.port}/api/mesh/v1`;
+    const apiHost = new ApiAgentHost({
+      apiKind: "openai",
+      baseUrl: meshBaseUrl,
+      local: true,
+      resolveApiKey: () => null,
+    });
+    await apiHost.start("0.46.3");
+    try {
+      const apiManager = new SessionManager(apiHost.connection, { providerId: apiHost.providerId });
+      const listed = (await apiManager.listModels(undefined)) as { models: Record<string, unknown>[] };
+      const apiAlias = listed.models.find((m) => m["modelId"] === "medgemma");
+      const apiCanon = listed.models.find((m) => m["modelId"] === "unsloth/medgemma-26b-gguf");
+      const apiQuant = listed.models.find((m) => m["modelId"] === "unsloth/medgemma-26b-gguf:Q4_K_M");
+      assert.ok(apiAlias && apiCanon && apiQuant, "ApiAgentHost must return all 3 mesh models");
+      assert.equal(apiAlias["canonicalId"], "unsloth/medgemma-26b-gguf");
+      assert.equal(apiAlias["aliasFor"], "unsloth/medgemma-26b-gguf:Q4_K_M");
+      assert.equal(apiCanon["canonicalId"], "unsloth/medgemma-26b-gguf");
+
+      const e2eCatalog = await buildOrchestratorCatalog({
+        listProviders: async () => ({
+          providers: [
+            {
+              id: "api",
+              displayName: "API / Tailnet",
+              accounts: [
+                {
+                  id: "api-tailnet-e2e",
+                  name: "Workstation Peer",
+                  providerId: "api",
+                  apiKind: "openai",
+                  apiBaseUrl: "https://peer-workstation.tail66f23f.ts.net:8787/api/mesh/v1",
+                  hasApiKey: false,
+                },
+              ],
+            },
+          ],
+        }),
+        resolveModelsForScope: async () => listed,
+      });
+      const e2eAlias = e2eCatalog.models.find((m) => m.modelId === "medgemma");
+      const e2eCanon = e2eCatalog.models.find((m) => m.modelId === "unsloth/medgemma-26b-gguf");
+      const e2eQuant = e2eCatalog.models.find((m) => m.modelId === "unsloth/medgemma-26b-gguf:Q4_K_M");
+      assert.ok(e2eAlias && e2eCanon && e2eQuant);
+      assert.equal(e2eAlias.isCanonicalDuplicate, false);
+      assert.equal(e2eCanon.isCanonicalDuplicate, true, "unquantized canonical must be flagged duplicate via live mesh+ApiAgentHost");
+      assert.equal(e2eQuant.isCanonicalDuplicate, true, "quantized canonical (:Q4_K_M) must also be flagged duplicate when alias exists");
+    } finally {
+      await apiHost.close();
+      await new Promise<void>((resolve) => meshServer.close(() => resolve()));
+    }
   });
 });

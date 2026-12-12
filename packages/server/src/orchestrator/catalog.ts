@@ -279,7 +279,11 @@ export async function buildOrchestratorCatalog(
     const aliasedCanonicals = new Set<string>();
     if (target.locality === "local" && localStatus) {
       for (const m of localStatus.models) {
-        if (m.aliasFor) aliasedCanonicals.add(m.canonicalId.toLowerCase());
+        if (m.aliasFor) {
+          aliasedCanonicals.add(m.canonicalId.toLowerCase());
+          aliasedCanonicals.add(m.aliasFor.toLowerCase());
+          aliasedCanonicals.add(stripQuantSuffix(m.aliasFor).toLowerCase());
+        }
       }
     }
     if (target.locality === "local" || target.locality === "tailnet") {
@@ -288,6 +292,7 @@ export async function buildOrchestratorCatalog(
         if (!rawAliasFor) continue;
         const rawCanonicalId = readStrField(raw, "canonicalId", "canonical_id");
         aliasedCanonicals.add((rawCanonicalId ?? stripQuantSuffix(rawAliasFor)).toLowerCase());
+        aliasedCanonicals.add(rawAliasFor.toLowerCase());
         aliasedCanonicals.add(stripQuantSuffix(rawAliasFor).toLowerCase());
       }
     }
@@ -309,10 +314,11 @@ export async function buildOrchestratorCatalog(
         (rawAliasFor ? stripQuantSuffix(rawAliasFor) : null);
       const aliasFor = localMeta?.aliasFor ?? rawAliasFor;
       const effectiveCanonForDup = (canonicalId ?? modelId).toLowerCase();
+      const effectiveCanonStripped = stripQuantSuffix(canonicalId ?? modelId).toLowerCase();
       const isCanonicalDuplicate = Boolean(
         (target.locality === "local" || target.locality === "tailnet") &&
           !aliasFor &&
-          aliasedCanonicals.has(effectiveCanonForDup),
+          (aliasedCanonicals.has(effectiveCanonForDup) || aliasedCanonicals.has(effectiveCanonStripped)),
       );
 
       const displayLabel =

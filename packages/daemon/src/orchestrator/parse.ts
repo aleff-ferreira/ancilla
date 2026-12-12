@@ -157,6 +157,7 @@ export function isIndependentVerification(params: {
   executors?: readonly CompiledExecutorSpec[];
   allowSingleExecutorSelfAudit?: boolean;
   requireCrossFamily?: boolean;
+  unavailableAgentKeys?: ReadonlySet<string>;
 }): boolean {
   const executors = params.executors ?? [];
   const nonVisual = executors.filter((e) => e.profile.tier !== "visual" && e.executionMode !== "visual");
@@ -171,7 +172,10 @@ export function isIndependentVerification(params: {
     const target = nonVisual.find((e) => e.agentKey === params.targetAgentKey);
     if (verifier && target) {
       const hasCrossFamilyPeer = nonVisual.some(
-        (e) => e.agentKey !== target.agentKey && e.profile.family !== target.profile.family,
+        (e) =>
+          e.agentKey !== target.agentKey &&
+          e.profile.family !== target.profile.family &&
+          !(params.unavailableAgentKeys?.has(e.agentKey)),
       );
       if (hasCrossFamilyPeer && verifier.profile.family === target.profile.family) {
         return false;
@@ -316,7 +320,12 @@ function escapeRegExp(text: string): string {
 
 function hasTokenBoundaryMatch(haystack: string, needle: string): boolean {
   if (!needle) return false;
-  const re = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(needle)}(?=$|[^a-z0-9_-])`, "i");
+  // Guard both alphanumeric/dash/underscore boundaries and dot-separated version suffixes
+  // so e.g. "gpt-5" never falsely matches "gpt-5.4-turbo" and "MEDGEMMA" never matches "MEDGEMMA-2".
+  const re = new RegExp(
+    `(?:^|[^a-z0-9_-])(?<![a-z0-9]\\.)${escapeRegExp(needle)}(?=$|[^a-z0-9_-])(?!\\.[a-z0-9])`,
+    "i",
+  );
   return re.test(haystack);
 }
 
@@ -369,34 +378,53 @@ function resolveExecutor(
   const pickedLabel = pickUnusedFirst(exactLabelMatches);
   if (pickedLabel) return pickedLabel;
 
-  // 5. Fallback boundary-checked match on callsign / modelId / displayLabel sorted by descending length
-  //    so "MEDGEMMA-2" always matches before "MEDGEMMA" and never collides onto a prefix sibling.
-  const candidates: Array<{ ex: CompiledExecutorSpec; token: string; priority: number }> = [];
-  for (const ex of executors) {
-    const cs = ex.callsign.trim().toLowerCase();
-    const mid = ex.modelId.trim().toLowerCase();
-    const lbl = ex.displayLabel.trim().toLowerCase();
-    if (cs) candidates.push({ ex, token: cs, priority: 0 });
-    if (mid && mid !== cs) candidates.push({ ex, token: mid, priority: 1 });
-    if (lbl && lbl !== cs && lbl !== mid) candidates.push({ ex, token: lbl, priority: 2 });
-  }
-  candidates.sort((a, b) => {
-    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (usedWaveKeys) {
-      const aUsed = usedWaveKeys.has(a.ex.agentKey) ? 1 : 0;
-      const bUsed = usedWaveKeys.has(b.ex.agentKey) ? 1 : 0;
-      if (aUsed !== bUsed) return aUsed - bUsed;
-    }
-    return 0;
-  });
-  for (const cand of candidates) {
-    if (hasTokenBoundaryMatch(norm, cand.token)) {
+  // 5. Fallback boundary-checked match in strict specificity order:
+  //    (a) Unique callsign tokens first (descending length so "MEDGEMMA-2" always beats "MEDGEMMA"
+  //        and never loses to a longer shared displayLabel in e.g. "MedGemma 26B (MEDGEMMA-2)"),
+  //    (b) modelId tokens (descending length, preferring unused wave keys for duplicate modelIds),
+  //    (c) displayLabel tokens (descending length, preferring unused wave keys).
+  const matchTier = (
+    extractToken: (ex: CompiledExecutorSpec) => string,
+    allowDuplicateModelDisambig: boolean,
+  ): CompiledExecutorSpec | null => {
+    const tierCandidates = executors
+      .map((ex) => ({ ex, token: extractToken(ex).trim().toLowerCase() }))
+      .filter((c) => c.token.length > 0)
+      .sort((a, b) => {
+        if (b.token.length !== a.token.length) return b.token.length - a.token.length;
+        if (usedWaveKeys) {
+          const aUsed = usedWaveKeys.has(a.ex.agentKey) ? 1 : 0;
+          const bUsed = usedWaveKeys.has(b.ex.agentKey) ? 1 : 0;
+          if (aUsed !== bUsed) return aUsed - bUsed;
+        }
+        return 0;
+      });
+    for (const cand of tierCandidates) {
+      if (!hasTokenBoundaryMatch(norm, cand.token)) continue;
+      if (
+        allowDuplicateModelDisambig &&
+        usedWaveKeys?.has(cand.ex.agentKey) &&
+        cand.token === cand.ex.modelId.trim().toLowerCase()
+      ) {
+        const sameModelPeers = executors.filter(
+          (e) => e.modelId.trim().toLowerCase() === cand.token,
+        );
+        if (sameModelPeers.length > 1) {
+          const unusedPeer = sameModelPeers.find((e) => !usedWaveKeys.has(e.agentKey));
+          if (unusedPeer) return unusedPeer;
+        }
+      }
       return cand.ex;
     }
-  }
+    return null;
+  };
 
-  return null;
+  return (
+    matchTier((e) => e.callsign, true) ??
+    matchTier((e) => e.modelId, true) ??
+    matchTier((e) => e.displayLabel, false) ??
+    null
+  );
 }
 
 const MODE_PRIVILEGE_RANK: Readonly<Record<Exclude<ExecutorMode, "visual">, number>> = {
@@ -456,6 +484,7 @@ export function parseWaveDecision(
     executors: readonly CompiledExecutorSpec[];
     knownArtifactIds: ReadonlySet<string>;
     artifactAuthors?: ReadonlyMap<string, string>;
+    unavailableAgentKeys?: ReadonlySet<string>;
     workspaceAccess: OrchestratorWorkspaceAccess;
     maxDispatches?: number;
   },
@@ -621,6 +650,25 @@ export function parseWaveDecision(
         }
       }
     }
+    if (action === "verify" && verifyArtifactId === null && dependsOnArtifacts.length > 0) {
+      const preferredDep = opts.artifactAuthors
+        ? dependsOnArtifacts.find((depId) => {
+            const authorKey = opts.artifactAuthors!.get(depId);
+            return (
+              authorKey !== undefined &&
+              isIndependentVerification({
+                verifierAgentKey: resolved.agentKey,
+                targetAgentKey: authorKey,
+                executors: opts.executors,
+                allowSingleExecutorSelfAudit: true,
+                requireCrossFamily: true,
+                unavailableAgentKeys: opts.unavailableAgentKeys,
+              })
+            );
+          })
+        : undefined;
+      verifyArtifactId = preferredDep ?? dependsOnArtifacts[0] ?? null;
+    }
     if (verifyArtifactId && !dependsOnArtifacts.includes(verifyArtifactId)) {
       dependsOnArtifacts.push(verifyArtifactId);
     }
@@ -634,18 +682,21 @@ export function parseWaveDecision(
         executors: opts.executors,
         allowSingleExecutorSelfAudit: true,
         requireCrossFamily: true,
+        unavailableAgentKeys: opts.unavailableAgentKeys,
       });
       if (!isValidVerifier) {
         const validVerifiers = opts.executors
           .filter(
             (e) =>
               e.executionMode !== "visual" &&
+              !(opts.unavailableAgentKeys?.has(e.agentKey)) &&
               isIndependentVerification({
                 verifierAgentKey: e.agentKey,
                 targetAgentKey: targetAuthorKey,
                 executors: opts.executors,
                 allowSingleExecutorSelfAudit: false,
                 requireCrossFamily: true,
+                unavailableAgentKeys: opts.unavailableAgentKeys,
               }),
           )
           .map((e) => `"${e.agentKey}" (${e.callsign})`);

@@ -201,26 +201,39 @@ function getEligibleParticipationExecutors(
   return executors.filter((e) => !isPureVisualUpscaler(e) || hasVisualMediaYet);
 }
 
+function getUnavailableExecutorKeys(
+  waves: readonly OrchestratorWaveRecord[],
+  blackboard: readonly OrchestratorArtifact[],
+  minWaveExclusive = 0,
+): Set<string> {
+  const activeAgentKeys = new Set(blackboard.filter((a) => isArtifactActive(a)).map((a) => a.agentKey));
+  const unavailable = new Set<string>();
+  for (const w of waves) {
+    if (w.wave <= minWaveExclusive) continue;
+    for (const d of w.dispatches) {
+      if ((d.status === "failed" || d.status === "timed_out") && !activeAgentKeys.has(d.agentKey)) {
+        unavailable.add(d.agentKey);
+      }
+    }
+  }
+  return unavailable;
+}
+
 function getUnutilizedSelectedExecutors(params: {
   executors: readonly CompiledExecutorSpec[];
   blackboard: readonly OrchestratorArtifact[];
   waves?: readonly OrchestratorWaveRecord[];
   excludeAttemptedKeys?: ReadonlySet<string>;
   excludeFailed?: boolean;
+  minWaveExclusive?: number;
 }): CompiledExecutorSpec[] {
   const activeAgentKeys = new Set(
     params.blackboard.filter((a) => isArtifactActive(a)).map((a) => a.agentKey),
   );
-  const failedKeys = new Set<string>();
-  if (params.excludeFailed && params.waves) {
-    for (const w of params.waves) {
-      for (const d of w.dispatches) {
-        if (d.status === "failed" || d.status === "timed_out") {
-          failedKeys.add(d.agentKey);
-        }
-      }
-    }
-  }
+  const failedKeys =
+    params.excludeFailed && params.waves
+      ? getUnavailableExecutorKeys(params.waves, params.blackboard, params.minWaveExclusive ?? 0)
+      : new Set<string>();
   const eligible = getEligibleParticipationExecutors(params.executors, params.blackboard);
   return eligible.filter(
     (e) =>
@@ -305,6 +318,7 @@ function findUnresolvedVerifications(
   if (verifications.length === 0) return [];
   const artById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
   const executors = view.blueprint?.executors;
+  const unavailableAgentKeys = getUnavailableExecutorKeys(view.waves, view.blackboard);
   const depsByArtifact = new Map<string, Set<string>>();
   for (const w of view.waves) {
     for (const d of w.dispatches) {
@@ -327,6 +341,7 @@ function findUnresolvedVerifications(
           verifierAgentKey: later.agentKey,
           targetAgentKey: laterTarget.agentKey,
           executors,
+          unavailableAgentKeys,
         })
       ) {
         return false;
@@ -355,6 +370,7 @@ export function computeArtifactWeights(
 ): Array<{ artifactId: string; callsign: string; weight: number; reasons: string[] }> {
   const artById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
   const executors = view.blueprint?.executors;
+  const unavailableAgentKeys = getUnavailableExecutorKeys(view.waves, view.blackboard);
   const verdictByTarget = new Map<string, OrchestratorArtifact["verdict"]>();
   for (const art of view.blackboard) {
     if (art.verifiedArtifactId && art.verdict) {
@@ -365,6 +381,8 @@ export function computeArtifactWeights(
           verifierAgentKey: art.agentKey,
           targetAgentKey: target.agentKey,
           executors,
+          allowSingleExecutorSelfAudit: false,
+          unavailableAgentKeys,
         });
       // Self-verification must NEVER grant the "verified" boost; negative critiques still register conservatively.
       if (art.verdict === "verified" && !independent) continue;
@@ -480,6 +498,7 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
   }
 
   const artById = new Map(allBlackboard.map((a) => [a.artifactId, a]));
+  const unavailableAgentKeys = getUnavailableExecutorKeys(view.waves, allBlackboard);
   const primaryNonVisual = blackboard.filter((a) => a.verifiedArtifactId === null && a.mode !== "visual");
   const verifications = blackboard.filter((a) => a.verifiedArtifactId !== null && a.verdict !== null);
   const independentVerifications = verifications.filter((v) => {
@@ -489,6 +508,7 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
       verifierAgentKey: v.agentKey,
       targetAgentKey: target.agentKey,
       executors: view.blueprint.executors,
+      unavailableAgentKeys,
     });
   });
   const unresolvedVerifications = findUnresolvedVerifications(view);
@@ -527,7 +547,9 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
   const activeAgentKeys = new Set(blackboard.map((a) => a.agentKey));
   const eligibleExecutors = getEligibleParticipationExecutors(view.blueprint.executors, blackboard);
   const enforceParticipationInConv =
-    eligibleExecutors.length >= 2 && view.resilience?.activeRegime !== "direct-single";
+    eligibleExecutors.length >= 2 &&
+    view.resilience?.activeRegime !== "direct-single" &&
+    view.resilience?.activeRegime !== "peer-handoff";
   const unutilizedExecutors = enforceParticipationInConv
     ? eligibleExecutors.filter((e) => !activeAgentKeys.has(e.agentKey))
     : [];
@@ -950,7 +972,7 @@ function mergeHypotheses(
 
 export function isRetryableTransientError(errText: string | null): boolean {
   if (!errText) return false;
-  return /stalled|timed?\s*out|could not be reached|econnreset|socket hang up|empty response|runtime_busy|all gpus are busy|actively serving|loading model|\b(?:409|429|502|503|504)\b/i.test(errText);
+  return /stalled|timed?\s*out|could not be reached|econnreset|socket hang up|empty response|runtime_busy|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|loading model|currently loading|is no longer ready|stopped before request lease|temporarily unavailable|service unavailable|overloaded|\b(?:408|409|429|502|503|504)\b/i.test(errText);
 }
 
 function buildAutoVerificationDecision(
@@ -960,6 +982,7 @@ function buildAutoVerificationDecision(
     onlyCertaintyUncertain?: boolean;
     priorityArtifactIds?: ReadonlySet<string>;
     attemptedVerifyArtifactIds?: ReadonlySet<string>;
+    unavailableAgentKeys?: ReadonlySet<string>;
     maxDispatches?: number;
   } = {},
 ): OrchestratorWaveDecision | null {
@@ -975,6 +998,7 @@ function buildAutoVerificationDecision(
         verifierAgentKey: a.agentKey,
         targetAgentKey: target.agentKey,
         executors,
+        unavailableAgentKeys: opts.unavailableAgentKeys,
       })
     ) {
       verifiedIds.add(a.verifiedArtifactId);
@@ -1000,12 +1024,14 @@ function buildAutoVerificationDecision(
     const targetFamily = targetExec?.profile.family ?? null;
     const pool = executors.filter((e) => {
       if (e.agentKey === target.agentKey || e.executionMode === "visual") return false;
+      if (opts.unavailableAgentKeys?.has(e.agentKey)) return false;
       if (
         !isIndependentVerification({
           verifierAgentKey: e.agentKey,
           targetAgentKey: target.agentKey,
           executors,
           allowSingleExecutorSelfAudit: false,
+          unavailableAgentKeys: opts.unavailableAgentKeys,
         })
       ) {
         return false;
@@ -1069,29 +1095,33 @@ function buildAutoVerificationDecision(
         break;
       }
     }
-    // Also engage additional unutilized independent executors in the same verification wave
-    // so multiple unutilized user-selected peers (e.g. MEDGEMMA + MEDGEMMA-2) participate rather than stopping after 1!
-    if (selectedPairs.length > 0 && selectedPairs.length < maxDispatches) {
-      const secondaryCandidates = [...candidates].reverse();
-      while (selectedPairs.length < maxDispatches) {
-        let added = false;
-        for (const cand of secondaryCandidates) {
-          if (selectedPairs.length >= maxDispatches) break;
-          const extra = pickVerifier(cand, true, usedVerifierKeys, { onlyUnutilized: true });
-          if (extra) {
-            const lens =
-              ORTHOGONAL_FALLBACK_LENSES[selectedPairs.length % ORTHOGONAL_FALLBACK_LENSES.length]!.perspective;
-            selectedPairs.push({
-              target: cand,
-              verifier: extra,
-              perspective: `${extra.role} · ${lens}`,
-            });
-            usedVerifierKeys.add(extra.agentKey);
-            added = true;
-          }
+  }
+
+  // Also engage additional unutilized independent executors in the same verification wave
+  // (whether triggered by certainty gating or strict verification) so multiple unutilized
+  // user-selected peers (e.g. MEDGEMMA + MEDGEMMA-2) participate rather than stopping after 1!
+  if (selectedPairs.length > 0 && selectedPairs.length < maxDispatches) {
+    const secondaryCandidates = opts.onlyCertaintyUncertain
+      ? uncertainCandidates
+      : [...candidates].reverse();
+    while (selectedPairs.length < maxDispatches) {
+      let added = false;
+      for (const cand of secondaryCandidates) {
+        if (selectedPairs.length >= maxDispatches) break;
+        const extra = pickVerifier(cand, !opts.onlyCertaintyUncertain, usedVerifierKeys, { onlyUnutilized: true });
+        if (extra) {
+          const lens =
+            ORTHOGONAL_FALLBACK_LENSES[selectedPairs.length % ORTHOGONAL_FALLBACK_LENSES.length]!.perspective;
+          selectedPairs.push({
+            target: cand,
+            verifier: extra,
+            perspective: `${extra.role} · ${lens}`,
+          });
+          usedVerifierKeys.add(extra.agentKey);
+          added = true;
         }
-        if (!added) break;
       }
+      if (!added) break;
     }
   }
 
@@ -1178,6 +1208,7 @@ function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
     tags.push(`Cross-Family Collaboration (${contributingFamilies.size} families)`);
   }
   const artById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
+  const unavailableAgentKeys = getUnavailableExecutorKeys(view.waves, view.blackboard);
   if (
     view.blackboard.some((a) => {
       if (a.verifiedArtifactId === null) return false;
@@ -1188,6 +1219,7 @@ function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
         targetAgentKey: target.agentKey,
         executors: view.blueprint.executors,
         allowSingleExecutorSelfAudit: false,
+        unavailableAgentKeys,
       });
     })
   ) {
@@ -1209,6 +1241,7 @@ function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
           targetAgentKey: target.agentKey,
           executors: view.blueprint.executors,
           allowSingleExecutorSelfAudit: false,
+          unavailableAgentKeys,
         })
       );
     })
@@ -1680,11 +1713,13 @@ export async function runOrchestratorEngine(
   const maxWaveDispatches = Math.max(config.maxParallel, blueprint.executors.length);
   const enforceSelectedParticipation = tm.getRegime() === "coordinated-team" && !input.taskProfile;
   const forcedParticipationAgentKeys = new Set<string>();
+  let resumedWaveFloor = 0;
 
   const buildParticipationDispatchesForMissing = (
     missingExecs: readonly CompiledExecutorSpec[],
     existingDispatches: readonly PlannedDispatch[],
     currentBlackboard: readonly OrchestratorArtifact[],
+    unavailableAgentKeys?: ReadonlySet<string>,
   ): PlannedDispatch[] => {
     const existingKeys = new Set(existingDispatches.map((d) => d.agentKey));
     const activeArtifacts = currentBlackboard.filter((a) => isArtifactActive(a));
@@ -1699,17 +1734,20 @@ export async function runOrchestratorEngine(
       existingKeys.add(ex.agentKey);
       const lens = ORTHOGONAL_FALLBACK_LENSES[(existingDispatches.length + i) % ORTHOGONAL_FALLBACK_LENSES.length]!;
       const mode = clampModeToAccess(ex.executionMode, effectiveAccess);
-      const latestPrimary = primaryNonVisualArtifacts[primaryNonVisualArtifacts.length - 1] ?? null;
-      const canIndependentlyVerify =
-        ex.executionMode !== "visual" &&
-        latestPrimary !== null &&
-        config.verificationPolicy !== "off" &&
-        isIndependentVerification({
-          verifierAgentKey: ex.agentKey,
-          targetAgentKey: latestPrimary.agentKey,
-          executors: blueprint.executors,
-          allowSingleExecutorSelfAudit: false,
-        });
+      const verifyTarget =
+        ex.executionMode !== "visual" && config.verificationPolicy !== "off"
+          ? ([...primaryNonVisualArtifacts]
+              .reverse()
+              .find((a) =>
+                isIndependentVerification({
+                  verifierAgentKey: ex.agentKey,
+                  targetAgentKey: a.agentKey,
+                  executors: blueprint.executors,
+                  allowSingleExecutorSelfAudit: false,
+                  unavailableAgentKeys,
+                }),
+              ) ?? null)
+          : null;
 
       if (ex.executionMode === "visual") {
         added.push({
@@ -1721,12 +1759,12 @@ export async function runOrchestratorEngine(
           verifyArtifactId: null,
           expectedOutput: "Visual media deliverable addressing the user mission.",
         });
-      } else if (canIndependentlyVerify && latestPrimary) {
+      } else if (verifyTarget) {
         const verifyMode: ExecutorMode =
           ex.profile.supportsTools && ex.executionMode !== "pure-inference" ? "read-only" : "pure-inference";
         added.push({
           agentKey: ex.agentKey,
-          taskTitle: `${ex.role} — Independent Analysis & Audit of ${latestPrimary.artifactId}`,
+          taskTitle: `${ex.role} — Independent Analysis & Audit of ${verifyTarget.artifactId}`,
           perspective: `${ex.role} · ${lens.perspective}`,
           instructions: [
             `You are a user-selected team member (${ex.callsign} · ${ex.displayLabel} · ${ex.role}) contributing an independent perspective under the lens **${lens.perspective}**.`,
@@ -1735,16 +1773,16 @@ export async function runOrchestratorEngine(
               : verifyMode === "pure-inference"
                 ? `Answer directly from the user mission and referenced Blackboard artifacts without invoking external tools.`
                 : `Inspect relevant workspace files/evidence directly to verify claims and surface independent domain insights.`,
-            `Contribute your own specialist analysis of the user mission and independently audit Artifact ${latestPrimary.artifactId} (${latestPrimary.callsign}) for gaps, counterexamples, or domain-specific corrections with an explicit verification verdict.`,
+            `Contribute your own specialist analysis of the user mission and independently audit Artifact ${verifyTarget.artifactId} (${verifyTarget.callsign}) for gaps, counterexamples, or domain-specific corrections with an explicit verification verdict.`,
             ``,
             `Mission:`,
             input.prompt,
           ].join("\n"),
           mode: clampModeToAccess(verifyMode, effectiveAccess),
-          dependsOnArtifacts: recentArtifactIds.includes(latestPrimary.artifactId)
+          dependsOnArtifacts: recentArtifactIds.includes(verifyTarget.artifactId)
             ? recentArtifactIds
-            : [...recentArtifactIds, latestPrimary.artifactId],
-          verifyArtifactId: latestPrimary.artifactId,
+            : [...recentArtifactIds, verifyTarget.artifactId],
+          verifyArtifactId: verifyTarget.artifactId,
           expectedOutput:
             "Independent specialist findings grounded in your domain strengths plus explicit verification verdict (verified / issues-found / contradicted).",
         });
@@ -1875,22 +1913,36 @@ export async function runOrchestratorEngine(
         family: blueprint.orchestrator.profile.family,
       });
     }
+    resumedWaveFloor = view.waves.reduce((max, w) => Math.max(max, w.wave), view.waves.length);
+    const resumedArtById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
     const depsByArtifactId = new Map<string, string[]>();
     for (const w of view.waves) {
       for (const d of w.dispatches) {
         const m = /^d(\d+)$/.exec(d.dispatchId);
         if (m) nextDispatchNumber = Math.max(nextDispatchNumber, Number(m[1]) + 1);
-        if (d.verifyArtifactId) attemptedVerifyArtifactIds.add(d.verifyArtifactId);
+        const wasInterrupted = d.status === "running" || d.status === "queued";
+        if (d.verifyArtifactId && !wasInterrupted && d.status !== "cancelled") {
+          const verifiedTarget = resumedArtById.get(d.verifyArtifactId);
+          if (
+            verifiedTarget &&
+            isIndependentVerification({
+              verifierAgentKey: d.agentKey,
+              targetAgentKey: verifiedTarget.agentKey,
+              executors: blueprint.executors,
+            })
+          ) {
+            attemptedVerifyArtifactIds.add(d.verifyArtifactId);
+          }
+        }
         if (d.artifactId && d.dependsOnArtifacts.length > 0) {
           depsByArtifactId.set(d.artifactId, [...d.dependsOnArtifacts]);
         }
-        if (d.status === "running" || d.status === "queued") {
+        if (wasInterrupted) {
           d.status = "cancelled";
           d.activity = "Interrupted before resume";
         }
       }
     }
-    const resumedArtById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
     for (const art of view.blackboard) {
       const m = /^A(\d+)$/.exec(art.artifactId);
       if (m) nextArtifactNumber = Math.max(nextArtifactNumber, Number(m[1]) + 1);
@@ -2282,6 +2334,7 @@ export async function runOrchestratorEngine(
           if (autoRec?.kind === "replan-restart") {
             hasVerificationWave = false;
             inRestartPhase = true;
+            forcedParticipationAgentKeys.clear();
             // Sync superseded Blackboard & resilience telemetry BEFORE Lead planning / peer-handoff reads it!
             emitUpdate();
           } else if (autoRec?.kind === "decision") {
@@ -2416,6 +2469,7 @@ export async function runOrchestratorEngine(
         }
 
       // 4. Standard Coordinated-Team Lead planning call (preserved for existing strategies & complex parallel work).
+      const currentUnavailableAgentKeys = getUnavailableExecutorKeys(view.waves, view.blackboard, resumedWaveFloor);
       if (!decision) {
         const knownArtifactIds = new Set(view.blackboard.map((a) => a.artifactId));
         const artifactAuthors = new Map(view.blackboard.map((a) => [a.artifactId, a.agentKey]));
@@ -2465,6 +2519,7 @@ export async function runOrchestratorEngine(
             executors: blueprint.executors,
             knownArtifactIds,
             artifactAuthors,
+            unavailableAgentKeys: currentUnavailableAgentKeys,
             workspaceAccess: tm.getWorkspaceAccess(),
             maxDispatches: maxWaveDispatches,
           });
@@ -2498,6 +2553,7 @@ export async function runOrchestratorEngine(
               executors: blueprint.executors,
               knownArtifactIds,
               artifactAuthors,
+              unavailableAgentKeys: currentUnavailableAgentKeys,
               workspaceAccess: tm.getWorkspaceAccess(),
               maxDispatches: maxWaveDispatches,
             });
@@ -2528,7 +2584,8 @@ export async function runOrchestratorEngine(
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
         } else {
           // Deterministic Convergence Controller fallback: if Lead planning JSON fails on Wave 2+ while
-          // high-value verification or contradiction resolution is pending, execute it cleanly rather than aborting!
+          // high-value verification, contradiction resolution, or selected-executor participation is pending,
+          // execute it cleanly rather than aborting!
           let deterministicFallback: OrchestratorWaveDecision | null = null;
           if (config.verificationPolicy !== "off" && view.blackboard.length > 0 && waveNum <= config.maxWaves) {
             const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
@@ -2545,8 +2602,44 @@ export async function runOrchestratorEngine(
               deterministicFallback = buildAutoVerificationDecision(view.blackboard, blueprint.executors, {
                 onlyCertaintyUncertain: false,
                 attemptedVerifyArtifactIds,
+                unavailableAgentKeys: currentUnavailableAgentKeys,
                 maxDispatches: maxWaveDispatches,
               });
+            }
+          }
+          if (
+            !deterministicFallback &&
+            enforceSelectedParticipation &&
+            !budgetLedger.exceeded &&
+            view.blackboard.length > 0 &&
+            waveNum <= config.maxWaves
+          ) {
+            const missingOnPlanFailure = getUnutilizedSelectedExecutors({
+              executors: blueprint.executors,
+              blackboard: view.blackboard,
+              waves: view.waves,
+              excludeAttemptedKeys: forcedParticipationAgentKeys,
+              excludeFailed: true,
+              minWaveExclusive: resumedWaveFloor,
+            });
+            if (missingOnPlanFailure.length > 0) {
+              const addedDispatches = buildParticipationDispatchesForMissing(
+                missingOnPlanFailure,
+                [],
+                view.blackboard,
+                currentUnavailableAgentKeys,
+              );
+              if (addedDispatches.length > 0) {
+                for (const d of addedDispatches) forcedParticipationAgentKeys.add(d.agentKey);
+                const missingNames = missingOnPlanFailure.map((e) => e.callsign).join(", ");
+                deterministicFallback = {
+                  thought: `Wave ${waveNum} planning failed (${planError ?? "invalid JSON"}); Convergence Controller engaging unutilized selected executor(s): ${missingNames}.`,
+                  action: addedDispatches.some((d) => d.verifyArtifactId !== null) ? "verify" : "dispatch",
+                  waveGoal: `Selected Team Participation (${missingNames})`,
+                  dispatches: addedDispatches,
+                  synthesisGuidance: null,
+                };
+              }
             }
           }
           if (deterministicFallback) {
@@ -2624,6 +2717,7 @@ export async function runOrchestratorEngine(
           if (autoRec?.kind === "replan-restart") {
             hasVerificationWave = false;
             inRestartPhase = true;
+            forcedParticipationAgentKeys.clear();
             emitUpdate();
             if (lastRestartEpoch !== tm.getStateEpoch()) {
               lastRestartEpoch = tm.getStateEpoch();
@@ -2654,6 +2748,7 @@ export async function runOrchestratorEngine(
                   verifierAgentKey: vv.agentKey,
                   targetAgentKey: later.agentKey,
                   executors: blueprint.executors,
+                  unavailableAgentKeys: currentUnavailableAgentKeys,
                 }),
             )
           ) {
@@ -2679,6 +2774,7 @@ export async function runOrchestratorEngine(
                 verifierAgentKey: v.agentKey,
                 targetAgentKey: a.agentKey,
                 executors: blueprint.executors,
+                unavailableAgentKeys: currentUnavailableAgentKeys,
               }),
           )
         ) {
@@ -2745,6 +2841,7 @@ export async function runOrchestratorEngine(
           onlyCertaintyUncertain,
           priorityArtifactIds: priorityVerifyIds,
           attemptedVerifyArtifactIds,
+          unavailableAgentKeys: currentUnavailableAgentKeys,
           maxDispatches: maxWaveDispatches,
         });
         if (autoVerify) {
@@ -2783,7 +2880,7 @@ export async function runOrchestratorEngine(
 
       // Selected-executor participation Exit Path 3 (premature synthesize):
       // Before allowing synthesis in interactive coordinated-team runs, ensure every eligible user-selected
-      // executor has participated (excluding models that already failed or were already force-dispatched).
+      // executor has participated (excluding models that already failed in this run or were already force-dispatched).
       if (
         decision.action === "synthesize" &&
         enforceSelectedParticipation &&
@@ -2797,9 +2894,15 @@ export async function runOrchestratorEngine(
           waves: view.waves,
           excludeAttemptedKeys: forcedParticipationAgentKeys,
           excludeFailed: true,
+          minWaveExclusive: resumedWaveFloor,
         });
         if (missingSelected.length > 0) {
-          const addedDispatches = buildParticipationDispatchesForMissing(missingSelected, [], view.blackboard);
+          const addedDispatches = buildParticipationDispatchesForMissing(
+            missingSelected,
+            [],
+            view.blackboard,
+            currentUnavailableAgentKeys,
+          );
           if (addedDispatches.length > 0) {
             for (const d of addedDispatches) forcedParticipationAgentKeys.add(d.agentKey);
             const missingNames = missingSelected.map((e) => e.callsign).join(", ");
@@ -2867,14 +2970,14 @@ export async function runOrchestratorEngine(
       }
 
       // Selected-executor participation Exit Paths 1 & 2:
-      // - fast-delegate Wave 1 (exits immediately after Wave 1)
+      // - fast-delegate (exits immediately after the executed wave, including Wave 1 or resumed/recovered waves)
       // - final-wave exhaustion (waveNum === config.maxWaves, last chance before synthesis)
       // Preserves staged Wave 1 -> Wave 2 pipelines in adaptive/pipeline-verify when waveNum < config.maxWaves.
       if (
         enforceSelectedParticipation &&
         !budgetLedger.exceeded &&
         decision.action !== "synthesize" &&
-        ((waveNum === 1 && config.strategy === "fast-delegate") || waveNum === config.maxWaves)
+        (config.strategy === "fast-delegate" || waveNum === config.maxWaves)
       ) {
         const plannedAgentKeys = new Set(decision.dispatches.map((d) => d.agentKey));
         const missingForFinalExit = getUnutilizedSelectedExecutors({
@@ -2883,18 +2986,20 @@ export async function runOrchestratorEngine(
           waves: view.waves,
           excludeAttemptedKeys: forcedParticipationAgentKeys,
           excludeFailed: true,
+          minWaveExclusive: resumedWaveFloor,
         }).filter((e) => !plannedAgentKeys.has(e.agentKey));
         if (missingForFinalExit.length > 0) {
           const addedDispatches = buildParticipationDispatchesForMissing(
             missingForFinalExit,
             decision.dispatches,
             view.blackboard,
+            currentUnavailableAgentKeys,
           );
           if (addedDispatches.length > 0) {
             for (const d of addedDispatches) forcedParticipationAgentKeys.add(d.agentKey);
             const missingNames = missingForFinalExit.map((e) => e.callsign).join(", ");
             deps.log?.(
-              `orchestrator: wave ${waveNum} (${config.strategy === "fast-delegate" && waveNum === 1 ? "fast-delegate" : "final wave"}) appended unutilized selected executor(s): ${missingNames}.`,
+              `orchestrator: wave ${waveNum} (${config.strategy === "fast-delegate" ? "fast-delegate" : "final wave"}) appended unutilized selected executor(s): ${missingNames}.`,
             );
             decision = {
               ...decision,
@@ -2910,6 +3015,7 @@ export async function runOrchestratorEngine(
           tm.supersedeAllForRestart(decision.thought || "Lead initiated clean-slate restart.", isoAt(deps.now()));
         }
         hasVerificationWave = false;
+        forcedParticipationAgentKeys.clear();
       }
 
       const waveKind: OrchestratorWaveRecord["kind"] =
@@ -3728,6 +3834,8 @@ export async function runOrchestratorEngine(
                     verifierAgentKey: artifact.agentKey,
                     targetAgentKey: targetArt.agentKey,
                     executors: blueprint.executors,
+                    allowSingleExecutorSelfAudit: false,
+                    unavailableAgentKeys: currentUnavailableAgentKeys,
                   })
                 ) {
                   recordCalibrationOutcome({
@@ -3871,6 +3979,7 @@ export async function runOrchestratorEngine(
                     verifierAgentKey: artifact.agentKey,
                     targetAgentKey: verifiedTarget.agentKey,
                     executors: blueprint.executors,
+                    unavailableAgentKeys: currentUnavailableAgentKeys,
                   })
                 ) {
                   hasVerificationWave = true;
@@ -4500,23 +4609,6 @@ export async function runOrchestratorEngine(
       return { status: "cancelled", view: cloneView(view), synthesis: null, failure: view.failure };
     }
 
-    if (!finalSynthesis) {
-      finalSynthesis = buildFallbackSynthesisFromBlackboard(
-        input.prompt,
-        view.blackboard.filter((a) => isArtifactActive(a)),
-        partialReason ?? "synthesis returned empty output",
-      );
-    } else {
-      // Preserve any verified Blackboard visual media links verbatim if the Lead omitted them.
-      const missingMedia = [...new Set(view.blackboard.filter((a) => isArtifactActive(a)).flatMap((a) => a.mediaMarkdown))].filter(
-        (md) => !finalSynthesis!.includes(md),
-      );
-      if (missingMedia.length > 0) {
-        finalSynthesis = `${finalSynthesis.trimEnd()}\n\n### Visual Deliverables\n${missingMedia.join("\n")}`;
-      }
-    }
-
-    finalizeEpisodeLearning();
     const activeArts = view.blackboard.filter((a) => isArtifactActive(a));
     if (enforceSelectedParticipation) {
       const missingFinal = getUnutilizedSelectedExecutors({
@@ -4528,6 +4620,24 @@ export async function runOrchestratorEngine(
         partialReason = partialReason ? `${partialReason} ${missingNote}` : missingNote;
       }
     }
+
+    if (!finalSynthesis) {
+      finalSynthesis = buildFallbackSynthesisFromBlackboard(
+        input.prompt,
+        activeArts,
+        partialReason ?? "synthesis returned empty output",
+      );
+    } else {
+      // Preserve any verified Blackboard visual media links verbatim if the Lead omitted them.
+      const missingMedia = [...new Set(activeArts.flatMap((a) => a.mediaMarkdown))].filter(
+        (md) => !finalSynthesis!.includes(md),
+      );
+      if (missingMedia.length > 0) {
+        finalSynthesis = `${finalSynthesis.trimEnd()}\n\n### Visual Deliverables\n${missingMedia.join("\n")}`;
+      }
+    }
+
+    finalizeEpisodeLearning();
     const hadTamperOrEscape =
       runHostEscapeDetected || activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
     if (hadTamperOrEscape && !partialReason) {

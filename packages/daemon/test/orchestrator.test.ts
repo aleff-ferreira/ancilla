@@ -1919,6 +1919,7 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
     assert.equal(upscalerWorkspaceFile.ok, true);
 
     const dispatchedInWave1: string[] = [];
+    const dispatchedInWave2: string[] = [];
     const fallbackOutcome = await runOrchestratorEngine(
       {
         runId: "vis-fallback-1",
@@ -1943,7 +1944,8 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
           return { text: "Done", usage: null };
         },
         runExecutor: async (req) => {
-          dispatchedInWave1.push(req.executor.modelId);
+          if (req.wave === 1) dispatchedInWave1.push(req.executor.modelId);
+          else if (req.wave === 2) dispatchedInWave2.push(req.executor.modelId);
           return {
             status: "completed",
             text: "![Icon](/api/mesh/media/concept.png)\n\nConfidence: high",
@@ -1958,6 +1960,11 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
     );
     assert.deepEqual(dispatchedInWave1, ["sensenova-u1.6"], "Wave 1 fallback must exclude pure upscaler when generator exists");
     assert.equal(fallbackOutcome.view.waves[0]?.dispatches.length, 1);
+    assert.deepEqual(
+      dispatchedInWave2,
+      ["kandinsky-imagesr"],
+      "Wave 2 participation fallback chains pure upscaler once Wave 1 produces visual media",
+    );
   });
 });
 
@@ -4412,5 +4419,714 @@ describe("Selected-executor participation, verification integrity, parser harden
     assert.equal(attempts, 2, "409 runtime_busy must automatically trigger serial retry");
     assert.equal(busyOutcome.status, "completed");
     assert.equal(busyOutcome.view.waves[0]?.dispatches[0]?.retried, true);
+  });
+
+  it("handles adversarial parser edge cases, Wave 2+ plan-failure participation fallback, resume with self-verify/interrupted/failed dispatches, single-executor weight/calibration guards, multi-verifier certainty audit, and offline cross-family fallback", async () => {
+    const catalog = buildWorkstationCatalog();
+    const threeCfg = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
+        executors: [
+          { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+          { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
+        ],
+        strategy: "adaptive",
+        verificationPolicy: "auto",
+        workspaceAccess: "read-only",
+        maxWaves: 4,
+        maxParallel: 3,
+      },
+      true,
+    );
+    const bp = compileTeamBlueprint({
+      orchestrator: threeCfg.orchestrator,
+      executors: threeCfg.executors,
+      catalog,
+      hardware: HARDWARE_2X4090,
+      strategy: threeCfg.strategy,
+      workspaceAccess: threeCfg.workspaceAccess,
+    });
+
+    // 1. resolveExecutor specificity: unique callsign "MEDGEMMA-2" MUST beat longer shared displayLabel in
+    //    "MedGemma 26B (MEDGEMMA-2)" and "MEDGEMMA-2 · MedGemma 26B"; "api/medgemma" twice disambiguates
+    //    across exec_2 and exec_3; dot-separated version suffixes like "gpt-5.4-turbo" never falsely match "gpt-5".
+    const parsedDisplayWithCallsign = parseWaveDecision(
+      JSON.stringify({
+        thought: "Use explicit display+callsign format",
+        action: "dispatch",
+        waveGoal: "Specificity check",
+        dispatches: [
+          { agentKey: "MedGemma 26B (MEDGEMMA-2)", taskTitle: "Second read", instructions: "Inspect sagittal" },
+          { agentKey: "MEDGEMMA · MedGemma 26B", taskTitle: "First read", instructions: "Inspect axial" },
+        ],
+      }),
+      { executors: bp.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only", maxDispatches: 3 },
+    );
+    assert.equal(parsedDisplayWithCallsign.ok, true);
+    if (parsedDisplayWithCallsign.ok) {
+      assert.equal(parsedDisplayWithCallsign.value.dispatches[0]?.agentKey, "exec_3", "MedGemma 26B (MEDGEMMA-2) must resolve to exec_3");
+      assert.equal(parsedDisplayWithCallsign.value.dispatches[1]?.agentKey, "exec_2", "MEDGEMMA · MedGemma 26B must resolve to exec_2");
+    }
+
+    const parsedPrefixedDup = parseWaveDecision(
+      JSON.stringify({
+        thought: "Prefixed duplicate modelId",
+        action: "dispatch",
+        waveGoal: "Disambiguate",
+        dispatches: [
+          { agentKey: "api/medgemma", taskTitle: "Pass 1", instructions: "Inspect axial" },
+          { agentKey: "api/medgemma", taskTitle: "Pass 2", instructions: "Inspect coronal" },
+        ],
+      }),
+      { executors: bp.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only", maxDispatches: 3 },
+    );
+    assert.equal(parsedPrefixedDup.ok, true);
+    if (parsedPrefixedDup.ok) {
+      assert.deepEqual(parsedPrefixedDup.value.dispatches.map((d) => d.agentKey), ["exec_2", "exec_3"]);
+    }
+
+    const gpt5OnlyBp = compileTeamBlueprint({
+      orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-5" },
+      executors: [{ providerId: "codex", accountId: null, modelId: "gpt-5", executionMode: "read-only" }],
+      catalog: [
+        makeCatalogEntry({ providerId: "codex", providerDisplayName: "Codex", modelId: "gpt-5", displayLabel: "GPT-5", locality: "cloud" }),
+      ],
+    });
+    const dotBoundary = parseWaveDecision(
+      JSON.stringify({
+        thought: "Unknown version",
+        action: "dispatch",
+        waveGoal: "Reject unknown",
+        dispatches: [{ agentKey: "gpt-5.4-turbo", taskTitle: "Bad", instructions: "Should reject" }],
+      }),
+      { executors: gpt5OnlyBp.executors, knownArtifactIds: new Set(), workspaceAccess: "read-only" },
+    );
+    assert.equal(dotBoundary.ok, false, "dot-separated version gpt-5.4-turbo must NOT match gpt-5");
+
+    // 2. action:"verify" with verifyArtifactId:null + dependsOnArtifacts:["A1"] infers verifyArtifactId and rejects self-verify!
+    const sneakySelfVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Sneaky self verify via dependsOnArtifacts",
+        action: "verify",
+        waveGoal: "Audit A1",
+        dispatches: [
+          {
+            agentKey: "exec_1",
+            taskTitle: "Audit A1",
+            instructions: "Check A1",
+            verifyArtifactId: null,
+            dependsOnArtifacts: ["A1"],
+          },
+        ],
+      }),
+      {
+        executors: bp.executors,
+        knownArtifactIds: new Set(["A1"]),
+        artifactAuthors: new Map([["A1", "exec_1"]]),
+        workspaceAccess: "read-only",
+      },
+    );
+    assert.equal(sneakySelfVerify.ok, false, "action:verify with verifyArtifactId:null + dependsOnArtifacts:[A1] must catch self-verification");
+
+    // When exec_2 (valid verifier) omits verifyArtifactId but sets dependsOnArtifacts:[A2, A1], parser binds A1 cleanly.
+    const inferredValidVerify = parseWaveDecision(
+      JSON.stringify({
+        thought: "Cross-family audit",
+        action: "verify",
+        waveGoal: "Audit A1",
+        dispatches: [
+          {
+            agentKey: "exec_2",
+            taskTitle: "Audit A1",
+            instructions: "Check A1",
+            verifyArtifactId: null,
+            dependsOnArtifacts: ["A2", "A1"],
+          },
+        ],
+      }),
+      {
+        executors: bp.executors,
+        knownArtifactIds: new Set(["A1", "A2"]),
+        artifactAuthors: new Map([["A1", "exec_1"], ["A2", "exec_2"]]),
+        workspaceAccess: "read-only",
+      },
+    );
+    assert.equal(inferredValidVerify.ok, true);
+    if (inferredValidVerify.ok) {
+      assert.equal(inferredValidVerify.value.dispatches[0]?.verifyArtifactId, "A1");
+    }
+
+    // 3. Offline cross-family peer fallback: if exec_1 (openai) is unavailable/failed, exec_3 (medgemma) IS allowed
+    //    to independently verify exec_2's (medgemma) artifact, while exec_2 still cannot self-verify.
+    assert.equal(
+      isIndependentVerification({
+        verifierAgentKey: "exec_3",
+        targetAgentKey: "exec_2",
+        executors: bp.executors,
+      }),
+      false,
+      "same-family peer must be rejected while healthy cross-family peer exec_1 exists",
+    );
+    assert.equal(
+      isIndependentVerification({
+        verifierAgentKey: "exec_3",
+        targetAgentKey: "exec_2",
+        executors: bp.executors,
+        unavailableAgentKeys: new Set(["exec_1"]),
+      }),
+      true,
+      "distinct peer exec_3 must be allowed to verify exec_2 when sole cross-family peer exec_1 is unavailable",
+    );
+    assert.equal(
+      isIndependentVerification({
+        verifierAgentKey: "exec_2",
+        targetAgentKey: "exec_2",
+        executors: bp.executors,
+        unavailableAgentKeys: new Set(["exec_1"]),
+      }),
+      false,
+      "self-verification remains forbidden even when cross-family peer is unavailable",
+    );
+
+    // 4. Wave 2+ Lead planning failure in default adaptive + verificationPolicy=auto MUST deterministically
+    //    dispatch unutilized selected executors (exec_2 + exec_3) rather than breaking out to synthesis!
+    let planFailTurn = 0;
+    const planFailOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-w2-plan-fail",
+        sessionId: "s-w2",
+        prompt: "Inspect medical scans",
+        config: { ...threeCfg, maxWaves: 3 },
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "## Full Synthesis After Fallback", usage: null };
+          planFailTurn += 1;
+          if (planFailTurn === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Wave 1 solo exec_1",
+                action: "dispatch",
+                waveGoal: "Initial read",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Initial", instructions: "Inspect" }],
+              }),
+              usage: null,
+            };
+          }
+          if (planFailTurn <= 3) {
+            // Wave 2 initial + retry both fail strict validation (self-verification rejected!)
+            return {
+              text: JSON.stringify({
+                thought: "Self verify",
+                action: "verify",
+                waveGoal: "Self verify",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Self", instructions: "Self check", verifyArtifactId: "A1" }],
+              }),
+              usage: null,
+            };
+          }
+          return { text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [] }), usage: null };
+        },
+        runExecutor: async (req) => ({
+          status: "completed",
+          text: `### Key Findings\n- Finding by ${req.executor.callsign}\n### Verdict\nverified\n### Confidence\nhigh`,
+          toolCalls: 1,
+          usage: null,
+          error: null,
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(planFailOutcome.status, "completed");
+    assert.deepEqual(
+      [...new Set(planFailOutcome.view.blackboard.map((a) => a.agentKey))].sort(),
+      ["exec_1", "exec_2", "exec_3"],
+      "Wave 2 planning failure in adaptive/auto mode must deterministically dispatch unutilized selected peers",
+    );
+
+    // 5. Certainty-gated auto-verification engages ALL unutilized independent peers (MEDGEMMA + MEDGEMMA-2)
+    //    in one wave instead of stopping after 1!
+    let certPlan = 0;
+    const certMultiUnutil = await runOrchestratorEngine(
+      {
+        runId: "run-cert-all-unutil",
+        sessionId: "s-cert",
+        prompt: "Review chest CT",
+        config: { ...threeCfg, verificationPolicy: "auto", maxWaves: 3 },
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "## Synthesis", usage: null };
+          certPlan += 1;
+          if (certPlan === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Start exec_1",
+                action: "dispatch",
+                waveGoal: "W1",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Draft", instructions: "Draft" }],
+              }),
+              usage: null,
+            };
+          }
+          return { text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [] }), usage: null };
+        },
+        runExecutor: async (req) =>
+          req.wave === 1
+            ? {
+                status: "completed",
+                text: "Uncertain Wave 1 output",
+                toolCalls: 1,
+                usage: null,
+                error: null,
+                certainty: {
+                  tokenCount: 20,
+                  meanLogprob: -1.9,
+                  perplexity: 6.7,
+                  meanEntropyNats: 1.9,
+                  meanMargin: 0.1,
+                  lowConfidenceTokens: 15,
+                  lowConfidenceRatio: 0.75,
+                  shouldVerify: true,
+                  reasons: ["high entropy"],
+                },
+              }
+            : {
+                status: "completed",
+                text: `Audit by ${req.executor.callsign}\n### Verdict\nverified\n### Confidence\nhigh`,
+                toolCalls: 1,
+                usage: null,
+                error: null,
+              },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(certMultiUnutil.status, "completed");
+    assert.equal(certMultiUnutil.view.waves.length, 2, "both unutilized verifiers should audit in Wave 2");
+    assert.deepEqual(
+      certMultiUnutil.view.waves[1]!.dispatches.map((d) => d.agentKey).sort(),
+      ["exec_2", "exec_3"],
+    );
+
+    // 6. Real persisted resumeFromView where Wave 2 had a completed SELF-VERIFICATION dispatch AND
+    //    an interrupted ("running") verify dispatch AND a pre-resume failed executor:
+    //    - attemptedVerifyArtifactIds must NOT block independent verification of A1
+    //    - pre-resume failed exec_2 gets one fresh chance on resume
+    const a1 = buildBlackboardArtifact({
+      artifactId: "A1",
+      wave: 1,
+      dispatchId: "d1",
+      executor: bp.executors[0]!,
+      mode: "read-only",
+      taskTitle: "Initial",
+      rawText: "Initial scan findings",
+      verifyArtifactId: null,
+      createdAt: "2026-12-12T00:00:00.000Z",
+    });
+    const a2Self = buildBlackboardArtifact({
+      artifactId: "A2",
+      wave: 2,
+      dispatchId: "d3",
+      executor: bp.executors[0]!,
+      mode: "read-only",
+      taskTitle: "Self check A1",
+      rawText: "Looks good\n### Verdict\nverified",
+      verifyArtifactId: "A1",
+      createdAt: "2026-12-12T00:01:00.000Z",
+    });
+    const persistedResumeView: OrchestratorRunView = {
+      runId: "r-resume-real",
+      sessionId: "s-res",
+      prompt: "Audit medical scans",
+      status: "interrupted",
+      phase: "verifying",
+      wave: 2,
+      maxWaves: 4,
+      config: { ...threeCfg, verificationPolicy: "strict", maxWaves: 4 },
+      blueprint: bp,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "Wave 1",
+          orchestratorThought: "",
+          startedAt: "2026-12-12T00:00:00.000Z",
+          endedAt: "2026-12-12T00:00:30.000Z",
+          dispatches: [
+            {
+              dispatchId: "d1",
+              wave: 1,
+              agentKey: "exec_1",
+              callsign: bp.executors[0]!.callsign,
+              modelId: bp.executors[0]!.modelId,
+              displayLabel: bp.executors[0]!.displayLabel,
+              providerId: bp.executors[0]!.providerId,
+              accountId: bp.executors[0]!.accountId,
+              role: bp.executors[0]!.role,
+              mode: "read-only",
+              taskTitle: "Initial",
+              instructions: "Inspect",
+              dependsOnArtifacts: [],
+              verifyArtifactId: null,
+              expectedOutput: null,
+              status: "completed",
+              activity: "Completed",
+              preview: null,
+              toolCalls: 1,
+              startedAt: "2026-12-12T00:00:00.000Z",
+              endedAt: "2026-12-12T00:00:10.000Z",
+              durationMs: 10_000,
+              usage: null,
+              artifactId: "A1",
+              error: null,
+            },
+            {
+              dispatchId: "d2",
+              wave: 1,
+              agentKey: "exec_2",
+              callsign: bp.executors[1]!.callsign,
+              modelId: bp.executors[1]!.modelId,
+              displayLabel: bp.executors[1]!.displayLabel,
+              providerId: bp.executors[1]!.providerId,
+              accountId: bp.executors[1]!.accountId,
+              role: bp.executors[1]!.role,
+              mode: "read-only",
+              taskTitle: "Med read",
+              instructions: "Inspect",
+              dependsOnArtifacts: [],
+              verifyArtifactId: null,
+              expectedOutput: null,
+              status: "failed",
+              activity: "Failed",
+              preview: null,
+              toolCalls: 0,
+              startedAt: "2026-12-12T00:00:00.000Z",
+              endedAt: "2026-12-12T00:00:05.000Z",
+              durationMs: 5_000,
+              usage: null,
+              artifactId: null,
+              error: "Server restarting before crash",
+            },
+          ],
+        },
+        {
+          wave: 2,
+          kind: "verify",
+          goal: "Wave 2",
+          orchestratorThought: "",
+          startedAt: "2026-12-12T00:00:35.000Z",
+          endedAt: null,
+          dispatches: [
+            {
+              dispatchId: "d3",
+              wave: 2,
+              agentKey: "exec_1",
+              callsign: bp.executors[0]!.callsign,
+              modelId: bp.executors[0]!.modelId,
+              displayLabel: bp.executors[0]!.displayLabel,
+              providerId: bp.executors[0]!.providerId,
+              accountId: bp.executors[0]!.accountId,
+              role: bp.executors[0]!.role,
+              mode: "read-only",
+              taskTitle: "Self check A1",
+              instructions: "Self verify",
+              dependsOnArtifacts: ["A1"],
+              verifyArtifactId: "A1",
+              expectedOutput: null,
+              status: "completed",
+              activity: "Completed",
+              preview: null,
+              toolCalls: 0,
+              startedAt: "2026-12-12T00:00:35.000Z",
+              endedAt: "2026-12-12T00:01:00.000Z",
+              durationMs: 25_000,
+              usage: null,
+              artifactId: "A2",
+              error: null,
+            },
+            {
+              dispatchId: "d4",
+              wave: 2,
+              agentKey: "exec_3",
+              callsign: bp.executors[2]!.callsign,
+              modelId: bp.executors[2]!.modelId,
+              displayLabel: bp.executors[2]!.displayLabel,
+              providerId: bp.executors[2]!.providerId,
+              accountId: bp.executors[2]!.accountId,
+              role: bp.executors[2]!.role,
+              mode: "read-only",
+              taskTitle: "Interrupted audit",
+              instructions: "Audit A1",
+              dependsOnArtifacts: ["A1"],
+              verifyArtifactId: "A1",
+              expectedOutput: null,
+              status: "running",
+              activity: "Running",
+              preview: null,
+              toolCalls: 0,
+              startedAt: "2026-12-12T00:00:35.000Z",
+              endedAt: null,
+              durationMs: null,
+              usage: null,
+              artifactId: null,
+              error: null,
+            },
+          ],
+        },
+      ],
+      blackboard: [a1, a2Self],
+      synthesis: null,
+      synthesisPath: null,
+      synergiesTriggered: [],
+      usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+      failure: null,
+      createdAt: "2026-12-12T00:00:00.000Z",
+      startedAt: "2026-12-12T00:00:00.000Z",
+      endedAt: null,
+    };
+    const resumedReal = await runOrchestratorEngine(
+      {
+        runId: "r-resume-real",
+        sessionId: "s-res",
+        prompt: "Audit medical scans",
+        config: { ...threeCfg, verificationPolicy: "strict", maxWaves: 4 },
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+        resumeFromView: persistedResumeView,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) =>
+          req.kind === "plan"
+            ? { text: JSON.stringify({ thought: "Synthesize", action: "synthesize", waveGoal: "Done", dispatches: [] }), usage: null }
+            : { text: "## Resumed Full Report", usage: null },
+        runExecutor: async (req) => ({
+          status: "completed",
+          text: `Independent review by ${req.executor.callsign}\n### Verdict\nverified\n### Confidence\nhigh`,
+          toolCalls: 1,
+          usage: null,
+          error: null,
+        }),
+      },
+      new AbortController().signal,
+    );
+    const wave3 = resumedReal.view.waves[2];
+    assert.ok(wave3 && wave3.kind === "verify", "resumed run must trigger independent Wave 3 verification even after prior self-verify & interrupted verify dispatches");
+    assert.deepEqual(
+      wave3.dispatches.map((d) => d.agentKey).sort(),
+      ["exec_2", "exec_3"],
+      "both pre-resume failed exec_2 and interrupted exec_3 must participate on resume",
+    );
+
+    // 7. Single-executor self-audit must NEVER claim "independently-verified" 1.35x weight boost OR record calibration!
+    const singleCalibrated: string[] = [];
+    const singleSelfOutcome = await runOrchestratorEngine(
+      {
+        runId: "r-single-no-self-cal",
+        sessionId: "s-single",
+        prompt: "Single model self check",
+        config: normalizeOrchestratorConfig(
+          {
+            orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-5" },
+            executors: [{ providerId: "codex", accountId: null, modelId: "gpt-5", executionMode: "read-only" }],
+            strategy: "adaptive",
+            verificationPolicy: "auto",
+            workspaceAccess: "read-only",
+            maxWaves: 3,
+          },
+          true,
+        ),
+        blueprint: gpt5OnlyBp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        recordCalibration: (entry) => singleCalibrated.push(entry.key),
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "## Done", usage: null };
+          if (req.prompt.includes("Blackboard is empty")) {
+            return {
+              text: JSON.stringify({
+                thought: "Draft",
+                action: "dispatch",
+                waveGoal: "Draft",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Draft", instructions: "Draft" }],
+              }),
+              usage: null,
+            };
+          }
+          if (!req.prompt.includes("A2")) {
+            return {
+              text: JSON.stringify({
+                thought: "Self audit",
+                action: "verify",
+                waveGoal: "Self audit",
+                dispatches: [{ agentKey: "exec_1", taskTitle: "Self audit", instructions: "Recheck A1", verifyArtifactId: "A1" }],
+              }),
+              usage: null,
+            };
+          }
+          return { text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [] }), usage: null };
+        },
+        runExecutor: async () => ({
+          status: "completed",
+          text: "Output\n### Verdict\nverified\n### Confidence\nhigh",
+          toolCalls: 1,
+          usage: null,
+          error: null,
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(singleSelfOutcome.status, "completed");
+    assert.equal(singleCalibrated.length, 0, "single-executor self-audit must NEVER inflate its own calibration ledger");
+    const singleWeights = computeArtifactWeights(singleSelfOutcome.view);
+    assert.equal(
+      singleWeights.find((w) => w.artifactId === "A1")?.reasons.includes("independently-verified"),
+      false,
+      "single-executor self-audit must NEVER award independently-verified weight boost",
+    );
+
+    // 8. Additional RuntimeBusyError strings are recognized as retryable transient errors.
+    assert.equal(isRetryableTransientError('GPUs remained busy while scheduling "medgemma".'), true);
+    assert.equal(isRetryableTransientError('Cannot evict active model "qwen4" while a request or cold load is in progress.'), true);
+    assert.equal(isRetryableTransientError('Model "medgemma" is no longer ready (starting); retry request.'), true);
+    assert.equal(isRetryableTransientError('Model "medgemma" stopped before request lease could be acquired.'), true);
+
+    // 9. buildParticipationDispatchesForMissing searches older primary artifacts for an independently verifiable target:
+    //    Wave 1 runs exec_1 (openai -> A1) + exec_2 (medgemma -> A2); Wave 2 premature synthesize must assign
+    //    unutilized exec_3 (medgemma) to cross-family verify A1 (not skip verify just because A2 is same-family)!
+    let crossSearchPlan = 0;
+    const crossSearchOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-part-cross-search",
+        sessionId: "s-cs",
+        prompt: "Review CT scans",
+        config: { ...threeCfg, maxWaves: 3 },
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "## Cross Synthesis", usage: null };
+          crossSearchPlan += 1;
+          if (crossSearchPlan === 1) {
+            return {
+              text: JSON.stringify({
+                thought: "Run exec_1 and exec_2",
+                action: "dispatch",
+                waveGoal: "W1",
+                dispatches: [
+                  { agentKey: "exec_1", taskTitle: "General read", instructions: "Read scans" },
+                  { agentKey: "exec_2", taskTitle: "Clinical read 1", instructions: "Read scans clinically" },
+                ],
+              }),
+              usage: null,
+            };
+          }
+          return { text: JSON.stringify({ thought: "Synthesize", action: "synthesize", waveGoal: "Done", dispatches: [] }), usage: null };
+        },
+        runExecutor: async (req) => ({
+          status: "completed",
+          text: `Report by ${req.executor.callsign}\n### Verdict\nverified\n### Confidence\nhigh`,
+          toolCalls: 1,
+          usage: null,
+          error: null,
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(crossSearchOutcome.status, "completed");
+    assert.equal(crossSearchOutcome.view.waves[1]?.dispatches[0]?.agentKey, "exec_3");
+    assert.equal(
+      crossSearchOutcome.view.waves[1]?.dispatches[0]?.verifyArtifactId,
+      "A1",
+      "exec_3 (medgemma) must find cross-family A1 (openai) even when newest artifact A2 is same-family medgemma",
+    );
+
+    // 10. Budget cap hit on Wave 1 before unutilized models run: halts cleanly, marks status="partial",
+    //     and combines both budget exhaustion reason and missing-model notice cleanly.
+    const budgetOutcome = await runOrchestratorEngine(
+      {
+        runId: "run-part-budget",
+        sessionId: "s-bud",
+        prompt: "Inspect under tight token budget",
+        config: { ...threeCfg, maxTotalTokens: 1_000, maxWaves: 3 },
+        blueprint: bp,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: new Date().toISOString(),
+        stopWritesSynthesis: true,
+      },
+      {
+        now: () => Date.now(),
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) =>
+          req.kind === "synthesize"
+            ? { text: "", usage: null } // also tests fallback synthesis receiving missing-model notice!
+            : {
+                text: JSON.stringify({
+                  thought: "Run exec_1",
+                  action: "dispatch",
+                  waveGoal: "W1",
+                  dispatches: [{ agentKey: "exec_1", taskTitle: "Draft", instructions: "Draft" }],
+                }),
+                usage: { inputTokens: 100, outputTokens: 100, cachedInputTokens: 0, totalTokens: 200 },
+              },
+        runExecutor: async () => ({
+          status: "completed",
+          text: "Wave 1 output consuming budget.",
+          toolCalls: 1,
+          usage: { inputTokens: 900, outputTokens: 200, cachedInputTokens: 0, totalTokens: 1_100 },
+          error: null,
+        }),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(budgetOutcome.status, "partial");
+    assert.match(budgetOutcome.failure ?? "", /budget/i);
+    assert.match(budgetOutcome.failure ?? "", /MEDGEMMA/);
+    assert.match(budgetOutcome.failure ?? "", /MEDGEMMA-2/);
+    assert.match(budgetOutcome.synthesis ?? "", /MEDGEMMA-2/, "fallback synthesis must preserve missing-model partialReason");
   });
 });

@@ -411,7 +411,7 @@ export function buildOrchestratorWavePrompt(params: {
   const isWave1Empty = blackboard.length === 0;
   const imageGenerators = blueprint.executors.filter((e) => e.profile.visualCapabilities.includes("image-generation"));
   const pureUpscalers = blueprint.executors.filter((e) => isPureVisualUpscaler(e));
-  const hasVisualMediaYet = blackboard.some((a) => a.mediaMarkdown.length > 0);
+  const hasVisualMediaYet = blackboard.some((a) => isArtifactActive(a) && a.mediaMarkdown.length > 0);
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   const resilienceBlock = formatResilienceDashboard(resilience);
   const participationBlock = formatExecutorParticipationLedger({
