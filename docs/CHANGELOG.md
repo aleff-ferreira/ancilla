@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.45.0
+
+### New
+
+- **CALM-V Transactional Semantic Refinery & Immutable Baseline Harbor (`packages/server/src/orchestrator/workspaceTxn.ts`, `envSensor.ts`, `packages/daemon/src/orchestrator/txnTypes.ts`, `engine.ts`).** Executes parallel `workspace-write` orchestrator dispatches in isolated git worktrees (handling dirty trees, untracked files, unborn `HEAD`, nested worktrees, and bounded non-git shadow staging) with package-manager-aware Shallow-Shadow dependency hydration (`NODE_PRESERVE_SYMLINKS=1` peer-dep isolation and read-only link confinement in `packages/server/src/files.ts`), ground-truth diff extraction, Anti-Test-Hacking diff guards, Two-Stage `E_strict` Immutable Baseline Harbor checks (directory-grouped Linux `bwrap` confinement plus `0o444` locks and post-run SHA-256 tamper detection), Host Integrity Sentinel monitoring over canonical repo and dependency roots, pairwise `git merge-tree --write-tree` conflict detection, concurrent-edit-safe promotion, 3-step `EBUSY`-safe teardown, boot-time orphan lease reaping, and live workspace premise sensing.
+- **Epistemic calibration, Bayesian VoC, Lyapunov repair guard, budget ledgers, and durable resume (`packages/daemon/src/orchestrator/calibration.ts`, `prompts.ts`, `parse.ts`, `store.ts`, `packages/server/src/orchestrator/`, `packages/ui/`).** Added hierarchical empirical-Bayes competence posteriors with finite-sample conformal cold-start locking (`MIN_CALIBRATED_EPISODES = 25`), dimensionally consistent Bayesian Value-of-Computation selective verification, vector Lyapunov progress and oscillation preemption on bounded warm micro-loop repair (`<= 4` turns), hard token/USD budget ledgers (`$0` local/tailnet pricing), Multi-CaMeL `<untrusted_data>` external taint quarantine and author-blinded verification prompts, structured verdict metadata (`extractVerdictWithMeta`), operational SQLite tables in `ancilla.db` (`orchestrator_txn_leases`, `orchestrator_harbor_runs`, `orchestrator_calibration`, `orchestrator_events`), HTTP endpoints (`GET /api/orchestrator/calibration`, `GET /api/orchestrator/runs/:runId/events`, `POST /api/orchestrator/runs/:runId/resume`), and Orchestrator RunRow badges and Resume controls.
+- **Harbor-gated verified procedural skill distillation (`packages/server/src/assistant/schema.ts`, `innerThoughts.ts`, `store.ts`, `service.ts`).** Added reversible `assistant.db` migration v12 (`source_run_id`, `harbor_digest`, `isolation_tier`, `procedural_skills_harbor` index) verified through full rollback testing (`scripts/test/assistant-rollback.test.mjs`), gating SleepWorker orchestrator skill distillation strictly on clean `E_strict` Harbor passes and enforcing cryptographic erasure cascading across run IDs, `MemoryStore.forget()`, tombstones, and `wipe_before`.
+
+### Fixed
+
+- **Orchestrator driver and host security hardening (`packages/daemon/src/providers/processTree.ts`, `types.ts`, `acpDriver.ts`, `sessions.ts`, `packages/server/src/providers/apiAgentHost.ts`, `research/turn.ts`, `server.ts`).** Added detached POSIX/Windows process-tree termination and Linux `bwrap` sandbox helpers, enforced `SessionExecutionPolicy` sandboxing, protected-path guards (`.git`, `.githooks`, `.env*`), read-only/pure-inference gates, turn-ID fencing (`ignoreTurnIds`), Tier C untrusted ACP write caps, isolated `orchestrator-ro`/`orchestrator-rw` postures with assistant MCP env stripping, and async session/temp-file cleanup before worktree release.
+
 ## 0.44.0
 
 ### New
