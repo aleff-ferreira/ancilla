@@ -1,6 +1,6 @@
 [package]
 name = "ancilla"
-version = "0.45.0"
+version = "0.45.1"
 description = "Ancilla — Desktop workspace for AI coding agents and models"
 authors = ["AMAZONIA WORKS"]
 edition = "2021"
