@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.45.2
+
+### Fixed
+
+- **Orchestrator projection across Thread Activity, KPIs, Timeline, Inspector & Sidebar (`packages/ui/src/model/crew.ts`, `controller.ts`, `models.ts`, `components/crew/*`, `ThreadView.tsx`, `Sidebar.tsx`, `LinuxSetup.tsx`).** Projected live (including 0-wave planning via synthetic `Lead · Plan`) and completed `orchestratorRuns` with per-wave and per-dispatch `AttemptVM` telemetry, tokens, tool calls, verdicts, file lists, and run cancellation (`stopRun`/`stopEverything`) into Thread Activity, `CrewPanel`, `KpiStrip`, `Timeline`, `Inspector`, `CrewCard`, `SidebarCrewRow`, and `ActivityDrawer`, suppressing stale stopped turns while an orchestrator run is live or newer.
+- **Claude CLI `read-only` verification & cross-platform startup (`packages/daemon/src/providers/claudeDriver.ts`).** Auto-allowed workspace-confined `CLAUDE_READ_ONLY_TOOLS` (`Read`, `Glob`, `Grep`, `LS`, `View`, `NotebookRead`) under `denyUnmatched` validated against `workspaceRoot` and `allowedReadOnlyLinkRoots` while keeping `.env*`, `.git`, `.githooks`, `maskDataDir`, symlink escapes, writes, shell, and web denied; added bounded startup retries stripping rejected optional CLI policy flags cached per host (`unsupportedFlags`); and adapted Windows `wsl.exe` (`cwd`, `--cd`, inline `--settings`) and `cmd.exe` (variadic `--disallowedTools`) spawns.
+- **Multimodal local vision & `llama-server` tool execution (`packages/daemon/src/orchestrator/engine.ts`, `prompts.ts`, `providers/types.ts`, `packages/server/src/providers/apiAgentHost.ts`, `localHarness.ts`, `voice/brain.ts`, `companion/`, `runtime/`, `server.ts`).** Propagated `has_vision` and `parallel_slots` end-to-end across catalogs and slot pinning, auto-upgraded `hasVision && supportsTools` executors from `pure-inference` to `read-only` on workspace visual tasks with `read_image` guidance, isolated `logprobsUnsupportedWithTools` in `OpenAiCompatibleProvider` so conditional `tools + stream` HTTP 400 refusals recover and cache without disabling tools-free self-certainty checks, filtered Gemma 4 `<|channel>thought...<channel|>` and `<|tool_call>` markers, and hardened `read_image` parameter aliases (`file_path`, `images`, `dir`), subdirectory scan hints, `./` / WSL path normalization, and `allowedReadOnlyLinkRoots` symlink resolution.
+
 ## 0.45.1
 
 ### Fixed

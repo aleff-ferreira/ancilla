@@ -35,10 +35,10 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.45.1**
-    - **CALM-V Sandboxing & Multi-CaMeL Hardening:** Fixes `SessionExecutionPolicy` propagation (`disableNetwork`, `worktreeTmpDir`, `preserveSymlinks`, `maskDataDir`, `gitCommonDir`) to activate Linux `bwrap` confinement across `ApiAgentHost` and `AcpAgentHost`, quarantines externally tainted `referencedArtifacts` and `uncertainties` in `<untrusted_data>` tags, and enforces `disableWeb` and `forcePrompt` approval guards.
-    - **Parallel Wave Promotion, Harbor Integrity & `pnpm`/Windows Portability:** Defers parallel `workspace-write` promotions to wave-end atomic `git merge-tree` batch merges with `refreshBaseSnapshot` rebasing and Host Integrity Sentinel checks on failed/timed-out dispatches, blocks `process.exit(0)` and weakened/renamed baseline test bypasses under `E_strict`, pins nested monorepo test configs and subpackage scripts, fixes Vitest/Go/ANSI TAP parsers and Windows Node 22 `.cmd` shim spawning, and adds nested `packages/*/node_modules` and `apps/*/node_modules` Shallow-Shadow hydration for `pnpm` monorepos.
-    - **UI/SSE Resume & Cryptographic Skill Erasure:** Fixes `isStaleRunSnapshot` and `controller.resumeOrchestratorRun` so interrupted orchestrator runs resume live in the UI and across SSE tabs, fixes `resumeFromView` budget/dependency hydration, and cascades cryptographic skill erasure and tombstoning on `DELETE /api/sessions/:id`.
+    **New in 0.45.2**
+    - **Orchestrator Thread Activity Projection:** Projects live (from initial planning) and completed orchestrator waves, dispatches, `AttemptVM` telemetry, tokens, verdicts, files, and stop controls across `CrewPanel`, `KpiStrip`, `Timeline`, `Inspector`, `SidebarCrewRow`, and `ActivityDrawer`.
+    - **CLI `read-only` Verification & Startup Hardening:** Auto-allows workspace-confined inspection tools under `denyUnmatched` with protected-path and symlink-escape guards, retries startup when optional policy flags are rejected, and adapts Windows `wsl.exe` and `cmd.exe` spawns cleanly.
+    - **Local Vision & `llama-server` Compatibility:** Propagates `has_vision` and `parallel_slots` end-to-end, auto-upgrades vision+tool executors onto `read-only` for image tasks, isolates `logprobsUnsupportedWithTools` retries so tools+stream 400s do not poison self-certainty gating, strips Gemma 4 `<|channel>thought` / `<|tool_call>` markers, and hardens `read_image` aliases, subdir hints, and symlink roots.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
