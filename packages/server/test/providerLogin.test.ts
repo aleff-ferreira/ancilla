@@ -578,6 +578,29 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
     }
   });
 
+async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> {
+  const saved = {
+    DISPLAY: process.env["DISPLAY"],
+    CI: process.env["CI"],
+    DEBIAN_FRONTEND: process.env["DEBIAN_FRONTEND"],
+    BROWSER: process.env["BROWSER"],
+    SSH_CONNECTION: process.env["SSH_CONNECTION"],
+  };
+  process.env["DISPLAY"] = ":1";
+  delete process.env["CI"];
+  delete process.env["DEBIAN_FRONTEND"];
+  delete process.env["BROWSER"];
+  delete process.env["SSH_CONNECTION"];
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
   it("auto-falls back from local browser OAuth to code flow when Gemini CLI cannot open a browser", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-fallback-"));
     const managedRoot = join(dataDir, "provider-clis");
@@ -597,14 +620,13 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
     );
 
     const connection = new FakeConnection();
-    const prevDisplay = process.env["DISPLAY"];
-    process.env["DISPLAY"] = ":1";
     const envHistory: Array<Record<string, string>> = [];
     const fallbackUrl =
       "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=fb_1&response_type=code";
 
-    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
-    try {
+    await withSimulatedDesktopDisplay(async () => {
+      let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+      try {
       const { base, server } = await start(connection, {
         dataDir,
         platform: "linux",
@@ -659,12 +681,11 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       assert.equal(envHistory.length, 2, "must try local browser first, then fall back to NO_BROWSER=true");
       assert.equal(envHistory[0]?.["NO_BROWSER"], undefined);
       assert.equal(envHistory[1]?.["NO_BROWSER"], "true");
-    } finally {
-      if (prevDisplay === undefined) delete process.env["DISPLAY"];
-      else process.env["DISPLAY"] = prevDisplay;
-      await srvRef?.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
+      } finally {
+        await srvRef?.close();
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 
   it("aborts in-flight automatic CLI setup cleanly when DELETE /api/providers/:id/login is called during preparing", async () => {
@@ -746,14 +767,13 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
     );
 
     const connection = new FakeConnection();
-    const prevDisplay = process.env["DISPLAY"];
-    process.env["DISPLAY"] = ":1";
     const envHistory: Array<Record<string, string>> = [];
     const remoteUrl =
       "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=rem_1&response_type=code";
 
-    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
-    try {
+    await withSimulatedDesktopDisplay(async () => {
+      let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+      try {
       const { base, server } = await start(connection, {
         dataDir,
         platform: "linux",
@@ -847,11 +867,10 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       const gem2 = prov2.providers.find((p) => p["id"] === "gemini")!;
       const acct2 = (gem2["accounts"] as Array<Record<string, unknown>>).find((a) => a["id"] === "gemini-ultra-email")!;
       assert.equal((acct2["auth"] as Record<string, unknown>)["state"], "unauthenticated");
-    } finally {
-      if (prevDisplay === undefined) delete process.env["DISPLAY"];
-      else process.env["DISPLAY"] = prevDisplay;
-      await srvRef?.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
+      } finally {
+        await srvRef?.close();
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });
