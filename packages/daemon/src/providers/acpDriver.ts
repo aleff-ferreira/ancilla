@@ -38,6 +38,7 @@ interface ManagedTerminal {
   truncated: boolean;
   exitCode: number | null;
   signal: string | null;
+  requestedSignal: string | null;
   exited: Promise<{ exitCode: number | null; signal: string | null }>;
 }
 
@@ -950,6 +951,7 @@ export class AcpAgentHost implements AgentHost {
           truncated: false,
           exitCode: null,
           signal: null,
+          requestedSignal: null,
           exited,
         };
         const append = (chunk: Buffer) => {
@@ -970,7 +972,7 @@ export class AcpAgentHost implements AgentHost {
         child.stderr?.on("data", append);
         child.on("close", (code, sig) => {
           managed.exitCode = code;
-          managed.signal = sig ? String(sig) : null;
+          managed.signal = sig ? String(sig) : managed.requestedSignal;
           resolveExit({ exitCode: code, signal: managed.signal });
         });
         child.on("error", (err) => {
@@ -1007,6 +1009,7 @@ export class AcpAgentHost implements AgentHost {
         const terminalId = str(params["terminalId"]);
         const term = terminalId ? this.terminals.get(terminalId) : undefined;
         if (term) {
+          term.requestedSignal = "SIGTERM";
           await killProcessTree(term.child, { detached: process.platform !== "win32" });
         }
         return {};

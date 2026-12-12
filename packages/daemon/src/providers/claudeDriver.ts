@@ -609,12 +609,7 @@ export class ClaudeCliStreamHost implements AgentHost {
         upsertCliFlag(args, "--json-schema", JSON.stringify(policy.jsonSchema));
       }
     } else if (effortState.disableThinking) {
-      if (process.platform === "win32") {
-        settingsFilePath = writeClaudeSettingsTempFile(session.sessionId, { alwaysThinkingEnabled: false }, args);
-        upsertCliFlag(args, "--settings", settingsFilePath);
-      } else {
-        upsertClaudeSettings(args, { alwaysThinkingEnabled: false });
-      }
+      upsertClaudeSettings(args, { alwaysThinkingEnabled: false });
     }
 
     if (!policy && session.approvalMode === "allowAll") {
