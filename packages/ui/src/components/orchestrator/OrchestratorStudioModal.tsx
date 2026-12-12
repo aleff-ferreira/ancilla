@@ -193,29 +193,32 @@ export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeam
             viaX = (leadX + x) / 2;
             viaY = midY;
           } else {
-            // Route Tier 2 cleanly via flanking outer silicon bus corridors around Tier 1 -> open inter-tier channel -> node top
+            // Route Tier 2 via planar non-crossing outer silicon bus corridors around Tier 1 -> inter-tier channel -> node top
             const fromLeft = x <= leadX;
-            const leftCount = Math.ceil(rowLen / 2);
+            const leftCount = execPositions.filter((p) => p.row === 1 && p.x <= leadX).length;
+            const sideLanes = Math.max(1, fromLeft ? leftCount : rowLen - leftCount);
             const laneOrder = fromLeft ? rowIdx : rowLen - 1 - rowIdx;
             const laneStep = Math.min(laneOrder, 2);
-            const railX = fromLeft ? 16 + laneStep * 6 : width - 16 - laneStep * 6;
-            const channelY = 148 + laneStep * 7;
+            const maxStep = Math.min(sideLanes - 1, 2);
+            const railX = fromLeft ? 14 + laneStep * 7 : width - 14 - laneStep * 7;
+            // Planar nesting: outer rail (laneStep=0) takes lower channel & higher lead pin; inner rail takes upper channel & lower lead pin
+            const channelY = sideLanes <= 1 ? 154 : 158 - laneStep * 9;
+            const pinSpread = maxStep > 0 ? (laneStep - maxStep / 2) * 7 : 0;
             const startX = fromLeft ? leadX - leadHalfW : leadX + leadHalfW;
-            const startY = leadY;
+            const startY = leadY + pinSpread;
             const ctrlOutX = fromLeft ? Math.max(railX, startX - 58) : Math.min(railX, startX + 58);
             const cornerDir = fromLeft ? 1 : -1;
-            const turnR = 10;
+            const turnR = 8;
             const approachX = x - cornerDir * turnR;
             const canRoundHorizontal = fromLeft ? approachX > railX + turnR : approachX < railX - turnR;
             if (canRoundHorizontal) {
-              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 46} L ${railX} ${channelY - turnR} Q ${railX} ${channelY}, ${railX + cornerDir * turnR} ${channelY} L ${approachX} ${channelY} Q ${x} ${channelY}, ${x} ${channelY + turnR} L ${x} ${endY}`;
+              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 42} L ${railX} ${channelY - turnR} Q ${railX} ${channelY}, ${railX + cornerDir * turnR} ${channelY} L ${approachX} ${channelY} Q ${x} ${channelY}, ${x} ${channelY + turnR} L ${x} ${endY}`;
             } else {
-              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 46} L ${railX} ${channelY - turnR} C ${railX} ${channelY + 4}, ${x} ${channelY - 2}, ${x} ${endY}`;
+              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 42} L ${railX} ${channelY - turnR} C ${railX} ${channelY + 4}, ${x} ${channelY - 2}, ${x} ${endY}`;
             }
             // Place switching gate diamond cleanly on the unobstructed vertical entry into the Tier-2 node
             viaX = x;
-            viaY = Math.min(endY - 9, channelY + 11);
-            void leftCount;
+            viaY = endY - 8;
           }
 
           const stroke = modeColor(ex.executionMode);

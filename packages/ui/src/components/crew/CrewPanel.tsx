@@ -477,7 +477,9 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
   const skippedCount = counts.skipped + counts.unknown;
 
   const pct = (n: number) => `${((n / total) * 100).toFixed(2)}%`;
-  const completedRatio = Math.round(((doneCount + failedCount + skippedCount) / total) * 100);
+  const settledCount = doneCount + failedCount + skippedCount;
+  const completedRatio = Math.round((settledCount / total) * 100);
+  const donePctNum = (doneCount / total) * 100;
 
   return (
     <div
@@ -505,7 +507,7 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
         {activeCount > 0 ? (
           <span
             className={cn(
-              "h-full transition-[width] duration-300 ease-out",
+              "relative h-full transition-[width] duration-300 ease-out",
               runViewModel.stale ? "bg-[var(--cell-done)]" : "monitor-progress-live",
             )}
             style={{ width: pct(activeCount) }}
@@ -527,6 +529,13 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
           <span
             className="h-full bg-[var(--bar-fill)] transition-[width] duration-300 ease-out"
             style={{ width: pct(skippedCount) }}
+          />
+        ) : null}
+        {isLiveRun && activeCount > 0 && doneCount < total ? (
+          <span
+            aria-hidden="true"
+            className="monitor-progress-spark pointer-events-none absolute top-0 bottom-0"
+            style={{ left: `${Math.min(98, Math.max(0, donePctNum)).toFixed(2)}%` }}
           />
         ) : null}
       </div>
@@ -564,9 +573,10 @@ function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement
 function ShortcutKeyHint(props: {
   readonly keys: string[];
   readonly children: ReactNode;
+  readonly className?: string;
 }): ReactElement {
   return (
-    <span className="inline-flex shrink-0 items-center gap-1">
+    <span className={cn("shrink-0 items-center gap-1", props.className ?? "inline-flex")}>
       {props.keys.map((k) => (
         <Kbd key={k} className="h-[15px] min-w-[15px] px-1 text-[10px]">
           {k}
@@ -594,17 +604,17 @@ function ShortcutFooterTray({
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>
           <ShortcutKeyHint keys={["j", "k"]}>next / previous agent</ShortcutKeyHint>
-          <ShortcutKeyHint keys={["r"]}>retry</ShortcutKeyHint>
-          <ShortcutKeyHint keys={["s"]}>skip</ShortcutKeyHint>
+          <ShortcutKeyHint keys={["r"]} className="hidden @min-[380px]:inline-flex">retry</ShortcutKeyHint>
+          <ShortcutKeyHint keys={["s"]} className="hidden @min-[380px]:inline-flex">skip</ShortcutKeyHint>
         </>
       ) : (
         <>
           <ShortcutKeyHint keys={["j", "k"]}>move</ShortcutKeyHint>
           <ShortcutKeyHint keys={["↵"]}>inspect</ShortcutKeyHint>
-          <ShortcutKeyHint keys={["space"]}>peek</ShortcutKeyHint>
-          <ShortcutKeyHint keys={["n"]}>next issue</ShortcutKeyHint>
+          <ShortcutKeyHint keys={["space"]} className="hidden @min-[485px]:inline-flex">peek</ShortcutKeyHint>
+          <ShortcutKeyHint keys={["n"]} className="hidden @min-[440px]:inline-flex">next issue</ShortcutKeyHint>
           <ShortcutKeyHint keys={["/"]}>filter</ShortcutKeyHint>
-          <ShortcutKeyHint keys={["x"]}>stop</ShortcutKeyHint>
+          <ShortcutKeyHint keys={["x"]} className="hidden @min-[380px]:inline-flex">stop</ShortcutKeyHint>
           <ShortcutKeyHint keys={["esc"]}>
             {isInspectorMode ? "back" : "close"}
           </ShortcutKeyHint>

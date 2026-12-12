@@ -273,7 +273,7 @@ function ActiveElapsedCounter({ run }: { run: RunVM }) {
   return <RollingDigits value={formattedTime} />;
 }
 
-function KpiCellCard({ cell, isLive, run }: { cell: Cell; isLive: boolean; run: RunVM }) {
+function KpiCellCard({ cell, isLive, run, spanClass }: { cell: Cell; isLive: boolean; run: RunVM; spanClass?: string }) {
   const isLiveElapsed = cell.key === "elapsed" && isLive && !run.stale;
   const isMissingFigure = cell.value === "—";
   const tooltipText = cell.title ?? (typeof cell.sub === "string" ? cell.sub : undefined);
@@ -283,7 +283,7 @@ function KpiCellCard({ cell, isLive, run }: { cell: Cell; isLive: boolean; run: 
       key={cell.key}
       role="listitem"
       data-kpi={cell.key}
-      className="min-w-0 bg-[var(--pane-bg)] px-2.5 py-1.5"
+      className={cn("min-w-0 bg-[var(--pane-bg)] px-2.5 py-1.5", spanClass)}
     >
       <div className={cn("flex items-center gap-1.5 truncate text-[10.5px] leading-4 text-subtle")}>{cell.label}</div>
       <div className={cn("mt-0.5 flex h-[22px] items-baseline gap-1 whitespace-nowrap text-[15px] leading-[22px] font-semibold tracking-[-0.015em] tabular-nums")}>
@@ -320,13 +320,15 @@ export function KpiStrip(props: KpiStripProps) {
       : buildFinishedKpiCells(runData);
 
   const isSixCellGrid = displayedCells.length === 6;
+  const isFiveCellGrid = displayedCells.length === 5;
   const isThreeCellGrid = displayedCells.length === 3;
-  const stripContainerStyle = isSixCellGrid || isThreeCellGrid
+  const stripContainerStyle = isSixCellGrid || isFiveCellGrid || isThreeCellGrid
     ? undefined
     : { gridTemplateColumns: "repeat(auto-fit, minmax(136px, 1fr))" };
   const stripCompositeClass = cn(
     "mt-2 grid gap-px overflow-hidden rounded-xl border border-line/70 bg-line/45",
     isSixCellGrid && "grid-cols-2 @min-[360px]:grid-cols-3 @min-[740px]:grid-cols-6",
+    isFiveCellGrid && "grid-cols-6 @min-[740px]:grid-cols-5",
     isThreeCellGrid && "grid-cols-3",
     props.className,
   );
@@ -338,8 +340,20 @@ export function KpiStrip(props: KpiStripProps) {
       className={stripCompositeClass}
       style={stripContainerStyle}
     >
-      {displayedCells.map((item) => (
-        <KpiCellCard key={item.key} cell={item} isLive={isExecutionLive} run={runData} />
+      {displayedCells.map((item, idx) => (
+        <KpiCellCard
+          key={item.key}
+          cell={item}
+          isLive={isExecutionLive}
+          run={runData}
+          spanClass={
+            isFiveCellGrid
+              ? idx < 3
+                ? "col-span-2 @min-[740px]:col-span-1"
+                : "col-span-3 @min-[740px]:col-span-1"
+              : undefined
+          }
+        />
       ))}
     </div>
   );

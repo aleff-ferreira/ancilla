@@ -10,6 +10,8 @@ import { ControllerProvider } from "../src/app/context.js";
 import { Composer } from "../src/components/composer/Composer.js";
 import { AgentName as CompactAgentName } from "../src/components/crew/AgentName.js";
 import { CrewCard, CrewDockCard } from "../src/components/crew/CrewCard.js";
+import { CrewPanel } from "../src/components/crew/CrewPanel.js";
+import { KpiStrip } from "../src/components/crew/KpiStrip.js";
 import { PhaseRail } from "../src/components/crew/PhaseRail.js";
 import { Roster } from "../src/components/crew/Roster.js";
 import { AgentName as RosterAgentName, ROSTER_COLUMNS } from "../src/components/crew/RosterRow.js";
@@ -17,6 +19,8 @@ import { timelineLayout } from "../src/components/crew/Timeline.js";
 import { rosterEntries } from "../src/components/crew/panel.js";
 import { OrchestratorBar } from "../src/components/orchestrator/OrchestratorBar.js";
 import { OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
+import { NeuralTopologyGraph } from "../src/components/orchestrator/OrchestratorStudioModal.js";
+import { StatusGlyph } from "../src/components/ui/StatusGlyph.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
 import { PixelLoader } from "../src/components/ui/sourced.js";
 import type { AncillaController } from "../src/model/controller.js";
@@ -718,5 +722,130 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(firstPhaseRow, /col-start-9/);
     assert.match(firstPhaseRow, /col-start-11/);
     assert.match(firstPhaseRow, /monitor-share-track/);
+  });
+
+  it("enforces seam-free synaptic orb paths, collision-free 2-tier Studio topology, balanced 5-cell KPIs, and truthful live progress sweeps", () => {
+    const css = loadThemeCss();
+    assert.match(css, /--hatch:\s*color-mix\(in oklch, var\(--cyber\)/, "--hatch must use cyber token rather than legacy blue accent");
+    assert.match(css, /\.monitor-progress-spark/);
+    assert.match(css, /\.monitor-share-sweep/);
+
+    // 1. PixelLoader uses pathLength="100" seam-free perimeter & axonal traces + synchronized terminal r animations
+    const orbHtml = renderToStaticMarkup(createElement(PixelLoader));
+    assert.match(orbHtml, /pathLength="100"/);
+    assert.match(orbHtml, /<radialGradient id="ancilla-pl-tc-[^"]+" cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse"/);
+    assert.match(orbHtml, /attributeName="r"/);
+
+    // 2. NeuralTopologyGraph routes 2-tier (count=6,8) via lateral outer corridors with zero vias inside Tier-1 box band (y=100..128)
+    for (const count of [1, 3, 5, 6, 8]) {
+      const { blueprint } = makeBlueprintFor(count);
+      const graphHtml = renderToStaticMarkup(createElement(NeuralTopologyGraph, { blueprint }));
+      assert.match(graphHtml, /orch-transistor-via/);
+      const viaMatches = [...graphHtml.matchAll(/transform="rotate\(45 ([\d.]+) ([\d.]+)\)"/g)];
+      assert.equal(viaMatches.length, count, `count=${count} must place one switching via per executor`);
+      for (const m of viaMatches) {
+        const vy = Number(m[2]);
+        if (count >= 5) {
+          assert.ok(vy < 98 || vy > 132, `count=${count} via y=${vy} must not collide with Tier-1 boxes (y=100..128)`);
+        }
+      }
+    }
+
+    // 3. OrchestratorBar switches vertical synaptic bus between 1-col (<420px) and 2-col (420-619px)
+    const { catalog, config, blueprint } = makeBlueprintFor(3);
+    const barStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+      orchestratorMode: true,
+      orchestratorCatalog: catalog,
+      orchestratorBlueprint: blueprint,
+      orchestratorDraft: {
+        orchestrator: config.orchestrator,
+        executors: config.executors,
+        strategy: config.strategy,
+        verificationPolicy: config.verificationPolicy,
+        workspaceAccess: config.workspaceAccess,
+        maxWaves: config.maxWaves,
+        maxParallel: config.maxParallel,
+      },
+    });
+    const barHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: barStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, { children: createElement(OrchestratorBar) }),
+      }),
+    );
+    assert.match(barHtml, /data-vertical-cols="1"/);
+    assert.match(barHtml, /data-vertical-cols="2"/);
+
+    // 4. 5-cell KpiStrip (slots=null) uses balanced 6-track (3x2 + 2x3) -> 5-track grid with zero bottom-right empty void
+    const sess: SessionSummary = {
+      sessionId: "s1", cwd: "/work", title: "Test", titleSource: "user", turnCount: 1,
+      modelId: "gpt-6.3-astra", origin: "ancilla", archived: false,
+      createdAt: "2026-12-12T12:00:00.000Z", activityAt: "2026-12-12T12:02:00.000Z",
+      settled: false, settledAt: null, unsettledAt: null, sandboxDisabled: false, accountId: null, live: null,
+    };
+    const run10 = makeRun("r10", "running", 10);
+    const vm10 = crewView(emptyFold(), sess, Date.UTC(2026, 11, 12, 12, 5, 0), { orchestratorRuns: [run10] });
+    const runNoSlots = { ...vm10.runs[0]!, slots: null };
+    const kpi5Html = renderToStaticMarkup(createElement(KpiStrip, { run: runNoSlots }));
+    assert.match(kpi5Html, /grid-cols-6 @min-\[740px\]:grid-cols-5/);
+    assert.match(kpi5Html, /col-span-2 @min-\[740px\]:col-span-1/);
+    assert.match(kpi5Html, /col-span-3 @min-\[740px\]:col-span-1/);
+
+    // 5. Timeline keeps gutter=74 and compacts 2-digit waves ("Wave 10 · Verify") cleanly without ellipsis
+    const layout10 = timelineLayout(vm10.runs[0]!, 488);
+    assert.ok(layout10);
+    assert.equal(layout10.gutter, 74);
+    for (const ph of layout10.phases) {
+      assert.doesNotMatch(ph.label, /…/, `2-digit wave gutter label must not truncate: ${ph.label}`);
+    }
+
+    // 6. StatusGlyph uses Ancilla's emerald-cyan tokens (not legacy blue accent)
+    const runGlyph = renderToStaticMarkup(createElement(StatusGlyph, { status: "running" }));
+    assert.match(runGlyph, /text-cyber-text/);
+    assert.doesNotMatch(runGlyph, /text-accent/);
+    const unreadGlyph = renderToStaticMarkup(createElement(StatusGlyph, { status: "unread" }));
+    assert.match(unreadGlyph, /bg-brand/);
+    assert.doesNotMatch(unreadGlyph, /bg-accent/);
+
+    // 7. CrewPanel responsive footer hints must never mix bare inline-flex with hidden @min-[...]:inline-flex,
+    //    and live RunProgressConduit + live 0/1 Synthesis phase render frontier spark & gliding sweep
+    const run10Synth: OrchestratorRunView = { ...run10, status: "running", phase: "synthesizing" };
+    const panelStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+      sessions: { s1: sess },
+      threads: {
+        s1: {
+          load: "ready",
+          error: null,
+          readOnly: false,
+          readOnlyReason: null,
+          truncated: false,
+          fold: emptyFold(),
+          attachments: [],
+          shellRuns: [],
+          researchRuns: [],
+          orchestratorRuns: [run10Synth],
+          stalled: false,
+        },
+      },
+    });
+    const panelHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: panelStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(CrewPanel, { sessionId: "s1" }),
+        }),
+      }),
+    );
+    assert.doesNotMatch(
+      panelHtml,
+      /class="[^"]*\binline-flex\b[^"]*\bhidden\b[^"]*"/,
+      "responsive footer hints must not carry conflicting bare inline-flex alongside hidden",
+    );
+    assert.match(panelHtml, /monitor-progress-spark/, "live RunProgressConduit must render luminous frontier spark");
+    assert.match(panelHtml, /monitor-share-sweep/, "live 0%-done phase must render animated sweep bar instead of 100% solid fill");
   });
 });

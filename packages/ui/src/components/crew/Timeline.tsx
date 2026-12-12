@@ -117,12 +117,17 @@ function computeLaneBounds(lane: Lane): { x0: number; x1: number } {
 function truncateGutterText(rawName: string): string {
   const trimmed = rawName.trim();
   if (trimmed.length <= GUTTER_CHARS) return trimmed;
-  // Compact orchestrator waves ("Wave 1 · Dispatch" -> "W1 Dispatch") and research rounds ("Round 2 of 12" -> "R2 / 12")
-  // so every label stays legible inside the 74px gutter without ugly truncation.
+  // Compact orchestrator waves ("Wave 1 · Dispatch" -> "W1 Dispatch", "Wave 10 · Dispatch" -> "W10 Disp")
+  // and research rounds ("Round 2 of 12" -> "R2 / 12") so labels stay legible inside the 74px gutter.
   const waveMatch = /^Wave\s+(\d+)\s*·\s*(.+)$/i.exec(trimmed);
   if (waveMatch) {
-    const compact = `W${waveMatch[1]} ${waveMatch[2]!.trim()}`;
+    const waveNum = waveMatch[1]!;
+    const kindWord = waveMatch[2]!.trim();
+    const compact = `W${waveNum} ${kindWord}`;
     if (compact.length <= GUTTER_CHARS) return compact;
+    const shortKind = kindWord.toLowerCase() === "dispatch" ? "Disp" : kindWord.toLowerCase() === "execute" ? "Exec" : kindWord;
+    const shorter = `W${waveNum} ${shortKind}`;
+    if (shorter.length <= GUTTER_CHARS) return shorter;
     return `${compact.slice(0, GUTTER_CHARS - 1).trimEnd()}…`;
   }
   const roundMatch = /^Round\s+(\d+)\s+of\s+(\d+)$/i.exec(trimmed);
@@ -693,7 +698,7 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
             y2={layout.height}
             stroke="var(--border)"
             strokeWidth={1}
-            opacity={0.7}
+            opacity={0.45}
           />
         </g>
       ))}

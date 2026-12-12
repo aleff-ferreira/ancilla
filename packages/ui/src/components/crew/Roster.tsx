@@ -67,8 +67,9 @@ function resolvePhaseStatusGlyph(state: string, counts: PhaseVM["counts"], isSta
 
 function PhaseDoneBadge() {
   return (
-    <span className="inline-flex h-[18px] shrink-0 items-center gap-1 rounded-full bg-ok-soft px-1.5 text-[10.5px] font-medium text-ok-text">
-      <CheckIcon size={10} />done
+    <span className="inline-flex size-[18px] shrink-0 items-center justify-center gap-1 rounded-full bg-ok-soft text-[10.5px] font-medium text-ok-text @min-[470px]:w-auto @min-[470px]:px-1.5">
+      <CheckIcon size={10} />
+      <span className="hidden @min-[470px]:inline">done</span>
     </span>
   );
 }
@@ -88,21 +89,23 @@ function PhaseShareMiniBar({ phase, stale }: { phase: PhaseVM; stale: boolean })
   return (
     <span className="monitor-share-track relative block h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
       {phase.state === "live" && !stale ? (
-        <>
-          {donePct > 0 ? (
+        donePct === 0 ? (
+          <span className="monitor-share-sweep absolute inset-y-0 rounded-full" />
+        ) : (
+          <>
             <span
               className="monitor-share-done absolute inset-y-0 left-0 rounded-full"
               style={{ width: `${donePct}%` }}
             />
-          ) : null}
-          <span
-            className="monitor-share-live absolute inset-y-0 rounded-full"
-            style={{
-              left: `${donePct}%`,
-              width: `${Math.max(14, activePct - donePct)}%`,
-            }}
-          />
-        </>
+            <span
+              className="monitor-share-live absolute inset-y-0 rounded-full"
+              style={{
+                left: `${donePct}%`,
+                width: `${Math.max(14, activePct - donePct)}%`,
+              }}
+            />
+          </>
+        )
       ) : (
         <span
           className={cn(
@@ -138,7 +141,7 @@ function PhaseHead(props: {
   const caretSymbol = props.open ? <CaretDownIcon size={11} /> : <CaretRightIcon size={11} />;
 
   const phaseTitleClass = cn(
-    "col-start-3 col-end-6 flex min-w-0 items-center gap-1.5 text-sm font-semibold tracking-[-0.005em]",
+    "col-start-3 col-end-6 flex min-w-0 items-center gap-1 text-sm font-semibold tracking-[-0.005em] @min-[470px]:gap-1.5",
     props.current ? "text-cyber-text" : isPlanned ? "font-medium text-subtle" : "text-fg",
   );
 

@@ -384,10 +384,12 @@ function VerticalSynapticBus({
   leftTone,
   rightTone,
   hasTwoCols,
+  className,
 }: {
   leftTone: ModeTone;
   rightTone: ModeTone | null;
   hasTwoCols: boolean;
+  className?: string;
 }) {
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "vbus";
@@ -401,7 +403,8 @@ function VerticalSynapticBus({
       preserveAspectRatio="none"
       fill="none"
       aria-hidden="true"
-      className="orch-flow-bus-vertical block h-[24px] w-full overflow-visible @min-[620px]:hidden"
+      data-vertical-cols={hasTwoCols ? "2" : "1"}
+      className={cn("orch-flow-bus-vertical h-[24px] w-full overflow-visible", className ?? "block @min-[620px]:hidden")}
     >
       <defs>
         <linearGradient id={gradId} x1="140" y1="2" x2="140" y2="26" gradientUnits="userSpaceOnUse">
@@ -596,13 +599,13 @@ export function OrchestratorBar() {
             <button
               type="button"
               onClick={openStudio}
-              className="inline-flex h-[22px] min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-cyber-line/40 bg-cyber-soft/45 px-2 font-mono text-[10px] font-medium text-fg/90 transition-colors hover:border-cyber/75 hover:bg-cyber-soft/75"
+              className="hidden h-[22px] min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-cyber-line/40 bg-cyber-soft/45 px-2 font-mono text-[10px] font-medium text-fg/90 transition-colors hover:border-cyber/75 hover:bg-cyber-soft/75 @min-[440px]:inline-flex"
               title={`${blueprint.topologyName} (${strategyLabel} · ${draft.verificationPolicy}) — ${blueprint.topologySummary}`}
             >
               <TreeStructureIcon size={11} className="shrink-0 text-cyber-text" />
               <span className="min-w-0 truncate">{blueprint.topologyName}</span>
               {blueprint.synergies.length > 0 ? (
-                <span className="shrink-0 rounded-full bg-brand-soft/90 px-1.5 py-px text-[9.5px] font-semibold text-brand-text tabular-nums">
+                <span className="hidden shrink-0 rounded-full bg-brand-soft/90 px-1.5 py-px text-[9.5px] font-semibold text-brand-text tabular-nums @min-[560px]:inline-flex">
                   {blueprint.synergies.length} synergy
                 </span>
               ) : null}
@@ -669,6 +672,19 @@ export function OrchestratorBar() {
             </Menu>
           ) : null}
 
+          {count >= 2 && count !== 3 ? (
+            <Tip label="Add another Executor">
+              <button
+                type="button"
+                aria-label="Add another Executor model"
+                onClick={openStudio}
+                className="inline-flex size-[25px] items-center justify-center rounded-lg border border-dashed border-line-strong/75 text-subtle transition-colors hover:border-cyber/75 hover:bg-hover hover:text-fg"
+              >
+                <PlusIcon size={12} />
+              </button>
+            </Tip>
+          ) : null}
+
           <button
             type="button"
             onClick={openStudio}
@@ -711,12 +727,12 @@ export function OrchestratorBar() {
           {leadNucleus}
           <SynapseBranchBus side="right" twoRow={false} topTone={executorItems[0]!.tone} bottomTone={null} hasBottomActive={false} />
           <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={null} hasTwoCols={false} />
-          <div className="orch-flow-execs grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5">
+          <div className="orch-flow-execs grid min-w-0 flex-1 grid-cols-1 items-center gap-1.5 @min-[620px]:grid-cols-[minmax(0,1fr)_auto]">
             <ExecutorChipNode item={executorItems[0]!} portSide="left" onRemove={removeExecutor} />
             <button
               type="button"
               onClick={openStudio}
-              className="inline-flex h-[34px] items-center justify-center gap-1 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
+              className="hidden h-[34px] items-center justify-center gap-1 rounded-xl border border-dashed border-line-strong/65 bg-transparent px-2.5 text-xs text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg @min-[620px]:inline-flex"
               title="Add another Executor model"
             >
               <PlusIcon size={11} />
@@ -725,8 +741,8 @@ export function OrchestratorBar() {
           </div>
         </div>
       ) : count === 2 ? (
-        /* 2 executors: serene bilateral horizontal symmetry [Exec 1] <-- [LEAD] --> [Exec 2] on >= 620px,
-           with clean vertical cascade below 620px. */
+        /* 2 executors: true 50/50 bilateral horizontal symmetry [Exec 1] <-- [LEAD] --> [Exec 2] on >= 620px,
+           with geometry-matched vertical cascade below 620px (2-col @ 420-619px, 1-col @ < 420px). */
         <div className="orch-flow-stage flex flex-col gap-0 @min-[620px]:flex-row @min-[620px]:items-center">
           {/* Desktop Left Hemisphere (hidden < 620px) */}
           <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
@@ -741,20 +757,21 @@ export function OrchestratorBar() {
           <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
             <SynapseBranchBus side="right" twoRow={false} topTone={executorItems[1]!.tone} bottomTone={null} hasBottomActive={false} />
             <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} className="flex-1" />
-            <Tip label="Add another Executor">
-              <button
-                type="button"
-                aria-label="Add another Executor model"
-                onClick={openStudio}
-                className="ml-1.5 inline-flex size-[34px] shrink-0 items-center justify-center rounded-xl border border-dashed border-line-strong/65 bg-transparent text-subtle transition-colors hover:border-cyber/70 hover:bg-hover/70 hover:text-fg"
-              >
-                <PlusIcon size={12} />
-              </button>
-            </Tip>
           </div>
 
-          {/* Narrow / Split-Pane Vertical Cascade (< 620px) */}
-          <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={executorItems[1]!.tone} hasTwoCols />
+          {/* Narrow / Split-Pane Vertical Cascade (< 620px, switches 1-branch < 420px vs 2-branch 420-619px) */}
+          <VerticalSynapticBus
+            leftTone={executorItems[0]!.tone}
+            rightTone={null}
+            hasTwoCols={false}
+            className="block @min-[420px]:hidden"
+          />
+          <VerticalSynapticBus
+            leftTone={executorItems[0]!.tone}
+            rightTone={executorItems[1]!.tone}
+            hasTwoCols
+            className="hidden @min-[420px]:block @min-[620px]:hidden"
+          />
           <div className="orch-flow-execs grid min-w-0 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:hidden">
             <ExecutorChipNode item={executorItems[0]!} portSide="left" onRemove={removeExecutor} />
             <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} />
@@ -782,28 +799,19 @@ export function OrchestratorBar() {
           {/* Center Lead Coordinator Nucleus */}
           {leadNucleus}
 
-          {/* Desktop Right Hemisphere: Right Synaptic Bus -> Exec 1 & Exec 3 (or +Add / +more) */}
+          {/* Desktop Right Hemisphere: Right Synaptic Bus -> Exec 1 & Exec 3 (or +Add) */}
           <div className="hidden min-w-0 flex-1 @min-[620px]:flex @min-[620px]:items-center">
             <SynapseBranchBus
               side="right"
               twoRow
               topTone={executorItems[1]!.tone}
-              bottomTone={executorItems[3]?.tone ?? (hiddenExecutorCount > 0 ? "read" : null)}
-              hasBottomActive={Boolean(executorItems[3] || hiddenExecutorCount > 0)}
+              bottomTone={executorItems[3]?.tone ?? null}
+              hasBottomActive={Boolean(executorItems[3])}
             />
             <div className="flex min-w-0 flex-1 flex-col gap-[10px]">
               <ExecutorChipNode item={executorItems[1]!} portSide="left" onRemove={removeExecutor} />
               {executorItems[3] ? (
                 <ExecutorChipNode item={executorItems[3]!} portSide="left" onRemove={removeExecutor} />
-              ) : hiddenExecutorCount > 0 ? (
-                <button
-                  type="button"
-                  onClick={openStudio}
-                  className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-xl border border-cyber-line/55 bg-cyber-soft/50 px-2.5 font-mono text-[11px] font-medium text-cyber-text transition-colors hover:border-cyber hover:bg-cyber-soft"
-                  title="View and manage all executors in Orchestrator Studio"
-                >
-                  <span>+{hiddenExecutorCount} more</span>
-                </button>
               ) : (
                 <button
                   type="button"
@@ -818,13 +826,24 @@ export function OrchestratorBar() {
             </div>
           </div>
 
-          {/* Narrow / Split-Pane Vertical Cascade (< 620px) */}
-          <VerticalSynapticBus leftTone={executorItems[0]!.tone} rightTone={executorItems[1]!.tone} hasTwoCols />
+          {/* Narrow / Split-Pane Vertical Cascade (< 620px, geometry-matched 1-branch < 420px vs 2-branch 420-619px) */}
+          <VerticalSynapticBus
+            leftTone={executorItems[0]!.tone}
+            rightTone={null}
+            hasTwoCols={false}
+            className="block @min-[420px]:hidden"
+          />
+          <VerticalSynapticBus
+            leftTone={executorItems[0]!.tone}
+            rightTone={executorItems[1]!.tone}
+            hasTwoCols
+            className="hidden @min-[420px]:block @min-[620px]:hidden"
+          />
           <div className="orch-flow-execs grid min-w-0 grid-cols-1 gap-1.5 @min-[420px]:grid-cols-2 @min-[620px]:hidden">
             {executorItems.map((item) => (
               <ExecutorChipNode key={item.key} item={item} portSide="left" onRemove={removeExecutor} />
             ))}
-            {count === 3 && hiddenExecutorCount === 0 ? (
+            {count === 3 ? (
               <button
                 type="button"
                 onClick={openStudio}

@@ -14,7 +14,7 @@ export interface StatusGlyphProps {
  */
 export function StatusGlyph({ status, className }: StatusGlyphProps): JSX.Element | null {
   if (status === "running") {
-    return <Spinner size={12} className={cn("text-accent-text", className)} />;
+    return <Spinner size={12} className={cn("text-cyber-text", className)} />;
   }
 
   if (status === "approval") {
@@ -50,7 +50,7 @@ export function StatusGlyph({ status, className }: StatusGlyphProps): JSX.Elemen
   if (status === "unread") {
     return (
       <span
-        className={cn("block size-[7px] rounded-full bg-accent", className)}
+        className={cn("block size-[7px] rounded-full bg-brand", className)}
         aria-hidden="true"
       />
     );

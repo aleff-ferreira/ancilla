@@ -377,17 +377,49 @@ function WaveSection({
   artifactsById,
   selectedDispatchId,
   onSelectDispatch,
+  defaultCollapsed = false,
 }: {
   wave: OrchestratorWaveView;
   artifactsById: ReadonlyMap<string, OrchestratorArtifactView>;
   selectedDispatchId: string | null;
   onSelectDispatch: (dispatchId: string) => void;
+  defaultCollapsed?: boolean;
 }) {
   const selectedDispatch = wave.dispatches.find((d) => d.dispatchId === selectedDispatchId) ?? null;
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const isOpen = selectedDispatch !== null ? true : (userExpanded ?? !defaultCollapsed);
+
+  const completedCount = wave.dispatches.filter((d) => d.status === "completed").length;
+  const failedCount = wave.dispatches.filter((d) => d.status === "failed" || d.status === "timed_out").length;
+  const runningCount = wave.dispatches.filter((d) => d.status === "running").length;
+  const waveKindLabel =
+    wave.kind === "verify"
+      ? "Verify"
+      : wave.kind === "refine"
+        ? "Refine"
+        : wave.kind === "repair"
+          ? "Repair"
+          : wave.kind === "restart"
+            ? "Restart"
+            : wave.kind === "hedge"
+              ? "Hedge"
+              : wave.kind === "canary"
+                ? "Canary"
+                : wave.kind === "debate"
+                  ? "Debate"
+                  : "Execute";
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3.5">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3">
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={() => setUserExpanded((prev) => !(prev ?? !defaultCollapsed))}
+        className="-m-1 flex flex-wrap items-center gap-2 rounded-lg p-1 text-left transition-colors hover:bg-hover/60"
+      >
+        <span className="inline-flex size-4 shrink-0 items-center justify-center text-subtle">
+          {isOpen ? <CaretDownIcon size={11} /> : <CaretRightIcon size={11} />}
+        </span>
         <span
           className={cn(
             "inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
@@ -400,16 +432,29 @@ function WaveSection({
                   : "bg-cyber-soft text-cyber-text",
           )}
         >
-          Wave {wave.wave} · {wave.kind === "verify" ? "Verify" : wave.kind === "refine" ? "Refine" : wave.kind === "repair" ? "Repair" : wave.kind === "restart" ? "Restart" : wave.kind === "hedge" ? "Hedge" : wave.kind === "canary" ? "Canary" : wave.kind === "debate" ? "Debate" : "Execute"}
+          Wave {wave.wave} · {waveKindLabel}
         </span>
-        <span className="text-xs font-semibold text-fg">{wave.goal}</span>
-      </div>
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">{wave.goal}</span>
+        <span className="ml-auto inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-subtle tabular-nums">
+          {runningCount > 0 ? (
+            <span className="text-cyber-text">{runningCount} firing</span>
+          ) : failedCount > 0 ? (
+            <span className="text-danger-text">{failedCount} failed</span>
+          ) : (
+            <span className="text-ok-text">
+              {completedCount}/{wave.dispatches.length} done
+            </span>
+          )}
+        </span>
+      </button>
 
-      {wave.orchestratorThought ? (
-        <p className="text-xs leading-relaxed text-muted">{wave.orchestratorThought}</p>
-      ) : null}
+      {isOpen ? (
+        <>
+          {wave.orchestratorThought ? (
+            <p className="text-xs leading-relaxed text-muted">{wave.orchestratorThought}</p>
+          ) : null}
 
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
         {wave.dispatches.map((d) => {
           const artifact = d.artifactId ? artifactsById.get(d.artifactId) ?? null : null;
           const isSelected = selectedDispatchId === d.dispatchId;
@@ -558,14 +603,23 @@ function WaveSection({
         })}
       </div>
 
-      {selectedDispatch ? (
-        <ArtifactInspector
-          dispatch={selectedDispatch}
-          artifact={selectedDispatch.artifactId ? artifactsById.get(selectedDispatch.artifactId) ?? null : null}
-        />
+          {selectedDispatch ? (
+            <ArtifactInspector
+              dispatch={selectedDispatch}
+              artifact={selectedDispatch.artifactId ? artifactsById.get(selectedDispatch.artifactId) ?? null : null}
+            />
+          ) : null}
+        </>
       ) : null}
     </div>
   );
+}
+
+function evalHorizontalCubic(sx: number, sy: number, cx: number, ex: number, ey: number, t: number): { x: number; y: number } {
+  const u = 1 - t;
+  const x = u * u * u * sx + 3 * u * u * t * cx + 3 * u * t * t * cx + t * t * t * ex;
+  const y = u * u * u * sy + 3 * u * u * t * sy + 3 * u * t * t * ey + t * t * t * ey;
+  return { x, y };
 }
 
 function clipFlowLabel(text: string, maxChars: number): string {
@@ -686,12 +740,39 @@ function OrchestratorLiveFlow({
     d: string;
     midX: number;
     midY: number;
+    showVia: boolean;
     state: "live" | "done" | "fail" | "idle" | "verify" | "ambient";
     delay: number;
     highlighted?: boolean;
   };
   const edges: FlowEdge[] = [];
   const hasOutgoingEdge = new Set<string>();
+  const placedVias: Array<{ x: number; y: number }> = [];
+
+  const placeNonCollidingVia = (
+    sx: number,
+    sy: number,
+    cx: number,
+    ex: number,
+    ey: number,
+    wantsVia: boolean,
+  ): { x: number; y: number; showVia: boolean } => {
+    const fallback = evalHorizontalCubic(sx, sy, cx, ex, ey, 0.5);
+    if (!wantsVia) {
+      return { x: fallback.x, y: fallback.y, showVia: false };
+    }
+    const candidates = [0.5, 0.34, 0.66, 0.25, 0.75];
+    for (const t of candidates) {
+      const pt = evalHorizontalCubic(sx, sy, cx, ex, ey, t);
+      const collides = placedVias.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 11);
+      if (!collides) {
+        placedVias.push(pt);
+        return { x: pt.x, y: pt.y, showVia: true };
+      }
+    }
+    // Dense bundle already has nearby switching vias; omit redundant overlap
+    return { x: fallback.x, y: fallback.y, showVia: false };
+  };
 
   if (hasWaves) {
     const firstCol = placedByWave[0] ?? [];
@@ -700,12 +781,16 @@ function OrchestratorLiveFlow({
       const ex = item.x - nodeW / 2;
       const cx = (sx + ex) / 2;
       const st = item.dispatch.status;
+      const edgeState: FlowEdge["state"] =
+        st === "running" ? "live" : st === "completed" ? "done" : st === "failed" || st === "timed_out" ? "fail" : "idle";
+      const via = placeNonCollidingVia(sx, midY, cx, ex, item.y, edgeState === "live");
       edges.push({
         key: `lead-${item.dispatch.dispatchId}`,
         d: `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${item.y}, ${ex} ${item.y}`,
-        midX: cx,
-        midY: (midY + item.y) / 2,
-        state: st === "running" ? "live" : st === "completed" ? "done" : st === "failed" || st === "timed_out" ? "fail" : "idle",
+        midX: via.x,
+        midY: via.y,
+        showVia: via.showVia,
+        state: edgeState,
         delay: idx * 0.34,
         highlighted: selectedDispatchId === item.dispatch.dispatchId,
       });
@@ -726,12 +811,26 @@ function OrchestratorLiveFlow({
           const cx = (sx + ex) / 2;
           const isVerify = Boolean(target.dispatch.verifyArtifactId) || shownWaves[wIdx]?.kind === "verify";
           const st = target.dispatch.status;
+          const edgeState: FlowEdge["state"] =
+            st === "running"
+              ? isVerify
+                ? "verify"
+                : "live"
+              : st === "completed"
+                ? isVerify
+                  ? "verify"
+                  : "done"
+                : st === "failed" || st === "timed_out"
+                  ? "fail"
+                  : "idle";
+          const via = placeNonCollidingVia(sx, src.y, cx, ex, target.y, edgeState === "live" || edgeState === "verify");
           edges.push({
             key: `w-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}`,
             d: `M ${sx} ${src.y} C ${cx} ${src.y}, ${cx} ${target.y}, ${ex} ${target.y}`,
-            midX: cx,
-            midY: (src.y + target.y) / 2,
-            state: st === "running" ? (isVerify ? "verify" : "live") : st === "completed" ? (isVerify ? "verify" : "done") : st === "failed" || st === "timed_out" ? "fail" : "idle",
+            midX: via.x,
+            midY: via.y,
+            showVia: via.showVia,
+            state: edgeState,
             delay: (idx + sIdx) * 0.28,
             highlighted:
               selectedDispatchId === src.dispatch.dispatchId || selectedDispatchId === target.dispatch.dispatchId,
@@ -749,12 +848,15 @@ function OrchestratorLiveFlow({
         const sx = src.x + nodeW / 2;
         const ex = target.x - nodeW / 2;
         const cx = (sx + ex) / 2;
+        const edgeState: FlowEdge["state"] = target.dispatch.status === "running" ? "live" : "ambient";
+        const via = placeNonCollidingVia(sx, src.y, cx, ex, target.y, edgeState === "live");
         edges.push({
           key: `bb-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}`,
           d: `M ${sx} ${src.y} C ${cx} ${src.y}, ${cx} ${target.y}, ${ex} ${target.y}`,
-          midX: cx,
-          midY: (src.y + target.y) / 2,
-          state: target.dispatch.status === "running" ? "live" : "ambient",
+          midX: via.x,
+          midY: via.y,
+          showVia: via.showVia,
+          state: edgeState,
           delay: (pIdx + 1) * 0.34,
           highlighted:
             selectedDispatchId === src.dispatch.dispatchId || selectedDispatchId === target.dispatch.dispatchId,
@@ -768,18 +870,20 @@ function OrchestratorLiveFlow({
       const ex = synthX - synthW / 2;
       const cx = (sx + ex) / 2;
       const st = item.dispatch.status;
-      const edgeState = synthActive
+      const edgeState: FlowEdge["state"] = synthActive
         ? "live"
         : synthDone && st === "completed"
           ? "done"
           : st === "completed" && live
             ? "live"
             : "idle";
+      const via = placeNonCollidingVia(sx, item.y, cx, ex, midY, edgeState === "live");
       edges.push({
         key: `synth-${item.dispatch.dispatchId}`,
         d: `M ${sx} ${item.y} C ${cx} ${item.y}, ${cx} ${midY}, ${ex} ${midY}`,
-        midX: cx,
-        midY: (item.y + midY) / 2,
+        midX: via.x,
+        midY: via.y,
+        showVia: via.showVia,
         state: edgeState,
         delay: idx * 0.32,
         highlighted: selectedDispatchId === item.dispatch.dispatchId,
@@ -797,12 +901,15 @@ function OrchestratorLiveFlow({
       const sx = leadX + leadW / 2;
       const ex = centerX - nodeW / 2;
       const cx = (sx + ex) / 2;
+      const edgeState: FlowEdge["state"] = live ? "live" : "idle";
+      const via = placeNonCollidingVia(sx, midY, cx, ex, y, edgeState === "live");
       edges.push({
         key: `plan-${exObj.agentKey}`,
         d: `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${y}, ${ex} ${y}`,
-        midX: cx,
-        midY: (midY + y) / 2,
-        state: live ? "live" : "idle",
+        midX: via.x,
+        midY: via.y,
+        showVia: via.showVia,
+        state: edgeState,
         delay: idx * 0.38,
       });
       const sx2 = centerX + nodeW / 2;
@@ -813,6 +920,7 @@ function OrchestratorLiveFlow({
         d: `M ${sx2} ${y} C ${cx2} ${y}, ${cx2} ${midY}, ${ex2} ${midY}`,
         midX: cx2,
         midY: (y + midY) / 2,
+        showVia: false,
         state: "idle",
         delay: idx * 0.38,
       });
@@ -967,11 +1075,11 @@ function OrchestratorLiveFlow({
                   edge.highlighted
                     ? 0.96
                     : edge.state === "idle"
-                      ? 0.32
+                      ? 0.2
                       : isAmbient
-                        ? 0.4
+                        ? 0.36
                         : isEnergized
-                          ? 0.76
+                          ? 0.78
                           : 0.68
                 }
                 strokeDasharray={edge.state === "idle" || isAmbient ? "3 4" : undefined}
@@ -986,19 +1094,21 @@ function OrchestratorLiveFlow({
                     strokeLinecap="round"
                     className="orch-elec-stream"
                   />
-                  {/* Micro-transistor switching via seated at exact cubic Bezier midpoint */}
-                  <rect
-                    x={edge.midX - 2.3}
-                    y={edge.midY - 2.3}
-                    width="4.6"
-                    height="4.6"
-                    rx="0.9"
-                    transform={`rotate(45 ${edge.midX} ${edge.midY})`}
-                    fill="var(--bg-raised)"
-                    stroke={isVerifyEdge ? "var(--ok)" : "var(--cyber)"}
-                    strokeWidth="1"
-                    className="orch-transistor-via"
-                  />
+                  {/* Non-colliding micro-transistor switching via along cubic Bezier */}
+                  {edge.showVia ? (
+                    <rect
+                      x={edge.midX - 2.3}
+                      y={edge.midY - 2.3}
+                      width="4.6"
+                      height="4.6"
+                      rx="0.9"
+                      transform={`rotate(45 ${edge.midX} ${edge.midY})`}
+                      fill="var(--bg-raised)"
+                      stroke={isVerifyEdge ? "var(--ok)" : "var(--cyber)"}
+                      strokeWidth="1"
+                      className="orch-transistor-via"
+                    />
+                  ) : null}
                   {/* Primary blazing action-potential photon */}
                   <circle r="2.7" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.9" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
                     <animateMotion dur="1.62s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" path={edge.d} />
@@ -1012,7 +1122,7 @@ function OrchestratorLiveFlow({
                 </>
               ) : (edge.state === "done" || isVerifyEdge || isAmbient) && live ? (
                 <>
-                  {isVerifyEdge ? (
+                  {isVerifyEdge && edge.showVia ? (
                     <rect
                       x={edge.midX - 2}
                       y={edge.midY - 2}
@@ -1030,7 +1140,7 @@ function OrchestratorLiveFlow({
                     <animate attributeName="opacity" values="0;0.82;0.82;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={`${edge.delay.toFixed(2)}s`} repeatCount="indefinite" />
                   </circle>
                 </>
-              ) : isVerifyEdge ? (
+              ) : isVerifyEdge && edge.showVia ? (
                 <rect
                   x={edge.midX - 2}
                   y={edge.midY - 2}
@@ -1062,10 +1172,13 @@ function OrchestratorLiveFlow({
               className="orch-nucleus-halo"
             />
           ) : null}
-          {/* Subtle silicon die pin accents */}
-          <line x1={-16} y1={-22} x2={-16} y2={-19} stroke="var(--brand)" strokeOpacity="0.45" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={-22} x2={0} y2={-19} stroke="var(--cyber)" strokeOpacity="0.45" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={-22} x2={16} y2={-19} stroke="var(--brand)" strokeOpacity="0.45" strokeWidth="1.2" strokeLinecap="round" />
+          {/* Symmetrical top & bottom silicon die micro-pins */}
+          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
           <rect
             x={-leadW / 2}
             y={-20}
@@ -1259,9 +1372,12 @@ function OrchestratorLiveFlow({
               className="orch-nucleus-halo"
             />
           ) : null}
-          <line x1={-16} y1={-22} x2={-16} y2={-19} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.42" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={-22} x2={0} y2={-19} stroke={synthDone ? "var(--ok)" : "var(--brand)"} strokeOpacity="0.42" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={-22} x2={16} y2={-19} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.42" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke={synthDone ? "var(--ok)" : "var(--brand)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke={synthDone ? "var(--ok)" : "var(--brand)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke={synthDone ? "var(--ok)" : "var(--cyber)"} strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
           <rect
             x={-synthW / 2}
             y={-20}
@@ -1306,6 +1422,27 @@ function OrchestratorLiveFlow({
             {synthLabel}
           </text>
         </g>
+        {/* Overflow count captions for waves with > 4 dispatches */}
+        {hasWaves
+          ? shownWaves.map((wave, wIdx) => {
+              const hiddenInWave = Math.max(0, wave.dispatches.length - 4);
+              if (hiddenInWave === 0) return null;
+              return (
+                <text
+                  key={`more-${wave.wave}`}
+                  x={colX(wIdx)}
+                  y={svgH - 6}
+                  textAnchor="middle"
+                  fill="var(--fg-subtle)"
+                  fontSize="8.2"
+                  fontWeight="600"
+                  fontFamily="var(--font-mono)"
+                >
+                  {`+${hiddenInWave} more`}
+                </text>
+              );
+            })
+          : null}
       </svg>
     </div>
   );
@@ -1344,7 +1481,13 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
   const synthesisIsLong = synthesisLines > FOLD_SYNTHESIS_LINES;
 
   const toggleSelect = (dispatchId: string) => {
-    setSelectedDispatchId((prev) => (prev === dispatchId ? null : dispatchId));
+    setSelectedDispatchId((prev) => {
+      const next = prev === dispatchId ? null : dispatchId;
+      if (next !== null) {
+        setWavesCollapsed(false);
+      }
+      return next;
+    });
   };
 
   return (
@@ -1781,21 +1924,28 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
           {!wavesCollapsed ? (
             <div className="flex flex-col gap-0">
-              {run.waves.map((wave, idx) => (
-                <Fragment key={wave.wave}>
-                  <WaveSection
-                    wave={wave}
-                    artifactsById={artifactsById}
-                    selectedDispatchId={selectedDispatchId}
-                    onSelectDispatch={toggleSelect}
-                  />
-                  {idx < run.waves.length - 1 ? (
-                    <div className="orch-wave-connector" aria-hidden="true">
-                      <span className={cn("orch-wave-beam", live && "live")} />
-                    </div>
-                  ) : null}
-                </Fragment>
-              ))}
+              {run.waves.map((wave, idx) => {
+                const isLatestWave = idx === run.waves.length - 1;
+                const hasActiveOrFailed = wave.dispatches.some(
+                  (d) => d.status === "running" || d.status === "failed" || d.status === "timed_out",
+                );
+                return (
+                  <Fragment key={wave.wave}>
+                    <WaveSection
+                      wave={wave}
+                      artifactsById={artifactsById}
+                      selectedDispatchId={selectedDispatchId}
+                      onSelectDispatch={toggleSelect}
+                      defaultCollapsed={run.waves.length > 1 && !isLatestWave && !hasActiveOrFailed}
+                    />
+                    {idx < run.waves.length - 1 ? (
+                      <div className="orch-wave-connector" aria-hidden="true">
+                        <span className={cn("orch-wave-beam", live && "live")} />
+                      </div>
+                    ) : null}
+                  </Fragment>
+                );
+              })}
             </div>
           ) : null}
         </div>

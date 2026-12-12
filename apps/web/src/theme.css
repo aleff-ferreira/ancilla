@@ -105,7 +105,7 @@
   --cell-done-ok: color-mix(in oklch, var(--ok) 72%, transparent);
   --bar-fill: color-mix(in oklch, var(--fg-subtle) 42%, transparent);
   --lane-done: color-mix(in oklab, var(--ok) 55%, var(--bg-raised));
-  --hatch: color-mix(in oklch, var(--accent) 55%, transparent);
+  --hatch: color-mix(in oklch, var(--cyber) 55%, transparent);
   --hatch-fail: color-mix(in oklch, var(--danger) 45%, var(--bg-raised));
   --accent-line: color-mix(in oklch, var(--accent) 25%, transparent);
   --sigil-ink: var(--fg-muted);
@@ -936,13 +936,13 @@
     animation: ancilla-token-in 180ms var(--ease-out) both;
   }
 
-  /* Ancilla Synaptic Silicon Neural Orb: hexagonal silicon die, counter-flowing perimeter bus,
-     polyrhythmic dendritic-transistor axonal discharges, igniting contact terminals, and CMOS soma gate. */
+  /* Ancilla Synaptic Silicon Neural Orb: hexagonal CMOS die, seam-free pathLength=100 counter-flowing buses,
+     branching dendritic-transistor axonal discharges, synchronized igniting terminals, and CMOS soma gate. */
   .pixel-loader-svg {
-    filter: drop-shadow(0 0 5px color-mix(in oklch, var(--cyber) 48%, transparent));
+    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 44%, transparent));
   }
   :root:not([data-theme="dark"]) .pixel-loader-svg {
-    filter: drop-shadow(0 0 2.5px color-mix(in oklch, var(--brand) 28%, transparent));
+    filter: drop-shadow(0 0 1.8px color-mix(in oklch, var(--brand) 22%, transparent));
   }
   .pixel-loader-ring,
   .pixel-loader-lattice,
@@ -955,18 +955,18 @@
     transform-origin: 16px 16px;
   }
   .pixel-loader-perim-cw {
-    stroke-dasharray: 12 24;
-    animation: ancilla-synapse-bus-cw 2.6s linear infinite;
+    stroke-dasharray: 18 32;
+    animation: ancilla-synapse-bus-cw 2.8s linear infinite;
   }
   .pixel-loader-perim-ccw {
-    stroke-dasharray: 8 28;
-    animation: ancilla-synapse-bus-ccw 3.4s linear infinite;
+    stroke-dasharray: 11 39;
+    animation: ancilla-synapse-bus-ccw 3.6s linear infinite;
   }
   .pixel-loader-lattice {
     animation: ancilla-lattice-shimmer 3.2s var(--ease-in-out) infinite;
   }
   .pixel-loader-trace {
-    stroke-dasharray: 4.5 13.5;
+    stroke-dasharray: 28 72;
     animation: ancilla-axon-fire 2.1s cubic-bezier(0.32, 0.04, 0.28, 1) infinite;
   }
   .pixel-loader-trace-0 { animation-delay: 0s; }
@@ -1456,6 +1456,11 @@
       color-mix(in oklch, var(--bg-sunken) 88%, var(--border));
     box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--border-strong) 82%, transparent);
   }
+  .monitor-progress-track.live {
+    box-shadow:
+      inset 0 0 0 1px color-mix(in oklch, var(--cyber) 26%, var(--border-strong)),
+      0 0 14px -6px color-mix(in oklch, var(--cyber) 44%, transparent);
+  }
   .monitor-progress-done {
     background: linear-gradient(
       90deg,
@@ -1464,19 +1469,33 @@
     );
     box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.24);
   }
+  /* Translucent energized synaptic charge band: unmistakably in-flight vs settled emerald completion. */
   .monitor-progress-live {
-    background: linear-gradient(
-      90deg,
-      var(--brand) 0%,
-      var(--cyber) 56%,
-      var(--orbit-crest) 84%,
-      var(--cyber) 100%
-    );
-    background-size: 200% 100%;
+    background-image:
+      repeating-linear-gradient(
+        -55deg,
+        color-mix(in oklch, var(--cyber) 56%, transparent) 0 4px,
+        color-mix(in oklch, var(--brand) 22%, transparent) 4px 9px
+      ),
+      linear-gradient(
+        90deg,
+        color-mix(in oklch, var(--brand) 36%, transparent) 0%,
+        color-mix(in oklch, var(--cyber) 62%, transparent) 60%,
+        color-mix(in oklch, var(--orbit-crest) 52%, transparent) 100%
+      );
+    background-size: 26px 100%, 200% 100%;
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--cyber) 32%, transparent);
+    animation: ancilla-conduit-wave 1.5s linear infinite;
+  }
+  .monitor-progress-spark {
+    width: 3px;
+    margin-left: -1.5px;
+    border-radius: 9999px;
+    background: var(--photon-core);
     box-shadow:
-      inset 0 1px 0 oklch(1 0 0 / 0.28),
-      0 0 10px color-mix(in oklch, var(--cyber) 58%, transparent);
-    animation: run-flow 2s linear infinite;
+      0 0 7px 1px color-mix(in oklch, var(--cyber) 90%, transparent),
+      0 0 12px color-mix(in oklch, var(--brand) 65%, transparent);
+    animation: ancilla-beacon 1.6s var(--ease-in-out) infinite;
   }
   .monitor-share-track {
     background: color-mix(in oklch, var(--bg-sunken) 86%, var(--border));
@@ -1492,6 +1511,19 @@
     background-size: 180% 100%;
     box-shadow: 0 0 8px color-mix(in oklch, var(--cyber) 52%, transparent);
     animation: run-flow 2s linear infinite;
+  }
+  .monitor-share-sweep {
+    left: 0;
+    width: 44%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 70%, transparent) 30%,
+      var(--cyber) 74%,
+      var(--orbit-crest) 100%
+    );
+    box-shadow: 0 0 8px color-mix(in oklch, var(--cyber) 58%, transparent);
+    animation: ancilla-share-sweep 1.85s cubic-bezier(0.38, 0.05, 0.22, 1) infinite;
   }
   .monitor-share-done {
     background: linear-gradient(
@@ -4204,7 +4236,7 @@
 
 @keyframes ancilla-synapse-bus-cw {
   from {
-    stroke-dashoffset: 36;
+    stroke-dashoffset: 50;
   }
   to {
     stroke-dashoffset: 0;
@@ -4216,7 +4248,7 @@
     stroke-dashoffset: 0;
   }
   to {
-    stroke-dashoffset: 36;
+    stroke-dashoffset: 50;
   }
 }
 
@@ -4232,8 +4264,8 @@
 
 @keyframes ancilla-axon-fire {
   0% {
-    stroke-dashoffset: 18;
-    opacity: 0.3;
+    stroke-dashoffset: 100;
+    opacity: 0.28;
   }
   38% {
     opacity: 1;
@@ -4243,6 +4275,32 @@
   }
   100% {
     stroke-dashoffset: 0;
+    opacity: 0.25;
+  }
+}
+
+@keyframes ancilla-conduit-wave {
+  from {
+    background-position: 0 0, 120% 0;
+  }
+  to {
+    background-position: 26px 0, -120% 0;
+  }
+}
+
+@keyframes ancilla-share-sweep {
+  0% {
+    transform: translateX(-85%);
+    opacity: 0.35;
+  }
+  25% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(220%);
     opacity: 0.25;
   }
 }
@@ -5784,12 +5842,17 @@
   .crew-strip.rail .crew-cell.work::after,
   .crew-strip.rail .crew-cell.finishing::after,
   .monitor-progress-live,
+  .monitor-progress-spark,
   .monitor-share-live,
+  .monitor-share-sweep,
   .sheet-in,
   /* The exit rule carries an attribute, so it outranks a bare .sheet-in here. */
   .sheet-in[data-state="closed"],
   .prose-ancilla.streaming .tok {
     animation: none;
+  }
+  .monitor-share-sweep {
+    transform: none;
   }
   .orch-photon-packet,
   .pixel-loader-impulses,
@@ -5899,8 +5962,13 @@
     background: currentColor;
   }
   .monitor-progress-live,
-  .monitor-share-live {
+  .monitor-share-live,
+  .monitor-share-sweep {
     background: repeating-linear-gradient(135deg, currentColor 0 2px, transparent 2px 4px);
+  }
+  .monitor-progress-spark {
+    background: currentColor;
+    box-shadow: none;
   }
   .crew-cell.done,
   .crew-cell.need,
