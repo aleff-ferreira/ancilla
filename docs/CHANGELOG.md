@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.46.1
+
+### Fixed
+
+- **Split-pane `OrchestratorBar` overflow, header collision & center-backbone sweep (`packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `apps/web/src/theme.css`).** Migrated `OrchestratorBar` from viewport `sm:`/`lg:` media queries to container queries (`@container`, `@min-[620px]:`) with a dedicated animated `VerticalNeuralCascadeBus` below 620px so split-pane desktop and narrow viewports preserve full specialist names with zero overflow; added `overflow-hidden` and responsive verified badges in the bar header so topology and synergy pills never collide or crush; and added `@keyframes ancilla-backbone-flow` (`translateX(395%)`) so the center horizontal electric pulse traverses cleanly all the way into `SecondaryColumnBus` instead of resetting mid-bar.
+- **Normal-mode Composer rounded corner bleed & click-to-focus Prompt Well (`packages/ui/src/components/composer/Composer.tsx`, `apps/web/src/theme.css`).** Added a `.composer-shell` (`overflow-hidden rounded-[20px]`) inner vessel inside `.composer-surface` so `.composer-prompt-well` never leaks square background corners outside the 20px composer shell while keeping `<SlashMenu>` floating freely outside; framed the prompt input inside a distinct sculpted inset luminous well with click-anywhere focus; and tightened `ToolbarTrigger` max width (`168px`) to keep single-model toolbars balanced.
+- **Multi-wave `PhaseRail` wrapping & detached live wave surge (`packages/ui/src/components/crew/PhaseRail.tsx`, `apps/web/src/theme.css`).** Switched `.crew-rail[data-wrap="true"]` (4+ waves) to a symmetrical responsive CSS Grid (`repeat(auto-fit, minmax(185px, 1fr))`) and omitted inline flex bridges when wrapping so wave titles never crush to single characters or leave dangling connectors; bounded `.crew-strip.rail .crew-cell.work::after` strictly inside the active progress fill width using `background-position` sweep so the luminous surge never detaches over the uncompleted track; and replaced the generic spinner in active waves with a pulsing photonic `.crew-wave-beacon`.
+- **Light-mode perimeter glow gap & symmetrical `PixelLoader` star core (`apps/web/src/theme.css`, `packages/ui/src/components/ui/sourced.tsx`).** Introduced theme-aware `--orbit-crest`, `--orbit-base`, `--photon-core`, and `--orb-core-hi` tokens with balanced 360° dual-comet conic gradients and dark-mode optical bloom so infinite orbiting perimeter rings and photonic packets remain vivid without white gaps on light surfaces; replaced the lopsided linear star-core fill in `PixelLoader` with a centered radial gradient (`ancilla-pl-st-*`), smooth non-dashed 3D precessing shells, and parallax outer/inner comets.
+
+### Changed
+
+- **Sculpted micro-pill history strips & `OrchestratorLiveFlow` convergence (`apps/web/src/theme.css`, `packages/ui/src/components/orchestrator/OrchestratorRunRow.tsx`, `OrchestratorStudioModal.tsx`).** Refined compact `.crew-strip` cells into sleek rounded micro-capsules (`--cr: 9999px`) harmonized with Ancilla's emerald-cyan palette; widened `OrchestratorLiveFlow` (`760px` viewBox) with dynamic callsign budgets, radial Lead/Synthesis energy fields, ambient blackboard convergence paths preventing dead-end completed nodes, and `<PixelLoader small />` status indicators on running dispatches.
+
 ## 0.46.0
 
 ### New
