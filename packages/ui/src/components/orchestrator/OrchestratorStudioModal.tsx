@@ -59,7 +59,7 @@ function truncateLabel(text: string, maxChars: number): string {
  * with animated electrical filaments, photonic energy packets, synthesis feedback sparks,
  * and shimmering cross-family verification resonance arcs.
  */
-function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBlueprint }) {
+export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBlueprint }) {
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "topo";
   const edgeGradId = `orch-edge-grad-${uid}`;
@@ -70,13 +70,20 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
   const count = execs.length;
   const width = 500;
   const twoTier = count >= 5;
-  const height = twoTier ? 228 : 172;
+  const height = twoTier ? 236 : 172;
   const leadX = width / 2;
-  const leadY = 36;
+  const leadY = 34;
+  const leadHalfW = 112;
 
-  const nodeW = count <= 3 ? 116 : 106;
+  const topCount = twoTier ? Math.ceil(count / 2) : count;
+  const maxCols = Math.max(1, topCount);
+  const gapX = twoTier ? (maxCols >= 4 ? 10 : 16) : 14;
+  const maxUsableW = twoTier ? 416 : 464;
+  const nodeW = Math.min(
+    count <= 3 ? 116 : 106,
+    Math.max(72, Math.floor((maxUsableW - (maxCols - 1) * gapX) / maxCols)),
+  );
   const nodeH = 28;
-  const gapX = 14;
 
   const layoutRow = (rowCount: number, y: number): Array<{ x: number; y: number }> => {
     if (rowCount <= 0) return [];
@@ -92,16 +99,17 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
     if (count === 0) return [];
     if (!twoTier) {
       const coords = layoutRow(count, 130);
-      return execs.map((ex, i) => ({ ex, x: coords[i]!.x, y: coords[i]!.y, row: 0, idx: i }));
+      return execs.map((ex, i) => ({ ex, x: coords[i]!.x, y: coords[i]!.y, row: 0, rowIdx: i, rowLen: count, idx: i }));
     }
-    const topCount = Math.ceil(count / 2);
     const botCount = count - topCount;
-    const topCoords = layoutRow(topCount, 122);
-    const botCoords = layoutRow(botCount, 188);
+    const topCoords = layoutRow(topCount, 114);
+    const botCoords = layoutRow(botCount, 196);
     return execs.map((ex, i) => {
-      if (i < topCount) return { ex, x: topCoords[i]!.x, y: topCoords[i]!.y, row: 0, idx: i };
+      if (i < topCount) {
+        return { ex, x: topCoords[i]!.x, y: topCoords[i]!.y, row: 0, rowIdx: i, rowLen: topCount, idx: i };
+      }
       const bi = i - topCount;
-      return { ex, x: botCoords[bi]!.x, y: botCoords[bi]!.y, row: 1, idx: i };
+      return { ex, x: botCoords[bi]!.x, y: botCoords[bi]!.y, row: 1, rowIdx: bi, rowLen: botCount, idx: i };
     });
   })();
 
@@ -118,15 +126,15 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
     <div className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-3 py-2.5">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className={cn("block w-full select-none", twoTier ? "h-[212px]" : "h-[168px]")}
+        className={cn("block w-full select-none", twoTier ? "h-[222px]" : "h-[168px]")}
         role="img"
         aria-label={`Neural topology: ${blueprint.orchestrator.displayLabel} orchestrating ${count} executor models`}
       >
         <defs>
-          <linearGradient id={edgeGradId} x1={leadX} y1={leadY + 18} x2={leadX} y2={height - 20} gradientUnits="userSpaceOnUse">
+          <linearGradient id={edgeGradId} x1="40" y1={leadY} x2={width - 40} y2={height - 20} gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
-            <stop offset="55%" stopColor="var(--cyber)" stopOpacity="0.92" />
-            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.9" />
+            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.95" />
+            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.92" />
           </linearGradient>
           <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
             <feGaussianBlur stdDeviation="2.4" result="blur" />
@@ -171,51 +179,84 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
             );
           })}
 
-        {/* Primary Lead -> Executor living electric & photonic conduits */}
-        {execPositions.map(({ ex, x, y, row, idx }) => {
-          const startY = leadY + 16;
+        {/* Primary Lead -> Executor living electric & photonic conduits (zero row-collision lateral routing for 2-tier) */}
+        {execPositions.map(({ ex, x, y, row, rowIdx, rowLen, idx }) => {
           const endY = y - nodeH / 2;
-          const c1Y = row === 1 ? startY + 26 : (startY + endY) / 2;
-          const c2Y = row === 1 ? endY - 38 : (startY + endY) / 2;
-          const viaX = (leadX + x) / 2;
-          const viaY = 0.125 * startY + 0.375 * c1Y + 0.375 * c2Y + 0.125 * endY;
-          const pathD = `M ${leadX} ${startY} C ${leadX} ${c1Y}, ${x} ${c2Y}, ${x} ${endY}`;
+          let pathD: string;
+          let viaX: number;
+          let viaY: number;
+
+          if (row === 0) {
+            const startY = leadY + 16;
+            const midY = (startY + endY) / 2;
+            pathD = `M ${leadX} ${startY} C ${leadX} ${midY}, ${x} ${midY}, ${x} ${endY}`;
+            viaX = (leadX + x) / 2;
+            viaY = midY;
+          } else {
+            // Route Tier 2 cleanly via flanking outer silicon bus corridors around Tier 1 -> open inter-tier channel -> node top
+            const fromLeft = x <= leadX;
+            const leftCount = Math.ceil(rowLen / 2);
+            const laneOrder = fromLeft ? rowIdx : rowLen - 1 - rowIdx;
+            const laneStep = Math.min(laneOrder, 2);
+            const railX = fromLeft ? 16 + laneStep * 6 : width - 16 - laneStep * 6;
+            const channelY = 148 + laneStep * 7;
+            const startX = fromLeft ? leadX - leadHalfW : leadX + leadHalfW;
+            const startY = leadY;
+            const ctrlOutX = fromLeft ? Math.max(railX, startX - 58) : Math.min(railX, startX + 58);
+            const cornerDir = fromLeft ? 1 : -1;
+            const turnR = 10;
+            const approachX = x - cornerDir * turnR;
+            const canRoundHorizontal = fromLeft ? approachX > railX + turnR : approachX < railX - turnR;
+            if (canRoundHorizontal) {
+              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 46} L ${railX} ${channelY - turnR} Q ${railX} ${channelY}, ${railX + cornerDir * turnR} ${channelY} L ${approachX} ${channelY} Q ${x} ${channelY}, ${x} ${channelY + turnR} L ${x} ${endY}`;
+            } else {
+              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 46} L ${railX} ${channelY - turnR} C ${railX} ${channelY + 4}, ${x} ${channelY - 2}, ${x} ${endY}`;
+            }
+            // Place switching gate diamond cleanly on the unobstructed vertical entry into the Tier-2 node
+            viaX = x;
+            viaY = Math.min(endY - 9, channelY + 11);
+            void leftCount;
+          }
+
           const stroke = modeColor(ex.executionMode);
-          const delay = `${(idx * 0.38).toFixed(2)}s`;
-          const returnDelay = `${(idx * 0.45 + 0.9).toFixed(2)}s`;
+          const delay = `${(idx * 0.36).toFixed(2)}s`;
+          const returnDelay = `${(idx * 0.42 + 0.9).toFixed(2)}s`;
           return (
             <g key={`edge-${ex.agentKey}`}>
               <path
                 d={pathD}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
-                strokeWidth="4.5"
-                strokeOpacity={row === 1 ? "0.1" : "0.16"}
+                strokeWidth="4.2"
+                strokeOpacity={row === 1 ? "0.11" : "0.16"}
                 strokeLinecap="round"
+                strokeLinejoin="round"
               />
               <path
                 d={pathD}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
-                strokeWidth="1.25"
-                strokeOpacity={row === 1 ? "0.45" : "0.68"}
+                strokeWidth="1.2"
+                strokeOpacity={row === 1 ? "0.52" : "0.68"}
                 strokeLinecap="round"
+                strokeLinejoin="round"
               />
               <path
                 d={pathD}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
-                strokeWidth="1.75"
+                strokeWidth="1.65"
                 strokeLinecap="round"
+                strokeLinejoin="round"
                 className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
               />
-              {/* Micro-transistor switching gate via seated at exact cubic Bezier t=0.5 midpoint */}
+              {/* Micro-transistor switching gate via seated in clean unobstructed corridor */}
               <rect
-                x={viaX - 2.3}
-                y={viaY - 2.3}
-                width="4.6"
-                height="4.6"
-                rx="0.9"
+                x={viaX - 2.2}
+                y={viaY - 2.2}
+                width="4.4"
+                height="4.4"
+                rx="0.85"
                 transform={`rotate(45 ${viaX} ${viaY})`}
                 fill="var(--bg-raised)"
                 stroke={stroke}
@@ -223,14 +264,14 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
                 className="orch-transistor-via"
               />
               {/* Outbound photonic packet */}
-              <circle r="2.6" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-                <animateMotion dur="1.85s" begin={delay} repeatCount="indefinite" path={pathD} />
-                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.85s" begin={delay} repeatCount="indefinite" />
+              <circle r="2.5" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
+                <animateMotion dur={row === 1 ? "2.35s" : "1.85s"} begin={delay} repeatCount="indefinite" path={pathD} />
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.9;1" dur={row === 1 ? "2.35s" : "1.85s"} begin={delay} repeatCount="indefinite" />
               </circle>
               {/* Return synthesis resonance spark */}
-              <circle r="1.65" fill={stroke} opacity="0" className="orch-photon-packet">
-                <animateMotion dur="3.0s" begin={returnDelay} repeatCount="indefinite" calcMode="linear" keyPoints="1;0" keyTimes="0;1" path={pathD} />
-                <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={returnDelay} repeatCount="indefinite" />
+              <circle r="1.55" fill={stroke} opacity="0" className="orch-photon-packet">
+                <animateMotion dur={row === 1 ? "3.4s" : "2.95s"} begin={returnDelay} repeatCount="indefinite" calcMode="linear" keyPoints="1;0" keyTimes="0;1" path={pathD} />
+                <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.1;0.9;1" dur={row === 1 ? "3.4s" : "2.95s"} begin={returnDelay} repeatCount="indefinite" />
               </circle>
             </g>
           );
@@ -251,9 +292,9 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
             className="orch-nucleus-halo"
           />
           <rect
-            x={-112}
+            x={-leadHalfW}
             y={-16}
-            width={224}
+            width={leadHalfW * 2}
             height={32}
             rx={10}
             fill="var(--bg-raised)"
@@ -271,7 +312,13 @@ function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBluepri
           >
             {truncateLabel(blueprint.orchestrator.displayLabel, 24)}
           </text>
-          <circle cx={0} cy={16} r={2.8} fill="var(--cyber-text)" filter={`url(#${glowId})`} />
+          <circle cx={0} cy={16} r={2.8} fill="var(--cyber-text)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
+          {twoTier ? (
+            <>
+              <circle cx={-leadHalfW} cy={0} r={2.6} fill="var(--cyber)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
+              <circle cx={leadHalfW} cy={0} r={2.6} fill="var(--cyber)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
+            </>
+          ) : null}
         </g>
 
         {/* Executor specialist nodes */}
@@ -1074,7 +1121,7 @@ export function OrchestratorStudioModal() {
                                 : mode === "visual"
                                   ? "border-warn-line/60 bg-warn-soft text-warn-text"
                                   : mode === "pure-inference"
-                                    ? "border-accent/40 bg-accent-soft text-accent-text"
+                                    ? "border-ion-line/60 bg-ion-soft text-ion-text"
                                     : "border-line/80 bg-sunken text-muted",
                               canCycleMode && "hover:border-fg/40",
                             )}

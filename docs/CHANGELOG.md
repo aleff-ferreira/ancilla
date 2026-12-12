@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.1
+
+### Fixed
+
+- **Direct native-binary execution & `ignore-scripts` resilience in automatic CLI setup (`packages/daemon/src/providers/runtime.ts`, `packages/server/src/providers/cliInstaller.ts`).** Fixed auto-provisioned native-binary CLIs (`@anthropic-ai/claude-code`, `opencode-ai`) executing directly via their installed binary instead of routing through `/bin/sh` (`dirname` dependency under minimal `PATH`) or Windows `cmd.exe` wrappers; isolated `npm` staging with a private `package.json`, explicit `--ignore-scripts=false` / `npm_config_ignore_scripts=false`, and direct Windows `npm-cli.js` invocation to avoid `cmd.exe` space-quoting failures; added Linux musl fallback for unified static optionalDependencies (`@openai/codex`), propagated platform-binary download failures instead of writing broken manifests, bounded `gunzip` output size, fixed UTF-8 byte-length parsing in PAX extended tar headers and `^`/`~`/`>=` semver resolution, and immediately rejected cancelled concurrent waiters while broadcasting progress to joining callers.
+- **Tailscale/remote OAuth code-flow detection, seamless `preparing` → `waiting` handoff & Google account display (`packages/server/src/server.ts`, `packages/server/src/providers/profiles.ts`, `packages/daemon/src/providers/acpDriver.ts`, `packages/ui/src/model/controller.ts`, `packages/ui/src/components/settings/ProvidersSettings.tsx`).** Detected remote, Tailscale, and reverse-proxied HTTP login requests on loopback-bound desktop hosts so Gemini CLI automatically uses the copyable Google OAuth link + code flow (`NO_BROWSER=true`) and Codex uses `--device-auth` instead of opening a browser on an unattended workstation; mirrored Gemini CLI's headless/CI browser-launch checks, prevented premature `preparing` → `waiting` modal flicker before OAuth links arrive, cleared stale browser-opened banners on automatic code-flow fallback and stale authorization-code drafts on retry URL changes, fixed **Check sign-in** on `interactive` provider modals, surfaced Gemini's signed-in email and explicit logout state from non-secret `google_accounts.json`, and raised `AcpAgentHost`'s cold model-probe timeout to 20s while cleanly closing probe sessions via `session/close`.
+
 ## 0.48.0
 
 ### New

@@ -45,69 +45,89 @@ export function Collapse({
 }
 
 /**
- * Ancilla Synaptic Transistor Neural Orb: a living hexagonal silicon-neural processor core
- * with branching dendritic-PCB synaptic pathways, polyrhythmic firing action potentials,
- * igniting peripheral transistor pads, counter-flowing perimeter current traces, and an
- * incandescent chamfered CMOS-soma nucleus. Zero atom-model ellipses.
+ * Ancilla Synaptic Transistor Neural Orb: a living hexagonal CMOS silicon-neural processor die
+ * with mathematically seamless pathLength=100 counter-flowing perimeter buses, 6 branching
+ * dendritic-transistor axonal pathways with midpoint gate vias, an inner synaptic crossbar
+ * lattice, bidirectional <animateMotion> action-potential charge packets, arrival-synchronized
+ * igniting synaptic terminal boutons, and an incandescent diamond CMOS-soma core.
+ * Zero atom-model ellipses.
  */
 const SYNAPSE_ARMS = [
   {
     id: "0",
-    d: "M 16 11.8 C 16 9.3, 14.3 7.5, 16 3.2",
+    d: "M 16 11.4 C 16 9.1, 14.5 7.4, 16 3.2",
+    branch: "M 15.4 7.7 L 18.6 6.2",
+    gateX: 15.4,
+    gateY: 7.7,
     tx: 16,
     ty: 3.2,
-    dur: "1.45s",
+    dur: "1.48s",
     begin: "0s",
     inward: false,
     tone: "cyber" as const,
   },
   {
     id: "1",
-    d: "M 19.6 13.9 C 21.8 12.6, 23.1 10.6, 27.1 9.6",
+    d: "M 19.9 13.7 C 21.9 12.6, 23.2 10.6, 27.1 9.6",
+    branch: "M 22.8 11.5 L 24.4 14.4",
+    gateX: 22.8,
+    gateY: 11.5,
     tx: 27.1,
     ty: 9.6,
-    dur: "1.82s",
-    begin: "0.34s",
+    dur: "1.78s",
+    begin: "0.32s",
     inward: false,
     tone: "brand" as const,
   },
   {
     id: "2",
-    d: "M 19.6 18.1 C 21.9 19.4, 23.8 19.9, 27.1 22.4",
+    d: "M 19.9 18.3 C 21.9 19.4, 23.7 19.8, 27.1 22.4",
+    branch: "M 22.9 19.8 L 21.3 22.6",
+    gateX: 22.9,
+    gateY: 19.8,
     tx: 27.1,
     ty: 22.4,
-    dur: "2.18s",
-    begin: "0.68s",
+    dur: "2.12s",
+    begin: "0.64s",
     inward: true,
     tone: "ion" as const,
   },
   {
     id: "3",
-    d: "M 16 20.2 C 16 22.7, 17.7 24.5, 16 28.8",
+    d: "M 16 20.6 C 16 22.9, 17.5 24.6, 16 28.8",
+    branch: "M 16.6 24.3 L 13.4 25.8",
+    gateX: 16.6,
+    gateY: 24.3,
     tx: 16,
     ty: 28.8,
-    dur: "1.62s",
-    begin: "0.96s",
+    dur: "1.64s",
+    begin: "0.94s",
     inward: false,
     tone: "cyber" as const,
   },
   {
     id: "4",
-    d: "M 12.4 18.1 C 10.2 19.4, 8.9 21.4, 4.9 22.4",
+    d: "M 12.1 18.3 C 10.1 19.4, 8.8 21.4, 4.9 22.4",
+    branch: "M 9.2 20.5 L 7.6 17.6",
+    gateX: 9.2,
+    gateY: 20.5,
     tx: 4.9,
     ty: 22.4,
-    dur: "1.98s",
-    begin: "0.52s",
+    dur: "1.94s",
+    begin: "0.48s",
     inward: false,
     tone: "brand" as const,
   },
   {
     id: "5",
-    d: "M 12.4 13.9 C 10.1 12.6, 8.2 12.1, 4.9 9.6",
+    d: "M 12.1 13.7 C 10.1 12.6, 8.3 12.2, 4.9 9.6",
+    branch: "M 9.1 12.2 L 10.7 9.4",
+    gateX: 9.1,
+    gateY: 12.2,
     tx: 4.9,
     ty: 9.6,
-    dur: "2.34s",
-    begin: "1.22s",
+    dur: "2.26s",
+    begin: "1.18s",
     inward: true,
     tone: "ion" as const,
   },
@@ -115,9 +135,9 @@ const SYNAPSE_ARMS = [
 
 const HEX_DIE_PATH = "M 16 3.2 L 27.1 9.6 L 27.1 22.4 L 16 28.8 L 4.9 22.4 L 4.9 9.6 Z";
 const HEX_RIPPLE_PATH = "M 16 5.2 L 25.4 10.6 L 25.4 21.4 L 16 26.8 L 6.6 21.4 L 6.6 10.6 Z";
-const INNER_GATE_LATTICE = "M 16 8.2 L 22.8 12.1 L 22.8 19.9 L 16 23.8 L 9.2 19.9 L 9.2 12.1 Z";
-const SOMA_COLLAR_PATH = "M 16 11.1 L 19.5 12.5 L 20.9 16 L 19.5 19.5 L 16 20.9 L 12.5 19.5 L 11.1 16 L 12.5 12.5 Z";
-const SOMA_CORE_PATH = "M 16 12.5 L 19.5 16 L 16 19.5 L 12.5 16 Z";
+const INNER_GATE_LATTICE = "M 16 7.8 L 23.1 11.9 L 23.1 20.1 L 16 24.2 L 8.9 20.1 L 8.9 11.9 Z";
+const SOMA_COLLAR_PATH = "M 16 11.2 L 19.4 12.6 L 20.8 16 L 19.4 19.4 L 16 20.8 L 12.6 19.4 L 11.2 16 L 12.6 12.6 Z";
+const SOMA_CORE_PATH = "M 16 12.6 L 19.4 16 L 16 19.4 L 12.6 16 Z";
 
 export function PixelLoader({
   className,
@@ -165,31 +185,32 @@ export function PixelLoader({
             <stop offset="50%" stopColor="var(--cyber)" stopOpacity="0.95" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.85" />
           </linearGradient>
-          <linearGradient id={traceGradCyberId} x1="16" y1="16" x2="16" y2="2" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
-            <stop offset="58%" stopColor="var(--cyber)" stopOpacity="1" />
+          {/* Centered radial soma-to-synapse gradients ensure every arm direction receives full spectral richness */}
+          <radialGradient id={traceGradCyberId} cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse">
+            <stop offset="22%" stopColor="var(--brand)" stopOpacity="0.95" />
+            <stop offset="68%" stopColor="var(--cyber)" stopOpacity="1" />
             <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="1" />
-          </linearGradient>
-          <linearGradient id={traceGradBrandId} x1="4" y1="16" x2="28" y2="16" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.92" />
-            <stop offset="50%" stopColor="var(--cyber)" stopOpacity="0.98" />
-            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.95" />
-          </linearGradient>
-          <linearGradient id={traceGradIonId} x1="4" y1="9" x2="28" y2="23" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--ion)" stopOpacity="0.92" />
-            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.96" />
-            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.9" />
-          </linearGradient>
+          </radialGradient>
+          <radialGradient id={traceGradBrandId} cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse">
+            <stop offset="22%" stopColor="var(--cyber)" stopOpacity="0.96" />
+            <stop offset="68%" stopColor="var(--brand)" stopOpacity="1" />
+            <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="0.96" />
+          </radialGradient>
+          <radialGradient id={traceGradIonId} cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse">
+            <stop offset="24%" stopColor="var(--cyber)" stopOpacity="0.95" />
+            <stop offset="70%" stopColor="var(--ion)" stopOpacity="0.98" />
+            <stop offset="100%" stopColor="var(--orbit-crest)" stopOpacity="0.94" />
+          </radialGradient>
           <radialGradient id={haloGradId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.44" />
-            <stop offset="44%" stopColor="var(--brand)" stopOpacity="0.24" />
-            <stop offset="76%" stopColor="var(--ion)" stopOpacity="0.09" />
+            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.4" />
+            <stop offset="46%" stopColor="var(--brand)" stopOpacity="0.2" />
+            <stop offset="78%" stopColor="var(--ion)" stopOpacity="0.07" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id={coreCoronaId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="0.96" />
-            <stop offset="42%" stopColor="var(--cyber)" stopOpacity="0.72" />
-            <stop offset="76%" stopColor="var(--brand)" stopOpacity="0.28" />
+            <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="0.94" />
+            <stop offset="44%" stopColor="var(--cyber)" stopOpacity="0.68" />
+            <stop offset="78%" stopColor="var(--brand)" stopOpacity="0.24" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id={coreStarId} cx="50%" cy="50%" r="50%">
@@ -198,87 +219,114 @@ export function PixelLoader({
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.94" />
           </radialGradient>
           <radialGradient id={sparkGlowId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="1" />
-            <stop offset="48%" stopColor="var(--cyber)" stopOpacity="0.9" />
+            <stop offset="0%" stopColor="var(--orb-core-hi)" stopOpacity="0.96" />
+            <stop offset="48%" stopColor="var(--cyber)" stopOpacity="0.82" />
             <stop offset="100%" stopColor="var(--cyber)" stopOpacity="0" />
           </radialGradient>
         </defs>
 
         {/* Ambient bio-silicon luminescence field */}
-        <circle cx="16" cy="16" r="15" fill={`url(#${haloGradId})`} className="pixel-loader-halo" />
+        <circle cx="16" cy="16" r="14.8" fill={`url(#${haloGradId})`} className="pixel-loader-halo" />
 
         {/* Dual staggered hexagonal action-potential wavefronts */}
         <path
           d={HEX_RIPPLE_PATH}
           stroke="var(--cyber)"
-          strokeWidth={small ? 0.9 : 0.8}
+          strokeWidth={small ? 0.85 : 0.72}
           strokeLinejoin="round"
           className="pixel-loader-ripple"
         />
         <path
           d={HEX_RIPPLE_PATH}
           stroke="var(--brand)"
-          strokeWidth={small ? 0.85 : 0.75}
+          strokeWidth={small ? 0.8 : 0.68}
           strokeLinejoin="round"
           className="pixel-loader-ripple-b"
         />
 
-        {/* Silicon die transistor perimeter frame + counter-flowing bus currents */}
+        {/* Silicon die transistor perimeter frame + mathematically seamless pathLength=100 counter-flowing buses */}
         <g className="pixel-loader-ring">
           <path
             d={HEX_DIE_PATH}
             stroke="var(--brand)"
-            strokeWidth={small ? 0.75 : 0.65}
-            strokeOpacity="0.28"
+            strokeWidth={small ? 0.7 : 0.6}
+            strokeOpacity="0.26"
             strokeLinejoin="round"
           />
           <path
             d={HEX_DIE_PATH}
+            pathLength={100}
             stroke={`url(#${ringGradId})`}
-            strokeWidth={small ? 1.35 : 1.2}
+            strokeWidth={small ? 1.15 : 1.05}
             strokeLinecap="round"
             strokeLinejoin="round"
             className="pixel-loader-perim-cw"
           />
           <path
             d={HEX_DIE_PATH}
+            pathLength={100}
             stroke={`url(#${ringRevGradId})`}
-            strokeWidth={small ? 1.05 : 0.95}
+            strokeWidth={small ? 0.9 : 0.82}
             strokeLinecap="round"
             strokeLinejoin="round"
-            strokeOpacity="0.82"
+            strokeOpacity="0.76"
             className="pixel-loader-perim-ccw"
           />
         </g>
 
-        {/* Inner micro-transistor gate coupling lattice */}
+        {/* Inner synaptic crossbar / micro-transistor gate coupling lattice */}
         <path
           d={INNER_GATE_LATTICE}
+          pathLength={100}
           stroke="var(--cyber)"
-          strokeWidth={small ? 0.6 : 0.55}
-          strokeOpacity="0.22"
-          strokeDasharray="1.8 2.4"
+          strokeWidth={small ? 0.62 : 0.55}
+          strokeOpacity="0.28"
+          strokeDasharray="6 10.667"
           strokeLinejoin="round"
           className="pixel-loader-lattice"
         />
 
-        {/* Six branching dendritic-transistor synaptic pathways + polyrhythmic discharge waves */}
+        {/* Six branching dendritic-transistor synaptic pathways + midpoint micro-transistor vias */}
         <g className="pixel-loader-synapse-net">
           {SYNAPSE_ARMS.map((arm) => (
             <g key={arm.id}>
+              {/* Secondary dendritic silicon micro-branch */}
+              <path
+                d={arm.branch}
+                stroke={toneColor(arm.tone)}
+                strokeWidth={small ? 0.65 : 0.55}
+                strokeOpacity="0.3"
+                strokeLinecap="round"
+              />
+              {/* Base axonal substrate */}
               <path
                 d={arm.d}
                 stroke={toneColor(arm.tone)}
-                strokeWidth={small ? 0.95 : 0.85}
-                strokeOpacity="0.28"
+                strokeWidth={small ? 0.9 : 0.8}
+                strokeOpacity="0.26"
                 strokeLinecap="round"
               />
+              {/* Seamless pathLength=100 traveling axonal discharge wave */}
               <path
                 d={arm.d}
+                pathLength={100}
                 stroke={toneGradient(arm.tone)}
-                strokeWidth={small ? 1.35 : 1.2}
+                strokeWidth={small ? 1.25 : 1.12}
                 strokeLinecap="round"
                 className={`pixel-loader-trace pixel-loader-trace-${arm.id}`}
+              />
+              {/* Miniature transistor gate switching via along the dendrite */}
+              <rect
+                x={arm.gateX - 0.85}
+                y={arm.gateY - 0.85}
+                width="1.7"
+                height="1.7"
+                rx="0.3"
+                transform={`rotate(45 ${arm.gateX} ${arm.gateY})`}
+                fill="var(--bg-raised)"
+                stroke={toneColor(arm.tone)}
+                strokeWidth="0.55"
+                opacity="0.82"
               />
             </g>
           ))}
@@ -289,10 +337,10 @@ export function PixelLoader({
           {SYNAPSE_ARMS.map((arm) => (
             <circle
               key={`imp-${arm.id}`}
-              r={small ? 1.55 : 1.45}
+              r={small ? 1.4 : 1.3}
               fill="var(--orb-core-hi)"
               stroke={toneColor(arm.tone)}
-              strokeWidth={small ? 0.85 : 0.75}
+              strokeWidth={small ? 0.8 : 0.72}
               opacity="0"
               className="pixel-loader-impulse"
             >
@@ -308,7 +356,7 @@ export function PixelLoader({
               <animate
                 attributeName="opacity"
                 values="0;1;1;0"
-                keyTimes="0;0.14;0.84;1"
+                keyTimes="0;0.12;0.84;1"
                 dur={arm.dur}
                 begin={arm.begin}
                 repeatCount="indefinite"
@@ -317,15 +365,38 @@ export function PixelLoader({
           ))}
         </g>
 
-        {/* Six peripheral synaptic terminal boutons / transistor gate contact pads */}
+        {/* Six peripheral synaptic terminal boutons synchronized to ignite on action-potential impact */}
         <g className="pixel-loader-terminals">
           {SYNAPSE_ARMS.map((arm) => (
             <g key={`term-${arm.id}`} className={`pixel-loader-terminal pixel-loader-node-${arm.id}`}>
-              <circle cx={arm.tx} cy={arm.ty} r={small ? 2.4 : 2.2} fill={`url(#${sparkGlowId})`} opacity="0.68" />
               <circle
                 cx={arm.tx}
                 cy={arm.ty}
-                r={small ? 1.25 : 1.1}
+                r={small ? 2.1 : 1.95}
+                fill={`url(#${sparkGlowId})`}
+                opacity="0.45"
+              >
+                <animate
+                  attributeName="r"
+                  values={arm.inward ? "2.6;1.5;1.6;2.6" : "1.5;1.7;2.8;1.5"}
+                  keyTimes={arm.inward ? "0;0.24;0.82;1" : "0;0.74;0.9;1"}
+                  dur={arm.dur}
+                  begin={arm.begin}
+                  repeatCount="indefinite"
+                />
+                <animate
+                  attributeName="opacity"
+                  values={arm.inward ? "0.95;0.32;0.35;0.95" : "0.28;0.36;0.96;0.28"}
+                  keyTimes={arm.inward ? "0;0.24;0.82;1" : "0;0.74;0.9;1"}
+                  dur={arm.dur}
+                  begin={arm.begin}
+                  repeatCount="indefinite"
+                />
+              </circle>
+              <circle
+                cx={arm.tx}
+                cy={arm.ty}
+                r={small ? 1.15 : 1.02}
                 fill={toneColor(arm.tone)}
                 stroke="var(--orb-core-hi)"
                 strokeWidth="0.45"
@@ -336,13 +407,13 @@ export function PixelLoader({
 
         {/* Central chamfered CMOS Transistor Gate / Neural Soma Core */}
         <g className="pixel-loader-core">
-          <circle cx="16" cy="16" r="5.6" fill={`url(#${coreCoronaId})`} />
+          <circle cx="16" cy="16" r="5.4" fill={`url(#${coreCoronaId})`} />
           <path
             d={SOMA_COLLAR_PATH}
             fill="var(--bg-raised)"
-            fillOpacity="0.42"
+            fillOpacity="0.46"
             stroke={`url(#${ringGradId})`}
-            strokeWidth={small ? 1.05 : 0.95}
+            strokeWidth={small ? 1.0 : 0.9}
             strokeLinejoin="round"
             className="pixel-loader-gate"
           />
@@ -350,7 +421,7 @@ export function PixelLoader({
             d={SOMA_CORE_PATH}
             fill={`url(#${coreStarId})`}
           />
-          <circle cx="16" cy="16" r={small ? 1.55 : 1.4} fill="var(--orb-core-hi)" fillOpacity="0.98" />
+          <circle cx="16" cy="16" r={small ? 1.45 : 1.3} fill="var(--orb-core-hi)" fillOpacity="0.98" />
         </g>
       </svg>
     </span>
