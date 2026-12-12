@@ -804,6 +804,7 @@ export function discoveredModelToFleetDetails(m: DiscoveredLocalModel): FleetMod
     displayName: m.displayName,
     description: m.description,
     contextLength: m.contextLength,
+    ...(m.canonicalId ? { canonicalId: m.canonicalId } : {}),
     ...(m.aliasFor ? { aliasFor: m.aliasFor } : {}),
     ready: true,
     supportsTools: m.supportsTools,

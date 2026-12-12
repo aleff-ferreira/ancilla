@@ -17,12 +17,16 @@ import {
   type ServeTarget,
 } from "@ancilla/daemon";
 import { OrchestratorJobManager } from "../src/orchestrator/jobManager.js";
+import { buildOrchestratorCatalog } from "../src/orchestrator/catalog.js";
 import {
   decideExecutorApproval,
   MultiProviderOrchestratorRunner,
   parseDirectCertainty,
   resolveTrustedMediaFetchTargets,
 } from "../src/orchestrator/runner.js";
+import { extractModelMetadataFromOpenAiPayload } from "../src/companion/fleet.js";
+import { buildMeshModelCatalog } from "../src/companion/mesh.js";
+import { discoveredModelToFleetDetails, type DiscoveredLocalModel } from "../src/runtime/catalog.js";
 import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
 import { runTurn } from "../src/research/turn.js";
 import { AncillaServer, type HostHandle } from "../src/server.js";
@@ -1755,17 +1759,36 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
           if (planWave === 1) {
             return {
               content: JSON.stringify({
-                thought: "Delegate initial cell annotation to local pure-inference specialist cellgemma.",
+                thought:
+                  mode === "confident"
+                    ? "Delegate complementary parallel tasks to both selected executors."
+                    : "Delegate initial cell annotation to local pure-inference specialist cellgemma.",
                 action: "dispatch",
                 waveGoal: "Single-cell annotation",
-                dispatches: [
-                  {
-                    agentKey: "exec_1",
-                    taskTitle: "Annotate cluster",
-                    instructions: "Annotate marker set CD3D, CD8A, NKG7",
-                    mode: "pure-inference",
-                  },
-                ],
+                dispatches:
+                  mode === "confident"
+                    ? [
+                        {
+                          agentKey: "exec_1",
+                          taskTitle: "Annotate cluster",
+                          instructions: "Annotate marker set CD3D, CD8A, NKG7",
+                          mode: "pure-inference",
+                        },
+                        {
+                          agentKey: "exec_2",
+                          taskTitle: "Cross-check marker literature",
+                          instructions: "Summarize canonical CD8+ T cell markers",
+                          mode: "pure-inference",
+                        },
+                      ]
+                    : [
+                        {
+                          agentKey: "exec_1",
+                          taskTitle: "Annotate cluster",
+                          instructions: "Annotate marker set CD3D, CD8A, NKG7",
+                          mode: "pure-inference",
+                        },
+                      ],
               }),
             };
           }
@@ -3757,5 +3780,288 @@ describe("CALM-V Phase 1 server security & host hardening", () => {
     } finally {
       await rm(projectDir, { recursive: true, force: true });
     }
+  });
+
+  it("sends dynamic executor agentKey enum schema over wire, strips Gemma 4 channel thought tokens from certainty, and threads canonicalId/aliasFor across all 5 tailnet layers", async () => {
+    // 1. Dynamic wave JSON schema enum in MultiProviderOrchestratorRunner.callOrchestrator
+    const seenSchemas: Array<Record<string, unknown>> = [];
+    const mockApi = await startMockOrchestratorOpenAi({
+      models: ["gpt-6.2-astra"],
+      onChat: async (body) => {
+        const rf = body["response_format"] as any;
+        if (rf?.json_schema?.schema) {
+          seenSchemas.push(rf.json_schema.schema);
+        }
+        return {
+          content: JSON.stringify({
+            thought: "Plan",
+            action: "dispatch",
+            waveGoal: "W1",
+            dispatches: [{ agentKey: "exec_1", taskTitle: "T1", instructions: "Do T1" }],
+          }),
+        };
+      },
+    });
+    try {
+      const catalogEntries = [
+        {
+          refKey: makeModelRefKey("api", "acct-1", "gpt-6.2-astra"),
+          providerId: "api" as const,
+          providerDisplayName: "API",
+          accountId: "acct-1",
+          accountLabel: "API",
+          modelId: "gpt-6.2-astra",
+          canonicalId: null,
+          aliasFor: null,
+          isCanonicalDuplicate: false,
+          displayLabel: "GPT-6.2",
+          description: null,
+          locality: "cloud" as const,
+          available: true,
+          unavailableReason: null,
+          profile: inferAgentCapabilityProfile({ providerId: "api", modelId: "gpt-6.2-astra", supportsTools: true }),
+        },
+        {
+          refKey: makeModelRefKey("api", "acct-tailnet", "medgemma"),
+          providerId: "api" as const,
+          providerDisplayName: "API",
+          accountId: "acct-tailnet",
+          accountLabel: "Tailnet",
+          modelId: "medgemma",
+          canonicalId: "unsloth/medgemma-26b-gguf",
+          aliasFor: "unsloth/medgemma-26b-gguf:Q4",
+          isCanonicalDuplicate: false,
+          displayLabel: "medgemma",
+          description: null,
+          locality: "tailnet" as const,
+          available: true,
+          unavailableReason: null,
+          profile: inferAgentCapabilityProfile({
+            providerId: "api",
+            modelId: "medgemma",
+            supportsTools: true,
+            hasVision: true,
+            locality: "tailnet",
+          }),
+        },
+      ];
+      const bp = compileTeamBlueprint({
+        orchestrator: { providerId: "api", accountId: "acct-1", modelId: "gpt-6.2-astra" },
+        executors: [
+          { providerId: "api", accountId: "acct-1", modelId: "gpt-6.2-astra" },
+          { providerId: "api", accountId: "acct-tailnet", modelId: "medgemma" },
+          { providerId: "api", accountId: "acct-tailnet", modelId: "medgemma" },
+        ],
+        catalog: catalogEntries,
+      });
+
+      const runner = new MultiProviderOrchestratorRunner({
+        getDirectOpenAiEndpoint: () => ({ baseUrl: mockApi.url, apiKey: null, local: true }),
+        subscribe: () => () => {},
+        startSession: async () => {
+          throw new Error("should use direct OpenAI path");
+        },
+      });
+      await runner.callOrchestrator({
+        kind: "plan",
+        prompt: "Plan Wave 1",
+        orchestrator: bp.orchestrator,
+        executors: bp.executors,
+        timeoutMs: 15_000,
+        signal: new AbortController().signal,
+        expectJsonSchema: true,
+      });
+      assert.equal(seenSchemas.length, 1);
+      const sentAgentKeyProp = (seenSchemas[0] as any)?.properties?.dispatches?.items?.properties?.agentKey;
+      assert.deepEqual(sentAgentKeyProp?.enum, ["exec_1", "exec_2", "exec_3"]);
+    } finally {
+      await mockApi.close();
+    }
+
+    // 2. Gemma 4 / MedGemma <|channel>thought...<channel|> high-entropy reasoning tokens are excluded from answer certainty
+    const thoughtTokens = [
+      { token: "<|channel>thought\n", logprob: -2.1, top_logprobs: [{ token: "<|channel>thought\n", logprob: -2.1 }, { token: "x", logprob: -2.2 }, { token: "y", logprob: -2.3 }] },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        token: `uncertain_thought_${idx} `,
+        logprob: -1.9,
+        top_logprobs: [
+          { token: `uncertain_thought_${idx} `, logprob: -1.9 },
+          { token: `altA_${idx}`, logprob: -1.95 },
+          { token: `altB_${idx}`, logprob: -2.0 },
+          { token: `altC_${idx}`, logprob: -2.05 },
+        ],
+      })),
+      { token: "<channel|>", logprob: -0.02, top_logprobs: [{ token: "<channel|>", logprob: -0.02 }, { token: "z", logprob: -6.0 }] },
+    ];
+    const answerTokens = Array.from({ length: 16 }, (_, idx) => ({
+      token: `finding_${idx} `,
+      logprob: -0.02,
+      top_logprobs: [
+        { token: `finding_${idx} `, logprob: -0.02 },
+        { token: `other_${idx}`, logprob: -6.5 },
+      ],
+    }));
+    const fullContent = [...thoughtTokens, ...answerTokens].map((t) => t.token).join("");
+    const gemmaCertainty = parseDirectCertainty(
+      { logprobs: { content: [...thoughtTokens, ...answerTokens] } },
+      fullContent,
+    );
+    assert.ok(gemmaCertainty);
+    assert.equal(gemmaCertainty.tokenCount, 16, "only post-<channel|> answer tokens should be scored");
+    assert.equal(gemmaCertainty.shouldVerify, false, "high-entropy <|channel>thought reasoning must not trigger false low certainty");
+
+    // 3. Tailnet 5-layer canonicalId/aliasFor threading & isCanonicalDuplicate parity
+    const discoveredAlias: DiscoveredLocalModel = {
+      id: "medgemma",
+      canonicalId: "unsloth/medgemma-26b-gguf",
+      aliasFor: "unsloth/medgemma-26b-gguf:Q4_K_M",
+      displayName: "medgemma",
+      description: "MedGemma 26B",
+      backend: "llama.cpp",
+      modelPath: "/models/medgemma.gguf",
+      quantization: "Q4_K_M",
+      sizeBytes: 16_000_000_000,
+      contextLength: 131_072,
+      isMoe: true,
+      hasVision: true,
+      hasMtp: false,
+      supportsTools: true,
+      isConversational: true,
+      supportedReasoningEfforts: ["none", "low", "medium", "high"],
+      defaultReasoningEffort: null,
+      modelFamily: "gemma4",
+      loadSettings: { contextLength: 131_072, kvCacheType: "q8_0", parallelSlots: 1 },
+      sourceDir: "/models",
+    };
+    const discoveredCanonical: DiscoveredLocalModel = {
+      ...discoveredAlias,
+      id: "unsloth/medgemma-26b-gguf",
+      aliasFor: undefined,
+      displayName: "unsloth/medgemma-26b-gguf",
+    };
+    const fleetDetailsAlias = discoveredModelToFleetDetails(discoveredAlias);
+    const fleetDetailsCanonical = discoveredModelToFleetDetails(discoveredCanonical);
+    assert.equal(fleetDetailsAlias.canonicalId, "unsloth/medgemma-26b-gguf");
+    assert.equal(fleetDetailsAlias.aliasFor, "unsloth/medgemma-26b-gguf:Q4_K_M");
+    assert.equal(fleetDetailsCanonical.canonicalId, "unsloth/medgemma-26b-gguf");
+
+    const meshCatalog = buildMeshModelCatalog([
+      {
+        id: "ancilla-local",
+        kind: "ancilla-local",
+        label: "Ancilla Local",
+        baseUrl: "http://127.0.0.1:8787/api/mesh",
+        reachable: true,
+        models: ["medgemma", "unsloth/medgemma-26b-gguf"],
+        modelDetails: {
+          medgemma: fleetDetailsAlias,
+          "unsloth/medgemma-26b-gguf": fleetDetailsCanonical,
+        },
+      },
+    ]);
+    assert.equal(meshCatalog.routesByModel.get("medgemma")?.canonicalId, "unsloth/medgemma-26b-gguf");
+    assert.equal(meshCatalog.routesByModel.get("medgemma")?.aliasFor, "unsloth/medgemma-26b-gguf:Q4_K_M");
+
+    // Simulate peer /v1/models JSON -> extractModelMetadataFromOpenAiPayload -> buildOrchestratorCatalog (tailnet locality)
+    const peerModelsPayload = JSON.stringify({
+      object: "list",
+      data: [
+        {
+          id: "medgemma",
+          object: "model",
+          canonical_id: "unsloth/medgemma-26b-gguf",
+          alias_for: "unsloth/medgemma-26b-gguf:Q4_K_M",
+          has_vision: true,
+          supports_tools: true,
+          parallel_slots: 1,
+          context_length: 131_072,
+        },
+        {
+          id: "unsloth/medgemma-26b-gguf",
+          object: "model",
+          canonical_id: "unsloth/medgemma-26b-gguf",
+          has_vision: true,
+          supports_tools: true,
+          parallel_slots: 1,
+          context_length: 131_072,
+        },
+      ],
+    });
+    const extracted = extractModelMetadataFromOpenAiPayload(peerModelsPayload);
+    assert.equal(extracted.modelDetails["medgemma"]?.canonicalId, "unsloth/medgemma-26b-gguf");
+    assert.equal(extracted.modelDetails["medgemma"]?.aliasFor, "unsloth/medgemma-26b-gguf:Q4_K_M");
+    assert.equal(extracted.modelDetails["unsloth/medgemma-26b-gguf"]?.canonicalId, "unsloth/medgemma-26b-gguf");
+
+    const orchCatalog = await buildOrchestratorCatalog({
+      listProviders: async () => ({
+        providers: [
+          {
+            id: "api",
+            displayName: "API / Tailnet",
+            accounts: [
+              {
+                id: "api-tailnet-peer",
+                name: "Workstation Peer",
+                providerId: "api",
+                apiKind: "openai",
+                apiBaseUrl: "https://peer-workstation.tail66f23f.ts.net:8787/api/mesh/v1",
+                hasApiKey: false,
+              },
+            ],
+          },
+        ],
+      }),
+      resolveModelsForScope: async () => ({
+        models: [
+          {
+            modelId: "medgemma",
+            displayLabel: "medgemma",
+            canonicalId: extracted.modelDetails["medgemma"]?.canonicalId,
+            aliasFor: extracted.modelDetails["medgemma"]?.aliasFor,
+            hasVision: true,
+            supportsTools: true,
+            parallelSlots: 1,
+            contextLimit: 131_072,
+          },
+          {
+            modelId: "unsloth/medgemma-26b-gguf",
+            displayLabel: "unsloth/medgemma-26b-gguf",
+            canonicalId: extracted.modelDetails["unsloth/medgemma-26b-gguf"]?.canonicalId,
+            hasVision: true,
+            supportsTools: true,
+            parallelSlots: 1,
+            contextLimit: 131_072,
+          },
+        ],
+      }),
+      localRuntime: {
+        status: async () => ({
+          enabled: true,
+          models: [],
+          instances: [
+            {
+              modelId: "medgemma",
+              canonicalId: "unsloth/medgemma-26b-gguf",
+              aliases: ["medgemma"],
+              backend: "llama.cpp",
+              gpuIds: [0],
+              parallelSlots: 4,
+              status: "ready",
+            },
+          ],
+          hardware: { hostname: "local", platform: "linux", arch: "x64", cpuCount: 8, totalMemoryMiB: 65536, freeMemoryMiB: 32768, gpus: [] },
+        }),
+      } as any,
+    });
+    const tailnetAlias = orchCatalog.models.find((m) => m.modelId === "medgemma");
+    const tailnetCanon = orchCatalog.models.find((m) => m.modelId === "unsloth/medgemma-26b-gguf");
+    assert.ok(tailnetAlias && tailnetCanon);
+    assert.equal(tailnetAlias.locality, "tailnet");
+    assert.equal(tailnetAlias.canonicalId, "unsloth/medgemma-26b-gguf");
+    assert.equal(tailnetAlias.aliasFor, "unsloth/medgemma-26b-gguf:Q4_K_M");
+    assert.equal(tailnetAlias.isCanonicalDuplicate, false);
+    assert.equal(tailnetCanon.isCanonicalDuplicate, true, "tailnet raw canonical duplicate must be flagged when alias exists");
+    assert.deepEqual(tailnetAlias.profile.residentGpus, [], "local host residentGpus must NOT leak onto tailnet peer models");
+    assert.equal(tailnetAlias.profile.parallelSlots, 1, "tailnet peer must keep its own parallelSlots instead of local host's");
   });
 });

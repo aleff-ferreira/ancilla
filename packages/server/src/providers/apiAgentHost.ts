@@ -1509,6 +1509,8 @@ export class ApiAgentHost implements AgentHost {
     if (!matched) return known;
     const out: FleetModelDetails = { ...(known ?? {}) };
     if (typeof matched["contextLimit"] === "number") out.contextLength = matched["contextLimit"];
+    if (typeof matched["canonicalId"] === "string") out.canonicalId = matched["canonicalId"];
+    if (typeof matched["aliasFor"] === "string") out.aliasFor = matched["aliasFor"];
     if (Array.isArray(matched["supportedReasoningEfforts"])) {
       out.supportedReasoningEfforts = matched["supportedReasoningEfforts"] as ReasoningEffort[];
     }
@@ -1824,6 +1826,12 @@ export class ApiAgentHost implements AgentHost {
       out["contextLimit"] = meta.contextLength;
       out["contextWindowTokens"] = meta.contextLength;
     }
+    if (out["canonicalId"] === undefined && meta.canonicalId !== undefined) {
+      out["canonicalId"] = meta.canonicalId;
+    }
+    if (out["aliasFor"] === undefined && meta.aliasFor !== undefined) {
+      out["aliasFor"] = meta.aliasFor;
+    }
     if (out["supportedReasoningEfforts"] === undefined && meta.supportedReasoningEfforts !== undefined) {
       out["supportedReasoningEfforts"] = [...meta.supportedReasoningEfforts];
     }
@@ -2072,6 +2080,8 @@ export class ApiAgentHost implements AgentHost {
             (!local ? inferModelContextWindowTokens(id) : null);
           const outputLimit =
             numVal(topProvider?.["max_completion_tokens"]) ?? numVal(m["max_output_tokens"]);
+          const canonicalId = strVal(m["canonical_id"]) ?? strVal(m["canonicalId"]) ?? metaDetail?.canonicalId ?? null;
+          const aliasFor = strVal(m["alias_for"]) ?? strVal(m["aliasFor"]) ?? metaDetail?.aliasFor ?? null;
           out.push({
             modelId: id,
             displayLabel: strVal(m["name"]) ?? strVal(m["display_name"]) ?? metaDetail?.displayName ?? id,
@@ -2079,6 +2089,8 @@ export class ApiAgentHost implements AgentHost {
             providerId: "api",
             ...(contextLimit !== null ? { contextLimit, contextWindowTokens: contextLimit } : {}),
             ...(outputLimit !== null ? { outputLimit } : {}),
+            ...(canonicalId ? { canonicalId } : {}),
+            ...(aliasFor ? { aliasFor } : {}),
             ...(metaDetail?.capabilities ? { capabilities: metaDetail.capabilities } : {}),
             ...(metaDetail?.ready !== undefined ? { ready: metaDetail.ready } : {}),
             ...(metaDetail?.supportedReasoningEfforts !== undefined

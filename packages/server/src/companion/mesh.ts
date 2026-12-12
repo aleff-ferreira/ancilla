@@ -416,6 +416,8 @@ export interface MeshModelRoute {
   displayName?: string;
   description?: string;
   contextLength?: number;
+  canonicalId?: string;
+  aliasFor?: string;
   capabilities?: string[];
   ready?: boolean;
   supportedReasoningEfforts?: ReasoningEffort[];
@@ -486,6 +488,8 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
           ...(detail?.displayName ? { displayName: detail.displayName } : {}),
           ...(detail?.description ? { description: detail.description } : {}),
           ...(detail?.contextLength !== undefined ? { contextLength: detail.contextLength } : {}),
+          ...(detail?.canonicalId ? { canonicalId: detail.canonicalId } : {}),
+          ...(detail?.aliasFor ? { aliasFor: detail.aliasFor } : {}),
           ...(detail?.capabilities ? { capabilities: detail.capabilities } : {}),
           ...(detail?.ready !== undefined ? { ready: detail.ready } : {}),
           ...(detail?.supportedReasoningEfforts !== undefined
@@ -949,6 +953,8 @@ export async function handleMeshRequest(
           ...(route?.displayName ? { display_name: route.displayName } : {}),
           ...(route?.description ? { description: route.description } : {}),
           ...(route?.contextLength !== undefined ? { context_length: route.contextLength } : {}),
+          ...(route?.canonicalId ? { canonical_id: route.canonicalId } : {}),
+          ...(route?.aliasFor ? { alias_for: route.aliasFor } : {}),
           ...(route?.capabilities ? { capabilities: route.capabilities } : {}),
           ...(route?.ready !== undefined ? { ready: route.ready } : {}),
           ...(route?.supportedReasoningEfforts !== undefined

@@ -1,4 +1,4 @@
-import { isPureVisualUpscaler } from "./parse.js";
+import { isIndependentVerification, isPureVisualUpscaler } from "./parse.js";
 import { isArtifactActive, isArtifactDirty } from "./resilience.js";
 import type {
   CompiledExecutorSpec,
@@ -97,6 +97,71 @@ function formatBlackboardForOrchestrator(blackboard: readonly OrchestratorArtifa
       return header.join("\n");
     })
     .join("\n\n---\n\n");
+}
+
+function formatExecutorParticipationLedger(params: {
+  blueprint: OrchestratorTeamBlueprint;
+  blackboard: readonly OrchestratorArtifact[];
+  waves: readonly OrchestratorWaveRecord[];
+  hasVisualMediaYet: boolean;
+  includeDirective: boolean;
+}): string | null {
+  const { blueprint, blackboard, waves, hasVisualMediaYet, includeDirective } = params;
+  if (blueprint.executors.length === 0) return null;
+
+  const activeByAgent = new Map<string, string[]>();
+  for (const art of blackboard) {
+    if (!isArtifactActive(art)) continue;
+    const list = activeByAgent.get(art.agentKey) ?? [];
+    list.push(art.artifactId);
+    activeByAgent.set(art.agentKey, list);
+  }
+
+  const failedByAgent = new Set<string>();
+  for (const w of waves) {
+    for (const d of w.dispatches) {
+      if (d.status === "failed" || d.status === "timed_out") {
+        failedByAgent.add(d.agentKey);
+      }
+    }
+  }
+
+  const lines: string[] = [
+    includeDirective ? `### Selected Executor Participation` : `### Selected Executor Participation Summary`,
+  ];
+  const unutilizedRequired: CompiledExecutorSpec[] = [];
+
+  for (const ex of blueprint.executors) {
+    const ids = activeByAgent.get(ex.agentKey) ?? [];
+    const pureUpscalerWaiting = isPureVisualUpscaler(ex) && !hasVisualMediaYet;
+    if (ids.length > 0) {
+      lines.push(
+        `- \`${ex.agentKey}\` (${ex.callsign} · ${ex.displayLabel} · ${ex.role}): **${ids.length} active artifact(s)** [${ids.join(", ")}]`,
+      );
+    } else if (pureUpscalerWaiting) {
+      lines.push(
+        `- \`${ex.agentKey}\` (${ex.callsign} · ${ex.displayLabel} · ${ex.role}): 0 active artifacts (waiting for visual media artifact before upscaling)`,
+      );
+    } else if (failedByAgent.has(ex.agentKey)) {
+      lines.push(
+        `- \`${ex.agentKey}\` (${ex.callsign} · ${ex.displayLabel} · ${ex.role}): **0 active artifacts** (prior dispatch failed/timed out)`,
+      );
+    } else {
+      lines.push(
+        `- \`${ex.agentKey}\` (${ex.callsign} · ${ex.displayLabel} · ${ex.role}): **0 active artifacts — UNUTILIZED**`,
+      );
+      unutilizedRequired.push(ex);
+    }
+  }
+
+  if (includeDirective && unutilizedRequired.length > 0) {
+    const missingDesc = unutilizedRequired.map((e) => `\`${e.agentKey}\` (${e.callsign})`).join(", ");
+    lines.push(
+      `- **Required Participation**: Unutilized selected executor(s) ${missingDesc} MUST participate in the analysis before selecting \`action: "synthesize"\`. Ancilla automatically queues shared GPU/slot dispatches safely — dispatch every selected peer freely without holding any back.`,
+    );
+  }
+
+  return lines.join("\n");
 }
 
 function formatWaveHistory(waves: readonly OrchestratorWaveRecord[]): string {
@@ -243,9 +308,23 @@ function strategyDirective(
       break;
   }
 
-  const verifiedIds = new Set(
-    blackboard.map((a) => a.verifiedArtifactId).filter((id): id is string => Boolean(id)),
-  );
+  const artifactById = new Map(blackboard.map((a) => [a.artifactId, a]));
+  const verifiedIds = new Set<string>();
+  for (const a of blackboard) {
+    if (!a.verifiedArtifactId) continue;
+    const target = artifactById.get(a.verifiedArtifactId);
+    if (
+      target &&
+      isIndependentVerification({
+        verifierAgentKey: a.agentKey,
+        targetAgentKey: target.agentKey,
+        executors: blueprint.executors,
+        allowSingleExecutorSelfAudit: false,
+      })
+    ) {
+      verifiedIds.add(a.verifiedArtifactId);
+    }
+  }
   const unauditedUncertain = blackboard.filter(
     (a) =>
       a.mode !== "visual" &&
@@ -312,6 +391,7 @@ export function buildOrchestratorWavePrompt(params: {
     hypotheses,
   } = params;
   const remainingWaves = Math.max(0, maxWaves - waveNumber + 1);
+  const maxWaveDispatches = Math.max(config.maxParallel, blueprint.executors.length);
   const validKeys = blueprint.executors.map((e) => `\`${e.agentKey}\` (${e.callsign})`).join(", ");
 
   const sections: string[] = [
@@ -334,10 +414,18 @@ export function buildOrchestratorWavePrompt(params: {
   const hasVisualMediaYet = blackboard.some((a) => a.mediaMarkdown.length > 0);
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   const resilienceBlock = formatResilienceDashboard(resilience);
+  const participationBlock = formatExecutorParticipationLedger({
+    blueprint,
+    blackboard,
+    waves,
+    hasVisualMediaYet,
+    includeDirective: true,
+  });
   sections.push(
     ``,
     `## EXECUTION STATE (WAVE ${waveNumber} OF ${maxWaves} · ${remainingWaves} WAVE(S) REMAINING)`,
     strategyDirective(config, waveNumber, hasVerified, blueprint, blackboard, convergence),
+    ...(participationBlock ? [``, participationBlock] : []),
     ...(convergenceBlock ? [``, convergenceBlock] : []),
     ...(resilienceBlock ? [``, resilienceBlock] : []),
     ``,
@@ -349,19 +437,19 @@ export function buildOrchestratorWavePrompt(params: {
     ``,
     `## YOUR DECISION`,
     isWave1Empty
-      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate 1 to ${config.maxParallel} primary tasks across your executors (${validKeys}) using \`dependsOnArtifacts: []\` and distinct orthogonal \`perspective\` lenses. Do NOT select \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
+      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate 1 to ${maxWaveDispatches} primary tasks across your executors (${validKeys}) using \`dependsOnArtifacts: []\` and distinct orthogonal \`perspective\` lenses. Do NOT select \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
       : `Choose the single highest-leverage next step:`,
     ...(isWave1Empty
       ? []
       : [
-          `- \`"dispatch"\`: delegate 1 to ${config.maxParallel} targeted tasks across your executors (${validKeys}) to cover new scope or unresolved checklist items.`,
-          `- \`"verify"\`: dispatch 1 to ${config.maxParallel} independent cross-model verification / adversarial falsification tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
-          `- \`"refine"\`: dispatch 1 to ${config.maxParallel} reflexive repair / deepening tasks feeding prior artifacts + verifier critiques via \`dependsOnArtifacts\` to fix \`issues-found\`/\`contradicted\` verdicts or close evidence gaps.`,
+          `- \`"dispatch"\`: delegate 1 to ${maxWaveDispatches} targeted tasks across your executors (${validKeys}) to cover new scope, engage unutilized selected peers, or close unresolved checklist items.`,
+          `- \`"verify"\`: dispatch 1 to ${maxWaveDispatches} independent cross-model verification / adversarial falsification tasks targeting existing Blackboard artifact IDs via \`verifyArtifactId\`.`,
+          `- \`"refine"\`: dispatch 1 to ${maxWaveDispatches} reflexive repair / deepening tasks feeding prior artifacts + verifier critiques via \`dependsOnArtifacts\` to fix \`issues-found\`/\`contradicted\` verdicts or close evidence gaps.`,
           `- \`"repair"\`: selectively recompute ONLY invalidated/compromised Blackboard artifacts under the latest state epoch (set \`supersedesArtifactId\`), preserving all unaffected valid artifacts.`,
           `- \`"hedge"\`: proactively acquire independent substitutable backup evidence from a disjoint \`correlationGroup\` (set \`hedgeForArtifactId\`) when a key premise is volatile.`,
           `- \`"restart"\`: supersede broadly invalidated prior work and replan cleanly under the latest requirements, assumptions, and permissions.`,
           `- \`"debate"\`: dispatch 2+ executors referencing conflicting artifact IDs via \`dependsOnArtifacts\` to directly confront opposing evidence and converge on falsifiable arbitration criteria.`,
-          `- \`"synthesize"\`: (only after Blackboard evidence is verified, invalidated artifacts are repaired, contradictions are resolved, and further waves have low marginal gain) stop delegating and proceed to Mixture-of-Agents final emergent synthesis.`,
+          `- \`"synthesize"\`: (only after every eligible selected executor has contributed, Blackboard evidence is verified, invalidated artifacts are repaired, contradictions are resolved, and further waves have low marginal gain) stop delegating and proceed to Mixture-of-Agents final emergent synthesis.`,
         ]),
     ``,
     `Return ONLY a single valid JSON object with this exact shape:`,
@@ -644,6 +732,17 @@ export function buildSynthesisPrompt(params: {
     objective,
   ];
 
+  const participationSummary = formatExecutorParticipationLedger({
+    blueprint,
+    blackboard: effectiveBoard,
+    waves,
+    hasVisualMediaYet: allMedia.length > 0,
+    includeDirective: false,
+  });
+  if (participationSummary) {
+    sections.push(``, participationSummary);
+  }
+
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   if (convergenceBlock) {
     sections.push(``, convergenceBlock);
@@ -716,7 +815,7 @@ export function buildSynthesisPrompt(params: {
     `1. **Integrate & Elevate, Never Concatenate**: Synthesize the strongest empirically grounded insights across waves and perspectives into a decisive, directly usable solution.`,
     `2. **Certainty-Weighted Contradiction Resolution**: Where models diverged, verifiers reported \`issues-found\`/\`contradicted\`, or token certainty flagged uncertainty, weight claims by empirical tool proof and cross-family verification and state explicitly how conflicts were resolved.`,
     `3. **Preserve Concrete Proof & Honest Boundaries**: Cite exact file paths, inspected images/data, test results, or visual media verbatim — and transparently flag any salvaged partial results or unresolved uncertainties rather than papering over gaps.`,
-    `4. **Close with a Concise Synergy Summary**: End with a brief 2–4 bullet \`### Ensemble Synergy Summary\` noting what each contributing model and wave uniquely unlocked (including verification/refinement gains).`,
+    `4. **Close with a Concise Synergy Summary**: End with a brief 2–4 bullet \`### Ensemble Synergy Summary\` grounded strictly in the \`Selected Executor Participation Summary\` above — noting what each contributing model and wave uniquely unlocked (including verification/refinement gains) and explicitly calling out any selected executor that produced 0 active artifacts.`,
     `Do NOT invoke any tools during this synthesis turn; write the final Markdown answer directly.`,
   );
 

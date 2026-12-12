@@ -750,6 +750,9 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
           return { usage: null, text: JSON.stringify({ thought: "Done", action: "synthesize", waveGoal: "Done", dispatches: [], synthesisGuidance: null }) };
         },
         async runExecutor(req) {
+          if (req.mode === "read-only") {
+            return { status: "completed", text: "Reviewed promoted parallel edits.", usage: null, toolCalls: 0, error: null };
+          }
           assert.ok(req.worktreePath);
           if (req.taskTitle === "Edit top") {
             const cur = readFileSync(join(req.worktreePath, "src", "shared.mjs"), "utf8");

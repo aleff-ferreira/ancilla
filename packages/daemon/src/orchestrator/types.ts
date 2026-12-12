@@ -739,6 +739,8 @@ export interface OrchestratorControlRequest {
   timeoutMs: number;
   signal: AbortSignal;
   expectJsonSchema?: boolean;
+  executors?: readonly CompiledExecutorSpec[];
+  jsonSchema?: Record<string, unknown> | null;
 }
 
 export interface OrchestratorControlResponse {

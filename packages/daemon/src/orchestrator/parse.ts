@@ -117,10 +117,76 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
   },
 } as const;
 
+export function buildOrchestratorWaveJsonSchema(
+  executors: readonly Pick<CompiledExecutorSpec, "agentKey">[],
+): Record<string, unknown> {
+  const keys = [...new Set(executors.map((e) => e.agentKey.trim()).filter(Boolean))];
+  const base = ORCHESTRATOR_WAVE_JSON_SCHEMA;
+  return {
+    ...base,
+    required: [...base.required],
+    properties: {
+      ...base.properties,
+      dispatches: {
+        ...base.properties.dispatches,
+        items: {
+          ...base.properties.dispatches.items,
+          required: [...base.properties.dispatches.items.required],
+          properties: {
+            ...base.properties.dispatches.items.properties,
+            agentKey: keys.length > 0 ? { type: "string", enum: keys } : { type: "string" },
+          },
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Shared predicate determining whether `verifierAgentKey` independently verifies an artifact
+ * authored by `targetAgentKey`:
+ * - When fewer than 2 non-visual executors exist on the team, preserves single-executor self-audit
+ *   only when `allowSingleExecutorSelfAudit` is true (never claiming cross-model audit tags/boosts).
+ * - When 2+ non-visual executors exist, ALWAYS forbids self-verification (`verifierAgentKey === targetAgentKey`).
+ * - When 2+ distinct non-visual families exist and `requireCrossFamily !== false`, requires a
+ *   cross-family verifier whenever a cross-family non-visual peer exists for the target.
+ */
+export function isIndependentVerification(params: {
+  verifierAgentKey: string;
+  targetAgentKey: string;
+  executors?: readonly CompiledExecutorSpec[];
+  allowSingleExecutorSelfAudit?: boolean;
+  requireCrossFamily?: boolean;
+}): boolean {
+  const executors = params.executors ?? [];
+  const nonVisual = executors.filter((e) => e.profile.tier !== "visual" && e.executionMode !== "visual");
+  if (executors.length > 0 && nonVisual.length < 2) {
+    return params.allowSingleExecutorSelfAudit !== false;
+  }
+  if (params.verifierAgentKey === params.targetAgentKey) {
+    return false;
+  }
+  if (params.requireCrossFamily !== false && nonVisual.length >= 2) {
+    const verifier = nonVisual.find((e) => e.agentKey === params.verifierAgentKey);
+    const target = nonVisual.find((e) => e.agentKey === params.targetAgentKey);
+    if (verifier && target) {
+      const hasCrossFamilyPeer = nonVisual.some(
+        (e) => e.agentKey !== target.agentKey && e.profile.family !== target.profile.family,
+      );
+      if (hasCrossFamilyPeer && verifier.profile.family === target.profile.family) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function stripThinkBlocks(raw: string): string {
   return raw
     .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<think>[\s\S]*$/gi, "")
+    .replace(/<\|channel>thought[\s\S]*?<channel\|>/gi, "")
+    .replace(/<(?:think|\|channel>thought)[\s\S]*$/gi, "")
+    .replace(/<\/think>|<channel\|>/gi, "")
     .trim();
 }
 
@@ -244,20 +310,93 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
   return fallbackObj;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasTokenBoundaryMatch(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  const re = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(needle)}(?=$|[^a-z0-9_-])`, "i");
+  return re.test(haystack);
+}
+
 function resolveExecutor(
   rawKey: string,
   executors: readonly CompiledExecutorSpec[],
+  usedWaveKeys?: ReadonlySet<string>,
 ): CompiledExecutorSpec | null {
   const norm = rawKey.trim().toLowerCase();
   if (!norm) return null;
-  return (
-    executors.find((e) => e.agentKey.toLowerCase() === norm) ??
-    executors.find((e) => e.callsign.toLowerCase() === norm) ??
-    executors.find((e) => e.modelId.toLowerCase() === norm) ??
-    executors.find((e) => e.displayLabel.toLowerCase() === norm) ??
-    executors.find((e) => norm.includes(e.agentKey.toLowerCase()) || norm.includes(e.callsign.toLowerCase())) ??
-    null
-  );
+
+  const pickUnusedFirst = (matches: readonly CompiledExecutorSpec[]): CompiledExecutorSpec | null => {
+    if (matches.length === 0) return null;
+    if (usedWaveKeys && matches.length > 1) {
+      const unused = matches.find((e) => !usedWaveKeys.has(e.agentKey));
+      if (unused) return unused;
+    }
+    return matches[0] ?? null;
+  };
+
+  // 1. Exact agentKey match
+  const exactKey = executors.find((e) => e.agentKey.toLowerCase() === norm);
+  if (exactKey) return exactKey;
+
+  // 2. Explicit exec_N / agentKey boundary token match (sorted by descending key length so exec_10 beats exec_1)
+  const keysByDescLen = [...executors].sort((a, b) => b.agentKey.length - a.agentKey.length);
+  for (const ex of keysByDescLen) {
+    if (hasTokenBoundaryMatch(norm, ex.agentKey.toLowerCase())) {
+      return ex;
+    }
+  }
+
+  // 3. Exact callsign match — unless rawKey also matches a duplicated modelId whose callsign-matched
+  //    peer was already used in this wave, in which case disambiguate to an unused peer sharing that modelId.
+  const exactCallsign = executors.find((e) => e.callsign.toLowerCase() === norm);
+  const exactModelMatches = executors.filter((e) => e.modelId.toLowerCase() === norm);
+  if (exactCallsign) {
+    if (exactModelMatches.length > 1 && usedWaveKeys?.has(exactCallsign.agentKey)) {
+      const unusedPeer = exactModelMatches.find((e) => !usedWaveKeys.has(e.agentKey));
+      if (unusedPeer) return unusedPeer;
+    }
+    return exactCallsign;
+  }
+
+  // 4. Exact modelId or displayLabel match, disambiguating duplicate modelIds across unused wave keys
+  const pickedModel = pickUnusedFirst(exactModelMatches);
+  if (pickedModel) return pickedModel;
+
+  const exactLabelMatches = executors.filter((e) => e.displayLabel.toLowerCase() === norm);
+  const pickedLabel = pickUnusedFirst(exactLabelMatches);
+  if (pickedLabel) return pickedLabel;
+
+  // 5. Fallback boundary-checked match on callsign / modelId / displayLabel sorted by descending length
+  //    so "MEDGEMMA-2" always matches before "MEDGEMMA" and never collides onto a prefix sibling.
+  const candidates: Array<{ ex: CompiledExecutorSpec; token: string; priority: number }> = [];
+  for (const ex of executors) {
+    const cs = ex.callsign.trim().toLowerCase();
+    const mid = ex.modelId.trim().toLowerCase();
+    const lbl = ex.displayLabel.trim().toLowerCase();
+    if (cs) candidates.push({ ex, token: cs, priority: 0 });
+    if (mid && mid !== cs) candidates.push({ ex, token: mid, priority: 1 });
+    if (lbl && lbl !== cs && lbl !== mid) candidates.push({ ex, token: lbl, priority: 2 });
+  }
+  candidates.sort((a, b) => {
+    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (usedWaveKeys) {
+      const aUsed = usedWaveKeys.has(a.ex.agentKey) ? 1 : 0;
+      const bUsed = usedWaveKeys.has(b.ex.agentKey) ? 1 : 0;
+      if (aUsed !== bUsed) return aUsed - bUsed;
+    }
+    return 0;
+  });
+  for (const cand of candidates) {
+    if (hasTokenBoundaryMatch(norm, cand.token)) {
+      return cand.ex;
+    }
+  }
+
+  return null;
 }
 
 const MODE_PRIVILEGE_RANK: Readonly<Record<Exclude<ExecutorMode, "visual">, number>> = {
@@ -316,6 +455,7 @@ export function parseWaveDecision(
   opts: {
     executors: readonly CompiledExecutorSpec[];
     knownArtifactIds: ReadonlySet<string>;
+    artifactAuthors?: ReadonlyMap<string, string>;
     workspaceAccess: OrchestratorWorkspaceAccess;
     maxDispatches?: number;
   },
@@ -399,19 +539,37 @@ export function parseWaveDecision(
       ? obj["convergenceAssessment"].trim().slice(0, 400)
       : null;
 
-  const limit = Math.max(1, opts.maxDispatches ?? 8);
+  const limit = Math.max(1, opts.maxDispatches ?? Math.max(8, opts.executors.length));
   const dispatches: PlannedDispatch[] = [];
+  const usedWaveKeys = new Set<string>();
+  const validKeysSummary = opts.executors.map((e) => `"${e.agentKey}" (${e.callsign})`).join(", ");
 
-  for (const entry of rawDispatches) {
+  for (let idx = 0; idx < rawDispatches.length; idx += 1) {
+    const entry = rawDispatches[idx];
     if (dispatches.length >= limit) break;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return {
+        ok: false,
+        reason: `Malformed dispatch entry at index ${idx}: expected a JSON object.`,
+      };
+    }
     const rec = entry as Record<string, unknown>;
     const rawAgent = typeof rec["agentKey"] === "string" ? rec["agentKey"] : typeof rec["agent"] === "string" ? rec["agent"] : "";
-    const resolved = resolveExecutor(rawAgent, opts.executors);
-    if (!resolved) continue;
+    const resolved = resolveExecutor(rawAgent, opts.executors, usedWaveKeys);
+    if (!resolved) {
+      return {
+        ok: false,
+        reason: `Unrecognized executor agentKey "${rawAgent}". Valid agentKey values are: ${validKeysSummary}.`,
+      };
+    }
 
     const instructions = typeof rec["instructions"] === "string" ? rec["instructions"].trim() : "";
-    if (!instructions) continue;
+    if (!instructions) {
+      return {
+        ok: false,
+        reason: `Dispatch for "${resolved.agentKey}" (${resolved.callsign}) is missing non-empty instructions.`,
+      };
+    }
 
     const taskTitle =
       typeof rec["taskTitle"] === "string" && rec["taskTitle"].trim()
@@ -467,6 +625,40 @@ export function parseWaveDecision(
       dependsOnArtifacts.push(verifyArtifactId);
     }
 
+    // Close self-verification / same-family-echo loophole at parse time when artifact authors are known.
+    if (verifyArtifactId && opts.artifactAuthors?.has(verifyArtifactId)) {
+      const targetAuthorKey = opts.artifactAuthors.get(verifyArtifactId)!;
+      const isValidVerifier = isIndependentVerification({
+        verifierAgentKey: resolved.agentKey,
+        targetAgentKey: targetAuthorKey,
+        executors: opts.executors,
+        allowSingleExecutorSelfAudit: true,
+        requireCrossFamily: true,
+      });
+      if (!isValidVerifier) {
+        const validVerifiers = opts.executors
+          .filter(
+            (e) =>
+              e.executionMode !== "visual" &&
+              isIndependentVerification({
+                verifierAgentKey: e.agentKey,
+                targetAgentKey: targetAuthorKey,
+                executors: opts.executors,
+                allowSingleExecutorSelfAudit: false,
+                requireCrossFamily: true,
+              }),
+          )
+          .map((e) => `"${e.agentKey}" (${e.callsign})`);
+        const isSelf = resolved.agentKey === targetAuthorKey;
+        return {
+          ok: false,
+          reason: isSelf
+            ? `Self-verification rejected: "${resolved.agentKey}" (${resolved.callsign}) authored ${verifyArtifactId} and cannot verify its own artifact. Assign an independent verifier (${validVerifiers.join(", ") || "another executor"}).`
+            : `Same-family verification rejected: "${resolved.agentKey}" (${resolved.callsign}) shares model family "${resolved.profile.family}" with the author of ${verifyArtifactId}. Assign a cross-family verifier (${validVerifiers.join(", ")}) for independent verification.`,
+        };
+      }
+    }
+
     const expectedOutput =
       typeof rec["expectedOutput"] === "string" && rec["expectedOutput"].trim()
         ? rec["expectedOutput"].trim().slice(0, 400)
@@ -489,6 +681,7 @@ export function parseWaveDecision(
     const rawHedgeFor = typeof rec["hedgeForArtifactId"] === "string" ? rec["hedgeForArtifactId"] : null;
     const hedgeForArtifactId = rawHedgeFor ? (extractKnownArtifactIds(rawHedgeFor)[0] ?? null) : null;
 
+    usedWaveKeys.add(resolved.agentKey);
     dispatches.push({
       agentKey: resolved.agentKey,
       taskTitle,

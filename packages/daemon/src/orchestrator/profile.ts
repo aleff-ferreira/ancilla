@@ -239,13 +239,13 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     defaultExecutionMode = "read-only";
     strengths.push(
       "Domain-specialized biomedical, clinical, molecular, and scientific literature reasoning",
-      "128K context window with vision and workspace tool support for reading protocols and datasets",
+      "128K context window with native multimodal medical imaging (CT/MRI/radiographs/histopathology via read_image) and workspace tool support for reading protocols and datasets",
     );
     if (isLocalWeight) {
       constraints.push("Local 26B-A4B MoE weights (~26 GiB) — co-hosts cleanly with compact specialists on multi-GPU setups.");
     }
     optimalPromptingStyle =
-      "Assign clinical/biomedical interpretation, literature synthesis, experimental critique, and protocol review; ask for explicit evidence tiers and differential hypotheses.";
+      "Assign direct clinical/biomedical interpretation, native CT/MRI/radiograph/histopathology visual inspection via read_image (in read-only mode), literature synthesis, experimental critique, and protocol review; ask for explicit evidence tiers and differential hypotheses.";
   } else if (family === "muse") {
     tier = /wonder-full|wonder/i.test(lower) ? "frontier" : /spark/i.test(lower) ? "fast" : "balanced";
     domains.add("architecture");
@@ -612,7 +612,7 @@ function buildCompiledSystemBriefing(params: {
     }
     for (const g of serializedGroups) {
       parts.push(
-        `Shared local model "${g.canonicalModelId}" (${g.agentKeys.join(", ")}) is capped at ${g.maxGroupParallel ?? 1} concurrent slot(s)${g.serializationReason ? ` (${g.serializationReason})` : ""} to prevent multimodal/KV-cache prefill stalls; keep each peer's prompt concise and orthogonal.`,
+        `Shared local model "${g.canonicalModelId}" (${g.agentKeys.join(", ")}) is capped at ${g.maxGroupParallel ?? 1} concurrent slot(s)${g.serializationReason ? ` (${g.serializationReason})` : ""} to prevent multimodal/KV-cache prefill stalls. Ancilla automatically queues shared-slot dispatches safely — ALWAYS dispatch every selected executor freely in the same wave rather than skipping or holding any peer back, and keep each peer's prompt concise and orthogonal.`,
       );
     }
     for (const p of parts) {
@@ -631,7 +631,7 @@ function buildCompiledSystemBriefing(params: {
   lines.push(``);
   lines.push(`## ORCHESTRATION PRINCIPLES FOR EMERGENT INTELLIGENCE & CONVERGENCE`);
   lines.push(
-    `1. **Page's Diversity Principle (Orthogonal Decomposition)**: Collective Error = Average Individual Error − Prediction Diversity. Never send identical generic prompts to two executors. Assign distinct, orthogonal epistemic lenses (e.g., empirical inspector vs. adversarial falsifier vs. structural architect) via explicit \`perspective\` fields.`,
+    `1. **Page's Diversity Principle & Full Team Participation**: Collective Error = Average Individual Error − Prediction Diversity. Every user-selected executor MUST participate in the analysis before synthesis (never leave selected peers idle when they can contribute independent evidence, inspection, or verification). Never send identical generic prompts to two executors — assign distinct, orthogonal epistemic lenses (e.g., empirical inspector vs. adversarial falsifier vs. clinical/domain specialist) via explicit \`perspective\` fields.`,
   );
   lines.push(
     `2. **Popperian Conjecture & Refutation**: Track explicit \`missionChecklist\` items and \`hypotheses\` across waves. Treat Wave 1 outputs as conjectures; when verification is enabled, dispatch an independent model family with \`verifyArtifactId\` to hunt for counterexamples, missing data, or edge cases.`,
@@ -873,7 +873,7 @@ export function compileTeamBlueprint(params: {
   const visualExecs = compiledExecutors.filter((e) => e.executionMode === "visual");
   const visionExecs = compiledExecutors.filter((e) => e.profile.hasVision && e.executionMode !== "visual");
   const cloudAgents = allAgents.filter((a) => a.locality === "cloud");
-  const localAgents = allAgents.filter((a) => a.locality === "local");
+  const selfHostedAgents = allAgents.filter((a) => a.locality === "local" || a.locality === "tailnet");
   const fastExecs = compiledExecutors.filter((e) => e.profile.tier === "fast");
   const frontierAgents = allAgents.filter((a) => a.profile.tier === "frontier");
 
@@ -967,28 +967,33 @@ export function compileTeamBlueprint(params: {
     });
   }
 
-  // 7. Hybrid Cloud + Local Privacy / Zero-Contention Matrix
-  if (cloudAgents.length > 0 && localAgents.length > 0) {
+  // 7. Hybrid Cloud + Local / Tailnet Privacy & Zero-Contention Matrix
+  if (cloudAgents.length > 0 && selfHostedAgents.length > 0) {
+    const hasTailnet = selfHostedAgents.some((a) => a.locality === "tailnet");
     synergies.push({
       id: "syn-hybrid-matrix",
       kind: "hybrid-cloud-local",
       title: "Hybrid Cloud–Local Parallelism",
-      summary: `Cloud agents and local workstation GPUs execute simultaneously with zero resource contention.`,
-      agents: [...cloudAgents.slice(0, 2).map((c) => c.displayLabel), ...localAgents.slice(0, 2).map((l) => l.displayLabel)],
-      directive:
-        "Dispatch cloud and local executors in the same wave whenever tasks are independent — they run on disjoint compute with zero GPU blocking.",
+      summary: hasTailnet
+        ? `Cloud agents and self-hosted local/tailnet GPUs execute simultaneously with zero resource contention.`
+        : `Cloud agents and local workstation GPUs execute simultaneously with zero resource contention.`,
+      agents: [...cloudAgents.slice(0, 2).map((c) => c.displayLabel), ...selfHostedAgents.slice(0, 2).map((l) => l.displayLabel)],
+      directive: hasTailnet
+        ? "Dispatch cloud and local/tailnet self-hosted executors in the same wave whenever tasks are independent — they run on disjoint compute with zero GPU blocking."
+        : "Dispatch cloud and local executors in the same wave whenever tasks are independent — they run on disjoint compute with zero GPU blocking.",
     });
   }
 
-  // 8. GPU Co-Hosting / Batching Intelligence
-  if (cohostGroups.length >= 2) {
+  // 8. GPU Co-Hosting / Batching Intelligence (strictly host-local GPU groups)
+  if (localHostGroups.length >= 2) {
+    const localHostAgents = compiledExecutors.filter((e) => e.gpuGroupKey && e.profile.isLocalWeight).map((e) => e.callsign);
     if (canAllCohost) {
       synergies.push({
         id: "syn-gpu-cohost",
         kind: "gpu-cohost-scheduling",
         title: "Multi-GPU Simultaneous Co-Hosting",
-        summary: `All ${cohostGroups.length} local model groups (~${(sumLocalVram / 1024).toFixed(1)} GiB) fit concurrently across ${gpuCount} GPUs (${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM).`,
-        agents: compiledExecutors.filter((e) => e.gpuGroupKey).map((e) => e.callsign),
+        summary: `All ${localHostGroups.length} local model groups (~${(sumLocalVram / 1024).toFixed(1)} GiB) fit concurrently across ${gpuCount} GPUs (${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM).`,
+        agents: localHostAgents,
         directive: "Local models fit simultaneously on your GPUs; dispatch them in parallel within the same wave without weight eviction.",
       });
     } else {
@@ -1000,7 +1005,7 @@ export function compileTeamBlueprint(params: {
         kind: "gpu-cohost-scheduling",
         title: "VRAM-Aware Local Weight Batching",
         summary: `Automatically batches same-weight tasks together and sequences incompatible local weights cleanly to prevent GPU OOM or swap thrashing.`,
-        agents: compiledExecutors.filter((e) => e.gpuGroupKey).map((e) => e.callsign),
+        agents: localHostAgents,
         directive: "Group tasks targeting the same local model within the same wave so its loaded weights and KV slots are reused before switching weights.",
       });
     }
@@ -1069,12 +1074,12 @@ export function compileTeamBlueprint(params: {
   }
 
   // 13. Certainty-Weighted Arbitration
-  if (localAgents.length > 0 && nonVisualExecs.length >= 2) {
+  if (selfHostedAgents.length > 0 && nonVisualExecs.length >= 2) {
     synergies.push({
       id: "syn-certainty-arbitration",
       kind: "certainty-weighted-arbitration",
       title: "Certainty-Weighted Epistemic Arbitration",
-      summary: `Combines native token-entropy telemetry from local models with cross-family verification to escalate uncertain claims automatically.`,
+      summary: `Combines native token-entropy telemetry from self-hosted local/tailnet models with cross-family verification to escalate uncertain claims automatically.`,
       agents: nonVisualExecs.map((e) => e.callsign),
       directive:
         "Weight Blackboard claims by empirical tool evidence, cross-family corroboration, and token certainty; escalate any high-entropy artifact (`shouldVerify=true`) to an independent family.",
@@ -1115,18 +1120,18 @@ export function compileTeamBlueprint(params: {
     topologyId = "cross-family-specialist-mesh";
     topologyName = "Cross-Family Specialist Mesh";
     topologySummary = "Heterogeneous model families combine domain-specialist depth with independent cross-family verification.";
-  } else if (cloudAgents.length > 0 && localAgents.length > 0) {
+  } else if (cloudAgents.length > 0 && selfHostedAgents.length > 0) {
     topologyId = "hybrid-cloud-local-matrix";
     topologyName = "Hybrid Cloud–Local Matrix";
-    topologySummary = "Zero-contention parallel execution spanning frontier cloud models and private local GPU workstations.";
+    topologySummary = "Zero-contention parallel execution spanning frontier cloud models and private local/tailnet GPU workstations.";
   } else if (distinctFamilyCount >= 2) {
     topologyId = "cross-family-verification-swarm";
     topologyName = "Cross-Family Verification Swarm";
     topologySummary = "Independent model architectures decompose, execute, and adversarially cross-verify before emergent convergence.";
-  } else if (localAgents.length === allAgents.length && localAgents.length > 1) {
+  } else if (selfHostedAgents.length === allAgents.length && selfHostedAgents.length > 1) {
     topologyId = "sovereign-local-fleet";
     topologyName = "Sovereign Local GPU Fleet";
-    topologySummary = "100% private on-workstation multi-model orchestration with VRAM-aware scheduling.";
+    topologySummary = "100% private self-hosted local/tailnet multi-model orchestration with VRAM-aware scheduling.";
   }
 
   const capabilities = {
@@ -1291,8 +1296,8 @@ export function buildSmartPresets(catalog: readonly OrchestratorCatalogEntry[]):
     });
   }
 
-  // Preset 3: Sovereign Local GPU Fleet (if >= 2 local text models exist)
-  const localTexts = textReady.filter((m) => m.locality === "local");
+  // Preset 3: Sovereign Local GPU Fleet (if >= 2 local or tailnet self-hosted text models exist)
+  const localTexts = textReady.filter((m) => m.locality === "local" || m.locality === "tailnet");
   if (localTexts.length >= 2) {
     const localLead =
       localTexts.find((m) => m.profile.supportsTools && /qwen4\b/i.test(m.modelId)) ??

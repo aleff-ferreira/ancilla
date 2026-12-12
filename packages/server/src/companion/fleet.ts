@@ -122,6 +122,7 @@ export interface FleetModelDetails {
   displayName?: string;
   description?: string;
   contextLength?: number;
+  canonicalId?: string;
   aliasFor?: string;
   capabilities?: string[];
   ready?: boolean;
@@ -498,7 +499,18 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (!rawId || seen.has(rawId)) continue;
     seen.add(rawId);
 
-    const aliasFor = typeof rec["alias_for"] === "string" && rec["alias_for"].trim() ? rec["alias_for"].trim() : undefined;
+    const aliasFor =
+      typeof rec["alias_for"] === "string" && rec["alias_for"].trim()
+        ? rec["alias_for"].trim()
+        : typeof rec["aliasFor"] === "string" && rec["aliasFor"].trim()
+          ? rec["aliasFor"].trim()
+          : undefined;
+    const canonicalId =
+      typeof rec["canonical_id"] === "string" && rec["canonical_id"].trim()
+        ? rec["canonical_id"].trim()
+        : typeof rec["canonicalId"] === "string" && rec["canonicalId"].trim()
+          ? rec["canonicalId"].trim()
+          : undefined;
     const displayName =
       typeof rec["display_name"] === "string" && rec["display_name"].trim()
         ? rec["display_name"].trim()
@@ -571,6 +583,7 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (displayName) details.displayName = displayName;
     if (descriptionParts.length > 0) details.description = descriptionParts.join(" · ");
     if (contextLength !== undefined) details.contextLength = contextLength;
+    if (canonicalId) details.canonicalId = canonicalId;
     if (aliasFor) details.aliasFor = aliasFor;
     if (rawCapabilities.length > 0) details.capabilities = rawCapabilities;
     if (ready !== undefined) details.ready = ready;
@@ -646,10 +659,20 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (!entry.aliasFor) continue;
     const targetId = resolveCanonicalTarget(entry.aliasFor);
     const canonicalDetails = modelDetails[targetId] ?? modelDetails[entry.aliasFor];
-    if (!canonicalDetails) continue;
     const existing = modelDetails[entry.rawId];
     const next: FleetModelDetails = existing ? { ...existing } : { aliasFor: entry.aliasFor };
-    if (mergeMissingFields(next, canonicalDetails, entry.descriptionParts, { includeContext: true })) {
+    let changed = false;
+    if (next.canonicalId === undefined) {
+      const inheritedCanonical = canonicalDetails?.canonicalId ?? targetId;
+      if (inheritedCanonical) {
+        next.canonicalId = inheritedCanonical;
+        changed = true;
+      }
+    }
+    if (canonicalDetails && mergeMissingFields(next, canonicalDetails, entry.descriptionParts, { includeContext: true })) {
+      changed = true;
+    }
+    if (changed) {
       modelDetails[entry.rawId] = next;
     }
   }

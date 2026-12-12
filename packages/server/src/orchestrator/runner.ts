@@ -1,5 +1,6 @@
 import {
   ORCHESTRATOR_WAVE_JSON_SCHEMA,
+  buildOrchestratorWaveJsonSchema,
   classifyProviderIsolationProfile,
   probeBwrapAvailability,
   type CompiledExecutorSpec,
@@ -433,6 +434,7 @@ function findReasoningRanges(joined: string, fullContent: string, reasoningConte
     { open: /<think>/i, close: /<\/think>/i, block: /<think>[\s\S]*?(?:<\/think>|$)/gi },
     { open: /<thought>/i, close: /<\/thought>/i, block: /<thought>[\s\S]*?(?:<\/thought>|$)/gi },
     { open: /<\|thought\|>/i, close: /<\|\/thought\|>/i, block: /<\|thought\|>[\s\S]*?(?:<\|\/thought\|>|$)/gi },
+    { open: /<\|channel>thought/i, close: /<channel\|>/i, block: /<\|channel>thought[\s\S]*?(?:<channel\|>|$)/gi },
   ];
 
   for (const pair of tagPairs) {
@@ -1221,6 +1223,14 @@ export class MultiProviderOrchestratorRunner {
   }
 
   async callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse> {
+    const planJsonSchema =
+      req.kind === "plan" && req.expectJsonSchema
+        ? (req.jsonSchema ??
+          (req.executors && req.executors.length > 0
+            ? buildOrchestratorWaveJsonSchema(req.executors)
+            : (ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>)))
+        : null;
+
     const direct = this.host.getDirectOpenAiEndpoint(req.orchestrator.providerId, req.orchestrator.accountId);
     if (direct) {
       const isPlan = req.kind === "plan";
@@ -1230,7 +1240,7 @@ export class MultiProviderOrchestratorRunner {
         modelId: req.orchestrator.modelId,
         prompt: req.prompt,
         maxTokens: isPlan ? 6144 : 10240,
-        jsonSchema: isPlan && req.expectJsonSchema ? (ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>) : null,
+        jsonSchema: planJsonSchema,
         suppressThinking: isPlan,
         timeoutMs: req.timeoutMs,
         signal: req.signal,
@@ -1256,10 +1266,7 @@ export class MultiProviderOrchestratorRunner {
       control: true,
       mode: "pure-inference",
       workspaceAccess: "read-only",
-      jsonSchema:
-        req.kind === "plan" && req.expectJsonSchema
-          ? (ORCHESTRATOR_WAVE_JSON_SCHEMA as unknown as Record<string, unknown>)
-          : null,
+      jsonSchema: planJsonSchema,
       disableWeb: true,
       prompt: req.prompt,
       reasoningEffort: req.kind === "plan" ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,

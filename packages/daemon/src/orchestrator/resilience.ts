@@ -346,6 +346,7 @@ export function computeActionFingerprint(params: {
   supersedesArtifactId?: string | null;
   targetFiles?: readonly string[];
   explicitKey?: string | null;
+  isolatedWorktree?: boolean;
 }): string {
   if (params.explicitKey && params.explicitKey.trim()) {
     return createHash("sha256").update(`key:${params.explicitKey.trim()}`).digest("hex").slice(0, 16);
@@ -353,13 +354,14 @@ export function computeActionFingerprint(params: {
   const sortedPremises = Object.keys(params.premiseSnapshot)
     .sort()
     .map((k) => `${k}@${params.premiseSnapshot[k]}`);
-  // Workspace-write actions are deduplicated globally by (task, files, premises) to prevent
-  // duplicate side effects across workers; read/inference actions include agentKey & perspective
-  // so intentional cross-family/multi-lens consensus is preserved while duplicate retries are blocked.
+  // In-place workspace-write actions are deduplicated globally by (task, files, premises) to prevent
+  // duplicate side effects across workers; isolated worktree writes and read/inference actions include
+  // agentKey & perspective so intentional cross-family/multi-lens consensus is preserved while duplicate retries are blocked.
+  const includeAgentPerspective = params.mode !== "workspace-write" || params.isolatedWorktree === true;
   const payload = JSON.stringify({
     task: params.taskTitle.trim().toLowerCase().replace(/\s+/g, " "),
     mode: params.mode,
-    ...(params.mode === "workspace-write" ? {} : { agent: params.agentKey ?? "", perspective: params.perspective ?? "" }),
+    ...(includeAgentPerspective ? { agent: params.agentKey ?? "", perspective: params.perspective ?? "" } : {}),
     premises: sortedPremises,
     deps: [...(params.dependsOnArtifacts ?? [])].sort(),
     verify: params.verifyArtifactId ?? null,
@@ -1843,8 +1845,7 @@ export function selectExecutionRegime(params: {
   rationale: string;
   primaryExecutor: CompiledExecutorSpec | null;
 } {
-  const { config, blueprint, objective, taskProfile } = params;
-  const nonVisual = blueprint.executors.filter((e) => e.executionMode !== "visual");
+  const { config, blueprint, taskProfile } = params;
   const pickBestSingle = (): CompiledExecutorSpec | null => {
     const ranked = [...blueprint.executors].sort((a, b) => {
       const aVis = a.executionMode === "visual" ? 1 : 0;
@@ -1932,23 +1933,13 @@ export function selectExecutionRegime(params: {
     };
   }
 
-  // Heuristic prompt analysis when no explicit taskProfile is supplied.
-  const lower = objective.toLowerCase();
-  const looksSequential =
-    /\b(?:step[\s-]by[\s-]step|sequentially|one file|single function|refactor this function|fix this bug|debug this crash)\b/i.test(lower) &&
-    !/\b(?:compare|audit all|parallel|multiple perspectives|independently|cross-check|comprehensive|research)\b/i.test(lower);
-
-  if (looksSequential && !hasToolBridge && !hasVisualPipeline && config.verificationPolicy !== "strict" && bestSingle?.profile.supportsTools) {
+  // Interactive multi-executor runs (no explicit benchmark taskProfile): preserve coordinated-team
+  // orchestration so every user-selected executor remains eligible to participate rather than being
+  // silently downgraded to direct-single or a rigid 2-stage peer-handoff.
+  if (blueprint.executors.length >= 2) {
     return {
-      regime: "direct-single",
-      rationale: "Prompt indicates tightly-coupled sequential execution; bypassing Lead hierarchy via direct-single.",
-      primaryExecutor: bestSingle,
-    };
-  }
-  if ((hasToolBridge || hasVisualPipeline) && nonVisual.length <= 2) {
-    return {
-      regime: "peer-handoff",
-      rationale: "Structured 2-stage specialist/visual pipeline detected; using flat peer-handoff without permanent Lead re-planning.",
+      regime: "coordinated-team",
+      rationale: `Interactive multi-executor team (${blueprint.executors.length} selected executors) preserves coordinated-team orchestration so every selected model can participate.`,
       primaryExecutor: bestSingle,
     };
   }

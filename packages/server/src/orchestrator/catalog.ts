@@ -262,12 +262,33 @@ export async function buildOrchestratorCatalog(
         ? rawModels
         : target.fallbackCustomModels.map((id) => ({ modelId: id, displayLabel: id }));
 
-    // Track canonical IDs that already have a friendly alias inside this same local account so we
+    // Track canonical IDs that already have a friendly alias inside this same local or tailnet account so we
     // can flag raw canonical duplicate entries (never hiding them, while keeping default views crisp).
+    const stripQuantSuffix = (rawId: string): string => {
+      if (/^[A-Za-z]:[\\/]/.test(rawId)) return rawId;
+      const colonIdx = rawId.indexOf(":");
+      return colonIdx > 0 ? rawId.slice(0, colonIdx).trim() : rawId;
+    };
+    const readStrField = (rec: Record<string, unknown>, ...keys: string[]): string | null => {
+      for (const k of keys) {
+        const val = rec[k];
+        if (typeof val === "string" && val.trim()) return val.trim();
+      }
+      return null;
+    };
     const aliasedCanonicals = new Set<string>();
     if (target.locality === "local" && localStatus) {
       for (const m of localStatus.models) {
         if (m.aliasFor) aliasedCanonicals.add(m.canonicalId.toLowerCase());
+      }
+    }
+    if (target.locality === "local" || target.locality === "tailnet") {
+      for (const raw of scopeRecords) {
+        const rawAliasFor = readStrField(raw, "aliasFor", "alias_for");
+        if (!rawAliasFor) continue;
+        const rawCanonicalId = readStrField(raw, "canonicalId", "canonical_id");
+        aliasedCanonicals.add((rawCanonicalId ?? stripQuantSuffix(rawAliasFor)).toLowerCase());
+        aliasedCanonicals.add(stripQuantSuffix(rawAliasFor).toLowerCase());
       }
     }
 
@@ -280,15 +301,18 @@ export async function buildOrchestratorCatalog(
       seenRefKeys.add(refKey);
 
       const localMeta = target.locality === "local" ? (localModelsById.get(modelId.toLowerCase()) ?? null) : null;
-      const canonicalId = localMeta?.canonicalId ?? null;
-      const aliasFor =
-        localMeta?.aliasFor ??
-        (typeof raw["aliasFor"] === "string" && raw["aliasFor"].trim() ? raw["aliasFor"].trim() : null);
+      const rawCanonicalId = readStrField(raw, "canonicalId", "canonical_id");
+      const rawAliasFor = readStrField(raw, "aliasFor", "alias_for");
+      const canonicalId =
+        localMeta?.canonicalId ??
+        rawCanonicalId ??
+        (rawAliasFor ? stripQuantSuffix(rawAliasFor) : null);
+      const aliasFor = localMeta?.aliasFor ?? rawAliasFor;
+      const effectiveCanonForDup = (canonicalId ?? modelId).toLowerCase();
       const isCanonicalDuplicate = Boolean(
-        target.locality === "local" &&
-          localMeta &&
-          !localMeta.aliasFor &&
-          aliasedCanonicals.has(localMeta.canonicalId.toLowerCase()),
+        (target.locality === "local" || target.locality === "tailnet") &&
+          !aliasFor &&
+          aliasedCanonicals.has(effectiveCanonForDup),
       );
 
       const displayLabel =
@@ -314,9 +338,11 @@ export async function buildOrchestratorCatalog(
       const rawDefaultEffort = typeof raw["defaultReasoningEffort"] === "string" ? (raw["defaultReasoningEffort"] as ReasoningEffort) : null;
       const estimatedVramMiB = localMeta ? estimateModelVramMiB(localMeta) : null;
       const residentGpus =
-        residentGpusByModel.get(modelId.toLowerCase()) ??
-        (canonicalId ? residentGpusByModel.get(canonicalId.toLowerCase()) : undefined) ??
-        [];
+        target.locality === "local"
+          ? (residentGpusByModel.get(modelId.toLowerCase()) ??
+              (canonicalId ? residentGpusByModel.get(canonicalId.toLowerCase()) : undefined) ??
+              [])
+          : [];
       const rawParallelSlots =
         typeof raw["parallelSlots"] === "number" && Number.isFinite(raw["parallelSlots"]) && raw["parallelSlots"] >= 1
           ? Math.trunc(raw["parallelSlots"])
@@ -324,10 +350,12 @@ export async function buildOrchestratorCatalog(
             ? Math.trunc(raw["parallel_slots"])
             : null;
       const parallelSlots =
-        parallelSlotsByModel.get(modelId.toLowerCase()) ??
-        (canonicalId ? parallelSlotsByModel.get(canonicalId.toLowerCase()) : undefined) ??
-        (localMeta ? (localMeta.backend === "transformers" ? 1 : (localMeta.loadSettings.parallelSlots ?? null)) : null) ??
-        rawParallelSlots;
+        target.locality === "local"
+          ? (parallelSlotsByModel.get(modelId.toLowerCase()) ??
+              (canonicalId ? parallelSlotsByModel.get(canonicalId.toLowerCase()) : undefined) ??
+              (localMeta ? (localMeta.backend === "transformers" ? 1 : (localMeta.loadSettings.parallelSlots ?? null)) : null) ??
+              rawParallelSlots)
+          : rawParallelSlots;
 
       const profile = inferAgentCapabilityProfile({
         providerId: target.providerId,
