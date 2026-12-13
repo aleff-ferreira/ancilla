@@ -4,6 +4,33 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val resolvedVersionName = (project.findProperty("androidVersionName") as? String)
+    ?.trim()
+    ?.removePrefix("v")
+    ?.takeIf { it.isNotEmpty() }
+    ?: "0.48.3"
+
+val resolvedVersionCode = (project.findProperty("androidVersionCode") as? String)
+    ?.trim()
+    ?.toIntOrNull()
+    ?: run {
+        val parts = resolvedVersionName.split(".")
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: 48
+        val patch = parts.getOrNull(2)?.toIntOrNull() ?: 3
+        (major * 10_000 + minor * 100 + patch).coerceAtLeast(1)
+    }
+
+val releaseKeystorePath = System.getenv("ANCILLA_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val releaseKeystorePassword = System.getenv("ANCILLA_ANDROID_KEYSTORE_PASSWORD").orEmpty()
+val releaseKeyAlias = System.getenv("ANCILLA_ANDROID_KEY_ALIAS")?.trim().orEmpty()
+val releaseKeyPassword = System.getenv("ANCILLA_ANDROID_KEY_PASSWORD").orEmpty()
+val hasCustomReleaseKeystore = releaseKeystorePath.isNotEmpty() &&
+    file(releaseKeystorePath).isFile &&
+    releaseKeystorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
+
 android {
     namespace = "com.ancilla.companion"
     compileSdk = 36
@@ -12,8 +39,9 @@ android {
         applicationId = "com.ancilla.companion"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
+        buildConfigField("boolean", "IS_CUSTOM_RELEASE_SIGNED", hasCustomReleaseKeystore.toString())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -21,9 +49,25 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasCustomReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasCustomReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

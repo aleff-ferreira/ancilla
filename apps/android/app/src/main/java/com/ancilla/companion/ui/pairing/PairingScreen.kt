@@ -87,6 +87,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -140,7 +141,7 @@ fun PairingScreen(
     var selectedMode by remember { mutableStateOf(PairingMode.SCAN_QR) }
     var deviceName by remember { mutableStateOf(Build.MODEL?.ifBlank { null } ?: "Android Companion") }
     var qrJson by remember { mutableStateOf("") }
-    var serverUrl by remember { mutableStateOf(if (emulatorDefault) "http://10.0.2.2:3000" else "") }
+    var serverUrl by remember { mutableStateOf(if (emulatorDefault) "http://10.0.2.2:3127" else "") }
     var pairCode by remember { mutableStateOf("") }
     var certPin by remember { mutableStateOf("") }
     var showAdvancedPin by remember { mutableStateOf(false) }
@@ -196,7 +197,7 @@ fun PairingScreen(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = "Syncs your memory, conversations, and desktop tools over encrypted LAN or remote tunnel.",
+                        text = "Syncs your memory, voice calls, live Orchestrator runs, and Tailnet fleet over encrypted LAN, Private Wi-Fi, or Tailscale remote access.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -329,7 +330,7 @@ fun PairingScreen(
                                     }
 
                                     Text(
-                                        text = "On Ancilla Desktop, open Companion Settings -> Pair Device, then point your camera at the QR code.",
+                                        text = "On Ancilla Desktop, open Settings -> Android phone -> Pair phone, then point your camera at the QR code.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -430,7 +431,7 @@ fun PairingScreen(
                                             tint = MaterialTheme.colorScheme.primary,
                                         )
                                         Text(
-                                            text = "Pair with 6-digit code",
+                                            text = "Pair with code",
                                             style = MaterialTheme.typography.titleMedium,
                                             color = MaterialTheme.colorScheme.onSurface,
                                         )
@@ -440,7 +441,7 @@ fun PairingScreen(
                                         value = serverUrl,
                                         onValueChange = { serverUrl = it },
                                         label = { Text("Desktop Address (LAN IP or HTTPS URL)") },
-                                        placeholder = { Text("https://192.168.1.42:37701 or https://...trycloudflare.com") },
+                                        placeholder = { Text("https://192.168.1.42:37701 or https://...ts.net") },
                                         singleLine = true,
                                         shape = MaterialTheme.shapes.small,
                                         modifier = Modifier.fillMaxWidth(),
@@ -449,13 +450,13 @@ fun PairingScreen(
                                     if (emulatorDefault) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             AssistChip(
-                                                onClick = { serverUrl = "http://10.0.2.2:3000" },
-                                                label = { Text("Emulator 10.0.2.2") },
+                                                onClick = { serverUrl = "http://10.0.2.2:3127" },
+                                                label = { Text("Emulator 10.0.2.2:3127") },
                                             )
                                         }
                                     } else if (serverUrl.isBlank()) {
                                         Text(
-                                            text = "Tip: Use your computer's local Wi-Fi IP or remote HTTPS tunnel URL.",
+                                            text = "Tip: Use your computer's local Wi-Fi IP, Private Wi-Fi address, or Tailscale HTTPS URL.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -463,11 +464,15 @@ fun PairingScreen(
 
                                     OutlinedTextField(
                                         value = pairCode,
-                                        onValueChange = { pairCode = it },
-                                        label = { Text("6-digit Pair Code") },
-                                        placeholder = { Text("123456") },
+                                        onValueChange = { pairCode = it.uppercase() },
+                                        label = { Text("Pair Code (XXXX-XXXX)") },
+                                        placeholder = { Text("ABCD-EFGH") },
                                         singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Ascii,
+                                            capitalization = KeyboardCapitalization.Characters,
+                                            autoCorrectEnabled = false,
+                                        ),
                                         shape = MaterialTheme.shapes.small,
                                         modifier = Modifier.fillMaxWidth(),
                                     )

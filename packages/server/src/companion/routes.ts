@@ -22,6 +22,7 @@ export type CompanionAuthContext =
   | null;
 
 export interface CompanionConnectivityView {
+  version?: string;
   lanUrls: string[];
   tlsPort?: number;
   certPinSha256?: string;
@@ -31,6 +32,132 @@ export interface CompanionConnectivityView {
   tunnelError?: string;
   serverRole?: "cloud" | "desktop";
   hotspotReadyAt?: number;
+}
+
+export interface CompanionOrchestratorLeadSummary {
+  displayLabel: string;
+  providerId: string;
+  locality: string;
+}
+
+export interface CompanionOrchestratorExecutorSummary {
+  agentKey: string;
+  callsign: string;
+  displayLabel: string;
+  providerId: string;
+  locality: string;
+  mode: string;
+  hasVision: boolean;
+}
+
+export interface CompanionOrchestratorDispatchSummary {
+  dispatchId: string;
+  callsign: string;
+  displayLabel: string;
+  mode: string;
+  status: string;
+  activity: string | null;
+  toolCalls: number;
+  verdict: string | null;
+  error: string | null;
+}
+
+export interface CompanionOrchestratorWaveSummary {
+  wave: number;
+  kind: string;
+  goal: string;
+  dispatches: CompanionOrchestratorDispatchSummary[];
+}
+
+export interface CompanionOrchestratorConvergenceSummary {
+  score: number;
+  status: string;
+  recommendation: string;
+  verificationCoverage: number;
+  agreementScore: number;
+  diversityScore: number;
+  certaintyScore: number | null;
+  missionCoverage: number;
+  unresolvedContradictions: number;
+  openUncertainties: number;
+}
+
+export interface CompanionOrchestratorResilienceSummary {
+  stateEpoch: number;
+  activeRegime: string;
+  validUnderLatestState: boolean;
+  recoveryCount: number;
+  hedgeDriftSuspended: boolean;
+}
+
+export interface CompanionOrchestratorHarborSummary {
+  stage: string;
+  status: string;
+  passedTests: number | null;
+  executedTests: number | null;
+  baselineTests: number | null;
+  hostEscapeDetected: boolean;
+  durationMs: number;
+}
+
+export interface CompanionOrchestratorBudgetSummary {
+  totalTokens: number;
+  estimatedCostUsd: number;
+  maxTotalTokens: number | null;
+  maxCostUsd: number | null;
+  exceeded: boolean;
+}
+
+export interface CompanionOrchestratorRunSummary {
+  runId: string;
+  sessionId: string;
+  sessionTitle: string | null;
+  status: string;
+  phase: string;
+  prompt: string;
+  wave: number;
+  maxWaves: number;
+  topologyName: string;
+  strategy: string;
+  lead: CompanionOrchestratorLeadSummary;
+  executors: CompanionOrchestratorExecutorSummary[];
+  waves: CompanionOrchestratorWaveSummary[];
+  synergiesTriggered: string[];
+  convergence: CompanionOrchestratorConvergenceSummary | null;
+  resilience: CompanionOrchestratorResilienceSummary | null;
+  txnMode: string | null;
+  harborSummary: CompanionOrchestratorHarborSummary | null;
+  budgetLedger: CompanionOrchestratorBudgetSummary | null;
+  synthesisPreview: string | null;
+  failure: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+export interface CompanionProviderSummary {
+  id: string;
+  displayName: string;
+  vendorName: string;
+  subscriptionSummary: string | null;
+  installed: boolean;
+  autoProvision: boolean;
+  supportsInAppLogin: boolean;
+  authState: "authenticated" | "unauthenticated" | "ready" | "missing-key" | "unknown";
+  authSummary: string | null;
+  accountEmail: string | null;
+  planTier: string | null;
+  accountCount: number;
+}
+
+export interface CompanionProvidersSummaryResponse {
+  version: string;
+  providers: CompanionProviderSummary[];
+  activeDefault: {
+    providerId: string;
+    accountLabel: string | null;
+    modelId: string | null;
+  } | null;
 }
 
 export interface CompanionRouteHost {
@@ -53,6 +180,8 @@ export interface CompanionRouteHost {
   }) => Promise<CompanionConnectivityView>;
   fleet?: (force?: boolean) => Promise<FleetSnapshot>;
   syncFleet?: () => Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }>;
+  orchestratorRuns?: (limit?: number) => Promise<CompanionOrchestratorRunSummary[]> | CompanionOrchestratorRunSummary[];
+  companionProviders?: () => Promise<CompanionProvidersSummaryResponse>;
   sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
   sessionApprovals: () => SessionApprovalView[];
   connectorApprovals?: () => WriteCard[];
@@ -261,6 +390,30 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
       return { status: 503, body: { error: "Fleet sync is unavailable." } };
     }
     return { status: 200, body: await host.syncFleet() };
+  }
+
+  // 5d. GET /api/companion/orchestrator/runs (read-only sanitized Run Monitor snapshot for desktop or paired device)
+  if (method === "GET" && sub === "/orchestrator/runs") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to inspect orchestrator runs.");
+    }
+    const limit = parseNonNegInt(req.query.get("limit"), 20, 50);
+    if (limit === null || limit < 1) {
+      return badRequest("limit must be an integer between 1 and 50.", "limit");
+    }
+    const runs = host.orchestratorRuns ? await host.orchestratorRuns(limit) : [];
+    return { status: 200, body: { runs } };
+  }
+
+  // 5e. GET /api/companion/providers (read-only non-secret provider & subscription status summary)
+  if (method === "GET" && sub === "/providers") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to inspect provider status.");
+    }
+    if (!host.companionProviders) {
+      return { status: 200, body: { version: "", providers: [], activeDefault: null } };
+    }
+    return { status: 200, body: await host.companionProviders() };
   }
 
   // 6. POST /api/companion/connectivity/tunnel (admin only)

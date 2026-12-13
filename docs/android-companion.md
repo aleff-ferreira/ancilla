@@ -18,6 +18,26 @@ The Ancilla Android companion (`com.ancilla.companion`, `minSdk 26`, `targetSdk 
 
 ### Building APKs and JVM unit tests
 
+#### Linux / CI (`scripts/build-android.sh`)
+
+```bash
+# Run JVM unit tests, assemble release + debug APKs, verify APK signatures, and generate SHA-256 manifest
+bash scripts/build-android.sh
+
+# Include Android instrumentation test APK or override release version
+bash scripts/build-android.sh --version 0.48.3 --assemble-android-test
+```
+
+`scripts/build-android.sh` resolves JDK 21+, Android SDK 36, Gradle `9.9.2`, and the SHA-256-verified `sherpa-onnx-static-link-onnxruntime-2.0.3.aar`, runs `:app:testDebugUnitTest`, builds `:app:assembleDebug` and `:app:assembleRelease`, verifies APK signatures via `apksigner`, and stages release files under `apps/android/app/build/release-artifacts/`:
+
+- Release APK: `apps/android/app/build/release-artifacts/Ancilla_<version>_android.apk`
+- Debug APK: `apps/android/app/build/release-artifacts/Ancilla_<version>_android-debug.apk`
+- Checksums: `apps/android/app/build/release-artifacts/Ancilla_<version>_android.sha256`
+
+To sign release builds with a custom production keystore, set `ANCILLA_ANDROID_KEYSTORE_PATH`, `ANCILLA_ANDROID_KEYSTORE_PASSWORD`, `ANCILLA_ANDROID_KEY_ALIAS`, and `ANCILLA_ANDROID_KEY_PASSWORD` (otherwise `assembleRelease` signs with the Android debug keystore for immediate sideloading).
+
+#### Windows PowerShell (`scripts/build-android.ps1`)
+
 Gradle and the Android Gradle Plugin can fail on `\\wsl.localhost` UNC paths, so `scripts/build-android.ps1` mirrors `apps/android/` to an NTFS staging directory (`D:\android-dev\build-staging\ancilla-android`), writes `local.properties`, auto-stages `sherpa-onnx-static-link-onnxruntime-2.0.3.aar` into `apps/android/app/libs/` (from `D:\android-dev\downloads\ancilla-models\` or via `scripts/provision-android-models.ps1 -NoPush -AarOnly`), runs Gradle with `arm64-v8a` and `x86_64` ABIs, and copies APKs and JUnit reports back to `apps/android/app/build/`.
 
 From Windows PowerShell:
@@ -26,16 +46,21 @@ From Windows PowerShell:
 # Default: run JVM unit tests and assemble the debug APK
 powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\ubuntu\home\aleff\ancilla\scripts\build-android.ps1"
 
-# Full build: JVM unit tests + debug APK + instrumentation test APK
-powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\ubuntu\home\aleff\ancilla\scripts\build-android.ps1" -Tasks "testDebugUnitTest,assembleDebug,assembleDebugAndroidTest"
+# Full build: JVM unit tests + debug APK + release APK + instrumentation test APK
+powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\ubuntu\home\aleff\ancilla\scripts\build-android.ps1" -Tasks "testDebugUnitTest,assembleDebug,assembleRelease,assembleDebugAndroidTest"
 ```
 
 Pass `-Offline` to add Gradle's `--offline` flag once dependencies are cached.
 
 Verified output paths:
 
+- Release APK: `apps/android/app/build/outputs/apk/release/app-release.apk` (staged as `Ancilla_<version>_android.apk` by `scripts/build-android.sh`)
 - Debug APK: `apps/android/app/build/outputs/apk/debug/app-debug.apk`
 - Instrumentation test APK: `apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`
+
+### Android GitHub Releases
+
+Android releases use the dedicated `android-v<x.y.z>` tag namespace and `.github/workflows/android-release.yml` with `--latest=false` so GitHub's `releases/latest` endpoint remains reserved for Desktop Tauri auto-updater (`latest.json`).
 
 ## Sideload and Install
 
@@ -166,8 +191,10 @@ On completion (`POST /api/companion/pair/complete`), the app stores the device I
 
 ### 4. Continuity sync, handoff, approvals, and revocation
 
-- **LAN-first with remote fallback:** The app discovers `_ancilla._tcp.local` via Android NSD, probes pinned LAN TLS URLs first (`tls-key.pem` keeps `certPinSha256` stable across DHCP IP changes), and falls back to `remoteUrl` automatically. The top bar displays **LAN**, **Remote**, **Connecting**, or **Offline**.
+- **LAN-first with remote fallback & auto-reconnect:** The app discovers `_ancilla._tcp.local` via Android NSD, observes OS network transitions (`NetworkConnectivityObserver`) to automatically reconnect across LAN, Private Wi-Fi hotspot, and Tailscale/Remote URLs, probes pinned LAN TLS URLs first (`tls-key.pem` keeps `certPinSha256` stable across DHCP IP changes), and falls back to `remoteUrl` automatically. The top bar displays **LAN**, **Remote**, **Connecting**, or **Offline**.
 - **Thread, memory, and erasure sync:** `/api/companion/sync` and `/api/companion/sync/turns` sync `AssistantProfile`, memories, goals, threads, `wipeBefore`, and `memoryTombstones` idempotently by `(deviceId, clientTurnId)`.
+- **Run Monitor & Orchestrator telemetry:** The **Runs** tab streams live multi-model Orchestrator runs (`GET /api/companion/orchestrator/runs` + `orchestrator-run` SSE events), displaying the bilateral Lead-to-Specialist synaptic flow, wave progress, specialist verdicts, convergence score, Harbor `E_strict` checks, resilience epoch, and budget ledger, and projects active Orchestrator status onto matching Desktop Sessions in **Threads**.
+- **Desktop Providers & Tailnet Fleet:** **Settings** surfaces sanitized read-only Desktop provider status (`GET /api/companion/providers`, including zero-friction auto-provisionable CLIs and Google AI Pro/Ultra OAuth sign-in state) and your Tailnet machine fleet (`GET /api/companion/fleet`, including GPU VRAM/utilization/temperature telemetry and reachable Vision / multi-slot local model servers).
 - **Voice handoff and tool approvals:** On the **Voice** tab, switch between **Coexist** (keep desktop voice sessions intact) and **Transfer** (take over active call). Desktop tool requests and `AuthorizationHub` / CaMeL `approvalHash` prompts appear as approval cards on Android when connected.
 - **Revoking a device:** List devices via `GET /api/companion/devices` and revoke via `POST /api/companion/devices/<deviceId>/revoke`, or tap **Unpair & Clear Local Continuity** in Android **Settings**.
 
@@ -186,6 +213,6 @@ Common issues:
 
 - **WSL reports Node v18:** Invoke commands through `wsl -e bash -lc "..."` so `nvm` activates `v22.23.2`.
 - **`--flag=value` startup failure:** `ancilla-server` rejects `=` syntax; always use space-separated flags (`--port 3127`).
-- **Emulator cannot reach `10.0.2.2:3000`:** The manual pairing field initializes with port `3000` as a placeholder; change it to `http://10.0.2.2:3127` (or your `--port` value).
+- **Emulator pairing address:** The manual pairing field defaults to `http://10.0.2.2:3127` on Android Emulators; adjust the port if you started the server with a custom `--port`.
 - **APK install fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`:** Run `adb uninstall com.ancilla.companion` before `adb install -r` if the signing keystore changed.
 - **Direct Gradle invocation fails on `\\wsl.localhost`:** Always build via `scripts/build-android.ps1`, which stages to `D:\android-dev\build-staging\ancilla-android`.

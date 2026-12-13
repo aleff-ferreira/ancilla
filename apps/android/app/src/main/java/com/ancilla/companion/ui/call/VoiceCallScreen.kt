@@ -231,6 +231,13 @@ fun VoiceCallScreen(
                                 contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
                         }
+                        state.activeDesktopModel?.takeIf { it.isNotBlank() && state.connection.mode != ConnectionMode.OFFLINE }?.let { model ->
+                            MicroBadge(
+                                text = model.take(18),
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
                         Text(
                             text = if (state.handoffMode == VoiceProtocol.HandoffMode.COEXIST) {
                                 "Shared with desktop"

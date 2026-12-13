@@ -4,7 +4,10 @@ import com.ancilla.companion.core.model.ApprovalsDecideRequest
 import com.ancilla.companion.core.model.AssistantTaskApproveRequest
 import com.ancilla.companion.core.model.CompanionApprovalDecideRequest
 import com.ancilla.companion.core.model.CompanionConnectivity
+import com.ancilla.companion.core.model.CompanionFleetSnapshot
 import com.ancilla.companion.core.model.CompanionJson
+import com.ancilla.companion.core.model.CompanionOrchestratorRunsResponse
+import com.ancilla.companion.core.model.CompanionProvidersResponse
 import com.ancilla.companion.core.model.CompanionSyncResponse
 import com.ancilla.companion.core.model.ConnectorWriteAnswerRequest
 import com.ancilla.companion.core.model.ConversationTurnRequest
@@ -49,6 +52,44 @@ class CompanionApiClient {
         client = client,
         token = token,
         decode = { CompanionJson.decodeFromString(CompanionConnectivity.serializer(), it) },
+    )
+
+    suspend fun fetchOrchestratorRuns(
+        baseUrl: String,
+        client: OkHttpClient,
+        token: String,
+        limit: Int = 20,
+    ): CompanionOrchestratorRunsResponse = getJson(
+        baseUrl = baseUrl,
+        path = "/api/companion/orchestrator/runs?limit=${limit.coerceIn(1, 50)}",
+        client = client,
+        token = token,
+        decode = { CompanionJson.decodeFromString(CompanionOrchestratorRunsResponse.serializer(), it) },
+    )
+
+    suspend fun fetchProviders(
+        baseUrl: String,
+        client: OkHttpClient,
+        token: String,
+    ): CompanionProvidersResponse = getJson(
+        baseUrl = baseUrl,
+        path = "/api/companion/providers",
+        client = client,
+        token = token,
+        decode = { CompanionJson.decodeFromString(CompanionProvidersResponse.serializer(), it) },
+    )
+
+    suspend fun fetchFleet(
+        baseUrl: String,
+        client: OkHttpClient,
+        token: String,
+        refresh: Boolean = false,
+    ): CompanionFleetSnapshot = getJson(
+        baseUrl = baseUrl,
+        path = if (refresh) "/api/companion/fleet?refresh=1" else "/api/companion/fleet",
+        client = client,
+        token = token,
+        decode = { CompanionJson.decodeFromString(CompanionFleetSnapshot.serializer(), it) },
     )
 
     suspend fun pullSync(

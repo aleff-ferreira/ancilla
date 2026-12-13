@@ -9,11 +9,14 @@ import com.ancilla.companion.core.data.ContinuityStore
 import com.ancilla.companion.core.data.SyncManager
 import com.ancilla.companion.core.model.ApprovalsDecideRequest
 import com.ancilla.companion.core.model.AssistantProfile
+import com.ancilla.companion.core.model.CompanionFleetSnapshot
 import com.ancilla.companion.core.model.CompanionJson
+import com.ancilla.companion.core.model.CompanionProvidersResponse
 import com.ancilla.companion.core.model.CompanionSseReducer
 import com.ancilla.companion.core.model.ConversationMeta
 import com.ancilla.companion.core.model.ConversationTurnRequest
 import com.ancilla.companion.core.model.Goal
+import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.PairCompleteRequest
 import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.QrPairingPayload
@@ -30,8 +33,10 @@ import com.ancilla.companion.core.models.ModelStorageSummary
 import com.ancilla.companion.core.network.CompanionApiClient
 import com.ancilla.companion.core.network.CompanionApiException
 import com.ancilla.companion.core.network.ConnectionManager
+import com.ancilla.companion.core.network.ConnectionMode
 import com.ancilla.companion.core.network.ConnectionSnapshot
 import com.ancilla.companion.core.network.EventStreamClient
+import com.ancilla.companion.core.network.NetworkConnectivityObserver
 import com.ancilla.companion.core.network.NsdDiscovery
 import com.ancilla.companion.core.network.VoiceWebSocketClient
 import com.ancilla.companion.core.network.VoiceWsEvent
@@ -72,6 +77,7 @@ import java.util.UUID
 enum class CompanionTab {
     CALL,
     THREADS,
+    RUNS,
     SETTINGS,
 }
 
@@ -92,6 +98,14 @@ data class CompanionUiState(
     val selectedSessionId: String? = null,
     val selectedSessionEvents: List<SessionEventDelta> = emptyList(),
     val pendingApprovals: List<PendingApprovalItem> = emptyList(),
+    val orchestratorRuns: List<OrchestratorRunSummary> = emptyList(),
+    val runsBusy: Boolean = false,
+    val providers: CompanionProvidersResponse? = null,
+    val providersBusy: Boolean = false,
+    val fleet: CompanionFleetSnapshot? = null,
+    val fleetBusy: Boolean = false,
+    val activeDesktopModel: String? = null,
+    val autoReconnectEnabled: Boolean = true,
     val wsCallActive: Boolean = false,
     val offlineCallActive: Boolean = false,
     val callState: VoiceProtocol.CallState = VoiceProtocol.CallState.IDLE,
@@ -189,6 +203,7 @@ class CompanionContainer(application: Application) {
     val connectionManager = ConnectionManager(credentialStore, apiClient)
     val syncManager = SyncManager(store, connectionManager)
     val nsdDiscovery = NsdDiscovery(application)
+    val networkObserver = NetworkConnectivityObserver(application)
     val voiceWsClient = VoiceWebSocketClient()
     val eventStreamClient = EventStreamClient()
 
@@ -241,6 +256,9 @@ class CompanionContainer(application: Application) {
     private var quietSyncJob: Job? = null
 
     @Volatile
+    private var extrasSyncJob: Job? = null
+
+    @Volatile
     private var unpairJob: Job? = null
 
     @Volatile
@@ -260,6 +278,7 @@ class CompanionContainer(application: Application) {
             refreshModels()
             if (credentialStore.isPaired()) {
                 nsdDiscovery.start()
+                networkObserver.start()
                 runReconnectAndSync()
             }
         }
@@ -278,6 +297,16 @@ class CompanionContainer(application: Application) {
         appScope.launch {
             nsdDiscovery.discoveredUrls.collect { urls ->
                 _uiState.update { it.copy(discoveredLanUrls = urls) }
+            }
+        }
+        appScope.launch {
+            networkObserver.networkChanged.collect {
+                val state = _uiState.value
+                if (state.isPaired && state.autoReconnectEnabled && !state.syncBusy && !state.wsCallActive) {
+                    if (state.connection.mode == ConnectionMode.OFFLINE || state.connection.mode == ConnectionMode.REMOTE) {
+                        reconnectAndSync()
+                    }
+                }
             }
         }
         appScope.launch {
@@ -325,20 +354,63 @@ class CompanionContainer(application: Application) {
             eventStreamClient.events.collect { frame ->
                 val env = frame.envelope ?: return@collect
                 var shouldSync = false
+                var runUpdate: OrchestratorRunSummary? = null
+                var hotspotReady = false
+                var revokedId: String? = null
                 _uiState.update { state ->
                     val reduced = CompanionSseReducer.reduce(state.pendingApprovals, env)
                     shouldSync = reduced.shouldSync
-                    if (reduced.pendingApprovals != state.pendingApprovals) {
-                        state.copy(pendingApprovals = reduced.pendingApprovals)
+                    runUpdate = reduced.orchestratorRunUpdate
+                    hotspotReady = reduced.hotspotReady
+                    revokedId = reduced.revokedDeviceId
+                    val nextRuns = if (runUpdate != null) {
+                        mergeOrchestratorRuns(state.orchestratorRuns, runUpdate)
+                    } else {
+                        state.orchestratorRuns
+                    }
+                    if (reduced.pendingApprovals != state.pendingApprovals || nextRuns != state.orchestratorRuns) {
+                        state.copy(
+                            pendingApprovals = reduced.pendingApprovals,
+                            orchestratorRuns = nextRuns,
+                        )
                     } else {
                         state
                     }
                 }
-                if (shouldSync) {
+                runUpdate?.let { run ->
+                    appScope.launch(Dispatchers.IO) {
+                        runCatching { store.upsertOrchestratorRun(run) }
+                    }
+                }
+                if (revokedId != null && revokedId == _uiState.value.credentials?.deviceId) {
+                    eventStreamClient.stop()
+                    connectionManager.markOffline("Device revoked on desktop")
+                    _uiState.update {
+                        it.copy(
+                            errorMessage = "This device was revoked on Ancilla Desktop. Unpair and scan a new QR code to reconnect.",
+                        )
+                    }
+                    return@collect
+                }
+                if (hotspotReady) {
+                    reconnectAndSync()
+                } else if (shouldSync) {
                     reconnectOrSyncQuietly()
                 }
             }
         }
+    }
+
+    private fun mergeOrchestratorRuns(
+        existing: List<OrchestratorRunSummary>,
+        incoming: OrchestratorRunSummary,
+    ): List<OrchestratorRunSummary> {
+        val merged = existing.filterNot { it.runId == incoming.runId } + incoming
+        return merged.sortedWith(
+            compareByDescending<OrchestratorRunSummary> { it.isLive }
+                .thenByDescending { it.createdAt }
+                .thenByDescending { it.runId },
+        ).take(30)
     }
 
     private fun handleVoiceEngineEvent(ev: VoiceEngineEvent) {
@@ -528,6 +600,29 @@ class CompanionContainer(application: Application) {
 
     fun selectTab(tab: CompanionTab) {
         _uiState.update { it.copy(activeTab = tab, errorMessage = null) }
+        if (connectionManager.currentEndpoint() != null) {
+            when (tab) {
+                CompanionTab.RUNS -> refreshOrchestratorRuns()
+                CompanionTab.SETTINGS -> {
+                    if (_uiState.value.providers == null && !_uiState.value.providersBusy) {
+                        refreshProviders()
+                    }
+                    if (_uiState.value.fleet == null && !_uiState.value.fleetBusy) {
+                        refreshFleet(force = false)
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(autoReconnectEnabled = enabled) }
+        if (enabled && _uiState.value.isPaired) {
+            networkObserver.start()
+        } else {
+            networkObserver.stop()
+        }
     }
 
     fun clearError() {
@@ -552,6 +647,9 @@ class CompanionContainer(application: Application) {
     }
 
     fun selectSession(sessionId: String) {
+        if (_uiState.value.wsCallActive) {
+            voiceWsClient.sendControl(VoiceProtocol.ClientMessage.Context(sessionId = sessionId))
+        }
         appScope.launch(Dispatchers.IO) {
             val events = store.listSessionEvents(sessionId)
             _uiState.update {
@@ -615,6 +713,9 @@ class CompanionContainer(application: Application) {
                 coordinator.nextPairEpoch()
                 credentialStore.save(finalCreds)
                 nsdDiscovery.start()
+                if (_uiState.value.autoReconnectEnabled) {
+                    networkObserver.start()
+                }
                 refreshFromStore()
                 _uiState.update {
                     it.copy(
@@ -645,9 +746,9 @@ class CompanionContainer(application: Application) {
         deviceName: String = defaultDeviceName(),
     ) {
         val cleanUrl = serverUrl.trim().trimEnd('/')
-        val cleanCode = pairCode.trim()
+        val cleanCode = pairCode.trim().uppercase()
         if (cleanUrl.isEmpty() || cleanCode.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "Server URL and 6-digit pair code are required.") }
+            _uiState.update { it.copy(errorMessage = "Server URL and pair code are required.") }
             return
         }
         val isRemote = cleanUrl.startsWith("https://", ignoreCase = true) && certPinSha256.isNullOrBlank()
@@ -705,6 +806,7 @@ class CompanionContainer(application: Application) {
                         statusMessage = "Synced (${ep.mode.name}): pushed ${res.pushedCount}, seq ${res.pulledServerSeq}",
                     )
                 }
+                launchCompanionExtrasRefresh(epoch)
             } else {
                 eventStreamClient.stop()
                 if (coordinator.pairEpoch.get() != epoch) return
@@ -725,6 +827,90 @@ class CompanionContainer(application: Application) {
                         errorMessage = t.message ?: "Sync failed",
                     )
                 }
+            }
+        }
+    }
+
+    private fun launchCompanionExtrasRefresh(epoch: Long) {
+        extrasSyncJob?.cancel()
+        extrasSyncJob = appScope.launch(Dispatchers.IO) {
+            launch { fetchOrchestratorRunsInternal(epoch) }
+            launch { fetchProvidersInternal(epoch) }
+            launch { fetchFleetInternal(epoch, force = false) }
+        }
+    }
+
+    fun refreshOrchestratorRuns() {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            fetchOrchestratorRunsInternal(epoch)
+        }
+    }
+
+    fun refreshProviders() {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            fetchProvidersInternal(epoch)
+        }
+    }
+
+    fun refreshFleet(force: Boolean = true) {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            fetchFleetInternal(epoch, force = force)
+        }
+    }
+
+    private suspend fun fetchOrchestratorRunsInternal(epoch: Long) {
+        if (connectionManager.currentEndpoint() == null) return
+        _uiState.update { it.copy(runsBusy = true) }
+        try {
+            val resp = connectionManager.fetchOrchestratorRuns(limit = 25)
+            if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return
+            val sorted = resp.runs.sortedWith(
+                compareByDescending<OrchestratorRunSummary> { it.isLive }
+                    .thenByDescending { it.createdAt }
+                    .thenByDescending { it.runId },
+            )
+            store.replaceOrchestratorRuns(sorted)
+            _uiState.update { it.copy(orchestratorRuns = sorted, runsBusy = false) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            if (coordinator.pairEpoch.get() == epoch) {
+                _uiState.update { it.copy(runsBusy = false) }
+            }
+        }
+    }
+
+    private suspend fun fetchProvidersInternal(epoch: Long) {
+        if (connectionManager.currentEndpoint() == null) return
+        _uiState.update { it.copy(providersBusy = true) }
+        try {
+            val resp = connectionManager.fetchProviders()
+            if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return
+            _uiState.update { it.copy(providers = resp, providersBusy = false) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            if (coordinator.pairEpoch.get() == epoch) {
+                _uiState.update { it.copy(providersBusy = false) }
+            }
+        }
+    }
+
+    private suspend fun fetchFleetInternal(epoch: Long, force: Boolean) {
+        if (connectionManager.currentEndpoint() == null) return
+        _uiState.update { it.copy(fleetBusy = true) }
+        try {
+            val resp = connectionManager.fetchFleet(refresh = force)
+            if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return
+            _uiState.update { it.copy(fleet = resp, fleetBusy = false) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            if (coordinator.pairEpoch.get() == epoch) {
+                _uiState.update { it.copy(fleetBusy = false) }
             }
         }
     }
@@ -795,6 +981,7 @@ class CompanionContainer(application: Application) {
                     resume = null,
                     thread = state.activeConversationId,
                     project = null,
+                    activeSessionId = state.selectedSessionId,
                     deviceId = creds.deviceId,
                     handoff = state.handoffMode,
                 ),
@@ -922,6 +1109,7 @@ class CompanionContainer(application: Application) {
                             deviceId = creds.deviceId,
                             clientTurnId = ctid,
                             source = "text",
+                            activeSessionId = _uiState.value.selectedSessionId,
                             createIfMissing = true,
                         ),
                     )
@@ -1208,6 +1396,8 @@ class CompanionContainer(application: Application) {
         reconnectSyncJob = null
         quietSyncJob?.cancel()
         quietSyncJob = null
+        extrasSyncJob?.cancel()
+        extrasSyncJob = null
         activeOfflineTurnJob?.cancel()
         activeOfflineTurnJob = null
         pendingInterruptPersistJob?.cancel()
@@ -1221,6 +1411,7 @@ class CompanionContainer(application: Application) {
         voiceEngine.stopListening()
         eventStreamClient.stop()
         nsdDiscovery.stop()
+        networkObserver.stop()
         activeSpeakingUtteranceId = 0L
         connectionManager.markOffline("Unpaired")
         _uiState.update {
@@ -1238,6 +1429,13 @@ class CompanionContainer(application: Application) {
                 selectedSessionId = null,
                 selectedSessionEvents = emptyList(),
                 pendingApprovals = emptyList(),
+                orchestratorRuns = emptyList(),
+                runsBusy = false,
+                providers = null,
+                providersBusy = false,
+                fleet = null,
+                fleetBusy = false,
+                activeDesktopModel = null,
                 contextPreview = null,
                 wsCallActive = false,
                 offlineCallActive = false,
@@ -1276,6 +1474,9 @@ class CompanionContainer(application: Application) {
             is VoiceWsEvent.Control -> {
                 when (val msg = ev.message) {
                     is VoiceProtocol.ServerMessage.Ready -> {
+                        msg.model?.takeIf { it.isNotBlank() }?.let { modelLabel ->
+                            _uiState.update { it.copy(activeDesktopModel = modelLabel) }
+                        }
                         voiceEngine.startConnectedAudio(
                             sampleRate = msg.sampleRate,
                             onMicPcm16 = { pcm -> voiceWsClient.sendAudioIn(pcm) },
@@ -1288,6 +1489,40 @@ class CompanionContainer(application: Application) {
                                 voiceMetrics.markBargeIn(VoiceLatencyMode.CONNECTED_WS, 0, modelId = "desktop")
                             },
                         )
+                    }
+
+                    is VoiceProtocol.ServerMessage.Model -> {
+                        _uiState.update { it.copy(activeDesktopModel = msg.label) }
+                    }
+
+                    is VoiceProtocol.ServerMessage.MicPaused -> {
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = if (msg.paused) {
+                                    msg.reason?.ifBlank { null } ?: "Mic paused by desktop"
+                                } else {
+                                    "Mic resumed"
+                                },
+                            )
+                        }
+                    }
+
+                    is VoiceProtocol.ServerMessage.Notice -> {
+                        _uiState.update {
+                            if (msg.level.equals("error", ignoreCase = true)) {
+                                it.copy(errorMessage = msg.text)
+                            } else {
+                                it.copy(statusMessage = msg.text)
+                            }
+                        }
+                    }
+
+                    is VoiceProtocol.ServerMessage.Task -> {
+                        val suffix = msg.note?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                        _uiState.update {
+                            it.copy(statusMessage = "${msg.title.ifBlank { "Task" }} · ${msg.status}$suffix")
+                        }
+                        reconnectOrSyncQuietly()
                     }
 
                     is VoiceProtocol.ServerMessage.State -> {
@@ -1447,6 +1682,7 @@ class CompanionContainer(application: Application) {
         initialSyncJob?.cancel()
         reconnectSyncJob?.cancel()
         quietSyncJob?.cancel()
+        extrasSyncJob?.cancel()
         activeOfflineTurnJob?.cancel()
         pendingInterruptPersistJob?.cancel()
         unpairJob?.cancel()
@@ -1455,6 +1691,7 @@ class CompanionContainer(application: Application) {
         voiceEngine.stopConnectedAudio()
         eventStreamClient.stop()
         nsdDiscovery.stop()
+        networkObserver.stop()
         voiceEngine.release()
         inferenceEngine.close()
         database.close()

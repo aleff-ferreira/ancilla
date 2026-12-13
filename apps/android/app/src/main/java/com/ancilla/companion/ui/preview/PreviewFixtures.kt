@@ -1,8 +1,26 @@
 package com.ancilla.companion.ui.preview
 
 import com.ancilla.companion.core.assistant.ProfileDefaults
+import com.ancilla.companion.core.model.CompanionActiveDefaultProvider
+import com.ancilla.companion.core.model.CompanionFleetSnapshot
+import com.ancilla.companion.core.model.CompanionProviderSummary
+import com.ancilla.companion.core.model.CompanionProvidersResponse
 import com.ancilla.companion.core.model.ConversationMeta
+import com.ancilla.companion.core.model.FleetGpuInfoView
+import com.ancilla.companion.core.model.FleetHardwareSummaryView
+import com.ancilla.companion.core.model.FleetMachineView
+import com.ancilla.companion.core.model.FleetModelDetailsView
+import com.ancilla.companion.core.model.FleetModelServerView
 import com.ancilla.companion.core.model.Goal
+import com.ancilla.companion.core.model.OrchestratorBudgetSummary
+import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
+import com.ancilla.companion.core.model.OrchestratorDispatchSummary
+import com.ancilla.companion.core.model.OrchestratorExecutorSummary
+import com.ancilla.companion.core.model.OrchestratorHarborSummary
+import com.ancilla.companion.core.model.OrchestratorLeadSummary
+import com.ancilla.companion.core.model.OrchestratorResilienceSummary
+import com.ancilla.companion.core.model.OrchestratorRunSummary
+import com.ancilla.companion.core.model.OrchestratorWaveSummary
 import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.SessionEventDelta
 import com.ancilla.companion.core.model.SessionSummary
@@ -171,13 +189,237 @@ object PreviewFixtures {
             SessionEventDelta(sessionId = "sess_1", seq = 41L, method = "tool.result"),
             SessionEventDelta(sessionId = "sess_1", seq = 42L, method = "assistant.delta"),
         ),
+        orchestratorRuns = listOf(
+            OrchestratorRunSummary(
+                runId = "orch_thread_preview",
+                sessionId = "sess_1",
+                sessionTitle = "Ancilla Desktop Workspace",
+                status = "running",
+                phase = "verifying",
+                wave = 2,
+                maxWaves = 4,
+                convergence = OrchestratorConvergenceSummary(score = 0.86, status = "converging"),
+            ),
+        ),
+    )
+
+    val sampleOrchestratorRuns = listOf(
+        OrchestratorRunSummary(
+            runId = "orch_live_01",
+            sessionId = "sess_1",
+            sessionTitle = "Ancilla Desktop Workspace",
+            status = "running",
+            phase = "verifying",
+            prompt = "Audit companion TLS pinning, verify Harbor E_strict tests, and refine Android Run Monitor layout.",
+            wave = 2,
+            maxWaves = 4,
+            topologyName = "Adversarial Cross-Verification",
+            strategy = "adaptive",
+            lead = OrchestratorLeadSummary(
+                displayLabel = "Gemini 2.5 Pro",
+                providerId = "gemini",
+                locality = "cloud",
+            ),
+            executors = listOf(
+                OrchestratorExecutorSummary(
+                    agentKey = "exec-1",
+                    callsign = "Forge",
+                    displayLabel = "Gemini 2.5 Pro",
+                    providerId = "gemini",
+                    locality = "cloud",
+                    mode = "workspace-write",
+                ),
+                OrchestratorExecutorSummary(
+                    agentKey = "exec-2",
+                    callsign = "Sentinel",
+                    displayLabel = "MedGemma 27B",
+                    providerId = "api",
+                    locality = "tailscale",
+                    mode = "visual",
+                    hasVision = true,
+                ),
+                OrchestratorExecutorSummary(
+                    agentKey = "exec-3",
+                    callsign = "Verifier",
+                    displayLabel = "Local Qwen3 32B",
+                    providerId = "api",
+                    locality = "local",
+                    mode = "read-only",
+                ),
+            ),
+            waves = listOf(
+                OrchestratorWaveSummary(
+                    wave = 1,
+                    kind = "dispatch",
+                    goal = "Implement companion endpoints and Android Run Monitor",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary(
+                            dispatchId = "d1",
+                            callsign = "Forge",
+                            displayLabel = "Gemini 2.5 Pro",
+                            mode = "workspace-write",
+                            status = "completed",
+                            activity = "Added sanitized companion routes and Run Monitor canvas",
+                            toolCalls = 6,
+                        ),
+                    ),
+                ),
+                OrchestratorWaveSummary(
+                    wave = 2,
+                    kind = "verify",
+                    goal = "Independent cross-family verification & Harbor E_strict check",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary(
+                            dispatchId = "d2",
+                            callsign = "Verifier",
+                            displayLabel = "Local Qwen3 32B",
+                            mode = "read-only",
+                            status = "running",
+                            activity = "Inspecting least-privilege device token isolation...",
+                            toolCalls = 3,
+                            verdict = "APPROVED",
+                        ),
+                    ),
+                ),
+            ),
+            synergiesTriggered = listOf("Adversarial Cross-Verification", "Hybrid Cloud-Local", "Multimodal Vision"),
+            convergence = OrchestratorConvergenceSummary(
+                score = 0.86,
+                status = "converging",
+                recommendation = "verify-before-commit",
+                verificationCoverage = 0.9,
+                agreementScore = 0.88,
+                diversityScore = 0.82,
+            ),
+            resilience = OrchestratorResilienceSummary(
+                stateEpoch = 2,
+                activeRegime = "coordinated-team",
+                validUnderLatestState = true,
+                recoveryCount = 1,
+            ),
+            txnMode = "worktree",
+            harborSummary = OrchestratorHarborSummary(
+                stage = "E_strict",
+                status = "passed",
+                passedTests = 24,
+                executedTests = 24,
+                baselineTests = 24,
+                durationMs = 4210L,
+            ),
+            budgetLedger = OrchestratorBudgetSummary(
+                totalTokens = 14_200L,
+                estimatedCostUsd = 0.018,
+            ),
+            createdAt = "2026-12-12T19:45:00Z",
+        ),
+    )
+
+    val sampleProviders = CompanionProvidersResponse(
+        version = "0.48.3",
+        activeDefault = CompanionActiveDefaultProvider(
+            providerId = "gemini",
+            accountLabel = "user@example.com",
+            modelId = "gemini-2.5-pro",
+        ),
+        providers = listOf(
+            CompanionProviderSummary(
+                id = "gemini",
+                displayName = "Gemini CLI",
+                vendorName = "Google",
+                subscriptionSummary = "Google AI Pro / Ultra",
+                installed = true,
+                autoProvision = true,
+                supportsInAppLogin = true,
+                authState = "authenticated",
+                accountEmail = "user@example.com",
+                planTier = "Google AI Ultra",
+                accountCount = 1,
+            ),
+            CompanionProviderSummary(
+                id = "api",
+                displayName = "Direct API & Local Models",
+                vendorName = "OpenAI-compatible / Local",
+                installed = true,
+                authState = "authenticated",
+                authSummary = "2 local endpoints reachable",
+                accountCount = 2,
+            ),
+        ),
+    )
+
+    val sampleFleet = CompanionFleetSnapshot(
+        tailscaleInstalled = true,
+        tailscaleConnected = true,
+        accountLogin = "user@example.com",
+        tailnet = "user.ts.net",
+        checkedAt = 1_764_200_000_000L,
+        machines = listOf(
+            FleetMachineView(
+                id = "node-workstation",
+                hostname = "workstation-rtx",
+                tailscaleIp = "100.64.0.10",
+                os = "linux",
+                online = true,
+                isSelf = true,
+                hardware = FleetHardwareSummaryView(
+                    hostname = "workstation-rtx",
+                    platform = "linux",
+                    arch = "x64",
+                    cpuCount = 32,
+                    totalMemoryMiB = 131_072,
+                    freeMemoryMiB = 82_000,
+                    gpus = listOf(
+                        FleetGpuInfoView(
+                            index = 0,
+                            name = "NVIDIA GeForce RTX 4090",
+                            memoryUsedMiB = 16_384,
+                            memoryTotalMiB = 24_576,
+                            utilizationPct = 42,
+                            temperatureC = 58,
+                        ),
+                    ),
+                ),
+                modelServers = listOf(
+                    FleetModelServerView(
+                        id = "llama-8080",
+                        kind = "llama-cpp",
+                        label = "llama-server",
+                        baseUrl = "http://100.64.0.10:8080",
+                        reachable = true,
+                        models = listOf("medgemma-27b-it", "qwen3-32b"),
+                        activeModel = "medgemma-27b-it",
+                        modelDetails = mapOf(
+                            "medgemma-27b-it" to FleetModelDetailsView(
+                                displayName = "MedGemma 27B",
+                                hasVision = true,
+                                parallelSlots = 4,
+                                supportsTools = true,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    val runsActiveState = pairedVoiceEmptyState.copy(
+        activeTab = CompanionTab.RUNS,
+        orchestratorRuns = sampleOrchestratorRuns,
     )
 
     val settingsReadyState = pairedVoiceEmptyState.copy(
         activeTab = CompanionTab.SETTINGS,
         memoryCount = 28,
+        providers = sampleProviders,
+        fleet = sampleFleet,
+        connection = ConnectionSnapshot(
+            mode = ConnectionMode.LAN,
+            activeUrl = "https://192.168.1.42:37701",
+            serverVersion = "0.48.3",
+            tunnelMode = "tailscale",
+        ),
         goals = listOf(
-            Goal(id = "g1", text = "Ship M6 Android UI polish", status = "active"),
+            Goal(id = "g1", text = "Ship Android companion release parity", status = "active"),
         ),
         modelStates = mapOf(
             ModelManifest.ID_SILERO_VAD to ModelDownloadState.Installed,

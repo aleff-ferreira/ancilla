@@ -238,6 +238,20 @@ class ContinuityDatabase(
             )
             """.trimIndent(),
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS orchestrator_runs (
+                run_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS orchestrator_runs_created ON orchestrator_runs (created_at DESC)",
+        )
     }
 
     private fun initFts5(db: SQLiteConnection): Boolean {

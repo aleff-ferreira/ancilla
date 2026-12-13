@@ -78,6 +78,14 @@ object VoiceProtocol {
         val firstTokenMs: Double? = null,
         val firstAudioMs: Double? = null,
         val totalMs: Double? = null,
+        val modelRequestMs: Double? = null,
+        val promptEvalMs: Double? = null,
+        val modelQueueMs: Double? = null,
+        val modelWakeMs: Double? = null,
+        val firstFillerAudioMs: Double? = null,
+        val firstAnswerAudioMs: Double? = null,
+        val firstPlaybackMs: Double? = null,
+        val firstAnswerPlaybackMs: Double? = null,
         val bargeIn: Boolean = false,
         val endpointReason: String? = null,
         val asrRefineMs: Double? = null,
@@ -97,11 +105,20 @@ object VoiceProtocol {
             val resume: String? = null,
             val thread: String? = null,
             val project: String? = null,
+            val activeSessionId: String? = null,
             val pause: Boolean = false,
+            val appControls: Boolean = false,
             val deviceId: String? = null,
             val handoff: HandoffMode = HandoffMode.COEXIST,
         ) : ClientMessage()
 
+        data class Context(
+            val sessionId: String?,
+            val project: String? = null,
+            val route: String? = null,
+        ) : ClientMessage()
+
+        data class Mode(val mode: CallMode) : ClientMessage()
         data class Playback(val utterance: Long, val samples: Long) : ClientMessage()
         data class Interrupt(val utterance: Long, val samples: Long) : ClientMessage()
         data class Text(val text: String) : ClientMessage()
@@ -247,10 +264,23 @@ object VoiceProtocol {
         val resume: String?,
         val thread: String?,
         val project: String? = null,
+        val activeSessionId: String? = null,
         val pause: Boolean? = null,
+        val appControls: Boolean? = null,
         val deviceId: String? = null,
         val handoff: HandoffMode? = null,
     )
+
+    @Serializable
+    private data class WireContext(
+        val type: String = "context",
+        val sessionId: String?,
+        val project: String? = null,
+        val route: String? = null,
+    )
+
+    @Serializable
+    private data class WireMode(val type: String = "mode", val mode: CallMode)
 
     @Serializable
     private data class WireSamples(val type: String, val utterance: Long, val samples: Long)
@@ -284,11 +314,20 @@ object VoiceProtocol {
                 resume = msg.resume,
                 thread = msg.thread,
                 project = msg.project,
+                activeSessionId = msg.activeSessionId,
                 pause = if (msg.pause) true else null,
+                appControls = if (msg.appControls) true else null,
                 deviceId = msg.deviceId,
                 handoff = msg.handoff,
             ),
         )
+
+        is ClientMessage.Context -> json.encodeToString(
+            WireContext.serializer(),
+            WireContext(sessionId = msg.sessionId, project = msg.project, route = msg.route),
+        )
+
+        is ClientMessage.Mode -> json.encodeToString(WireMode.serializer(), WireMode(mode = msg.mode))
 
         is ClientMessage.Playback -> json.encodeToString(
             WireSamples.serializer(),

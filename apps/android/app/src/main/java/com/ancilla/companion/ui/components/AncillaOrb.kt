@@ -143,7 +143,7 @@ fun AncillaHaloMark(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 4800, easing = LinearEasing),
+                animation = tween(durationMillis = 5200, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
             label = "halo_phase",
@@ -153,6 +153,9 @@ fun AncillaHaloMark(
         0.8f
     }
 
+    val hexPath = remember { Path() }
+    val diamondPath = remember { Path() }
+
     Canvas(
         modifier = modifier
             .size(size)
@@ -160,13 +163,17 @@ fun AncillaHaloMark(
     ) {
         val radius = this.size.minDimension / 2f
         val c = center
-        val pulse = 0.92f + 0.08f * sin(phase)
+        val pulse = 0.94f + 0.06f * sin(phase)
+        val emerald = AncillaPalette.BioEmerald
+        val deg = (phase * 180.0 / PI).toFloat()
 
+        // Ambient synaptic neural glow
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    extended.orbCore.copy(alpha = 0.38f),
-                    extended.orbHalo.copy(alpha = 0.18f),
+                    extended.orbCore.copy(alpha = 0.34f),
+                    emerald.copy(alpha = 0.16f),
+                    extended.orbHalo.copy(alpha = 0.14f),
                     Color.Transparent,
                 ),
                 center = c,
@@ -176,25 +183,120 @@ fun AncillaHaloMark(
             center = c,
         )
 
-        drawCircle(
-            brush = Brush.sweepGradient(
-                colors = listOf(
-                    extended.orbCore,
-                    extended.orbHalo,
-                    extended.orbPulse.copy(alpha = 0.7f),
-                    extended.orbCore,
-                ),
-                center = c,
-            ),
-            radius = radius * 0.68f * pulse,
-            center = c,
-            style = Stroke(width = (radius * 0.16f).coerceAtLeast(2.dp.toPx()), cap = StrokeCap.Round),
+        // Hexagonal CMOS silicon die ring
+        val dieRadius = radius * 0.78f * pulse
+        hexPath.rewind()
+        for (i in 0 until 6) {
+            val a = (i * 60.0 - 30.0) * PI / 180.0
+            val vx = c.x + (dieRadius * cos(a)).toFloat()
+            val vy = c.y + (dieRadius * sin(a)).toFloat()
+            if (i == 0) hexPath.moveTo(vx, vy) else hexPath.lineTo(vx, vy)
+        }
+        hexPath.close()
+        drawPath(
+            path = hexPath,
+            color = extended.orbCore.copy(alpha = 0.55f),
+            style = Stroke(width = (radius * 0.065f).coerceAtLeast(1.1.dp.toPx())),
         )
 
-        drawCircle(
-            color = Color(0xFFE0F2FE).copy(alpha = 0.85f),
-            radius = radius * 0.22f,
-            center = c,
+        // Counter-flowing perimeter bus currents
+        val busRadius = radius * 0.70f
+        rotate(degrees = deg, pivot = c) {
+            drawArc(
+                brush = Brush.sweepGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        emerald,
+                        extended.orbCore,
+                        Color.Transparent,
+                    ),
+                    center = c,
+                ),
+                startAngle = 0f,
+                sweepAngle = 165f,
+                useCenter = false,
+                topLeft = Offset(c.x - busRadius, c.y - busRadius),
+                size = Size(busRadius * 2f, busRadius * 2f),
+                style = Stroke(width = (radius * 0.09f).coerceAtLeast(1.4.dp.toPx()), cap = StrokeCap.Round),
+            )
+        }
+        rotate(degrees = -deg * 0.85f, pivot = c) {
+            drawArc(
+                brush = Brush.sweepGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        extended.orbHalo,
+                        extended.orbPulse,
+                        Color.Transparent,
+                    ),
+                    center = c,
+                ),
+                startAngle = 180f,
+                sweepAngle = 150f,
+                useCenter = false,
+                topLeft = Offset(c.x - busRadius * 0.90f, c.y - busRadius * 0.90f),
+                size = Size(busRadius * 1.80f, busRadius * 1.80f),
+                style = Stroke(width = (radius * 0.07f).coerceAtLeast(1.1.dp.toPx()), cap = StrokeCap.Round),
+            )
+        }
+
+        // 6 dendritic-transistor axonal pathways with midpoint gate diamonds & peripheral terminal nodes
+        val strokePx = (radius * 0.055f).coerceAtLeast(0.9.dp.toPx())
+        for (i in 0 until 6) {
+            val a = (i * 60.0 - 30.0) * PI / 180.0
+            val cosA = cos(a).toFloat()
+            val sinA = sin(a).toFloat()
+            val innerStart = Offset(c.x + radius * 0.24f * cosA, c.y + radius * 0.24f * sinA)
+            val gatePt = Offset(c.x + radius * 0.50f * cosA, c.y + radius * 0.50f * sinA)
+            val termPt = Offset(c.x + dieRadius * cosA, c.y + dieRadius * sinA)
+            val traceColor = if (i % 2 == 0) emerald else extended.orbCore
+            val nodePulse = 0.55f + 0.45f * sin(phase * 1.6f + i * 1.05f)
+
+            drawLine(
+                color = traceColor.copy(alpha = 0.45f + 0.35f * nodePulse),
+                start = innerStart,
+                end = termPt,
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+
+            // Midpoint transistor gate diamond
+            val gateSize = (radius * 0.095f).coerceAtLeast(1.3.dp.toPx())
+            diamondPath.rewind()
+            diamondPath.moveTo(gatePt.x, gatePt.y - gateSize)
+            diamondPath.lineTo(gatePt.x + gateSize, gatePt.y)
+            diamondPath.lineTo(gatePt.x, gatePt.y + gateSize)
+            diamondPath.lineTo(gatePt.x - gateSize, gatePt.y)
+            diamondPath.close()
+            drawPath(path = diamondPath, color = Color(0xFFE0F2FE).copy(alpha = 0.60f + 0.35f * nodePulse))
+
+            // Peripheral terminal node
+            drawCircle(
+                color = traceColor.copy(alpha = 0.65f + 0.35f * nodePulse),
+                radius = (radius * 0.065f).coerceAtLeast(1.1.dp.toPx()),
+                center = termPt,
+            )
+        }
+
+        // Incandescent diamond CMOS-soma core
+        val coreR = radius * 0.25f * pulse
+        diamondPath.rewind()
+        diamondPath.moveTo(c.x, c.y - coreR)
+        diamondPath.lineTo(c.x + coreR, c.y)
+        diamondPath.lineTo(c.x, c.y + coreR)
+        diamondPath.lineTo(c.x - coreR, c.y)
+        diamondPath.close()
+        drawPath(
+            path = diamondPath,
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFF0FDFA),
+                    extended.orbCore,
+                    extended.orbHalo.copy(alpha = 0.85f),
+                ),
+                center = c,
+                radius = coreR * 1.25f,
+            ),
         )
     }
 }
@@ -637,7 +739,7 @@ private fun ReactiveOrbCanvas(
                         drawFallbackOrb(c, maxRadius, stateEnergy, flash, timeDeg, coreColor, haloColor, coralColor)
                     }
 
-                    // Crisp outer orbital ring + thinking sweep
+                    // Crisp outer orbital ring + hexagonal synaptic terminal lattice + thinking sweep
                     val ringRadius = maxRadius * (0.62f + 0.08f * stateEnergy)
                     drawCircle(
                         color = coreColor.copy(alpha = 0.25f + 0.45f * stateEnergy),
@@ -645,6 +747,22 @@ private fun ReactiveOrbCanvas(
                         center = c,
                         style = Stroke(width = 1.5.dp.toPx()),
                     )
+
+                    if (callState == VoiceProtocol.CallState.THINKING || callState == VoiceProtocol.CallState.SPEAKING) {
+                        val nodeRing = ringRadius * 1.14f
+                        for (i in 0 until 6) {
+                            val angle = ((i * 60.0 + timeDeg * 0.45) * PI / 180.0)
+                            val nx = c.x + (nodeRing * cos(angle)).toFloat()
+                            val ny = c.y + (nodeRing * sin(angle)).toFloat()
+                            val nPulse = 0.45f + 0.55f * sin(timeRad * 2.6f + i * 1.05f)
+                            val dotColor = if (i % 2 == 0) AncillaPalette.BioEmerald else coreColor
+                            drawCircle(
+                                color = dotColor.copy(alpha = (0.35f + 0.50f * nPulse).coerceIn(0f, 1f)),
+                                radius = (1.6.dp.toPx() + 1.1.dp.toPx() * stateEnergy),
+                                center = Offset(nx, ny),
+                            )
+                        }
+                    }
 
                     if (callState == VoiceProtocol.CallState.THINKING) {
                         rotate(degrees = timeDeg * 2f, pivot = c) {

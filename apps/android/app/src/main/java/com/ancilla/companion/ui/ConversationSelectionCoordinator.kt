@@ -90,6 +90,7 @@ class ConversationSelectionCoordinator(
             val memoryCount = store.listMemories().size
             val sessions = store.listSessions()
             val pendingApprovals = store.listPendingApprovals()
+            val orchestratorRuns = store.listOrchestratorRuns()
 
             val candidateConvId = pending ?: activeBefore
             val resolvedConvId = candidateConvId
@@ -115,6 +116,7 @@ class ConversationSelectionCoordinator(
                         conversations = convs,
                         sessions = sessions,
                         pendingApprovals = pendingApprovals,
+                        orchestratorRuns = orchestratorRuns,
                     )
                 } else {
                     state.copy(
@@ -129,6 +131,7 @@ class ConversationSelectionCoordinator(
                         utterances = utterances,
                         sessions = sessions,
                         pendingApprovals = pendingApprovals,
+                        orchestratorRuns = orchestratorRuns,
                     )
                 }
             }

@@ -3,6 +3,9 @@ package com.ancilla.companion.core.network
 import com.ancilla.companion.core.data.CompanionSyncTransport
 import com.ancilla.companion.core.model.ApprovalsDecideRequest
 import com.ancilla.companion.core.model.CompanionConnectivity
+import com.ancilla.companion.core.model.CompanionFleetSnapshot
+import com.ancilla.companion.core.model.CompanionOrchestratorRunsResponse
+import com.ancilla.companion.core.model.CompanionProvidersResponse
 import com.ancilla.companion.core.model.CompanionSyncResponse
 import com.ancilla.companion.core.model.ConversationTurnRequest
 import com.ancilla.companion.core.model.ConversationTurnResponse
@@ -39,6 +42,9 @@ data class ConnectionSnapshot(
     val lastError: String? = null,
     val lastCheckedAt: Long = 0L,
     val serverRole: String? = null,
+    val serverVersion: String? = null,
+    val tunnelMode: String? = null,
+    val hotspotReadyAt: Long? = null,
 )
 
 class ConnectionManager(
@@ -116,6 +122,9 @@ class ConnectionManager(
                     lastError = null,
                     lastCheckedAt = System.currentTimeMillis(),
                     serverRole = info?.serverRole,
+                    serverVersion = info?.version,
+                    tunnelMode = info?.tunnelMode,
+                    hotspotReadyAt = info?.hotspotReadyAt,
                 )
                 return@withLock endpoint
             } else {
@@ -152,6 +161,9 @@ class ConnectionManager(
                     lastError = null,
                     lastCheckedAt = System.currentTimeMillis(),
                     serverRole = info?.serverRole,
+                    serverVersion = info?.version,
+                    tunnelMode = info?.tunnelMode,
+                    hotspotReadyAt = info?.hotspotReadyAt,
                 )
                 return@withLock endpoint
             } else {
@@ -261,6 +273,21 @@ class ConnectionManager(
             apiClient.decideConnectorProposal(ep.baseUrl, ep.client, creds.deviceToken, cardId, allow)
         }
     }
+
+    suspend fun fetchOrchestratorRuns(limit: Int = 20): CompanionOrchestratorRunsResponse =
+        withActiveEndpoint { ep, creds ->
+            apiClient.fetchOrchestratorRuns(ep.baseUrl, ep.client, creds.deviceToken, limit)
+        }
+
+    suspend fun fetchProviders(): CompanionProvidersResponse =
+        withActiveEndpoint { ep, creds ->
+            apiClient.fetchProviders(ep.baseUrl, ep.client, creds.deviceToken)
+        }
+
+    suspend fun fetchFleet(refresh: Boolean = false): CompanionFleetSnapshot =
+        withActiveEndpoint { ep, creds ->
+            apiClient.fetchFleet(ep.baseUrl, ep.client, creds.deviceToken, refresh)
+        }
 
     fun clientForPairingUrl(baseUrl: String, certPinSha256: String?): OkHttpClient {
         val host = PinningTlsFactory.extractHost(baseUrl)

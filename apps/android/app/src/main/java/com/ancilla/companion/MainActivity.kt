@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -80,8 +81,10 @@ import com.ancilla.companion.ui.call.VoiceCallScreen
 import com.ancilla.companion.ui.components.AncillaHaloMark
 import com.ancilla.companion.ui.pairing.PairingScreen
 import com.ancilla.companion.ui.preview.PreviewFixtures
+import com.ancilla.companion.ui.runs.RunsScreen
 import com.ancilla.companion.ui.settings.SettingsScreen
 import com.ancilla.companion.ui.theme.AncillaMotion
+import com.ancilla.companion.ui.theme.AncillaPalette
 import com.ancilla.companion.ui.theme.AncillaTheme
 import com.ancilla.companion.ui.theme.LocalAncillaExtendedColors
 import com.ancilla.companion.ui.threads.ThreadsScreen
@@ -201,6 +204,10 @@ fun AncillaCompanionRoot(container: CompanionContainer) {
             onSelectLlm = { id -> container.selectActiveLlm(id) },
             onSelectAsr = { id -> container.selectActiveAsr(id) },
             onUnpair = { container.unpair() },
+            onRefreshRuns = { container.refreshOrchestratorRuns() },
+            onRefreshProviders = { container.refreshProviders() },
+            onRefreshFleet = { container.refreshFleet(force = true) },
+            onToggleAutoReconnect = { enabled -> container.setAutoReconnectEnabled(enabled) },
         )
     }
 }
@@ -233,6 +240,10 @@ fun AncillaCompanionScaffold(
     onSelectLlm: (String) -> Unit,
     onSelectAsr: (String) -> Unit,
     onUnpair: () -> Unit,
+    onRefreshRuns: () -> Unit = {},
+    onRefreshProviders: () -> Unit = {},
+    onRefreshFleet: () -> Unit = {},
+    onToggleAutoReconnect: (Boolean) -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
     val inspection = LocalInspectionMode.current
@@ -273,7 +284,7 @@ fun AncillaCompanionScaffold(
                             AncillaHaloMark(
                                 size = 28.dp,
                                 avatarHue = state.profile.character.avatar.hue,
-                                animated = state.wsCallActive || state.offlineCallActive || state.syncBusy,
+                                animated = state.wsCallActive || state.offlineCallActive || state.syncBusy || state.orchestratorRuns.any { it.isLive },
                             )
                             Text(
                                 text = state.profile.name,
@@ -339,6 +350,30 @@ fun AncillaCompanionScaffold(
                             label = { Text("Threads") },
                             colors = itemColors,
                         )
+                        val hasLiveRun = state.orchestratorRuns.any { it.isLive }
+                        NavigationBarItem(
+                            selected = state.activeTab == CompanionTab.RUNS,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                onSelectTab(CompanionTab.RUNS)
+                            },
+                            icon = {
+                                Box {
+                                    Icon(Icons.Default.Hub, contentDescription = "Runs")
+                                    if (hasLiveRun) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(AncillaPalette.BioEmerald),
+                                        )
+                                    }
+                                }
+                            },
+                            label = { Text("Runs") },
+                            colors = itemColors,
+                        )
                         NavigationBarItem(
                             selected = state.activeTab == CompanionTab.SETTINGS,
                             onClick = {
@@ -393,6 +428,12 @@ fun AncillaCompanionScaffold(
                             onSelectConversation = onSelectConversation,
                             onNewConversation = onNewConversation,
                             onSelectSession = onSelectSession,
+                            onOpenRunMonitor = { onSelectTab(CompanionTab.RUNS) },
+                        )
+
+                        CompanionTab.RUNS -> RunsScreen(
+                            state = state,
+                            onRefreshRuns = onRefreshRuns,
                         )
 
                         CompanionTab.SETTINGS -> SettingsScreen(
@@ -407,6 +448,9 @@ fun AncillaCompanionScaffold(
                             onSelectLlm = onSelectLlm,
                             onSelectAsr = onSelectAsr,
                             onUnpair = onUnpair,
+                            onRefreshProviders = onRefreshProviders,
+                            onRefreshFleet = onRefreshFleet,
+                            onToggleAutoReconnect = onToggleAutoReconnect,
                         )
                     }
                 }

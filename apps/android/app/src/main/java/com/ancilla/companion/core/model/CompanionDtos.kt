@@ -44,12 +44,241 @@ data class PairCompleteResponse(
 
 @Serializable
 data class CompanionConnectivity(
+    val version: String? = null,
     val lanUrls: List<String> = emptyList(),
     val tlsPort: Int? = null,
     val certPinSha256: String? = null,
     val remoteUrl: String? = null,
     val tunnelStatus: String = "inactive",
+    val tunnelMode: String? = null,
+    val tunnelError: String? = null,
     val serverRole: String? = null,
+    val hotspotReadyAt: Long? = null,
+)
+
+@Serializable
+data class FleetGpuInfoView(
+    val index: Int = 0,
+    val name: String = "",
+    val memoryUsedMiB: Int = 0,
+    val memoryTotalMiB: Int = 0,
+    val utilizationPct: Int = 0,
+    val temperatureC: Int = 0,
+    val powerDrawW: Double? = null,
+)
+
+@Serializable
+data class FleetHardwareSummaryView(
+    val hostname: String = "",
+    val platform: String = "",
+    val arch: String = "",
+    val cpuCount: Int = 0,
+    val totalMemoryMiB: Int = 0,
+    val freeMemoryMiB: Int = 0,
+    val gpus: List<FleetGpuInfoView> = emptyList(),
+)
+
+@Serializable
+data class FleetModelDetailsView(
+    val displayName: String? = null,
+    val description: String? = null,
+    val contextLength: Int? = null,
+    val canonicalId: String? = null,
+    val aliasFor: String? = null,
+    val hasVision: Boolean = false,
+    val parallelSlots: Int? = null,
+    val supportsTools: Boolean = false,
+    val modelFamily: String? = null,
+    val ready: Boolean = true,
+)
+
+@Serializable
+data class FleetModelServerView(
+    val id: String = "",
+    val kind: String = "",
+    val label: String = "",
+    val baseUrl: String = "",
+    val reachable: Boolean = false,
+    val models: List<String> = emptyList(),
+    val modelDetails: Map<String, FleetModelDetailsView> = emptyMap(),
+    val activeModel: String? = null,
+    val requiresAuth: Boolean = false,
+)
+
+@Serializable
+data class FleetMachineView(
+    val id: String = "",
+    val hostname: String = "",
+    val dnsName: String? = null,
+    val tailscaleIp: String? = null,
+    val os: String = "",
+    val online: Boolean = false,
+    val isSelf: Boolean = false,
+    val lastSeen: String? = null,
+    val ancillaUrl: String? = null,
+    val studioUrl: String? = null,
+    val hardware: FleetHardwareSummaryView? = null,
+    val modelServers: List<FleetModelServerView> = emptyList(),
+)
+
+@Serializable
+data class CompanionFleetSnapshot(
+    val tailscaleInstalled: Boolean = false,
+    val tailscaleConnected: Boolean = false,
+    val accountLogin: String? = null,
+    val accountName: String? = null,
+    val tailnet: String? = null,
+    val machines: List<FleetMachineView> = emptyList(),
+    val checkedAt: Long = 0L,
+    val error: String? = null,
+)
+
+@Serializable
+data class CompanionProviderSummary(
+    val id: String = "",
+    val displayName: String = "",
+    val vendorName: String = "",
+    val subscriptionSummary: String? = null,
+    val installed: Boolean = false,
+    val autoProvision: Boolean = false,
+    val supportsInAppLogin: Boolean = false,
+    val authState: String = "unknown",
+    val authSummary: String? = null,
+    val accountEmail: String? = null,
+    val planTier: String? = null,
+    val accountCount: Int = 0,
+)
+
+@Serializable
+data class CompanionActiveDefaultProvider(
+    val providerId: String = "",
+    val accountLabel: String? = null,
+    val modelId: String? = null,
+)
+
+@Serializable
+data class CompanionProvidersResponse(
+    val version: String = "",
+    val providers: List<CompanionProviderSummary> = emptyList(),
+    val activeDefault: CompanionActiveDefaultProvider? = null,
+)
+
+@Serializable
+data class OrchestratorLeadSummary(
+    val displayLabel: String = "Lead",
+    val providerId: String = "api",
+    val locality: String = "cloud",
+)
+
+@Serializable
+data class OrchestratorExecutorSummary(
+    val agentKey: String = "",
+    val callsign: String = "",
+    val displayLabel: String = "",
+    val providerId: String = "",
+    val locality: String = "cloud",
+    val mode: String = "read-only",
+    val hasVision: Boolean = false,
+)
+
+@Serializable
+data class OrchestratorDispatchSummary(
+    val dispatchId: String = "",
+    val callsign: String = "",
+    val displayLabel: String = "",
+    val mode: String = "read-only",
+    val status: String = "queued",
+    val activity: String? = null,
+    val toolCalls: Int = 0,
+    val verdict: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class OrchestratorWaveSummary(
+    val wave: Int = 1,
+    val kind: String = "dispatch",
+    val goal: String = "",
+    val dispatches: List<OrchestratorDispatchSummary> = emptyList(),
+)
+
+@Serializable
+data class OrchestratorConvergenceSummary(
+    val score: Double = 0.0,
+    val status: String = "exploring",
+    val recommendation: String = "continue-exploring",
+    val verificationCoverage: Double = 0.0,
+    val agreementScore: Double = 0.0,
+    val diversityScore: Double = 0.0,
+    val certaintyScore: Double? = null,
+    val missionCoverage: Double = 0.0,
+    val unresolvedContradictions: Int = 0,
+    val openUncertainties: Int = 0,
+)
+
+@Serializable
+data class OrchestratorResilienceSummary(
+    val stateEpoch: Int = 1,
+    val activeRegime: String = "coordinated-team",
+    val validUnderLatestState: Boolean = true,
+    val recoveryCount: Int = 0,
+    val hedgeDriftSuspended: Boolean = false,
+)
+
+@Serializable
+data class OrchestratorHarborSummary(
+    val stage: String = "E_strict",
+    val status: String = "skipped",
+    val passedTests: Int? = null,
+    val executedTests: Int? = null,
+    val baselineTests: Int? = null,
+    val hostEscapeDetected: Boolean = false,
+    val durationMs: Long = 0L,
+)
+
+@Serializable
+data class OrchestratorBudgetSummary(
+    val totalTokens: Long = 0L,
+    val estimatedCostUsd: Double = 0.0,
+    val maxTotalTokens: Long? = null,
+    val maxCostUsd: Double? = null,
+    val exceeded: Boolean = false,
+)
+
+@Serializable
+data class OrchestratorRunSummary(
+    val runId: String,
+    val sessionId: String = "",
+    val sessionTitle: String? = null,
+    val status: String = "queued",
+    val phase: String = "initializing",
+    val prompt: String = "",
+    val wave: Int = 0,
+    val maxWaves: Int = 1,
+    val topologyName: String = "Coordinated Team",
+    val strategy: String = "adaptive",
+    val lead: OrchestratorLeadSummary = OrchestratorLeadSummary(),
+    val executors: List<OrchestratorExecutorSummary> = emptyList(),
+    val waves: List<OrchestratorWaveSummary> = emptyList(),
+    val synergiesTriggered: List<String> = emptyList(),
+    val convergence: OrchestratorConvergenceSummary? = null,
+    val resilience: OrchestratorResilienceSummary? = null,
+    val txnMode: String? = null,
+    val harborSummary: OrchestratorHarborSummary? = null,
+    val budgetLedger: OrchestratorBudgetSummary? = null,
+    val synthesisPreview: String? = null,
+    val failure: String? = null,
+    val createdAt: String = "",
+    val startedAt: String? = null,
+    val endedAt: String? = null,
+) {
+    val isLive: Boolean
+        get() = status.equals("running", ignoreCase = true) || status.equals("queued", ignoreCase = true)
+}
+
+@Serializable
+data class CompanionOrchestratorRunsResponse(
+    val runs: List<OrchestratorRunSummary> = emptyList(),
 )
 
 @Serializable
@@ -500,6 +729,7 @@ data class ConversationTurnRequest(
     val source: String = "text",
     val project: String? = null,
     val museSessionId: String? = null,
+    val activeSessionId: String? = null,
     val createIfMissing: Boolean = true,
     val title: String? = null,
 )
@@ -559,6 +789,7 @@ data class SseEnvelope(
     val version: String? = null,
     val sessionId: String? = null,
     val taskId: String? = null,
+    val deviceId: String? = null,
     val status: String? = null,
     val approval: PendingApprovalItem? = null,
     val current: PendingApprovalItem? = null,
@@ -568,12 +799,185 @@ data class SseEnvelope(
     val role: String? = null,
     val serverSeq: Long? = null,
     val source: String? = null,
+    val run: JsonObject? = null,
 )
 
 data class SseReductionResult(
     val pendingApprovals: List<PendingApprovalItem>,
     val shouldSync: Boolean,
+    val orchestratorRunUpdate: OrchestratorRunSummary? = null,
+    val hotspotReady: Boolean = false,
+    val revokedDeviceId: String? = null,
 )
+
+object OrchestratorRunNormalizer {
+    private fun JsonObject.str(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun JsonObject.int(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.content?.toIntOrNull()
+
+    private fun JsonObject.long(key: String): Long? =
+        (this[key] as? JsonPrimitive)?.content?.toLongOrNull()
+
+    private fun JsonObject.double(key: String): Double? =
+        (this[key] as? JsonPrimitive)?.content?.toDoubleOrNull()
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        (this[key] as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
+
+    fun fromSseJson(obj: JsonObject, fallbackSessionId: String? = null): OrchestratorRunSummary? {
+        val runId = obj.str("runId") ?: return null
+        val blueprint = obj["blueprint"] as? JsonObject
+        val config = obj["config"] as? JsonObject
+        val leadObj = (obj["lead"] as? JsonObject) ?: (blueprint?.get("orchestrator") as? JsonObject)
+        val lead = OrchestratorLeadSummary(
+            displayLabel = leadObj?.str("displayLabel")
+                ?: (config?.get("orchestrator") as? JsonObject)?.str("modelId")
+                ?: "Lead",
+            providerId = leadObj?.str("providerId")
+                ?: (config?.get("orchestrator") as? JsonObject)?.str("providerId")
+                ?: "api",
+            locality = leadObj?.str("locality") ?: "cloud",
+        )
+
+        val execArray = (obj["executors"] as? JsonArray) ?: (blueprint?.get("executors") as? JsonArray)
+        val executors = execArray?.mapNotNull { el ->
+            val ex = el as? JsonObject ?: return@mapNotNull null
+            val profile = ex["profile"] as? JsonObject
+            OrchestratorExecutorSummary(
+                agentKey = ex.str("agentKey").orEmpty(),
+                callsign = ex.str("callsign") ?: ex.str("agentKey").orEmpty(),
+                displayLabel = ex.str("displayLabel") ?: ex.str("modelId").orEmpty(),
+                providerId = ex.str("providerId").orEmpty(),
+                locality = ex.str("locality") ?: "cloud",
+                mode = ex.str("mode") ?: ex.str("executionMode") ?: "read-only",
+                hasVision = ex.bool("hasVision") ?: profile?.bool("hasVision") ?: false,
+            )
+        }.orEmpty()
+
+        val verdictsByDispatch = HashMap<String, String>()
+        (obj["blackboard"] as? JsonArray)?.forEach { el ->
+            val art = el as? JsonObject ?: return@forEach
+            val did = art.str("dispatchId")
+            val verdict = art.str("verdict")
+            if (did != null && verdict != null) {
+                verdictsByDispatch[did] = verdict
+            }
+        }
+
+        val waves = (obj["waves"] as? JsonArray)?.mapNotNull { wEl ->
+            val w = wEl as? JsonObject ?: return@mapNotNull null
+            val dispatches = (w["dispatches"] as? JsonArray)?.mapNotNull { dEl ->
+                val d = dEl as? JsonObject ?: return@mapNotNull null
+                val did = d.str("dispatchId").orEmpty()
+                OrchestratorDispatchSummary(
+                    dispatchId = did,
+                    callsign = d.str("callsign") ?: d.str("agentKey").orEmpty(),
+                    displayLabel = d.str("displayLabel") ?: d.str("modelId").orEmpty(),
+                    mode = d.str("mode") ?: "read-only",
+                    status = d.str("status") ?: "queued",
+                    activity = d.str("activity")?.take(180),
+                    toolCalls = d.int("toolCalls") ?: 0,
+                    verdict = d.str("verdict") ?: verdictsByDispatch[did],
+                    error = d.str("error")?.take(200),
+                )
+            }.orEmpty()
+            OrchestratorWaveSummary(
+                wave = w.int("wave") ?: 1,
+                kind = w.str("kind") ?: "dispatch",
+                goal = w.str("goal").orEmpty().take(200),
+                dispatches = dispatches,
+            )
+        }.orEmpty()
+
+        val synergies = (obj["synergiesTriggered"] as? JsonArray)
+            ?.mapNotNull { it.asNonBlankString() }
+            ?.take(12)
+            .orEmpty()
+
+        val convObj = obj["convergence"] as? JsonObject
+        val convergence = convObj?.let {
+            OrchestratorConvergenceSummary(
+                score = it.double("score") ?: 0.0,
+                status = it.str("status") ?: "exploring",
+                recommendation = it.str("recommendation") ?: "continue-exploring",
+                verificationCoverage = it.double("verificationCoverage") ?: 0.0,
+                agreementScore = it.double("agreementScore") ?: 0.0,
+                diversityScore = it.double("diversityScore") ?: 0.0,
+                certaintyScore = it.double("certaintyScore"),
+                missionCoverage = it.double("missionCoverage") ?: 0.0,
+                unresolvedContradictions = it.int("unresolvedContradictions") ?: 0,
+                openUncertainties = it.int("openUncertainties") ?: 0,
+            )
+        }
+
+        val resObj = obj["resilience"] as? JsonObject
+        val resilience = resObj?.let {
+            val recoveryCount = it.int("recoveryCount")
+                ?: (it["recoveryDecisions"] as? JsonArray)?.size
+                ?: 0
+            OrchestratorResilienceSummary(
+                stateEpoch = it.int("stateEpoch") ?: 1,
+                activeRegime = it.str("activeRegime") ?: "coordinated-team",
+                validUnderLatestState = it.bool("validUnderLatestState") ?: true,
+                recoveryCount = recoveryCount,
+                hedgeDriftSuspended = it.bool("hedgeDriftSuspended") ?: false,
+            )
+        }
+
+        val harborObj = obj["harborSummary"] as? JsonObject
+        val harbor = harborObj?.let {
+            OrchestratorHarborSummary(
+                stage = it.str("stage") ?: "E_strict",
+                status = it.str("status") ?: "skipped",
+                passedTests = it.int("passedTests"),
+                executedTests = it.int("executedTests"),
+                baselineTests = it.int("baselineTests"),
+                hostEscapeDetected = it.bool("hostEscapeDetected") ?: false,
+                durationMs = it.long("durationMs") ?: 0L,
+            )
+        }
+
+        val budgetObj = obj["budgetLedger"] as? JsonObject
+        val budget = budgetObj?.let {
+            OrchestratorBudgetSummary(
+                totalTokens = it.long("totalTokens") ?: 0L,
+                estimatedCostUsd = it.double("estimatedCostUsd") ?: 0.0,
+                maxTotalTokens = it.long("maxTotalTokens"),
+                maxCostUsd = it.double("maxCostUsd"),
+                exceeded = it.bool("exceeded") ?: false,
+            )
+        }
+
+        return OrchestratorRunSummary(
+            runId = runId,
+            sessionId = obj.str("sessionId") ?: fallbackSessionId.orEmpty(),
+            sessionTitle = obj.str("sessionTitle"),
+            status = obj.str("status") ?: "queued",
+            phase = obj.str("phase") ?: "initializing",
+            prompt = obj.str("prompt").orEmpty().take(400),
+            wave = obj.int("wave") ?: 0,
+            maxWaves = obj.int("maxWaves") ?: 1,
+            topologyName = obj.str("topologyName") ?: blueprint?.str("topologyName") ?: "Coordinated Team",
+            strategy = obj.str("strategy") ?: config?.str("strategy") ?: "adaptive",
+            lead = lead,
+            executors = executors,
+            waves = waves,
+            synergiesTriggered = synergies,
+            convergence = convergence,
+            resilience = resilience,
+            txnMode = obj.str("txnMode"),
+            harborSummary = harbor,
+            budgetLedger = budget,
+            synthesisPreview = (obj.str("synthesisPreview") ?: obj.str("synthesis"))?.take(600),
+            failure = obj.str("failure")?.take(300),
+            createdAt = obj.str("createdAt").orEmpty(),
+            startedAt = obj.str("startedAt"),
+            endedAt = obj.str("endedAt"),
+        )
+    }
+}
 
 object CompanionSseReducer {
     fun reduce(
@@ -604,6 +1008,33 @@ object CompanionSseReducer {
                 }
             }
             SseReductionResult(pendingApprovals = updated, shouldSync = false)
+        }
+
+        "orchestrator-run" -> {
+            val parsedRun = envelope.run?.let {
+                OrchestratorRunNormalizer.fromSseJson(it, fallbackSessionId = envelope.sessionId)
+            }
+            SseReductionResult(
+                pendingApprovals = existingApprovals,
+                shouldSync = false,
+                orchestratorRunUpdate = parsedRun,
+            )
+        }
+
+        "companion-hotspot-ready" -> {
+            SseReductionResult(
+                pendingApprovals = existingApprovals,
+                shouldSync = true,
+                hotspotReady = true,
+            )
+        }
+
+        "companion-device-revoked" -> {
+            SseReductionResult(
+                pendingApprovals = existingApprovals,
+                shouldSync = false,
+                revokedDeviceId = envelope.deviceId,
+            )
         }
 
         "companion-turn", "session-status", "sessions-changed", "assistant" -> {

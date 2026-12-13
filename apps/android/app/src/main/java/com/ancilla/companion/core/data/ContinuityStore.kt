@@ -19,6 +19,7 @@ import com.ancilla.companion.core.model.MemoryItem
 import com.ancilla.companion.core.model.MemoryItemDelta
 import com.ancilla.companion.core.model.MemoryKind
 import com.ancilla.companion.core.model.MemoryStatus
+import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.RetrievalQuery
 import com.ancilla.companion.core.model.Scope
@@ -985,8 +986,66 @@ class ContinuityStore(private val db: ContinuityDatabase) {
         out
     }
 
+    fun replaceOrchestratorRuns(runs: List<OrchestratorRunSummary>) {
+        db.transaction { conn ->
+            conn.execSQL("DELETE FROM orchestrator_runs")
+            for (run in runs.take(50)) {
+                upsertOrchestratorRunInternal(conn, run)
+            }
+        }
+    }
+
+    fun upsertOrchestratorRun(run: OrchestratorRunSummary) {
+        db.transaction { conn ->
+            upsertOrchestratorRunInternal(conn, run)
+        }
+    }
+
+    private fun upsertOrchestratorRunInternal(conn: SQLiteConnection, run: OrchestratorRunSummary) {
+        val raw = CompanionJson.encodeToString(OrchestratorRunSummary.serializer(), run)
+        conn.prepare(
+            """
+            INSERT INTO orchestrator_runs (run_id, session_id, status, json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                status = excluded.status,
+                json = excluded.json,
+                created_at = excluded.created_at
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, run.runId)
+            stmt.bindText(2, run.sessionId)
+            stmt.bindText(3, run.status)
+            stmt.bindText(4, raw)
+            stmt.bindText(5, run.createdAt)
+            stmt.step()
+        }
+    }
+
+    fun listOrchestratorRuns(limit: Int = 30): List<OrchestratorRunSummary> = db.read { conn ->
+        val out = ArrayList<OrchestratorRunSummary>()
+        conn.prepare(
+            """
+            SELECT json FROM orchestrator_runs
+            ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END ASC, created_at DESC
+            LIMIT ?
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindLong(1, limit.coerceIn(1, 50).toLong())
+            while (stmt.step()) {
+                try {
+                    out += CompanionJson.decodeFromString(OrchestratorRunSummary.serializer(), stmt.getText(0))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        out
+    }
+
     fun clearAll() {
         db.transaction { conn ->
+            conn.execSQL("DELETE FROM orchestrator_runs")
             conn.execSQL("DELETE FROM pending_approvals")
             conn.execSQL("DELETE FROM session_events")
             conn.execSQL("DELETE FROM sessions")

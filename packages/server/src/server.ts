@@ -190,7 +190,15 @@ import {
   readMeshBackendConfig,
   TailscaleIdentityVerifier,
 } from "./companion/mesh.js";
-import { handleCompanion, isCompanionPath, type CompanionAuthContext, type CompanionConnectivityView } from "./companion/routes.js";
+import {
+  handleCompanion,
+  isCompanionPath,
+  type CompanionAuthContext,
+  type CompanionConnectivityView,
+  type CompanionOrchestratorRunSummary,
+  type CompanionProviderSummary,
+  type CompanionProvidersSummaryResponse,
+} from "./companion/routes.js";
 import { CompanionDeviceStore } from "./companion/store.js";
 import { CompanionTlsStore } from "./companion/tls.js";
 import { CompanionTunnelAdapter, type TunnelMode } from "./companion/tunnel.js";
@@ -5538,6 +5546,7 @@ export class AncillaServer {
     const lanUrls = tlsPort ? lanIps.map((ip) => `https://${ip}:${tlsPort}`) : [];
     const tunnel = this.companionTunnel.snapshot();
     return {
+      version: ANCILLA_VERSION,
       lanUrls,
       ...(tlsPort !== undefined ? { tlsPort } : {}),
       ...(this.tlsCertPinSha256 ? { certPinSha256: this.tlsCertPinSha256 } : {}),
@@ -5547,6 +5556,204 @@ export class AncillaServer {
       ...(tunnel.error ? { tunnelError: tunnel.error } : {}),
       serverRole: this.options.cloudMode ? "cloud" : "desktop",
       ...(this.hotspotStartup.readyAt && this.hotspotStartup.enabled ? { hotspotReadyAt: this.hotspotStartup.readyAt } : {}),
+    };
+  }
+
+  private companionOrchestratorRuns(limit = 20): CompanionOrchestratorRunSummary[] {
+    const cap = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const recent = this.store.listRecentOrchestratorRuns(cap);
+    const running = this.store.listRunningOrchestratorRuns();
+    const merged = new Map<string, OrchestratorRunView>();
+    for (const rec of running) {
+      merged.set(rec.id, this.orchestratorJobs.view(rec));
+    }
+    for (const rec of recent) {
+      if (!merged.has(rec.id)) {
+        merged.set(rec.id, this.orchestratorJobs.view(rec));
+      }
+    }
+    const views = [...merged.values()]
+      .sort((a, b) => {
+        const aLive = a.status === "running" || a.status === "queued" ? 1 : 0;
+        const bLive = b.status === "running" || b.status === "queued" ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        return b.createdAt.localeCompare(a.createdAt);
+      })
+      .slice(0, cap);
+
+    return views.map((v) => {
+      const session = this.store.getSession(v.sessionId);
+      const artifactByDispatch = new Map<string, string | null>();
+      for (const art of v.blackboard ?? []) {
+        if (art.dispatchId && art.verdict) {
+          artifactByDispatch.set(art.dispatchId, art.verdict);
+        }
+      }
+      return {
+        runId: v.runId,
+        sessionId: v.sessionId,
+        sessionTitle: session?.title?.trim() || null,
+        status: v.status,
+        phase: v.phase,
+        prompt: (v.prompt ?? "").slice(0, 400),
+        wave: v.wave,
+        maxWaves: v.maxWaves,
+        topologyName: v.blueprint?.topologyName ?? "Coordinated Team",
+        strategy: v.config?.strategy ?? "adaptive",
+        lead: {
+          displayLabel: v.blueprint?.orchestrator?.displayLabel ?? v.config?.orchestrator?.modelId ?? "Lead",
+          providerId: v.blueprint?.orchestrator?.providerId ?? v.config?.orchestrator?.providerId ?? "api",
+          locality: v.blueprint?.orchestrator?.locality ?? "cloud",
+        },
+        executors: (v.blueprint?.executors ?? []).map((ex) => ({
+          agentKey: ex.agentKey,
+          callsign: ex.callsign,
+          displayLabel: ex.displayLabel,
+          providerId: ex.providerId,
+          locality: ex.locality,
+          mode: ex.executionMode,
+          hasVision: Boolean(ex.profile?.hasVision),
+        })),
+        waves: (v.waves ?? []).map((w) => ({
+          wave: w.wave,
+          kind: w.kind,
+          goal: (w.goal ?? "").slice(0, 200),
+          dispatches: (w.dispatches ?? []).map((d) => ({
+            dispatchId: d.dispatchId,
+            callsign: d.callsign,
+            displayLabel: d.displayLabel,
+            mode: d.mode,
+            status: d.status,
+            activity: d.activity ? d.activity.slice(0, 180) : null,
+            toolCalls: d.toolCalls ?? 0,
+            verdict: artifactByDispatch.get(d.dispatchId) ?? null,
+            error: d.error ? d.error.slice(0, 200) : null,
+          })),
+        })),
+        synergiesTriggered: (v.synergiesTriggered ?? []).slice(0, 12),
+        convergence: v.convergence
+          ? {
+              score: v.convergence.score,
+              status: v.convergence.status,
+              recommendation: v.convergence.recommendation,
+              verificationCoverage: v.convergence.verificationCoverage,
+              agreementScore: v.convergence.agreementScore,
+              diversityScore: v.convergence.diversityScore,
+              certaintyScore: v.convergence.certaintyScore ?? null,
+              missionCoverage: v.convergence.missionCoverage,
+              unresolvedContradictions: v.convergence.unresolvedContradictions,
+              openUncertainties: v.convergence.openUncertainties,
+            }
+          : null,
+        resilience: v.resilience
+          ? {
+              stateEpoch: v.resilience.stateEpoch,
+              activeRegime: v.resilience.activeRegime,
+              validUnderLatestState: v.resilience.validUnderLatestState,
+              recoveryCount: v.resilience.recoveryDecisions?.length ?? 0,
+              hedgeDriftSuspended: v.resilience.hedgeDriftSuspended,
+            }
+          : null,
+        txnMode: v.txnMode ?? null,
+        harborSummary: v.harborSummary
+          ? {
+              stage: v.harborSummary.stage,
+              status: v.harborSummary.status,
+              passedTests: v.harborSummary.passedTests ?? null,
+              executedTests: v.harborSummary.executedTests ?? null,
+              baselineTests: v.harborSummary.baselineTests ?? null,
+              hostEscapeDetected: Boolean(v.harborSummary.hostEscapeDetected),
+              durationMs: v.harborSummary.durationMs ?? 0,
+            }
+          : null,
+        budgetLedger: v.budgetLedger
+          ? {
+              totalTokens: v.budgetLedger.totalTokens,
+              estimatedCostUsd: v.budgetLedger.estimatedCostUsd,
+              maxTotalTokens: v.budgetLedger.maxTotalTokens ?? null,
+              maxCostUsd: v.budgetLedger.maxCostUsd ?? null,
+              exceeded: Boolean(v.budgetLedger.exceeded),
+            }
+          : null,
+        synthesisPreview: v.synthesis ? v.synthesis.trim().slice(0, 600) : null,
+        failure: v.failure ? v.failure.trim().slice(0, 300) : null,
+        createdAt: v.createdAt,
+        startedAt: v.startedAt ?? null,
+        endedAt: v.endedAt ?? null,
+      };
+    });
+  }
+
+  private async companionProvidersSummary(): Promise<CompanionProvidersSummaryResponse> {
+    const view = await this.listProvidersView(false);
+    const rawProviders = Array.isArray(view["providers"]) ? (view["providers"] as Array<Record<string, unknown>>) : [];
+    const providers: CompanionProviderSummary[] = rawProviders.map((p) => {
+      const binary = (p["binary"] as Record<string, unknown> | undefined) ?? {};
+      const defaultAuth = (p["defaultAuth"] as Record<string, unknown> | undefined) ?? {};
+      const accounts = Array.isArray(p["accounts"]) ? (p["accounts"] as Array<Record<string, unknown>>) : [];
+      const authStateRaw = String(defaultAuth["state"] ?? "unknown");
+      const validStates = new Set(["authenticated", "unauthenticated", "ready", "missing-key", "unknown"]);
+      const authState = (validStates.has(authStateRaw) ? authStateRaw : "unknown") as CompanionProviderSummary["authState"];
+      const firstSignedInAccount = accounts.find((a) => {
+        const auth = a["auth"] as Record<string, unknown> | undefined;
+        return auth?.["state"] === "authenticated" || auth?.["state"] === "ready";
+      });
+      const firstAccountAuth = firstSignedInAccount?.["auth"] as Record<string, unknown> | undefined;
+      const effectiveState: CompanionProviderSummary["authState"] =
+        authState === "authenticated" || authState === "ready"
+          ? authState
+          : firstAccountAuth?.["state"] === "authenticated"
+            ? "authenticated"
+            : firstAccountAuth?.["state"] === "ready"
+              ? "ready"
+              : authState;
+      const accountEmail =
+        (typeof defaultAuth["email"] === "string" && defaultAuth["email"].trim() ? defaultAuth["email"].trim() : null) ??
+        (typeof firstAccountAuth?.["email"] === "string" && (firstAccountAuth["email"] as string).trim()
+          ? (firstAccountAuth["email"] as string).trim()
+          : null);
+      const authSummary =
+        (typeof defaultAuth["summary"] === "string" && defaultAuth["summary"].trim() ? defaultAuth["summary"].trim() : null) ??
+        (typeof firstAccountAuth?.["summary"] === "string" && (firstAccountAuth["summary"] as string).trim()
+          ? (firstAccountAuth["summary"] as string).trim()
+          : null);
+      const planTier =
+        (typeof defaultAuth["planTier"] === "string" && defaultAuth["planTier"].trim() ? defaultAuth["planTier"].trim() : null) ??
+        (typeof firstAccountAuth?.["planTier"] === "string" && (firstAccountAuth["planTier"] as string).trim()
+          ? (firstAccountAuth["planTier"] as string).trim()
+          : null);
+      return {
+        id: String(p["id"] ?? ""),
+        displayName: String(p["displayName"] ?? p["id"] ?? "Provider"),
+        vendorName: String(p["vendorName"] ?? ""),
+        subscriptionSummary: typeof p["subscriptionSummary"] === "string" ? p["subscriptionSummary"] : null,
+        installed: Boolean(binary["available"]),
+        autoProvision: Boolean(p["autoProvision"]),
+        supportsInAppLogin: Boolean(p["supportsInAppLogin"]),
+        authState: effectiveState,
+        authSummary,
+        accountEmail,
+        planTier,
+        accountCount: accounts.length,
+      };
+    });
+
+    const assistant = this.assistantFor(false);
+    const modelPref = assistant?.store.getProfile().model;
+    let activeDefault: CompanionProvidersSummaryResponse["activeDefault"] = null;
+    if (modelPref?.providerId) {
+      const account = modelPref.accountId ? this.store.getProviderAccount(modelPref.accountId) : null;
+      activeDefault = {
+        providerId: modelPref.providerId,
+        accountLabel: account?.name ?? null,
+        modelId: modelPref.modelId ?? null,
+      };
+    }
+
+    return {
+      version: ANCILLA_VERSION,
+      providers,
+      activeDefault,
     };
   }
 
@@ -8277,6 +8484,8 @@ export class AncillaServer {
           controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
           fleet: (force) => this.companionFleet(force),
           syncFleet: () => this.syncTailnetMeshProviders(),
+          orchestratorRuns: (limit) => this.companionOrchestratorRuns(limit),
+          companionProviders: () => this.companionProvidersSummary(),
           sessionSummary: (session, cwd) => this.summary(session, cwd),
           sessionApprovals: () => this.listSessionApprovalDetails(),
           connectorApprovals: () => this.connectorState?.registry.gate.heldCards() ?? [],

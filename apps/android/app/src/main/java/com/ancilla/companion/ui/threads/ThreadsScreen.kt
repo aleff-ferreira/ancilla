@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,8 +52,10 @@ import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.preview.PreviewFixtures
 import com.ancilla.companion.ui.theme.AncillaMotion
+import com.ancilla.companion.ui.theme.AncillaPalette
 import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.AncillaTheme
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -61,6 +64,7 @@ fun ThreadsScreen(
     onSelectConversation: (String) -> Unit,
     onNewConversation: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onOpenRunMonitor: () -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
 
@@ -421,6 +425,47 @@ fun ThreadsScreen(
                             style = AncillaTextStyles.numericMono,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+
+                    val linkedRun = state.orchestratorRuns.firstOrNull { it.sessionId == sess.id }
+                    if (linkedRun != null) {
+                        val accent = if (linkedRun.isLive) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.primary
+                        val convPct = linkedRun.convergence?.let { " · ${(it.score * 100.0).roundToInt()}%" }.orEmpty()
+                        Surface(
+                            color = accent.copy(alpha = 0.14f),
+                            shape = MaterialTheme.shapes.extraSmall,
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onOpenRunMonitor()
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Hub,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("Orchestrator · ")
+                                        append(if (linkedRun.isLive) "LIVE W${linkedRun.wave}/${linkedRun.maxWaves}" else linkedRun.status.replaceFirstChar { it.uppercaseChar() })
+                                        append(convPct)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
 
                     AnimatedVisibility(
