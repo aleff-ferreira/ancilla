@@ -177,8 +177,24 @@ function buildRunningKpiCells(run: RunVM): Cell[] {
   const stats = run.counts;
   const scheduledCount = stats.total - stats.planned;
   const activeCount = stats.working + stats.finishing + stats.noUpdate;
-  const agentSub = run.plannedKnown || scheduledCount > 0 ? `${activeCount} working now` : "none scheduled yet";
-  const agentUnit = stats.planned > 0 ? `+${stats.planned} planned` : undefined;
+  const orch = run.orchestrator;
+  const orchArmed = Boolean(orch && orch.executorCount > 0 && !orch.hasDispatches);
+  const orchStandby = orch && orch.hasDispatches ? orch.standbyCount : 0;
+  const agentSub = orchArmed
+    ? `${orch!.executorCount} selected armed`
+    : orchStandby > 0
+      ? `${activeCount} working · ${orchStandby} standby`
+      : run.plannedKnown || scheduledCount > 0
+        ? `${activeCount} working now`
+        : "none scheduled yet";
+  const agentUnit =
+    stats.planned > 0
+      ? `+${stats.planned} planned`
+      : orchArmed
+        ? `+${orch!.executorCount} team`
+        : orchStandby > 0
+          ? `of ${orch!.executorCount} team`
+          : undefined;
 
   const agentCell: Cell = {
     key: "agents",
@@ -248,7 +264,17 @@ function assemblePeakConcurrencyCell(run: RunVM): Cell {
 
 function buildFinishedKpiCells(run: RunVM): Cell[] {
   const stats = run.counts;
-  const retrySub = run.retried > 0 ? `${run.retried} retried` : "none retried";
+  const orchStandby = run.orchestrator && run.orchestrator.hasDispatches ? run.orchestrator.standbyCount : 0;
+  const retrySub =
+    orchStandby > 0
+      ? run.retried > 0
+        ? `${orchStandby} unscheduled · ${run.retried} retried`
+        : `${orchStandby} unscheduled`
+      : run.retried > 0
+        ? `${run.retried} retried`
+        : "none retried";
+  const finishedUnit =
+    orchStandby > 0 && run.orchestrator ? `of ${run.orchestrator.executorCount} team` : undefined;
   const tokenCell = tokensCell(run, false);
   const costMetric = costCell(run);
   const wallCell = assembleWallTimeCell(run);
@@ -256,7 +282,7 @@ function buildFinishedKpiCells(run: RunVM): Cell[] {
   const peakCell = assemblePeakConcurrencyCell(run);
 
   return [
-    { key: "agents", label: "Agents", value: String(stats.total), sub: retrySub },
+    { key: "agents", label: "Agents", value: String(stats.total), unit: finishedUnit, sub: retrySub },
     tokenCell,
     costMetric,
     wallCell,

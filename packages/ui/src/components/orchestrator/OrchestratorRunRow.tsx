@@ -7,6 +7,7 @@ import {
   ORCHESTRATOR_PHASE_LABEL,
   ORCHESTRATOR_STATUS_LABEL,
   orchestratorLive,
+  orchestratorParticipationBadgeText,
   orderDispatchesByBlueprint,
   shortExecutionModeLabel,
   summarizeRunParticipation,
@@ -686,18 +687,39 @@ function OrchestratorLiveFlow({
   const liveNodeFillId = `orch-live-node-${uid}`;
   const gridPatId = `orch-grid-pat-${uid}`;
 
-  // Show up to the latest 3 waves in the visual canvas, rendering ALL dispatches in user roster order (never capped at 4)
-  const shownWaves = useMemo(
+  // Show up to the latest 3 non-empty dispatch waves in the visual canvas, rendering ALL dispatches
+  // in user roster order (never capped at 4, and never letting an empty planning/synthesis wave sever conduits).
+  const dispatchWaves = useMemo(
     () =>
-      run.waves.slice(-3).map((w) => ({
-        ...w,
-        dispatches: orderDispatchesByBlueprint(w.dispatches, run.blueprint.executors),
-      })),
+      run.waves
+        .filter((w) => w.dispatches.length > 0)
+        .map((w) => ({
+          ...w,
+          dispatches: orderDispatchesByBlueprint(w.dispatches, run.blueprint.executors),
+        })),
     [run.waves, run.blueprint.executors],
   );
+  const shownWaves = useMemo(() => dispatchWaves.slice(-3), [dispatchWaves]);
   const participation = useMemo(() => summarizeRunParticipation(run), [run]);
-  const hiddenPriorWaves = Math.max(0, run.waves.length - shownWaves.length);
+  const hiddenPriorWaves = Math.max(0, dispatchWaves.length - shownWaves.length);
   const hasWaves = shownWaves.length > 0;
+  const priorWaveOnlyExecutors = useMemo(() => {
+    if (hiddenPriorWaves === 0) return [];
+    const shownKeys = new Set<string>();
+    const shownCallsigns = new Set<string>();
+    for (const w of shownWaves) {
+      for (const d of w.dispatches) {
+        if (d.agentKey) shownKeys.add(d.agentKey);
+        if (d.callsign) shownCallsigns.add(d.callsign);
+      }
+    }
+    return run.blueprint.executors.filter(
+      (ex) =>
+        participation.participatedKeys.has(ex.agentKey) &&
+        !shownKeys.has(ex.agentKey) &&
+        !shownCallsigns.has(ex.callsign),
+    );
+  }, [hiddenPriorWaves, shownWaves, run.blueprint.executors, participation.participatedKeys]);
   const maxNodesInWave = hasWaves
     ? Math.max(1, ...shownWaves.map((w) => Math.max(1, w.dispatches.length)))
     : Math.max(1, run.blueprint.executors.length);
@@ -1019,11 +1041,7 @@ function OrchestratorLiveFlow({
                     : `${participation.participatedCount} of ${participation.totalSelected} dispatched · Standby: ${participation.standbyExecutors.map((e) => e.callsign).join(", ")}`
               }
             >
-              {!hasWaves
-                ? `${participation.totalSelected}/${participation.totalSelected} armed`
-                : participation.standbyExecutors.length === 0
-                  ? `${participation.participatedCount}/${participation.totalSelected} agents`
-                  : `${participation.participatedCount}/${participation.totalSelected} active · ${participation.standbyExecutors.length} standby`}
+              {orchestratorParticipationBadgeText(participation)}
             </span>
           ) : null}
         </div>
@@ -1539,6 +1557,30 @@ function OrchestratorLiveFlow({
           </text>
         </g>
       </svg>
+
+      {/* Truthful Earlier-Wave Roster Strip when >3 waves push an earlier participant off the 3-wave SVG window */}
+      {hasWaves && priorWaveOnlyExecutors.length > 0 ? (
+        <div
+          data-prior-wave-roster="true"
+          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+        >
+          <span className="shrink-0 font-semibold tracking-[0.06em] text-ok-text/90 uppercase">
+            Participated in earlier wave{hiddenPriorWaves === 1 ? "" : "s"}:
+          </span>
+          {priorWaveOnlyExecutors.map((ex) => (
+            <span
+              key={ex.agentKey}
+              data-prior-wave-callsign={ex.callsign}
+              className="inline-flex items-center gap-1.5 rounded-md border border-ok/35 bg-ok-soft/35 px-2 py-0.5 text-fg/90"
+              title={`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortExecutionModeLabel(ex.executionMode)})`}
+            >
+              <span className="size-1.5 rounded-full bg-ok" aria-hidden="true" />
+              <span className="font-semibold text-fg">{ex.callsign}</span>
+              <span className="max-w-[140px] truncate text-subtle">{ex.displayLabel}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
 
       {/* Truthful Standby Roster Strip when selected ensemble peers await upcoming waves */}
       {hasWaves && participation.standbyExecutors.length > 0 ? (

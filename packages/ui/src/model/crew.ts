@@ -1,6 +1,6 @@
 import type {
   ApprovalRequest, LiveView, ModelOption, MspItem,
-  OrchestratorDispatchStatus, OrchestratorDispatchView, OrchestratorHarborSummaryView,
+  OrchestratorDispatchStatus, OrchestratorDispatchView, OrchestratorExecutorMode, OrchestratorHarborSummaryView,
   OrchestratorRunPhase, OrchestratorRunStatus, OrchestratorRunView, OrchestratorWaveView,
   ProviderId, ProviderView, ResearchPhase, ResearchRunView, ResearchStatus, ResearchWorkerState, ResearchWorkerView,
   SessionSummary, TokenUsage, UserInputRequest, WorkflowChild,
@@ -14,6 +14,7 @@ import {
   orchestratorEnded,
   orchestratorLive,
   orderDispatchesByBlueprint,
+  summarizeRunParticipation,
 } from "./orchestrator.js";
 import { costOf, formatCost, priceOf } from "./pricing.js";
 import { interruptedLine, phaseLine, researchEnded, researchLive, researchThreadTitle, sourcesLine } from "./research.js";
@@ -57,6 +58,16 @@ export type OrchestratorAgentInfo = {
   harborStatus: string | null;
 };
 
+export type OrchestratorRosterMemberState = "armed" | "standby" | "queued" | "running" | "done" | "failed" | "stopped";
+
+export interface OrchestratorRosterMemberVM {
+  readonly agentKey: string;
+  readonly callsign: string;
+  readonly displayLabel: string;
+  readonly mode: OrchestratorExecutorMode;
+  readonly state: OrchestratorRosterMemberState;
+}
+
 /** Orchestrator run metadata and lifecycle progress details. */
 export interface OrchestratorRunInfo {
   runId: string;
@@ -70,6 +81,10 @@ export interface OrchestratorRunInfo {
   leadModel: string;
   leadProviderId: ProviderId;
   executorCount: number;
+  participatedCount: number;
+  standbyCount: number;
+  hasDispatches: boolean;
+  roster: readonly OrchestratorRosterMemberVM[];
   artifactCount: number;
   synergyCount: number;
   convergenceScore: number | null;
@@ -2458,6 +2473,42 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
     }
   }
 
+  const participation = summarizeRunParticipation(run);
+  const latestDispatchByKey = new Map<string, OrchestratorDispatchView>();
+  const latestDispatchByCallsign = new Map<string, OrchestratorDispatchView>();
+  for (const w of run.waves) {
+    for (const d of w.dispatches) {
+      if (d.agentKey) latestDispatchByKey.set(d.agentKey, d);
+      if (d.callsign) latestDispatchByCallsign.set(d.callsign, d);
+    }
+  }
+  const rosterMembers: OrchestratorRosterMemberVM[] = run.blueprint.executors.map((ex) => {
+    const latest = latestDispatchByKey.get(ex.agentKey) ?? latestDispatchByCallsign.get(ex.callsign) ?? null;
+    let memberState: OrchestratorRosterMemberState;
+    if (!participation.hasDispatches) {
+      memberState = "armed";
+    } else if (!latest) {
+      memberState = "standby";
+    } else if (latest.status === "running") {
+      memberState = "running";
+    } else if (latest.status === "queued") {
+      memberState = "queued";
+    } else if (latest.status === "completed") {
+      memberState = "done";
+    } else if (latest.status === "failed" || latest.status === "timed_out") {
+      memberState = "failed";
+    } else {
+      memberState = "stopped";
+    }
+    return {
+      agentKey: ex.agentKey,
+      callsign: ex.callsign,
+      displayLabel: ex.displayLabel,
+      mode: ex.executionMode,
+      state: memberState,
+    };
+  });
+
   return {
     itemId: itemKey,
     runId: run.runId,
@@ -2477,6 +2528,10 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       leadModel: run.blueprint.orchestrator.modelId,
       leadProviderId: run.blueprint.orchestrator.providerId,
       executorCount: run.blueprint.executors.length,
+      participatedCount: participation.participatedCount,
+      standbyCount: participation.standbyExecutors.length,
+      hasDispatches: participation.hasDispatches,
+      roster: rosterMembers,
       artifactCount: run.blackboard.length,
       synergyCount: run.synergiesTriggered.length,
       convergenceScore: run.convergence?.score ?? null,

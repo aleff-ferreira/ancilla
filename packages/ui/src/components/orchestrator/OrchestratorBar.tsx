@@ -549,16 +549,16 @@ export function OrchestratorBar() {
             Orchestrator
           </span>
 
-          {blueprint ? (
+          {syncedBlueprint ? (
             <button
               type="button"
               onClick={openStudio}
               className="hidden h-[22px] min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-cyber-line/40 bg-cyber-soft/45 px-2 font-mono text-[10px] font-medium text-fg/90 transition-colors hover:border-cyber/75 hover:bg-cyber-soft/75 @min-[440px]:inline-flex"
-              title={`${blueprint.topologyName} (${strategyLabel} · ${draft.verificationPolicy}) — ${blueprint.topologySummary}`}
+              title={`${syncedBlueprint.topologyName} (${strategyLabel} · ${draft.verificationPolicy}) — ${syncedBlueprint.topologySummary}`}
             >
               <TreeStructureIcon size={11} className="shrink-0 text-cyber-text" />
-              <span className="min-w-0 truncate">{blueprint.topologyName}</span>
-              {syncedBlueprint && syncedBlueprint.synergies.length > 0 ? (
+              <span className="min-w-0 truncate">{syncedBlueprint.topologyName}</span>
+              {syncedBlueprint.synergies.length > 0 ? (
                 <span className="hidden shrink-0 rounded-full bg-brand-soft/90 px-1.5 py-px text-[9.5px] font-semibold text-brand-text tabular-nums @min-[580px]:inline-flex">
                   {syncedBlueprint.synergies.length} synergy
                 </span>
@@ -566,6 +566,11 @@ export function OrchestratorBar() {
                 <Spinner size={9} className="shrink-0 text-cyber-text" />
               ) : null}
             </button>
+          ) : blueprintLoading && draft.orchestrator ? (
+            <span className="hidden h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-line/70 bg-raised/70 px-2 font-mono text-[10px] text-subtle @min-[440px]:inline-flex">
+              <Spinner size={9} className="shrink-0 text-cyber-text" />
+              <span>Compiling topology…</span>
+            </span>
           ) : catalogLoading ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-subtle">
               <Spinner size={11} /> Scanning models…

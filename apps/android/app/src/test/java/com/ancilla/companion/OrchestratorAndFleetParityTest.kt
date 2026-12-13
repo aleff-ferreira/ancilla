@@ -575,5 +575,26 @@ class OrchestratorAndFleetParityTest {
             ),
         )
         assertEquals("6/6 agents", RunMonitorFormatters.participationBadgeText(fullRun))
+
+        // Empty-dispatch planning/synthesis wave must stay armed (not 0/6 active · 6 standby)
+        val emptyWaveRun = OrchestratorRunSummary(
+            runId = "r-empty-wave",
+            executors = roster,
+            waves = listOf(
+                com.ancilla.companion.core.model.OrchestratorWaveSummary(wave = 1, dispatches = emptyList()),
+            ),
+        )
+        assertEquals("6/6 armed", RunMonitorFormatters.participationBadgeText(emptyWaveRun))
+
+        // ExecutorChip state labels truthfully reflect armed, standby/unscheduled, and live/terminal dispatch states
+        assertEquals("armed", RunMonitorFormatters.executorStateLabel(null, hasDispatches = false, isRunLive = true))
+        assertEquals("standby", RunMonitorFormatters.executorStateLabel(null, hasDispatches = true, isRunLive = true))
+        assertEquals("unscheduled", RunMonitorFormatters.executorStateLabel(null, hasDispatches = true, isRunLive = false))
+        assertEquals("firing", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "running"), hasDispatches = true, isRunLive = true))
+        assertEquals("queued", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "queued"), hasDispatches = true, isRunLive = true))
+        assertEquals("done", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "completed"), hasDispatches = true, isRunLive = false))
+        assertEquals("failed", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "failed"), hasDispatches = true, isRunLive = false))
+        assertEquals("timed out", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "timed_out"), hasDispatches = true, isRunLive = false))
+        assertEquals("stopped", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "cancelled"), hasDispatches = true, isRunLive = false))
     }
 }

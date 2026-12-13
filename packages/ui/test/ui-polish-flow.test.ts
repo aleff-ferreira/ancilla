@@ -1314,5 +1314,163 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.deepEqual(wave1Agents, ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"]);
     assert.ok(vm.runs[0]!.report?.summary?.includes("Convergence 88%"), `expected Convergence 88%, got ${vm.runs[0]!.report?.summary}`);
     assert.ok(!vm.runs[0]!.report?.summary?.includes("8800%"), "must never multiply 0..100 convergence score by 100");
+
+    // 4. Stale blueprint suppression & Home -> Project auto-mode unsticking:
+    //    (a) When draft changes so blueprintMatchesDraft=false, OrchestratorBar MUST NOT display stale blueprint topologyName.
+    const staleBarStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+      orchestratorMode: true,
+      orchestratorCatalog: catalog,
+      orchestratorBlueprint: { ...bp5, topologyName: "STALE-OLD-TOPOLOGY" },
+      orchestratorBlueprintLoading: true,
+      orchestratorDraft: {
+        ...draftAfterRemove0, // 4 executors while stale bp5 has 5
+      },
+    });
+    const staleBarHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: staleBarStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, { children: createElement(OrchestratorBar) }),
+      }),
+    );
+    assert.doesNotMatch(staleBarHtml, /STALE-OLD-TOPOLOGY/, "OrchestratorBar must never show stale blueprint topologyName when draft diverges");
+    assert.match(staleBarHtml, /Compiling topology…/, "OrchestratorBar shows compiling state while stale blueprint is updating");
+
+    //    (b) When draft.executors[i].executionMode is unset (null/auto) and stale blueprint was compiled on General (read-only),
+    //        switching to a Project workspace (hasWorkspace=true) MUST immediately resolve to model default (workspace-write)!
+    const generalCompiledBp: OrchestratorTeamBlueprint = {
+      ...bp5,
+      executors: bp5.executors.map((ex) => ({
+        ...ex,
+        executionMode: ex.profile.supportsTools && ex.profile.tier !== "visual" ? ("read-only" as const) : ex.executionMode,
+      })),
+    };
+    const autoModeDraft = {
+      orchestrator: config.orchestrator,
+      executors: bp5.executors.map((ex) => ({
+        agentKey: ex.agentKey,
+        providerId: ex.providerId,
+        accountId: ex.accountId,
+        modelId: ex.modelId,
+        executionMode: null,
+      })),
+      strategy: "adaptive" as const,
+      verificationPolicy: "auto" as const,
+      workspaceAccess: "workspace-write" as const,
+      maxWaves: 4,
+      maxParallel: 4,
+    };
+    const resolvedBackInProject = resolveOrchestratorEnsemble({
+      draft: autoModeDraft,
+      blueprint: generalCompiledBp, // STALE blueprint from Home/General has read-only!
+      catalog,
+      hasWorkspace: true,
+    });
+    assert.equal(
+      resolvedBackInProject.executors[3]?.executionMode,
+      "workspace-write",
+      "switching from General to Project with auto executionMode must immediately restore workspace-write instead of sticking to stale read-only blueprint",
+    );
+    assert.equal(resolvedBackInProject.executors[0]?.executionMode, "pure-inference");
+    assert.equal(resolvedBackInProject.executors[1]?.executionMode, "read-only");
+    assert.equal(resolvedBackInProject.executors[2]?.executionMode, "visual");
+
+    // 5. Empty-dispatch waves in OrchestratorLiveFlow:
+    //    (a) Wave 1 with 0 dispatches must stay armed (all 5 blueprint nodes rendered, 5/5 armed, never 0/5 active!)
+    const emptyWave1Run: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-5-empty-w1",
+      waves: [{ ...liveRun5.waves[0]!, dispatches: [] }],
+    };
+    const emptyW1Html = renderRun(emptyWave1Run);
+    assert.match(emptyW1Html, /5\/5 armed/, "empty Wave 1 must show 5/5 armed instead of 0/5 active");
+    assert.doesNotMatch(emptyW1Html, /0\/5 active/, "empty Wave 1 must never display 0/5 active");
+    for (const cs of ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"]) {
+      assert.ok(emptyW1Html.includes(`data-flow-callsign="${cs}"`), `empty Wave 1 lost selected agent ${cs}`);
+    }
+
+    //    (b) Wave 2 with 0 dispatches after Wave 1 (5 completed) must NOT sever Wave 1 -> Synthesis conduits
+    const emptyWave2Run: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-5-empty-w2",
+      wave: 2,
+      phase: "synthesizing",
+      waves: [
+        { ...liveRun5.waves[0]!, dispatches: [0, 1, 2, 3, 4].map((i) => mkDispatch(i, "completed", `A${i + 1}`)) },
+        { ...liveRun5.waves[0]!, wave: 2, kind: "dispatch", goal: "Final synthesis handoff", dispatches: [] },
+      ],
+    };
+    const emptyW2Html = renderRun(emptyWave2Run);
+    assert.match(emptyW2Html, /5\/5 agents/);
+    assert.doesNotMatch(emptyW2Html, /WAVE 2 ·/, "empty trailing wave must not render a disconnected blank column");
+    assert.match(emptyW2Html, /data-edge-state="live"/, "Wave 1 must remain wired live into Synthesis when Wave 2 has 0 dispatches");
+
+    // 6. Hidden prior-wave participants strip: when Wave 1 (5 agents) scrolls off the 3-wave canvas behind Waves 2..4
+    //    (which only ran GPT-SOL, MEDGEMMA, SONNET), MEDGEMMA-2 & ASTRA must appear in data-prior-wave-roster (NOT standby!)
+    assert.match(hiddenW1Html, /data-prior-wave-roster="true"/, "4-wave run with hidden Wave 1 participants must show earlier-wave roster strip");
+    assert.match(hiddenW1Html, /data-prior-wave-callsign="MEDGEMMA-2"/);
+    assert.match(hiddenW1Html, /data-prior-wave-callsign="ASTRA"/);
+
+    // 7. Run Monitor (CrewPanel + KpiStrip) shows ALL selected ensemble agents in exact blueprint order
+    //    across Planning (0 waves), Partial Wave 1 (3/5 active · 2 standby), and Completed Partial runs!
+    const renderMonitor = (run: OrchestratorRunView) => {
+      const mStore = new Store<AppState>({
+        ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+        connection: "open",
+        sessions: { s1: sess },
+        threads: {
+          s1: {
+            load: "ready",
+            error: null,
+            readOnly: false,
+            readOnlyReason: null,
+            truncated: false,
+            fold: emptyFold(),
+            attachments: [],
+            shellRuns: [],
+            researchRuns: [],
+            orchestratorRuns: [run],
+            stalled: false,
+          },
+        },
+      });
+      return renderToStaticMarkup(
+        createElement(ControllerProvider, {
+          controller: { store: mStore } as unknown as AncillaController,
+          children: createElement(TooltipProvider, {
+            children: createElement(CrewPanel, { sessionId: "s1" }),
+          }),
+        }),
+      );
+    };
+
+    const planMonitorHtml = renderMonitor({ ...liveRun5, runId: "run-5-plan-mon", phase: "planning", wave: 0, waves: [] });
+    assert.match(planMonitorHtml, /data-monitor-ensemble="true"/);
+    assert.match(planMonitorHtml, /5\/5 armed/);
+    assert.match(planMonitorHtml, /\+5 team/);
+    let prevMonPos = -1;
+    for (const cs of ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"]) {
+      const pos = planMonitorHtml.indexOf(`data-monitor-callsign="${cs}"`);
+      assert.ok(pos !== -1, `Planning Run Monitor missing selected agent ${cs}`);
+      assert.ok(pos > prevMonPos, `Planning Run Monitor must preserve roster order for ${cs}`);
+      prevMonPos = pos;
+    }
+
+    const partialMonitorHtml = renderMonitor(partialRun5);
+    assert.match(partialMonitorHtml, /3\/5 active · 2 standby/);
+    assert.match(partialMonitorHtml, /of 5 team/);
+    assert.match(partialMonitorHtml, /data-monitor-callsign="SONNET"[^>]*data-monitor-agent-state="standby"/);
+    assert.match(partialMonitorHtml, /data-monitor-callsign="ASTRA"[^>]*data-monitor-agent-state="standby"/);
+
+    const completedPartialMonitorHtml = renderMonitor({
+      ...partialRun5,
+      status: "completed",
+      phase: "done",
+      synthesis: "Done",
+      endedAt: "2026-12-12T20:03:00.000Z",
+    });
+    assert.match(completedPartialMonitorHtml, /2 unscheduled/);
+    assert.match(completedPartialMonitorHtml, /of 5 team/);
   });
 });

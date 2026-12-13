@@ -838,7 +838,9 @@ export function resolveOrchestratorEnsemble(params: {
     const isVisual = profile ? profile.tier === "visual" : ex.executionMode === "visual";
     const hasVisualCapabilities = profile ? profile.visualCapabilities.length > 0 : isVisual;
     const defaultMode = profile?.defaultExecutionMode ?? compiled?.executionMode ?? "read-only";
-    const requestedMode = ex.executionMode ?? (blueprintMatchesDraft ? compiled?.executionMode : undefined);
+    // Never inherit a previously workspace-clamped compiled.executionMode when the draft leaves
+    // executionMode unset (auto); always resolve from draft.executionMode ?? model's intrinsic defaultMode.
+    const requestedMode = ex.executionMode ?? undefined;
     const executionMode = clampClientExecutorMode(requestedMode, {
       supportsTools,
       isVisual,
@@ -985,6 +987,7 @@ export function orderDispatchesByBlueprint(
 
 export interface RunParticipationSummary {
   readonly totalSelected: number;
+  readonly hasDispatches: boolean;
   readonly participatedKeys: ReadonlySet<string>;
   readonly participatedCount: number;
   readonly standbyExecutors: readonly OrchestratorCompiledExecutorView[];
@@ -999,8 +1002,10 @@ export function summarizeRunParticipation(
 ): RunParticipationSummary {
   const seenAgentKeys = new Set<string>();
   const seenCallsigns = new Set<string>();
+  let hasDispatches = false;
   for (const wave of run.waves) {
     for (const d of wave.dispatches) {
+      hasDispatches = true;
       if (d.agentKey) seenAgentKeys.add(d.agentKey);
       if (d.callsign) seenCallsigns.add(d.callsign);
     }
@@ -1016,8 +1021,20 @@ export function summarizeRunParticipation(
   }
   return {
     totalSelected: run.blueprint.executors.length,
+    hasDispatches,
     participatedKeys,
     participatedCount: participatedKeys.size,
     standbyExecutors,
   };
+}
+
+/**
+ * Canonical participation badge copy shared across OrchestratorLiveFlow, Desktop Run Monitor,
+ * and mirrored on Android Companion Run Monitor.
+ */
+export function orchestratorParticipationBadgeText(summary: RunParticipationSummary): string {
+  if (summary.totalSelected === 0) return "0 agents";
+  if (!summary.hasDispatches) return `${summary.totalSelected}/${summary.totalSelected} armed`;
+  if (summary.standbyExecutors.length === 0) return `${summary.participatedCount}/${summary.totalSelected} agents`;
+  return `${summary.participatedCount}/${summary.totalSelected} active · ${summary.standbyExecutors.length} standby`;
 }

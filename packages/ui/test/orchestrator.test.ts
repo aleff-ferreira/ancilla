@@ -1721,5 +1721,40 @@ describe("orchestrator React component rendering (SSR)", () => {
     routeCtrl.navigate({ kind: "home" });
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(compileCalls, [true, false], "navigating back to Home must recompile blueprint with hasWorkspace=false");
+
+    // Failed blueprint compilation must clear stale orchestratorBlueprint so old agents never linger
+    const failClient = new Proxy(
+      {
+        subscribe: () => () => {},
+        async compileOrchestratorBlueprint() {
+          throw new Error("503 unavailable");
+        },
+      },
+      {
+        get(target, prop, recv) {
+          if (prop in target) return Reflect.get(target, prop, recv);
+          return async () => ({});
+        },
+      },
+    ) as unknown as AncillaClient;
+    const failCtrl = new AncillaController(failClient, platform);
+    failCtrl.store.set((s) => ({
+      ...s,
+      orchestratorMode: true,
+      orchestratorCatalog: catalog,
+      orchestratorBlueprint: bp,
+      orchestratorDraft: {
+        orchestrator: cfg.orchestrator,
+        executors: cfg.executors,
+        strategy: cfg.strategy,
+        verificationPolicy: cfg.verificationPolicy,
+        workspaceAccess: cfg.workspaceAccess,
+        maxWaves: cfg.maxWaves,
+        maxParallel: cfg.maxParallel,
+      },
+    }));
+    await failCtrl.refreshOrchestratorBlueprint();
+    assert.equal(failCtrl.store.get().orchestratorBlueprint, null, "failed compile must clear stale orchestratorBlueprint");
+    assert.equal(failCtrl.store.get().orchestratorBlueprintLoading, false);
   });
 });

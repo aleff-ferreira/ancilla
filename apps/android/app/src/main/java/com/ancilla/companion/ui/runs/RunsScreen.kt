@@ -443,6 +443,7 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
     }
 
     val visibleExecutors = run.executors
+    val hasDispatches = remember(run.waves) { run.waves.any { it.dispatches.isNotEmpty() } }
     val latestDispatchByCallsign = remember(run.waves) {
         val map = LinkedHashMap<String, OrchestratorDispatchSummary>()
         for (w in run.waves) {
@@ -562,14 +563,16 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     val modeColor = executionModeColor(exec.mode)
                     val dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)]
                     val isDispatchRunning = dispatch?.status.equals("running", ignoreCase = true) ||
-                        (run.isLive && dispatch == null && run.waves.isEmpty())
+                        (run.isLive && !hasDispatches)
                     val isDispatchCompleted = dispatch?.status.equals("completed", ignoreCase = true)
                     val isDispatchFailed = dispatch?.status.equals("failed", ignoreCase = true) ||
                         dispatch?.status.equals("timed_out", ignoreCase = true)
+                    val isStandby = hasDispatches && dispatch == null
                     val traceColor = when {
                         isDispatchFailed -> AncillaPalette.CoralRed
                         isDispatchCompleted -> AncillaPalette.BioEmerald
                         isDispatchRunning -> AncillaPalette.LuminousCyan
+                        isStandby -> AncillaPalette.InkMuted
                         else -> modeColor
                     }
 
@@ -583,7 +586,14 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
 
                     drawPath(
                         path = tracePath,
-                        color = traceColor.copy(alpha = if (isDispatchRunning) 0.78f else if (isDispatchCompleted) 0.56f else 0.34f),
+                        color = traceColor.copy(
+                            alpha = when {
+                                isDispatchRunning -> 0.78f
+                                isDispatchCompleted -> 0.56f
+                                isStandby -> 0.22f
+                                else -> 0.38f
+                            },
+                        ),
                         style = Stroke(
                             width = if (isDispatchRunning) 2.dp.toPx() else 1.25.dp.toPx(),
                             cap = StrokeCap.Round,
@@ -597,11 +607,24 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     convPath.moveTo(targetPt.x, targetPt.y)
                     convPath.cubicTo(s1.x, s1.y, s2.x, s2.y, synthPt.x, synthPt.y)
 
-                    val convLive = synthActive || (isDispatchCompleted && run.isLive)
-                    val convColor = if (synthDone && isDispatchCompleted) AncillaPalette.BioEmerald else if (convLive) AncillaPalette.LuminousCyan else traceColor
+                    // Only completed specialists converge into Synthesis; failed or undispatched standby peers must never fire convergence pulses.
+                    val convLive = isDispatchCompleted && (synthActive || run.isLive)
+                    val convColor = when {
+                        isDispatchFailed -> AncillaPalette.CoralRed
+                        synthDone && isDispatchCompleted -> AncillaPalette.BioEmerald
+                        convLive -> AncillaPalette.LuminousCyan
+                        else -> traceColor
+                    }
                     drawPath(
                         path = convPath,
-                        color = convColor.copy(alpha = if (convLive) 0.72f else if (synthDone) 0.52f else 0.24f),
+                        color = convColor.copy(
+                            alpha = when {
+                                convLive -> 0.72f
+                                synthDone && isDispatchCompleted -> 0.52f
+                                isStandby || isDispatchFailed -> 0.16f
+                                else -> 0.24f
+                            },
+                        ),
                         style = Stroke(
                             width = if (convLive) 1.8.dp.toPx() else 1.1.dp.toPx(),
                             cap = StrokeCap.Round,
@@ -711,7 +734,7 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                 )
             }
 
-            // ALL Selected Executor chips (1..8, zero omission) with callsign, display label, mode & locality
+            // ALL Selected Executor chips (1..8, zero omission) with callsign, display label, mode, status & locality
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -720,6 +743,8 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     ExecutorChip(
                         executor = exec,
                         dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)],
+                        hasDispatches = hasDispatches,
+                        isRunLive = run.isLive,
                     )
                 }
             }
@@ -731,8 +756,19 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
 private fun ExecutorChip(
     executor: OrchestratorExecutorSummary,
     dispatch: OrchestratorDispatchSummary?,
+    hasDispatches: Boolean,
+    isRunLive: Boolean,
 ) {
     val modeColor = executionModeColor(executor.mode)
+    val stateLabel = RunMonitorFormatters.executorStateLabel(dispatch, hasDispatches, isRunLive)
+    val isStandby = hasDispatches && dispatch == null
+    val statusDotColor = when (dispatch?.status?.lowercase(Locale.US)) {
+        "running" -> AncillaPalette.LuminousCyan
+        "completed" -> AncillaPalette.BioEmerald
+        "failed", "timed_out" -> AncillaPalette.CoralRed
+        "cancelled" -> AncillaPalette.InkMuted
+        else -> if (isStandby) AncillaPalette.InkMuted else modeColor
+    }
     val callsign = executor.callsign.trim()
     val displayName = executor.displayLabel.trim()
     val primaryLabel = when {
@@ -743,9 +779,9 @@ private fun ExecutorChip(
         else -> executor.agentKey.take(24)
     }
     Surface(
-        color = modeColor.copy(alpha = 0.12f),
+        color = if (isStandby) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f) else statusDotColor.copy(alpha = 0.12f),
         shape = MaterialTheme.shapes.extraSmall,
-        border = BorderStroke(1.dp, modeColor.copy(alpha = 0.35f)),
+        border = BorderStroke(1.dp, if (isStandby) MaterialTheme.colorScheme.outlineVariant else statusDotColor.copy(alpha = 0.38f)),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
@@ -756,13 +792,17 @@ private fun ExecutorChip(
                 modifier = Modifier
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(modeColor),
+                    .background(statusDotColor),
             )
             Text(
                 text = buildString {
                     append(primaryLabel)
                     append(" · ")
                     append(shortMode(executor.mode))
+                    if (stateLabel.isNotEmpty()) {
+                        append(" · ")
+                        append(stateLabel)
+                    }
                     if (RunMonitorFormatters.isNonCloudLocality(executor.locality)) {
                         append(" · ")
                         append(executor.locality)
@@ -773,7 +813,7 @@ private fun ExecutorChip(
                     }
                 },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (isStandby) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1322,10 +1362,29 @@ internal object RunMonitorFormatters {
         }
     }
 
+    fun executorStateLabel(
+        dispatch: OrchestratorDispatchSummary?,
+        hasDispatches: Boolean,
+        isRunLive: Boolean,
+    ): String {
+        if (!hasDispatches) return "armed"
+        if (dispatch == null) return if (isRunLive) "standby" else "unscheduled"
+        return when (dispatch.status.trim().lowercase(Locale.US)) {
+            "running" -> "firing"
+            "queued" -> "queued"
+            "completed" -> "done"
+            "failed" -> "failed"
+            "timed_out" -> "timed out"
+            "cancelled" -> "stopped"
+            else -> dispatch.status.trim().lowercase(Locale.US)
+        }
+    }
+
     fun participationBadgeText(run: OrchestratorRunSummary): String {
         val total = run.executors.size
         if (total == 0) return "0 agents"
-        if (run.waves.isEmpty()) return "$total/$total armed"
+        val hasDispatches = run.waves.any { it.dispatches.isNotEmpty() }
+        if (!hasDispatches) return "$total/$total armed"
         val dispatched = HashSet<String>()
         for (w in run.waves) {
             for (d in w.dispatches) {

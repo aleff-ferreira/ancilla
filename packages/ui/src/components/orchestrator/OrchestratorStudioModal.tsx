@@ -874,6 +874,17 @@ export function OrchestratorStudioModal() {
     [draft, blueprint, catalog, hasWorkspace],
   );
   const syncedBlueprint = ensemble.blueprintMatchesDraft ? blueprint : null;
+  const briefingSyncedBlueprint =
+    syncedBlueprint &&
+    ensemble.executors.every((ex, idx) => {
+      const compiledEx = syncedBlueprint.executors[idx];
+      if (!compiledEx || compiledEx.executionMode !== ex.executionMode) return false;
+      const explicitRole = draft.executors[idx]?.role?.trim();
+      if (explicitRole && compiledEx.role.trim() !== explicitRole) return false;
+      return true;
+    })
+      ? syncedBlueprint
+      : null;
   const atMaxExecutors = draft.executors.length >= ORCHESTRATOR_MAX_EXECUTORS;
 
   const cycleExecutorMode = (index: number, currentMode: OrchestratorExecutorMode, supportsTools: boolean, isVisual: boolean) => {
@@ -1200,10 +1211,20 @@ export function OrchestratorStudioModal() {
                     Compiled Synergy Topology
                   </span>
                   <h3 className="mt-0.5 text-base font-semibold tracking-[-0.015em] text-fg">
-                    {blueprint?.topologyName ?? "Choose Lead & Executors"}
+                    {syncedBlueprint?.topologyName ??
+                      (blueprintLoading && draft.orchestrator
+                        ? "Compiling Synergy Topology…"
+                        : draft.orchestrator && ensemble.executors.length > 0
+                          ? `${ensemble.executors.length}-Agent Ensemble`
+                          : "Choose Lead & Executors")}
                   </h3>
-                  {blueprint ? (
-                    <p className="mt-1 text-xs leading-relaxed text-muted">{blueprint.topologySummary}</p>
+                  {syncedBlueprint ? (
+                    <p className="mt-1 text-xs leading-relaxed text-muted">{syncedBlueprint.topologySummary}</p>
+                  ) : blueprintLoading && draft.orchestrator ? (
+                    <p className="mt-1 text-xs leading-relaxed text-subtle">
+                      Recompiling synergy topology &amp; command briefing for your {ensemble.executors.length} selected executor
+                      {ensemble.executors.length === 1 ? "" : "s"}…
+                    </p>
                   ) : null}
                 </div>
                 {blueprintLoading ? <Spinner size={14} className="mt-1 shrink-0 text-brand-text" /> : null}
@@ -1369,7 +1390,7 @@ export function OrchestratorStudioModal() {
             />
 
             {/* Collapsible Compiled Briefing Inspector */}
-            {blueprint ? (
+            {briefingSyncedBlueprint ? (
               <div className="rounded-xl border border-line/70 bg-raised/50">
                 <button
                   type="button"
@@ -1384,9 +1405,14 @@ export function OrchestratorStudioModal() {
                 </button>
                 {showBriefing ? (
                   <pre className="max-h-[260px] overflow-auto border-t border-line/60 bg-sunken/80 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
-                    {blueprint.compiledSystemBriefing}
+                    {briefingSyncedBlueprint.compiledSystemBriefing}
                   </pre>
                 ) : null}
+              </div>
+            ) : blueprintLoading && draft.orchestrator ? (
+              <div className="flex items-center gap-2 rounded-xl border border-line/60 bg-raised/40 px-3.5 py-2.5 text-xs text-subtle">
+                <Spinner size={12} className="shrink-0 text-brand-text" />
+                <span>Updating compiled orchestrator briefing for current setup…</span>
               </div>
             ) : null}
           </div>
@@ -1402,7 +1428,7 @@ export function OrchestratorStudioModal() {
               <span>
                 <strong>{ensemble.lead.displayLabel}</strong> leading{" "}
                 <strong>{ensemble.executors.length}</strong> executor{ensemble.executors.length === 1 ? "" : "s"}
-                {blueprint ? ` · ${blueprint.topologyName}` : ""}
+                {syncedBlueprint ? ` · ${syncedBlueprint.topologyName}` : blueprintLoading ? " · Compiling…" : ""}
               </span>
             </>
           ) : (

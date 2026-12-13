@@ -36,9 +36,11 @@ import {
   runCounts,
   runLive,
   type AgentVM,
+  type OrchestratorRunInfo,
   type RunNeedVM,
   type RunVM,
 } from "../../model/crew.js";
+import { orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
 import { isTyping } from "../requests/Requests.js";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Modal, Tip } from "../ui/overlays.js";
 import { Button, IconButton, Kbd, Spinner, cn } from "../ui/primitives.js";
@@ -547,6 +549,97 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
   );
 }
 
+function OrchestratorEnsembleStrip({
+  meta,
+  isLiveRun,
+}: {
+  readonly meta: OrchestratorRunInfo;
+  readonly isLiveRun: boolean;
+}): ReactElement | null {
+  if (meta.roster.length === 0) {
+    return null;
+  }
+  const badgeText = orchestratorParticipationBadgeText({
+    totalSelected: meta.executorCount,
+    hasDispatches: meta.hasDispatches,
+    participatedKeys: new Set(),
+    participatedCount: meta.participatedCount,
+    standbyExecutors: Array.from({ length: meta.standbyCount }),
+  } as Parameters<typeof orchestratorParticipationBadgeText>[0]);
+
+  return (
+    <div
+      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2"
+      data-monitor-ensemble="true"
+      data-monitor-executor-total={meta.executorCount}
+    >
+      <div className="flex min-w-0 items-center justify-between gap-2 font-mono text-[10px]">
+        <span className="min-w-0 truncate text-muted" title={`Orchestrator Lead: ${meta.leadLabel}`}>
+          Lead: <strong className="font-semibold text-fg">{meta.leadLabel}</strong>
+        </span>
+        <span
+          data-monitor-participation="true"
+          className={cn(
+            "shrink-0 rounded-full px-1.5 py-px text-[9.5px] font-medium tabular-nums",
+            !meta.hasDispatches
+              ? "bg-brand-soft/60 text-brand-text"
+              : meta.standbyCount === 0
+                ? "bg-ok-soft/65 text-ok-text"
+                : "bg-cyber-soft/70 text-cyber-text",
+          )}
+        >
+          {badgeText}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        {meta.roster.map((member) => {
+          const isStandby = member.state === "standby";
+          const stateLabel =
+            member.state === "running"
+              ? "firing"
+              : member.state === "standby"
+                ? isLiveRun
+                  ? "standby"
+                  : "unscheduled"
+                : member.state;
+          const dotClass =
+            member.state === "running"
+              ? "bg-cyber"
+              : member.state === "done"
+                ? "bg-ok"
+                : member.state === "failed"
+                  ? "bg-danger"
+                  : member.state === "armed"
+                    ? "bg-brand"
+                    : "bg-subtle/60";
+          return (
+            <span
+              key={member.agentKey}
+              data-monitor-callsign={member.callsign}
+              data-monitor-agent-state={member.state}
+              title={`${member.callsign} · ${member.displayLabel} (${shortExecutionModeLabel(member.mode)} · ${stateLabel})`}
+              className={cn(
+                "inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] leading-tight",
+                isStandby
+                  ? "border-dashed border-line-strong/75 bg-raised/55 text-muted"
+                  : member.state === "failed"
+                    ? "border-danger/45 bg-danger-soft/45 text-danger-text"
+                    : member.state === "running"
+                      ? "border-cyber/55 bg-cyber-soft/45 text-fg"
+                      : "border-line/70 bg-raised/85 text-fg/90",
+              )}
+            >
+              <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden="true" />
+              <span className="shrink-0 font-semibold">{member.callsign}</span>
+              <span className="truncate text-[8.5px] text-subtle">{stateLabel}</span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement {
   const partsList = summaryParts(runViewModel);
 
@@ -565,6 +658,9 @@ function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement
         ))}
       </p>
       <RunProgressConduit runViewModel={runViewModel} />
+      {runViewModel.orchestrator ? (
+        <OrchestratorEnsembleStrip meta={runViewModel.orchestrator} isLiveRun={runLive(runViewModel)} />
+      ) : null}
       <KpiStrip run={runViewModel} />
     </div>
   );

@@ -862,6 +862,8 @@ if (this.disposed || currentRev !== this.bootRev) return;
       sessionDictionary[item.sessionId] = item;
     }
 
+    const prevHasWorkspace = this.currentHasWorkspace();
+
     this.update((st) => {
       for (const [sid, summary] of Object.entries(sessionDictionary)) {
         const priorCount = askedStatusCounts.get(sid) ?? 0;
@@ -875,6 +877,14 @@ if (this.disposed || currentRev !== this.bootRev) return;
         sessionsLoaded: true,
       };
     });
+
+    if (
+      this.currentHasWorkspace() !== prevHasWorkspace &&
+      (this.state.orchestratorMode || this.state.orchestratorStudioOpen || this.state.orchestratorBlueprint !== null) &&
+      this.state.orchestratorDraft.orchestrator
+    ) {
+      void this.refreshOrchestratorBlueprint();
+    }
 
     for (const recordedId of Array.from(this.statusHeard.keys())) {
       if (!sessionDictionary[recordedId]) {
@@ -6182,7 +6192,7 @@ this.addShellRun(sessionId, shellResult);
       }
     } catch {
       if (seq === this.orchestratorBlueprintSeq) {
-        this.update((s) => ({ ...s, orchestratorBlueprintLoading: false }));
+        this.update((s) => ({ ...s, orchestratorBlueprint: null, orchestratorBlueprintLoading: false }));
       }
     }
   }
