@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.48.3
+
+### Changed
+
+- **Seam-free Synaptic Silicon Neural Orb (`packages/ui/src/components/ui/sourced.tsx`, `apps/web/src/theme.css`).** Rebuilt `PixelLoader` perimeter buses and six dendritic axonal discharge traces with exact `pathLength="100"` geometry so current loops wrap seamlessly without dash-offset jumps, added secondary dendritic silicon micro-branches, midpoint micro-transistor gate diamonds along each arm, centered radial soma-to-synapse gradients (`gradientUnits="userSpaceOnUse"`), and arrival-synchronized synaptic bouton `<animate attributeName="r">` flashes.
+- **Planar 2-tier Orchestrator Studio routing & de-crowded live flow (`packages/ui/src/components/orchestrator/OrchestratorStudioModal.tsx`, `OrchestratorRunRow.tsx`, `OrchestratorBar.tsx`).** Replaced colliding Tier-2 diagonal edges in `NeuralTopologyGraph` (`5–8+` executors) with planar non-crossing outer silicon bus corridors around Tier 1 into an unobstructed inter-tier channel with vertical entry transistor vias and adaptive card sizing; deduplicated overlapping midpoint transistor vias along crossing wave-to-wave Bezier conduits in `OrchestratorLiveFlow`, added top/bottom IC micro-pins to Lead & Synthesis cores and `+N more` overflow captions, defaulted earlier completed waves in multi-wave Execution DAGs to compact single-line summaries while auto-expanding the DAG when clicking any graph node, matched `OrchestratorBar`'s narrow `<620px` vertical synaptic bus to 1-column (`<420px`) vs 2-column (`420–619px`) grid geometry, restored 50/50 bilateral desktop symmetry at `2` executors, and prevented header pill crushes below `440px`.
+
+### Fixed
+
+- **Run Monitor optical palette harmony, truthful live sweeps & narrow-panel layout precision (`packages/ui/src/components/crew/CrewPanel.tsx`, `KpiStrip.tsx`, `Roster.tsx`, `Timeline.tsx`, `packages/ui/src/components/ui/StatusGlyph.tsx`, `apps/web/src/theme.css`).** Harmonized `--hatch`, `StatusGlyph` (`running` / `unread`), and Orchestrator Studio's `pure-inference` pill from legacy blue (`--accent`) to Ancilla's emerald-cyan optical tokens; upgraded `RunProgressConduit` with a translucent diagonal live frontier wave and luminous frontier spark pin plus `.monitor-share-sweep` gliding activity bars on live `0%`-done phases (such as Synthesis) with full `forced-colors` and `prefers-reduced-motion` fidelity; balanced 5-cell `KpiStrip` grids (`slots === null`) into symmetrical `3+2` / `5×1` tracks with zero bottom-right void; compacted 2-digit wave labels in `Timeline` (`W10 Disp`, `W10 Exec`) without ellipsis while preserving `gutter = 74`; removed a Tailwind display-class collision in `ShortcutKeyHint` so `[esc] close` stays unclipped on `420px` overlays; and tightened compact `PhaseDoneBadge` sizing so `Wave 1 · Dispatch` fits cleanly without truncation at `420px`.
+
 ## 0.48.2
 
 ### Fixed

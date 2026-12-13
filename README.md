@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.48.2:** Eliminates manual CLI installation prerequisites across all official subscription providers (`Gemini CLI` for Google AI Pro/AI Ultra, Codex, Claude Code, Copilot, Kimi, Qwen, and OpenCode) with automatic SHA-512 verified pure-Node provisioning, native in-app Google OAuth sign-in, direct native-binary execution without shell wrappers, remote Tailscale/proxy code-flow detection, active Google email/logout display, and CI/headless browser test isolation. [Release notes](docs/CHANGELOG.md#0482).
+> **New in 0.48.3:** Elevates Ancilla's synaptic-silicon UI with seam-free `pathLength=100` axonal currents and synchronized bouton flashes in `PixelLoader`, planar non-crossing 2-tier silicon bus routing in Orchestrator Studio, non-overlapping transistor vias and collapsible wave history in `OrchestratorLiveFlow`, symmetric `OrchestratorBar` topologies across narrow and desktop viewports, and harmonized emerald-cyan Run Monitor progress frontiers, balanced 5-cell KPI grids, and unclipped narrow-panel layouts. [Release notes](docs/CHANGELOG.md#0483).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
