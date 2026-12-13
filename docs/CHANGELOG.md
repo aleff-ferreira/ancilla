@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.4
+
+### Fixed
+
+- **Unified cross-panel Orchestrator flow & zero-omission selected-agent consistency (`packages/ui/src/model/orchestrator.ts`, `controller.ts`, `crew.ts`, `packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `OrchestratorStudioModal.tsx`, `OrchestratorRunRow.tsx`, `apps/web/src/theme.css`).** Introduced `resolveOrchestratorEnsemble()` as the single authoritative client model so the Composer `OrchestratorBar`, `OrchestratorStudioModal` (`NeuralTopologyGraph`), `OrchestratorRunRow` (`OrchestratorLiveFlow` and `WaveSection` Execution DAG), and **Run Monitor** all display the user's exact selected Lead, all `1–8` specialists in configured roster order, slot-matched callsigns, roles, and execution modes without stale-blueprint index bleed; automatically recompiled blueprints in `AncillaController` when navigating between General/Home (`hasWorkspace=false`) and Project workspace routes (`hasWorkspace=true`) while immediately clamping `workspace-write` to `read-only` when workspace writes are disallowed; unified all panels onto a left-to-right `Lead -> Specialists -> Synthesis` synaptic flow with visible queued conduits, explicit active/armed/standby participation badges and standby roster strips (accounting for hidden prior waves), non-colliding switching vias across dense `8x3` runs, `shrink-0` callsigns, and truthful `0..100` convergence percentages in Run Monitor summaries.
+- **Android Companion Run Monitor flow & roster parity (`apps/android/app/src/main/java/com/ancilla/companion/ui/runs/RunsScreen.kt`, `apps/android/app/src/test/java/com/ancilla/companion/OrchestratorAndFleetParityTest.kt`).** Upgraded the Android Run Monitor topology canvas to the unified left-to-right `Lead -> Specialists -> Synthesis` layout showing all selected specialists (`1–8`, removing the 5-agent truncation cap), added live armed/active/standby participation badges (`RunMonitorFormatters.participationBadgeText`), ordered wave dispatch rows to match the configured executor roster (`orderDispatchesByRoster`), and aligned dispatch titles (`CALLSIGN · Display Label`) with Desktop.
+
 ## 0.48.3
 
 ### Changed

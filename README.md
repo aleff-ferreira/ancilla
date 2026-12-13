@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.48.3:** Elevates Ancilla's synaptic-silicon UI with seam-free `pathLength=100` axonal currents and synchronized bouton flashes in `PixelLoader`, planar non-crossing 2-tier silicon bus routing in Orchestrator Studio, non-overlapping transistor vias and collapsible wave history in `OrchestratorLiveFlow`, symmetric `OrchestratorBar` topologies across narrow and desktop viewports, and harmonized emerald-cyan Run Monitor progress frontiers, balanced 5-cell KPI grids, and unclipped narrow-panel layouts. [Release notes](docs/CHANGELOG.md#0483).
+> **New in 0.48.4:** Unifies Orchestrator topology, agent visibility, and roster ordering across the Composer Bar, Ensemble Studio, Live Flow, Execution DAG, Run Monitor, and Android Companion behind a single authoritative ensemble model (`Lead → Specialists → Synthesis`) showing all `1–8` selected agents with zero omission, explicit active/standby participation truth, visible queued conduits, automatic workspace-route blueprint recompilation, and accurate convergence percentages. [Release notes](docs/CHANGELOG.md#0484).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
