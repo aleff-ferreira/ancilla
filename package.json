@@ -2,7 +2,7 @@
   "name": "ancilla",
   "private": true,
   "license": "AGPL-3.0-only",
-  "version": "0.48.4",
+  "version": "0.48.5",
   "description": "Ancilla - open-source provider-agnostic desktop and web AI companion",
   "workspaces": [
     "packages/*",

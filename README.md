@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.48.4:** Unifies Orchestrator topology, agent visibility, and roster ordering across the Composer Bar, Ensemble Studio, Live Flow, Execution DAG, Run Monitor, and Android Companion behind a single authoritative ensemble model (`Lead → Specialists → Synthesis`) showing all `1–8` selected agents with zero omission, explicit active/standby participation truth, visible queued conduits, automatic workspace-route blueprint recompilation, and accurate convergence percentages. [Release notes](docs/CHANGELOG.md#0484).
+> **New in 0.48.5:** Completes cross-panel Orchestrator consistency by surfacing the full blueprint-ordered `1–8` specialist roster and armed/active/standby status inside Desktop Run Monitor (`CrewPanel` + `KpiStrip`), eliminating stale topology/briefing leakage and General→Project auto-mode stickiness in `OrchestratorBar` and `OrchestratorStudioModal`, preserving armed agents and conduits across empty-dispatch waves and `>3`-wave runs, and making Android Companion convergence pulses and specialist chip states 100% truthful. [Release notes](docs/CHANGELOG.md#0485).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

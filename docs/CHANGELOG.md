@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.5
+
+### Fixed
+
+- **Zero stale-blueprint leakage, Run Monitor ensemble parity & empty-wave resilience (`packages/ui/src/model/orchestrator.ts`, `controller.ts`, `crew.ts`, `packages/ui/src/components/orchestrator/OrchestratorBar.tsx`, `OrchestratorStudioModal.tsx`, `OrchestratorRunRow.tsx`, `packages/ui/src/components/crew/CrewPanel.tsx`, `KpiStrip.tsx`).** Gated `OrchestratorBar` and `OrchestratorStudioModal` topology headings, summaries, footers, and compiled command briefings strictly behind synced draft state (clearing stale blueprints on compile failure and stopping unset auto-mode executors from sticking on stale General `read-only` modes when switching or deep-linking into Project workspaces via `loadSessions`); filtered empty-dispatch planning/synthesis waves out of `OrchestratorLiveFlow` columns so all selected agents remain armed (`N/N armed`) and Wave-to-Synthesis conduits never sever; added an explicit earlier-wave participants strip when `>3` waves scroll prior specialists off the canvas; and surfaced the full blueprint-ordered Orchestrator ensemble roster, Lead, and armed/active/standby participation status inside Desktop **Run Monitor** (`CrewPanel` + `KpiStrip`).
+- **Android Companion Run Monitor convergence & chip state accuracy (`apps/android/app/src/main/java/com/ancilla/companion/ui/runs/RunsScreen.kt`, `apps/android/app/src/test/java/com/ancilla/companion/OrchestratorAndFleetParityTest.kt`).** Handled empty-dispatch waves truthfully as `N/N armed`, suppressed false synthesis convergence pulses from failed or undispatched standby specialists, dimmed standby conduits cleanly, and surfaced live participation states (`armed`, `firing`, `queued`, `done`, `failed`, `standby`, `unscheduled`) on every specialist chip.
+
 ## 0.48.4
 
 ### Fixed
