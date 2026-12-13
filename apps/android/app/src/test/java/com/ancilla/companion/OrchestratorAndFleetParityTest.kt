@@ -8,6 +8,7 @@ import com.ancilla.companion.core.model.CompanionProviderSummary
 import com.ancilla.companion.core.model.CompanionSseReducer
 import com.ancilla.companion.core.model.OrchestratorBudgetSummary
 import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
+import com.ancilla.companion.core.model.OrchestratorDispatchSummary
 import com.ancilla.companion.core.model.OrchestratorExecutorSummary
 import com.ancilla.companion.core.model.OrchestratorHarborSummary
 import com.ancilla.companion.core.model.OrchestratorLeadSummary
@@ -514,5 +515,65 @@ class OrchestratorAndFleetParityTest {
         // Malformed nested objects must return null safely instead of throwing on the WS thread
         assertNull(VoiceProtocol.parseServerMessage("""{"type":"metrics","metrics":{"turn":"not-an-int"}}"""))
         assertNull(VoiceProtocol.parseServerMessage("""{"type":"approval","request":{"bad":true}}"""))
+    }
+
+    @Test
+    fun ordersWaveDispatchesByConfiguredExecutorRosterUpToEightAgents() {
+        val roster = listOf(
+            OrchestratorExecutorSummary(agentKey = "exec_1", callsign = "GPT-SOL", displayLabel = "GPT-6.2-Sol", mode = "workspace-write"),
+            OrchestratorExecutorSummary(agentKey = "exec_2", callsign = "MEDGEMMA", displayLabel = "medgemma-2-26B", mode = "workspace-write"),
+            OrchestratorExecutorSummary(agentKey = "exec_3", callsign = "MEDGEMMA-2", displayLabel = "medgemma", mode = "workspace-write"),
+            OrchestratorExecutorSummary(agentKey = "exec_4", callsign = "SONNET", displayLabel = "Sonnet 5.5", mode = "workspace-write"),
+            OrchestratorExecutorSummary(agentKey = "exec_5", callsign = "ASTRA", displayLabel = "gpt-6.2-astra-healthcare", mode = "workspace-write"),
+            OrchestratorExecutorSummary(agentKey = "exec_6", callsign = "WONDER", displayLabel = "muse-wonder-1.0", mode = "read-only"),
+        )
+        val scrambled = listOf(
+            OrchestratorDispatchSummary(dispatchId = "d-extra", callsign = "UNKNOWN", status = "queued"),
+            OrchestratorDispatchSummary(dispatchId = "d-6", callsign = "WONDER", status = "queued"),
+            OrchestratorDispatchSummary(dispatchId = "d-5", callsign = "ASTRA", status = "running"),
+            OrchestratorDispatchSummary(dispatchId = "d-3", callsign = "MEDGEMMA-2", status = "queued"),
+            OrchestratorDispatchSummary(dispatchId = "d-1", callsign = "GPT-SOL", status = "completed"),
+            OrchestratorDispatchSummary(dispatchId = "d-4", callsign = "SONNET", status = "completed"),
+            OrchestratorDispatchSummary(dispatchId = "d-2", callsign = "MEDGEMMA", status = "queued"),
+        )
+
+        val ordered = RunMonitorFormatters.orderDispatchesByRoster(scrambled, roster)
+        assertEquals(
+            listOf("GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA", "WONDER", "UNKNOWN"),
+            ordered.map { it.callsign },
+        )
+
+        // Dispatch row header must preserve both callsign and model displayLabel (matching ExecutorChip & Desktop)
+        assertEquals("MEDGEMMA-2 · medgemma", RunMonitorFormatters.formatDispatchTitle("MEDGEMMA-2", "medgemma"))
+        assertEquals("Sonnet 5.5", RunMonitorFormatters.formatDispatchTitle("Sonnet 5.5", "Sonnet 5.5"))
+        assertEquals("ASTRA", RunMonitorFormatters.formatDispatchTitle("ASTRA", ""))
+
+        // Participation badge truthfully distinguishes armed (0 waves), partial active+standby, and full participation
+        val armedRun = OrchestratorRunSummary(runId = "r-arm", executors = roster, waves = emptyList())
+        assertEquals("6/6 armed", RunMonitorFormatters.participationBadgeText(armedRun))
+
+        val partialRun = OrchestratorRunSummary(
+            runId = "r-part",
+            executors = roster,
+            waves = listOf(
+                com.ancilla.companion.core.model.OrchestratorWaveSummary(
+                    wave = 1,
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary(dispatchId = "d-1", callsign = "gpt-sol", status = "completed"),
+                        OrchestratorDispatchSummary(dispatchId = "d-5", callsign = "ASTRA", status = "running"),
+                    ),
+                ),
+            ),
+        )
+        assertEquals("2/6 active · 4 standby", RunMonitorFormatters.participationBadgeText(partialRun))
+
+        val fullRun = OrchestratorRunSummary(
+            runId = "r-full",
+            executors = roster,
+            waves = listOf(
+                com.ancilla.companion.core.model.OrchestratorWaveSummary(wave = 1, dispatches = scrambled),
+            ),
+        )
+        assertEquals("6/6 agents", RunMonitorFormatters.participationBadgeText(fullRun))
     }
 }

@@ -2,18 +2,24 @@ import type {
   OrchestratorAgentSelection,
   OrchestratorCatalogEntry,
   OrchestratorCatalogSnapshot,
+  OrchestratorCompiledExecutorView,
+  OrchestratorDispatchView,
   OrchestratorExecutionRegime,
   OrchestratorExecutorMode,
   OrchestratorHedgePolicy,
+  OrchestratorLocality,
   OrchestratorRecoveryPolicy,
   OrchestratorRunPhase,
   OrchestratorRunStatus,
   OrchestratorRunView,
   OrchestratorStrategy,
+  OrchestratorTeamBlueprint,
   OrchestratorVerificationPolicy,
   OrchestratorWorkspaceAccess,
   ProviderId,
 } from "../types.js";
+
+export const ORCHESTRATOR_MAX_EXECUTORS = 8;
 
 export interface OrchestratorDraftState {
   readonly orchestrator: OrchestratorAgentSelection | null;
@@ -599,4 +605,419 @@ export function formatContextCompact(tokens: number | null | undefined): string 
   if (!tokens || !Number.isFinite(tokens) || tokens <= 0) return "";
   if (tokens >= 900_000) return `${(tokens / 1_000_000).toFixed(tokens >= 1_000_000 ? 0 : 1)}M`;
   return `${Math.round(tokens / 1024)}K`;
+}
+
+export function shortExecutionModeLabel(mode: OrchestratorExecutorMode): string {
+  if (mode === "workspace-write") return "Write";
+  if (mode === "pure-inference") return "Pure";
+  if (mode === "visual") return "Visual";
+  return "Read";
+}
+
+export function resolveOrchestratorHasWorkspace(
+  route: { kind: string; sessionId?: string; cwd?: string | null },
+  sessions: Readonly<Record<string, { scope?: string; cwd?: string | null } | undefined>>,
+): boolean {
+  if (route.kind === "thread" && route.sessionId) {
+    const sess = sessions[route.sessionId];
+    return Boolean(sess && sess.scope !== "general" && sess.cwd);
+  }
+  if (route.kind === "new") {
+    return Boolean(route.cwd);
+  }
+  return false;
+}
+
+export function nextExecutorExecutionMode(
+  item: Pick<ResolvedEnsembleExecutor, "executionMode" | "supportsTools" | "isVisual">,
+  workspaceAccess: OrchestratorWorkspaceAccess,
+  hasWorkspace: boolean,
+): OrchestratorExecutorMode | null {
+  if (item.isVisual || !item.supportsTools) return null;
+  const allowed: OrchestratorExecutorMode[] =
+    workspaceAccess === "read-only" || !hasWorkspace
+      ? ["read-only", "pure-inference"]
+      : ["workspace-write", "read-only", "pure-inference"];
+  const curIdx = allowed.indexOf(item.executionMode);
+  return allowed[(curIdx + 1) % allowed.length]!;
+}
+
+export interface ResolvedEnsembleLead {
+  readonly refKey: string | null;
+  readonly providerId: ProviderId | null;
+  readonly displayLabel: string;
+  readonly modelId: string | null;
+  readonly locality: OrchestratorLocality | null;
+  readonly family: string | null;
+}
+
+export interface ResolvedEnsembleExecutor {
+  readonly index: number;
+  readonly key: string;
+  readonly agentKey: string;
+  readonly refKey: string;
+  readonly callsign: string;
+  readonly displayLabel: string;
+  readonly modelId: string;
+  readonly providerId: ProviderId;
+  readonly accountLabel: string;
+  readonly role: string;
+  readonly executionMode: OrchestratorExecutorMode;
+  readonly family: string;
+  readonly supportsTools: boolean;
+  readonly isVisual: boolean;
+  readonly locality: OrchestratorLocality;
+  readonly compiled: OrchestratorCompiledExecutorView | null;
+}
+
+export interface ResolvedOrchestratorEnsemble {
+  readonly lead: ResolvedEnsembleLead;
+  readonly executors: readonly ResolvedEnsembleExecutor[];
+  readonly blueprintMatchesDraft: boolean;
+  readonly strategy: OrchestratorStrategy;
+  readonly distinctFamilyCount: number;
+  readonly maxContextTokens: number | null;
+}
+
+export function fallbackExecutorCallsign(
+  modelId: string,
+  family: string,
+  index: number,
+  usedCallsigns: Set<string>,
+): string {
+  const leaf = modelId
+    .split("/")
+    .pop()!
+    .replace(/-gguf$/i, "")
+    .trim();
+
+  let base: string;
+  if (family === "cellgemma") base = "CELLGEMMA";
+  else if (family === "medgemma") base = "MEDGEMMA";
+  else if (/qwen4-uncensored/i.test(leaf)) base = "QWEN4-RED";
+  else if (/qwen4-long/i.test(leaf)) base = "QWEN4-LONG";
+  else if (/qwen4/i.test(leaf)) base = "QWEN4";
+  else if (/sensenova/i.test(leaf)) base = "SENSENOVA";
+  else if (/nemotron/i.test(leaf)) base = "NEMOTRON";
+  else if (/kandinsky/i.test(leaf)) base = "KANDINSKY";
+  else if (/flux/i.test(leaf)) base = "FLUX-1";
+  else if (/wonder-full/i.test(leaf)) base = "WONDER-FULL";
+  else if (/wonder/i.test(leaf)) base = "WONDER";
+  else if (/ember/i.test(leaf)) {
+    const ver = /ember[-_]?(\d+(?:\.\d+)?)/i.exec(leaf)?.[1];
+    base = ver ? `EMBER-${ver}` : "EMBER";
+  } else if (/spark/i.test(leaf)) base = "SPARK";
+  else if (/astra/i.test(leaf)) base = "ASTRA";
+  else if (/terra/i.test(leaf)) base = "TERRA";
+  else if (/luna/i.test(leaf)) base = "LUNA";
+  else if (/gpt[-_]?(\d+(?:\.\d+)?)[-_]?sol/i.test(leaf)) base = "GPT-SOL";
+  else if (/opus/i.test(leaf)) base = "OPUS";
+  else if (/sonnet/i.test(leaf)) base = "SONNET";
+  else if (/haiku/i.test(leaf)) base = "HAIKU";
+  else {
+    const cleaned = leaf
+      .replace(/[^a-z0-9.]+/gi, "-")
+      .replace(/^-+|-+$/g, "")
+      .toUpperCase();
+    base = cleaned.slice(0, 12).replace(/-+$/, "") || `AGENT-${index + 1}`;
+  }
+
+  if (!usedCallsigns.has(base)) {
+    usedCallsigns.add(base);
+    return base;
+  }
+  let suffix = 2;
+  const trimmedBase = base.slice(0, 9).replace(/-+$/, "");
+  while (usedCallsigns.has(`${trimmedBase}-${suffix}`)) suffix += 1;
+  const candidate = `${trimmedBase}-${suffix}`;
+  usedCallsigns.add(candidate);
+  return candidate;
+}
+
+function clampClientExecutorMode(
+  requested: OrchestratorExecutorMode | null | undefined,
+  opts: {
+    supportsTools: boolean;
+    isVisual: boolean;
+    hasVisualCapabilities: boolean;
+    defaultMode: OrchestratorExecutorMode;
+    workspaceAccess: OrchestratorWorkspaceAccess;
+    hasWorkspace: boolean;
+  },
+): OrchestratorExecutorMode {
+  if (opts.isVisual) return "visual";
+  if (!opts.supportsTools) return "pure-inference";
+  const base = requested ?? opts.defaultMode;
+  if (base === "visual") return opts.hasVisualCapabilities ? "visual" : "read-only";
+  if (base === "workspace-write" && (opts.workspaceAccess === "read-only" || !opts.hasWorkspace)) {
+    return "read-only";
+  }
+  return base;
+}
+
+/**
+ * Resolves the single authoritative Lead + Executor roster directly from the user's current
+ * draft, enriched by catalog metadata and slot-validated blueprint entries. Prevents stale
+ * blueprint index mismatches while compiling and guarantees identical agent lists, callsigns,
+ * modes, and ordering across Composer Bar, Ensemble Studio, and Roster views.
+ */
+export function resolveOrchestratorEnsemble(params: {
+  draft: OrchestratorDraftState;
+  blueprint: OrchestratorTeamBlueprint | null;
+  catalog: OrchestratorCatalogSnapshot | null;
+  hasWorkspace?: boolean;
+}): ResolvedOrchestratorEnsemble {
+  const { draft, blueprint, catalog } = params;
+  const hasWorkspace = params.hasWorkspace ?? true;
+  const catalogByKey = new Map<string, OrchestratorCatalogEntry>();
+  for (const m of catalog?.models ?? []) {
+    catalogByKey.set(m.refKey, m);
+  }
+
+  const leadRefKey = draft.orchestrator ? selectionRefKey(draft.orchestrator) : null;
+  const leadEntry = leadRefKey ? catalogByKey.get(leadRefKey) ?? null : null;
+  const leadMatchesBlueprint = Boolean(blueprint && leadRefKey && blueprint.orchestrator.refKey === leadRefKey);
+  const effectiveWorkspaceAccess: OrchestratorWorkspaceAccess = !hasWorkspace ? "read-only" : draft.workspaceAccess;
+
+  const blueprintMatchesDraft = Boolean(
+    leadMatchesBlueprint &&
+      blueprint &&
+      blueprint.executors.length === draft.executors.length &&
+      draft.executors.every((ex, idx) => blueprint.executors[idx]?.refKey === selectionRefKey(ex)),
+  );
+
+  const lead: ResolvedEnsembleLead = {
+    refKey: leadRefKey,
+    providerId: draft.orchestrator?.providerId ?? null,
+    displayLabel:
+      (leadMatchesBlueprint ? blueprint?.orchestrator.displayLabel : null) ??
+      leadEntry?.displayLabel ??
+      draft.orchestrator?.modelId ??
+      "Select Lead",
+    modelId: draft.orchestrator?.modelId ?? null,
+    locality:
+      (leadMatchesBlueprint ? blueprint?.orchestrator.locality : null) ??
+      leadEntry?.locality ??
+      null,
+    family:
+      (leadMatchesBlueprint ? blueprint?.orchestrator.profile.family : null) ??
+      leadEntry?.profile.family ??
+      null,
+  };
+
+  // Match blueprint compiled executors strictly by refKey (prefer exact slot index first) so
+  // removing or editing one executor never maps another model's compiled metadata onto it.
+  const bpExecs = blueprint?.executors ?? [];
+  const usedBpIdx = new Set<number>();
+  const matchedCompiled: Array<OrchestratorCompiledExecutorView | null> = draft.executors.map((ex, idx) => {
+    const rk = selectionRefKey(ex);
+    if (bpExecs[idx]?.refKey === rk && !usedBpIdx.has(idx)) {
+      usedBpIdx.add(idx);
+      return bpExecs[idx]!;
+    }
+    return null;
+  });
+  draft.executors.forEach((ex, idx) => {
+    if (matchedCompiled[idx]) return;
+    const rk = selectionRefKey(ex);
+    const foundIdx = bpExecs.findIndex((cand, cIdx) => !usedBpIdx.has(cIdx) && cand.refKey === rk);
+    if (foundIdx !== -1) {
+      usedBpIdx.add(foundIdx);
+      matchedCompiled[idx] = bpExecs[foundIdx]!;
+    }
+  });
+
+  const usedCallsigns = new Set<string>();
+  const executors: ResolvedEnsembleExecutor[] = draft.executors.map((ex, idx) => {
+    const rk = selectionRefKey(ex);
+    const compiled = matchedCompiled[idx] ?? null;
+    const entry = catalogByKey.get(rk) ?? null;
+    const profile = compiled?.profile ?? entry?.profile ?? null;
+    const family = profile?.family ?? "other";
+    const supportsTools = profile ? profile.supportsTools : true;
+    const isVisual = profile ? profile.tier === "visual" : ex.executionMode === "visual";
+    const hasVisualCapabilities = profile ? profile.visualCapabilities.length > 0 : isVisual;
+    const defaultMode = profile?.defaultExecutionMode ?? compiled?.executionMode ?? "read-only";
+    const requestedMode = ex.executionMode ?? (blueprintMatchesDraft ? compiled?.executionMode : undefined);
+    const executionMode = clampClientExecutorMode(requestedMode, {
+      supportsTools,
+      isVisual,
+      hasVisualCapabilities,
+      defaultMode,
+      workspaceAccess: effectiveWorkspaceAccess,
+      hasWorkspace,
+    });
+
+    const callsign =
+      blueprintMatchesDraft && compiled
+        ? (usedCallsigns.add(compiled.callsign), compiled.callsign)
+        : fallbackExecutorCallsign(ex.modelId, family, idx, usedCallsigns);
+
+    const displayLabel = compiled?.displayLabel ?? entry?.displayLabel ?? ex.modelId;
+    const role = (ex.role && ex.role.trim()) || compiled?.role || entry?.profile.defaultRole || "Specialist";
+    const accountLabel = compiled?.accountLabel ?? entry?.accountLabel ?? ex.accountId ?? ex.providerId;
+    const locality = compiled?.locality ?? entry?.locality ?? "cloud";
+
+    return {
+      index: idx,
+      key: `${rk}:${idx}`,
+      agentKey: ex.agentKey?.trim() || compiled?.agentKey || `exec_${idx + 1}`,
+      refKey: rk,
+      callsign,
+      displayLabel,
+      modelId: ex.modelId,
+      providerId: ex.providerId,
+      accountLabel,
+      role,
+      executionMode,
+      family,
+      supportsTools,
+      isVisual,
+      locality,
+      compiled,
+    };
+  });
+
+  const families = new Set<string>();
+  if (lead.family) families.add(lead.family);
+  for (const ex of executors) {
+    if (ex.executionMode !== "visual") families.add(ex.family);
+  }
+  const distinctFamilyCount = blueprintMatchesDraft && blueprint ? blueprint.distinctFamilyCount : Math.max(1, families.size);
+
+  const contextCandidates: number[] = [];
+  const leadCtx =
+    (leadMatchesBlueprint ? blueprint?.orchestrator.profile.contextWindowTokens : null) ??
+    leadEntry?.profile.contextWindowTokens ??
+    null;
+  if (leadCtx && Number.isFinite(leadCtx) && leadCtx > 0) contextCandidates.push(leadCtx);
+  for (const ex of executors) {
+    const entry = catalogByKey.get(ex.refKey) ?? null;
+    const ctx = ex.compiled?.profile.contextWindowTokens ?? entry?.profile.contextWindowTokens ?? null;
+    if (ctx && Number.isFinite(ctx) && ctx > 0) contextCandidates.push(ctx);
+  }
+  const maxContextTokens =
+    blueprintMatchesDraft && blueprint
+      ? blueprint.capabilities.maxContextTokens
+      : contextCandidates.length > 0
+        ? Math.max(...contextCandidates)
+        : null;
+
+  return {
+    lead,
+    executors,
+    blueprintMatchesDraft,
+    strategy: draft.strategy,
+    distinctFamilyCount,
+    maxContextTokens,
+  };
+}
+
+/**
+ * Converts a standalone compiled OrchestratorTeamBlueprint into a ResolvedOrchestratorEnsemble
+ * for direct graph rendering without requiring draft/catalog context.
+ */
+export function ensembleFromBlueprint(
+  blueprint: OrchestratorTeamBlueprint,
+  strategy: OrchestratorStrategy = "adaptive",
+): ResolvedOrchestratorEnsemble {
+  return {
+    lead: {
+      refKey: blueprint.orchestrator.refKey,
+      providerId: blueprint.orchestrator.providerId,
+      displayLabel: blueprint.orchestrator.displayLabel,
+      modelId: blueprint.orchestrator.modelId,
+      locality: blueprint.orchestrator.locality,
+      family: blueprint.orchestrator.profile.family,
+    },
+    executors: blueprint.executors.map((ex, idx) => ({
+      index: idx,
+      key: `${ex.refKey}:${idx}`,
+      agentKey: ex.agentKey,
+      refKey: ex.refKey,
+      callsign: ex.callsign,
+      displayLabel: ex.displayLabel,
+      modelId: ex.modelId,
+      providerId: ex.providerId,
+      accountLabel: ex.accountLabel,
+      role: ex.role,
+      executionMode: ex.executionMode,
+      family: ex.profile.family,
+      supportsTools: ex.profile.supportsTools,
+      isVisual: ex.profile.tier === "visual",
+      locality: ex.locality,
+      compiled: ex,
+    })),
+    blueprintMatchesDraft: true,
+    strategy,
+    distinctFamilyCount: blueprint.distinctFamilyCount,
+    maxContextTokens: blueprint.capabilities.maxContextTokens,
+  };
+}
+
+/**
+ * Stably orders a wave's dispatches to match the user's configured blueprint executor order,
+ * preserving relative order for multiple dispatches assigned to the same agent or unmapped keys.
+ */
+export function orderDispatchesByBlueprint(
+  dispatches: readonly OrchestratorDispatchView[],
+  executors: readonly Pick<OrchestratorCompiledExecutorView, "agentKey" | "callsign">[],
+): OrchestratorDispatchView[] {
+  if (dispatches.length <= 1 || executors.length === 0) return [...dispatches];
+  const byAgentKey = new Map<string, number>();
+  const byCallsign = new Map<string, number>();
+  executors.forEach((ex, idx) => {
+    if (ex.agentKey && !byAgentKey.has(ex.agentKey)) byAgentKey.set(ex.agentKey, idx);
+    if (ex.callsign && !byCallsign.has(ex.callsign)) byCallsign.set(ex.callsign, idx);
+  });
+  const rankOf = (d: OrchestratorDispatchView): number => {
+    const byKey = byAgentKey.get(d.agentKey);
+    if (byKey !== undefined) return byKey;
+    const byCs = byCallsign.get(d.callsign);
+    if (byCs !== undefined) return byCs;
+    return executors.length;
+  };
+  return dispatches
+    .map((d, origIdx) => ({ d, rank: rankOf(d), origIdx }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx))
+    .map((x) => x.d);
+}
+
+export interface RunParticipationSummary {
+  readonly totalSelected: number;
+  readonly participatedKeys: ReadonlySet<string>;
+  readonly participatedCount: number;
+  readonly standbyExecutors: readonly OrchestratorCompiledExecutorView[];
+}
+
+/**
+ * Audits which user-selected blueprint executors have been dispatched across all waves of a run
+ * versus which remain standing by for upcoming waves.
+ */
+export function summarizeRunParticipation(
+  run: Pick<OrchestratorRunView, "blueprint" | "waves">,
+): RunParticipationSummary {
+  const seenAgentKeys = new Set<string>();
+  const seenCallsigns = new Set<string>();
+  for (const wave of run.waves) {
+    for (const d of wave.dispatches) {
+      if (d.agentKey) seenAgentKeys.add(d.agentKey);
+      if (d.callsign) seenCallsigns.add(d.callsign);
+    }
+  }
+  const participatedKeys = new Set<string>();
+  const standbyExecutors: OrchestratorCompiledExecutorView[] = [];
+  for (const ex of run.blueprint.executors) {
+    if (seenAgentKeys.has(ex.agentKey) || seenCallsigns.has(ex.callsign)) {
+      participatedKeys.add(ex.agentKey);
+    } else {
+      standbyExecutors.push(ex);
+    }
+  }
+  return {
+    totalSelected: run.blueprint.executors.length,
+    participatedKeys,
+    participatedCount: participatedKeys.size,
+    standbyExecutors,
+  };
 }

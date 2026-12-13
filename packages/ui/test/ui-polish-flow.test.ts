@@ -26,7 +26,12 @@ import { PixelLoader } from "../src/components/ui/sourced.js";
 import type { AncillaController } from "../src/model/controller.js";
 import { crewView, type PhaseVM } from "../src/model/crew.js";
 import { emptyFold } from "../src/model/fold.js";
-import { selectionRefKey } from "../src/model/orchestrator.js";
+import {
+  orderDispatchesByBlueprint,
+  resolveOrchestratorEnsemble,
+  selectionRefKey,
+  summarizeRunParticipation,
+} from "../src/model/orchestrator.js";
 import { defaultPrefs, initialState, Store, type AppState } from "../src/model/store.js";
 import type {
   OrchestratorAgentProfileView,
@@ -76,6 +81,8 @@ function makeCatalogEntries(count: number): OrchestratorCatalogEntry[] {
   const modes = ["workspace-write", "pure-inference", "read-only", "visual"] as const;
   return Array.from({ length: count }, (_, i) => {
     const mode = modes[i % modes.length]!;
+    const isVis = mode === "visual";
+    const isPure = mode === "pure-inference";
     const providerId = i === 0 ? "codex" : "api";
     const modelId = `model-${i + 1}`;
     return {
@@ -96,6 +103,9 @@ function makeCatalogEntries(count: number): OrchestratorCatalogEntry[] {
       profile: {
         ...PROFILE,
         family: i % 2 === 0 ? "openai" : "gemma",
+        tier: isVis ? "visual" : "specialist",
+        supportsTools: !isPure && !isVis,
+        visualCapabilities: isVis ? ["image-generation"] : [],
         defaultExecutionMode: mode,
       },
     };
@@ -517,12 +527,13 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(directCardHtml, /2 done · 1 stopped/);
   });
 
-  it("renders OrchestratorBar bilateral synaptic-transistor topology cleanly across 0, 1, 2, 3, 4, and 6 executors with zero stray wires or photons", () => {
-    for (const count of [0, 1, 2, 3, 4, 6]) {
+  it("renders OrchestratorBar unified left-to-right synaptic topology across 0..8 executors with zero agent omission or stray photons", () => {
+    for (const count of [0, 1, 2, 3, 4, 5, 6, 8]) {
       const { catalog, config, blueprint } = makeBlueprintFor(count);
       const store = new Store<AppState>({
         ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
         connection: "open",
+        route: { kind: "new", cwd: "/work" },
         orchestratorMode: true,
         orchestratorCatalog: catalog,
         orchestratorBlueprint: blueprint,
@@ -543,8 +554,16 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         }),
       );
       assert.match(html, /data-orchestrator-bar="true"/);
+      assert.match(html, new RegExp(`data-executor-count="${count}"`));
       assert.match(html, /orch-flow-bus/);
       assert.doesNotMatch(html, /orch-center-backbone/, "broken HTML center backbone must never reappear");
+      assert.doesNotMatch(html, /\+\d+ more/, `count=${count} must NEVER hide selected executors behind +N more`);
+      // Converge bus and Synthesis must share identical desktop breakpoint (never dangling converge bus at 620..779px!)
+      assert.doesNotMatch(
+        html,
+        /@min-\[620px\]:block[^"]*@min-\[780px\]:block|@min-\[780px\]:flex/,
+        "OrchestratorBar must show Synthesis inside Ancilla's real 712px/728px composer width with zero dangling converge bus",
+      );
       if (count === 0) {
         assert.match(html, /Add Executor models/);
       } else {
@@ -552,15 +571,28 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         assert.match(html, /orch-transistor-via/);
         assert.match(html, /orch-elec-stream/);
         assert.match(html, /orch-flow-bus-vertical/, "OrchestratorBar must provide vertical synaptic bus for narrow split-pane containers");
+        assert.match(html, /data-vertical-direction="converge"/, "narrow split-pane layout must also converge into compact Synthesis");
         assert.match(html, /orch-lead-port-r/);
+        assert.match(html, /orch-lead-port-l/, "Synthesis nucleus docks left receptor pin");
+        assert.match(html, /orch-flow-synth/, "OrchestratorBar must include unified Emergence Synthesis endpoint");
         assert.match(html, /orch-port-left/);
-      }
-      if (count >= 2) {
-        assert.match(html, /orch-lead-port-l/, `count=${count} uses bilateral hemispheres radiating left and right from Lead Nucleus`);
         assert.match(html, /orch-port-right/);
+        // Every single selected executor must appear in exact user roster order (callsign + displayLabel)
+        let prevPos = -1;
+        for (let i = 1; i <= count; i += 1) {
+          const marker = `data-executor-callsign="SPEC-${i}"`;
+          const pos = html.indexOf(marker);
+          assert.ok(pos !== -1, `count=${count} missing executor SPEC-${i} in OrchestratorBar`);
+          assert.ok(pos > prevPos, `count=${count} executor SPEC-${i} must preserve exact user roster order`);
+          assert.ok(html.includes(`Specialist-${i}`), `count=${count} missing model label Specialist-${i}`);
+          prevPos = pos;
+        }
       }
-      if (count === 6) {
-        assert.match(html, /\+2 more/, "overflow executors must show +2 more badge");
+      if (count >= 3) {
+        assert.match(html, /data-parallel-stage="true"/, `count=${count} groups 3..8 agents in unified parallel stage`);
+      }
+      if (count === 8) {
+        assert.doesNotMatch(html, /aria-label="Add another Executor model"/, "at 8/8 max executors, + button must be hidden");
       }
       // Every animated photon circle must start at opacity="0" so nothing parks visibly at SVG (0,0)
       const photonCircles = html.match(/<circle[^>]*class="orch-photon-packet"[^>]*>/g) ?? [];
@@ -736,18 +768,36 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(orbHtml, /<radialGradient id="ancilla-pl-tc-[^"]+" cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse"/);
     assert.match(orbHtml, /attributeName="r"/);
 
-    // 2. NeuralTopologyGraph routes 2-tier (count=6,8) via lateral outer corridors with zero vias inside Tier-1 box band (y=100..128)
+    // 2. NeuralTopologyGraph renders unified planar Left-to-Right Lead -> All 1..8 Specialists -> Synthesis
+    //    with every staggered transistor via seated cleanly inside the open left corridor (x=136..186) and zero overlap
     for (const count of [1, 3, 5, 6, 8]) {
       const { blueprint } = makeBlueprintFor(count);
       const graphHtml = renderToStaticMarkup(createElement(NeuralTopologyGraph, { blueprint }));
+      assert.match(graphHtml, /data-topology-orientation="left-to-right"/);
+      assert.match(graphHtml, new RegExp(`data-topology-executor-count="${count}"`));
+      assert.match(graphHtml, /LEAD CORE/);
+      assert.match(graphHtml, /EMERGENCE/);
+      assert.match(graphHtml, /Synthesis/);
       assert.match(graphHtml, /orch-transistor-via/);
       const viaMatches = [...graphHtml.matchAll(/transform="rotate\(45 ([\d.]+) ([\d.]+)\)"/g)];
       assert.equal(viaMatches.length, count, `count=${count} must place one switching via per executor`);
-      for (const m of viaMatches) {
-        const vy = Number(m[2]);
-        if (count >= 5) {
-          assert.ok(vy < 98 || vy > 132, `count=${count} via y=${vy} must not collide with Tier-1 boxes (y=100..128)`);
+      const viaCoords = viaMatches.map((m) => ({ x: Number(m[1]), y: Number(m[2]) }));
+      for (const pt of viaCoords) {
+        assert.ok(pt.x > 136 && pt.x < 186, `count=${count} via x=${pt.x} must sit cleanly inside left conduit corridor (136..186)`);
+      }
+      for (let i = 0; i < viaCoords.length; i += 1) {
+        for (let j = i + 1; j < viaCoords.length; j += 1) {
+          const dist = Math.hypot(viaCoords[i]!.x - viaCoords[j]!.x, viaCoords[i]!.y - viaCoords[j]!.y);
+          assert.ok(dist >= 10, `count=${count} vias ${i} and ${j} collided (dist=${dist.toFixed(1)})`);
         }
+      }
+      let prevIdx = -1;
+      for (let i = 1; i <= count; i += 1) {
+        const pos = graphHtml.indexOf(`data-topology-node-callsign="SPEC-${i}"`);
+        assert.ok(pos !== -1, `count=${count} missing SPEC-${i} in NeuralTopologyGraph`);
+        assert.ok(pos > prevIdx, `count=${count} SPEC-${i} must preserve exact user roster order`);
+        assert.ok(graphHtml.includes(`Specialist-${i}`), `count=${count} missing model label Specialist-${i}`);
+        prevIdx = pos;
       }
     }
 
@@ -847,5 +897,422 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     );
     assert.match(panelHtml, /monitor-progress-spark/, "live RunProgressConduit must render luminous frontier spark");
     assert.match(panelHtml, /monitor-share-sweep/, "live 0%-done phase must render animated sweep bar instead of 100% solid fill");
+  });
+
+  it("unifies 5-to-8 agent flows across Bar, Studio, Live Flow, Execution DAG, and Run Monitor with zero omission, roster ordering, stale-blueprint immunity, and standby truth", () => {
+    // 1. 5-executor run (reproducing the exact user scenario where agent #5 ASTRA previously vanished!)
+    const { catalog, config, blueprint } = makeBlueprintFor(5);
+    const customExecs = blueprint.executors.map((ex, idx) => ({
+      ...ex,
+      agentKey: `exec_${idx + 1}`,
+      callsign: ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"][idx]!,
+      displayLabel: ["GPT-6.2-Sol", "medgemma-2-26B-A4B-it-GGUF", "medgemma", "Sonnet 5.5", "gpt-6.2-astra-healthcare"][idx]!,
+      executionMode: "workspace-write" as const,
+    }));
+    const bp5: OrchestratorTeamBlueprint = { ...blueprint, executors: customExecs };
+    const baseIso = "2026-12-12T20:00:00.000Z";
+    const mkDispatch = (idx: number, status: "completed" | "queued" | "running", artifactId: string | null) => ({
+      dispatchId: `d-${idx + 1}`,
+      wave: 1,
+      agentKey: customExecs[idx]!.agentKey,
+      callsign: customExecs[idx]!.callsign,
+      modelId: customExecs[idx]!.modelId,
+      displayLabel: customExecs[idx]!.displayLabel,
+      providerId: customExecs[idx]!.providerId,
+      accountId: customExecs[idx]!.accountId,
+      role: customExecs[idx]!.role,
+      mode: customExecs[idx]!.executionMode,
+      taskTitle: `Task ${idx + 1}`,
+      instructions: "Execute",
+      dependsOnArtifacts: [],
+      verifyArtifactId: null,
+      expectedOutput: null,
+      status,
+      activity: status === "running" ? "list_folder: ." : status === "queued" ? "Waiting for slot" : "Done",
+      preview: status === "completed" ? "Finished" : null,
+      toolCalls: status === "completed" ? 8 : status === "running" ? 1 : 0,
+      startedAt: status === "queued" ? null : baseIso,
+      endedAt: status === "completed" ? "2026-12-12T20:01:00.000Z" : null,
+      durationMs: status === "completed" ? 60_000 : null,
+      usage: null,
+      artifactId,
+      error: null,
+    });
+
+    // Deliberately scramble dispatch JSON order [5, 3, 1, 4, 2] to prove canonical user roster ordering!
+    const scrambledDispatches = [
+      mkDispatch(4, "running", null),
+      mkDispatch(2, "queued", null),
+      mkDispatch(0, "completed", "A1"),
+      mkDispatch(3, "completed", "A2"),
+      mkDispatch(1, "queued", null),
+    ];
+    const ordered = orderDispatchesByBlueprint(scrambledDispatches, customExecs);
+    assert.deepEqual(
+      ordered.map((d) => d.callsign),
+      ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"],
+    );
+
+    const liveRun5: OrchestratorRunView = {
+      runId: "run-5-full",
+      sessionId: "s1",
+      status: "running",
+      phase: "executing",
+      prompt: "Full 5-agent mission",
+      wave: 1,
+      maxWaves: 4,
+      blueprint: bp5,
+      config,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "Parallel specialist execution",
+          orchestratorThought: "All 5 agents dispatched",
+          startedAt: baseIso,
+          endedAt: null,
+          dispatches: scrambledDispatches,
+        },
+      ],
+      blackboard: [],
+      synergiesTriggered: [],
+      synthesis: null,
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 1000, outputTokens: 500, cachedInputTokens: 0, totalTokens: 1500 },
+      createdAt: baseIso,
+      startedAt: baseIso,
+      endedAt: null,
+    };
+
+    const store = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-12-12T00:00:00.000Z")),
+      connection: "open",
+    });
+    const renderRun = (run: OrchestratorRunView) =>
+      renderToStaticMarkup(
+        createElement(ControllerProvider, {
+          controller: { store } as unknown as AncillaController,
+          children: createElement(TooltipProvider, {
+            children: createElement(OrchestratorRunRow, { run, sessionId: "s1", latest: true }),
+          }),
+        }),
+      );
+
+    // 1a. Live 5-agent run MUST render ALL 5 nodes in Intelligence Emergence Flow in exact roster order (including running ASTRA!)
+    const fullHtml = renderRun(liveRun5);
+    assert.match(fullHtml, /5\/5 agents/);
+    assert.doesNotMatch(fullHtml, /\+1 more/, "OrchestratorLiveFlow must NEVER truncate 5th dispatch");
+    assert.doesNotMatch(fullHtml, /data-standby-roster="true"/, "full participation must not show standby strip");
+    assert.match(fullHtml, /data-edge-state="queued"/, "queued dispatches must render visible wired conduits instead of invisible 0.2 border-strong");
+    assert.doesNotMatch(fullHtml, /stroke-opacity="0\.2"/, "no conduit edge may drop to invisible 0.2 opacity");
+    assert.match(fullHtml, /Queued/, "queued nodes in OrchestratorLiveFlow must show explicit Queued readout");
+    assert.match(fullHtml, /shrink-0 truncate font-mono text-\[11px\] font-semibold text-fg">MEDGEMMA<\/span>/, "WaveSection callsign must use shrink-0 so MEDGEMMA never clips to MEDGE...");
+    let prevFlowPos = -1;
+    for (const cs of ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"]) {
+      const pos = fullHtml.indexOf(`data-flow-callsign="${cs}"`);
+      assert.ok(pos !== -1, `OrchestratorLiveFlow missing ${cs}`);
+      assert.ok(pos > prevFlowPos, `OrchestratorLiveFlow must order ${cs} in user roster sequence`);
+      prevFlowPos = pos;
+    }
+    assert.match(fullHtml, /Firing…/, "running ASTRA node must show live Firing status alongside its model label");
+    assert.match(fullHtml, /gpt-6\.2-astra-healt.*Firing…/, "running node preserves model displayLabel");
+
+    // 1b. Planning stage (0 waves) with 8 executors must show ALL 8 standby nodes (not sliced to 4!)
+    const bp8 = makeBlueprintFor(8).blueprint;
+    const planRun8: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-8-plan",
+      phase: "planning",
+      wave: 0,
+      blueprint: bp8,
+      waves: [],
+    };
+    const plan8Html = renderRun(planRun8);
+    assert.match(plan8Html, /8\/8 armed/);
+    for (let i = 1; i <= 8; i += 1) {
+      assert.ok(plan8Html.includes(`data-flow-callsign="SPEC-${i}"`), `planning flow missing SPEC-${i} of 8`);
+    }
+
+    // 1c. Partial Wave 1 (3 of 5 dispatched) truthfully reports 3/5 active · 2 standby + lists standby callsigns
+    const partialRun5: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-5-partial",
+      waves: [{ ...liveRun5.waves[0]!, dispatches: [mkDispatch(0, "completed", "A1"), mkDispatch(1, "queued", null), mkDispatch(2, "queued", null)] }],
+    };
+    const partSummary = summarizeRunParticipation(partialRun5);
+    assert.equal(partSummary.participatedCount, 3);
+    assert.deepEqual(partSummary.standbyExecutors.map((e) => e.callsign), ["SONNET", "ASTRA"]);
+    const partialHtml = renderRun(partialRun5);
+    assert.match(partialHtml, /3\/5 active · 2 standby/);
+    assert.match(partialHtml, /data-standby-roster="true"/);
+    assert.match(partialHtml, /data-standby-callsign="SONNET"/);
+    assert.match(partialHtml, /data-standby-callsign="ASTRA"/);
+
+    // 1d. Multi-wave artifact dependency from 5th agent (A5 -> Wave 2 verifier) renders properly
+    const multiWaveRun5: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-5-w2",
+      wave: 2,
+      waves: [
+        {
+          ...liveRun5.waves[0]!,
+          dispatches: [
+            mkDispatch(0, "completed", "A1"),
+            mkDispatch(1, "completed", "A2"),
+            mkDispatch(2, "completed", "A3"),
+            mkDispatch(3, "completed", "A4"),
+            mkDispatch(4, "completed", "A5"),
+          ],
+        },
+        {
+          wave: 2,
+          kind: "verify",
+          goal: "Verify A5",
+          orchestratorThought: "Cross-check ASTRA's A5 artifact",
+          startedAt: "2026-12-12T20:02:00.000Z",
+          endedAt: null,
+          dispatches: [
+            {
+              ...mkDispatch(3, "running", null),
+              dispatchId: "d-w2-verify",
+              wave: 2,
+              dependsOnArtifacts: ["A5"],
+              verifyArtifactId: "A5",
+            },
+          ],
+        },
+      ],
+    };
+    const multiWaveHtml = renderRun(multiWaveRun5);
+    assert.ok(multiWaveHtml.includes("A5"), "5th executor artifact A5 must appear in multi-wave flow");
+    assert.ok(multiWaveHtml.includes('data-flow-dispatch-id="d-w2-verify"'), "Wave 2 verifier must appear");
+
+    // 1e. Hidden prior wave participation truth: if agent #5 (ASTRA) ran in Wave 1 and Waves 2..4 push Wave 1 off
+    //     the 3-wave canvas (+1 prior wave), ASTRA must NOT falsely appear in the standby strip!
+    const fourWaveHiddenRun: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-5-hidden-w1",
+      wave: 4,
+      waves: [
+        { ...liveRun5.waves[0]!, wave: 1, dispatches: [0, 1, 2, 3, 4].map((i) => mkDispatch(i, "completed", `A${i + 1}`)) },
+        { ...liveRun5.waves[0]!, wave: 2, kind: "verify", dispatches: [{ ...mkDispatch(0, "completed", "A6"), dispatchId: "w2-d1", wave: 2 }] },
+        { ...liveRun5.waves[0]!, wave: 3, kind: "refine", dispatches: [{ ...mkDispatch(1, "completed", "A7"), dispatchId: "w3-d1", wave: 3 }] },
+        { ...liveRun5.waves[0]!, wave: 4, kind: "verify", dispatches: [{ ...mkDispatch(3, "running", null), dispatchId: "w4-d1", wave: 4 }] },
+      ],
+    };
+    const hiddenW1Summary = summarizeRunParticipation(fourWaveHiddenRun);
+    assert.equal(hiddenW1Summary.participatedCount, 5);
+    assert.equal(hiddenW1Summary.standbyExecutors.length, 0);
+    const hiddenW1Html = renderRun(fourWaveHiddenRun);
+    assert.match(hiddenW1Html, /\+1 prior wave/);
+    assert.match(hiddenW1Html, /5\/5 agents/);
+    assert.doesNotMatch(hiddenW1Html, /data-standby-roster="true"/, "agent from hidden Wave 1 must NOT show as standby");
+
+    // 1f. Heavy 8-agent 3-wave run: all 8 nodes per wave render and placed switching vias stay non-colliding
+    const bp8Full = makeBlueprintFor(8).blueprint;
+    const mkWave8 = (waveNum: number, kind: "dispatch" | "verify" | "refine", running: boolean) => ({
+      wave: waveNum,
+      kind,
+      goal: `Wave ${waveNum}`,
+      orchestratorThought: "Full 8-agent wave",
+      startedAt: baseIso,
+      endedAt: running ? null : "2026-12-12T20:01:00.000Z",
+      dispatches: bp8Full.executors.map((ex, i) => ({
+        dispatchId: `w${waveNum}-d${i + 1}`,
+        wave: waveNum,
+        agentKey: ex.agentKey,
+        callsign: ex.callsign,
+        modelId: ex.modelId,
+        displayLabel: ex.displayLabel,
+        providerId: ex.providerId,
+        accountId: ex.accountId,
+        role: ex.role,
+        mode: ex.executionMode,
+        taskTitle: `W${waveNum} Task ${i + 1}`,
+        instructions: "Run",
+        dependsOnArtifacts: waveNum > 1 ? [`W${waveNum - 1}A${i + 1}`] : [],
+        verifyArtifactId: kind === "verify" ? `W${waveNum - 1}A${i + 1}` : null,
+        expectedOutput: null,
+        status: (running ? "running" : "completed") as "running" | "completed",
+        activity: running ? "Executing" : "Done",
+        preview: running ? null : "Done",
+        toolCalls: 2,
+        startedAt: baseIso,
+        endedAt: running ? null : "2026-12-12T20:01:00.000Z",
+        durationMs: running ? null : 15_000,
+        usage: null,
+        artifactId: running ? null : `W${waveNum}A${i + 1}`,
+        error: null,
+      })),
+    });
+    const heavy8Run: OrchestratorRunView = {
+      ...liveRun5,
+      runId: "run-8x3",
+      wave: 3,
+      blueprint: bp8Full,
+      waves: [mkWave8(1, "dispatch", false), mkWave8(2, "verify", false), mkWave8(3, "refine", true)],
+    };
+    const heavy8Html = renderRun(heavy8Run);
+    assert.match(heavy8Html, /8\/8 agents/);
+    for (let w = 1; w <= 3; w += 1) {
+      for (let i = 1; i <= 8; i += 1) {
+        assert.ok(heavy8Html.includes(`data-flow-dispatch-id="w${w}-d${i}"`), `missing w${w}-d${i} in 8x3 LiveFlow`);
+      }
+    }
+    const flowSvgSlice = heavy8Html.match(/<svg[^>]*aria-label="Orchestrator intelligence flow[^"]*"[\s\S]*?<\/svg>/)?.[0] ?? "";
+    assert.ok(flowSvgSlice.length > 0, "expected OrchestratorLiveFlow SVG in heavy8Html");
+    const flowVias = [...flowSvgSlice.matchAll(/transform="rotate\(45 ([\d.]+) ([\d.]+)\)"/g)].map((m) => ({
+      x: Number(m[1]),
+      y: Number(m[2]),
+    }));
+    assert.ok(flowVias.length > 0, "8x3 LiveFlow must render switching vias");
+    for (let i = 0; i < flowVias.length; i += 1) {
+      for (let j = i + 1; j < flowVias.length; j += 1) {
+        const dist = Math.hypot(flowVias[i]!.x - flowVias[j]!.x, flowVias[i]!.y - flowVias[j]!.y);
+        assert.ok(dist >= 10.5, `8x3 LiveFlow vias ${i} and ${j} collided (dist=${dist.toFixed(1)})`);
+      }
+    }
+
+    // 2. Stale-blueprint immunity: removing executor #0 from draft while old blueprint is still in store
+    //    must NEVER display deleted executor #0's metadata on slot #0!
+    const draftAfterRemove0 = {
+      orchestrator: config.orchestrator,
+      executors: config.executors.slice(1), // removed index 0 (model-2 / Specialist-1); index 0 is now model-3 / Specialist-2
+      strategy: "adaptive" as const,
+      verificationPolicy: "auto" as const,
+      workspaceAccess: "workspace-write" as const,
+      maxWaves: 4,
+      maxParallel: 4,
+    };
+    const resolvedAfterRemove = resolveOrchestratorEnsemble({
+      draft: draftAfterRemove0,
+      blueprint, // STALE blueprint still has 5 executors starting with model-2!
+      catalog,
+      hasWorkspace: true,
+    });
+    assert.equal(resolvedAfterRemove.blueprintMatchesDraft, false);
+    assert.equal(resolvedAfterRemove.executors.length, 4);
+    assert.equal(resolvedAfterRemove.executors[0]?.modelId, "model-3");
+    assert.equal(resolvedAfterRemove.executors[0]?.displayLabel, "Specialist-2", "must NOT bleed deleted Specialist-1 onto slot 0");
+
+    // 2b. Workspace-access clamping over stale blueprint: switching workspaceAccess -> "read-only" OR switching
+    //     to a General route (hasWorkspace=false) MUST immediately clamp stale "workspace-write" -> "read-only"!
+    const draftReadOnly = {
+      orchestrator: config.orchestrator,
+      executors: bp5.executors.map((ex) => ({
+        agentKey: ex.agentKey,
+        providerId: ex.providerId,
+        accountId: ex.accountId,
+        modelId: ex.modelId,
+        executionMode: "workspace-write" as const,
+      })),
+      strategy: "adaptive" as const,
+      verificationPolicy: "auto" as const,
+      workspaceAccess: "read-only" as const,
+      maxWaves: 4,
+      maxParallel: 4,
+    };
+    const resolvedReadOnly = resolveOrchestratorEnsemble({
+      draft: draftReadOnly,
+      blueprint: bp5, // STALE blueprint still has all 5 executors as workspace-write!
+      catalog,
+      hasWorkspace: true,
+    });
+    assert.ok(
+      resolvedReadOnly.executors.every((ex) => ex.executionMode !== "workspace-write"),
+      "no executor may remain workspace-write when workspaceAccess=read-only",
+    );
+    assert.ok(
+      resolvedReadOnly.executors.filter((ex) => ex.supportsTools && !ex.isVisual).every((ex) => ex.executionMode === "read-only"),
+      "all tool-capable write executors must immediately clamp to read-only when workspaceAccess=read-only",
+    );
+    assert.ok(
+      resolvedReadOnly.executors.some((ex) => ex.isVisual && ex.executionMode === "visual"),
+      "visual executors stay visual when workspaceAccess=read-only",
+    );
+    assert.ok(
+      resolvedReadOnly.executors.some((ex) => !ex.supportsTools && !ex.isVisual && ex.executionMode === "pure-inference"),
+      "pure-inference executors stay pure-inference when workspaceAccess=read-only",
+    );
+
+    const resolvedGeneral = resolveOrchestratorEnsemble({
+      draft: { ...draftReadOnly, workspaceAccess: "workspace-write" },
+      blueprint: bp5,
+      catalog,
+      hasWorkspace: false,
+    });
+    assert.ok(
+      resolvedGeneral.executors.every((ex) => ex.executionMode !== "workspace-write"),
+      "no executor may remain workspace-write on non-workspace General/Home routes",
+    );
+    assert.ok(
+      resolvedGeneral.executors.filter((ex) => ex.supportsTools && !ex.isVisual).every((ex) => ex.executionMode === "read-only"),
+      "all tool-capable write executors must immediately clamp to read-only on non-workspace General/Home routes",
+    );
+
+    // 2c. Duplicate model slot-0 removal: removing slot 0 when two identical tool-capable models exist preserves slot 1's role & mode
+    const dupModel = catalog.models[2]!;
+    const dupDraft = {
+      orchestrator: config.orchestrator,
+      executors: [
+        { agentKey: "exec_1", providerId: dupModel.providerId, accountId: dupModel.accountId, modelId: dupModel.modelId, role: "Second Critic", executionMode: "read-only" as const },
+      ],
+      strategy: "adaptive" as const,
+      verificationPolicy: "auto" as const,
+      workspaceAccess: "workspace-write" as const,
+      maxWaves: 4,
+      maxParallel: 4,
+    };
+    const staleDupBlueprint: OrchestratorTeamBlueprint = {
+      ...blueprint,
+      executors: [
+        { ...blueprint.executors[1]!, agentKey: "exec_1", callsign: "DUP-1", role: "First Writer", executionMode: "workspace-write" },
+        { ...blueprint.executors[1]!, agentKey: "exec_2", callsign: "DUP-2", role: "Second Critic", executionMode: "read-only" },
+      ],
+    };
+    const resolvedDupAfterRemove = resolveOrchestratorEnsemble({
+      draft: dupDraft,
+      blueprint: staleDupBlueprint,
+      catalog,
+      hasWorkspace: true,
+    });
+    assert.equal(resolvedDupAfterRemove.executors.length, 1);
+    assert.equal(resolvedDupAfterRemove.executors[0]?.role, "Second Critic");
+    assert.equal(resolvedDupAfterRemove.executors[0]?.executionMode, "read-only");
+
+    // 3. Run Monitor (crewView) orders dispatches in user roster order AND prints 0..100 convergence truthfully (not 8500%!)
+    const sess: SessionSummary = {
+      sessionId: "s1", cwd: "/work", title: "Test", titleSource: "user", turnCount: 1,
+      modelId: "gpt-6.3-astra", origin: "ancilla", archived: false,
+      createdAt: baseIso, activityAt: baseIso,
+      settled: false, settledAt: null, unsettledAt: null, sandboxDisabled: false, accountId: null, live: null,
+    };
+    const doneRun5: OrchestratorRunView = {
+      ...liveRun5,
+      status: "completed",
+      phase: "done",
+      synthesis: "Complete",
+      endedAt: "2026-12-12T20:03:00.000Z",
+      convergence: {
+        score: 88,
+        status: "converged",
+        recommendation: "ready-to-synthesize",
+        rationale: "All 5 converged",
+        verificationCoverage: 1,
+        agreementScore: 0.94,
+        diversityScore: 0.85,
+        marginalGain: 0.05,
+        missionCoverage: 1,
+        certaintyScore: 0.92,
+        unresolvedContradictions: 0,
+        openUncertainties: 0,
+      },
+    };
+    const vm = crewView(emptyFold(), sess, Date.UTC(2026, 11, 12, 20, 4, 0), { orchestratorRuns: [doneRun5] });
+    const wave1Agents = vm.runs[0]!.phases[0]!.agents.map((a) => a.orchestrator?.callsign);
+    assert.deepEqual(wave1Agents, ["GPT-SOL", "MEDGEMMA", "MEDGEMMA-2", "SONNET", "ASTRA"]);
+    assert.ok(vm.runs[0]!.report?.summary?.includes("Convergence 88%"), `expected Convergence 88%, got ${vm.runs[0]!.report?.summary}`);
+    assert.ok(!vm.runs[0]!.report?.summary?.includes("8800%"), "must never multiply 0..100 convergence score by 100");
   });
 });

@@ -177,7 +177,7 @@ fun RunsScreen(
                             )
                         }
                         Text(
-                            text = "Start a multi-model Orchestrator run on Ancilla Desktop to follow bilateral Lead-to-Specialist wave dispatch, cross-family verification, Harbor E_strict checks, and convergence live from your phone.",
+                            text = "Start a multi-model Orchestrator run on Ancilla Desktop to follow Lead-to-Specialist-to-Synthesis wave dispatch, cross-family verification, Harbor E_strict checks, and convergence live from your phone.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -383,6 +383,7 @@ private fun OrchestratorRunCard(
                             }
                             WaveDetailCard(
                                 wave = wave,
+                                executors = run.executors,
                                 defaultCollapsed = run.waves.size > 1 && !isLatestWave && !hasActiveOrFailed,
                             )
                         }
@@ -441,17 +442,22 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
         0.5f
     }
 
-    val visibleExecutors = run.executors.take(5)
-    val overflowCount = (run.executors.size - visibleExecutors.size).coerceAtLeast(0)
+    val visibleExecutors = run.executors
     val latestDispatchByCallsign = remember(run.waves) {
         val map = LinkedHashMap<String, OrchestratorDispatchSummary>()
         for (w in run.waves) {
             for (d in w.dispatches) {
-                map[d.callsign] = d
+                val key = d.callsign.trim().lowercase(Locale.US)
+                if (key.isNotEmpty()) map[key] = d
             }
         }
         map
     }
+    val participationBadge = remember(run.executors, run.waves) {
+        RunMonitorFormatters.participationBadgeText(run)
+    }
+    val synthActive = run.isLive && run.phase.equals("synthesizing", ignoreCase = true)
+    val synthDone = !run.synthesisPreview.isNullOrBlank() || run.status.equals("completed", ignoreCase = true)
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -488,15 +494,16 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     )
                 }
                 RunMicroChip(
-                    text = "${run.lead.locality.uppercase(Locale.US)} · ${run.executors.size} spec",
+                    text = "${run.lead.locality.uppercase(Locale.US)} · $participationBadge",
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
-            // Bilateral Lead -> Specialist Synaptic Flow Canvas
-            val canvasHeight = (44 + visibleExecutors.size * 14).coerceIn(66, 122).dp
+            // Unified Left-to-Right Lead -> ALL Selected Specialists -> Synthesis Synaptic Flow Canvas
+            val canvasHeight = (44 + visibleExecutors.size * 15).coerceIn(68, 176).dp
             val tracePath = remember { Path() }
+            val convPath = remember { Path() }
             val diamondPath = remember { Path() }
 
             Canvas(
@@ -506,8 +513,9 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
             ) {
                 val w = size.width
                 val h = size.height
-                val leadPt = Offset(w * 0.14f, h * 0.5f)
-                val execX = w * 0.86f
+                val leadPt = Offset(w * 0.10f, h * 0.5f)
+                val execX = w * 0.50f
+                val synthPt = Offset(w * 0.90f, h * 0.5f)
                 val count = visibleExecutors.size.coerceAtLeast(1)
 
                 // Lead ambient aura
@@ -519,26 +527,55 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                             Color.Transparent,
                         ),
                         center = leadPt,
-                        radius = 22.dp.toPx(),
+                        radius = 20.dp.toPx(),
                     ),
-                    radius = 22.dp.toPx(),
+                    radius = 20.dp.toPx(),
                     center = leadPt,
                 )
 
+                // Synthesis ambient aura
+                val synthColor = when {
+                    synthDone -> AncillaPalette.BioEmerald
+                    synthActive -> AncillaPalette.LuminousCyan
+                    else -> AncillaPalette.InkMuted
+                }
+                if (synthDone || synthActive) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                synthColor.copy(alpha = 0.36f),
+                                AncillaPalette.BioEmerald.copy(alpha = 0.10f),
+                                Color.Transparent,
+                            ),
+                            center = synthPt,
+                            radius = 20.dp.toPx(),
+                        ),
+                        radius = 20.dp.toPx(),
+                        center = synthPt,
+                    )
+                }
+
                 visibleExecutors.forEachIndexed { idx, exec ->
                     val frac = if (count == 1) 0.5f else (idx.toFloat() / (count - 1).toFloat())
-                    val targetY = h * (0.18f + frac * 0.64f)
+                    val targetY = h * (0.14f + frac * 0.72f)
                     val targetPt = Offset(execX, targetY)
                     val modeColor = executionModeColor(exec.mode)
-                    val dispatch = latestDispatchByCallsign[exec.callsign]
+                    val dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)]
                     val isDispatchRunning = dispatch?.status.equals("running", ignoreCase = true) ||
-                        (run.isLive && dispatch == null)
+                        (run.isLive && dispatch == null && run.waves.isEmpty())
+                    val isDispatchCompleted = dispatch?.status.equals("completed", ignoreCase = true)
                     val isDispatchFailed = dispatch?.status.equals("failed", ignoreCase = true) ||
                         dispatch?.status.equals("timed_out", ignoreCase = true)
-                    val traceColor = if (isDispatchFailed) AncillaPalette.CoralRed else modeColor
+                    val traceColor = when {
+                        isDispatchFailed -> AncillaPalette.CoralRed
+                        isDispatchCompleted -> AncillaPalette.BioEmerald
+                        isDispatchRunning -> AncillaPalette.LuminousCyan
+                        else -> modeColor
+                    }
 
-                    val c1 = Offset(w * 0.44f, leadPt.y)
-                    val c2 = Offset(w * 0.56f, targetPt.y)
+                    // Left fan-out conduit (Lead -> Specialist)
+                    val c1 = Offset(w * 0.27f, leadPt.y)
+                    val c2 = Offset(w * 0.33f, targetPt.y)
 
                     tracePath.rewind()
                     tracePath.moveTo(leadPt.x, leadPt.y)
@@ -546,21 +583,35 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
 
                     drawPath(
                         path = tracePath,
-                        color = traceColor.copy(alpha = if (isDispatchRunning) 0.72f else 0.34f),
+                        color = traceColor.copy(alpha = if (isDispatchRunning) 0.78f else if (isDispatchCompleted) 0.56f else 0.34f),
                         style = Stroke(
                             width = if (isDispatchRunning) 2.dp.toPx() else 1.25.dp.toPx(),
                             cap = StrokeCap.Round,
                         ),
                     )
 
-                    // Staggered midpoint transistor gate diamond (prevents via overlap at >=3 traces)
-                    val gateT = if (count >= 3) {
-                        if (idx % 2 == 0) 0.44f else 0.56f
-                    } else {
-                        0.5f
-                    }
+                    // Right convergence conduit (Specialist -> Synthesis)
+                    val s1 = Offset(w * 0.67f, targetPt.y)
+                    val s2 = Offset(w * 0.73f, synthPt.y)
+                    convPath.rewind()
+                    convPath.moveTo(targetPt.x, targetPt.y)
+                    convPath.cubicTo(s1.x, s1.y, s2.x, s2.y, synthPt.x, synthPt.y)
+
+                    val convLive = synthActive || (isDispatchCompleted && run.isLive)
+                    val convColor = if (synthDone && isDispatchCompleted) AncillaPalette.BioEmerald else if (convLive) AncillaPalette.LuminousCyan else traceColor
+                    drawPath(
+                        path = convPath,
+                        color = convColor.copy(alpha = if (convLive) 0.72f else if (synthDone) 0.52f else 0.24f),
+                        style = Stroke(
+                            width = if (convLive) 1.8.dp.toPx() else 1.1.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        ),
+                    )
+
+                    // Planar transistor gate diamond column where fan-out curves are well separated
+                    val gateT = if (count == 1) 0.5f else 0.64f
                     val mid = cubicPoint(leadPt, c1, c2, targetPt, gateT)
-                    val gateR = 3.2.dp.toPx()
+                    val gateR = 2.8.dp.toPx()
                     diamondPath.rewind()
                     diamondPath.moveTo(mid.x, mid.y - gateR)
                     diamondPath.lineTo(mid.x + gateR, mid.y)
@@ -569,50 +620,98 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     diamondPath.close()
                     drawPath(path = diamondPath, color = traceColor.copy(alpha = 0.85f))
 
-                    // Animated photonic impulse packet for live dispatches
-                    if (run.isLive) {
-                        val packetT = (pulseT + idx * 0.21f) % 1f
+                    // Animated photonic impulse packets for live fan-out & convergence
+                    if (run.isLive && isDispatchRunning) {
+                        val packetT = (pulseT + idx * 0.19f) % 1f
                         val packetPt = cubicPoint(leadPt, c1, c2, targetPt, packetT)
                         drawCircle(
                             color = Color(0xFFF0FDFA),
-                            radius = 2.8.dp.toPx(),
+                            radius = 2.5.dp.toPx(),
                             center = packetPt,
                         )
                         drawCircle(
                             color = traceColor.copy(alpha = 0.45f),
-                            radius = 6.dp.toPx(),
+                            radius = 5.5.dp.toPx(),
                             center = packetPt,
+                        )
+                    }
+                    if (convLive) {
+                        val convT = (pulseT + idx * 0.23f + 0.4f) % 1f
+                        val convPt = cubicPoint(targetPt, s1, s2, synthPt, convT)
+                        drawCircle(
+                            color = Color(0xFFF0FDFA),
+                            radius = 2.2.dp.toPx(),
+                            center = convPt,
                         )
                     }
 
                     // Specialist terminal node
                     drawCircle(
                         color = traceColor.copy(alpha = 0.22f),
-                        radius = 8.dp.toPx(),
+                        radius = 7.dp.toPx(),
                         center = targetPt,
                     )
                     drawCircle(
                         color = traceColor,
-                        radius = 4.2.dp.toPx(),
+                        radius = 3.8.dp.toPx(),
                         center = targetPt,
                     )
                 }
 
-                // Lead nucleus double ring
+                // Left: Lead nucleus double ring
                 drawCircle(
                     color = AncillaPalette.BioEmerald,
-                    radius = 9.5.dp.toPx(),
+                    radius = 8.5.dp.toPx(),
                     center = leadPt,
                     style = Stroke(width = 1.8.dp.toPx()),
                 )
                 drawCircle(
                     color = Color(0xFFF0FDFA),
-                    radius = 4.2.dp.toPx(),
+                    radius = 3.8.dp.toPx(),
                     center = leadPt,
+                )
+
+                // Right: Emergence Synthesis nucleus double ring
+                drawCircle(
+                    color = synthColor,
+                    radius = 8.5.dp.toPx(),
+                    center = synthPt,
+                    style = Stroke(width = if (synthDone || synthActive) 1.8.dp.toPx() else 1.25.dp.toPx()),
+                )
+                drawCircle(
+                    color = if (synthDone || synthActive) Color(0xFFF0FDFA) else synthColor.copy(alpha = 0.65f),
+                    radius = 3.4.dp.toPx(),
+                    center = synthPt,
                 )
             }
 
-            // Executor chips with locality, execution mode, and vision markers
+            // Stage axis caption aligning Canvas endpoints cleanly with Desktop (Lead -> Specialists -> Synthesis)
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "LEAD",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AncillaPalette.BioEmerald,
+                    maxLines = 1,
+                )
+                Text(
+                    text = "SPECIALISTS (${visibleExecutors.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Text(
+                    text = if (synthDone) "CONVERGED" else if (synthActive) "MERGING" else "SYNTHESIS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (synthDone) AncillaPalette.BioEmerald else if (synthActive) AncillaPalette.LuminousCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+
+            // ALL Selected Executor chips (1..8, zero omission) with callsign, display label, mode & locality
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -620,14 +719,7 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                 for (exec in visibleExecutors) {
                     ExecutorChip(
                         executor = exec,
-                        dispatch = latestDispatchByCallsign[exec.callsign],
-                    )
-                }
-                if (overflowCount > 0) {
-                    RunMicroChip(
-                        text = "+$overflowCount more",
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)],
                     )
                 }
             }
@@ -641,7 +733,15 @@ private fun ExecutorChip(
     dispatch: OrchestratorDispatchSummary?,
 ) {
     val modeColor = executionModeColor(executor.mode)
-    val label = executor.displayLabel.ifBlank { executor.callsign.ifBlank { executor.agentKey } }
+    val callsign = executor.callsign.trim()
+    val displayName = executor.displayLabel.trim()
+    val primaryLabel = when {
+        callsign.isNotEmpty() && displayName.isNotEmpty() && !callsign.equals(displayName, ignoreCase = true) ->
+            "$callsign · ${displayName.take(20)}"
+        displayName.isNotEmpty() -> displayName.take(24)
+        callsign.isNotEmpty() -> callsign.take(24)
+        else -> executor.agentKey.take(24)
+    }
     Surface(
         color = modeColor.copy(alpha = 0.12f),
         shape = MaterialTheme.shapes.extraSmall,
@@ -660,7 +760,7 @@ private fun ExecutorChip(
             )
             Text(
                 text = buildString {
-                    append(label.take(24))
+                    append(primaryLabel)
                     append(" · ")
                     append(shortMode(executor.mode))
                     if (RunMonitorFormatters.isNonCloudLocality(executor.locality)) {
@@ -909,13 +1009,17 @@ private fun KpiCell(
 @Composable
 private fun WaveDetailCard(
     wave: OrchestratorWaveSummary,
+    executors: List<OrchestratorExecutorSummary> = emptyList(),
     defaultCollapsed: Boolean = false,
 ) {
     var userExpanded by remember(wave.wave, wave.kind) { mutableStateOf<Boolean?>(null) }
     val isOpen = userExpanded ?: !defaultCollapsed
-    val completedCount = wave.dispatches.count { it.status.equals("completed", ignoreCase = true) }
-    val runningCount = wave.dispatches.count { it.status.equals("running", ignoreCase = true) }
-    val failedCount = wave.dispatches.count {
+    val orderedDispatches = remember(wave.dispatches, executors) {
+        RunMonitorFormatters.orderDispatchesByRoster(wave.dispatches, executors)
+    }
+    val completedCount = orderedDispatches.count { it.status.equals("completed", ignoreCase = true) }
+    val runningCount = orderedDispatches.count { it.status.equals("running", ignoreCase = true) }
+    val failedCount = orderedDispatches.count {
         it.status.equals("failed", ignoreCase = true) || it.status.equals("timed_out", ignoreCase = true)
     }
     val summaryText = when {
@@ -991,7 +1095,7 @@ private fun WaveDetailCard(
                 exit = fadeOut() + shrinkVertically(),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (d in wave.dispatches) {
+                    for (d in orderedDispatches) {
                         DispatchRow(dispatch = d)
                     }
                 }
@@ -1040,7 +1144,7 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
                             .background(statusColor),
                     )
                     Text(
-                        text = dispatch.displayLabel.ifBlank { dispatch.callsign },
+                        text = RunMonitorFormatters.formatDispatchTitle(dispatch.callsign, dispatch.displayLabel),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -1207,6 +1311,63 @@ internal object RunMonitorFormatters {
         }
     }
 
+    fun formatDispatchTitle(callsign: String, displayLabel: String): String {
+        val cs = callsign.trim()
+        val lbl = displayLabel.trim()
+        return when {
+            cs.isNotEmpty() && lbl.isNotEmpty() && !cs.equals(lbl, ignoreCase = true) -> "$cs · $lbl"
+            lbl.isNotEmpty() -> lbl
+            cs.isNotEmpty() -> cs
+            else -> "Specialist"
+        }
+    }
+
+    fun participationBadgeText(run: OrchestratorRunSummary): String {
+        val total = run.executors.size
+        if (total == 0) return "0 agents"
+        if (run.waves.isEmpty()) return "$total/$total armed"
+        val dispatched = HashSet<String>()
+        for (w in run.waves) {
+            for (d in w.dispatches) {
+                val cs = d.callsign.trim().lowercase(Locale.US)
+                if (cs.isNotEmpty()) dispatched.add(cs)
+            }
+        }
+        val active = run.executors.count { ex ->
+            val cs = ex.callsign.trim().lowercase(Locale.US)
+            cs.isNotEmpty() && dispatched.contains(cs)
+        }
+        val standby = (total - active).coerceAtLeast(0)
+        return if (standby == 0) {
+            "$active/$total agents"
+        } else {
+            "$active/$total active · $standby standby"
+        }
+    }
+
+    fun orderDispatchesByRoster(
+        dispatches: List<OrchestratorDispatchSummary>,
+        executors: List<OrchestratorExecutorSummary>,
+    ): List<OrchestratorDispatchSummary> {
+        if (dispatches.size <= 1 || executors.isEmpty()) return dispatches
+        val rankByCallsign = LinkedHashMap<String, Int>(executors.size)
+        executors.forEachIndexed { idx, ex ->
+            val cs = ex.callsign.trim().lowercase(Locale.US)
+            if (cs.isNotEmpty() && !rankByCallsign.containsKey(cs)) {
+                rankByCallsign[cs] = idx
+            }
+        }
+        return dispatches
+            .withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<OrchestratorDispatchSummary>>(
+                    { rankByCallsign[it.value.callsign.trim().lowercase(Locale.US)] ?: executors.size },
+                    { it.index },
+                ),
+            )
+            .map { it.value }
+    }
+
     fun computeRunProgress(run: OrchestratorRunSummary): Float {
         val st = run.status.lowercase(Locale.US)
         if (st == "completed" || run.phase.equals("done", ignoreCase = true)) return 1f
@@ -1246,18 +1407,18 @@ private fun runStatusStyle(status: String, amber: Color): RunStatusVisual = when
 }
 
 private fun executionModeColor(mode: String): Color = when (mode.lowercase(Locale.US)) {
-    "workspace-write" -> AncillaPalette.LuminousCyan
-    "read-only" -> AncillaPalette.BioEmerald
+    "workspace-write" -> AncillaPalette.BioEmerald
+    "read-only" -> AncillaPalette.LuminousCyan
     "pure-inference" -> AncillaPalette.ElectricIndigo
-    "visual" -> Color(0xFFA78BFA)
+    "visual" -> Color(0xFFF59E0B)
     else -> AncillaPalette.LuminousCyan
 }
 
 private fun shortMode(mode: String): String = when (mode.lowercase(Locale.US)) {
-    "workspace-write" -> "write"
-    "read-only" -> "verify"
-    "pure-inference" -> "infer"
-    "visual" -> "vision"
+    "workspace-write" -> "Write"
+    "read-only" -> "Read"
+    "pure-inference" -> "Pure"
+    "visual" -> "Visual"
     else -> mode
 }
 

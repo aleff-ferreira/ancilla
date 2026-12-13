@@ -1674,5 +1674,52 @@ describe("orchestrator React component rendering (SSR)", () => {
       [{ ...interruptedCalmRun, status: "running", phase: "planning", endedAt: null }],
     );
     assert.equal(sseResumed[0]?.status, "running");
+
+    // Navigating between a General/Home route (hasWorkspace=false) and a Project workspace thread (hasWorkspace=true)
+    // must automatically recompile the orchestrator blueprint with the new route's hasWorkspace context.
+    const compileCalls: boolean[] = [];
+    const routeClient = new Proxy(
+      {
+        subscribe: () => () => {},
+        async compileOrchestratorBlueprint(req: { hasWorkspace?: boolean }) {
+          compileCalls.push(Boolean(req.hasWorkspace));
+          return { blueprint: bp, config: cfg };
+        },
+        async readThread() {
+          return { items: [], closed: false, truncated: false, attachments: [], shellRuns: [], researchRuns: [], orchestratorRuns: [] };
+        },
+      },
+      {
+        get(target, prop, recv) {
+          if (prop in target) return Reflect.get(target, prop, recv);
+          return async () => ({});
+        },
+      },
+    ) as unknown as AncillaClient;
+    const routeCtrl = new AncillaController(routeClient, platform);
+    routeCtrl.store.set((s) => ({
+      ...s,
+      sessionsLoaded: true,
+      route: { kind: "home" },
+      sessions: { "s-orch": SESSION },
+      orchestratorMode: true,
+      orchestratorCatalog: catalog,
+      orchestratorBlueprint: bp,
+      orchestratorDraft: {
+        orchestrator: cfg.orchestrator,
+        executors: cfg.executors,
+        strategy: cfg.strategy,
+        verificationPolicy: cfg.verificationPolicy,
+        workspaceAccess: cfg.workspaceAccess,
+        maxWaves: cfg.maxWaves,
+        maxParallel: cfg.maxParallel,
+      },
+    }));
+    routeCtrl.openThread("s-orch");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(compileCalls, [true], "navigating from Home to Workspace thread must recompile blueprint with hasWorkspace=true");
+    routeCtrl.navigate({ kind: "home" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(compileCalls, [true, false], "navigating back to Home must recompile blueprint with hasWorkspace=false");
   });
 });

@@ -4,16 +4,23 @@ import {
   EXECUTOR_MODE_OPTIONS,
   ORCHESTRATOR_ACCESS_OPTIONS,
   ORCHESTRATOR_HEDGE_OPTIONS,
+  ORCHESTRATOR_MAX_EXECUTORS,
   ORCHESTRATOR_RECOVERY_OPTIONS,
   ORCHESTRATOR_REGIME_OPTIONS,
   ORCHESTRATOR_STRATEGIES,
   ORCHESTRATOR_VERIFICATION_OPTIONS,
+  ensembleFromBlueprint,
   filterOrchestratorCatalog,
   formatContextCompact,
   groupCatalogByAccount,
+  nextExecutorExecutionMode,
+  resolveOrchestratorEnsemble,
+  resolveOrchestratorHasWorkspace,
   selectionRefKey,
+  shortExecutionModeLabel,
   type CatalogFilterCategory,
   type OrchestratorDraftState,
+  type ResolvedOrchestratorEnsemble,
 } from "../../model/orchestrator.js";
 import type {
   OrchestratorCatalogEntry,
@@ -54,64 +61,76 @@ function truncateLabel(text: string, maxChars: number): string {
   return `${clean.slice(0, maxChars - 1).replace(/[-_\s]+$/, "")}…`;
 }
 
+function evalHorizontalCubic(
+  sx: number,
+  sy: number,
+  cx: number,
+  ex: number,
+  ey: number,
+  t: number,
+): { x: number; y: number } {
+  const u = 1 - t;
+  const x = u * u * u * sx + 3 * u * u * t * cx + 3 * u * t * t * cx + t * t * t * ex;
+  const y = u * u * u * sy + 3 * u * u * t * sy + 3 * u * t * t * ey + t * t * t * ey;
+  return { x, y };
+}
+
 /**
- * Living Neural Topology Graph illustrating the Lead -> Executors intelligence flow
- * with animated electrical filaments, photonic energy packets, synthesis feedback sparks,
- * and shimmering cross-family verification resonance arcs.
+ * Unified Left-to-Right Living Neural Topology Graph illustrating the exact flow across all panels:
+ *   [LEAD CORE] ---> [ALL 1..8 SELECTED EXECUTORS in exact user roster order] ---> [EMERGENCE Synthesis]
+ *
+ * 100% planar at every ensemble size (1..8) with zero tier-splitting, zero crossing wires,
+ * non-colliding staggered micro-transistor switching gates, photonic energy packets, and
+ * cross-family verification resonance links.
  */
-export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeamBlueprint }) {
+export function NeuralTopologyGraph({
+  blueprint,
+  ensemble,
+  strategyLabel,
+}: {
+  blueprint?: OrchestratorTeamBlueprint | null;
+  ensemble?: ResolvedOrchestratorEnsemble | null;
+  strategyLabel?: string;
+}) {
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "topo";
   const edgeGradId = `orch-edge-grad-${uid}`;
+  const convGradId = `orch-conv-grad-${uid}`;
   const glowId = `orch-topo-glow-${uid}`;
   const leadAuraId = `orch-topo-aura-${uid}`;
+  const synthAuraId = `orch-topo-synth-${uid}`;
+  const gridPatId = `orch-topo-grid-${uid}`;
 
-  const execs = blueprint.executors;
+  const resolved = ensemble ?? (blueprint ? ensembleFromBlueprint(blueprint) : null);
+  if (!resolved) return null;
+
+  const execs = resolved.executors;
   const count = execs.length;
-  const width = 500;
-  const twoTier = count >= 5;
-  const height = twoTier ? 236 : 172;
-  const leadX = width / 2;
-  const leadY = 34;
-  const leadHalfW = 112;
+  const width = 580;
+  const dense = count >= 6;
+  const nodeH = dense ? 34 : 38;
+  const rowPitch = dense ? 40 : 46;
+  const topPad = 30;
+  const botPad = 18;
+  const height = Math.max(138, topPad + botPad + Math.max(1, count) * rowPitch);
+  const midY = height / 2;
 
-  const topCount = twoTier ? Math.ceil(count / 2) : count;
-  const maxCols = Math.max(1, topCount);
-  const gapX = twoTier ? (maxCols >= 4 ? 10 : 16) : 14;
-  const maxUsableW = twoTier ? 416 : 464;
-  const nodeW = Math.min(
-    count <= 3 ? 116 : 106,
-    Math.max(72, Math.floor((maxUsableW - (maxCols - 1) * gapX) / maxCols)),
-  );
-  const nodeH = 28;
+  const leadW = 128;
+  const leadX = 72; // x: 8..136
+  const execW = 216;
+  const centerX = 294; // x: 186..402
+  const synthW = 120;
+  const synthX = 512; // x: 452..572
 
-  const layoutRow = (rowCount: number, y: number): Array<{ x: number; y: number }> => {
-    if (rowCount <= 0) return [];
-    const totalW = rowCount * nodeW + (rowCount - 1) * gapX;
-    const startX = (width - totalW) / 2 + nodeW / 2;
-    return Array.from({ length: rowCount }, (_, i) => ({
-      x: startX + i * (nodeW + gapX),
-      y,
-    }));
-  };
+  const totalStackH = Math.max(0, (count - 1) * rowPitch);
+  const startY = midY - totalStackH / 2;
 
-  const execPositions = (() => {
-    if (count === 0) return [];
-    if (!twoTier) {
-      const coords = layoutRow(count, 130);
-      return execs.map((ex, i) => ({ ex, x: coords[i]!.x, y: coords[i]!.y, row: 0, rowIdx: i, rowLen: count, idx: i }));
-    }
-    const botCount = count - topCount;
-    const topCoords = layoutRow(topCount, 114);
-    const botCoords = layoutRow(botCount, 196);
-    return execs.map((ex, i) => {
-      if (i < topCount) {
-        return { ex, x: topCoords[i]!.x, y: topCoords[i]!.y, row: 0, rowIdx: i, rowLen: topCount, idx: i };
-      }
-      const bi = i - topCount;
-      return { ex, x: botCoords[bi]!.x, y: botCoords[bi]!.y, row: 1, rowIdx: bi, rowLen: botCount, idx: i };
-    });
-  })();
+  const execPositions = execs.map((ex, idx) => ({
+    ex,
+    idx,
+    x: centerX,
+    y: startY + idx * rowPitch,
+  }));
 
   const modeColor = (mode: OrchestratorExecutorMode): string =>
     mode === "visual"
@@ -122,22 +141,39 @@ export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeam
           ? "var(--brand)"
           : "var(--cyber)";
 
+  const resolvedStrategyShort =
+    strategyLabel ??
+    ORCHESTRATOR_STRATEGIES.find((s) => s.value === resolved.strategy)?.short ??
+    "Adaptive";
+
   return (
-    <div className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-3 py-2.5">
+    <div
+      className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-3 py-2.5"
+      data-topology-orientation="left-to-right"
+      data-topology-executor-count={count}
+    >
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className={cn("block w-full select-none", twoTier ? "h-[222px]" : "h-[168px]")}
+        className="block h-auto w-full select-none"
         role="img"
-        aria-label={`Neural topology: ${blueprint.orchestrator.displayLabel} orchestrating ${count} executor models`}
+        aria-label={`Neural topology: ${resolved.lead.displayLabel} orchestrating ${count} executor model${count === 1 ? "" : "s"} into Synthesis`}
       >
         <defs>
-          <linearGradient id={edgeGradId} x1="40" y1={leadY} x2={width - 40} y2={height - 20} gradientUnits="userSpaceOnUse">
+          <pattern id={gridPatId} width="18" height="18" patternUnits="userSpaceOnUse">
+            <circle cx="9" cy="9" r="0.65" fill="var(--cyber)" opacity="0.13" />
+          </pattern>
+          <linearGradient id={edgeGradId} x1={leadX + leadW / 2} y1={midY} x2={centerX - execW / 2} y2={midY} gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
             <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.95" />
             <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.92" />
           </linearGradient>
+          <linearGradient id={convGradId} x1={centerX + execW / 2} y1={midY} x2={synthX - synthW / 2} y2={midY} gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.88" />
+            <stop offset="58%" stopColor="var(--ok)" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.95" />
+          </linearGradient>
           <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="2.4" result="blur" />
+            <feGaussianBlur stdDeviation="2.2" result="blur" />
             <feMerge>
               <feMergeNode in="blur" />
               <feMergeNode in="SourceGraphic" />
@@ -148,145 +184,202 @@ export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeam
             <stop offset="62%" stopColor="var(--cyber)" stopOpacity="0.08" />
             <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
           </radialGradient>
+          <radialGradient id={synthAuraId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="var(--ok)" stopOpacity="0.24" />
+            <stop offset="62%" stopColor="var(--cyber)" stopOpacity="0.08" />
+            <stop offset="100%" stopColor="var(--ok)" stopOpacity="0" />
+          </radialGradient>
         </defs>
 
-        {/* Ambient energy field around Lead Nucleus */}
-        <ellipse cx={leadX} cy={leadY} rx={142} ry={30} fill={`url(#${leadAuraId})`} className="orch-nucleus-halo" />
+        {/* Subtle silicon-die micro-substrate */}
+        <rect x="0" y="0" width={width} height={height} fill={`url(#${gridPatId})`} opacity="0.72" />
 
-        {/* Cross-family verification shimmering lateral resonance arcs */}
+        {/* Ambient energy fields around Lead & Emergence nuclei */}
+        <ellipse cx={leadX} cy={midY} rx={leadW * 0.68} ry={34} fill={`url(#${leadAuraId})`} className="orch-nucleus-halo" />
+        <ellipse cx={synthX} cy={midY} rx={synthW * 0.68} ry={32} fill={`url(#${synthAuraId})`} />
+
+        {/* Center stage column caption */}
+        <text
+          x={centerX}
+          y={14}
+          textAnchor="middle"
+          fill="var(--fg-subtle)"
+          fontSize="8.5"
+          fontWeight="600"
+          letterSpacing="0.07em"
+          fontFamily="var(--font-mono)"
+        >
+          {count > 0 ? `ENSEMBLE SPECIALISTS (${count})` : "ENSEMBLE SPECIALISTS"}
+        </text>
+
+        {/* Cross-family verification vertical micro-resonance bridges between adjacent distinct-family specialists */}
         {execPositions.length >= 2 &&
-          execPositions.slice(0, -1).map((left, idx) => {
-            const right = execPositions[idx + 1]!;
-            if (left.row !== right.row) return null;
-            if (left.ex.profile.family === right.ex.profile.family) return null;
-            const x1 = left.x + nodeW / 2;
-            const x2 = right.x - nodeW / 2;
-            const mx = (x1 + x2) / 2;
-            const arcD = `M ${x1} ${left.y} Q ${mx} ${left.y - 8}, ${x2} ${right.y}`;
+          execPositions.slice(0, -1).map((top, idx) => {
+            const bot = execPositions[idx + 1]!;
+            if (top.ex.executionMode === "visual" || bot.ex.executionMode === "visual") return null;
+            if (top.ex.family === bot.ex.family) return null;
+            const y1 = top.y + nodeH / 2;
+            const y2 = bot.y - nodeH / 2;
+            const my = (y1 + y2) / 2;
             return (
-              <g key={`cross-${left.ex.agentKey}-${right.ex.agentKey}`}>
-                <path
-                  d={arcD}
-                  fill="none"
+              <g key={`cross-${top.ex.key}-${bot.ex.key}`}>
+                <line
+                  x1={centerX}
+                  y1={y1}
+                  x2={centerX}
+                  y2={y2}
                   stroke="var(--ok)"
-                  strokeOpacity="0.55"
+                  strokeOpacity="0.6"
                   strokeWidth="1.25"
-                  strokeDasharray="3 3"
+                  strokeDasharray="2 2"
                   className="orch-verify-arc"
                 />
-                <circle cx={mx} cy={left.y - 4} r={2} fill="var(--ok)" opacity="0.8" />
+                <circle cx={centerX} cy={my} r={1.8} fill="var(--ok)" opacity="0.88" />
               </g>
             );
           })}
 
-        {/* Primary Lead -> Executor living electric & photonic conduits (zero row-collision lateral routing for 2-tier) */}
-        {execPositions.map(({ ex, x, y, row, rowIdx, rowLen, idx }) => {
-          const endY = y - nodeH / 2;
-          let pathD: string;
-          let viaX: number;
-          let viaY: number;
+        {/* Primary Planar Conduits: Lead -> Executor (fan-out) and Executor -> Synthesis (convergence) */}
+        {execPositions.map(({ ex, x, y, idx }) => {
+          const sx = leadX + leadW / 2;
+          const exLeft = x - execW / 2;
+          const cx = (sx + exLeft) / 2;
+          const fanoutPath = `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${y}, ${exLeft} ${y}`;
 
-          if (row === 0) {
-            const startY = leadY + 16;
-            const midY = (startY + endY) / 2;
-            pathD = `M ${leadX} ${startY} C ${leadX} ${midY}, ${x} ${midY}, ${x} ${endY}`;
-            viaX = (leadX + x) / 2;
-            viaY = midY;
-          } else {
-            // Route Tier 2 via planar non-crossing outer silicon bus corridors around Tier 1 -> inter-tier channel -> node top
-            const fromLeft = x <= leadX;
-            const leftCount = execPositions.filter((p) => p.row === 1 && p.x <= leadX).length;
-            const sideLanes = Math.max(1, fromLeft ? leftCount : rowLen - leftCount);
-            const laneOrder = fromLeft ? rowIdx : rowLen - 1 - rowIdx;
-            const laneStep = Math.min(laneOrder, 2);
-            const maxStep = Math.min(sideLanes - 1, 2);
-            const railX = fromLeft ? 14 + laneStep * 7 : width - 14 - laneStep * 7;
-            // Planar nesting: outer rail (laneStep=0) takes lower channel & higher lead pin; inner rail takes upper channel & lower lead pin
-            const channelY = sideLanes <= 1 ? 154 : 158 - laneStep * 9;
-            const pinSpread = maxStep > 0 ? (laneStep - maxStep / 2) * 7 : 0;
-            const startX = fromLeft ? leadX - leadHalfW : leadX + leadHalfW;
-            const startY = leadY + pinSpread;
-            const ctrlOutX = fromLeft ? Math.max(railX, startX - 58) : Math.min(railX, startX + 58);
-            const cornerDir = fromLeft ? 1 : -1;
-            const turnR = 8;
-            const approachX = x - cornerDir * turnR;
-            const canRoundHorizontal = fromLeft ? approachX > railX + turnR : approachX < railX - turnR;
-            if (canRoundHorizontal) {
-              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 42} L ${railX} ${channelY - turnR} Q ${railX} ${channelY}, ${railX + cornerDir * turnR} ${channelY} L ${approachX} ${channelY} Q ${x} ${channelY}, ${x} ${channelY + turnR} L ${x} ${endY}`;
-            } else {
-              pathD = `M ${startX} ${startY} C ${ctrlOutX} ${startY}, ${railX} ${startY + 6}, ${railX} ${startY + 42} L ${railX} ${channelY - turnR} C ${railX} ${channelY + 4}, ${x} ${channelY - 2}, ${x} ${endY}`;
-            }
-            // Place switching gate diamond cleanly on the unobstructed vertical entry into the Tier-2 node
-            viaX = x;
-            viaY = endY - 8;
-          }
+          const sx2 = x + execW / 2;
+          const exSynth = synthX - synthW / 2;
+          const cx2 = (sx2 + exSynth) / 2;
+          const convergePath = `M ${sx2} ${y} C ${cx2} ${y}, ${cx2} ${midY}, ${exSynth} ${midY}`;
+
+          // Place switching gate diamonds in a clean planar transistor column inside the open left corridor [136..186]
+          // where the cubic Bezier fanout has already separated (>25px spacing even at 8 executors)
+          const gateT = count === 1 ? 0.5 : 0.64;
+          const viaPt = evalHorizontalCubic(sx, midY, cx, exLeft, y, gateT);
 
           const stroke = modeColor(ex.executionMode);
-          const delay = `${(idx * 0.36).toFixed(2)}s`;
-          const returnDelay = `${(idx * 0.42 + 0.9).toFixed(2)}s`;
+          const delay = `${(idx * 0.28).toFixed(2)}s`;
+          const convDelay = `${(idx * 0.28 + 0.55).toFixed(2)}s`;
+          const returnDelay = `${(idx * 0.34 + 1.05).toFixed(2)}s`;
+
           return (
-            <g key={`edge-${ex.agentKey}`}>
+            <g key={`edge-${ex.key}`}>
+              {/* Left Fan-Out Conduit (Lead -> Specialist) */}
               <path
-                d={pathD}
+                d={fanoutPath}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
                 strokeWidth="4.2"
-                strokeOpacity={row === 1 ? "0.11" : "0.16"}
+                strokeOpacity="0.15"
                 strokeLinecap="round"
-                strokeLinejoin="round"
               />
               <path
-                d={pathD}
+                d={fanoutPath}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
                 strokeWidth="1.2"
-                strokeOpacity={row === 1 ? "0.52" : "0.68"}
+                strokeOpacity="0.68"
                 strokeLinecap="round"
-                strokeLinejoin="round"
               />
               <path
-                d={pathD}
+                d={fanoutPath}
                 fill="none"
                 stroke={`url(#${edgeGradId})`}
                 strokeWidth="1.65"
                 strokeLinecap="round"
-                strokeLinejoin="round"
                 className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
               />
-              {/* Micro-transistor switching gate via seated in clean unobstructed corridor */}
+
+              {/* Micro-transistor switching gate diamond seated in unobstructed left conduit corridor */}
               <rect
-                x={viaX - 2.2}
-                y={viaY - 2.2}
+                x={viaPt.x - 2.2}
+                y={viaPt.y - 2.2}
                 width="4.4"
                 height="4.4"
                 rx="0.85"
-                transform={`rotate(45 ${viaX} ${viaY})`}
+                transform={`rotate(45 ${viaPt.x} ${viaPt.y})`}
                 fill="var(--bg-raised)"
                 stroke={stroke}
                 strokeWidth="1.05"
                 className="orch-transistor-via"
               />
-              {/* Outbound photonic packet */}
-              <circle r="2.5" fill="var(--photon-core)" stroke="var(--cyber)" strokeWidth="0.85" opacity="0" filter={`url(#${glowId})`} className="orch-photon-packet">
-                <animateMotion dur={row === 1 ? "2.35s" : "1.85s"} begin={delay} repeatCount="indefinite" path={pathD} />
-                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.9;1" dur={row === 1 ? "2.35s" : "1.85s"} begin={delay} repeatCount="indefinite" />
+
+              {/* Outbound photonic packet (Lead -> Specialist) */}
+              <circle
+                r="2.4"
+                fill="var(--photon-core)"
+                stroke="var(--cyber)"
+                strokeWidth="0.85"
+                opacity="0"
+                filter={`url(#${glowId})`}
+                className="orch-photon-packet"
+              >
+                <animateMotion dur="1.8s" begin={delay} repeatCount="indefinite" path={fanoutPath} />
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.8s" begin={delay} repeatCount="indefinite" />
               </circle>
-              {/* Return synthesis resonance spark */}
-              <circle r="1.55" fill={stroke} opacity="0" className="orch-photon-packet">
-                <animateMotion dur={row === 1 ? "3.4s" : "2.95s"} begin={returnDelay} repeatCount="indefinite" calcMode="linear" keyPoints="1;0" keyTimes="0;1" path={pathD} />
-                <animate attributeName="opacity" values="0;0.88;0.88;0" keyTimes="0;0.1;0.9;1" dur={row === 1 ? "3.4s" : "2.95s"} begin={returnDelay} repeatCount="indefinite" />
+
+              {/* Return feedback resonance spark (Specialist -> Lead) */}
+              <circle r="1.45" fill={stroke} opacity="0" className="orch-photon-packet">
+                <animateMotion
+                  dur="3.0s"
+                  begin={returnDelay}
+                  repeatCount="indefinite"
+                  calcMode="linear"
+                  keyPoints="1;0"
+                  keyTimes="0;1"
+                  path={fanoutPath}
+                />
+                <animate attributeName="opacity" values="0;0.84;0.84;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={returnDelay} repeatCount="indefinite" />
+              </circle>
+
+              {/* Right Convergence Conduit (Specialist -> Synthesis) */}
+              <path
+                d={convergePath}
+                fill="none"
+                stroke={`url(#${convGradId})`}
+                strokeWidth="3.6"
+                strokeOpacity="0.12"
+                strokeLinecap="round"
+              />
+              <path
+                d={convergePath}
+                fill="none"
+                stroke={`url(#${convGradId})`}
+                strokeWidth="1.15"
+                strokeOpacity="0.58"
+                strokeLinecap="round"
+              />
+              <path
+                d={convergePath}
+                fill="none"
+                stroke={`url(#${convGradId})`}
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                className={cn("orch-elec-stream", idx % 2 === 0 && "orch-elec-stream-alt")}
+              />
+              <circle
+                r="2.0"
+                fill="var(--photon-core)"
+                stroke="var(--ok)"
+                strokeWidth="0.75"
+                opacity="0"
+                filter={`url(#${glowId})`}
+                className="orch-photon-packet"
+              >
+                <animateMotion dur="2.1s" begin={convDelay} repeatCount="indefinite" path={convergePath} />
+                <animate attributeName="opacity" values="0;0.95;0.95;0" keyTimes="0;0.12;0.88;1" dur="2.1s" begin={convDelay} repeatCount="indefinite" />
               </circle>
             </g>
           );
         })}
 
-        {/* Orchestrator Lead Nucleus */}
-        <g transform={`translate(${leadX}, ${leadY})`}>
+        {/* Left: Sculpted Silicon-Neural Lead Coordinator Nucleus */}
+        <g transform={`translate(${leadX}, ${midY})`}>
+          <title>{`Orchestrator Lead: ${resolved.lead.displayLabel}`}</title>
           <rect
-            x={-115}
-            y={-19}
-            width={230}
-            height={38}
+            x={-leadW / 2 - 3}
+            y={-23}
+            width={leadW + 6}
+            height={46}
             rx={13}
             fill="none"
             stroke="var(--brand)"
@@ -294,80 +387,164 @@ export function NeuralTopologyGraph({ blueprint }: { blueprint: OrchestratorTeam
             strokeWidth="1.2"
             className="orch-nucleus-halo"
           />
+          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
           <rect
-            x={-leadHalfW}
-            y={-16}
-            width={leadHalfW * 2}
-            height={32}
+            x={-leadW / 2}
+            y={-20}
+            width={leadW}
+            height={40}
             rx={10}
             fill="var(--bg-raised)"
             stroke="var(--brand)"
-            strokeWidth="1.5"
+            strokeWidth="1.45"
           />
-          <circle cx={-96} cy={0} r={3.5} fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
-          <text
-            x={-84}
-            y={4}
-            fill="var(--fg)"
-            fontSize="11.5"
-            fontWeight="600"
-            fontFamily="var(--font-mono)"
-          >
-            {truncateLabel(blueprint.orchestrator.displayLabel, 24)}
+          <circle cx={-leadW / 2 + 12} cy={-6.5} r={2.6} fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
+          <text x={-leadW / 2 + 20} y={-3.5} fill="var(--brand-text)" fontSize="8.8" fontWeight="700" letterSpacing="0.06em" fontFamily="var(--font-mono)">
+            LEAD CORE
           </text>
-          <circle cx={0} cy={16} r={2.8} fill="var(--cyber-text)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
-          {twoTier ? (
-            <>
-              <circle cx={-leadHalfW} cy={0} r={2.6} fill="var(--cyber)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
-              <circle cx={leadHalfW} cy={0} r={2.6} fill="var(--cyber)" stroke="var(--bg-raised)" strokeWidth="0.7" filter={`url(#${glowId})`} />
-            </>
-          ) : null}
+          <text x={-leadW / 2 + 11} y={12} fill="var(--fg)" fontSize="10.4" fontWeight="600" fontFamily="var(--font-mono)">
+            {truncateLabel(resolved.lead.displayLabel, 15)}
+          </text>
+          <circle cx={leadW / 2} cy={0} r={2.9} fill="var(--brand)" stroke="var(--bg-raised)" strokeWidth="0.8" filter={`url(#${glowId})`} />
         </g>
 
-        {/* Executor specialist nodes */}
+        {/* Center: ALL Selected Executor Specialist Nodes (1..8 in exact user setup order) */}
         {execPositions.map(({ ex, x, y }) => {
-          const shortName = truncateLabel(ex.callsign, 11);
           const stroke = modeColor(ex.executionMode);
+          const shortMode = shortExecutionModeLabel(ex.executionMode);
+          const topTextY = dense ? -3 : -3.5;
+          const botTextY = dense ? 10.5 : 11.5;
+          const dotY = dense ? -6 : -6.5;
           return (
-            <g key={`node-${ex.agentKey}`} transform={`translate(${x}, ${y})`}>
+            <g
+              key={`node-${ex.key}`}
+              transform={`translate(${x}, ${y})`}
+              data-topology-node-callsign={ex.callsign}
+            >
+              <title>{`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortMode})`}</title>
               <rect
-                x={-nodeW / 2}
+                x={-execW / 2}
                 y={-nodeH / 2}
-                width={nodeW}
+                width={execW}
                 height={nodeH}
-                rx={8}
+                rx={8.5}
                 fill="var(--bg-raised)"
                 stroke={stroke}
-                strokeWidth="1.3"
-                strokeOpacity="0.88"
+                strokeWidth="1.25"
+                strokeOpacity="0.9"
               />
-              <circle cx={0} cy={-nodeH / 2} r={2.1} fill={stroke} />
-              <circle cx={-nodeW / 2 + 10} cy={0} r={2.5} fill={stroke} filter={`url(#${glowId})`} />
+              {/* Docked left input & right output synaptic terminals */}
+              <circle cx={-execW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" />
+              <circle cx={execW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" />
+
+              {/* Top row: mode beacon + Callsign left, Mode tag right */}
+              <circle cx={-execW / 2 + 11} cy={dotY} r={2.4} fill={stroke} filter={`url(#${glowId})`} />
               <text
-                x={5}
-                y={3.5}
-                textAnchor="middle"
+                x={-execW / 2 + 19}
+                y={topTextY}
                 fill="var(--fg)"
-                fontSize="10"
+                fontSize={dense ? "9.6" : "10.2"}
                 fontWeight="600"
                 fontFamily="var(--font-mono)"
               >
-                {shortName}
+                {truncateLabel(ex.callsign, 18)}
+              </text>
+              <text
+                x={execW / 2 - 9}
+                y={topTextY}
+                textAnchor="end"
+                fill={stroke}
+                fontSize="8.6"
+                fontWeight="600"
+                fontFamily="var(--font-mono)"
+              >
+                {shortMode}
+              </text>
+
+              {/* Bottom row: model displayLabel */}
+              <text
+                x={-execW / 2 + 11}
+                y={botTextY}
+                fill="var(--fg-subtle)"
+                fontSize={dense ? "8.6" : "9"}
+                fontWeight="500"
+                fontFamily="var(--font-mono)"
+              >
+                {truncateLabel(ex.displayLabel, 29)}
               </text>
             </g>
           );
         })}
 
+        {/* Right: Sculpted Emergent Synthesis Core */}
+        <g transform={`translate(${synthX}, ${midY})`}>
+          <title>{`Emergent Synthesis (${resolvedStrategyShort})`}</title>
+          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke="var(--brand)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
+          <rect
+            x={-synthW / 2}
+            y={-20}
+            width={synthW}
+            height={40}
+            rx={10}
+            fill="var(--bg-raised)"
+            stroke={count > 0 ? "var(--ok)" : "var(--border-strong)"}
+            strokeWidth={count > 0 ? "1.35" : "1.15"}
+            strokeDasharray={count === 0 ? "3 3" : undefined}
+          />
+          <circle
+            cx={-synthW / 2}
+            cy={0}
+            r={2.8}
+            fill={count > 0 ? "var(--ok)" : "var(--border-strong)"}
+            stroke="var(--bg-raised)"
+            strokeWidth="0.8"
+            filter={count > 0 ? `url(#${glowId})` : undefined}
+          />
+          <text
+            x={0}
+            y={-3.5}
+            textAnchor="middle"
+            fill={count > 0 ? "var(--ok-text)" : "var(--fg-subtle)"}
+            fontSize="8.8"
+            fontWeight="700"
+            letterSpacing="0.06em"
+            fontFamily="var(--font-mono)"
+          >
+            EMERGENCE
+          </text>
+          <text
+            x={0}
+            y={12}
+            textAnchor="middle"
+            fill={count > 0 ? "var(--fg)" : "var(--fg-muted)"}
+            fontSize="10.4"
+            fontWeight="600"
+            fontFamily="var(--font-mono)"
+          >
+            {count > 0 ? "Synthesis" : "Standby"}
+          </text>
+        </g>
+
         {count === 0 ? (
           <text
-            x={width / 2}
-            y={124}
+            x={centerX}
+            y={midY + 4}
             textAnchor="middle"
             fill="var(--fg-subtle)"
-            fontSize="11.5"
+            fontSize="10.5"
             fontFamily="var(--font-sans)"
           >
-            Select 1 or more Executor models on the left to form your neural mesh
+            Select 1+ Executor models on the left
           </text>
         ) : null}
       </svg>
@@ -666,14 +843,7 @@ export function OrchestratorStudioModal() {
   const draft = useApp((s) => s.orchestratorDraft);
   const blueprint = useApp((s) => s.orchestratorBlueprint);
   const blueprintLoading = useApp((s) => s.orchestratorBlueprintLoading);
-  const hasWorkspace = useApp((s) => {
-    if (s.route.kind === "thread") {
-      const sess = s.sessions[s.route.sessionId];
-      return Boolean(sess && sess.scope !== "general" && sess.cwd);
-    }
-    if (s.route.kind === "new") return Boolean(s.route.cwd);
-    return false;
-  });
+  const hasWorkspace = useApp((s) => resolveOrchestratorHasWorkspace(s.route, s.sessions));
 
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<CatalogFilterCategory>("all");
@@ -698,12 +868,22 @@ export function OrchestratorStudioModal() {
 
   const hardware = catalog?.hardware;
   const presets = catalog?.presets ?? [];
+  const strategyLabel = ORCHESTRATOR_STRATEGIES.find((st) => st.value === draft.strategy)?.short ?? "Adaptive";
+  const ensemble = useMemo(
+    () => resolveOrchestratorEnsemble({ draft, blueprint, catalog, hasWorkspace }),
+    [draft, blueprint, catalog, hasWorkspace],
+  );
+  const syncedBlueprint = ensemble.blueprintMatchesDraft ? blueprint : null;
+  const atMaxExecutors = draft.executors.length >= ORCHESTRATOR_MAX_EXECUTORS;
 
   const cycleExecutorMode = (index: number, currentMode: OrchestratorExecutorMode, supportsTools: boolean, isVisual: boolean) => {
-    if (isVisual || !supportsTools) return;
-    const allowed: OrchestratorExecutorMode[] = ["workspace-write", "read-only", "pure-inference"];
-    const nextIdx = (allowed.indexOf(currentMode) + 1) % allowed.length;
-    controller.updateOrchestratorExecutor(index, { executionMode: allowed[nextIdx]! });
+    const nextMode = nextExecutorExecutionMode(
+      { executionMode: currentMode, supportsTools, isVisual },
+      draft.workspaceAccess,
+      hasWorkspace,
+    );
+    if (!nextMode) return;
+    controller.updateOrchestratorExecutor(index, { executionMode: nextMode });
   };
 
   return (
@@ -975,9 +1155,13 @@ export function OrchestratorStudioModal() {
 
                               <button
                                 type="button"
-                                disabled={!entry.available}
+                                disabled={!entry.available || atMaxExecutors}
                                 onClick={() => controller.addOrchestratorExecutor(entry)}
-                                title={`Add ${entry.displayLabel} as an Executor agent`}
+                                title={
+                                  atMaxExecutors
+                                    ? `Maximum ${ORCHESTRATOR_MAX_EXECUTORS} executors per ensemble`
+                                    : `Add ${entry.displayLabel} as an Executor agent`
+                                }
                                 className={cn(
                                   "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
                                   execCount > 0
@@ -1025,26 +1209,28 @@ export function OrchestratorStudioModal() {
                 {blueprintLoading ? <Spinner size={14} className="mt-1 shrink-0 text-brand-text" /> : null}
               </div>
 
-              {blueprint ? <NeuralTopologyGraph blueprint={blueprint} /> : null}
+              {draft.orchestrator || blueprint ? (
+                <NeuralTopologyGraph blueprint={blueprint} ensemble={ensemble} strategyLabel={strategyLabel} />
+              ) : null}
 
-              {blueprint ? (
+              {draft.orchestrator || blueprint ? (
                 <div className="grid grid-cols-3 gap-2">
                   <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Families</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-fg tabular-nums">
-                      {blueprint.distinctFamilyCount}
+                      {ensemble.distinctFamilyCount}
                     </div>
                   </div>
                   <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Synergies</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-brand-text tabular-nums">
-                      {blueprint.synergies.length}
+                      {syncedBlueprint ? syncedBlueprint.synergies.length : blueprintLoading ? "…" : "0"}
                     </div>
                   </div>
                   <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Max Context</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-cyber-text tabular-nums">
-                      {formatContextCompact(blueprint.capabilities.maxContextTokens) || "Auto"}
+                      {formatContextCompact(ensemble.maxContextTokens) || "Auto"}
                     </div>
                   </div>
                 </div>
@@ -1055,45 +1241,45 @@ export function OrchestratorStudioModal() {
             <div className="flex flex-col gap-2.5">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
-                  Active Executor Roster ({draft.executors.length}/8)
+                  Active Executor Roster ({ensemble.executors.length}/{ORCHESTRATOR_MAX_EXECUTORS})
                 </span>
-                {draft.executors.length > 0 ? (
+                {ensemble.executors.length > 0 ? (
                   <span className="text-2xs text-subtle">Click mode pill to cycle</span>
                 ) : null}
               </div>
 
-              {draft.executors.length === 0 ? (
+              {ensemble.executors.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-line-strong/80 px-4 py-5 text-center text-xs text-muted">
                   Click <strong>+ Executor</strong> on any models on the left to build your team.
                 </div>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {draft.executors.map((ex, idx) => {
-                    const compiled = blueprint?.executors[idx] ?? null;
-                    const mode = compiled?.executionMode ?? ex.executionMode ?? "read-only";
+                  {ensemble.executors.map((item) => {
+                    const draftEx = draft.executors[item.index];
+                    const mode = item.executionMode;
                     const modeMeta = EXECUTOR_MODE_OPTIONS.find((o) => o.value === mode) ?? EXECUTOR_MODE_OPTIONS[1]!;
-                    const canCycleMode = Boolean(compiled?.profile.supportsTools && compiled?.profile.tier !== "visual");
+                    const canCycleMode = item.supportsTools && !item.isVisual;
 
                     return (
                       <div
-                        key={`${selectionRefKey(ex)}:${idx}`}
+                        key={item.key}
                         className="flex items-center justify-between gap-3 rounded-xl border border-line/75 bg-raised/80 px-3.5 py-2.5"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span className="rounded bg-cyber-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyber-text">
-                              {compiled?.callsign ?? `EXEC-${idx + 1}`}
+                              {item.callsign}
                             </span>
                             <span className="truncate text-xs font-semibold text-fg">
-                              {compiled?.displayLabel ?? ex.modelId}
+                              {item.displayLabel}
                             </span>
                           </div>
                           <div className="mt-1 flex items-center gap-2">
                             <input
                               type="text"
-                              value={ex.role ?? compiled?.role ?? ""}
-                              onChange={(e) => controller.updateOrchestratorExecutor(idx, { role: e.currentTarget.value })}
-                              aria-label={`Role for ${compiled?.callsign ?? ex.modelId}`}
+                              value={draftEx?.role ?? item.role}
+                              onChange={(e) => controller.updateOrchestratorExecutor(item.index, { role: e.currentTarget.value })}
+                              aria-label={`Role for ${item.callsign}`}
                               placeholder="Auto-assigned role"
                               className="h-6 min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1 text-xs text-muted outline-none hover:border-line/70 focus:border-brand-line focus:bg-sunken focus:text-fg"
                             />
@@ -1104,14 +1290,7 @@ export function OrchestratorStudioModal() {
                           <button
                             type="button"
                             disabled={!canCycleMode}
-                            onClick={() =>
-                              cycleExecutorMode(
-                                idx,
-                                mode,
-                                compiled?.profile.supportsTools ?? true,
-                                compiled?.profile.tier === "visual",
-                              )
-                            }
+                            onClick={() => cycleExecutorMode(item.index, mode, item.supportsTools, item.isVisual)}
                             title={
                               canCycleMode
                                 ? "Click to switch between Workspace Write, Read-Only Tools, and Pure Inference"
@@ -1133,8 +1312,8 @@ export function OrchestratorStudioModal() {
                           </button>
                           <button
                             type="button"
-                            aria-label={`Remove executor ${idx + 1}`}
-                            onClick={() => controller.removeOrchestratorExecutor(idx)}
+                            aria-label={`Remove executor ${item.index + 1}`}
+                            onClick={() => controller.removeOrchestratorExecutor(item.index)}
                             className="inline-flex size-7 items-center justify-center rounded-lg text-subtle transition-colors hover:bg-hover hover:text-danger-text"
                           >
                             <XIcon size={13} />
@@ -1148,13 +1327,13 @@ export function OrchestratorStudioModal() {
             </div>
 
             {/* Active Synergy Mechanics */}
-            {blueprint && blueprint.synergies.length > 0 ? (
+            {syncedBlueprint && syncedBlueprint.synergies.length > 0 ? (
               <div className="flex flex-col gap-2">
                 <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
                   Emergent Synergy Mechanics Active
                 </span>
                 <div className="flex flex-col gap-2">
-                  {blueprint.synergies.map((syn) => (
+                  {syncedBlueprint.synergies.map((syn) => (
                     <div
                       key={syn.id}
                       className="rounded-xl border border-brand-line/35 bg-raised/70 px-3.5 py-2.5"
@@ -1171,9 +1350,9 @@ export function OrchestratorStudioModal() {
             ) : null}
 
             {/* Warnings / Hardware Guardrails */}
-            {blueprint && blueprint.warnings.length > 0 ? (
+            {syncedBlueprint && syncedBlueprint.warnings.length > 0 ? (
               <div className="flex flex-col gap-1.5 rounded-xl border border-warn-line/55 bg-warn-soft/50 px-3.5 py-3">
-                {blueprint.warnings.map((w) => (
+                {syncedBlueprint.warnings.map((w) => (
                   <p key={w} className="flex items-start gap-2 text-xs leading-relaxed text-warn-text">
                     <WarningCircleIcon size={14} className="mt-0.5 shrink-0" />
                     <span>{w}</span>
@@ -1217,13 +1396,13 @@ export function OrchestratorStudioModal() {
       {/* Clean Spacious Footer */}
       <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-sunken/40 px-6 py-3.5">
         <div className="flex items-center gap-2 text-xs text-muted">
-          {blueprint ? (
+          {draft.orchestrator ? (
             <>
               <span className="size-2 rounded-full bg-brand" aria-hidden="true" />
               <span>
-                <strong>{blueprint.orchestrator.displayLabel}</strong> leading{" "}
-                <strong>{blueprint.executors.length}</strong> executor{blueprint.executors.length === 1 ? "" : "s"} ·{" "}
-                {blueprint.topologyName}
+                <strong>{ensemble.lead.displayLabel}</strong> leading{" "}
+                <strong>{ensemble.executors.length}</strong> executor{ensemble.executors.length === 1 ? "" : "s"}
+                {blueprint ? ` · ${blueprint.topologyName}` : ""}
               </span>
             </>
           ) : (

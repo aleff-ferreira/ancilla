@@ -9,7 +9,12 @@ import { actorLeadName, actorObjectName, providerActorName, sessionActorName } f
 import { agentNumbers, type AgentNumbers } from "./agents.js";
 import { uuidTime, type ChildTrace, type RequestTrace, type RunTrace, type TaskTrace, type ThreadFold, type TurnInfo } from "./fold.js";
 import { describeApproval, describeTool, formatClock, formatTokens, lastLine, parseArgs, type ToolDescription } from "./format.js";
-import { ORCHESTRATOR_PHASE_LABEL, orchestratorEnded, orchestratorLive } from "./orchestrator.js";
+import {
+  ORCHESTRATOR_PHASE_LABEL,
+  orchestratorEnded,
+  orchestratorLive,
+  orderDispatchesByBlueprint,
+} from "./orchestrator.js";
 import { costOf, formatCost, priceOf } from "./pricing.js";
 import { interruptedLine, phaseLine, researchEnded, researchLive, researchThreadTitle, sourcesLine } from "./research.js";
 import { projectForCwd } from "./status.js";
@@ -2231,7 +2236,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
         continue;
       }
 
-      for (const d of wave.dispatches) {
+      for (const d of orderDispatchesByBlueprint(wave.dispatches, run.blueprint.executors)) {
         totalDispatchCount += 1;
         if (d.retried) retriedCount += 1;
         const dState = orchestratorDispatchAgentState(d.status);
@@ -2442,7 +2447,11 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       `${run.waves.length} ${run.waves.length === 1 ? "wave" : "waves"} · ${run.blackboard.length} ${run.blackboard.length === 1 ? "artifact" : "artifacts"}`,
     );
     if (run.convergence) {
-      summaryPartsList.push(`Convergence ${Math.round(run.convergence.score * 100)}%`);
+      const pct =
+        run.convergence.score > 1
+          ? Math.round(run.convergence.score)
+          : Math.round(run.convergence.score * 100);
+      summaryPartsList.push(`Convergence ${pct}%`);
     }
     if (run.synthesis) {
       summaryPartsList.push("The synthesis report is in the transcript.");

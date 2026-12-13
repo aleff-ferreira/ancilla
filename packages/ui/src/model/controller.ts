@@ -14,6 +14,7 @@ import {
   orchestratorThreadTitle,
   reconcileOrchestratorRuns,
   resolveInitialOrchestratorDraft,
+  resolveOrchestratorHasWorkspace,
   savePersistedOrchestratorDraft,
   type OrchestratorDraftState,
 } from "./orchestrator.js";
@@ -1528,6 +1529,7 @@ if (rev === this.yoloSettingsRev) {
     }
 
     const hasNavigatedAway = routeToHash(targetRoute) !== routeToHash(currentRoute);
+    const prevHasWorkspace = this.currentHasWorkspace();
 
     this.update((st) => ({
       ...st,
@@ -1538,6 +1540,14 @@ if (rev === this.yoloSettingsRev) {
       picker: (hasNavigatedAway && st.picker === "research") ? null : st.picker,
       researchMode: hasNavigatedAway ? false : st.researchMode,
     }));
+
+    if (
+      this.currentHasWorkspace() !== prevHasWorkspace &&
+      (this.state.orchestratorMode || this.state.orchestratorStudioOpen || this.state.orchestratorBlueprint !== null) &&
+      this.state.orchestratorDraft.orchestrator
+    ) {
+      void this.refreshOrchestratorBlueprint();
+    }
 
     if (push) {
       const generatedHash = routeToHash(targetRoute);
@@ -5997,15 +6007,7 @@ this.addShellRun(sessionId, shellResult);
   }
 
   private currentHasWorkspace(): boolean {
-    const route = this.state.route;
-    if (route.kind === "thread") {
-      const sess = this.state.sessions[route.sessionId];
-      return Boolean(sess && sess.scope !== "general" && sess.cwd);
-    }
-    if (route.kind === "new") {
-      return Boolean(route.cwd);
-    }
-    return false;
+    return resolveOrchestratorHasWorkspace(this.state.route, this.state.sessions);
   }
 
   async loadOrchestratorCatalog(force = false): Promise<void> {

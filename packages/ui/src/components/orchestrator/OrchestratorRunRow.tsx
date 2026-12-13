@@ -7,6 +7,9 @@ import {
   ORCHESTRATOR_PHASE_LABEL,
   ORCHESTRATOR_STATUS_LABEL,
   orchestratorLive,
+  orderDispatchesByBlueprint,
+  shortExecutionModeLabel,
+  summarizeRunParticipation,
 } from "../../model/orchestrator.js";
 import type {
   OrchestratorArtifactView,
@@ -374,24 +377,30 @@ function ArtifactInspector({
 
 function WaveSection({
   wave,
+  blueprintExecutors,
   artifactsById,
   selectedDispatchId,
   onSelectDispatch,
   defaultCollapsed = false,
 }: {
   wave: OrchestratorWaveView;
+  blueprintExecutors: readonly OrchestratorRunView["blueprint"]["executors"][number][];
   artifactsById: ReadonlyMap<string, OrchestratorArtifactView>;
   selectedDispatchId: string | null;
   onSelectDispatch: (dispatchId: string) => void;
   defaultCollapsed?: boolean;
 }) {
-  const selectedDispatch = wave.dispatches.find((d) => d.dispatchId === selectedDispatchId) ?? null;
+  const orderedDispatches = useMemo(
+    () => orderDispatchesByBlueprint(wave.dispatches, blueprintExecutors),
+    [wave.dispatches, blueprintExecutors],
+  );
+  const selectedDispatch = orderedDispatches.find((d) => d.dispatchId === selectedDispatchId) ?? null;
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const isOpen = selectedDispatch !== null ? true : (userExpanded ?? !defaultCollapsed);
 
-  const completedCount = wave.dispatches.filter((d) => d.status === "completed").length;
-  const failedCount = wave.dispatches.filter((d) => d.status === "failed" || d.status === "timed_out").length;
-  const runningCount = wave.dispatches.filter((d) => d.status === "running").length;
+  const completedCount = orderedDispatches.filter((d) => d.status === "completed").length;
+  const failedCount = orderedDispatches.filter((d) => d.status === "failed" || d.status === "timed_out").length;
+  const runningCount = orderedDispatches.filter((d) => d.status === "running").length;
   const waveKindLabel =
     wave.kind === "verify"
       ? "Verify"
@@ -455,7 +464,7 @@ function WaveSection({
           ) : null}
 
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-        {wave.dispatches.map((d) => {
+        {orderedDispatches.map((d) => {
           const artifact = d.artifactId ? artifactsById.get(d.artifactId) ?? null : null;
           const isSelected = selectedDispatchId === d.dispatchId;
           const shortMode =
@@ -479,12 +488,12 @@ function WaveSection({
               )}
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
                   <DispatchStatusGlyph status={d.status} />
-                  <span className="truncate font-mono text-[11px] font-semibold text-fg">
+                  <span className="max-w-[46%] shrink-0 truncate font-mono text-[11px] font-semibold text-fg">
                     {d.callsign}
                   </span>
-                  <span className="truncate text-2xs text-subtle">
+                  <span className="min-w-0 flex-1 truncate text-2xs text-subtle">
                     {d.displayLabel}
                   </span>
                 </div>
@@ -492,7 +501,18 @@ function WaveSection({
                   <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle">
                     {providerBadgeName(d.providerId)}
                   </span>
-                  <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-muted">
+                  <span
+                    className={cn(
+                      "rounded px-1.5 py-px font-mono text-[10px] font-medium",
+                      d.mode === "workspace-write"
+                        ? "bg-brand-soft/80 text-brand-text"
+                        : d.mode === "pure-inference"
+                          ? "bg-ion-soft/80 text-ion-text"
+                          : d.mode === "visual"
+                            ? "bg-warn-soft/85 text-warn-text"
+                            : "bg-cyber-soft/80 text-cyber-text",
+                    )}
+                  >
                     {shortMode}
                   </span>
                 </div>
@@ -666,19 +686,28 @@ function OrchestratorLiveFlow({
   const liveNodeFillId = `orch-live-node-${uid}`;
   const gridPatId = `orch-grid-pat-${uid}`;
 
-  // Show up to the latest 3 waves in the visual canvas so geometry stays airy and instantly legible
-  const shownWaves = run.waves.slice(-3);
+  // Show up to the latest 3 waves in the visual canvas, rendering ALL dispatches in user roster order (never capped at 4)
+  const shownWaves = useMemo(
+    () =>
+      run.waves.slice(-3).map((w) => ({
+        ...w,
+        dispatches: orderDispatchesByBlueprint(w.dispatches, run.blueprint.executors),
+      })),
+    [run.waves, run.blueprint.executors],
+  );
+  const participation = useMemo(() => summarizeRunParticipation(run), [run]);
   const hiddenPriorWaves = Math.max(0, run.waves.length - shownWaves.length);
   const hasWaves = shownWaves.length > 0;
   const maxNodesInWave = hasWaves
-    ? Math.max(1, ...shownWaves.map((w) => Math.min(4, Math.max(1, w.dispatches.length))))
-    : Math.min(4, Math.max(1, run.blueprint.executors.length));
+    ? Math.max(1, ...shownWaves.map((w) => Math.max(1, w.dispatches.length)))
+    : Math.max(1, run.blueprint.executors.length);
 
   const svgW = 820;
-  const rowPitch = 46;
-  const topPad = 34;
-  const botPad = 22;
-  const svgH = Math.max(128, topPad + botPad + maxNodesInWave * rowPitch);
+  const dense = maxNodesInWave >= 6;
+  const rowPitch = dense ? 38 : 44;
+  const topPad = 32;
+  const botPad = 20;
+  const svgH = Math.max(132, topPad + botPad + maxNodesInWave * rowPitch);
   const midY = svgH / 2;
 
   const leadX = 68;
@@ -694,8 +723,8 @@ function OrchestratorLiveFlow({
   };
 
   const waveCols = hasWaves ? shownWaves.length : 1;
-  const nodeW = waveCols >= 3 ? 142 : waveCols === 2 ? 168 : 196;
-  const nodeH = 36;
+  const nodeW = waveCols >= 3 ? 142 : waveCols === 2 ? 168 : 204;
+  const nodeH = dense ? 32 : 36;
   const edgeGap = waveCols >= 3 ? 36 : 52;
   const stageLeft = leadX + leadW / 2 + edgeGap + nodeW / 2;
   const stageRight = synthX - synthW / 2 - edgeGap - nodeW / 2;
@@ -712,9 +741,9 @@ function OrchestratorLiveFlow({
   if (hasWaves) {
     shownWaves.forEach((wave, wIdx) => {
       const x = colX(wIdx);
-      const visible = wave.dispatches.slice(0, 4);
+      const visible = wave.dispatches;
       const n = visible.length;
-      const totalH = (n - 1) * rowPitch;
+      const totalH = Math.max(0, (n - 1) * rowPitch);
       const startY = midY - totalH / 2;
       const colItems: PlacedDispatch[] = visible.map((d, dIdx) => ({
         dispatch: d,
@@ -741,7 +770,8 @@ function OrchestratorLiveFlow({
     midX: number;
     midY: number;
     showVia: boolean;
-    state: "live" | "done" | "fail" | "idle" | "verify" | "ambient";
+    state: "live" | "done" | "fail" | "queued" | "idle" | "verify" | "ambient";
+    modeStroke?: string;
     delay: number;
     highlighted?: boolean;
   };
@@ -782,7 +812,15 @@ function OrchestratorLiveFlow({
       const cx = (sx + ex) / 2;
       const st = item.dispatch.status;
       const edgeState: FlowEdge["state"] =
-        st === "running" ? "live" : st === "completed" ? "done" : st === "failed" || st === "timed_out" ? "fail" : "idle";
+        st === "running"
+          ? "live"
+          : st === "completed"
+            ? "done"
+            : st === "failed" || st === "timed_out"
+              ? "fail"
+              : st === "queued"
+                ? "queued"
+                : "idle";
       const via = placeNonCollidingVia(sx, midY, cx, ex, item.y, edgeState === "live");
       edges.push({
         key: `lead-${item.dispatch.dispatchId}`,
@@ -791,6 +829,7 @@ function OrchestratorLiveFlow({
         midY: via.y,
         showVia: via.showVia,
         state: edgeState,
+        modeStroke: dispatchNodeStroke("queued", item.dispatch.mode),
         delay: idx * 0.34,
         highlighted: selectedDispatchId === item.dispatch.dispatchId,
       });
@@ -803,7 +842,20 @@ function OrchestratorLiveFlow({
         const depSources = target.dispatch.dependsOnArtifacts
           .map((id) => placedByArtifact.get(id))
           .filter((p): p is PlacedDispatch => Boolean(p && p.waveIdx < wIdx));
-        const sources = depSources.length > 0 ? depSources : prevCol.slice(0, 2);
+        const fallbackSources =
+          prevCol.length === 0
+            ? []
+            : curCol.length === 1
+              ? prevCol.slice(0, 2)
+              : (() => {
+                  const sameAgent = prevCol.find(
+                    (p) =>
+                      (target.dispatch.agentKey && p.dispatch.agentKey === target.dispatch.agentKey) ||
+                      p.dispatch.callsign === target.dispatch.callsign,
+                  );
+                  return [sameAgent ?? prevCol[idx % prevCol.length]!];
+                })();
+        const sources = depSources.length > 0 ? depSources : fallbackSources;
         sources.forEach((src, sIdx) => {
           hasOutgoingEdge.add(src.dispatch.dispatchId);
           const sx = src.x + nodeW / 2;
@@ -822,7 +874,9 @@ function OrchestratorLiveFlow({
                   : "done"
                 : st === "failed" || st === "timed_out"
                   ? "fail"
-                  : "idle";
+                  : st === "queued"
+                    ? "queued"
+                    : "idle";
           const via = placeNonCollidingVia(sx, src.y, cx, ex, target.y, edgeState === "live" || edgeState === "verify");
           edges.push({
             key: `w-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}`,
@@ -831,6 +885,7 @@ function OrchestratorLiveFlow({
             midY: via.y,
             showVia: via.showVia,
             state: edgeState,
+            modeStroke: dispatchNodeStroke("queued", target.dispatch.mode),
             delay: (idx + sIdx) * 0.28,
             highlighted:
               selectedDispatchId === src.dispatch.dispatchId || selectedDispatchId === target.dispatch.dispatchId,
@@ -890,10 +945,10 @@ function OrchestratorLiveFlow({
       });
     });
   } else {
-    // Planning stage: Lead radiating exploratory synaptic streams to standby ensemble specialists
-    const standbyExecs = run.blueprint.executors.slice(0, 4);
+    // Planning stage: Lead radiating exploratory synaptic streams to ALL selected ensemble specialists
+    const standbyExecs = run.blueprint.executors;
     const n = Math.max(1, standbyExecs.length);
-    const totalH = (n - 1) * rowPitch;
+    const totalH = Math.max(0, (n - 1) * rowPitch);
     const startY = midY - totalH / 2;
     const centerX = colX(0);
     standbyExecs.forEach((exObj, idx) => {
@@ -910,7 +965,7 @@ function OrchestratorLiveFlow({
         midY: via.y,
         showVia: via.showVia,
         state: edgeState,
-        delay: idx * 0.38,
+        delay: idx * 0.34,
       });
       const sx2 = centerX + nodeW / 2;
       const ex2 = synthX - synthW / 2;
@@ -922,7 +977,7 @@ function OrchestratorLiveFlow({
         midY: (y + midY) / 2,
         showVia: false,
         state: "idle",
-        delay: idx * 0.38,
+        delay: idx * 0.34,
       });
     });
   }
@@ -931,18 +986,47 @@ function OrchestratorLiveFlow({
     <div
       className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/65 px-3 py-2.5"
       data-orchestrator-flow="true"
+      data-flow-executor-total={participation.totalSelected}
     >
-      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-        <span className="inline-flex items-center gap-1.5 font-mono text-[9.5px] font-semibold tracking-[0.11em] text-cyber-text uppercase">
-          <span
-            className={cn(
-              "size-1.5 rounded-full",
-              live ? "orchestrator-pulse-dot bg-cyber" : synthDone ? "bg-ok" : "bg-subtle",
-            )}
-            aria-hidden="true"
-          />
-          Intelligence Emergence Flow
-        </span>
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[9.5px] font-semibold tracking-[0.11em] text-cyber-text uppercase">
+            <span
+              className={cn(
+                "size-1.5 rounded-full",
+                live ? "orchestrator-pulse-dot bg-cyber" : synthDone ? "bg-ok" : "bg-subtle",
+              )}
+              aria-hidden="true"
+            />
+            Intelligence Emergence Flow
+          </span>
+          {participation.totalSelected > 0 ? (
+            <span
+              data-participation-badge="true"
+              className={cn(
+                "inline-flex items-center rounded-full px-1.5 py-px font-mono text-[9px] font-medium tabular-nums",
+                !hasWaves
+                  ? "bg-brand-soft/60 text-brand-text"
+                  : participation.standbyExecutors.length === 0
+                    ? "bg-ok-soft/65 text-ok-text"
+                    : "bg-cyber-soft/70 text-cyber-text",
+              )}
+              title={
+                !hasWaves
+                  ? `${participation.totalSelected} selected ensemble agent${participation.totalSelected === 1 ? "" : "s"} armed`
+                  : participation.standbyExecutors.length === 0
+                    ? `All ${participation.totalSelected} selected ensemble agents participated`
+                    : `${participation.participatedCount} of ${participation.totalSelected} dispatched · Standby: ${participation.standbyExecutors.map((e) => e.callsign).join(", ")}`
+              }
+            >
+              {!hasWaves
+                ? `${participation.totalSelected}/${participation.totalSelected} armed`
+                : participation.standbyExecutors.length === 0
+                  ? `${participation.participatedCount}/${participation.totalSelected} agents`
+                  : `${participation.participatedCount}/${participation.totalSelected} active · ${participation.standbyExecutors.length} standby`}
+            </span>
+          ) : null}
+        </div>
         <span className="font-mono text-[9.5px] text-subtle">
           {hiddenPriorWaves > 0 ? `+${hiddenPriorWaves} prior wave${hiddenPriorWaves === 1 ? "" : "s"} · ` : ""}
           {hasWaves ? "Click node to inspect" : live ? "Planning synaptic routing…" : "Standby"}
@@ -953,7 +1037,7 @@ function OrchestratorLiveFlow({
         viewBox={`0 0 ${svgW} ${svgH}`}
         fill="none"
         className="block h-auto w-full select-none"
-        style={{ maxHeight: "248px" }}
+        style={{ maxHeight: `${Math.min(680, Math.max(256, svgH + 16))}px` }}
         role="img"
         aria-label={`Orchestrator intelligence flow for ${run.blueprint.topologyName}`}
       >
@@ -1045,6 +1129,7 @@ function OrchestratorLiveFlow({
           const isVerifyEdge = edge.state === "verify";
           const isEnergized = isLiveEdge || (isVerifyEdge && live);
           const isAmbient = edge.state === "ambient";
+          const isQueued = edge.state === "queued";
           const stroke =
             edge.state === "fail"
               ? "var(--danger)"
@@ -1054,10 +1139,12 @@ function OrchestratorLiveFlow({
                   ? `url(#${liveGradId})`
                   : edge.state === "done" || isAmbient
                     ? `url(#${doneGradId})`
-                    : "var(--border-strong)";
+                    : isQueued
+                      ? (edge.modeStroke ?? "var(--fg-subtle)")
+                      : "var(--fg-subtle)";
 
           return (
-            <g key={edge.key}>
+            <g key={edge.key} data-edge-state={edge.state}>
               {isEnergized || edge.state === "done" || isVerifyEdge || edge.highlighted ? (
                 <path
                   d={edge.d}
@@ -1070,19 +1157,21 @@ function OrchestratorLiveFlow({
               <path
                 d={edge.d}
                 stroke={stroke}
-                strokeWidth={edge.highlighted ? 1.85 : isEnergized ? 1.45 : 1.15}
+                strokeWidth={edge.highlighted ? 1.85 : isEnergized ? 1.45 : isQueued ? 1.25 : 1.15}
                 strokeOpacity={
                   edge.highlighted
                     ? 0.96
-                    : edge.state === "idle"
-                      ? 0.2
-                      : isAmbient
-                        ? 0.36
-                        : isEnergized
-                          ? 0.78
-                          : 0.68
+                    : isQueued
+                      ? 0.54
+                      : edge.state === "idle"
+                        ? 0.42
+                        : isAmbient
+                          ? 0.44
+                          : isEnergized
+                            ? 0.78
+                            : 0.68
                 }
-                strokeDasharray={edge.state === "idle" || isAmbient ? "3 4" : undefined}
+                strokeDasharray={isQueued ? "4 4" : edge.state === "idle" || isAmbient ? "3 4" : undefined}
                 strokeLinecap="round"
               />
               {isEnergized ? (
@@ -1203,21 +1292,40 @@ function OrchestratorLiveFlow({
         {hasWaves ? (
           placedByWave.flat().map(({ dispatch, x, y }) => {
             const stroke = dispatchNodeStroke(dispatch.status, dispatch.mode);
+            const modeAccent = dispatchNodeStroke("queued", dispatch.mode);
             const isSelected = selectedDispatchId === dispatch.dispatchId;
             const isRunning = dispatch.status === "running";
+            const isQueued = dispatch.status === "queued";
             const artifactTag = dispatch.artifactId ? clipFlowLabel(dispatch.artifactId, 7) : null;
+            const modeTag = shortExecutionModeLabel(dispatch.mode);
+            const rightBadge = artifactTag ?? modeTag;
             const totalTopBudget = waveCols >= 3 ? 17 : waveCols === 2 ? 21 : 25;
-            const callsignBudget = artifactTag ? Math.max(7, totalTopBudget - artifactTag.length - 2) : totalTopBudget;
-            const subBudget = waveCols >= 3 ? 19 : waveCols === 2 ? 23 : 28;
+            const callsignBudget = Math.max(7, totalTopBudget - rightBadge.length - 2);
+            const subBudget = waveCols >= 3 ? 19 : waveCols === 2 ? 23 : 29;
             const statusSubtitle = isRunning
-              ? "Firing…"
-              : dispatch.status === "failed"
-                ? "Failed"
-                : dispatch.status === "timed_out"
-                  ? "Timed out"
-                  : dispatch.durationMs !== null
-                    ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 7))} · ${durationText(dispatch.durationMs)}`
-                    : clipFlowLabel(dispatch.displayLabel, subBudget);
+              ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 9))} · Firing…`
+              : isQueued
+                ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 9))} · Queued`
+                : dispatch.status === "failed"
+                  ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 9))} · Failed`
+                  : dispatch.status === "timed_out"
+                    ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 11))} · Timed out`
+                    : dispatch.status === "cancelled"
+                      ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 10))} · Stopped`
+                      : dispatch.durationMs !== null
+                        ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 7))} · ${durationText(dispatch.durationMs)}`
+                        : clipFlowLabel(dispatch.displayLabel, subBudget);
+            const dotY = dense ? -5 : -5.5;
+            const topTextY = dense ? -2 : -2.5;
+            const botTextY = dense ? 9.5 : 10.5;
+            const nodeTooltip = [
+              `${dispatch.callsign} (${dispatch.displayLabel})`,
+              dispatch.role,
+              dispatch.status,
+              dispatch.activity ?? dispatch.error ?? null,
+            ]
+              .filter(Boolean)
+              .join(" · ");
 
             return (
               <g
@@ -1227,6 +1335,8 @@ function OrchestratorLiveFlow({
                 className="cursor-pointer"
                 role="button"
                 tabIndex={0}
+                data-flow-dispatch-id={dispatch.dispatchId}
+                data-flow-callsign={dispatch.callsign}
                 aria-label={`Inspect ${dispatch.callsign} (${dispatch.status})`}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -1235,6 +1345,7 @@ function OrchestratorLiveFlow({
                   }
                 }}
               >
+                <title>{nodeTooltip}</title>
                 {isRunning || isSelected ? (
                   <rect
                     x={-nodeW / 2 - 2.5}
@@ -1257,7 +1368,7 @@ function OrchestratorLiveFlow({
                   fill="var(--bg-raised)"
                   stroke={stroke}
                   strokeWidth={isSelected ? "1.65" : "1.25"}
-                  strokeOpacity={dispatch.status === "queued" ? "0.52" : "0.94"}
+                  strokeOpacity={isQueued ? "0.78" : "0.94"}
                 />
                 {isRunning ? (
                   <rect
@@ -1271,47 +1382,45 @@ function OrchestratorLiveFlow({
                 ) : null}
                 {/* Docked input & output synaptic terminals */}
                 <circle cx={-nodeW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" opacity="0.92" />
-                <circle cx={nodeW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" opacity={dispatch.status === "completed" || isRunning ? "0.92" : "0.35"} />
+                <circle cx={nodeW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" opacity={dispatch.status === "completed" || isRunning ? "0.92" : "0.62"} />
 
-                {/* Top row: status beacon + callsign left, artifact tag cleanly right-aligned */}
+                {/* Top row: status beacon + callsign left, artifact tag (or execution mode) cleanly right-aligned */}
                 <circle
                   cx={-nodeW / 2 + 11}
-                  cy={-5.5}
-                  r={2.5}
+                  cy={dotY}
+                  r={2.4}
                   fill={stroke}
                   filter={isRunning ? `url(#${glowId})` : undefined}
                   className={isRunning ? "orch-spark-node" : undefined}
                 />
                 <text
                   x={-nodeW / 2 + 19}
-                  y={-2.5}
+                  y={topTextY}
                   fill="var(--fg)"
-                  fontSize="9.5"
+                  fontSize={dense ? "9" : "9.5"}
                   fontWeight="600"
                   fontFamily="var(--font-mono)"
                 >
                   {clipFlowLabel(dispatch.callsign, callsignBudget)}
                 </text>
-                {artifactTag ? (
-                  <text
-                    x={nodeW / 2 - 8}
-                    y={-2.5}
-                    textAnchor="end"
-                    fill="var(--brand-text)"
-                    fontSize="8.3"
-                    fontWeight="700"
-                    fontFamily="var(--font-mono)"
-                  >
-                    {artifactTag}
-                  </text>
-                ) : null}
+                <text
+                  x={nodeW / 2 - 8}
+                  y={topTextY}
+                  textAnchor="end"
+                  fill={artifactTag ? "var(--brand-text)" : modeAccent}
+                  fontSize={artifactTag ? "8.2" : "8"}
+                  fontWeight={artifactTag ? "700" : "600"}
+                  fontFamily="var(--font-mono)"
+                >
+                  {rightBadge}
+                </text>
 
                 {/* Bottom row: calm model / status readout */}
                 <text
                   x={-nodeW / 2 + 11}
-                  y={10.5}
+                  y={botTextY}
                   fill={isRunning ? "var(--cyber-text)" : dispatch.status === "failed" || dispatch.status === "timed_out" ? "var(--danger-text)" : "var(--fg-subtle)"}
-                  fontSize="8.3"
+                  fontSize={dense ? "8" : "8.3"}
                   fontWeight="500"
                   fontFamily="var(--font-mono)"
                 >
@@ -1322,15 +1431,19 @@ function OrchestratorLiveFlow({
           })
         ) : (
           (() => {
-            const standby = run.blueprint.executors.slice(0, 4);
+            const standby = run.blueprint.executors;
             const n = Math.max(1, standby.length);
-            const startY = midY - ((n - 1) * rowPitch) / 2;
+            const startY = midY - (Math.max(0, n - 1) * rowPitch) / 2;
             const centerX = colX(0);
+            const dotY = dense ? -5 : -5.5;
+            const topTextY = dense ? -2 : -2.5;
+            const botTextY = dense ? 9.5 : 10.5;
             return standby.map((ex, idx) => {
               const y = startY + idx * rowPitch;
               const stroke = dispatchNodeStroke("queued", ex.executionMode);
               return (
-                <g key={ex.agentKey} transform={`translate(${centerX}, ${y})`}>
+                <g key={ex.agentKey} transform={`translate(${centerX}, ${y})`} data-flow-callsign={ex.callsign}>
+                  <title>{`${ex.callsign} (${ex.displayLabel}) · ${ex.role} · ${shortExecutionModeLabel(ex.executionMode)}`}</title>
                   <rect
                     x={-nodeW / 2}
                     y={-nodeH / 2}
@@ -1344,12 +1457,15 @@ function OrchestratorLiveFlow({
                   />
                   <circle cx={-nodeW / 2} cy={0} r={2.1} fill={stroke} opacity="0.8" />
                   <circle cx={nodeW / 2} cy={0} r={2.1} fill={stroke} opacity="0.35" />
-                  <circle cx={-nodeW / 2 + 11} cy={-5.5} r={2.3} fill={stroke} />
-                  <text x={-nodeW / 2 + 19} y={-2.5} fill="var(--fg)" fontSize="9.5" fontWeight="600" fontFamily="var(--font-mono)">
-                    {clipFlowLabel(ex.callsign, 20)}
+                  <circle cx={-nodeW / 2 + 11} cy={dotY} r={2.3} fill={stroke} />
+                  <text x={-nodeW / 2 + 19} y={topTextY} fill="var(--fg)" fontSize={dense ? "9" : "9.5"} fontWeight="600" fontFamily="var(--font-mono)">
+                    {clipFlowLabel(ex.callsign, 18)}
                   </text>
-                  <text x={-nodeW / 2 + 11} y={10.5} fill="var(--fg-subtle)" fontSize="8.3" fontFamily="var(--font-mono)">
-                    {clipFlowLabel(ex.displayLabel, 24)}
+                  <text x={nodeW / 2 - 8} y={topTextY} textAnchor="end" fill={stroke} fontSize="8" fontWeight="600" fontFamily="var(--font-mono)">
+                    {shortExecutionModeLabel(ex.executionMode)}
+                  </text>
+                  <text x={-nodeW / 2 + 11} y={botTextY} fill="var(--fg-subtle)" fontSize={dense ? "8" : "8.3"} fontFamily="var(--font-mono)">
+                    {clipFlowLabel(ex.displayLabel, 27)}
                   </text>
                 </g>
               );
@@ -1422,28 +1538,33 @@ function OrchestratorLiveFlow({
             {synthLabel}
           </text>
         </g>
-        {/* Overflow count captions for waves with > 4 dispatches */}
-        {hasWaves
-          ? shownWaves.map((wave, wIdx) => {
-              const hiddenInWave = Math.max(0, wave.dispatches.length - 4);
-              if (hiddenInWave === 0) return null;
-              return (
-                <text
-                  key={`more-${wave.wave}`}
-                  x={colX(wIdx)}
-                  y={svgH - 6}
-                  textAnchor="middle"
-                  fill="var(--fg-subtle)"
-                  fontSize="8.2"
-                  fontWeight="600"
-                  fontFamily="var(--font-mono)"
-                >
-                  {`+${hiddenInWave} more`}
-                </text>
-              );
-            })
-          : null}
       </svg>
+
+      {/* Truthful Standby Roster Strip when selected ensemble peers await upcoming waves */}
+      {hasWaves && participation.standbyExecutors.length > 0 ? (
+        <div
+          data-standby-roster="true"
+          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+        >
+          <span className="shrink-0 font-semibold tracking-[0.06em] text-subtle uppercase">
+            {live ? "Standby for later wave:" : "Unscheduled in run:"}
+          </span>
+          {participation.standbyExecutors.map((ex) => (
+            <span
+              key={ex.agentKey}
+              data-standby-callsign={ex.callsign}
+              className="inline-flex items-center gap-1.5 rounded-md border border-dashed border-line-strong/75 bg-raised/65 px-2 py-0.5 text-muted"
+              title={`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortExecutionModeLabel(ex.executionMode)})`}
+            >
+              <span className="font-semibold text-fg/90">{ex.callsign}</span>
+              <span className="max-w-[140px] truncate text-subtle">{ex.displayLabel}</span>
+              <span className="rounded bg-sunken px-1 text-[9px] text-subtle">
+                {shortExecutionModeLabel(ex.executionMode)}
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1933,6 +2054,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
                   <Fragment key={wave.wave}>
                     <WaveSection
                       wave={wave}
+                      blueprintExecutors={run.blueprint.executors}
                       artifactsById={artifactsById}
                       selectedDispatchId={selectedDispatchId}
                       onSelectDispatch={toggleSelect}
