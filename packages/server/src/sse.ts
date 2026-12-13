@@ -99,7 +99,13 @@ export class SseBroadcaster {
   private stallDisconnects = 0;
   private serializationFailures = 0;
   private researchFramesSkipped = 0;
-  private readonly replay: { id: number; frame: string; bytes: number }[] = [];
+  private readonly replay: {
+    id: number;
+    frame: string;
+    bytes: number;
+    deviceFrame?: string;
+    deviceBytes?: number;
+  }[] = [];
   private replayBytes = 0;
 
   constructor(options: SseOptions = {}) {
@@ -140,28 +146,43 @@ export class SseBroadcaster {
       for (const entry of this.replay) {
         if (!this.clients.has(client)) break;
         if (entry.id > lastEventId) {
-          this.write(client, entry.frame, entry.bytes);
+          if (client.deviceId !== null && entry.deviceFrame !== undefined && entry.deviceBytes !== undefined) {
+            this.write(client, entry.deviceFrame, entry.deviceBytes);
+          } else {
+            this.write(client, entry.frame, entry.bytes);
+          }
         }
       }
     }
   }
 
-  /** One frame, already serialised, to every client; when `eventId` is given, kept briefly for `Last-Event-ID` replay. */
-  publish(frame: string, eventId?: number): void {
+  /** One frame, already serialised, to every client; optional `deviceFrame` sends a sanitized variant to paired devices. */
+  publish(frame: string, eventId?: number, deviceFrame?: string): void {
     const bytes = Buffer.byteLength(frame);
-    if (eventId !== undefined && Number.isFinite(eventId) && bytes <= REPLAY_MAX_BYTES) {
-      this.replay.push({ id: eventId, frame, bytes });
-      this.replayBytes += bytes;
+    const deviceBytes = deviceFrame !== undefined ? Buffer.byteLength(deviceFrame) : undefined;
+    const totalBytes = bytes + (deviceBytes ?? 0);
+    if (eventId !== undefined && Number.isFinite(eventId) && totalBytes <= REPLAY_MAX_BYTES) {
+      this.replay.push({
+        id: eventId,
+        frame,
+        bytes,
+        ...(deviceFrame !== undefined && deviceBytes !== undefined ? { deviceFrame, deviceBytes } : {}),
+      });
+      this.replayBytes += totalBytes;
       while (this.replay.length > REPLAY_MAX_FRAMES || (this.replay.length > 1 && this.replayBytes > REPLAY_MAX_BYTES)) {
         const old = this.replay.shift()!;
-        this.replayBytes -= old.bytes;
+        this.replayBytes -= old.bytes + (old.deviceBytes ?? 0);
       }
     }
     if (this.clients.size === 0) {
       return;
     }
     for (const client of this.clients) {
-      this.write(client, frame, bytes);
+      if (client.deviceId !== null && deviceFrame !== undefined && deviceBytes !== undefined) {
+        this.write(client, deviceFrame, deviceBytes);
+      } else {
+        this.write(client, frame, bytes);
+      }
     }
   }
 

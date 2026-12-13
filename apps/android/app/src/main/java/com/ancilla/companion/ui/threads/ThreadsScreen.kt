@@ -55,7 +55,6 @@ import com.ancilla.companion.ui.theme.AncillaMotion
 import com.ancilla.companion.ui.theme.AncillaPalette
 import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.AncillaTheme
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -430,7 +429,7 @@ fun ThreadsScreen(
                     val linkedRun = state.orchestratorRuns.firstOrNull { it.sessionId == sess.id }
                     if (linkedRun != null) {
                         val accent = if (linkedRun.isLive) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.primary
-                        val convPct = linkedRun.convergence?.let { " · ${(it.score * 100.0).roundToInt()}%" }.orEmpty()
+                        val convPct = linkedRun.convergence?.let { " · ${it.scorePercent()}%" }.orEmpty()
                         Surface(
                             color = accent.copy(alpha = 0.14f),
                             shape = MaterialTheme.shapes.extraSmall,

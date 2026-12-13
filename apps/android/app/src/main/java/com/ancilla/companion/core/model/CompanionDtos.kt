@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.math.roundToInt
 
 val CompanionJson = Json {
     ignoreUnknownKeys = true
@@ -123,15 +124,21 @@ data class FleetMachineView(
 
 @Serializable
 data class CompanionFleetSnapshot(
-    val tailscaleInstalled: Boolean = false,
+    val ok: Boolean = true,
+    val tailscaleInstalled: Boolean? = null,
     val tailscaleConnected: Boolean = false,
     val accountLogin: String? = null,
     val accountName: String? = null,
     val tailnet: String? = null,
+    val selfMachineId: String? = null,
+    val localHardware: FleetHardwareSummaryView? = null,
     val machines: List<FleetMachineView> = emptyList(),
+    val updatedAt: Long = 0L,
     val checkedAt: Long = 0L,
     val error: String? = null,
-)
+) {
+    fun effectiveUpdatedAt(): Long = if (updatedAt > 0L) updatedAt else checkedAt
+}
 
 @Serializable
 data class CompanionProviderSummary(
@@ -214,7 +221,17 @@ data class OrchestratorConvergenceSummary(
     val missionCoverage: Double = 0.0,
     val unresolvedContradictions: Int = 0,
     val openUncertainties: Int = 0,
-)
+) {
+    /**
+     * Daemon `OrchestratorConvergenceMetrics.score` is on a 0..100 scale.
+     * Normalize safely while still tolerating legacy fractional (0, 1) values.
+     */
+    fun scorePercent(): Int {
+        if (!score.isFinite()) return 0
+        val normalized = if (score > 0.0 && score < 1.0) score * 100.0 else score
+        return normalized.roundToInt().coerceIn(0, 100)
+    }
+}
 
 @Serializable
 data class OrchestratorResilienceSummary(
@@ -274,6 +291,18 @@ data class OrchestratorRunSummary(
 ) {
     val isLive: Boolean
         get() = status.equals("running", ignoreCase = true) || status.equals("queued", ignoreCase = true)
+
+    val isIsolatedTxn: Boolean
+        get() = txnMode.equals("git-worktree", ignoreCase = true) ||
+            txnMode.equals("nongit-shadow", ignoreCase = true) ||
+            txnMode.equals("worktree", ignoreCase = true)
+
+    fun txnBadgeLabel(): String? = when (txnMode?.lowercase()) {
+        "git-worktree", "worktree" -> "Worktree Txn"
+        "nongit-shadow" -> "Shadow Txn"
+        "degraded-in-place" -> "In-Place"
+        else -> null
+    }
 }
 
 @Serializable
@@ -805,6 +834,7 @@ data class SseEnvelope(
 data class SseReductionResult(
     val pendingApprovals: List<PendingApprovalItem>,
     val shouldSync: Boolean,
+    val shouldRefreshProviders: Boolean = false,
     val orchestratorRunUpdate: OrchestratorRunSummary? = null,
     val hotspotReady: Boolean = false,
     val revokedDeviceId: String? = null,
@@ -1034,6 +1064,14 @@ object CompanionSseReducer {
                 pendingApprovals = existingApprovals,
                 shouldSync = false,
                 revokedDeviceId = envelope.deviceId,
+            )
+        }
+
+        "providers-changed", "login-completed" -> {
+            SseReductionResult(
+                pendingApprovals = existingApprovals,
+                shouldSync = false,
+                shouldRefreshProviders = true,
             )
         }
 

@@ -84,7 +84,6 @@ import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.AncillaTheme
 import com.ancilla.companion.ui.theme.LocalAncillaExtendedColors
 import java.util.Locale
-import kotlin.math.roundToInt
 
 @Composable
 fun RunsScreen(
@@ -276,9 +275,9 @@ private fun OrchestratorRunCard(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         )
-                        if (run.txnMode == "worktree") {
+                        run.txnBadgeLabel()?.let { txnLabel ->
                             RunMicroChip(
-                                text = "Worktree Txn",
+                                text = txnLabel,
                                 containerColor = MaterialTheme.colorScheme.tertiaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
@@ -375,8 +374,17 @@ private fun OrchestratorRunCard(
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        for (wave in run.waves) {
-                            WaveDetailCard(wave = wave)
+                        run.waves.forEachIndexed { wIdx, wave ->
+                            val isLatestWave = wIdx == run.waves.lastIndex
+                            val hasActiveOrFailed = wave.dispatches.any { d ->
+                                d.status.equals("running", ignoreCase = true) ||
+                                    d.status.equals("failed", ignoreCase = true) ||
+                                    d.status.equals("timed_out", ignoreCase = true)
+                            }
+                            WaveDetailCard(
+                                wave = wave,
+                                defaultCollapsed = run.waves.size > 1 && !isLatestWave && !hasActiveOrFailed,
+                            )
                         }
                     }
 
@@ -463,6 +471,7 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Default.AccountTree,
@@ -524,7 +533,8 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                     val dispatch = latestDispatchByCallsign[exec.callsign]
                     val isDispatchRunning = dispatch?.status.equals("running", ignoreCase = true) ||
                         (run.isLive && dispatch == null)
-                    val isDispatchFailed = dispatch?.status.equals("failed", ignoreCase = true)
+                    val isDispatchFailed = dispatch?.status.equals("failed", ignoreCase = true) ||
+                        dispatch?.status.equals("timed_out", ignoreCase = true)
                     val traceColor = if (isDispatchFailed) AncillaPalette.CoralRed else modeColor
 
                     val c1 = Offset(w * 0.44f, leadPt.y)
@@ -543,8 +553,13 @@ private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
                         ),
                     )
 
-                    // Midpoint transistor gate diamond
-                    val mid = cubicPoint(leadPt, c1, c2, targetPt, 0.5f)
+                    // Staggered midpoint transistor gate diamond (prevents via overlap at >=3 traces)
+                    val gateT = if (count >= 3) {
+                        if (idx % 2 == 0) 0.44f else 0.56f
+                    } else {
+                        0.5f
+                    }
+                    val mid = cubicPoint(leadPt, c1, c2, targetPt, gateT)
                     val gateR = 3.2.dp.toPx()
                     diamondPath.rewind()
                     diamondPath.moveTo(mid.x, mid.y - gateR)
@@ -648,9 +663,7 @@ private fun ExecutorChip(
                     append(label.take(24))
                     append(" · ")
                     append(shortMode(executor.mode))
-                    if (executor.locality.equals("local", ignoreCase = true) ||
-                        executor.locality.equals("tailscale", ignoreCase = true)
-                    ) {
+                    if (RunMonitorFormatters.isNonCloudLocality(executor.locality)) {
                         append(" · ")
                         append(executor.locality)
                     }
@@ -682,6 +695,23 @@ private fun RunProgressConduit(
     isLive: Boolean,
     isFailed: Boolean,
 ) {
+    val inspection = LocalInspectionMode.current
+    val sweepT = if (isLive && !inspection) {
+        val transition = rememberInfiniteTransition(label = "conduit_sweep")
+        val t by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1750, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "conduit_sweep_t",
+        )
+        t
+    } else {
+        0.5f
+    }
+
     val clamped = progress.coerceIn(0.04f, 1f)
     Canvas(
         modifier = Modifier
@@ -689,11 +719,13 @@ private fun RunProgressConduit(
             .height(5.dp)
             .clip(RoundedCornerShape(4.dp)),
     ) {
+        val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
         drawRoundRect(
             color = AncillaPalette.Outline.copy(alpha = 0.55f),
             size = size,
-            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+            cornerRadius = corner,
         )
+        val fillW = size.width * clamped
         val fillBrush = if (isFailed) {
             Brush.horizontalGradient(listOf(AncillaPalette.CoralRed, AncillaPalette.AmberWarning))
         } else {
@@ -701,14 +733,40 @@ private fun RunProgressConduit(
         }
         drawRoundRect(
             brush = fillBrush,
-            size = Size(size.width * clamped, size.height),
-            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+            size = Size(fillW, size.height),
+            cornerRadius = corner,
         )
-        if (isLive) {
+        if (isLive && fillW > 12.dp.toPx()) {
+            val shimmerW = (fillW * 0.34f).coerceIn(14.dp.toPx(), 64.dp.toPx())
+            val shimmerLeft = (sweepT * (fillW + shimmerW)) - shimmerW
+            val clippedStart = shimmerLeft.coerceIn(0f, fillW)
+            val clippedEnd = (shimmerLeft + shimmerW).coerceIn(0f, fillW)
+            if (clippedEnd > clippedStart + 1f) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color(0xFFF0FDFA).copy(alpha = 0.65f),
+                            Color.Transparent,
+                        ),
+                        startX = clippedStart,
+                        endX = clippedEnd,
+                    ),
+                    topLeft = Offset(clippedStart, 0f),
+                    size = Size(clippedEnd - clippedStart, size.height),
+                    cornerRadius = corner,
+                )
+            }
+            // Luminous frontier spark
+            drawCircle(
+                color = AncillaPalette.LuminousCyan.copy(alpha = 0.55f),
+                radius = 4.2.dp.toPx(),
+                center = Offset(fillW, size.height / 2f),
+            )
             drawCircle(
                 color = Color(0xFFF0FDFA),
-                radius = 2.5.dp.toPx(),
-                center = Offset(size.width * clamped, size.height / 2f),
+                radius = 2.4.dp.toPx(),
+                center = Offset(fillW, size.height / 2f),
             )
         }
     }
@@ -733,9 +791,10 @@ private fun RunKpiGrid(run: OrchestratorRunSummary) {
                 sub = humanPhase(run.phase),
                 modifier = Modifier.weight(1f),
             )
+            val convScorePct = conv?.scorePercent()
             KpiCell(
                 label = "Convergence",
-                value = conv?.let { "${(it.score * 100.0).roundToInt()}%" } ?: "—",
+                value = convScorePct?.let { "$it%" } ?: "—",
                 sub = conv?.let {
                     buildString {
                         append(it.status.replace('-', ' '))
@@ -744,7 +803,7 @@ private fun RunKpiGrid(run: OrchestratorRunSummary) {
                         }
                     }
                 } ?: "Awaiting waves",
-                valueColor = if ((conv?.score ?: 0.0) >= 0.75) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.onSurface,
+                valueColor = if ((convScorePct ?: 0) >= 75) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -754,13 +813,7 @@ private fun RunKpiGrid(run: OrchestratorRunSummary) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val harborValue = when (harbor?.status?.lowercase(Locale.US)) {
-                    "passed" -> "Passed"
-                    "failed" -> "Failed"
-                    "running" -> "Running"
-                    "skipped" -> "Skipped"
-                    else -> if (run.txnMode == "worktree") "Armed" else "—"
-                }
+                val harborValue = RunMonitorFormatters.harborStatusLabel(run)
                 val harborSub = harbor?.let {
                     val tests = if (it.passedTests != null && it.executedTests != null) {
                         "${it.passedTests}/${it.executedTests} tests"
@@ -768,16 +821,17 @@ private fun RunKpiGrid(run: OrchestratorRunSummary) {
                         it.stage
                     }
                     if (it.hostEscapeDetected) "HOST ESCAPE · $tests" else tests
-                } ?: (run.txnMode ?: "direct")
+                } ?: (run.txnBadgeLabel() ?: run.txnMode ?: "direct")
 
                 KpiCell(
                     label = "Harbor E_strict",
                     value = harborValue,
                     sub = harborSub,
-                    valueColor = when (harbor?.status?.lowercase(Locale.US)) {
-                        "passed" -> AncillaPalette.BioEmerald
-                        "failed" -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurface
+                    valueColor = when (RunMonitorFormatters.harborTone(harbor?.status, harbor?.hostEscapeDetected == true)) {
+                        RunTone.POSITIVE -> AncillaPalette.BioEmerald
+                        RunTone.NEGATIVE -> MaterialTheme.colorScheme.error
+                        RunTone.WARNING -> extended.amberWarning
+                        RunTone.NEUTRAL -> MaterialTheme.colorScheme.onSurface
                     },
                     modifier = Modifier.weight(1f),
                 )
@@ -851,32 +905,75 @@ private fun KpiCell(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WaveDetailCard(wave: OrchestratorWaveSummary) {
+private fun WaveDetailCard(
+    wave: OrchestratorWaveSummary,
+    defaultCollapsed: Boolean = false,
+) {
+    var userExpanded by remember(wave.wave, wave.kind) { mutableStateOf<Boolean?>(null) }
+    val isOpen = userExpanded ?: !defaultCollapsed
+    val completedCount = wave.dispatches.count { it.status.equals("completed", ignoreCase = true) }
+    val runningCount = wave.dispatches.count { it.status.equals("running", ignoreCase = true) }
+    val failedCount = wave.dispatches.count {
+        it.status.equals("failed", ignoreCase = true) || it.status.equals("timed_out", ignoreCase = true)
+    }
+    val summaryText = when {
+        runningCount > 0 -> "$runningCount firing"
+        failedCount > 0 -> "$failedCount failed"
+        wave.dispatches.isNotEmpty() -> "$completedCount/${wave.dispatches.size} done"
+        else -> "0 spec"
+    }
+    val summaryColor = when {
+        runningCount > 0 -> AncillaPalette.LuminousCyan
+        failedCount > 0 -> MaterialTheme.colorScheme.error
+        else -> AncillaPalette.BioEmerald
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = MaterialTheme.shapes.small,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(AncillaMotion.SpatialGentleSize),
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { userExpanded = !isOpen },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (isOpen) "Collapse wave" else "Expand wave",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "W${wave.wave} · ${wave.kind.replaceFirstChar { it.uppercaseChar() }}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
-                    text = "Wave ${wave.wave} · ${wave.kind.replaceFirstChar { it.uppercaseChar() }}",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = "${wave.dispatches.size} specialists",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = summaryText,
+                    style = AncillaTextStyles.numericMono,
+                    color = summaryColor,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
             if (wave.goal.isNotBlank()) {
@@ -884,25 +981,35 @@ private fun WaveDetailCard(wave: OrchestratorWaveSummary) {
                     text = wave.goal,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = if (isOpen) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            for (d in wave.dispatches) {
-                DispatchRow(dispatch = d)
+            AnimatedVisibility(
+                visible = isOpen,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (d in wave.dispatches) {
+                        DispatchRow(dispatch = d)
+                    }
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
     val modeColor = executionModeColor(dispatch.mode)
-    val isFailed = dispatch.status.equals("failed", ignoreCase = true)
+    val isFailed = dispatch.status.equals("failed", ignoreCase = true) ||
+        dispatch.status.equals("timed_out", ignoreCase = true)
     val statusColor = when (dispatch.status.lowercase(Locale.US)) {
         "running" -> AncillaPalette.LuminousCyan
         "completed" -> AncillaPalette.BioEmerald
-        "failed" -> MaterialTheme.colorScheme.error
+        "failed", "timed_out" -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -914,7 +1021,7 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -940,34 +1047,44 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (dispatch.toolCalls > 0) {
-                        Text(
-                            text = "${dispatch.toolCalls} tools",
-                            style = AncillaTextStyles.numericMono,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                if (dispatch.toolCalls > 0) {
+                    Text(
+                        text = "${dispatch.toolCalls} tools",
+                        style = AncillaTextStyles.numericMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                RunMicroChip(
+                    text = shortMode(dispatch.mode),
+                    containerColor = modeColor.copy(alpha = 0.14f),
+                    contentColor = modeColor,
+                )
+                if (dispatch.status.equals("timed_out", ignoreCase = true)) {
+                    RunMicroChip(
+                        text = "timed out",
+                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
+                        contentColor = MaterialTheme.colorScheme.error,
+                    )
+                }
+                dispatch.verdict?.takeIf { it.isNotBlank() }?.let { verdict ->
+                    val vColor = when (RunMonitorFormatters.verdictTone(verdict)) {
+                        RunTone.POSITIVE -> AncillaPalette.BioEmerald
+                        RunTone.NEGATIVE -> MaterialTheme.colorScheme.error
+                        RunTone.WARNING -> AncillaPalette.AmberWarning
+                        RunTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     RunMicroChip(
-                        text = shortMode(dispatch.mode),
-                        containerColor = modeColor.copy(alpha = 0.14f),
-                        contentColor = modeColor,
+                        text = verdict,
+                        containerColor = vColor.copy(alpha = 0.16f),
+                        contentColor = vColor,
                     )
-                    dispatch.verdict?.takeIf { it.isNotBlank() }?.let { verdict ->
-                        val vColor = when (verdict.uppercase(Locale.US)) {
-                            "APPROVED" -> AncillaPalette.BioEmerald
-                            "BLOCKED" -> MaterialTheme.colorScheme.error
-                            else -> AncillaPalette.AmberWarning
-                        }
-                        RunMicroChip(
-                            text = verdict,
-                            containerColor = vColor.copy(alpha = 0.16f),
-                            contentColor = vColor,
-                        )
-                    }
                 }
             }
             dispatch.activity?.takeIf { it.isNotBlank() }?.let { act ->
@@ -1047,6 +1164,70 @@ private fun RunMicroChip(
     }
 }
 
+internal enum class RunTone {
+    POSITIVE,
+    WARNING,
+    NEGATIVE,
+    NEUTRAL,
+}
+
+internal object RunMonitorFormatters {
+    fun isNonCloudLocality(locality: String): Boolean {
+        val norm = locality.trim().lowercase(Locale.US)
+        return norm == "local" || norm == "tailnet" || norm == "tailscale"
+    }
+
+    fun verdictTone(verdict: String): RunTone = when (verdict.trim().lowercase(Locale.US)) {
+        "verified", "approved" -> RunTone.POSITIVE
+        "contradicted", "blocked", "failed" -> RunTone.NEGATIVE
+        "issues-found", "partial" -> RunTone.WARNING
+        else -> RunTone.WARNING
+    }
+
+    fun harborStatusLabel(run: OrchestratorRunSummary): String {
+        val harbor = run.harborSummary
+        return when (harbor?.status?.lowercase(Locale.US)) {
+            "passed" -> if (harbor.hostEscapeDetected) "Escape" else "Passed"
+            "failed" -> "Failed"
+            "tampered" -> "Tampered"
+            "error" -> "Error"
+            "running" -> "Running"
+            "skipped" -> "Skipped"
+            else -> if (run.isIsolatedTxn) "Armed" else "—"
+        }
+    }
+
+    fun harborTone(status: String?, hostEscapeDetected: Boolean): RunTone {
+        if (hostEscapeDetected) return RunTone.NEGATIVE
+        return when (status?.lowercase(Locale.US)) {
+            "passed" -> RunTone.POSITIVE
+            "failed", "tampered", "error" -> RunTone.NEGATIVE
+            "running" -> RunTone.WARNING
+            else -> RunTone.NEUTRAL
+        }
+    }
+
+    fun computeRunProgress(run: OrchestratorRunSummary): Float {
+        val st = run.status.lowercase(Locale.US)
+        if (st == "completed" || run.phase.equals("done", ignoreCase = true)) return 1f
+        val maxW = run.maxWaves.coerceAtLeast(1).toFloat()
+        val base = (run.wave.coerceAtLeast(0).toFloat() / maxW).coerceIn(0f, 0.90f)
+        val phaseFloor = when (run.phase.lowercase(Locale.US)) {
+            "synthesizing" -> 0.92f
+            "verifying", "refining", "repairing", "debating" -> maxOf(base, 0.72f)
+            "executing" -> maxOf(base, 0.35f)
+            "probing" -> maxOf(base, 0.24f)
+            "initializing", "planning" -> 0.14f
+            else -> maxOf(base, 0.25f)
+        }
+        return if (st == "partial" || st == "interrupted" || st == "cancelled") {
+            phaseFloor.coerceIn(0.15f, 0.92f)
+        } else {
+            phaseFloor
+        }
+    }
+}
+
 private data class RunStatusVisual(
     val label: String,
     val accent: Color,
@@ -1057,6 +1238,8 @@ private fun runStatusStyle(status: String, amber: Color): RunStatusVisual = when
     "running" -> RunStatusVisual("LIVE", AncillaPalette.BioEmerald, AncillaPalette.BioEmerald.copy(alpha = 0.16f))
     "queued" -> RunStatusVisual("QUEUED", amber, amber.copy(alpha = 0.16f))
     "completed" -> RunStatusVisual("DONE", AncillaPalette.LuminousCyan, AncillaPalette.LuminousCyan.copy(alpha = 0.16f))
+    "partial" -> RunStatusVisual("PARTIAL", amber, amber.copy(alpha = 0.16f))
+    "interrupted" -> RunStatusVisual("PAUSED", amber, amber.copy(alpha = 0.16f))
     "failed" -> RunStatusVisual("FAILED", AncillaPalette.CoralRed, AncillaPalette.CoralRed.copy(alpha = 0.16f))
     "cancelled" -> RunStatusVisual("STOPPED", AncillaPalette.InkMuted, AncillaPalette.SurfaceHigh)
     else -> RunStatusVisual(status.uppercase(Locale.US), AncillaPalette.InkMuted, AncillaPalette.SurfaceHigh)
@@ -1081,17 +1264,8 @@ private fun shortMode(mode: String): String = when (mode.lowercase(Locale.US)) {
 private fun humanPhase(phase: String): String =
     phase.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
 
-private fun computeRunProgress(run: OrchestratorRunSummary): Float {
-    if (run.status.equals("completed", ignoreCase = true)) return 1f
-    val maxW = run.maxWaves.coerceAtLeast(1).toFloat()
-    val base = (run.wave.coerceAtLeast(0).toFloat() / maxW).coerceIn(0f, 0.92f)
-    return when (run.phase.lowercase(Locale.US)) {
-        "synthesizing", "harbor" -> 0.92f
-        "verifying" -> maxOf(base, 0.70f)
-        "initializing", "planning" -> 0.14f
-        else -> maxOf(base, 0.25f)
-    }
-}
+private fun computeRunProgress(run: OrchestratorRunSummary): Float =
+    RunMonitorFormatters.computeRunProgress(run)
 
 private fun formatCompactTokens(tokens: Long): String = when {
     tokens >= 1_000_000L -> String.format(Locale.US, "%.1fM tok", tokens / 1_000_000.0)

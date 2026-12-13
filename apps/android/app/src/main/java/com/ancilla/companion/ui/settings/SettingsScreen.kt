@@ -1029,20 +1029,45 @@ private fun DesktopProvidersCard(
     }
 }
 
+internal object SettingsStatusFormatters {
+    fun providerBadgeLabel(provider: CompanionProviderSummary): String = when (provider.authState.lowercase(Locale.US)) {
+        "authenticated" -> "Signed in"
+        "ready" -> "Ready"
+        "missing-key" -> "Missing key"
+        "unauthenticated" -> when {
+            provider.installed -> "Sign in"
+            provider.autoProvision -> "Auto-install"
+            else -> "Not installed"
+        }
+        else -> when {
+            provider.installed -> "Ready"
+            provider.autoProvision -> "Auto-install"
+            else -> "Not installed"
+        }
+    }
+
+    fun fleetSubtitle(fleet: CompanionFleetSnapshot?, online: Boolean): String = when {
+        fleet == null -> if (online) "Inspect machines, GPUs & local model servers" else "Offline — reconnect to inspect fleet"
+        fleet.tailscaleConnected -> {
+            val onlineCount = fleet.machines.count { it.online }
+            "${fleet.tailnet ?: "Tailscale"} · $onlineCount/${fleet.machines.size} online"
+        }
+        fleet.tailscaleInstalled == true -> "Tailscale installed · not signed in"
+        !fleet.error.isNullOrBlank() -> "Tailscale unavailable · local host ready"
+        else -> "Local host & private LAN model mesh"
+    }
+}
+
 @Composable
 private fun ProviderStatusRow(provider: CompanionProviderSummary) {
-    val authColor = when (provider.authState.lowercase(Locale.US)) {
-        "authenticated" -> AncillaPalette.BioEmerald
-        "unauthenticated" -> AncillaPalette.AmberWarning
+    val authState = provider.authState.lowercase(Locale.US)
+    val authColor = when (authState) {
+        "authenticated", "ready" -> AncillaPalette.BioEmerald
+        "missing-key" -> AncillaPalette.AmberWarning
+        "unauthenticated" -> if (provider.installed) AncillaPalette.AmberWarning else MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val statusBadge = when {
-        provider.authState.equals("authenticated", ignoreCase = true) -> "Signed in"
-        provider.installed && provider.authState.equals("unauthenticated", ignoreCase = true) -> "Sign in"
-        provider.autoProvision && !provider.installed -> "Auto-install"
-        provider.installed -> "Ready"
-        else -> "Not installed"
-    }
+    val statusBadge = SettingsStatusFormatters.providerBadgeLabel(provider)
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -1161,15 +1186,7 @@ private fun TailnetFleetCard(
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
-                        val sub = when {
-                            fleet == null -> if (online) "Inspect machines, GPUs & local model servers" else "Offline — reconnect to inspect fleet"
-                            fleet.tailscaleConnected -> {
-                                val onlineCount = fleet.machines.count { it.online }
-                                "${fleet.tailnet ?: "Tailscale"} · $onlineCount/${fleet.machines.size} online"
-                            }
-                            fleet.tailscaleInstalled -> "Tailscale installed · not signed in"
-                            else -> "Local host & private LAN model mesh"
-                        }
+                        val sub = SettingsStatusFormatters.fleetSubtitle(fleet, online)
                         Text(
                             text = sub,
                             style = MaterialTheme.typography.bodySmall,
@@ -1206,14 +1223,30 @@ private fun TailnetFleetCard(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (fleet.machines.isEmpty()) {
+                val displayMachines = if (fleet.machines.isNotEmpty()) {
+                    fleet.machines
+                } else {
+                    fleet.localHardware?.let { hw ->
+                        listOf(
+                            FleetMachineView(
+                                id = fleet.selfMachineId ?: "self",
+                                hostname = hw.hostname.ifBlank { "Desktop Host" },
+                                os = hw.platform,
+                                online = true,
+                                isSelf = true,
+                                hardware = hw,
+                            ),
+                        )
+                    }.orEmpty()
+                }
+                if (displayMachines.isEmpty()) {
                     Text(
                         text = "No Tailnet machines discovered yet.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
-                    for (machine in fleet.machines.take(8)) {
+                    for (machine in displayMachines.take(8)) {
                         FleetMachineRow(machine = machine)
                     }
                 }
@@ -1258,6 +1291,7 @@ private fun FleetMachineRow(machine: FleetMachineView) {
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (machine.isSelf) {
                         Surface(

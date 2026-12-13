@@ -438,7 +438,7 @@ object VoiceProtocol {
                 val req = if (reqEl == null || reqEl.toString() == "null") {
                     null
                 } else {
-                    json.decodeFromJsonElement(CallApproval.serializer(), reqEl)
+                    runCatching { json.decodeFromJsonElement(CallApproval.serializer(), reqEl) }.getOrNull() ?: return null
                 }
                 ServerMessage.Approval(req)
             }
@@ -450,7 +450,8 @@ object VoiceProtocol {
 
             "metrics" -> {
                 val mEl = obj["metrics"] ?: return null
-                ServerMessage.Metrics(json.decodeFromJsonElement(TurnMetrics.serializer(), mEl))
+                val metrics = runCatching { json.decodeFromJsonElement(TurnMetrics.serializer(), mEl) }.getOrNull() ?: return null
+                ServerMessage.Metrics(metrics)
             }
 
             "pong" -> ServerMessage.Pong(obj.long("t") ?: return null)

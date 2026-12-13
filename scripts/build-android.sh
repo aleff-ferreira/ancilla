@@ -117,13 +117,13 @@ export ANDROID_HOME="${RESOLVED_SDK}"
 export ANDROID_SDK_ROOT="${RESOLVED_SDK}"
 export PATH="${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
 
-if [[ ! -d "${ANDROID_HOME}/platforms/android-36" ]]; then
+if [[ ! -d "${ANDROID_HOME}/platforms/android-36" || ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]]; then
   if command -v sdkmanager >/dev/null 2>&1; then
     echo "Installing Android SDK platform 36 and build-tools 36.0.0..."
     yes | sdkmanager --licenses >/dev/null 2>&1 || true
     sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
   else
-    echo "ERROR: ${ANDROID_HOME}/platforms/android-36 is missing and sdkmanager is unavailable." >&2
+    echo "ERROR: Android SDK platform-36 or build-tools 36.0.0 is missing under ${ANDROID_HOME} and sdkmanager is unavailable." >&2
     exit 1
   fi
 fi
@@ -203,23 +203,35 @@ if [[ ! -f "${AAR_TARGET}" ]]; then
   mv "${AAR_TARGET}.tmp" "${AAR_TARGET}"
 fi
 
-# 5. Bridge proxy & ephemeral CA into Gradle daemon properties when present
-GRADLE_PROPS="${GRADLE_USER_HOME}/gradle.properties"
+# 5. Bridge proxy & ephemeral CA into Gradle JVM args without mutating user gradle.properties
+PROXY_GRADLE_FLAGS=()
 PROXY_URL="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"
 if [[ -n "${PROXY_URL}" ]]; then
-  PROXY_HOSTPORT="${PROXY_URL#http://}"
-  PROXY_HOSTPORT="${PROXY_HOSTPORT#https://}"
-  PROXY_HOSTPORT="${PROXY_HOSTPORT%%/*}"
-  PROXY_HOST="${PROXY_HOSTPORT%:*}"
-  PROXY_PORT="${PROXY_HOSTPORT##*:}"
-  {
-    echo "systemProp.http.proxyHost=${PROXY_HOST}"
-    echo "systemProp.http.proxyPort=${PROXY_PORT}"
-    echo "systemProp.https.proxyHost=${PROXY_HOST}"
-    echo "systemProp.https.proxyPort=${PROXY_PORT}"
-    echo "systemProp.http.nonProxyHosts=localhost|127.0.0.1"
+  PROXY_SCHEME="http"
+  if [[ "${PROXY_URL}" == https://* ]]; then
+    PROXY_SCHEME="https"
+  fi
+  PROXY_AUTHORITY="${PROXY_URL#http://}"
+  PROXY_AUTHORITY="${PROXY_AUTHORITY#https://}"
+  PROXY_AUTHORITY="${PROXY_AUTHORITY%%/*}"
+  PROXY_HOSTPORT="${PROXY_AUTHORITY##*@}"
+  if [[ "${PROXY_HOSTPORT}" == *:* ]]; then
+    PROXY_HOST="${PROXY_HOSTPORT%:*}"
+    PROXY_PORT="${PROXY_HOSTPORT##*:}"
+  else
+    PROXY_HOST="${PROXY_HOSTPORT}"
+    PROXY_PORT="$([[ "${PROXY_SCHEME}" == "https" ]] && echo "443" || echo "80")"
+  fi
+  if [[ -n "${PROXY_HOST}" && "${PROXY_PORT}" =~ ^[0-9]+$ ]]; then
+    PROXY_GRADLE_FLAGS+=(
+      "-Dhttp.proxyHost=${PROXY_HOST}"
+      "-Dhttp.proxyPort=${PROXY_PORT}"
+      "-Dhttps.proxyHost=${PROXY_HOST}"
+      "-Dhttps.proxyPort=${PROXY_PORT}"
+      "-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1"
+    )
     if [[ -n "${SSL_CERT_FILE:-}" && -f "${SSL_CERT_FILE}" ]]; then
-      TRUSTSTORE="${GRADLE_USER_HOME}/proxy-cacerts"
+      TRUSTSTORE="${GRADLE_USER_HOME}/ancilla-proxy-cacerts"
       cp "${JAVA_HOME}/lib/security/cacerts" "${TRUSTSTORE}"
       chmod 644 "${TRUSTSTORE}"
       "${JAVA_HOME}/bin/keytool" -importcert -noprompt -trustcacerts \
@@ -227,10 +239,12 @@ if [[ -n "${PROXY_URL}" ]]; then
         -file "${SSL_CERT_FILE}" \
         -keystore "${TRUSTSTORE}" \
         -storepass changeit >/dev/null 2>&1 || true
-      echo "systemProp.javax.net.ssl.trustStore=${TRUSTSTORE}"
-      echo "systemProp.javax.net.ssl.trustStorePassword=changeit"
+      PROXY_GRADLE_FLAGS+=(
+        "-Djavax.net.ssl.trustStore=${TRUSTSTORE}"
+        "-Djavax.net.ssl.trustStorePassword=changeit"
+      )
     fi
-  } > "${GRADLE_PROPS}"
+  fi
 fi
 
 # 6. Resolve versionName & versionCode
@@ -241,6 +255,11 @@ else
   if [[ -z "${APP_VERSION}" ]]; then
     APP_VERSION="0.48.3"
   fi
+fi
+
+if ! [[ "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "ERROR: Invalid Android version '${APP_VERSION}'. Expected strict semver X.Y.Z." >&2
+  exit 1
 fi
 
 IFS='.' read -r VER_MAJOR VER_MINOR VER_PATCH <<< "${APP_VERSION}"
@@ -255,6 +274,9 @@ GRADLE_FLAGS=(
   "-PandroidVersionName=${APP_VERSION}"
   "-PandroidVersionCode=${VER_CODE}"
 )
+if [[ "${#PROXY_GRADLE_FLAGS[@]}" -gt 0 ]]; then
+  GRADLE_FLAGS+=("${PROXY_GRADLE_FLAGS[@]}")
+fi
 if [[ "${OFFLINE_MODE}" -eq 1 ]]; then
   GRADLE_FLAGS+=(--offline)
 fi
@@ -283,8 +305,9 @@ echo "  TASKS:        ${TASKS[*]}"
   "${GRADLE_CMD}" "${GRADLE_FLAGS[@]}" "${TASKS[@]}"
 )
 
-# 7. Stage release artifacts and verify signatures
+# 7. Stage release artifacts cleanly and verify signatures
 OUT_DIR="${ANDROID_DIR}/app/build/release-artifacts"
+rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 RELEASE_SRC="${ANDROID_DIR}/app/build/outputs/apk/release/app-release.apk"
 DEBUG_SRC="${ANDROID_DIR}/app/build/outputs/apk/debug/app-debug.apk"

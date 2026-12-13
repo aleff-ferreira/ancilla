@@ -414,5 +414,122 @@ describe("Companion Android parity read-only routes (connectivity version, orche
     const adminProvRes = await rawRequest(base, "/api/providers", { headers: devHeaders });
     assert.equal(adminProvRes.status, 403);
     assert.equal(adminProvRes.json.kind, "device_scope_forbidden");
+
+    // 5. SSE /api/events delivers sanitized orchestrator-run frames to paired devices (live + replay)
+    //    while preserving the full OrchestratorRunView for desktop admin clients
+    const openSse = async (headers: Record<string, string>, query = "") => {
+      const ac = new AbortController();
+      const resp = await fetch(`${base}/api/events${query}`, { headers, signal: ac.signal });
+      assert.equal(resp.status, 200);
+      const reader = resp.body!.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      const readUntil = async (needle: string): Promise<string> => {
+        const deadline = Date.now() + 5_000;
+        while (!buf.includes(needle) && Date.now() < deadline) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+        }
+        return buf;
+      };
+      return {
+        readUntil,
+        close: () => {
+          ac.abort();
+          return reader.cancel().catch(() => undefined);
+        },
+      };
+    };
+
+    const devStream = await openSse(devHeaders);
+    const adminStream = await openSse({ authorization: "Bearer anc_admin_parity_test_token_123456" });
+    try {
+      await devStream.readUntil('"type":"hello"');
+      await adminStream.readUntil('"type":"hello"');
+
+      // Broadcast an orchestrator-run with sensitive internal fields
+      const sensitiveRun: OrchestratorRunView = {
+        ...runView,
+        synthesisPath: "/home/secret-host/workspace/.ancilla/synthesis.md",
+      };
+      server["emit"]("ancilla", { type: "orchestrator-run", sessionId, run: sensitiveRun });
+
+      const devData = await devStream.readUntil("run_android_parity_1");
+      const adminData = await adminStream.readUntil("run_android_parity_1");
+
+      assert.ok(devData.includes("run_android_parity_1"), "paired device should receive live orchestrator-run SSE");
+      assert.ok(!devData.includes("SECRET_INTERNAL_BRIEFING_DO_NOT_EXPOSE"), "device SSE must not leak compiledSystemBriefing");
+      assert.ok(!devData.includes("/home/secret-host/"), "device SSE must not leak synthesisPath");
+      assert.ok(!devData.includes('"command":["npm","test"]'), "device SSE must not leak harborSummary.command");
+      assert.ok(adminData.includes("SECRET_INTERNAL_BRIEFING_DO_NOT_EXPOSE"), "admin SSE keeps full OrchestratorRunView");
+    } finally {
+      await devStream.close();
+      await adminStream.close();
+    }
+
+    // Paired device Last-Event-ID replay must also stay sanitized
+    const replayStream = await openSse(devHeaders, "?lastEventId=0");
+    try {
+      const replayData = await replayStream.readUntil("run_android_parity_1");
+      assert.ok(replayData.includes("run_android_parity_1"), "paired device replay should deliver orchestrator-run");
+      assert.ok(!replayData.includes("SECRET_INTERNAL_BRIEFING_DO_NOT_EXPOSE"), "device SSE replay must not leak compiledSystemBriefing");
+      assert.ok(!replayData.includes("/home/secret-host/"), "device SSE replay must not leak synthesisPath");
+    } finally {
+      await replayStream.close();
+    }
+  });
+
+  it("recognizes signed-in Muse profile accounts in /api/companion/providers", async () => {
+    const dir = await tempDir("ancilla-android-muse-acct-");
+    const conn = new FakeConnection();
+    const { server, base } = await start(conn, {
+      dataDir: dir,
+      token: "anc_admin_muse_test_token_123456",
+      mdns: false,
+      companionTls: false,
+    });
+    const adminHeaders = { authorization: "Bearer anc_admin_muse_test_token_123456", "content-type": "application/json" };
+    // Simulate a Muse profile account returned by accountList() ({ hasLogin: true, email }) while defaultAuth is unauthenticated
+    (server as unknown as { listProvidersView: () => Promise<Record<string, unknown>> }).listProvidersView = async () => ({
+      providers: [
+        {
+          id: "muse",
+          displayName: "Muse Code",
+          vendorName: "Meta",
+          subscriptionSummary: "Meta Muse subscription",
+          autoProvision: true,
+          supportsInAppLogin: true,
+          binary: { available: true, binaryPath: "/usr/local/bin/muse" },
+          defaultAuth: { state: "unauthenticated", summary: null, email: null, planTier: null },
+          accounts: [
+            { id: "prof_work", name: "Work", hasLogin: true, email: "alice@example.com", lastUsedAt: null },
+          ],
+        },
+      ],
+    });
+
+    const pairStart = await rawRequest(base, "/api/companion/pair/start", {
+      method: "POST",
+      headers: adminHeaders,
+      body: "{}",
+    });
+    assert.equal(pairStart.status, 200);
+    const pairComplete = await send(base, "/api/companion/pair/complete", {
+      pairCode: pairStart.json.pairCode,
+      name: "Pixel Test",
+      platform: "android",
+    });
+    assert.equal(pairComplete.status, 200);
+    const devHeaders = { authorization: `Bearer ${pairComplete.json.deviceToken}` };
+
+    const provRes = await rawRequest(base, "/api/companion/providers", { headers: devHeaders });
+    assert.equal(provRes.status, 200);
+    const muse = provRes.json.providers.find((p: Record<string, unknown>) => p.id === "muse");
+    assert.ok(muse, "expected muse provider in summary");
+    assert.equal(muse.authState, "authenticated");
+    assert.equal(muse.accountEmail, "alice@example.com");
+    assert.equal(muse.accountCount, 1);
+    assert.equal(muse.binaryPath, undefined);
   });
 });

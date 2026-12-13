@@ -274,11 +274,15 @@ class CompanionContainer(application: Application) {
     init {
         observeFlows()
         initialSyncJob = appScope.launch(Dispatchers.IO) {
+            val autoReconnect = store.isAutoReconnectEnabled()
+            _uiState.update { it.copy(autoReconnectEnabled = autoReconnect) }
             refreshFromStore()
             refreshModels()
             if (credentialStore.isPaired()) {
                 nsdDiscovery.start()
-                networkObserver.start()
+                if (autoReconnect) {
+                    networkObserver.start()
+                }
                 runReconnectAndSync()
             }
         }
@@ -351,20 +355,48 @@ class CompanionContainer(application: Application) {
             }
         }
         appScope.launch {
+            eventStreamClient.authRejected.collect { statusCode ->
+                if (statusCode == 401 && _uiState.value.isPaired) {
+                    eventStreamClient.stop()
+                    connectionManager.markOffline("Device revoked on desktop")
+                    _uiState.update {
+                        it.copy(
+                            errorMessage = "This device was revoked on Ancilla Desktop. Unpair and scan a new QR code to reconnect.",
+                        )
+                    }
+                }
+            }
+        }
+        appScope.launch {
             eventStreamClient.events.collect { frame ->
                 val env = frame.envelope ?: return@collect
                 var shouldSync = false
+                var shouldRefreshProviders = false
                 var runUpdate: OrchestratorRunSummary? = null
+                var persistedRun: OrchestratorRunSummary? = null
                 var hotspotReady = false
                 var revokedId: String? = null
                 _uiState.update { state ->
                     val reduced = CompanionSseReducer.reduce(state.pendingApprovals, env)
                     shouldSync = reduced.shouldSync
+                    shouldRefreshProviders = reduced.shouldRefreshProviders
                     runUpdate = reduced.orchestratorRunUpdate
                     hotspotReady = reduced.hotspotReady
                     revokedId = reduced.revokedDeviceId
-                    val nextRuns = if (runUpdate != null) {
-                        mergeOrchestratorRuns(state.orchestratorRuns, runUpdate)
+                    val enrichedRun = runUpdate?.let { incoming ->
+                        if (incoming.sessionTitle.isNullOrBlank()) {
+                            val existingTitle = state.orchestratorRuns
+                                .firstOrNull { it.runId == incoming.runId }
+                                ?.sessionTitle
+                                ?: state.sessions.firstOrNull { it.id == incoming.sessionId }?.title?.takeIf { it.isNotBlank() }
+                            if (existingTitle != null) incoming.copy(sessionTitle = existingTitle) else incoming
+                        } else {
+                            incoming
+                        }
+                    }
+                    persistedRun = enrichedRun
+                    val nextRuns = if (enrichedRun != null) {
+                        mergeOrchestratorRuns(state.orchestratorRuns, enrichedRun)
                     } else {
                         state.orchestratorRuns
                     }
@@ -377,7 +409,7 @@ class CompanionContainer(application: Application) {
                         state
                     }
                 }
-                runUpdate?.let { run ->
+                persistedRun?.let { run ->
                     appScope.launch(Dispatchers.IO) {
                         runCatching { store.upsertOrchestratorRun(run) }
                     }
@@ -394,8 +426,13 @@ class CompanionContainer(application: Application) {
                 }
                 if (hotspotReady) {
                     reconnectAndSync()
-                } else if (shouldSync) {
-                    reconnectOrSyncQuietly()
+                } else {
+                    if (shouldRefreshProviders) {
+                        refreshProviders()
+                    }
+                    if (shouldSync) {
+                        reconnectOrSyncQuietly()
+                    }
                 }
             }
         }
@@ -618,6 +655,9 @@ class CompanionContainer(application: Application) {
 
     fun setAutoReconnectEnabled(enabled: Boolean) {
         _uiState.update { it.copy(autoReconnectEnabled = enabled) }
+        appScope.launch(Dispatchers.IO) {
+            runCatching { store.setAutoReconnectEnabled(enabled) }
+        }
         if (enabled && _uiState.value.isPaired) {
             networkObserver.start()
         } else {
@@ -819,6 +859,26 @@ class CompanionContainer(application: Application) {
             }
         } catch (c: CancellationException) {
             throw c
+        } catch (apiErr: CompanionApiException) {
+            if (coordinator.pairEpoch.get() == epoch) {
+                if (apiErr.statusCode == 401) {
+                    eventStreamClient.stop()
+                    connectionManager.markOffline("Device revoked on desktop")
+                    _uiState.update {
+                        it.copy(
+                            syncBusy = false,
+                            errorMessage = "This device was revoked on Ancilla Desktop. Unpair and scan a new QR code to reconnect.",
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            syncBusy = false,
+                            errorMessage = apiErr.message ?: "Sync failed (${apiErr.statusCode})",
+                        )
+                    }
+                }
+            }
         } catch (t: Throwable) {
             if (coordinator.pairEpoch.get() == epoch) {
                 _uiState.update {

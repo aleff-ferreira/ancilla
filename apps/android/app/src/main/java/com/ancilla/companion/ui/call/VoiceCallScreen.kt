@@ -210,9 +210,9 @@ fun VoiceCallScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         val diag = state.voiceDiagnostics
                         val latencyMs = state.endOfSpeechToFirstAudioMs

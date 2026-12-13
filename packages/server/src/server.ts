@@ -5559,6 +5559,108 @@ export class AncillaServer {
     };
   }
 
+  private sanitizeOrchestratorRun(v: OrchestratorRunView): CompanionOrchestratorRunSummary {
+    const session = this.store.getSession(v.sessionId);
+    const artifactByDispatch = new Map<string, string | null>();
+    for (const art of v.blackboard ?? []) {
+      if (art.dispatchId && art.verdict) {
+        artifactByDispatch.set(art.dispatchId, art.verdict);
+      }
+    }
+    return {
+      runId: v.runId,
+      sessionId: v.sessionId,
+      sessionTitle: session?.title?.trim() || null,
+      status: v.status,
+      phase: v.phase,
+      prompt: (v.prompt ?? "").slice(0, 400),
+      wave: v.wave,
+      maxWaves: v.maxWaves,
+      topologyName: v.blueprint?.topologyName ?? "Coordinated Team",
+      strategy: v.config?.strategy ?? "adaptive",
+      lead: {
+        displayLabel: v.blueprint?.orchestrator?.displayLabel ?? v.config?.orchestrator?.modelId ?? "Lead",
+        providerId: v.blueprint?.orchestrator?.providerId ?? v.config?.orchestrator?.providerId ?? "api",
+        locality: v.blueprint?.orchestrator?.locality ?? "cloud",
+      },
+      executors: (v.blueprint?.executors ?? []).map((ex) => ({
+        agentKey: ex.agentKey,
+        callsign: ex.callsign,
+        displayLabel: ex.displayLabel,
+        providerId: ex.providerId,
+        locality: ex.locality,
+        mode: ex.executionMode,
+        hasVision: Boolean(ex.profile?.hasVision),
+      })),
+      waves: (v.waves ?? []).map((w) => ({
+        wave: w.wave,
+        kind: w.kind,
+        goal: (w.goal ?? "").slice(0, 200),
+        dispatches: (w.dispatches ?? []).map((d) => ({
+          dispatchId: d.dispatchId,
+          callsign: d.callsign,
+          displayLabel: d.displayLabel,
+          mode: d.mode,
+          status: d.status,
+          activity: d.activity ? d.activity.slice(0, 180) : null,
+          toolCalls: d.toolCalls ?? 0,
+          verdict: artifactByDispatch.get(d.dispatchId) ?? null,
+          error: d.error ? d.error.slice(0, 200) : null,
+        })),
+      })),
+      synergiesTriggered: (v.synergiesTriggered ?? []).slice(0, 12),
+      convergence: v.convergence
+        ? {
+            score: v.convergence.score,
+            status: v.convergence.status,
+            recommendation: v.convergence.recommendation,
+            verificationCoverage: v.convergence.verificationCoverage,
+            agreementScore: v.convergence.agreementScore,
+            diversityScore: v.convergence.diversityScore,
+            certaintyScore: v.convergence.certaintyScore ?? null,
+            missionCoverage: v.convergence.missionCoverage,
+            unresolvedContradictions: v.convergence.unresolvedContradictions,
+            openUncertainties: v.convergence.openUncertainties,
+          }
+        : null,
+      resilience: v.resilience
+        ? {
+            stateEpoch: v.resilience.stateEpoch,
+            activeRegime: v.resilience.activeRegime,
+            validUnderLatestState: v.resilience.validUnderLatestState,
+            recoveryCount: v.resilience.recoveryDecisions?.length ?? 0,
+            hedgeDriftSuspended: v.resilience.hedgeDriftSuspended,
+          }
+        : null,
+      txnMode: v.txnMode ?? null,
+      harborSummary: v.harborSummary
+        ? {
+            stage: v.harborSummary.stage,
+            status: v.harborSummary.status,
+            passedTests: v.harborSummary.passedTests ?? null,
+            executedTests: v.harborSummary.executedTests ?? null,
+            baselineTests: v.harborSummary.baselineTests ?? null,
+            hostEscapeDetected: Boolean(v.harborSummary.hostEscapeDetected),
+            durationMs: v.harborSummary.durationMs ?? 0,
+          }
+        : null,
+      budgetLedger: v.budgetLedger
+        ? {
+            totalTokens: v.budgetLedger.totalTokens,
+            estimatedCostUsd: v.budgetLedger.estimatedCostUsd,
+            maxTotalTokens: v.budgetLedger.maxTotalTokens ?? null,
+            maxCostUsd: v.budgetLedger.maxCostUsd ?? null,
+            exceeded: Boolean(v.budgetLedger.exceeded),
+          }
+        : null,
+      synthesisPreview: v.synthesis ? v.synthesis.trim().slice(0, 600) : null,
+      failure: v.failure ? v.failure.trim().slice(0, 300) : null,
+      createdAt: v.createdAt,
+      startedAt: v.startedAt ?? null,
+      endedAt: v.endedAt ?? null,
+    };
+  }
+
   private companionOrchestratorRuns(limit = 20): CompanionOrchestratorRunSummary[] {
     const cap = Math.max(1, Math.min(50, Math.trunc(limit)));
     const recent = this.store.listRecentOrchestratorRuns(cap);
@@ -5581,107 +5683,7 @@ export class AncillaServer {
       })
       .slice(0, cap);
 
-    return views.map((v) => {
-      const session = this.store.getSession(v.sessionId);
-      const artifactByDispatch = new Map<string, string | null>();
-      for (const art of v.blackboard ?? []) {
-        if (art.dispatchId && art.verdict) {
-          artifactByDispatch.set(art.dispatchId, art.verdict);
-        }
-      }
-      return {
-        runId: v.runId,
-        sessionId: v.sessionId,
-        sessionTitle: session?.title?.trim() || null,
-        status: v.status,
-        phase: v.phase,
-        prompt: (v.prompt ?? "").slice(0, 400),
-        wave: v.wave,
-        maxWaves: v.maxWaves,
-        topologyName: v.blueprint?.topologyName ?? "Coordinated Team",
-        strategy: v.config?.strategy ?? "adaptive",
-        lead: {
-          displayLabel: v.blueprint?.orchestrator?.displayLabel ?? v.config?.orchestrator?.modelId ?? "Lead",
-          providerId: v.blueprint?.orchestrator?.providerId ?? v.config?.orchestrator?.providerId ?? "api",
-          locality: v.blueprint?.orchestrator?.locality ?? "cloud",
-        },
-        executors: (v.blueprint?.executors ?? []).map((ex) => ({
-          agentKey: ex.agentKey,
-          callsign: ex.callsign,
-          displayLabel: ex.displayLabel,
-          providerId: ex.providerId,
-          locality: ex.locality,
-          mode: ex.executionMode,
-          hasVision: Boolean(ex.profile?.hasVision),
-        })),
-        waves: (v.waves ?? []).map((w) => ({
-          wave: w.wave,
-          kind: w.kind,
-          goal: (w.goal ?? "").slice(0, 200),
-          dispatches: (w.dispatches ?? []).map((d) => ({
-            dispatchId: d.dispatchId,
-            callsign: d.callsign,
-            displayLabel: d.displayLabel,
-            mode: d.mode,
-            status: d.status,
-            activity: d.activity ? d.activity.slice(0, 180) : null,
-            toolCalls: d.toolCalls ?? 0,
-            verdict: artifactByDispatch.get(d.dispatchId) ?? null,
-            error: d.error ? d.error.slice(0, 200) : null,
-          })),
-        })),
-        synergiesTriggered: (v.synergiesTriggered ?? []).slice(0, 12),
-        convergence: v.convergence
-          ? {
-              score: v.convergence.score,
-              status: v.convergence.status,
-              recommendation: v.convergence.recommendation,
-              verificationCoverage: v.convergence.verificationCoverage,
-              agreementScore: v.convergence.agreementScore,
-              diversityScore: v.convergence.diversityScore,
-              certaintyScore: v.convergence.certaintyScore ?? null,
-              missionCoverage: v.convergence.missionCoverage,
-              unresolvedContradictions: v.convergence.unresolvedContradictions,
-              openUncertainties: v.convergence.openUncertainties,
-            }
-          : null,
-        resilience: v.resilience
-          ? {
-              stateEpoch: v.resilience.stateEpoch,
-              activeRegime: v.resilience.activeRegime,
-              validUnderLatestState: v.resilience.validUnderLatestState,
-              recoveryCount: v.resilience.recoveryDecisions?.length ?? 0,
-              hedgeDriftSuspended: v.resilience.hedgeDriftSuspended,
-            }
-          : null,
-        txnMode: v.txnMode ?? null,
-        harborSummary: v.harborSummary
-          ? {
-              stage: v.harborSummary.stage,
-              status: v.harborSummary.status,
-              passedTests: v.harborSummary.passedTests ?? null,
-              executedTests: v.harborSummary.executedTests ?? null,
-              baselineTests: v.harborSummary.baselineTests ?? null,
-              hostEscapeDetected: Boolean(v.harborSummary.hostEscapeDetected),
-              durationMs: v.harborSummary.durationMs ?? 0,
-            }
-          : null,
-        budgetLedger: v.budgetLedger
-          ? {
-              totalTokens: v.budgetLedger.totalTokens,
-              estimatedCostUsd: v.budgetLedger.estimatedCostUsd,
-              maxTotalTokens: v.budgetLedger.maxTotalTokens ?? null,
-              maxCostUsd: v.budgetLedger.maxCostUsd ?? null,
-              exceeded: Boolean(v.budgetLedger.exceeded),
-            }
-          : null,
-        synthesisPreview: v.synthesis ? v.synthesis.trim().slice(0, 600) : null,
-        failure: v.failure ? v.failure.trim().slice(0, 300) : null,
-        createdAt: v.createdAt,
-        startedAt: v.startedAt ?? null,
-        endedAt: v.endedAt ?? null,
-      };
-    });
+    return views.map((v) => this.sanitizeOrchestratorRun(v));
   }
 
   private async companionProvidersSummary(): Promise<CompanionProvidersSummaryResponse> {
@@ -5695,28 +5697,37 @@ export class AncillaServer {
       const validStates = new Set(["authenticated", "unauthenticated", "ready", "missing-key", "unknown"]);
       const authState = (validStates.has(authStateRaw) ? authStateRaw : "unknown") as CompanionProviderSummary["authState"];
       const firstSignedInAccount = accounts.find((a) => {
+        if (a["hasLogin"] === true) return true;
         const auth = a["auth"] as Record<string, unknown> | undefined;
         return auth?.["state"] === "authenticated" || auth?.["state"] === "ready";
       });
       const firstAccountAuth = firstSignedInAccount?.["auth"] as Record<string, unknown> | undefined;
+      const firstAccountSignedInState: CompanionProviderSummary["authState"] | null =
+        firstSignedInAccount?.["hasLogin"] === true || firstAccountAuth?.["state"] === "authenticated"
+          ? "authenticated"
+          : firstAccountAuth?.["state"] === "ready"
+            ? "ready"
+            : null;
       const effectiveState: CompanionProviderSummary["authState"] =
         authState === "authenticated" || authState === "ready"
           ? authState
-          : firstAccountAuth?.["state"] === "authenticated"
-            ? "authenticated"
-            : firstAccountAuth?.["state"] === "ready"
-              ? "ready"
-              : authState;
-      const accountEmail =
-        (typeof defaultAuth["email"] === "string" && defaultAuth["email"].trim() ? defaultAuth["email"].trim() : null) ??
+          : firstAccountSignedInState ?? authState;
+      const firstAccountEmail =
         (typeof firstAccountAuth?.["email"] === "string" && (firstAccountAuth["email"] as string).trim()
           ? (firstAccountAuth["email"] as string).trim()
+          : null) ??
+        (typeof firstSignedInAccount?.["email"] === "string" && (firstSignedInAccount["email"] as string).trim()
+          ? (firstSignedInAccount["email"] as string).trim()
           : null);
+      const accountEmail =
+        (typeof defaultAuth["email"] === "string" && defaultAuth["email"].trim() ? defaultAuth["email"].trim() : null) ??
+        firstAccountEmail;
       const authSummary =
         (typeof defaultAuth["summary"] === "string" && defaultAuth["summary"].trim() ? defaultAuth["summary"].trim() : null) ??
         (typeof firstAccountAuth?.["summary"] === "string" && (firstAccountAuth["summary"] as string).trim()
           ? (firstAccountAuth["summary"] as string).trim()
-          : null);
+          : null) ??
+        (firstSignedInAccount?.["hasLogin"] === true && firstAccountEmail ? `Signed in as ${firstAccountEmail}` : null);
       const planTier =
         (typeof defaultAuth["planTier"] === "string" && defaultAuth["planTier"].trim() ? defaultAuth["planTier"].trim() : null) ??
         (typeof firstAccountAuth?.["planTier"] === "string" && (firstAccountAuth["planTier"] as string).trim()
@@ -6228,6 +6239,7 @@ export class AncillaServer {
       return;
     }
     let serializedMessage: string;
+    let serializedDeviceMessage: string | undefined;
     let eventId: number | undefined;
     try {
       const jsonBody = JSON.stringify(eventPayload);
@@ -6236,13 +6248,27 @@ export class AncillaServer {
       }
       eventId = (this.nextSseEventId += 1);
       serializedMessage = `id: ${eventId}\nevent: ${eventType}\ndata: ${jsonBody}\n\n`;
+      if (eventType === "ancilla" && typeof eventPayload === "object" && eventPayload !== null) {
+        const candidate = eventPayload as { type?: unknown; sessionId?: unknown; run?: unknown };
+        if (candidate.type === "orchestrator-run" && candidate.run && typeof candidate.run === "object") {
+          const sanitized = this.sanitizeOrchestratorRun(candidate.run as OrchestratorRunView);
+          const deviceBody = JSON.stringify({
+            type: "orchestrator-run",
+            sessionId: candidate.sessionId,
+            run: sanitized,
+          });
+          serializedDeviceMessage = `id: ${eventId}\nevent: ${eventType}\ndata: ${deviceBody}\n\n`;
+        }
+      }
     } catch (serializationErr) {
       this.sse.countSerializationFailure();
       const errDetail = serializationErr instanceof Error ? serializationErr.message : String(serializationErr);
       this.log(`event stream: could not serialise a ${eventType} event: ${errDetail}`);
       return;
     }
-    const frameBytes = Buffer.byteLength(serializedMessage);
+    const frameBytes =
+      Buffer.byteLength(serializedMessage) +
+      (serializedDeviceMessage !== undefined ? Buffer.byteLength(serializedDeviceMessage) : 0);
     if (frameBytes <= 512 * 1024) {
       this.sseReplayMeta.push({ id: eventId, bytes: frameBytes });
       this.sseReplayBytes += frameBytes;
@@ -6251,7 +6277,7 @@ export class AncillaServer {
         this.sseReplayBytes -= old.bytes;
       }
     }
-    this.sse.publish(serializedMessage, eventId);
+    this.sse.publish(serializedMessage, eventId, serializedDeviceMessage);
   }
 
   private isResearchFrame(eventType: string, eventPayload: unknown): boolean {

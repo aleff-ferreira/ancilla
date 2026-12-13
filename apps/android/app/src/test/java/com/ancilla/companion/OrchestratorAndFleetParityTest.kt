@@ -2,7 +2,9 @@ package com.ancilla.companion
 
 import com.ancilla.companion.core.data.ContinuityDatabase
 import com.ancilla.companion.core.data.ContinuityStore
+import com.ancilla.companion.core.model.CompanionFleetSnapshot
 import com.ancilla.companion.core.model.CompanionJson
+import com.ancilla.companion.core.model.CompanionProviderSummary
 import com.ancilla.companion.core.model.CompanionSseReducer
 import com.ancilla.companion.core.model.OrchestratorBudgetSummary
 import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
@@ -17,11 +19,24 @@ import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.core.network.CompanionApiClient
 import com.ancilla.companion.core.network.ConnectionManager
 import com.ancilla.companion.core.network.ConnectionMode
+import com.ancilla.companion.core.network.EventStreamClient
+import com.ancilla.companion.core.network.NetworkTransitionTracker
 import com.ancilla.companion.core.security.CredentialStore
 import com.ancilla.companion.core.security.InMemorySecretStorage
 import com.ancilla.companion.core.security.PairedCredentials
+import com.ancilla.companion.ui.runs.RunMonitorFormatters
+import com.ancilla.companion.ui.runs.RunTone
+import com.ancilla.companion.ui.settings.SettingsStatusFormatters
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
+import okhttp3.OkHttpClient
+import java.net.Proxy
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -39,19 +54,20 @@ import java.nio.file.Files
 class OrchestratorAndFleetParityTest {
 
     @Test
-    fun normalizesDesktopOrchestratorSseRunAndJoinsBlackboardVerdicts() {
+    fun normalizesDesktopOrchestratorSseRunAndJoinsRealDaemonVerdicts() {
         val rawSse = """
             {
               "type": "orchestrator-run",
               "sessionId": "sess-alpha",
               "run": {
                 "runId": "run-calmv-1",
+                "sessionTitle": "Ancilla Companion Parity",
                 "status": "running",
                 "phase": "verifying",
                 "prompt": "Verify Harbor E_strict tests and harden companion sync",
                 "wave": 2,
                 "maxWaves": 4,
-                "txnMode": "worktree",
+                "txnMode": "git-worktree",
                 "createdAt": "2026-12-12T19:00:00Z",
                 "blueprint": {
                   "topologyName": "Adversarial Cross-Verification",
@@ -63,14 +79,14 @@ class OrchestratorAndFleetParityTest {
                       "displayLabel": "Gemini 2.5 Pro",
                       "providerId": "gemini",
                       "locality": "cloud",
-                      "mode": "workspace-write"
+                      "executionMode": "workspace-write"
                     },
                     {
                       "agentKey": "exec-vis",
                       "callsign": "Sentinel",
                       "displayLabel": "MedGemma 27B",
                       "providerId": "api",
-                      "locality": "tailscale",
+                      "locality": "tailnet",
                       "executionMode": "visual",
                       "profile": { "hasVision": true }
                     }
@@ -95,13 +111,13 @@ class OrchestratorAndFleetParityTest {
                   }
                 ],
                 "blackboard": [
-                  { "dispatchId": "disp-2a", "verdict": "APPROVED" }
+                  { "dispatchId": "disp-2a", "verdict": "verified" }
                 ],
                 "synergiesTriggered": ["Adversarial Cross-Verification", "Hybrid Cloud-Local"],
                 "convergence": {
-                  "score": 0.89,
+                  "score": 89,
                   "status": "converging",
-                  "recommendation": "verify-before-commit",
+                  "recommendation": "ready-to-synthesize",
                   "verificationCoverage": 0.95,
                   "agreementScore": 0.9,
                   "diversityScore": 0.8,
@@ -111,7 +127,7 @@ class OrchestratorAndFleetParityTest {
                 },
                 "resilience": {
                   "stateEpoch": 3,
-                  "activeRegime": "repair-wave",
+                  "activeRegime": "coordinated-team",
                   "validUnderLatestState": true,
                   "recoveryDecisions": [{ "id": "r1" }, { "id": "r2" }]
                 },
@@ -139,18 +155,26 @@ class OrchestratorAndFleetParityTest {
         val reduced = CompanionSseReducer.reduce(listOf(existingApproval), env)
 
         assertFalse(reduced.shouldSync)
+        assertFalse(reduced.shouldRefreshProviders)
         assertEquals(1, reduced.pendingApprovals.size)
         val run = reduced.orchestratorRunUpdate
         assertNotNull(run)
         assertEquals("run-calmv-1", run!!.runId)
         assertEquals("sess-alpha", run.sessionId)
+        assertEquals("Ancilla Companion Parity", run.sessionTitle)
         assertTrue(run.isLive)
+        assertTrue(run.isIsolatedTxn)
+        assertEquals("Worktree Txn", run.txnBadgeLabel())
         assertEquals("Adversarial Cross-Verification", run.topologyName)
         assertEquals("Gemini 2.5 Pro", run.lead.displayLabel)
         assertEquals(2, run.executors.size)
         assertTrue(run.executors[1].hasVision)
+        assertEquals("tailnet", run.executors[1].locality)
+        assertTrue(RunMonitorFormatters.isNonCloudLocality(run.executors[1].locality))
         assertEquals("visual", run.executors[1].mode)
-        assertEquals("APPROVED", run.waves.first().dispatches.first().verdict)
+        assertEquals("verified", run.waves.first().dispatches.first().verdict)
+        assertEquals(RunTone.POSITIVE, RunMonitorFormatters.verdictTone("verified"))
+        assertEquals(89, run.convergence?.scorePercent())
         assertEquals(2, run.resilience?.recoveryCount)
         assertEquals(3, run.resilience?.stateEpoch)
         assertEquals(18, run.harborSummary?.passedTests)
@@ -159,7 +183,103 @@ class OrchestratorAndFleetParityTest {
     }
 
     @Test
-    fun normalizerRejectsPayloadWithoutRunIdAndReducerHandlesHotspotAndRevocation() {
+    fun runMonitorAndSettingsFormattersMatchRealDaemonAndServerEnums() {
+        // Real daemon 0..100 convergence scores must NEVER be multiplied by 100 again
+        assertEquals(86, OrchestratorConvergenceSummary(score = 86.0).scorePercent())
+        assertEquals(0, OrchestratorConvergenceSummary(score = 0.0).scorePercent())
+        assertEquals(1, OrchestratorConvergenceSummary(score = 1.0).scorePercent())
+        assertEquals(100, OrchestratorConvergenceSummary(score = 100.0).scorePercent())
+        assertEquals(100, OrchestratorConvergenceSummary(score = 140.0).scorePercent())
+        assertEquals(0, OrchestratorConvergenceSummary(score = Double.NaN).scorePercent())
+        // Legacy fractional values still scale cleanly
+        assertEquals(86, OrchestratorConvergenceSummary(score = 0.86).scorePercent())
+
+        // Real WorkspaceTxnMode values
+        assertEquals("Worktree Txn", OrchestratorRunSummary(runId = "r1", txnMode = "git-worktree").txnBadgeLabel())
+        assertTrue(OrchestratorRunSummary(runId = "r1", txnMode = "git-worktree").isIsolatedTxn)
+        assertEquals("Shadow Txn", OrchestratorRunSummary(runId = "r2", txnMode = "nongit-shadow").txnBadgeLabel())
+        assertTrue(OrchestratorRunSummary(runId = "r2", txnMode = "nongit-shadow").isIsolatedTxn)
+        assertEquals("In-Place", OrchestratorRunSummary(runId = "r3", txnMode = "degraded-in-place").txnBadgeLabel())
+        assertFalse(OrchestratorRunSummary(runId = "r3", txnMode = "degraded-in-place").isIsolatedTxn)
+
+        // Real VerificationVerdict values
+        assertEquals(RunTone.POSITIVE, RunMonitorFormatters.verdictTone("verified"))
+        assertEquals(RunTone.WARNING, RunMonitorFormatters.verdictTone("issues-found"))
+        assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.verdictTone("contradicted"))
+
+        // Real ModelLocality values
+        assertTrue(RunMonitorFormatters.isNonCloudLocality("local"))
+        assertTrue(RunMonitorFormatters.isNonCloudLocality("tailnet"))
+        assertFalse(RunMonitorFormatters.isNonCloudLocality("cloud"))
+
+        // Real HarborStatus values
+        assertEquals(
+            "Tampered",
+            RunMonitorFormatters.harborStatusLabel(
+                OrchestratorRunSummary(runId = "r4", harborSummary = OrchestratorHarborSummary(status = "tampered")),
+            ),
+        )
+        assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.harborTone("tampered", hostEscapeDetected = false))
+        assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.harborTone("error", hostEscapeDetected = false))
+        assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.harborTone("passed", hostEscapeDetected = true))
+        assertEquals(
+            "Armed",
+            RunMonitorFormatters.harborStatusLabel(OrchestratorRunSummary(runId = "r5", txnMode = "git-worktree")),
+        )
+
+        // Real provider authState badge labels
+        assertEquals(
+            "Signed in",
+            SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "gemini", installed = true, authState = "authenticated")),
+        )
+        assertEquals(
+            "Ready",
+            SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "api", installed = true, authState = "ready")),
+        )
+        assertEquals(
+            "Missing key",
+            SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "api", installed = true, authState = "missing-key")),
+        )
+        assertEquals(
+            "Sign in",
+            SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "gemini", installed = true, authState = "unauthenticated")),
+        )
+        assertEquals(
+            "Auto-install",
+            SettingsStatusFormatters.providerBadgeLabel(
+                CompanionProviderSummary(id = "gemini", installed = false, autoProvision = true, authState = "unauthenticated"),
+            ),
+        )
+    }
+
+    @Test
+    fun networkTransitionTrackerSuppressesRssiChurnAndEmitsOnlyOnRealTransitions() {
+        val tracker = NetworkTransitionTracker(debounceMs = 2_500L)
+        val cellMask = NetworkTransitionTracker.BIT_CELLULAR or NetworkTransitionTracker.BIT_INTERNET or NetworkTransitionTracker.BIT_VALIDATED
+        val wifiMask = NetworkTransitionTracker.BIT_WIFI or NetworkTransitionTracker.BIT_INTERNET or NetworkTransitionTracker.BIT_VALIDATED
+        val vpnWifiMask = wifiMask or NetworkTransitionTracker.BIT_VPN
+
+        // Initial registration callback sets baseline without triggering reconnect storm
+        assertFalse(tracker.onSnapshot(networkHandle = 100L, transportMask = cellMask, nowMs = 1_000L))
+        // Repeated onCapabilitiesChanged with same handle & transport (RSSI/bandwidth updates) never emit
+        assertFalse(tracker.onSnapshot(networkHandle = 100L, transportMask = cellMask, nowMs = 5_000L))
+        assertFalse(tracker.onSnapshot(networkHandle = 100L, transportMask = cellMask, nowMs = 15_000L))
+        assertFalse(tracker.onSnapshot(networkHandle = 100L, transportMask = cellMask, nowMs = 60_000L))
+
+        // Genuine handover from Cellular to Wi-Fi emits
+        assertTrue(tracker.onSnapshot(networkHandle = 200L, transportMask = wifiMask, nowMs = 65_000L))
+        // Rapid follow-up transport change inside debounce window is suppressed
+        assertFalse(tracker.onSnapshot(networkHandle = 200L, transportMask = vpnWifiMask, nowMs = 66_000L))
+        // Subsequent transport change after debounce window emits
+        assertTrue(tracker.onSnapshot(networkHandle = 200L, transportMask = wifiMask, nowMs = 70_000L))
+
+        // Losing network and re-acquiring same network handle triggers reconnect
+        tracker.onLost(networkHandle = 200L)
+        assertTrue(tracker.onSnapshot(networkHandle = 200L, transportMask = wifiMask, nowMs = 75_000L))
+    }
+
+    @Test
+    fun normalizerRejectsPayloadWithoutRunIdAndReducerHandlesHotspotProvidersAndRevocation() {
         val emptyObj = CompanionJson.parseToJsonElement("""{"status":"running"}""").jsonObject
         assertNull(OrchestratorRunNormalizer.fromSseJson(emptyObj))
 
@@ -171,6 +291,20 @@ class OrchestratorAndFleetParityTest {
         assertTrue(hotspotRes.hotspotReady)
         assertTrue(hotspotRes.shouldSync)
 
+        val provEnv = CompanionJson.decodeFromString(
+            SseEnvelope.serializer(),
+            """{"type":"providers-changed"}""",
+        )
+        val provRes = CompanionSseReducer.reduce(emptyList(), provEnv)
+        assertTrue(provRes.shouldRefreshProviders)
+        assertFalse(provRes.shouldSync)
+
+        val loginEnv = CompanionJson.decodeFromString(
+            SseEnvelope.serializer(),
+            """{"type":"login-completed"}""",
+        )
+        assertTrue(CompanionSseReducer.reduce(emptyList(), loginEnv).shouldRefreshProviders)
+
         val revokedEnv = CompanionJson.decodeFromString(
             SseEnvelope.serializer(),
             """{"type":"companion-device-revoked","deviceId":"dev-revoked-9"}""",
@@ -181,22 +315,55 @@ class OrchestratorAndFleetParityTest {
     }
 
     @Test
-    fun continuityStorePersistsSortsAndClearsOrchestratorRuns() {
+    fun eventStreamClientStopsAndNotifiesOnHttp401Revocation() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"revoked"}"""))
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val client = EventStreamClient()
+            val rejectionDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(5_000L) { client.authRejected.first() }
+            }
+            val directClient = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
+            client.start(
+                scope = this,
+                baseUrl = "http://127.0.0.1:${server.port}",
+                baseClient = directClient,
+                deviceToken = "anc_dev_revoked",
+            )
+            val statusCode = rejectionDeferred.await()
+            assertEquals(401, statusCode)
+            delay(200L)
+            assertEquals(1, server.requestCount)
+            client.stop()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun continuityStorePersistsOrchestratorRunsAndAutoReconnectPreference() {
         val tmpDir = Files.createTempDirectory("ancilla-orch-store").toFile()
         val db = ContinuityDatabase(File(tmpDir, "continuity.db").absolutePath)
         try {
             val store = ContinuityStore(db)
+            assertTrue(store.isAutoReconnectEnabled())
+            store.setAutoReconnectEnabled(false)
+            assertFalse(store.isAutoReconnectEnabled())
+            store.setAutoReconnectEnabled(true)
+            assertTrue(store.isAutoReconnectEnabled())
+
             val completedRun = OrchestratorRunSummary(
                 runId = "run-done",
                 sessionId = "sess-1",
                 status = "completed",
-                phase = "completed",
+                phase = "done",
                 prompt = "Completed run",
                 wave = 2,
                 maxWaves = 2,
                 lead = OrchestratorLeadSummary("Gemini 2.5 Pro", "gemini", "cloud"),
                 executors = listOf(OrchestratorExecutorSummary("e1", "Forge", "Gemini", "gemini", "cloud", "workspace-write")),
-                convergence = OrchestratorConvergenceSummary(score = 0.94, status = "converged"),
+                convergence = OrchestratorConvergenceSummary(score = 94.0, status = "converged"),
                 harborSummary = OrchestratorHarborSummary(status = "passed", passedTests = 12, executedTests = 12),
                 budgetLedger = OrchestratorBudgetSummary(totalTokens = 4100L, estimatedCostUsd = 0.005),
                 createdAt = "2026-12-12T18:00:00Z",
@@ -205,7 +372,7 @@ class OrchestratorAndFleetParityTest {
                 runId = "run-live",
                 sessionId = "sess-2",
                 status = "running",
-                phase = "dispatching",
+                phase = "executing",
                 prompt = "Active live run",
                 wave = 1,
                 maxWaves = 3,
@@ -220,11 +387,12 @@ class OrchestratorAndFleetParityTest {
             assertEquals("run-live", listed[0].runId)
             assertTrue(listed[0].isLive)
             assertEquals("run-done", listed[1].runId)
-            assertEquals(0.94, listed[1].convergence?.score ?: 0.0, 1e-6)
+            assertEquals(94, listed[1].convergence?.scorePercent())
             assertEquals(12, listed[1].harborSummary?.passedTests)
 
             store.clearAll()
             assertTrue(store.listOrchestratorRuns().isEmpty())
+            assertTrue(store.isAutoReconnectEnabled())
         } finally {
             db.close()
             tmpDir.deleteRecursively()
@@ -232,7 +400,7 @@ class OrchestratorAndFleetParityTest {
     }
 
     @Test
-    fun connectionManagerFetchesParityMetadataRunsProvidersAndFleet() = runTest {
+    fun connectionManagerFetchesParityMetadataRunsProvidersAndRealFleetSnapshot() = runTest {
         val server = MockWebServer()
         var capturedFleetPath: String? = null
         var capturedRunsAuth: String? = null
@@ -246,7 +414,7 @@ class OrchestratorAndFleetParityTest {
                     path.startsWith("/api/companion/orchestrator/runs") -> {
                         capturedRunsAuth = request.getHeader("Authorization")
                         MockResponse().setResponseCode(200).setBody(
-                            """{"runs":[{"runId":"run-api-1","sessionId":"s1","status":"running","phase":"verifying","prompt":"Audit parity","wave":2,"maxWaves":3,"topologyName":"Coordinated Team","strategy":"adaptive","lead":{"displayLabel":"Gemini 2.5 Pro","providerId":"gemini","locality":"cloud"},"executors":[],"waves":[],"synergiesTriggered":["Hybrid Cloud-Local"],"createdAt":"2026-12-12T19:00:00Z"}]}""",
+                            """{"runs":[{"runId":"run-api-1","sessionId":"s1","sessionTitle":"Backend Audit","status":"running","phase":"verifying","prompt":"Audit parity","wave":2,"maxWaves":3,"topologyName":"Coordinated Team","strategy":"adaptive","txnMode":"git-worktree","lead":{"displayLabel":"Gemini 2.5 Pro","providerId":"gemini","locality":"cloud"},"executors":[],"waves":[],"synergiesTriggered":["Hybrid Cloud-Local"],"convergence":{"score":86,"status":"converging","recommendation":"ready-to-synthesize","verificationCoverage":1.0,"agreementScore":1.0,"diversityScore":0.8,"missionCoverage":0.9,"unresolvedContradictions":0,"openUncertainties":0},"createdAt":"2026-12-12T19:00:00Z"}]}""",
                         )
                     }
                     path.startsWith("/api/companion/providers") -> MockResponse().setResponseCode(200).setBody(
@@ -255,7 +423,7 @@ class OrchestratorAndFleetParityTest {
                     path.startsWith("/api/companion/fleet") -> {
                         capturedFleetPath = path
                         MockResponse().setResponseCode(200).setBody(
-                            """{"tailscaleInstalled":true,"tailscaleConnected":true,"tailnet":"demo.ts.net","checkedAt":1765000000000,"machines":[{"id":"m1","hostname":"rtx-box","tailscaleIp":"100.64.0.5","os":"linux","online":true,"isSelf":true,"hardware":{"hostname":"rtx-box","platform":"linux","arch":"x64","cpuCount":16,"totalMemoryMiB":65536,"freeMemoryMiB":42000,"gpus":[{"index":0,"name":"RTX 4090","memoryUsedMiB":8192,"memoryTotalMiB":24576,"utilizationPct":35,"temperatureC":54}]},"modelServers":[{"id":"llama","kind":"llama-cpp","label":"llama-server","baseUrl":"http://100.64.0.5:8080","reachable":true,"models":["medgemma-27b"],"activeModel":"medgemma-27b","modelDetails":{"medgemma-27b":{"hasVision":true,"parallelSlots":4,"supportsTools":true}}}]}]}""",
+                            """{"ok":true,"tailscaleConnected":true,"tailnet":"demo.ts.net","selfMachineId":"m1","updatedAt":1765000000000,"localHardware":{"hostname":"rtx-box","platform":"linux","arch":"x64","cpuCount":16,"totalMemoryMiB":65536,"freeMemoryMiB":42000,"gpus":[{"index":0,"name":"RTX 4090","memoryUsedMiB":8192,"memoryTotalMiB":24576,"utilizationPct":35,"temperatureC":54}]},"machines":[{"id":"m1","hostname":"rtx-box","tailscaleIp":"100.64.0.5","os":"linux","online":true,"isSelf":true,"hardware":{"hostname":"rtx-box","platform":"linux","arch":"x64","cpuCount":16,"totalMemoryMiB":65536,"freeMemoryMiB":42000,"gpus":[{"index":0,"name":"RTX 4090","memoryUsedMiB":8192,"memoryTotalMiB":24576,"utilizationPct":35,"temperatureC":54}]},"modelServers":[{"id":"llama","kind":"ancilla-local","label":"llama-server","baseUrl":"http://100.64.0.5:8080","reachable":true,"models":["medgemma-27b"],"activeModel":"medgemma-27b","modelDetails":{"medgemma-27b":{"hasVision":true,"parallelSlots":4,"supportsTools":true}}}]}]}""",
                         )
                     }
                     else -> MockResponse().setResponseCode(404)
@@ -286,15 +454,21 @@ class OrchestratorAndFleetParityTest {
             assertEquals("Bearer anc_dev_testtoken", capturedRunsAuth)
             assertEquals(1, runsResp.runs.size)
             assertEquals("run-api-1", runsResp.runs.first().runId)
+            assertEquals(86, runsResp.runs.first().convergence?.scorePercent())
+            assertEquals("Worktree Txn", runsResp.runs.first().txnBadgeLabel())
 
             val provResp = mgr.fetchProviders()
             assertEquals("gemini", provResp.activeDefault?.providerId)
             assertEquals("dev@example.com", provResp.providers.first().accountEmail)
             assertTrue(provResp.providers.first().autoProvision)
 
-            val fleetResp = mgr.fetchFleet(refresh = true)
+            val fleetResp: CompanionFleetSnapshot = mgr.fetchFleet(refresh = true)
             assertEquals("/api/companion/fleet?refresh=1", capturedFleetPath)
+            assertTrue(fleetResp.ok)
             assertTrue(fleetResp.tailscaleConnected)
+            assertEquals("m1", fleetResp.selfMachineId)
+            assertEquals(1765000000000L, fleetResp.effectiveUpdatedAt())
+            assertEquals("RTX 4090", fleetResp.localHardware?.gpus?.first()?.name)
             assertEquals("RTX 4090", fleetResp.machines.first().hardware?.gpus?.first()?.name)
             assertTrue(fleetResp.machines.first().modelServers.first().modelDetails["medgemma-27b"]?.hasVision == true)
             assertEquals(4, fleetResp.machines.first().modelServers.first().modelDetails["medgemma-27b"]?.parallelSlots)
@@ -304,7 +478,7 @@ class OrchestratorAndFleetParityTest {
     }
 
     @Test
-    fun voiceProtocolSerializesActiveSessionContextAndParsesNewServerFrames() {
+    fun voiceProtocolSerializesActiveSessionContextAndHandlesMalformedFramesSafely() {
         val helloJson = VoiceProtocol.serializeClientMessage(
             VoiceProtocol.ClientMessage.Hello(
                 thread = "conv-1",
@@ -336,5 +510,9 @@ class OrchestratorAndFleetParityTest {
         assertEquals(3, metricsMsg.metrics.turn)
         assertEquals(120.5, metricsMsg.metrics.modelRequestMs ?: 0.0, 1e-6)
         assertEquals(310.0, metricsMsg.metrics.firstAnswerPlaybackMs ?: 0.0, 1e-6)
+
+        // Malformed nested objects must return null safely instead of throwing on the WS thread
+        assertNull(VoiceProtocol.parseServerMessage("""{"type":"metrics","metrics":{"turn":"not-an-int"}}"""))
+        assertNull(VoiceProtocol.parseServerMessage("""{"type":"approval","request":{"bad":true}}"""))
     }
 }

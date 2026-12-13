@@ -198,7 +198,7 @@ object PreviewFixtures {
                 phase = "verifying",
                 wave = 2,
                 maxWaves = 4,
-                convergence = OrchestratorConvergenceSummary(score = 0.86, status = "converging"),
+                convergence = OrchestratorConvergenceSummary(score = 86.0, status = "converging"),
             ),
         ),
     )
@@ -234,7 +234,7 @@ object PreviewFixtures {
                     callsign = "Sentinel",
                     displayLabel = "MedGemma 27B",
                     providerId = "api",
-                    locality = "tailscale",
+                    locality = "tailnet",
                     mode = "visual",
                     hasVision = true,
                 ),
@@ -277,16 +277,16 @@ object PreviewFixtures {
                             status = "running",
                             activity = "Inspecting least-privilege device token isolation...",
                             toolCalls = 3,
-                            verdict = "APPROVED",
+                            verdict = "verified",
                         ),
                     ),
                 ),
             ),
             synergiesTriggered = listOf("Adversarial Cross-Verification", "Hybrid Cloud-Local", "Multimodal Vision"),
             convergence = OrchestratorConvergenceSummary(
-                score = 0.86,
+                score = 86.0,
                 status = "converging",
-                recommendation = "verify-before-commit",
+                recommendation = "ready-to-synthesize",
                 verificationCoverage = 0.9,
                 agreementScore = 0.88,
                 diversityScore = 0.82,
@@ -297,7 +297,7 @@ object PreviewFixtures {
                 validUnderLatestState = true,
                 recoveryCount = 1,
             ),
-            txnMode = "worktree",
+            txnMode = "git-worktree",
             harborSummary = OrchestratorHarborSummary(
                 stage = "E_strict",
                 status = "passed",
@@ -340,7 +340,7 @@ object PreviewFixtures {
                 displayName = "Direct API & Local Models",
                 vendorName = "OpenAI-compatible / Local",
                 installed = true,
-                authState = "authenticated",
+                authState = "ready",
                 authSummary = "2 local endpoints reachable",
                 accountCount = 2,
             ),
@@ -348,11 +348,12 @@ object PreviewFixtures {
     )
 
     val sampleFleet = CompanionFleetSnapshot(
-        tailscaleInstalled = true,
+        ok = true,
         tailscaleConnected = true,
         accountLogin = "user@example.com",
         tailnet = "user.ts.net",
-        checkedAt = 1_764_200_000_000L,
+        selfMachineId = "node-workstation",
+        updatedAt = 1_764_200_000_000L,
         machines = listOf(
             FleetMachineView(
                 id = "node-workstation",

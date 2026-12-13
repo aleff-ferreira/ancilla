@@ -41,6 +41,16 @@ class ContinuityStore(private val db: ContinuityDatabase) {
     fun getSessionCursor(): Long = getMetaLong(META_SESSION_CURSOR, 0L)
     fun getWipeBefore(): Long = getMetaLong(META_WIPE_BEFORE, 0L)
 
+    fun isAutoReconnectEnabled(): Boolean = db.read { conn ->
+        readMetaString(conn, META_AUTO_RECONNECT)?.toBooleanStrictOrNull() ?: true
+    }
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        db.transaction { conn ->
+            writeMeta(conn, META_AUTO_RECONNECT, enabled.toString())
+        }
+    }
+
     private fun getMetaLong(key: String, defaultValue: Long): Long = db.read { conn ->
         readMetaLong(conn, key, defaultValue)
     }
@@ -1403,5 +1413,6 @@ class ContinuityStore(private val db: ContinuityDatabase) {
         private const val META_WIPE_BEFORE = "wipe_before"
         private const val META_WIPE_CONVERSATIONS_BEFORE = "wipe_conversations_before"
         private const val META_TOMBSTONE_KEY = "tombstone_key"
+        private const val META_AUTO_RECONNECT = "auto_reconnect_enabled"
     }
 }

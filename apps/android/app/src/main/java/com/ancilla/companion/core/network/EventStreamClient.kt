@@ -29,6 +29,9 @@ class EventStreamClient {
     private val _events = MutableSharedFlow<SseEventFrame>(extraBufferCapacity = 64)
     val events: SharedFlow<SseEventFrame> = _events.asSharedFlow()
 
+    private val _authRejected = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val authRejected: SharedFlow<Int> = _authRejected.asSharedFlow()
+
     private var job: Job? = null
     private var lastEventId: String? = null
 
@@ -53,7 +56,13 @@ class EventStreamClient {
                         .header("Accept", "text/event-stream")
                     lastEventId?.let { reqBuilder.header("Last-Event-ID", it) }
 
+                    var stopRetrying = false
                     sseClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code == 401 || resp.code == 403) {
+                            _authRejected.tryEmit(resp.code)
+                            stopRetrying = true
+                            return@use
+                        }
                         if (!resp.isSuccessful) {
                             throw IllegalStateException("SSE HTTP ${resp.code}")
                         }
@@ -102,6 +111,7 @@ class EventStreamClient {
                             }
                         }
                     }
+                    if (stopRetrying) break
                 } catch (_: Throwable) {
                 }
                 if (isActive) {
