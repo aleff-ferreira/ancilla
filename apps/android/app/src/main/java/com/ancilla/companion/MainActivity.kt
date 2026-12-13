@@ -7,6 +7,8 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -18,6 +20,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,13 +29,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
@@ -52,7 +54,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -62,12 +63,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.tooling.preview.PreviewFontScale
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.ancilla.companion.core.model.PendingApprovalItem
@@ -79,14 +83,17 @@ import com.ancilla.companion.ui.CompanionTab
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.call.VoiceCallScreen
 import com.ancilla.companion.ui.components.AncillaHaloMark
+import com.ancilla.companion.ui.components.ancillaCanvasGlow
+import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.pairing.PairingScreen
 import com.ancilla.companion.ui.preview.PreviewFixtures
 import com.ancilla.companion.ui.runs.RunsScreen
 import com.ancilla.companion.ui.settings.SettingsScreen
+import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
-import com.ancilla.companion.ui.theme.AncillaPalette
+import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTheme
-import com.ancilla.companion.ui.theme.LocalAncillaExtendedColors
+import com.ancilla.companion.ui.theme.LocalAncillaColors
 import com.ancilla.companion.ui.threads.ThreadsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -95,22 +102,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
         )
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
 
         val app = application as AncillaApp
         setContent {
+            val darkTheme = isSystemInDarkTheme()
             val view = LocalView.current
             if (!view.isInEditMode) {
                 SideEffect {
                     val controller = WindowCompat.getInsetsController(window, view)
-                    controller.isAppearanceLightStatusBars = false
-                    controller.isAppearanceLightNavigationBars = false
+                    controller.isAppearanceLightStatusBars = !darkTheme
+                    controller.isAppearanceLightNavigationBars = !darkTheme
                 }
             }
 
@@ -122,11 +132,11 @@ class MainActivity : ComponentActivity() {
 
             val container = readyContainer
             if (container == null) {
-                AncillaTheme {
+                AncillaTheme(darkTheme = darkTheme) {
                     AncillaLoadingSplash()
                 }
             } else {
-                AncillaCompanionRoot(container = container)
+                AncillaCompanionRoot(container = container, darkTheme = darkTheme)
             }
         }
     }
@@ -134,9 +144,12 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AncillaLoadingSplash() {
-    Surface(
-        color = MaterialTheme.colorScheme.background,
-        modifier = Modifier.fillMaxSize(),
+    val colors = LocalAncillaColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .ancillaCanvasGlow(isDark = colors.isDark, colors = colors),
+        contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -148,18 +161,22 @@ private fun AncillaLoadingSplash() {
             Text(
                 text = "Waking Ancilla...",
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.fgMuted,
             )
         }
     }
 }
 
 @Composable
-fun AncillaCompanionRoot(container: CompanionContainer) {
+fun AncillaCompanionRoot(
+    container: CompanionContainer,
+    darkTheme: Boolean = isSystemInDarkTheme(),
+) {
     val state by container.uiState.collectAsState()
     val speechLevel by container.speechLevel.collectAsState()
 
     AncillaTheme(
+        darkTheme = darkTheme,
         avatarHue = state.profile.character.avatar.hue,
         avatarGlow = state.profile.character.avatar.glow,
     ) {
@@ -247,9 +264,11 @@ fun AncillaCompanionScaffold(
 ) {
     val haptics = LocalHapticFeedback.current
     val inspection = LocalInspectionMode.current
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
     val imeVisible = WindowInsets.isImeVisible
 
-    val syncSpinAngle = if (state.syncBusy && !inspection) {
+    val syncSpinAngle = if (state.syncBusy && !inspection && !reducedMotion) {
         val transition = rememberInfiniteTransition(label = "sync_spin")
         val deg by transition.animateFloat(
             initialValue = 0f,
@@ -265,193 +284,229 @@ fun AncillaCompanionScaffold(
         0f
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            Column {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                        titleContentColor = MaterialTheme.colorScheme.onSurface,
-                        actionIconContentColor = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            AncillaHaloMark(
-                                size = 28.dp,
-                                avatarHue = state.profile.character.avatar.hue,
-                                animated = state.wsCallActive || state.offlineCallActive || state.syncBusy || state.orchestratorRuns.any { it.isLive },
-                            )
-                            Text(
-                                text = state.profile.name,
-                                style = MaterialTheme.typography.titleLarge,
-                            )
-                        }
-                    },
-                    actions = {
-                        ConnectionStatusBadge(mode = state.connection.mode)
-                        IconButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                                onReconnectSync()
-                            },
-                            enabled = !state.syncBusy,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(44.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Sync and reconnect",
-                                modifier = Modifier.graphicsLayer { rotationZ = syncSpinAngle },
-                            )
-                        }
-                    },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-        },
-        bottomBar = {
-            if (!imeVisible) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .ancillaCanvasGlow(isDark = colors.isDark, colors = colors),
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = Color.Transparent,
+            topBar = {
                 Column {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        tonalElevation = 0.dp,
-                    ) {
-                        val itemColors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = MaterialTheme.colorScheme.primary,
-                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        NavigationBarItem(
-                            selected = state.activeTab == CompanionTab.CALL,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                                onSelectTab(CompanionTab.CALL)
-                            },
-                            icon = { Icon(Icons.Default.Call, contentDescription = "Call") },
-                            label = { Text("Voice") },
-                            colors = itemColors,
-                        )
-                        NavigationBarItem(
-                            selected = state.activeTab == CompanionTab.THREADS,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                                onSelectTab(CompanionTab.THREADS)
-                            },
-                            icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Threads") },
-                            label = { Text("Threads") },
-                            colors = itemColors,
-                        )
-                        val hasLiveRun = state.orchestratorRuns.any { it.isLive }
-                        NavigationBarItem(
-                            selected = state.activeTab == CompanionTab.RUNS,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                                onSelectTab(CompanionTab.RUNS)
-                            },
-                            icon = {
-                                Box {
-                                    Icon(Icons.Default.Hub, contentDescription = "Runs")
-                                    if (hasLiveRun) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(AncillaPalette.BioEmerald),
-                                        )
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = colors.bg.copy(alpha = 0.88f),
+                            titleContentColor = colors.fg,
+                            actionIconContentColor = colors.fg,
+                        ),
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                AncillaHaloMark(
+                                    size = 28.dp,
+                                    avatarHue = state.profile.character.avatar.hue,
+                                    animated = state.wsCallActive || state.offlineCallActive || state.syncBusy || state.orchestratorRuns.any { it.isLive },
+                                )
+                                Text(
+                                    text = state.profile.name,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = colors.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        actions = {
+                            ConnectionStatusBadge(mode = state.connection.mode)
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                                    onReconnectSync()
+                                },
+                                enabled = !state.syncBusy,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Sync and reconnect",
+                                    tint = if (state.syncBusy) colors.cyberText else colors.fg,
+                                    modifier = Modifier.graphicsLayer { rotationZ = syncSpinAngle },
+                                )
+                            }
+                        },
+                    )
+                    HorizontalDivider(color = colors.border)
+                }
+            },
+            bottomBar = {
+                if (!imeVisible) {
+                    Column {
+                        HorizontalDivider(color = colors.border)
+                        NavigationBar(
+                            containerColor = colors.bgSidebar,
+                            tonalElevation = 0.dp,
+                        ) {
+                            val itemColors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = colors.brandText,
+                                selectedTextColor = colors.brandText,
+                                indicatorColor = colors.brandSoft.compositeOver(colors.bgSidebar),
+                                unselectedIconColor = colors.fgMuted,
+                                unselectedTextColor = colors.fgMuted,
+                            )
+                            NavigationBarItem(
+                                selected = state.activeTab == CompanionTab.CALL,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onSelectTab(CompanionTab.CALL)
+                                },
+                                icon = { Icon(Icons.Default.Call, contentDescription = "Call") },
+                                label = {
+                                    Text(
+                                        text = "Voice",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors = itemColors,
+                            )
+                            NavigationBarItem(
+                                selected = state.activeTab == CompanionTab.THREADS,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onSelectTab(CompanionTab.THREADS)
+                                },
+                                icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Threads") },
+                                label = {
+                                    Text(
+                                        text = "Threads",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors = itemColors,
+                            )
+                            val hasLiveRun = state.orchestratorRuns.any { it.isLive }
+                            NavigationBarItem(
+                                selected = state.activeTab == CompanionTab.RUNS,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onSelectTab(CompanionTab.RUNS)
+                                },
+                                icon = {
+                                    Box {
+                                        Icon(Icons.Default.Hub, contentDescription = "Runs")
+                                        if (hasLiveRun) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.brand),
+                                            )
+                                        }
                                     }
-                                }
-                            },
-                            label = { Text("Runs") },
-                            colors = itemColors,
-                        )
-                        NavigationBarItem(
-                            selected = state.activeTab == CompanionTab.SETTINGS,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                                onSelectTab(CompanionTab.SETTINGS)
-                            },
-                            icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                            label = { Text("Settings") },
-                            colors = itemColors,
-                        )
+                                },
+                                label = {
+                                    Text(
+                                        text = "Runs",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors = itemColors,
+                            )
+                            NavigationBarItem(
+                                selected = state.activeTab == CompanionTab.SETTINGS,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onSelectTab(CompanionTab.SETTINGS)
+                                },
+                                icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                                label = {
+                                    Text(
+                                        text = "Settings",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors = itemColors,
+                            )
+                        }
                     }
                 }
-            }
-        },
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentAlignment = Alignment.TopCenter,
-        ) {
+            },
+        ) { padding ->
             Box(
                 modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxSize(),
+                    .fillMaxSize()
+                    .padding(padding),
+                contentAlignment = Alignment.TopCenter,
             ) {
-                AnimatedContent(
-                    targetState = state.activeTab,
-                    transitionSpec = {
-                        fadeIn(AncillaMotion.EffectsFast) togetherWith fadeOut(AncillaMotion.EffectsFast)
-                    },
-                    label = "root_tab_content",
-                ) { tab ->
-                    when (tab) {
-                        CompanionTab.CALL -> VoiceCallScreen(
-                            state = state,
-                            onToggleCall = onToggleCall,
-                            onPttChange = onPttChange,
-                            onToggleMute = onToggleMute,
-                            onInterrupt = onInterrupt,
-                            onHandoffMode = onHandoffMode,
-                            onSendText = onSendText,
-                            onDecideApproval = onDecideApproval,
-                            onOpenModelManager = { onSelectTab(CompanionTab.SETTINGS) },
-                            speechLevelProvider = speechLevelProvider,
-                            onClearError = onClearError,
-                            onClearStatus = onClearStatus,
-                        )
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxSize(),
+                ) {
+                    AnimatedContent(
+                        targetState = state.activeTab,
+                        transitionSpec = {
+                            if (reducedMotion) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                fadeIn(AncillaMotion.EffectsFast) togetherWith fadeOut(AncillaMotion.EffectsFast)
+                            }
+                        },
+                        label = "root_tab_content",
+                    ) { tab ->
+                        when (tab) {
+                            CompanionTab.CALL -> VoiceCallScreen(
+                                state = state,
+                                onToggleCall = onToggleCall,
+                                onPttChange = onPttChange,
+                                onToggleMute = onToggleMute,
+                                onInterrupt = onInterrupt,
+                                onHandoffMode = onHandoffMode,
+                                onSendText = onSendText,
+                                onDecideApproval = onDecideApproval,
+                                onOpenModelManager = { onSelectTab(CompanionTab.SETTINGS) },
+                                speechLevelProvider = speechLevelProvider,
+                                onClearError = onClearError,
+                                onClearStatus = onClearStatus,
+                            )
 
-                        CompanionTab.THREADS -> ThreadsScreen(
-                            state = state,
-                            onSelectConversation = onSelectConversation,
-                            onNewConversation = onNewConversation,
-                            onSelectSession = onSelectSession,
-                            onOpenRunMonitor = { onSelectTab(CompanionTab.RUNS) },
-                        )
+                            CompanionTab.THREADS -> ThreadsScreen(
+                                state = state,
+                                onSelectConversation = onSelectConversation,
+                                onNewConversation = onNewConversation,
+                                onSelectSession = onSelectSession,
+                                onOpenRunMonitor = { onSelectTab(CompanionTab.RUNS) },
+                            )
 
-                        CompanionTab.RUNS -> RunsScreen(
-                            state = state,
-                            onRefreshRuns = onRefreshRuns,
-                        )
+                            CompanionTab.RUNS -> RunsScreen(
+                                state = state,
+                                onRefreshRuns = onRefreshRuns,
+                            )
 
-                        CompanionTab.SETTINGS -> SettingsScreen(
-                            state = state,
-                            onReconnectSync = onReconnectSync,
-                            onPreviewContext = onPreviewContext,
-                            onClearPreview = onClearPreview,
-                            onDownloadRecommendedModels = onDownloadRecommendedModels,
-                            onDownloadModel = onDownloadModel,
-                            onCancelDownload = onCancelDownload,
-                            onDeleteModel = onDeleteModel,
-                            onSelectLlm = onSelectLlm,
-                            onSelectAsr = onSelectAsr,
-                            onUnpair = onUnpair,
-                            onRefreshProviders = onRefreshProviders,
-                            onRefreshFleet = onRefreshFleet,
-                            onToggleAutoReconnect = onToggleAutoReconnect,
-                        )
+                            CompanionTab.SETTINGS -> SettingsScreen(
+                                state = state,
+                                onReconnectSync = onReconnectSync,
+                                onPreviewContext = onPreviewContext,
+                                onClearPreview = onClearPreview,
+                                onDownloadRecommendedModels = onDownloadRecommendedModels,
+                                onDownloadModel = onDownloadModel,
+                                onCancelDownload = onCancelDownload,
+                                onDeleteModel = onDeleteModel,
+                                onSelectLlm = onSelectLlm,
+                                onSelectAsr = onSelectAsr,
+                                onUnpair = onUnpair,
+                                onRefreshProviders = onRefreshProviders,
+                                onRefreshFleet = onRefreshFleet,
+                                onToggleAutoReconnect = onToggleAutoReconnect,
+                            )
+                        }
                     }
                 }
             }
@@ -459,39 +514,56 @@ fun AncillaCompanionScaffold(
     }
 }
 
+internal data class ConnectionBadgePalette(
+    val label: String,
+    val dotColor: Color,
+    val bgColor: Color,
+    val borderColor: Color,
+    val textColor: Color,
+)
+
+internal fun resolveConnectionBadgePalette(
+    mode: ConnectionMode,
+    colors: AncillaExtendedColors,
+): ConnectionBadgePalette = when (mode) {
+    ConnectionMode.LAN -> ConnectionBadgePalette(
+        label = "LAN",
+        dotColor = colors.ok,
+        bgColor = colors.okSoft.compositeOver(colors.bg),
+        borderColor = colors.ok.copy(alpha = 0.38f),
+        textColor = colors.okText,
+    )
+    ConnectionMode.REMOTE -> ConnectionBadgePalette(
+        label = "Remote",
+        dotColor = colors.cyber,
+        bgColor = colors.cyberSoft.compositeOver(colors.bg),
+        borderColor = colors.cyberLine,
+        textColor = colors.cyberText,
+    )
+    ConnectionMode.CONNECTING -> ConnectionBadgePalette(
+        label = "Connecting",
+        dotColor = colors.warn,
+        bgColor = colors.warnSoft.compositeOver(colors.bg),
+        borderColor = colors.warnLine,
+        textColor = colors.warnText,
+    )
+    ConnectionMode.OFFLINE -> ConnectionBadgePalette(
+        label = "Offline",
+        dotColor = colors.fgSubtle,
+        bgColor = colors.bgSunken,
+        borderColor = colors.borderStrong,
+        textColor = colors.fgMuted,
+    )
+}
+
 @Composable
 fun ConnectionStatusBadge(mode: ConnectionMode) {
-    val extended = LocalAncillaExtendedColors.current
+    val colors = LocalAncillaColors.current
     val inspection = LocalInspectionMode.current
+    val reducedMotion = rememberAncillaReducedMotion()
+    val style = resolveConnectionBadgePalette(mode = mode, colors = colors)
 
-    val (label, dotColor, bgColor, borderColor) = when (mode) {
-        ConnectionMode.LAN -> BadgeStyle(
-            label = "LAN",
-            dotColor = MaterialTheme.colorScheme.tertiary,
-            bgColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
-            borderColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f),
-        )
-        ConnectionMode.REMOTE -> BadgeStyle(
-            label = "Remote",
-            dotColor = MaterialTheme.colorScheme.primary,
-            bgColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
-        )
-        ConnectionMode.CONNECTING -> BadgeStyle(
-            label = "Connecting",
-            dotColor = extended.amberWarning,
-            bgColor = extended.amberContainer.copy(alpha = 0.85f),
-            borderColor = extended.amberWarning.copy(alpha = 0.45f),
-        )
-        ConnectionMode.OFFLINE -> BadgeStyle(
-            label = "Offline",
-            dotColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            bgColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            borderColor = MaterialTheme.colorScheme.outlineVariant,
-        )
-    }
-
-    val dotAlpha = if (mode == ConnectionMode.CONNECTING && !inspection) {
+    val dotAlpha = if (mode == ConnectionMode.CONNECTING && !inspection && !reducedMotion) {
         val transition = rememberInfiniteTransition(label = "badge_pulse")
         val a by transition.animateFloat(
             initialValue = 0.35f,
@@ -508,9 +580,9 @@ fun ConnectionStatusBadge(mode: ConnectionMode) {
     }
 
     Surface(
-        shape = MaterialTheme.shapes.small,
-        color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(AncillaRadii.chip),
+        color = style.bgColor,
+        border = BorderStroke(1.dp, style.borderColor),
         modifier = Modifier.padding(end = 4.dp),
     ) {
         Row(
@@ -522,12 +594,12 @@ fun ConnectionStatusBadge(mode: ConnectionMode) {
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(dotColor.copy(alpha = dotAlpha)),
+                    .background(style.dotColor.copy(alpha = dotAlpha)),
             )
             Text(
-                text = label,
+                text = style.label,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = style.textColor,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -535,24 +607,20 @@ fun ConnectionStatusBadge(mode: ConnectionMode) {
     }
 }
 
-private data class BadgeStyle(
-    val label: String,
-    val dotColor: Color,
-    val bgColor: Color,
-    val borderColor: Color,
-)
-
 @Preview(
     showBackground = true,
+    backgroundColor = 0xFF040908,
     uiMode = Configuration.UI_MODE_NIGHT_YES,
     showSystemUi = true,
     device = "spec:width=412dp,height=915dp,dpi=420",
 )
 @Composable
 private fun AncillaScaffoldPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         AncillaCompanionScaffold(
-            state = PreviewFixtures.listeningWithTranscriptState,
+            state = PreviewFixtures.listeningWithTranscriptState.copy(
+                orchestratorRuns = PreviewFixtures.sampleOrchestratorRuns,
+            ),
             speechLevelProvider = { 0.62f },
             onReconnectSync = {},
             onSelectTab = {},
@@ -578,5 +646,160 @@ private fun AncillaScaffoldPreview() {
             onSelectAsr = {},
             onUnpair = {},
         )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun AncillaScaffoldCompactDarkPreview() {
+    AncillaTheme(darkTheme = true) {
+        AncillaCompanionScaffold(
+            state = PreviewFixtures.pairedVoiceEmptyState,
+            speechLevelProvider = { 0f },
+            onReconnectSync = {},
+            onSelectTab = {},
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onClearError = {},
+            onClearStatus = {},
+            onSelectConversation = {},
+            onNewConversation = {},
+            onSelectSession = {},
+            onPreviewContext = {},
+            onClearPreview = {},
+            onDownloadRecommendedModels = {},
+            onDownloadModel = {},
+            onCancelDownload = {},
+            onDeleteModel = {},
+            onSelectLlm = {},
+            onSelectAsr = {},
+            onUnpair = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFFF8FBFA,
+    uiMode = Configuration.UI_MODE_NIGHT_NO,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun AncillaScaffoldLightPreview() {
+    val remoteLightState = PreviewFixtures.listeningWithTranscriptState.copy(
+        connection = PreviewFixtures.pairedVoiceEmptyState.connection.copy(mode = ConnectionMode.REMOTE),
+        orchestratorRuns = PreviewFixtures.sampleOrchestratorRuns,
+    )
+    AncillaTheme(darkTheme = false) {
+        AncillaCompanionScaffold(
+            state = remoteLightState,
+            speechLevelProvider = { 0.45f },
+            onReconnectSync = {},
+            onSelectTab = {},
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onClearError = {},
+            onClearStatus = {},
+            onSelectConversation = {},
+            onNewConversation = {},
+            onSelectSession = {},
+            onPreviewContext = {},
+            onClearPreview = {},
+            onDownloadRecommendedModels = {},
+            onDownloadModel = {},
+            onCancelDownload = {},
+            onDeleteModel = {},
+            onSelectLlm = {},
+            onSelectAsr = {},
+            onUnpair = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@PreviewFontScale
+@Composable
+private fun AncillaScaffoldFontScalePreview() {
+    AncillaTheme(darkTheme = true) {
+        AncillaCompanionScaffold(
+            state = PreviewFixtures.pairedVoiceEmptyState.copy(
+                orchestratorRuns = PreviewFixtures.sampleOrchestratorRuns,
+            ),
+            speechLevelProvider = { 0.35f },
+            onReconnectSync = {},
+            onSelectTab = {},
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onClearError = {},
+            onClearStatus = {},
+            onSelectConversation = {},
+            onNewConversation = {},
+            onSelectSession = {},
+            onPreviewContext = {},
+            onClearPreview = {},
+            onDownloadRecommendedModels = {},
+            onDownloadModel = {},
+            onCancelDownload = {},
+            onDeleteModel = {},
+            onSelectLlm = {},
+            onSelectAsr = {},
+            onUnpair = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun AncillaLoadingSplashDarkPreview() {
+    AncillaTheme(darkTheme = true) {
+        AncillaLoadingSplash()
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFFF8FBFA,
+    uiMode = Configuration.UI_MODE_NIGHT_NO,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun AncillaLoadingSplashLightPreview() {
+    AncillaTheme(darkTheme = false) {
+        AncillaLoadingSplash()
     }
 }

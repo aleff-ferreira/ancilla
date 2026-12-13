@@ -2,16 +2,26 @@ package com.ancilla.companion.ui.call
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,80 +34,239 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewFontScale
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.UtteranceRecord
 import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.core.network.ConnectionMode
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.components.AncillaFormatters
+import com.ancilla.companion.ui.components.AncillaHaloMark
 import com.ancilla.companion.ui.components.AncillaOrbPanel
+import com.ancilla.companion.ui.components.AncillaOrbToneMode
+import com.ancilla.companion.ui.components.RollingDigits
+import com.ancilla.companion.ui.components.SwapIcon
+import com.ancilla.companion.ui.components.ancillaCanvasGlow
+import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.preview.PreviewFixtures
+import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
+import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.AncillaTheme
-import com.ancilla.companion.ui.theme.LocalAncillaExtendedColors
+import com.ancilla.companion.ui.theme.LocalAncillaColors
+import kotlin.math.max
 
-@OptIn(ExperimentalLayoutApi::class)
+internal enum class ComposerActionMode {
+    SEND,
+    STOP,
+    BUSY,
+}
+
+internal data class PromptChevronStyle(
+    val glyph: String,
+    val backgroundColor: Color,
+    val contentColor: Color,
+    val borderColor: Color,
+)
+
+private val SHELL_PREFIX_REGEX = Regex("^!\\s*\\S")
+
+internal fun isShellCommandPrefix(text: String): Boolean =
+    SHELL_PREFIX_REGEX.containsMatchIn(text)
+
+internal fun resolvePromptChevronStyle(
+    isShellPrefix: Boolean,
+    isOrchestratorLinked: Boolean,
+    colors: AncillaExtendedColors,
+): PromptChevronStyle = when {
+    isShellPrefix -> PromptChevronStyle(
+        glyph = "!",
+        backgroundColor = colors.warnSoft.copy(alpha = colors.warnSoft.alpha * 0.85f),
+        contentColor = colors.warnText,
+        borderColor = colors.warnLine,
+    )
+    isOrchestratorLinked -> PromptChevronStyle(
+        glyph = "›",
+        backgroundColor = colors.cyberSoft.copy(alpha = colors.cyberSoft.alpha * 0.85f),
+        contentColor = colors.cyberText,
+        borderColor = colors.cyberLine,
+    )
+    else -> PromptChevronStyle(
+        glyph = "›",
+        backgroundColor = colors.brandSoft.copy(alpha = colors.brandSoft.alpha * 0.80f),
+        contentColor = colors.brandText,
+        borderColor = colors.brandLine,
+    )
+}
+
+internal fun resolveLinkedOrchestratorRun(state: CompanionUiState): OrchestratorRunSummary? {
+    val activeThreadMeta = state.conversations.firstOrNull { it.id == state.activeConversationId }
+    val linkedSessionId = state.selectedSessionId?.takeIf { it.isNotBlank() }
+        ?: activeThreadMeta?.museSession?.takeIf { it.isNotBlank() }
+    return linkedSessionId?.let { sid ->
+        state.orchestratorRuns.firstOrNull { it.sessionId.isNotBlank() && it.sessionId == sid && it.isLive }
+    }
+}
+
+internal fun resolveComposerActionMode(
+    draftText: String,
+    callState: VoiceProtocol.CallState,
+    streamingAssistantText: String,
+): ComposerActionMode = when {
+    draftText.isNotBlank() -> ComposerActionMode.SEND
+    callState == VoiceProtocol.CallState.SPEAKING || streamingAssistantText.isNotBlank() -> ComposerActionMode.STOP
+    callState == VoiceProtocol.CallState.THINKING -> ComposerActionMode.BUSY
+    else -> ComposerActionMode.SEND
+}
+
+internal fun resolveComposerPlaceholder(
+    assistantName: String,
+    isComposerRunning: Boolean,
+    isOrchestratorLinked: Boolean,
+    connectionMode: ConnectionMode,
+): String {
+    val safeName = assistantName.ifBlank { "Ancilla" }
+    return when {
+        isComposerRunning -> "Queue a follow-up for $safeName..."
+        isOrchestratorLinked -> "Message $safeName in orchestrated thread..."
+        connectionMode == ConnectionMode.OFFLINE -> "Ask $safeName offline..."
+        else -> "Ask $safeName or type a message..."
+    }
+}
+
+internal fun clampOutgoingTurnText(rawText: String): String? {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.length <= VoiceProtocol.MAX_TEXT_CHARS) return trimmed
+    val clamped = trimmed.take(VoiceProtocol.MAX_TEXT_CHARS)
+    val safeClamped = if (clamped.isNotEmpty() && Character.isHighSurrogate(clamped.last())) {
+        clamped.dropLast(1)
+    } else {
+        clamped
+    }
+    return safeClamped.ifEmpty { null }
+}
+
+internal fun shouldAcceptSubmission(
+    candidate: String,
+    lastSubmitted: String?,
+    lastAtMs: Long,
+    nowMs: Long,
+): Boolean = candidate.isNotBlank() && !(candidate == lastSubmitted && (nowMs - lastAtMs) < 400L)
+
+private fun truncateComposerModelLabel(raw: String, maxChars: Int = 18): String {
+    val trimmed = raw.trim()
+    if (trimmed.length <= maxChars) return trimmed
+    var prefix = trimmed.take(maxChars - 1)
+    if (prefix.isNotEmpty() && Character.isHighSurrogate(prefix.last())) {
+        prefix = prefix.dropLast(1)
+    }
+    return prefix.trimEnd() + "…"
+}
+
+internal fun resolveVoiceComposerModelLabel(state: CompanionUiState): String =
+    if (state.connection.mode != ConnectionMode.OFFLINE) {
+        state.activeDesktopModel?.takeIf { it.isNotBlank() }?.let(::truncateComposerModelLabel)
+            ?: state.voiceDiagnostics.activeLlmLabel.takeIf { it.isNotBlank() }?.let(::truncateComposerModelLabel)
+            ?: "Models"
+    } else {
+        state.voiceDiagnostics.activeLlmLabel.takeIf { it.isNotBlank() }?.let(::truncateComposerModelLabel)
+            ?: state.modelSummary.activeLlmId.takeIf { it.isNotBlank() }?.let(::truncateComposerModelLabel)
+            ?: "Models"
+    }
+
 @Composable
 fun VoiceCallScreen(
     state: CompanionUiState,
@@ -113,10 +282,47 @@ fun VoiceCallScreen(
     onClearError: () -> Unit = {},
     onClearStatus: () -> Unit = {},
 ) {
+    VoiceCallScreenContent(
+        state = state,
+        onToggleCall = onToggleCall,
+        onPttChange = onPttChange,
+        onToggleMute = onToggleMute,
+        onInterrupt = onInterrupt,
+        onHandoffMode = onHandoffMode,
+        onSendText = onSendText,
+        onDecideApproval = onDecideApproval,
+        onOpenModelManager = onOpenModelManager,
+        speechLevelProvider = speechLevelProvider,
+        onClearError = onClearError,
+        onClearStatus = onClearStatus,
+        initialDraft = "",
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VoiceCallScreenContent(
+    state: CompanionUiState,
+    onToggleCall: () -> Unit,
+    onPttChange: (Boolean) -> Unit,
+    onToggleMute: () -> Unit,
+    onInterrupt: () -> Unit,
+    onHandoffMode: (VoiceProtocol.HandoffMode) -> Unit,
+    onSendText: (String) -> Unit,
+    onDecideApproval: (PendingApprovalItem, Boolean) -> Unit,
+    onOpenModelManager: () -> Unit,
+    speechLevelProvider: () -> Float = { 0f },
+    onClearError: () -> Unit = {},
+    onClearStatus: () -> Unit = {},
+    initialDraft: String = "",
+) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val extended = LocalAncillaExtendedColors.current
-    var draftText by remember { mutableStateOf("") }
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
+    var draftText by remember(initialDraft) { mutableStateOf(initialDraft) }
+    var lastSubmittedText by remember { mutableStateOf<String?>(null) }
+    var lastSubmittedAtMs by remember { mutableLongStateOf(0L) }
     var pendingAudioAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
@@ -151,6 +357,7 @@ fun VoiceCallScreen(
         id = state.activeConversationId,
         title = activeThreadMeta?.title.orEmpty(),
     )
+    val linkedLiveRun = resolveLinkedOrchestratorRun(state)
 
     val hasAttentionContent =
         (!state.modelSummary.isVoicePipelineReady && state.connection.mode == ConnectionMode.OFFLINE) ||
@@ -159,18 +366,24 @@ fun VoiceCallScreen(
             state.pendingApprovals.isNotEmpty()
 
     BoxWithConstraints(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .ancillaCanvasGlow(isDark = colors.isDark, colors = colors),
     ) {
+        val screenMaxWidth = maxWidth
+        val fontScale = LocalDensity.current.fontScale
         val isTightHeight = maxHeight < 520.dp
         val maxAlertHeight = (maxHeight * 0.40f).coerceAtLeast(140.dp)
         val useCompactOrb = isTightHeight ||
             imeVisible ||
+            fontScale >= 1.3f ||
             state.pendingApprovals.isNotEmpty() ||
             (state.utterances.isNotEmpty() && !isCallActive && state.partialTranscript.isBlank() && state.streamingAssistantText.isBlank()) ||
             state.utterances.size > 2
-        val orbInList = isTightHeight || imeVisible
+        val orbInList = isTightHeight || imeVisible || fontScale >= 1.3f
+        val attentionInList = isTightHeight || fontScale >= 1.3f
         val leadingItemsCount =
-            (if (isTightHeight && hasAttentionContent) 1 else 0) +
+            (if (attentionInList && hasAttentionContent) 1 else 0) +
                 (if (orbInList) 1 else 0)
 
         LaunchedEffect(
@@ -179,9 +392,15 @@ fun VoiceCallScreen(
             state.partialTranscript.isNotBlank(),
             state.streamingAssistantText.isNotBlank(),
             leadingItemsCount,
+            reducedMotion,
         ) {
             if (totalTranscriptItems > 0) {
-                listState.animateScrollToItem(leadingItemsCount + totalTranscriptItems - 1)
+                val targetIndex = leadingItemsCount + totalTranscriptItems - 1
+                if (reducedMotion) {
+                    listState.scrollToItem(targetIndex)
+                } else {
+                    listState.animateScrollToItem(targetIndex)
+                }
             }
         }
 
@@ -191,28 +410,30 @@ fun VoiceCallScreen(
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Context & Handoff Header
-            Row(
+            // Context & Handoff Header (FlowRow wraps Coexist/Transfer below title at 200% font scale)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
+                        .widthIn(min = 140.dp, max = screenMaxWidth)
+                        .padding(end = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
                         text = threadDisplayTitle,
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
+                        color = colors.fg,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
                         val diag = state.voiceDiagnostics
                         val latencyMs = state.endOfSpeechToFirstAudioMs
@@ -220,22 +441,23 @@ fun VoiceCallScreen(
                         if (latencyMs != null) {
                             MicroBadge(
                                 text = "${latencyMs}ms",
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                contentColor = MaterialTheme.colorScheme.primary,
+                                containerColor = colors.bgSunken,
+                                contentColor = colors.brandText,
+                                borderColor = colors.border,
                             )
                         }
                         if (diag.aecEnabled) {
                             MicroBadge(
                                 text = "AEC",
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                containerColor = colors.okSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.okText,
                             )
                         }
                         state.activeDesktopModel?.takeIf { it.isNotBlank() && state.connection.mode != ConnectionMode.OFFLINE }?.let { model ->
                             MicroBadge(
-                                text = model.take(18),
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                text = truncateComposerModelLabel(model),
+                                containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.cyberText,
                             )
                         }
                         Text(
@@ -245,19 +467,21 @@ fun VoiceCallScreen(
                                 "Transfers desktop call"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
 
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val coexistSelected = state.handoffMode == VoiceProtocol.HandoffMode.COEXIST
                     FilterChip(
-                        selected = state.handoffMode == VoiceProtocol.HandoffMode.COEXIST,
+                        selected = coexistSelected,
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                             onHandoffMode(VoiceProtocol.HandoffMode.COEXIST)
@@ -265,17 +489,26 @@ fun VoiceCallScreen(
                         label = {
                             Text(
                                 text = "Coexist",
-                                maxLines = 1,
-                                softWrap = false,
+                                maxLines = 2,
                             )
                         },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = coexistSelected,
+                            borderColor = colors.borderStrong,
+                            selectedBorderColor = colors.brandLine,
                         ),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = colors.bgRaised,
+                            labelColor = colors.fgMuted,
+                            selectedContainerColor = colors.brandSoft.compositeOver(colors.bgRaised),
+                            selectedLabelColor = colors.brandText,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
+                    val transferSelected = state.handoffMode == VoiceProtocol.HandoffMode.TRANSFER
                     FilterChip(
-                        selected = state.handoffMode == VoiceProtocol.HandoffMode.TRANSFER,
+                        selected = transferSelected,
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                             onHandoffMode(VoiceProtocol.HandoffMode.TRANSFER)
@@ -283,19 +516,27 @@ fun VoiceCallScreen(
                         label = {
                             Text(
                                 text = "Transfer",
-                                maxLines = 1,
-                                softWrap = false,
+                                maxLines = 2,
                             )
                         },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = transferSelected,
+                            borderColor = colors.borderStrong,
+                            selectedBorderColor = colors.cyberLine,
                         ),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = colors.bgRaised,
+                            labelColor = colors.fgMuted,
+                            selectedContainerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                            selectedLabelColor = colors.cyberText,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
             }
 
-            if (!isTightHeight && hasAttentionContent) {
+            if (!attentionInList && hasAttentionContent) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -323,6 +564,7 @@ fun VoiceCallScreen(
                     speechLevelProvider = speechLevelProvider,
                     partialTranscript = if (!useCompactOrb) state.partialTranscript else "",
                     compact = useCompactOrb,
+                    hasError = state.errorMessage != null,
                     onOrbTap = {
                         when {
                             state.callState == VoiceProtocol.CallState.SPEAKING -> onInterrupt()
@@ -340,12 +582,12 @@ fun VoiceCallScreen(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = if (isTightHeight && imeVisible) 48.dp else 120.dp)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .clipToBounds(),
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (isTightHeight && hasAttentionContent) {
+                if (attentionInList && hasAttentionContent) {
                     item(key = "tight_attention_sections") {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -372,6 +614,7 @@ fun VoiceCallScreen(
                             speechLevelProvider = speechLevelProvider,
                             partialTranscript = "",
                             compact = true,
+                            hasError = state.errorMessage != null,
                             onOrbTap = {
                                 when {
                                     state.callState == VoiceProtocol.CallState.SPEAKING -> onInterrupt()
@@ -429,169 +672,626 @@ fun VoiceCallScreen(
                 }
             }
 
-            // Ergonomic Thumb-Zone Voice Dock + Text Composer
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding(),
-            ) {
-                Column(
+            // Sculpted Prompt Well & Infinite Perimeter Glow Composer (`v0.46.0`–`v0.48.3` parity)
+            VoiceComposerDock(
+                state = state,
+                linkedLiveRun = linkedLiveRun,
+                draftText = draftText,
+                isCallActive = isCallActive,
+                maxContainerWidth = screenMaxWidth,
+                reducedMotion = reducedMotion,
+                colors = colors,
+                onDraftChange = { draftText = it },
+                onSubmitText = { raw ->
+                    val clamped = clampOutgoingTurnText(raw) ?: return@VoiceComposerDock
+                    val now = System.currentTimeMillis()
+                    if (!shouldAcceptSubmission(clamped, lastSubmittedText, lastSubmittedAtMs, now)) {
+                        return@VoiceComposerDock
+                    }
+                    lastSubmittedText = clamped
+                    lastSubmittedAtMs = now
+                    draftText = ""
+                    haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                    onSendText(clamped)
+                },
+                onInterrupt = {
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onInterrupt()
+                },
+                onToggleCall = {
+                    if (isCallActive) {
+                        haptics.performHapticFeedback(HapticFeedbackType.ToggleOff)
+                        onToggleCall()
+                    } else {
+                        haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
+                        runWithMicPermission { onToggleCall() }
+                    }
+                },
+                onPttChange = { pressed ->
+                    if (pressed) {
+                        haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                        runWithMicPermission { onPttChange(true) }
+                    } else {
+                        haptics.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                        onPttChange(false)
+                    }
+                },
+                onOpenModelManager = {
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onOpenModelManager()
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VoiceComposerDock(
+    state: CompanionUiState,
+    linkedLiveRun: OrchestratorRunSummary?,
+    draftText: String,
+    isCallActive: Boolean,
+    maxContainerWidth: Dp,
+    reducedMotion: Boolean,
+    colors: AncillaExtendedColors,
+    onDraftChange: (String) -> Unit,
+    onSubmitText: (String) -> Unit,
+    onInterrupt: () -> Unit,
+    onToggleCall: () -> Unit,
+    onPttChange: (Boolean) -> Unit,
+    onOpenModelManager: () -> Unit,
+) {
+    val fontScale = LocalDensity.current.fontScale
+    val focusRequester = remember { FocusRequester() }
+    var isWellFocused by remember { mutableStateOf(false) }
+
+    val isOrchestratorLinked = linkedLiveRun != null
+    val isComposerRunning = state.callState == VoiceProtocol.CallState.THINKING ||
+        state.callState == VoiceProtocol.CallState.SPEAKING ||
+        state.streamingAssistantText.isNotBlank()
+    val isShellPrefix = isShellCommandPrefix(draftText)
+    val actionMode = resolveComposerActionMode(
+        draftText = draftText,
+        callState = state.callState,
+        streamingAssistantText = state.streamingAssistantText,
+    )
+
+    val vesselBorderColor by animateColorAsState(
+        targetValue = when {
+            isWellFocused && isOrchestratorLinked -> lerp(colors.cyber, colors.brand, 0.24f)
+            isWellFocused -> lerp(colors.brand, colors.cyber, 0.24f)
+            isOrchestratorLinked -> colors.cyber.copy(alpha = 0.44f)
+            else -> lerp(colors.borderStrong, colors.brandLine, 0.08f)
+        },
+        animationSpec = if (reducedMotion) snap() else tween(180, easing = AncillaMotion.EaseOut),
+        label = "composer_vessel_border",
+    )
+
+    val wellBorderColor by animateColorAsState(
+        targetValue = when {
+            isWellFocused && isOrchestratorLinked -> lerp(colors.cyber, colors.brand, 0.22f)
+            isWellFocused -> lerp(colors.brand, colors.cyber, 0.28f)
+            isOrchestratorLinked -> lerp(colors.borderStrong, colors.cyber, 0.34f)
+            else -> lerp(colors.borderStrong, colors.brand, if (colors.isDark) 0.26f else 0.22f)
+        },
+        animationSpec = if (reducedMotion) snap() else tween(180, easing = AncillaMotion.EaseOut),
+        label = "prompt_well_border",
+    )
+
+    val chevronNudgeDp by animateDpAsState(
+        targetValue = if (isWellFocused && !reducedMotion) 1.dp else 0.dp,
+        animationSpec = if (reducedMotion) snap() else tween(180, easing = AncillaMotion.EaseOut),
+        label = "chevron_focus_nudge",
+    )
+
+    val outerFocusColor = (if (isOrchestratorLinked) colors.cyber else colors.brand).copy(alpha = 0.14f)
+    val diag = state.voiceDiagnostics
+    val latencyMs = state.endOfSpeechToFirstAudioMs
+        ?: if (state.connection.mode == ConnectionMode.OFFLINE) diag.offlineMedianMs else diag.connectedMedianMs
+    val modelLabel = resolveVoiceComposerModelLabel(state)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .imePadding()
+            .then(
+                if (isWellFocused) {
+                    Modifier
+                        .border(
+                            width = 3.dp,
+                            color = outerFocusColor,
+                            shape = RoundedCornerShape(AncillaRadii.composerOuter + 3.dp),
+                        )
+                        .padding(1.dp)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .ancillaOrbitBorder(
+                    active = isComposerRunning,
+                    cornerRadius = AncillaRadii.composerOuter,
+                    durationMillis = AncillaMotion.DurOrbitComposerMs,
+                    colors = colors,
+                )
+                .ancillaCardSurface(
+                    cornerRadius = AncillaRadii.composerOuter,
+                    containerColor = colors.bgRaised.copy(alpha = 0.97f),
+                    borderColor = if (isComposerRunning) Color.Transparent else vesselBorderColor,
+                    specularHighlight = true,
+                    colors = colors,
+                ),
+        ) {
+            if (linkedLiveRun != null) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .drawBehind {
+                            drawRect(color = lerp(colors.bgRaised, colors.bgSunken, 0.84f))
+                            drawRect(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(colors.cyber.copy(alpha = 0.08f), Color.Transparent),
+                                    center = Offset(size.width * 0.2f, size.height * 0.5f),
+                                    radius = max(size.width * 0.55f, 1f),
+                                ),
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = {
-                                if (isCallActive) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.ToggleOff)
-                                    onToggleCall()
-                                } else {
-                                    haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
-                                    runWithMicPermission { onToggleCall() }
-                                }
-                            },
-                            colors = if (isCallActive) {
-                                ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError,
+                    AncillaHaloMark(
+                        size = 15.dp,
+                        animated = true,
+                        toneMode = AncillaOrbToneMode.CYBER,
+                    )
+                    Text(
+                        text = "Orchestrator · LIVE W${linkedLiveRun.wave}/${linkedLiveRun.maxWaves}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.cyberText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                HorizontalDivider(color = colors.border.copy(alpha = colors.border.alpha * 0.50f))
+            }
+
+            if (isShellPrefix) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Terminal,
+                        contentDescription = null,
+                        tint = colors.warnText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Shell prefix forwarded to desktop session",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Inset 13.dp Sculpted Prompt Well
+            val wellShape = RoundedCornerShape(AncillaRadii.promptWell)
+            val wellHaloShape = RoundedCornerShape(AncillaRadii.promptWell + 2.dp)
+            val wellHaloColor = (if (isOrchestratorLinked) colors.cyber else colors.brand)
+                .copy(alpha = if (isOrchestratorLinked) 0.14f else 0.12f)
+            val wellInteractionSource = remember { MutableInteractionSource() }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 8.dp)
+                    .then(
+                        if (isWellFocused) {
+                            Modifier.border(width = 3.dp, color = wellHaloColor, shape = wellHaloShape)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(wellShape)
+                        .border(width = 1.dp, color = wellBorderColor, shape = wellShape)
+                        .drawBehind {
+                            if (colors.isDark) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            lerp(colors.bgRaised, colors.bgSunken, 0.78f),
+                                            lerp(colors.bgRaised, colors.bgSunken, 0.62f),
+                                        ),
+                                    ),
+                                )
+                                val washColor = if (isOrchestratorLinked) colors.cyber else colors.brand
+                                val washAlpha = if (isOrchestratorLinked) 0.09f else 0.07f
+                                drawRect(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(washColor.copy(alpha = washAlpha), Color.Transparent),
+                                        center = Offset(size.width * 0.08f, 0f),
+                                        radius = max(size.width * 0.60f, size.height * 1.2f).coerceAtLeast(1f),
+                                    ),
+                                )
+                                val bottomStroke = 0.75.dp.toPx()
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.04f),
+                                    start = Offset(0f, size.height - bottomStroke * 0.5f),
+                                    end = Offset(size.width, size.height - bottomStroke * 0.5f),
+                                    strokeWidth = bottomStroke,
                                 )
                             } else {
-                                ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                                )
+                                drawRect(color = lerp(colors.bgRaised, colors.bgSunken, 0.04f))
+                                if (isWellFocused || isOrchestratorLinked) {
+                                    val washColor = if (isOrchestratorLinked) colors.cyber else colors.brand
+                                    drawRect(
+                                        brush = Brush.radialGradient(
+                                            colors = listOf(washColor.copy(alpha = 0.05f), Color.Transparent),
+                                            center = Offset(size.width * 0.08f, 0f),
+                                            radius = max(size.width * 0.60f, size.height * 1.2f).coerceAtLeast(1f),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        .semantics { contentDescription = "Message input" }
+                        .clickable(
+                            interactionSource = wellInteractionSource,
+                            indication = null,
+                            onClick = { focusRequester.requestFocus() },
+                        ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                    val chevronShape = RoundedCornerShape(6.dp)
+                    val chevronStyle = resolvePromptChevronStyle(
+                        isShellPrefix = isShellPrefix,
+                        isOrchestratorLinked = isOrchestratorLinked,
+                        colors = colors,
+                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .offset { IntOffset(chevronNudgeDp.roundToPx(), 0) }
+                            .size(20.dp)
+                            .clip(chevronShape)
+                            .background(chevronStyle.backgroundColor, chevronShape)
+                            .then(
+                                if (isWellFocused) {
+                                    Modifier.border(1.dp, chevronStyle.borderColor, chevronShape)
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
+                        Text(
+                            text = chevronStyle.glyph,
+                            style = AncillaTextStyles.numericMono.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = chevronStyle.contentColor,
+                        )
+                    }
+
+                    val placeholderText = resolveComposerPlaceholder(
+                        assistantName = state.profile.name,
+                        isComposerRunning = isComposerRunning,
+                        isOrchestratorLinked = isOrchestratorLinked,
+                        connectionMode = state.connection.mode,
+                    )
+                    BasicTextField(
+                        value = draftText,
+                        onValueChange = onDraftChange,
+                        textStyle = AncillaTextStyles.promptInput.copy(color = colors.fg),
+                        cursorBrush = SolidColor(if (isOrchestratorLinked) colors.cyber else colors.brand),
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = 5,
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = ImeAction.Send,
+                            capitalization = KeyboardCapitalization.Sentences,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = { onSubmitText(draftText) },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { isWellFocused = it.isFocused }
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (
+                                    keyEvent.type == KeyEventType.KeyDown &&
+                                    keyEvent.key == Key.Enter &&
+                                    !keyEvent.isShiftPressed
+                                ) {
+                                    onSubmitText(draftText)
+                                    true
+                                } else {
+                                    false
+                                }
                             },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = MaterialTheme.shapes.medium,
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 24.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (draftText.isEmpty()) {
+                                    Text(
+                                        text = placeholderText,
+                                        style = AncillaTextStyles.promptInput,
+                                        color = lerp(colors.fgSubtle, colors.fg, 0.35f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                    )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = colors.border.copy(alpha = colors.border.alpha * 0.50f))
+
+            // Integrated Bottom Toolbar + Ergonomic Voice Action Strip
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.bgSunken.copy(alpha = 0.32f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // Model chip inside >= 48dp accessible touch box
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(AncillaRadii.chip))
+                                .semantics { contentDescription = "Model manager: $modelLabel" }
+                                .clickable(role = Role.Button, onClick = onOpenModelManager),
                         ) {
-                            Icon(
-                                imageVector = if (isCallActive) Icons.Default.CallEnd else Icons.Default.Call,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (isCallActive) "End Call" else "Hands-Free",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                            Surface(
+                                color = colors.bgRaised,
+                                shape = RoundedCornerShape(AncillaRadii.chip),
+                                border = BorderStroke(1.dp, colors.borderStrong),
+                            ) {
+                                Text(
+                                    text = modelLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+
+                        if (diag.aecEnabled) {
+                            MicroBadge(
+                                text = "AEC",
+                                containerColor = colors.okSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.okText,
                             )
                         }
 
-                        Button(
-                            onClick = {
-                                if (state.pttDown) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                                    onPttChange(false)
-                                } else {
-                                    haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                                    runWithMicPermission { onPttChange(true) }
-                                }
-                            },
-                            colors = if (state.pttDown) {
-                                ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.tertiary,
-                                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                                )
-                            } else {
-                                ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (state.pttDown) "Release PTT" else "Push to Talk",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        val routeLabel = when (state.connection.mode) {
+                            ConnectionMode.OFFLINE -> "Offline"
+                            ConnectionMode.LAN -> "LAN"
+                            ConnectionMode.REMOTE -> "Remote"
+                            ConnectionMode.CONNECTING -> "Connecting"
                         }
+                        MicroBadge(
+                            text = routeLabel,
+                            containerColor = colors.bgRaised,
+                            contentColor = colors.fgMuted,
+                            borderColor = colors.border,
+                        )
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        OutlinedTextField(
-                            value = draftText,
-                            onValueChange = { draftText = it },
-                            placeholder = {
-                                Text(
-                                    text = "Ask ${state.profile.name}...",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(24.dp),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(
-                                onSend = {
-                                    if (draftText.isNotBlank()) {
-                                        val toSend = draftText
-                                        draftText = ""
-                                        haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                                        onSendText(toSend)
-                                    }
-                                },
-                            ),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilledIconButton(
-                            onClick = {
-                                val toSend = draftText
-                                draftText = ""
-                                haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                                onSendText(toSend)
-                            },
-                            enabled = draftText.isNotBlank(),
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            ),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send message",
-                                modifier = Modifier.size(20.dp),
+                        if (latencyMs != null) {
+                            RollingDigits(
+                                value = "${latencyMs}ms",
+                                style = AncillaTextStyles.numericMono,
+                                color = colors.fgSubtle,
                             )
                         }
+
+                        val actionEnabled = when (actionMode) {
+                            ComposerActionMode.SEND -> draftText.isNotBlank()
+                            ComposerActionMode.STOP -> true
+                            ComposerActionMode.BUSY -> false
+                        }
+                        val actionContentDesc = when (actionMode) {
+                            ComposerActionMode.STOP -> "Stop reply"
+                            ComposerActionMode.BUSY -> "Thinking"
+                            ComposerActionMode.SEND -> if (isShellPrefix) "Run command" else "Send message"
+                        }
+                        val triggerBrush: Brush = when (actionMode) {
+                            ComposerActionMode.STOP -> SolidColor(colors.bgInverse)
+                            ComposerActionMode.BUSY -> SolidColor(colors.cyberSoft.compositeOver(colors.bgRaised))
+                            ComposerActionMode.SEND -> when {
+                                !actionEnabled -> SolidColor(colors.bgActive)
+                                isOrchestratorLinked -> Brush.linearGradient(listOf(colors.brand, colors.cyber))
+                                else -> SolidColor(colors.brand)
+                            }
+                        }
+                        val triggerBorder = when (actionMode) {
+                            ComposerActionMode.SEND -> if (!actionEnabled) colors.border else null
+                            ComposerActionMode.BUSY -> colors.cyberLine
+                            ComposerActionMode.STOP -> null
+                        }
+
+                        // 34.dp visual circle centered in a 48.dp x 48.dp touch target
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .semantics { contentDescription = actionContentDesc }
+                                .clickable(
+                                    enabled = actionEnabled,
+                                    role = Role.Button,
+                                    onClick = {
+                                        when (actionMode) {
+                                            ComposerActionMode.SEND -> onSubmitText(draftText)
+                                            ComposerActionMode.STOP -> onInterrupt()
+                                            ComposerActionMode.BUSY -> Unit
+                                        }
+                                    },
+                                ),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(triggerBrush, CircleShape)
+                                    .then(
+                                        if (triggerBorder != null) {
+                                            Modifier.border(1.dp, triggerBorder, CircleShape)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                SwapIcon(targetState = actionMode) { mode ->
+                                    when (mode) {
+                                        ComposerActionMode.BUSY -> CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            color = colors.cyberText,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        ComposerActionMode.STOP -> Icon(
+                                            imageVector = Icons.Default.Stop,
+                                            contentDescription = null,
+                                            tint = colors.fgInverse,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        ComposerActionMode.SEND -> Icon(
+                                            imageVector = Icons.Default.ArrowUpward,
+                                            contentDescription = null,
+                                            tint = if (actionEnabled) colors.brandFg else colors.fgSubtle,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val stackVoiceButtons = fontScale >= 1.5f || maxContainerWidth < 340.dp
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    maxItemsInEachRow = if (stackVoiceButtons) 1 else 2,
+                ) {
+                    Button(
+                        onClick = onToggleCall,
+                        colors = if (isCallActive) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = colors.danger,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors(
+                                containerColor = colors.brand,
+                                contentColor = colors.brandFg,
+                            )
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isCallActive) Icons.Default.CallEnd else Icons.Default.Call,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isCallActive) "End Call" else "Hands-Free",
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+
+                    Button(
+                        onClick = { onPttChange(!state.pttDown) },
+                        colors = if (state.pttDown) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = colors.brand,
+                                contentColor = colors.brandFg,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors(
+                                containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.cyberText,
+                            )
+                        },
+                        border = if (state.pttDown) null else BorderStroke(1.dp, colors.cyberLine),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (state.pttDown) "Release PTT" else "Push to Talk",
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             }
@@ -599,6 +1299,7 @@ fun VoiceCallScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VoiceAttentionSections(
     state: CompanionUiState,
@@ -608,40 +1309,40 @@ private fun VoiceAttentionSections(
     onDecideApproval: (PendingApprovalItem, Boolean) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    val extended = LocalAncillaExtendedColors.current
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
 
     // Required Offline Unprovisioned Banner (Preserves OfflineVoiceE2ETest contract)
     if (!state.modelSummary.isVoicePipelineReady && state.connection.mode == ConnectionMode.OFFLINE) {
         Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            shape = MaterialTheme.shapes.medium,
-            border = BorderStroke(1.dp, extended.amberWarning.copy(alpha = 0.45f)),
+            color = colors.bgRaised,
+            shape = RoundedCornerShape(AncillaRadii.runCard),
+            border = BorderStroke(1.dp, colors.warnLine),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
+                    modifier = Modifier.widthIn(min = 160.dp, max = 260.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Default.WarningAmber,
                         contentDescription = null,
-                        tint = extended.amberWarning,
+                        tint = colors.warn,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
                         text = "Offline voice models not fully provisioned.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = colors.fg,
                     )
                 }
                 OutlinedButton(
@@ -649,9 +1350,14 @@ private fun VoiceAttentionSections(
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                         onOpenModelManager()
                     },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    border = BorderStroke(1.dp, colors.borderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = colors.brandText,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Model Manager", maxLines = 1, softWrap = false)
+                    Text("Model Manager", maxLines = 2, textAlign = TextAlign.Center)
                 }
             }
         }
@@ -659,39 +1365,37 @@ private fun VoiceAttentionSections(
 
     AnimatedVisibility(
         visible = state.errorMessage != null,
-        enter = fadeIn() + expandVertically(),
-        exit = fadeOut() + shrinkVertically(),
+        enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
+        exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
     ) {
         state.errorMessage?.let { err ->
             Surface(
-                color = MaterialTheme.colorScheme.errorContainer,
-                shape = MaterialTheme.shapes.small,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                color = colors.dangerSoft.compositeOver(colors.bgRaised),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                        .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         text = err,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        color = colors.dangerText,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(
                         onClick = onClearError,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(36.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Dismiss error",
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            tint = colors.dangerText,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -702,43 +1406,44 @@ private fun VoiceAttentionSections(
 
     AnimatedVisibility(
         visible = !state.statusMessage.isNullOrBlank(),
-        enter = fadeIn() + expandVertically(),
-        exit = fadeOut() + shrinkVertically(),
+        enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
+        exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
     ) {
         state.statusMessage?.let { msg ->
             val isInterruptStatus = msg.startsWith("Interrupted", ignoreCase = true)
             Surface(
-                color = if (isInterruptStatus) extended.amberContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = MaterialTheme.shapes.extraSmall,
+                color = if (isInterruptStatus) colors.warnSoft.compositeOver(colors.bgRaised) else colors.bgSunken,
+                shape = RoundedCornerShape(AncillaRadii.chip),
+                border = if (isInterruptStatus) BorderStroke(1.dp, colors.warnLine) else BorderStroke(1.dp, colors.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         text = msg,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isInterruptStatus) extended.onAmberContainer else MaterialTheme.colorScheme.primary,
+                        color = if (isInterruptStatus) colors.warnText else colors.brandText,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 4.dp),
                     )
                     if (isInterruptStatus) {
                         IconButton(
                             onClick = onClearStatus,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(28.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "Dismiss status",
-                                tint = extended.onAmberContainer,
-                                modifier = Modifier.size(14.dp),
+                                tint = colors.warnText,
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                     }
@@ -770,6 +1475,7 @@ private fun VoiceEmptyStateCard(
     isOffline: Boolean,
     onPromptTap: (String) -> Unit,
 ) {
+    val colors = LocalAncillaColors.current
     val prompts = remember(isOffline) {
         if (isOffline) {
             listOf(
@@ -784,11 +1490,15 @@ private fun VoiceEmptyStateCard(
         }
     }
 
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = colors.border,
+                colors = colors,
+            ),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -801,13 +1511,13 @@ private fun VoiceEmptyStateCard(
                 Icon(
                     imageVector = Icons.Default.AutoAwesome,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = colors.brand,
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = "Ready when you are",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = colors.fg,
                 )
             }
             Text(
@@ -817,7 +1527,7 @@ private fun VoiceEmptyStateCard(
                     "Speak hands-free, hold Push-to-Talk, or send a message below to collaborate with $assistantName across desktop and mobile."
                 },
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.fgMuted,
             )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -826,12 +1536,13 @@ private fun VoiceEmptyStateCard(
                 for (prompt in prompts) {
                     AssistChip(
                         onClick = { onPromptTap(prompt) },
-                        label = { Text(prompt, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { Text(prompt, maxLines = 2) },
                         colors = AssistChipDefaults.assistChipColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            labelColor = MaterialTheme.colorScheme.onSurface,
+                            containerColor = colors.bgSunken,
+                            labelColor = colors.fg,
                         ),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        border = BorderStroke(1.dp, colors.borderStrong),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
             }
@@ -839,12 +1550,13 @@ private fun VoiceEmptyStateCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TranscriptBubble(
     utterance: UtteranceRecord,
     assistantName: String,
 ) {
-    val extended = LocalAncillaExtendedColors.current
+    val colors = LocalAncillaColors.current
     val isUser = utterance.role == "user"
     val bubbleShape = if (isUser) {
         RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
@@ -852,15 +1564,11 @@ private fun TranscriptBubble(
         RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
     }
     val containerColor = if (isUser) {
-        MaterialTheme.colorScheme.primaryContainer
+        colors.brandSoft.compositeOver(colors.bgRaised)
     } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
+        colors.bgRaised
     }
-    val textColor = if (isUser) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
+    val borderColor = if (isUser) colors.brandLine else colors.border
     val outerPadding = if (isUser) {
         Modifier.padding(start = 44.dp)
     } else {
@@ -876,17 +1584,18 @@ private fun TranscriptBubble(
         Surface(
             color = containerColor,
             shape = bubbleShape,
-            border = if (isUser) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(1.dp, borderColor),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -897,42 +1606,39 @@ private fun TranscriptBubble(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary),
+                                    .background(colors.brand),
                             )
                         }
                         Text(
                             text = if (isUser) "You" else assistantName,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isUser) {
-                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
+                            color = colors.brandText,
                         )
                     }
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (utterance.pendingSync) {
                             MicroBadge(
                                 text = "Queued offline",
-                                containerColor = extended.amberContainer,
-                                contentColor = extended.onAmberContainer,
+                                containerColor = colors.warnSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.warnText,
                             )
                         }
                         if (utterance.interrupted != 0) {
                             MicroBadge(
                                 text = "Interrupted",
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                containerColor = colors.dangerSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.dangerText,
                             )
                         }
                         utterance.serverSeq?.let { seq ->
                             Text(
                                 text = "#$seq",
                                 style = AncillaTextStyles.numericMono,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = colors.fgSubtle,
                             )
                         }
                     }
@@ -941,7 +1647,7 @@ private fun TranscriptBubble(
                 Text(
                     text = utterance.text,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = textColor,
+                    color = colors.fg,
                 )
 
                 val heard = utterance.heard?.trim().orEmpty()
@@ -949,7 +1655,7 @@ private fun TranscriptBubble(
                     Text(
                         text = "Heard before interrupt: \"$heard\"",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.fgMuted,
                     )
                 }
             }
@@ -963,15 +1669,17 @@ private fun TranscriptPreviewBubble(
     text: String,
     isUser: Boolean,
 ) {
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
     val outerPadding = if (isUser) Modifier.padding(start = 44.dp) else Modifier.padding(end = 32.dp)
     Box(modifier = Modifier.fillMaxWidth().then(outerPadding)) {
         Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            shape = MaterialTheme.shapes.medium,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+            color = colors.cyberSoft.compositeOver(colors.bgRaised),
+            shape = RoundedCornerShape(AncillaRadii.runCard),
+            border = BorderStroke(1.dp, colors.cyberLine),
             modifier = Modifier
                 .fillMaxWidth()
-                .animateContentSize(AncillaMotion.SpatialGentleSize),
+                .let { if (reducedMotion) it else it.animateContentSize(AncillaMotion.SpatialGentleSize) },
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -980,41 +1688,49 @@ private fun TranscriptPreviewBubble(
                 Text(
                     text = role,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = colors.cyberText,
                 )
                 Text(
                     text = text,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    color = colors.fg,
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApprovalCard(
     item: PendingApprovalItem,
     onAllow: () -> Unit,
     onDeny: () -> Unit,
 ) {
-    val extended = LocalAncillaExtendedColors.current
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(1.5.dp, extended.amberWarning.copy(alpha = 0.65f)),
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
+    val fontScale = LocalDensity.current.fontScale
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(AncillaMotion.SpatialGentleSize),
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = colors.warnLine,
+                colors = colors,
+            )
+            .let { if (reducedMotion) it else it.animateContentSize(AncillaMotion.SpatialGentleSize) },
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1023,71 +1739,81 @@ private fun ApprovalCard(
                     Icon(
                         imageVector = Icons.Default.Shield,
                         contentDescription = null,
-                        tint = extended.amberWarning,
+                        tint = colors.warn,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = "DESKTOP APPROVAL",
                         style = MaterialTheme.typography.labelSmall,
-                        color = extended.amberWarning,
+                        color = colors.warnText,
                     )
                 }
                 MicroBadge(
                     text = item.kind,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                    contentColor = colors.cyberText,
                 )
             }
 
             Text(
                 text = item.title,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = colors.fg,
             )
 
             if (item.detail.isNotBlank()) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    shape = MaterialTheme.shapes.small,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    color = colors.bgSunken,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = item.detail,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.fgMuted,
                         modifier = Modifier.padding(10.dp),
                     )
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                maxItemsInEachRow = if (fontScale >= 1.5f) 1 else 2,
             ) {
                 OutlinedButton(
                     onClick = onDeny,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.7f)),
+                    border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.65f)),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error,
+                        contentColor = colors.dangerText,
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text(item.denyLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = item.denyLabel,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
+                    )
                 }
                 Button(
                     onClick = onAllow,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        containerColor = colors.brand,
+                        contentColor = colors.brandFg,
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text(item.allowLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = item.allowLabel,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
         }
@@ -1097,12 +1823,14 @@ private fun ApprovalCard(
 @Composable
 private fun MicroBadge(
     text: String,
-    containerColor: androidx.compose.ui.graphics.Color,
-    contentColor: androidx.compose.ui.graphics.Color,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color? = null,
 ) {
     Surface(
         color = containerColor,
-        shape = MaterialTheme.shapes.extraSmall,
+        shape = RoundedCornerShape(AncillaRadii.chip),
+        border = borderColor?.let { BorderStroke(1.dp, it) },
     ) {
         Text(
             text = text,
@@ -1115,10 +1843,16 @@ private fun MicroBadge(
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 780)
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
 @Composable
 private fun VoiceCallEmptyPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         VoiceCallScreen(
             state = PreviewFixtures.pairedVoiceEmptyState,
             onToggleCall = {},
@@ -1133,11 +1867,41 @@ private fun VoiceCallEmptyPreview() {
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 780)
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFFF8FBFA,
+    uiMode = Configuration.UI_MODE_NIGHT_NO,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun VoiceCallEmptyLightPreview() {
+    AncillaTheme(darkTheme = false) {
+        VoiceCallScreen(
+            state = PreviewFixtures.pairedVoiceEmptyState,
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onOpenModelManager = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
 @PreviewFontScale
 @Composable
 private fun VoiceCallListeningTranscriptPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         VoiceCallScreen(
             state = PreviewFixtures.listeningWithTranscriptState,
             onToggleCall = {},
@@ -1153,10 +1917,16 @@ private fun VoiceCallListeningTranscriptPreview() {
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 780)
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
 @Composable
 private fun VoiceCallApprovalAndUnprovisionedPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         VoiceCallScreen(
             state = PreviewFixtures.approvalAndUnprovisionedState,
             onToggleCall = {},
@@ -1167,6 +1937,63 @@ private fun VoiceCallApprovalAndUnprovisionedPreview() {
             onSendText = {},
             onDecideApproval = { _, _ -> },
             onOpenModelManager = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun VoiceCallComposerRunningOrchestratorPreview() {
+    val runningOrchestratedState = PreviewFixtures.listeningWithTranscriptState.copy(
+        callState = VoiceProtocol.CallState.SPEAKING,
+        streamingAssistantText = "Coordinating verification across Forge and Verifier...",
+        selectedSessionId = "sess_1",
+        orchestratorRuns = PreviewFixtures.sampleOrchestratorRuns,
+        activeDesktopModel = "gemini-2.5-pro",
+    )
+    AncillaTheme(darkTheme = true) {
+        VoiceCallScreen(
+            state = runningOrchestratedState,
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onOpenModelManager = {},
+            speechLevelProvider = { 0.78f },
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun VoiceCallComposerShellPrefixPreview() {
+    AncillaTheme(darkTheme = true) {
+        VoiceCallScreenContent(
+            state = PreviewFixtures.pairedVoiceEmptyState,
+            onToggleCall = {},
+            onPttChange = {},
+            onToggleMute = {},
+            onInterrupt = {},
+            onHandoffMode = {},
+            onSendText = {},
+            onDecideApproval = { _, _ -> },
+            onOpenModelManager = {},
+            initialDraft = "!git status",
         )
     }
 }

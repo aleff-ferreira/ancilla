@@ -54,6 +54,7 @@ import com.ancilla.companion.core.voice.VoiceEngineEvent
 import com.ancilla.companion.core.voice.VoiceEngineState
 import com.ancilla.companion.core.voice.VoiceLatencyMode
 import com.ancilla.companion.core.voice.VoiceText
+import com.ancilla.companion.ui.call.clampOutgoingTurnText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1124,13 +1125,7 @@ class CompanionContainer(application: Application) {
     }
 
     fun sendUserTextTurn(rawText: String) {
-        val trimmed = rawText.trim()
-        if (trimmed.isEmpty()) return
-        val text = if (trimmed.length > VoiceProtocol.MAX_TEXT_CHARS) {
-            trimmed.take(VoiceProtocol.MAX_TEXT_CHARS)
-        } else {
-            trimmed
-        }
+        val text = clampOutgoingTurnText(rawText) ?: return
         val eosMs = System.currentTimeMillis()
         if (text == lastTextTurnSubmitted && (eosMs - lastTextTurnAtMs) < 400L) {
             return

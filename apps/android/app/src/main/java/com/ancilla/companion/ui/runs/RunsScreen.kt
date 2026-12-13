@@ -1,20 +1,16 @@
 package com.ancilla.companion.ui.runs
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,29 +23,44 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,144 +68,601 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
 import com.ancilla.companion.core.model.OrchestratorDispatchSummary
 import com.ancilla.companion.core.model.OrchestratorExecutorSummary
+import com.ancilla.companion.core.model.OrchestratorResilienceSummary
 import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.OrchestratorWaveSummary
 import com.ancilla.companion.core.network.ConnectionMode
 import com.ancilla.companion.ui.CompanionUiState
-import com.ancilla.companion.ui.preview.PreviewFixtures
+import com.ancilla.companion.ui.components.AncillaHaloMark
+import com.ancilla.companion.ui.components.RollingDigits
+import com.ancilla.companion.ui.components.ancillaCanvasGlow
+import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
+import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
-import com.ancilla.companion.ui.theme.AncillaPalette
+import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
-import com.ancilla.companion.ui.theme.AncillaTheme
-import com.ancilla.companion.ui.theme.LocalAncillaExtendedColors
+import com.ancilla.companion.ui.theme.LocalAncillaColors
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 @Composable
 fun RunsScreen(
     state: CompanionUiState,
     onRefreshRuns: () -> Unit,
 ) {
+    RunsScreenContent(
+        state = state,
+        onRefreshRuns = onRefreshRuns,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RunsScreenContent(
+    state: CompanionUiState,
+    onRefreshRuns: () -> Unit,
+    initialFilter: RunFilter = RunFilter.ALL,
+    initialQuery: String = "",
+    initialHistoryExpanded: Boolean = false,
+    initialTimelineOpen: Boolean = false,
+    initialSelectedInspector: DispatchInspectorContext? = null,
+) {
+    val colors = LocalAncillaColors.current
     val haptics = LocalHapticFeedback.current
-    val liveCount = state.orchestratorRuns.count { it.isLive }
+    val reducedMotion = rememberAncillaReducedMotion()
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item(key = "runs_header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Text(
-                        text = "Run Monitor",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = when {
-                            liveCount > 0 -> "$liveCount active · ${state.orchestratorRuns.size} orchestrated runs"
-                            state.orchestratorRuns.isNotEmpty() -> "${state.orchestratorRuns.size} recent orchestrated runs"
-                            state.connection.mode == ConnectionMode.OFFLINE -> "Connect to desktop to stream live runs"
-                            else -> "Multi-model CALM-V orchestrator telemetry"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (liveCount > 0) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+    var activeFilter by remember { mutableStateOf(initialFilter) }
+    var searchQuery by remember { mutableStateOf(initialQuery) }
+    var searchOpen by remember { mutableStateOf(initialQuery.isNotBlank()) }
+    var earlierExpanded by remember { mutableStateOf(initialHistoryExpanded) }
+    var inspectorContext by remember { mutableStateOf(initialSelectedInspector) }
 
-                IconButton(
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                        onRefreshRuns()
-                    },
-                    enabled = !state.runsBusy && state.connection.mode != ConnectionMode.OFFLINE,
-                ) {
-                    if (state.runsBusy) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Refresh orchestrator runs",
-                        )
-                    }
-                }
-            }
-        }
-
-        if (state.orchestratorRuns.isEmpty()) {
-            item(key = "runs_empty") {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Hub,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Text(
-                                text = "No Orchestrator runs yet",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                        Text(
-                            text = "Start a multi-model Orchestrator run on Ancilla Desktop to follow Lead-to-Specialist-to-Synthesis wave dispatch, cross-family verification, Harbor E_strict checks, and convergence live from your phone.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
-
-        itemsIndexed(
-            items = state.orchestratorRuns,
-            key = { _, run -> "orch-${run.runId}" },
-        ) { index, run ->
-            OrchestratorRunCard(
-                run = run,
-                initiallyExpanded = run.isLive || index == 0,
+    val counts = remember(state.orchestratorRuns) {
+        countRunsByFilter(state.orchestratorRuns)
+    }
+    val filteredRuns = remember(state.orchestratorRuns, activeFilter, searchQuery) {
+        filterOrchestratorRuns(state.orchestratorRuns, activeFilter, searchQuery)
+    }
+    val shouldCollapseEarlier = activeFilter == RunFilter.ALL && searchQuery.isBlank()
+    val historySplit = remember(filteredRuns, shouldCollapseEarlier) {
+        if (shouldCollapseEarlier) {
+            splitEarlierRuns(filteredRuns)
+        } else {
+            RunHistorySplit(
+                primaryRuns = filteredRuns,
+                earlierRuns = emptyList(),
+                earlierSummary = "",
             )
         }
+    }
+
+    val liveCount = counts.live
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .ancillaCanvasGlow(isDark = colors.isDark, colors = colors),
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "runs_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Run Monitor",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = colors.fg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (liveCount > 0) {
+                                Surface(
+                                    color = colors.cyberSoft.compositeOver(colors.bgRaised),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, colors.cyberLine),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
+                                        AncillaHaloMark(size = 15.dp, animated = true)
+                                        RollingDigits(
+                                            value = "$liveCount live",
+                                            style = AncillaTextStyles.microLabel,
+                                            color = colors.cyberText,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = when {
+                                liveCount > 0 -> "$liveCount active · ${state.orchestratorRuns.size} orchestrated runs"
+                                state.orchestratorRuns.isNotEmpty() -> "${state.orchestratorRuns.size} recent orchestrated runs"
+                                state.connection.mode == ConnectionMode.OFFLINE -> "Connect to desktop to stream live runs"
+                                else -> "Multi-model CALM-V orchestrator telemetry"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (liveCount > 0) colors.brandText else colors.fgMuted,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                            onRefreshRuns()
+                        },
+                        enabled = !state.runsBusy && state.connection.mode != ConnectionMode.OFFLINE,
+                    ) {
+                        if (state.runsBusy) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.cyberText,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh orchestrator runs",
+                                tint = if (state.connection.mode != ConnectionMode.OFFLINE) colors.fg else colors.fgSubtle,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.orchestratorRuns.isNotEmpty()) {
+                item(key = "runs_filter_bar") {
+                    RunFilterChipRow(
+                        counts = counts,
+                        activeFilter = activeFilter,
+                        query = searchQuery,
+                        searchOpen = searchOpen,
+                        onSelectFilter = { activeFilter = it },
+                        onToggleSearch = {
+                            searchOpen = !searchOpen
+                            if (!searchOpen) searchQuery = ""
+                        },
+                        onQueryChange = { searchQuery = it },
+                        colors = colors,
+                    )
+                }
+            }
+
+            if (state.orchestratorRuns.isEmpty()) {
+                item(key = "runs_empty") {
+                    EmptyRunsStateCard(
+                        isOffline = state.connection.mode == ConnectionMode.OFFLINE,
+                        colors = colors,
+                    )
+                }
+            } else if (filteredRuns.isEmpty()) {
+                item(key = "runs_filtered_empty") {
+                    FilteredEmptyRunsCard(
+                        activeFilter = activeFilter,
+                        query = searchQuery,
+                        onClear = {
+                            activeFilter = RunFilter.ALL
+                            searchQuery = ""
+                            searchOpen = false
+                        },
+                        colors = colors,
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = historySplit.primaryRuns,
+                    key = { _, run -> "orch-${run.runId}" },
+                ) { index, run ->
+                    OrchestratorRunCard(
+                        run = run,
+                        initiallyExpanded = run.isLive || index == 0,
+                        initialTimelineOpen = initialTimelineOpen && index == 0,
+                        selectedDispatchId = inspectorContext?.takeIf { it.runId == run.runId }?.dispatch?.dispatchId,
+                        onInspectDispatch = { ctx -> inspectorContext = ctx },
+                        colors = colors,
+                    )
+                }
+
+                if (historySplit.earlierRuns.isNotEmpty()) {
+                    item(key = "earlier_runs_toggle") {
+                        EarlierRunsToggle(
+                            count = historySplit.earlierRuns.size,
+                            summary = historySplit.earlierSummary,
+                            expanded = earlierExpanded,
+                            onToggle = { earlierExpanded = !earlierExpanded },
+                            colors = colors,
+                        )
+                    }
+
+                    if (earlierExpanded) {
+                        itemsIndexed(
+                            items = historySplit.earlierRuns,
+                            key = { _, run -> "orch-earlier-${run.runId}" },
+                        ) { _, run ->
+                            OrchestratorRunCard(
+                                run = run,
+                                initiallyExpanded = false,
+                                initialTimelineOpen = false,
+                                selectedDispatchId = inspectorContext?.takeIf { it.runId == run.runId }?.dispatch?.dispatchId,
+                                onInspectDispatch = { ctx -> inspectorContext = ctx },
+                                colors = colors,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val activeInspector = inspectorContext
+        if (activeInspector != null) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { inspectorContext = null },
+                sheetState = sheetState,
+                containerColor = colors.bgRaised,
+                contentColor = colors.fg,
+                dragHandle = {
+                    Box(
+                        modifier = Modifier
+                            .padding(vertical = 10.dp)
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(colors.borderStrong),
+                    )
+                },
+            ) {
+                ArtifactInspectorSheetBody(
+                    context = activeInspector,
+                    onClose = { inspectorContext = null },
+                    colors = colors,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyRunsStateCard(
+    isOffline: Boolean,
+    colors: AncillaExtendedColors,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = colors.border,
+                colors = colors,
+            )
+            .padding(18.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (isOffline) {
+                    Icon(
+                        imageVector = Icons.Default.Hub,
+                        contentDescription = null,
+                        tint = colors.brandText,
+                        modifier = Modifier.size(22.dp),
+                    )
+                } else {
+                    AncillaHaloMark(size = 23.dp, animated = true)
+                }
+                Text(
+                    text = if (isOffline) "Run Monitor offline" else "No Orchestrator runs yet",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.fg,
+                )
+            }
+            Text(
+                text = if (isOffline) {
+                    "Pair with Ancilla Desktop or restore your LAN/Tailnet connection to stream multi-model Orchestrator runs, Harbor E_strict checks, and convergence live."
+                } else {
+                    "Start a multi-model Orchestrator run on Ancilla Desktop to follow Lead-to-Specialist-to-Synthesis wave dispatch, cross-family verification, Harbor E_strict checks, and convergence live from your phone."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.fgMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilteredEmptyRunsCard(
+    activeFilter: RunFilter,
+    query: String,
+    onClear: () -> Unit,
+    colors: AncillaExtendedColors,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = colors.border,
+                colors = colors,
+            )
+            .padding(16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = "No matching runs",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.fg,
+                )
+                Text(
+                    text = buildString {
+                        append("Filter: ${activeFilter.label}")
+                        if (query.isNotBlank()) append(" · \"$query\"")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
+            TextButton(
+                onClick = onClear,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = "Reset",
+                    color = colors.brandText,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RunFilterChipRow(
+    counts: RunFilterCounts,
+    activeFilter: RunFilter,
+    query: String,
+    searchOpen: Boolean,
+    onSelectFilter: (RunFilter) -> Unit,
+    onToggleSearch: () -> Unit,
+    onQueryChange: (String) -> Unit,
+    colors: AncillaExtendedColors,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val filters = listOf(
+                Triple(RunFilter.ALL, "All", counts.all),
+                Triple(RunFilter.LIVE, "Live", counts.live),
+                Triple(RunFilter.COMPLETED, "Completed", counts.completed),
+                Triple(RunFilter.FAILED, "Failed", counts.failed),
+            )
+            for ((filter, label, count) in filters) {
+                if (filter != RunFilter.ALL && count == 0 && activeFilter != filter) continue
+                val isSelected = activeFilter == filter
+                val bgColor = if (isSelected) {
+                    colors.brandSoft.compositeOver(colors.bgRaised)
+                } else {
+                    colors.bgSunken
+                }
+                val borderColor = if (isSelected) colors.brandLine else colors.border
+                val labelColor = when {
+                    isSelected -> colors.fg
+                    filter == RunFilter.FAILED && count > 0 -> colors.dangerText
+                    filter == RunFilter.LIVE && count > 0 -> colors.cyberText
+                    else -> colors.fgMuted
+                }
+                val countColor = if (isSelected) colors.fgMuted else colors.fgSubtle
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(bgColor)
+                        .border(1.dp, borderColor, RoundedCornerShape(50))
+                        .semantics {
+                            selected = isSelected
+                            contentDescription = "$label runs ($count)"
+                        }
+                        .clickable(role = Role.Tab) { onSelectFilter(filter) }
+                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = labelColor,
+                        maxLines = 1,
+                    )
+                    RollingDigits(
+                        value = count.toString(),
+                        style = AncillaTextStyles.captionMono,
+                        color = countColor,
+                    )
+                }
+            }
+
+            // Toggle search button (>= 48dp touch target)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (searchOpen) colors.cyberSoft.compositeOver(colors.bgRaised) else colors.bgSunken)
+                    .border(1.dp, if (searchOpen) colors.cyberLine else colors.border, RoundedCornerShape(50))
+                    .clickable(role = Role.Button, onClick = onToggleSearch)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = "Find agent or run",
+                    tint = if (searchOpen) colors.cyberText else colors.fgMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (searchOpen) "Search" else "Find",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (searchOpen) colors.cyberText else colors.fgMuted,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        if (searchOpen) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(AncillaRadii.promptWell))
+                    .background(colors.bgSunken)
+                    .border(1.dp, colors.cyberLine, RoundedCornerShape(AncillaRadii.promptWell))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = colors.fgSubtle,
+                    modifier = Modifier.size(16.dp),
+                )
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "Find agent, callsign, model, or run prompt…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.fg),
+                        cursorBrush = SolidColor(colors.cyber),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    IconButton(
+                        onClick = { onQueryChange("") },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EarlierRunsToggle(
+    count: Int,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    colors: AncillaExtendedColors,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.bgRaised)
+            .border(1.dp, colors.borderStrong, RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onToggle)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.History,
+                contentDescription = null,
+                tint = colors.fgMuted,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = buildString {
+                    append("$count earlier run${if (count == 1) "" else "s"}")
+                    if (summary.isNotBlank()) append(" · $summary")
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            text = if (expanded) "Hide" else "Show",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.brandText,
+            maxLines = 1,
+        )
     }
 }
 
@@ -203,92 +671,191 @@ fun RunsScreen(
 private fun OrchestratorRunCard(
     run: OrchestratorRunSummary,
     initiallyExpanded: Boolean,
+    initialTimelineOpen: Boolean,
+    selectedDispatchId: String?,
+    onInspectDispatch: (DispatchInspectorContext) -> Unit,
+    colors: AncillaExtendedColors,
 ) {
-    val extended = LocalAncillaExtendedColors.current
-    val inspection = LocalInspectionMode.current
+    val reducedMotion = rememberAncillaReducedMotion()
     var expanded by remember(run.runId) { mutableStateOf(initiallyExpanded) }
+    var wavesCollapsed by remember(run.runId) { mutableStateOf(false) }
+    var selectedWave by remember(run.runId) { mutableStateOf<Int?>(null) }
+    var timelineExpanded by remember(run.runId) { mutableStateOf(initialTimelineOpen) }
 
-    val pulseAlpha = if (run.isLive && !inspection) {
-        val transition = rememberInfiniteTransition(label = "run_card_glow")
-        val a by transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 0.92f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1600, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "run_border_alpha",
-        )
-        a
-    } else {
-        0.45f
+    val statusVisual = resolveRunStatusVisual(run.status, colors)
+    val isFailed = run.status.equals("failed", ignoreCase = true)
+    val inactiveBorder = when {
+        isFailed -> colors.danger.copy(alpha = 0.50f)
+        run.isLive -> colors.cyber.copy(alpha = 0.28f)
+        else -> colors.cyber.copy(alpha = 0.20f).compositeOver(colors.border)
     }
 
-    val statusStyle = runStatusStyle(run.status, extended.amberWarning)
-    val borderColor = when {
-        run.isLive -> AncillaPalette.BioEmerald.copy(alpha = pulseAlpha)
-        run.status.equals("failed", ignoreCase = true) -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
-        else -> MaterialTheme.colorScheme.outlineVariant
+    val phaseItems = remember(run.waves, run.maxWaves, run.isLive, run.wave) {
+        buildPhaseRailItems(run)
     }
 
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(if (run.isLive) 1.5.dp else 1.dp, borderColor),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(AncillaMotion.SpatialGentleSize),
+            .ancillaOrbitBorder(
+                active = run.isLive,
+                cornerRadius = AncillaRadii.runCard,
+                durationMillis = AncillaMotion.DurOrbitRunCardMs,
+                colors = colors,
+            )
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = inactiveBorder,
+                specularHighlight = true,
+                colors = colors,
+            )
+            .then(if (reducedMotion) Modifier else Modifier.animateContentSize(AncillaMotion.SpatialGentleSize)),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            // Top Header Row
+            // 1. Top Telemetry Strip + Expandable Card Header (>= 48dp touch target)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expanded = !expanded },
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top,
             ) {
                 Column(
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        StatusChip(
-                            label = statusStyle.label,
-                            dotColor = statusStyle.accent,
-                            containerColor = statusStyle.container,
-                            contentColor = statusStyle.accent,
-                        )
-                        RunMicroChip(
-                            text = humanPhase(run.phase),
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.primary,
-                        )
-                        RunMicroChip(
-                            text = run.topologyName,
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                        run.txnBadgeLabel()?.let { txnLabel ->
-                            RunMicroChip(
-                                text = txnLabel,
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        // Brand live glyph + ORCHESTRATOR label
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(vertical = 2.dp),
+                        ) {
+                            if (run.isLive) {
+                                AncillaHaloMark(size = 15.dp, animated = true)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.AccountTree,
+                                    contentDescription = null,
+                                    tint = colors.brandText,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                            Text(
+                                text = "ORCHESTRATOR",
+                                style = AncillaTextStyles.microLabel,
+                                color = colors.brandText,
+                                maxLines = 1,
                             )
                         }
+
+                        StatusChip(
+                            label = statusVisual.containerLabel(run.status),
+                            dotColor = statusVisual.indicator,
+                            containerColor = statusVisual.container.compositeOver(colors.bgRaised),
+                            contentColor = statusVisual.content,
+                            borderColor = statusVisual.border,
+                        )
+
+                        RunMicroChip(
+                            text = run.topologyName,
+                            containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                            contentColor = colors.cyberText,
+                            borderColor = colors.cyberLine,
+                        )
+
+                        RunMicroChip(
+                            text = "Lead: ${run.lead.displayLabel}",
+                            containerColor = colors.bgSunken,
+                            contentColor = colors.fgMuted,
+                            borderColor = colors.border,
+                        )
+
+                        if (run.executors.isNotEmpty()) {
+                            RunMicroChip(
+                                text = "${run.executors.size} executor${if (run.executors.size == 1) "" else "s"}",
+                                containerColor = colors.bgSunken,
+                                contentColor = colors.fgMuted,
+                                borderColor = colors.border,
+                            )
+                        }
+
+                        resolveTxnBadgeVisual(run.txnMode, colors)?.let { txnVisual ->
+                            RunMicroChip(
+                                text = run.txnBadgeLabel() ?: run.txnMode.orEmpty(),
+                                containerColor = txnVisual.container.compositeOver(colors.bgRaised),
+                                contentColor = txnVisual.content,
+                                borderColor = txnVisual.border,
+                            )
+                        }
+
+                        run.harborSummary?.let { harbor ->
+                            val harborTone = RunMonitorFormatters.harborTone(harbor.status, harbor.hostEscapeDetected)
+                            val harborVisual = resolveToneVisual(harborTone, colors)
+                            val harborText = if (harbor.status.equals("passed", ignoreCase = true) && !harbor.hostEscapeDetected) {
+                                if (harbor.executedTests != null) {
+                                    "${harbor.stage} ${harbor.passedTests ?: 0}/${harbor.executedTests}"
+                                } else {
+                                    "${harbor.stage} Passed"
+                                }
+                            } else {
+                                "${harbor.stage} ${RunMonitorFormatters.harborStatusLabel(run)}"
+                            }
+                            RunMicroChip(
+                                text = harborText,
+                                containerColor = harborVisual.container.compositeOver(colors.bgRaised),
+                                contentColor = harborVisual.content,
+                                borderColor = harborVisual.border,
+                                leadingIcon = Icons.Default.Shield,
+                            )
+                        }
+
+                        run.budgetLedger?.let { budget ->
+                            if (budget.maxCostUsd != null || budget.maxTotalTokens != null || budget.exceeded) {
+                                val text = when {
+                                    budget.maxCostUsd != null -> String.format(
+                                        Locale.US,
+                                        "$%.3f/$%.2f",
+                                        budget.estimatedCostUsd,
+                                        budget.maxCostUsd,
+                                    )
+                                    budget.maxTotalTokens != null ->
+                                        "${formatCompactTokens(budget.totalTokens)}/${formatCompactTokens(budget.maxTotalTokens)}"
+                                    else -> "Budget exceeded"
+                                }
+                                val bVisual = if (budget.exceeded) {
+                                    resolveToneVisual(RunTone.WARNING, colors)
+                                } else {
+                                    RunTokenPair(colors.bgSunken, colors.fgMuted, colors.border, colors.fgSubtle)
+                                }
+                                RunMicroChip(
+                                    text = text,
+                                    containerColor = bVisual.container.compositeOver(colors.bgRaised),
+                                    contentColor = bVisual.content,
+                                    borderColor = bVisual.border,
+                                )
+                            }
+                        }
                     }
+
+                    // Live phase / wave / elapsed / tokens readout
+                    TelemetryReadoutLine(run = run, colors = colors)
 
                     Text(
                         text = run.prompt.ifBlank { "Orchestrated run ${run.runId.take(8)}" },
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = if (expanded) 5 else 2,
+                        color = colors.fg,
+                        maxLines = if (expanded) 6 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
 
@@ -296,7 +863,7 @@ private fun OrchestratorRunCard(
                         Text(
                             text = "Thread: $title · ${run.strategy}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -306,115 +873,237 @@ private fun OrchestratorRunCard(
                 Icon(
                     imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                     contentDescription = if (expanded) "Collapse run" else "Expand run",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
+                    tint = colors.fgMuted,
+                    modifier = Modifier.padding(top = 4.dp).size(22.dp),
                 )
             }
 
-            // Proportional Emerald-Cyan Progress Conduit
-            val waveProgress = computeRunProgress(run)
-            RunProgressConduit(
-                progress = waveProgress,
-                isLive = run.isLive,
-                isFailed = run.status.equals("failed", ignoreCase = true),
-            )
+            // 2. Optical Progress Conduit
+            RunProgressConduit(run = run, colors = colors)
 
-            // Bilateral Lead -> Specialist Synaptic Flow Visualization
-            if (run.executors.isNotEmpty()) {
-                OrchestratorTopologyPanel(run = run)
+            // 3. Balanced KPI Strip
+            RunKpiStrip(run = run, colors = colors)
+
+            // 4. PhaseRail (Interactive wave capsules)
+            if (phaseItems.isNotEmpty()) {
+                PhaseRail(
+                    items = phaseItems,
+                    selectedWave = selectedWave,
+                    onSelectWave = { waveNum ->
+                        selectedWave = if (selectedWave == waveNum) null else waveNum
+                        if (selectedWave != null) {
+                            expanded = true
+                            wavesCollapsed = false
+                        }
+                    },
+                    colors = colors,
+                )
             }
 
-            // Symmetrical Telemetry KPI Grid
-            RunKpiGrid(run = run)
-
-            // Synergy Badges
+            // 5. Synergy Pills
             if (run.synergiesTriggered.isNotEmpty()) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    for (syn in run.synergiesTriggered.take(6)) {
+                    for (syn in run.synergiesTriggered) {
                         RunMicroChip(
                             text = syn,
-                            containerColor = AncillaPalette.BioEmerald.copy(alpha = 0.14f),
-                            contentColor = AncillaPalette.BioEmerald,
+                            containerColor = colors.brandSoft.compositeOver(colors.bgRaised),
+                            contentColor = colors.brandText,
+                            borderColor = colors.brandLine,
+                            leadingIcon = Icons.Default.Shield,
                         )
                     }
                 }
             }
 
-            // Failure banner if present
-            run.failure?.takeIf { it.isNotBlank() }?.let { err ->
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = MaterialTheme.shapes.small,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth(),
+            // 6. Change-Resilience & State Epoch Strip
+            run.resilience?.let { res ->
+                if (
+                    res.stateEpoch > 1 ||
+                    res.activeRegime != "coordinated-team" ||
+                    res.recoveryCount > 0 ||
+                    res.hedgeDriftSuspended
                 ) {
+                    ResilienceStrip(resilience = res, colors = colors)
+                }
+            }
+
+            // 7. Epistemic Convergence Strip
+            run.convergence?.let { conv ->
+                ConvergenceStrip(convergence = conv, colors = colors)
+            }
+
+            // 8. Multi-Wave Intelligence Emergence Flow Canvas
+            if (run.executors.isNotEmpty() || run.waves.isNotEmpty() || run.isLive) {
+                OrchestratorLiveFlowPanel(
+                    run = run,
+                    selectedDispatchId = selectedDispatchId,
+                    onSelectDispatch = { dispatchId ->
+                        expanded = true
+                        wavesCollapsed = false
+                        findDispatchInspectorContext(run, dispatchId)?.let { ctx ->
+                            selectedWave = ctx.waveNumber
+                            onInspectDispatch(ctx)
+                        }
+                    },
+                    colors = colors,
+                )
+            }
+
+            // 9. Wave Sequence Timeline (Gantt w/ compacted gutter + 135°/45° hatches)
+            if (run.waves.isNotEmpty()) {
+                RunTimelinePanel(
+                    run = run,
+                    expanded = timelineExpanded,
+                    onToggleExpanded = { timelineExpanded = !timelineExpanded },
+                    colors = colors,
+                )
+            }
+
+            // 10. Failure / Partial Banner
+            run.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                val bannerVisual = if (isFailed) {
+                    resolveToneVisual(RunTone.NEGATIVE, colors)
+                } else {
+                    resolveToneVisual(RunTone.WARNING, colors)
+                }
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(bannerVisual.container.compositeOver(colors.bgRaised))
+                        .border(1.dp, bannerVisual.border, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = bannerVisual.content,
+                        modifier = Modifier.padding(top = 1.dp).size(15.dp),
+                    )
                     Text(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp),
+                        color = bannerVisual.content,
                     )
                 }
             }
 
-            // Expandable Waves, Specialist Dispatches, and Synthesis Preview
+            // 11. Expandable Execution DAG & Synthesis
             AnimatedVisibility(
                 visible = expanded,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (run.waves.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Text(
-                            text = "Waves & Specialist Dispatches",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        run.waves.forEachIndexed { wIdx, wave ->
-                            val isLatestWave = wIdx == run.waves.lastIndex
-                            val hasActiveOrFailed = wave.dispatches.any { d ->
-                                d.status.equals("running", ignoreCase = true) ||
-                                    d.status.equals("failed", ignoreCase = true) ||
-                                    d.status.equals("timed_out", ignoreCase = true)
+                        HorizontalDivider(color = colors.border)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) { wavesCollapsed = !wavesCollapsed }
+                                .padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (wavesCollapsed) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                                    contentDescription = if (wavesCollapsed) "Show Execution DAG" else "Hide Execution DAG",
+                                    tint = colors.fgMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Execution DAG (${run.waves.size} wave${if (run.waves.size == 1) "" else "s"})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.brandText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            WaveDetailCard(
-                                wave = wave,
-                                executors = run.executors,
-                                defaultCollapsed = run.waves.size > 1 && !isLatestWave && !hasActiveOrFailed,
+                            Text(
+                                text = "Tap any agent to inspect",
+                                style = AncillaTextStyles.captionMono.copy(fontSize = 10.sp),
+                                color = colors.fgSubtle,
+                                maxLines = 1,
+                            )
+                        }
+
+                        if (!wavesCollapsed) {
+                            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                                run.waves.forEachIndexed { wIdx, wave ->
+                                    val isLatestWave = wIdx == run.waves.lastIndex
+                                    val hasActiveOrFailed = wave.dispatches.any { d ->
+                                        (run.isLive && d.status.equals("running", ignoreCase = true)) ||
+                                            d.status.equals("failed", ignoreCase = true) ||
+                                            d.status.equals("timed_out", ignoreCase = true)
+                                    }
+                                    val isSelectedWave = selectedWave == wave.wave
+                                    WaveDetailCard(
+                                        wave = wave,
+                                        isRunLive = run.isLive,
+                                        executors = run.executors,
+                                        selectedDispatchId = selectedDispatchId,
+                                        forceExpanded = isSelectedWave,
+                                        defaultCollapsed = run.waves.size > 1 && !isLatestWave && !hasActiveOrFailed && !isSelectedWave,
+                                        onInspectDispatch = { dispatch ->
+                                            val matchedExec = matchExecutorForDispatch(dispatch, run.executors)
+                                            onInspectDispatch(
+                                                DispatchInspectorContext(
+                                                    runId = run.runId,
+                                                    waveNumber = wave.wave,
+                                                    waveKind = wave.kind,
+                                                    waveGoal = wave.goal,
+                                                    dispatch = dispatch,
+                                                    executor = matchedExec,
+                                                    isRunLive = run.isLive,
+                                                ),
+                                            )
+                                        },
+                                        colors = colors,
+                                    )
+                                    if (wIdx < run.waves.lastIndex) {
+                                        WaveConnectorBeam(isLive = run.isLive, colors = colors)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (run.isLive) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.bgSunken)
+                                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            AncillaHaloMark(size = 15.dp, animated = true)
+                            Text(
+                                text = "${run.lead.displayLabel} is analyzing your mission against the ${run.executors.size}-agent blueprint…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
                             )
                         }
                     }
 
                     run.synthesisPreview?.takeIf { it.isNotBlank() }?.let { preview ->
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                            shape = MaterialTheme.shapes.small,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = "Lead Synthesis Preview",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AncillaPalette.BioEmerald,
-                                )
-                                Text(
-                                    text = preview,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 8,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        FoldableSynthesisCard(
+                            leadLabel = run.lead.displayLabel,
+                            synthesisPreview = preview,
+                            colors = colors,
+                        )
                     }
                 }
             }
@@ -424,641 +1113,231 @@ private fun OrchestratorRunCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OrchestratorTopologyPanel(run: OrchestratorRunSummary) {
-    val inspection = LocalInspectionMode.current
-    val pulseT = if (run.isLive && !inspection) {
-        val transition = rememberInfiniteTransition(label = "synaptic_flow")
-        val p by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1900, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "synaptic_packet_t",
-        )
-        p
-    } else {
-        0.5f
-    }
-
-    val visibleExecutors = run.executors
-    val hasDispatches = remember(run.waves) { run.waves.any { it.dispatches.isNotEmpty() } }
-    val latestDispatchByCallsign = remember(run.waves) {
-        val map = LinkedHashMap<String, OrchestratorDispatchSummary>()
-        for (w in run.waves) {
-            for (d in w.dispatches) {
-                val key = d.callsign.trim().lowercase(Locale.US)
-                if (key.isNotEmpty()) map[key] = d
-            }
-        }
-        map
-    }
-    val participationBadge = remember(run.executors, run.waves) {
-        RunMonitorFormatters.participationBadgeText(run)
-    }
-    val synthActive = run.isLive && run.phase.equals("synthesizing", ignoreCase = true)
-    val synthDone = !run.synthesisPreview.isNullOrBlank() || run.status.equals("completed", ignoreCase = true)
-
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AccountTree,
-                        contentDescription = null,
-                        tint = AncillaPalette.BioEmerald,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = "Lead: ${run.lead.displayLabel}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                RunMicroChip(
-                    text = "${run.lead.locality.uppercase(Locale.US)} · $participationBadge",
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // Unified Left-to-Right Lead -> ALL Selected Specialists -> Synthesis Synaptic Flow Canvas
-            val canvasHeight = (44 + visibleExecutors.size * 15).coerceIn(68, 176).dp
-            val tracePath = remember { Path() }
-            val convPath = remember { Path() }
-            val diamondPath = remember { Path() }
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(canvasHeight),
-            ) {
-                val w = size.width
-                val h = size.height
-                val leadPt = Offset(w * 0.10f, h * 0.5f)
-                val execX = w * 0.50f
-                val synthPt = Offset(w * 0.90f, h * 0.5f)
-                val count = visibleExecutors.size.coerceAtLeast(1)
-
-                // Lead ambient aura
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            AncillaPalette.BioEmerald.copy(alpha = 0.42f),
-                            AncillaPalette.LuminousCyan.copy(alpha = 0.14f),
-                            Color.Transparent,
-                        ),
-                        center = leadPt,
-                        radius = 20.dp.toPx(),
-                    ),
-                    radius = 20.dp.toPx(),
-                    center = leadPt,
-                )
-
-                // Synthesis ambient aura
-                val synthColor = when {
-                    synthDone -> AncillaPalette.BioEmerald
-                    synthActive -> AncillaPalette.LuminousCyan
-                    else -> AncillaPalette.InkMuted
-                }
-                if (synthDone || synthActive) {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                synthColor.copy(alpha = 0.36f),
-                                AncillaPalette.BioEmerald.copy(alpha = 0.10f),
-                                Color.Transparent,
-                            ),
-                            center = synthPt,
-                            radius = 20.dp.toPx(),
-                        ),
-                        radius = 20.dp.toPx(),
-                        center = synthPt,
-                    )
-                }
-
-                visibleExecutors.forEachIndexed { idx, exec ->
-                    val frac = if (count == 1) 0.5f else (idx.toFloat() / (count - 1).toFloat())
-                    val targetY = h * (0.14f + frac * 0.72f)
-                    val targetPt = Offset(execX, targetY)
-                    val modeColor = executionModeColor(exec.mode)
-                    val dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)]
-                    val isDispatchRunning = dispatch?.status.equals("running", ignoreCase = true) ||
-                        (run.isLive && !hasDispatches)
-                    val isDispatchCompleted = dispatch?.status.equals("completed", ignoreCase = true)
-                    val isDispatchFailed = dispatch?.status.equals("failed", ignoreCase = true) ||
-                        dispatch?.status.equals("timed_out", ignoreCase = true)
-                    val isStandby = hasDispatches && dispatch == null
-                    val traceColor = when {
-                        isDispatchFailed -> AncillaPalette.CoralRed
-                        isDispatchCompleted -> AncillaPalette.BioEmerald
-                        isDispatchRunning -> AncillaPalette.LuminousCyan
-                        isStandby -> AncillaPalette.InkMuted
-                        else -> modeColor
-                    }
-
-                    // Left fan-out conduit (Lead -> Specialist)
-                    val c1 = Offset(w * 0.27f, leadPt.y)
-                    val c2 = Offset(w * 0.33f, targetPt.y)
-
-                    tracePath.rewind()
-                    tracePath.moveTo(leadPt.x, leadPt.y)
-                    tracePath.cubicTo(c1.x, c1.y, c2.x, c2.y, targetPt.x, targetPt.y)
-
-                    drawPath(
-                        path = tracePath,
-                        color = traceColor.copy(
-                            alpha = when {
-                                isDispatchRunning -> 0.78f
-                                isDispatchCompleted -> 0.56f
-                                isStandby -> 0.22f
-                                else -> 0.38f
-                            },
-                        ),
-                        style = Stroke(
-                            width = if (isDispatchRunning) 2.dp.toPx() else 1.25.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        ),
-                    )
-
-                    // Right convergence conduit (Specialist -> Synthesis)
-                    val s1 = Offset(w * 0.67f, targetPt.y)
-                    val s2 = Offset(w * 0.73f, synthPt.y)
-                    convPath.rewind()
-                    convPath.moveTo(targetPt.x, targetPt.y)
-                    convPath.cubicTo(s1.x, s1.y, s2.x, s2.y, synthPt.x, synthPt.y)
-
-                    // Only completed specialists converge into Synthesis; failed or undispatched standby peers must never fire convergence pulses.
-                    val convLive = isDispatchCompleted && (synthActive || run.isLive)
-                    val convColor = when {
-                        isDispatchFailed -> AncillaPalette.CoralRed
-                        synthDone && isDispatchCompleted -> AncillaPalette.BioEmerald
-                        convLive -> AncillaPalette.LuminousCyan
-                        else -> traceColor
-                    }
-                    drawPath(
-                        path = convPath,
-                        color = convColor.copy(
-                            alpha = when {
-                                convLive -> 0.72f
-                                synthDone && isDispatchCompleted -> 0.52f
-                                isStandby || isDispatchFailed -> 0.16f
-                                else -> 0.24f
-                            },
-                        ),
-                        style = Stroke(
-                            width = if (convLive) 1.8.dp.toPx() else 1.1.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        ),
-                    )
-
-                    // Planar transistor gate diamond column where fan-out curves are well separated
-                    val gateT = if (count == 1) 0.5f else 0.64f
-                    val mid = cubicPoint(leadPt, c1, c2, targetPt, gateT)
-                    val gateR = 2.8.dp.toPx()
-                    diamondPath.rewind()
-                    diamondPath.moveTo(mid.x, mid.y - gateR)
-                    diamondPath.lineTo(mid.x + gateR, mid.y)
-                    diamondPath.lineTo(mid.x, mid.y + gateR)
-                    diamondPath.lineTo(mid.x - gateR, mid.y)
-                    diamondPath.close()
-                    drawPath(path = diamondPath, color = traceColor.copy(alpha = 0.85f))
-
-                    // Animated photonic impulse packets for live fan-out & convergence
-                    if (run.isLive && isDispatchRunning) {
-                        val packetT = (pulseT + idx * 0.19f) % 1f
-                        val packetPt = cubicPoint(leadPt, c1, c2, targetPt, packetT)
-                        drawCircle(
-                            color = Color(0xFFF0FDFA),
-                            radius = 2.5.dp.toPx(),
-                            center = packetPt,
-                        )
-                        drawCircle(
-                            color = traceColor.copy(alpha = 0.45f),
-                            radius = 5.5.dp.toPx(),
-                            center = packetPt,
-                        )
-                    }
-                    if (convLive) {
-                        val convT = (pulseT + idx * 0.23f + 0.4f) % 1f
-                        val convPt = cubicPoint(targetPt, s1, s2, synthPt, convT)
-                        drawCircle(
-                            color = Color(0xFFF0FDFA),
-                            radius = 2.2.dp.toPx(),
-                            center = convPt,
-                        )
-                    }
-
-                    // Specialist terminal node
-                    drawCircle(
-                        color = traceColor.copy(alpha = 0.22f),
-                        radius = 7.dp.toPx(),
-                        center = targetPt,
-                    )
-                    drawCircle(
-                        color = traceColor,
-                        radius = 3.8.dp.toPx(),
-                        center = targetPt,
-                    )
-                }
-
-                // Left: Lead nucleus double ring
-                drawCircle(
-                    color = AncillaPalette.BioEmerald,
-                    radius = 8.5.dp.toPx(),
-                    center = leadPt,
-                    style = Stroke(width = 1.8.dp.toPx()),
-                )
-                drawCircle(
-                    color = Color(0xFFF0FDFA),
-                    radius = 3.8.dp.toPx(),
-                    center = leadPt,
-                )
-
-                // Right: Emergence Synthesis nucleus double ring
-                drawCircle(
-                    color = synthColor,
-                    radius = 8.5.dp.toPx(),
-                    center = synthPt,
-                    style = Stroke(width = if (synthDone || synthActive) 1.8.dp.toPx() else 1.25.dp.toPx()),
-                )
-                drawCircle(
-                    color = if (synthDone || synthActive) Color(0xFFF0FDFA) else synthColor.copy(alpha = 0.65f),
-                    radius = 3.4.dp.toPx(),
-                    center = synthPt,
-                )
-            }
-
-            // Stage axis caption aligning Canvas endpoints cleanly with Desktop (Lead -> Specialists -> Synthesis)
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "LEAD",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AncillaPalette.BioEmerald,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "SPECIALISTS (${visibleExecutors.size})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-                Text(
-                    text = if (synthDone) "CONVERGED" else if (synthActive) "MERGING" else "SYNTHESIS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (synthDone) AncillaPalette.BioEmerald else if (synthActive) AncillaPalette.LuminousCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
-
-            // ALL Selected Executor chips (1..8, zero omission) with callsign, display label, mode, status & locality
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                for (exec in visibleExecutors) {
-                    ExecutorChip(
-                        executor = exec,
-                        dispatch = latestDispatchByCallsign[exec.callsign.trim().lowercase(Locale.US)],
-                        hasDispatches = hasDispatches,
-                        isRunLive = run.isLive,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExecutorChip(
-    executor: OrchestratorExecutorSummary,
-    dispatch: OrchestratorDispatchSummary?,
-    hasDispatches: Boolean,
-    isRunLive: Boolean,
+private fun TelemetryReadoutLine(
+    run: OrchestratorRunSummary,
+    colors: AncillaExtendedColors,
 ) {
-    val modeColor = executionModeColor(executor.mode)
-    val stateLabel = RunMonitorFormatters.executorStateLabel(dispatch, hasDispatches, isRunLive)
-    val isStandby = hasDispatches && dispatch == null
-    val statusDotColor = when (dispatch?.status?.lowercase(Locale.US)) {
-        "running" -> AncillaPalette.LuminousCyan
-        "completed" -> AncillaPalette.BioEmerald
-        "failed", "timed_out" -> AncillaPalette.CoralRed
-        "cancelled" -> AncillaPalette.InkMuted
-        else -> if (isStandby) AncillaPalette.InkMuted else modeColor
+    val inspection = LocalInspectionMode.current
+    val reducedMotion = rememberAncillaReducedMotion()
+    var elapsedMs by remember(run.runId, run.startedAt, run.endedAt, run.isLive) {
+        mutableStateOf(resolveRunElapsedMs(run))
     }
-    val callsign = executor.callsign.trim()
-    val displayName = executor.displayLabel.trim()
-    val primaryLabel = when {
-        callsign.isNotEmpty() && displayName.isNotEmpty() && !callsign.equals(displayName, ignoreCase = true) ->
-            "$callsign · ${displayName.take(20)}"
-        displayName.isNotEmpty() -> displayName.take(24)
-        callsign.isNotEmpty() -> callsign.take(24)
-        else -> executor.agentKey.take(24)
+    LaunchedEffect(run.runId, run.isLive, inspection, reducedMotion) {
+        if (run.isLive && !inspection && !reducedMotion) {
+            while (true) {
+                delay(1_000L)
+                elapsedMs = resolveRunElapsedMs(run)
+            }
+        }
     }
-    Surface(
-        color = if (isStandby) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f) else statusDotColor.copy(alpha = 0.12f),
-        shape = MaterialTheme.shapes.extraSmall,
-        border = BorderStroke(1.dp, if (isStandby) MaterialTheme.colorScheme.outlineVariant else statusDotColor.copy(alpha = 0.38f)),
+
+    val phaseOrStatusText = if (run.isLive) {
+        humanPhase(run.phase)
+    } else {
+        humanStatus(run.status)
+    }
+    val phaseColor = when {
+        run.status.equals("failed", ignoreCase = true) -> colors.dangerText
+        run.isLive -> colors.cyberText
+        run.status.equals("completed", ignoreCase = true) -> colors.okText
+        else -> colors.fgMuted
+    }
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(statusDotColor),
-            )
+        Text(
+            text = phaseOrStatusText,
+            style = AncillaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
+            color = phaseColor,
+            maxLines = 1,
+        )
+        if (run.wave > 0) {
+            val shownWave = if (run.isLive) run.wave else minOf(run.wave, run.waves.size.coerceAtLeast(run.wave))
             Text(
-                text = buildString {
-                    append(primaryLabel)
-                    append(" · ")
-                    append(shortMode(executor.mode))
-                    if (stateLabel.isNotEmpty()) {
-                        append(" · ")
-                        append(stateLabel)
-                    }
-                    if (RunMonitorFormatters.isNonCloudLocality(executor.locality)) {
-                        append(" · ")
-                        append(executor.locality)
-                    }
-                    dispatch?.verdict?.takeIf { it.isNotBlank() }?.let { v ->
-                        append(" · ")
-                        append(v)
-                    }
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = if (isStandby) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                text = "· W$shownWave/${run.maxWaves.coerceAtLeast(1)}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgSubtle,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-            if (executor.hasVision) {
-                Icon(
-                    imageVector = Icons.Default.Visibility,
-                    contentDescription = "Vision capable",
-                    tint = Color(0xFFA78BFA),
-                    modifier = Modifier.size(12.dp),
-                )
-            }
+        }
+        elapsedMs?.let { ms ->
+            Text(
+                text = "· ${formatDurationShort(ms)}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgSubtle,
+                maxLines = 1,
+            )
+        }
+        run.budgetLedger?.totalTokens?.takeIf { it > 0L }?.let { tok ->
+            Text(
+                text = "· ${formatCompactTokens(tok)}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgSubtle,
+                maxLines = 1,
+            )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RunProgressConduit(
-    progress: Float,
-    isLive: Boolean,
-    isFailed: Boolean,
+private fun ResilienceStrip(
+    resilience: OrchestratorResilienceSummary,
+    colors: AncillaExtendedColors,
 ) {
-    val inspection = LocalInspectionMode.current
-    val sweepT = if (isLive && !inspection) {
-        val transition = rememberInfiniteTransition(label = "conduit_sweep")
-        val t by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1750, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "conduit_sweep_t",
-        )
-        t
-    } else {
-        0.5f
-    }
-
-    val clamped = progress.coerceIn(0.04f, 1f)
-    Canvas(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .height(5.dp)
-            .clip(RoundedCornerShape(4.dp)),
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised))
+            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-        drawRoundRect(
-            color = AncillaPalette.Outline.copy(alpha = 0.55f),
-            size = size,
-            cornerRadius = corner,
+        Text(
+            text = "EPOCH E${resilience.stateEpoch} · ${if (resilience.validUnderLatestState) "VALID LATEST STATE" else "NEEDS REPAIR"}",
+            style = AncillaTextStyles.microLabel,
+            color = if (resilience.validUnderLatestState) colors.okText else colors.warnText,
         )
-        val fillW = size.width * clamped
-        val fillBrush = if (isFailed) {
-            Brush.horizontalGradient(listOf(AncillaPalette.CoralRed, AncillaPalette.AmberWarning))
-        } else {
-            Brush.horizontalGradient(listOf(AncillaPalette.BioEmerald, AncillaPalette.LuminousCyan))
-        }
-        drawRoundRect(
-            brush = fillBrush,
-            size = Size(fillW, size.height),
-            cornerRadius = corner,
+        Text(
+            text = "Regime: ${resilience.activeRegime}",
+            style = AncillaTextStyles.captionMono,
+            color = colors.fgMuted,
         )
-        if (isLive && fillW > 12.dp.toPx()) {
-            val shimmerW = (fillW * 0.34f).coerceIn(14.dp.toPx(), 64.dp.toPx())
-            val shimmerLeft = (sweepT * (fillW + shimmerW)) - shimmerW
-            val clippedStart = shimmerLeft.coerceIn(0f, fillW)
-            val clippedEnd = (shimmerLeft + shimmerW).coerceIn(0f, fillW)
-            if (clippedEnd > clippedStart + 1f) {
-                drawRoundRect(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color(0xFFF0FDFA).copy(alpha = 0.65f),
-                            Color.Transparent,
-                        ),
-                        startX = clippedStart,
-                        endX = clippedEnd,
-                    ),
-                    topLeft = Offset(clippedStart, 0f),
-                    size = Size(clippedEnd - clippedStart, size.height),
-                    cornerRadius = corner,
-                )
-            }
-            // Luminous frontier spark
-            drawCircle(
-                color = AncillaPalette.LuminousCyan.copy(alpha = 0.55f),
-                radius = 4.2.dp.toPx(),
-                center = Offset(fillW, size.height / 2f),
+        if (resilience.recoveryCount > 0) {
+            Text(
+                text = "${resilience.recoveryCount} recover${if (resilience.recoveryCount == 1) "y" else "ies"}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.cyberText,
             )
-            drawCircle(
-                color = Color(0xFFF0FDFA),
-                radius = 2.4.dp.toPx(),
-                center = Offset(fillW, size.height / 2f),
+        }
+        if (resilience.hedgeDriftSuspended) {
+            RunMicroChip(
+                text = "Drift-Paused",
+                containerColor = colors.warnSoft.compositeOver(colors.bgRaised),
+                contentColor = colors.warnText,
+                borderColor = colors.warnLine,
             )
         }
     }
 }
 
-@Composable
-private fun RunKpiGrid(run: OrchestratorRunSummary) {
-    val extended = LocalAncillaExtendedColors.current
-    val conv = run.convergence
-    val harbor = run.harborSummary
-    val res = run.resilience
-    val budget = run.budgetLedger
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            KpiCell(
-                label = "Wave",
-                value = "W${run.wave}/${run.maxWaves.coerceAtLeast(1)}",
-                sub = humanPhase(run.phase),
-                modifier = Modifier.weight(1f),
-            )
-            val convScorePct = conv?.scorePercent()
-            KpiCell(
-                label = "Convergence",
-                value = convScorePct?.let { "$it%" } ?: "—",
-                sub = conv?.let {
-                    buildString {
-                        append(it.status.replace('-', ' '))
-                        if (it.unresolvedContradictions > 0) {
-                            append(" · ${it.unresolvedContradictions} conflict")
-                        }
-                    }
-                } ?: "Awaiting waves",
-                valueColor = if ((convScorePct ?: 0) >= 75) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        if (harbor != null || res != null || budget != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val harborValue = RunMonitorFormatters.harborStatusLabel(run)
-                val harborSub = harbor?.let {
-                    val tests = if (it.passedTests != null && it.executedTests != null) {
-                        "${it.passedTests}/${it.executedTests} tests"
-                    } else {
-                        it.stage
-                    }
-                    if (it.hostEscapeDetected) "HOST ESCAPE · $tests" else tests
-                } ?: (run.txnBadgeLabel() ?: run.txnMode ?: "direct")
-
-                KpiCell(
-                    label = "Harbor E_strict",
-                    value = harborValue,
-                    sub = harborSub,
-                    valueColor = when (RunMonitorFormatters.harborTone(harbor?.status, harbor?.hostEscapeDetected == true)) {
-                        RunTone.POSITIVE -> AncillaPalette.BioEmerald
-                        RunTone.NEGATIVE -> MaterialTheme.colorScheme.error
-                        RunTone.WARNING -> extended.amberWarning
-                        RunTone.NEUTRAL -> MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-
-                val budgetOrResLabel = if (budget != null) "Budget" else "Resilience"
-                val budgetOrResVal = if (budget != null) {
-                    formatCompactTokens(budget.totalTokens)
-                } else {
-                    "E${res?.stateEpoch ?: 1}"
-                }
-                val budgetOrResSub = if (budget != null) {
-                    val cost = String.format(Locale.US, "$%.3f", budget.estimatedCostUsd)
-                    val resTag = res?.let { " · E${it.stateEpoch}" }.orEmpty()
-                    if (budget.exceeded) "Exceeded · $cost" else "$cost$resTag"
-                } else {
-                    res?.let { "${it.activeRegime} · ${it.recoveryCount} rec" } ?: "nominal"
-                }
-
-                KpiCell(
-                    label = budgetOrResLabel,
-                    value = budgetOrResVal,
-                    sub = budgetOrResSub,
-                    valueColor = if (budget?.exceeded == true) extended.amberWarning else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun KpiCell(
-    label: String,
-    value: String,
-    sub: String,
-    modifier: Modifier = Modifier,
-    valueColor: Color = MaterialTheme.colorScheme.onSurface,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        shape = MaterialTheme.shapes.small,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = value,
-                style = AncillaTextStyles.numericMono,
-                color = valueColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = sub,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
+private fun finitePercent(fraction: Double): Int =
+    if (fraction.isFinite()) (fraction.coerceIn(0.0, 1.0) * 100.0).roundToInt() else 0
 
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConvergenceStrip(
+    convergence: OrchestratorConvergenceSummary,
+    colors: AncillaExtendedColors,
+) {
+    val statusColor = when (convergence.status.lowercase(Locale.US)) {
+        "converged" -> colors.okText
+        "diverging" -> colors.dangerText
+        "refining" -> colors.warnText
+        else -> colors.cyberText
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised))
+            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "CONVERGENCE ${convergence.scorePercent()}% · ${convergence.status.uppercase(Locale.US)}",
+                style = AncillaTextStyles.microLabel,
+                color = statusColor,
+            )
+            Text(
+                text = "Verify ${finitePercent(convergence.verificationCoverage)}%",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            Text(
+                text = "Agree ${finitePercent(convergence.agreementScore)}%",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            Text(
+                text = "Diversity ${finitePercent(convergence.diversityScore)}%",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            Text(
+                text = "Mission ${finitePercent(convergence.missionCoverage)}%",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            convergence.certaintyScore?.let { cert ->
+                Text(
+                    text = "Certainty ${finitePercent(cert)}%",
+                    style = AncillaTextStyles.captionMono,
+                    color = colors.fgMuted,
+                )
+            }
+            if (convergence.unresolvedContradictions > 0) {
+                Text(
+                    text = "${convergence.unresolvedContradictions} contradiction${if (convergence.unresolvedContradictions == 1) "" else "s"}",
+                    style = AncillaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.dangerText,
+                )
+            }
+            if (convergence.openUncertainties > 0) {
+                Text(
+                    text = "${convergence.openUncertainties} uncertaint${if (convergence.openUncertainties == 1) "y" else "ies"}",
+                    style = AncillaTextStyles.captionMono,
+                    color = colors.warnText,
+                )
+            }
+        }
+        if (convergence.recommendation.isNotBlank()) {
+            Text(
+                text = "Recommendation: ${convergence.recommendation.replace('-', ' ')}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fgSubtle,
+            )
+        }
+    }
+}
+
 @Composable
 private fun WaveDetailCard(
     wave: OrchestratorWaveSummary,
-    executors: List<OrchestratorExecutorSummary> = emptyList(),
-    defaultCollapsed: Boolean = false,
+    isRunLive: Boolean,
+    executors: List<OrchestratorExecutorSummary>,
+    selectedDispatchId: String?,
+    forceExpanded: Boolean,
+    defaultCollapsed: Boolean,
+    onInspectDispatch: (OrchestratorDispatchSummary) -> Unit,
+    colors: AncillaExtendedColors,
 ) {
+    val reducedMotion = rememberAncillaReducedMotion()
     var userExpanded by remember(wave.wave, wave.kind) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(forceExpanded) {
+        if (forceExpanded) {
+            userExpanded = true
+        }
+    }
     val isOpen = userExpanded ?: !defaultCollapsed
     val orderedDispatches = remember(wave.dispatches, executors) {
         RunMonitorFormatters.orderDispatchesByRoster(wave.dispatches, executors)
     }
     val completedCount = orderedDispatches.count { it.status.equals("completed", ignoreCase = true) }
-    val runningCount = orderedDispatches.count { it.status.equals("running", ignoreCase = true) }
+    val runningCount = if (isRunLive) {
+        orderedDispatches.count { it.status.equals("running", ignoreCase = true) }
+    } else {
+        0
+    }
     val failedCount = orderedDispatches.count {
         it.status.equals("failed", ignoreCase = true) || it.status.equals("timed_out", ignoreCase = true)
     }
@@ -1069,45 +1348,48 @@ private fun WaveDetailCard(
         else -> "0 spec"
     }
     val summaryColor = when {
-        runningCount > 0 -> AncillaPalette.LuminousCyan
-        failedCount > 0 -> MaterialTheme.colorScheme.error
-        else -> AncillaPalette.BioEmerald
+        runningCount > 0 -> colors.cyberText
+        failedCount > 0 -> colors.dangerText
+        else -> colors.okText
     }
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.small,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (forceExpanded) colors.cyberLine else colors.border),
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(AncillaMotion.SpatialGentleSize),
+            .then(if (reducedMotion) Modifier else Modifier.animateContentSize(AncillaMotion.SpatialGentleSize)),
     ) {
         Column(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { userExpanded = !isOpen },
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button) { userExpanded = !isOpen }
+                    .padding(horizontal = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                 ) {
                     Icon(
                         imageVector = if (isOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = if (isOpen) "Collapse wave" else "Expand wave",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
+                        tint = colors.fgMuted,
+                        modifier = Modifier.size(18.dp),
                     )
                     Text(
                         text = "W${wave.wave} · ${wave.kind.replaceFirstChar { it.uppercaseChar() }}",
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = colors.fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1124,19 +1406,30 @@ private fun WaveDetailCard(
                 Text(
                     text = wave.goal,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = if (isOpen) 2 else 1,
+                    color = colors.fgMuted,
+                    maxLines = if (isOpen) 3 else 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 2.dp),
                 )
             }
             AnimatedVisibility(
                 visible = isOpen,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.padding(bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     for (d in orderedDispatches) {
-                        DispatchRow(dispatch = d)
+                        DispatchRow(
+                            dispatch = d,
+                            isRunLive = isRunLive,
+                            executor = matchExecutorForDispatch(d, executors),
+                            isSelected = selectedDispatchId == d.dispatchId,
+                            onClick = { onInspectDispatch(d) },
+                            colors = colors,
+                        )
                     }
                 }
             }
@@ -1146,26 +1439,47 @@ private fun WaveDetailCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
-    val modeColor = executionModeColor(dispatch.mode)
-    val isFailed = dispatch.status.equals("failed", ignoreCase = true) ||
-        dispatch.status.equals("timed_out", ignoreCase = true)
-    val statusColor = when (dispatch.status.lowercase(Locale.US)) {
-        "running" -> AncillaPalette.LuminousCyan
-        "completed" -> AncillaPalette.BioEmerald
-        "failed", "timed_out" -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+private fun DispatchRow(
+    dispatch: OrchestratorDispatchSummary,
+    isRunLive: Boolean,
+    executor: OrchestratorExecutorSummary?,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    colors: AncillaExtendedColors,
+) {
+    val modeVisual = resolveExecutionModeVisual(dispatch.mode, colors)
+    val isRunning = isRunLive && dispatch.status.equals("running", ignoreCase = true)
+    val effectiveStatus = effectiveDispatchStatus(dispatch.status, isRunLive)
+    val isFailed = effectiveStatus.equals("failed", ignoreCase = true) ||
+        effectiveStatus.equals("timed_out", ignoreCase = true)
+    val dotColor = when (effectiveStatus.lowercase(Locale.US)) {
+        "running" -> colors.cyber
+        "completed" -> colors.ok
+        "failed", "timed_out" -> colors.danger
+        else -> colors.fgSubtle
+    }
+    val borderColor = when {
+        isSelected -> colors.cyber
+        isFailed -> colors.danger.copy(alpha = 0.45f)
+        else -> colors.border
     }
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        shape = MaterialTheme.shapes.extraSmall,
-        border = BorderStroke(1.dp, if (isFailed) MaterialTheme.colorScheme.error.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
+        color = colors.bgRaised,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .semantics {
+                contentDescription = "Inspect dispatch ${dispatch.callsign}"
+            }
+            .clickable(role = Role.Button, onClick = onClick),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1174,19 +1488,23 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier.weight(1f).padding(end = 6.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(statusColor),
-                    )
+                    if (isRunning) {
+                        AncillaHaloMark(size = 15.dp, animated = true)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                    }
                     Text(
                         text = RunMonitorFormatters.formatDispatchTitle(dispatch.callsign, dispatch.displayLabel),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1195,47 +1513,65 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
                     Text(
                         text = "${dispatch.toolCalls} tools",
                         style = AncillaTextStyles.numericMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.fgMuted,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
             }
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 RunMicroChip(
                     text = shortMode(dispatch.mode),
-                    containerColor = modeColor.copy(alpha = 0.14f),
-                    contentColor = modeColor,
+                    containerColor = modeVisual.container.compositeOver(colors.bgRaised),
+                    contentColor = modeVisual.content,
+                    borderColor = modeVisual.border,
                 )
+                if (executor != null && RunMonitorFormatters.isNonCloudLocality(executor.locality)) {
+                    RunMicroChip(
+                        text = executor.locality,
+                        containerColor = colors.bgSunken,
+                        contentColor = colors.fgMuted,
+                        borderColor = colors.border,
+                    )
+                }
+                if (executor?.hasVision == true) {
+                    RunMicroChip(
+                        text = "Vision",
+                        containerColor = colors.ionSoft.compositeOver(colors.bgRaised),
+                        contentColor = colors.ionText,
+                        borderColor = colors.ionLine,
+                        leadingIcon = Icons.Default.Visibility,
+                    )
+                }
                 if (dispatch.status.equals("timed_out", ignoreCase = true)) {
+                    val failVisual = resolveToneVisual(RunTone.NEGATIVE, colors)
                     RunMicroChip(
                         text = "timed out",
-                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
-                        contentColor = MaterialTheme.colorScheme.error,
+                        containerColor = failVisual.container.compositeOver(colors.bgRaised),
+                        contentColor = failVisual.content,
+                        borderColor = failVisual.border,
                     )
                 }
                 dispatch.verdict?.takeIf { it.isNotBlank() }?.let { verdict ->
-                    val vColor = when (RunMonitorFormatters.verdictTone(verdict)) {
-                        RunTone.POSITIVE -> AncillaPalette.BioEmerald
-                        RunTone.NEGATIVE -> MaterialTheme.colorScheme.error
-                        RunTone.WARNING -> AncillaPalette.AmberWarning
-                        RunTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                    val vVisual = resolveToneVisual(RunMonitorFormatters.verdictTone(verdict), colors)
                     RunMicroChip(
                         text = verdict,
-                        containerColor = vColor.copy(alpha = 0.16f),
-                        contentColor = vColor,
+                        containerColor = vVisual.container.compositeOver(colors.bgRaised),
+                        contentColor = vVisual.content,
+                        borderColor = vVisual.border,
                     )
                 }
             }
+
             dispatch.activity?.takeIf { it.isNotBlank() }?.let { act ->
                 Text(
                     text = act,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = colors.fgMuted,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1244,7 +1580,7 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
                 Text(
                     text = err,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
+                    color = colors.dangerText,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1254,15 +1590,439 @@ private fun DispatchRow(dispatch: OrchestratorDispatchSummary) {
 }
 
 @Composable
+private fun FoldableSynthesisCard(
+    leadLabel: String,
+    synthesisPreview: String,
+    colors: AncillaExtendedColors,
+) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val lineCount = remember(synthesisPreview) { synthesisPreview.lines().size }
+    val isLong = lineCount > 8 || synthesisPreview.length > 260
+    var synthesisExpanded by remember(synthesisPreview) { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600L)
+            copied = false
+        }
+    }
+
+    HorizontalDivider(color = colors.border)
+    Surface(
+        color = colors.bgSunken.copy(alpha = 0.85f).compositeOver(colors.bgRaised),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.brandLine),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = null,
+                        tint = colors.brandText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "EMERGENT SYNTHESIS · $leadLabel",
+                        style = AncillaTextStyles.microLabel,
+                        color = colors.brandText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) {
+                            haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                            copyTextToClipboard(context, "Emergent Synthesis", synthesisPreview)
+                            copied = true
+                        }
+                        .padding(horizontal = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = "Copy synthesis",
+                        tint = if (copied) colors.okText else colors.fgMuted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (copied) "Copied" else "Copy",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (copied) colors.okText else colors.fgMuted,
+                    )
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = synthesisPreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fg,
+                    maxLines = if (isLong && !synthesisExpanded) 6 else Int.MAX_VALUE,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isLong && !synthesisExpanded) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(28.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        colors.bgSunken.copy(alpha = 0.85f).compositeOver(colors.bgRaised),
+                                    ),
+                                ),
+                            ),
+                    )
+                }
+            }
+
+            if (isLong) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) { synthesisExpanded = !synthesisExpanded }
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (synthesisExpanded) "Show less" else "Read full synthesis ($lineCount lines)",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.brandText,
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun effectiveDispatchStatus(
+    status: String,
+    isRunLive: Boolean,
+): String = if (!isRunLive && status.equals("running", ignoreCase = true)) {
+    "cancelled"
+} else {
+    status
+}
+
+internal data class DispatchInspectorContext(
+    val runId: String,
+    val waveNumber: Int,
+    val waveKind: String,
+    val waveGoal: String,
+    val dispatch: OrchestratorDispatchSummary,
+    val executor: OrchestratorExecutorSummary?,
+    val isRunLive: Boolean = true,
+)
+
+internal fun findDispatchInspectorContext(
+    run: OrchestratorRunSummary,
+    dispatchId: String,
+): DispatchInspectorContext? {
+    for (wave in run.waves) {
+        val d = wave.dispatches.firstOrNull { it.dispatchId == dispatchId }
+        if (d != null) {
+            return DispatchInspectorContext(
+                runId = run.runId,
+                waveNumber = wave.wave,
+                waveKind = wave.kind,
+                waveGoal = wave.goal,
+                dispatch = d,
+                executor = matchExecutorForDispatch(d, run.executors),
+                isRunLive = run.isLive,
+            )
+        }
+    }
+    return null
+}
+
+private fun matchExecutorForDispatch(
+    dispatch: OrchestratorDispatchSummary,
+    executors: List<OrchestratorExecutorSummary>,
+): OrchestratorExecutorSummary? {
+    val cs = dispatch.callsign.trim().lowercase(Locale.US)
+    if (cs.isEmpty()) return null
+    return executors.firstOrNull { it.callsign.trim().lowercase(Locale.US) == cs }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ArtifactInspectorSheetBody(
+    context: DispatchInspectorContext,
+    onClose: () -> Unit,
+    colors: AncillaExtendedColors = LocalAncillaColors.current,
+    modifier: Modifier = Modifier,
+) {
+    val dispatch = context.dispatch
+    val executor = context.executor
+    val androidContext = LocalContext.current
+    var copied by remember(dispatch.dispatchId) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600L)
+            copied = false
+        }
+    }
+
+    val effectiveStatus = effectiveDispatchStatus(dispatch.status, context.isRunLive)
+    val statusVisual = resolveRunStatusVisual(effectiveStatus, colors)
+    val modeVisual = resolveExecutionModeVisual(dispatch.mode, colors)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 8.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Header row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = RunMonitorFormatters.formatDispatchTitle(dispatch.callsign, dispatch.displayLabel),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.fg,
+                )
+                Text(
+                    text = "W${context.waveNumber} · ${context.waveKind.replaceFirstChar { it.uppercaseChar() }}",
+                    style = AncillaTextStyles.captionMono,
+                    color = colors.cyberText,
+                )
+            }
+
+            IconButton(onClick = onClose) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close inspector",
+                    tint = colors.fgMuted,
+                )
+            }
+        }
+
+        // Metadata badges
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            RunMicroChip(
+                text = dispatch.dispatchId.ifBlank { "dispatch" },
+                containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                contentColor = colors.cyberText,
+                borderColor = colors.cyberLine,
+            )
+            StatusChip(
+                label = statusVisual.containerLabel(effectiveStatus),
+                dotColor = statusVisual.indicator,
+                containerColor = statusVisual.container.compositeOver(colors.bgRaised),
+                contentColor = statusVisual.content,
+                borderColor = statusVisual.border,
+            )
+            RunMicroChip(
+                text = shortMode(dispatch.mode),
+                containerColor = modeVisual.container.compositeOver(colors.bgRaised),
+                contentColor = modeVisual.content,
+                borderColor = modeVisual.border,
+            )
+            dispatch.verdict?.takeIf { it.isNotBlank() }?.let { verdict ->
+                val vVisual = resolveToneVisual(RunMonitorFormatters.verdictTone(verdict), colors)
+                RunMicroChip(
+                    text = "Verdict: $verdict",
+                    containerColor = vVisual.container.compositeOver(colors.bgRaised),
+                    contentColor = vVisual.content,
+                    borderColor = vVisual.border,
+                )
+            }
+            if (dispatch.toolCalls > 0) {
+                RunMicroChip(
+                    text = "${dispatch.toolCalls} tool calls",
+                    containerColor = colors.bgSunken,
+                    contentColor = colors.fgMuted,
+                    borderColor = colors.border,
+                )
+            }
+        }
+
+        // Executor routing metadata (when matched in run.executors)
+        if (executor != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.bgSunken)
+                    .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Memory,
+                    contentDescription = null,
+                    tint = colors.brandText,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = buildString {
+                        if (executor.providerId.isNotBlank()) append("Provider: ${executor.providerId} · ")
+                        append("Locality: ${executor.locality}")
+                        if (executor.hasVision) append(" · Vision")
+                    },
+                    style = AncillaTextStyles.captionMono,
+                    color = colors.fgMuted,
+                )
+            }
+        }
+
+        // Wave goal
+        if (context.waveGoal.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "WAVE GOAL",
+                    style = AncillaTextStyles.microLabel,
+                    color = colors.fgSubtle,
+                )
+                Text(
+                    text = context.waveGoal,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
+        }
+
+        // Full activity
+        dispatch.activity?.takeIf { it.isNotBlank() }?.let { act ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "LATEST ACTIVITY",
+                    style = AncillaTextStyles.microLabel,
+                    color = colors.fgSubtle,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.bgSunken)
+                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = act,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.fg,
+                    )
+                }
+            }
+        }
+
+        // Full error
+        dispatch.error?.takeIf { it.isNotBlank() }?.let { err ->
+            val errVisual = resolveToneVisual(RunTone.NEGATIVE, colors)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "ERROR DETAIL",
+                    style = AncillaTextStyles.microLabel,
+                    color = errVisual.content,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(errVisual.container.compositeOver(colors.bgRaised))
+                        .border(1.dp, errVisual.border, RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = errVisual.content,
+                    )
+                }
+            }
+        }
+
+        // Copy summary action
+        val copyPayload = buildString {
+            append("${dispatch.callsign} (${dispatch.displayLabel}) [$effectiveStatus]")
+            dispatch.verdict?.let { append("\nVerdict: $it") }
+            if (context.waveGoal.isNotBlank()) append("\nWave ${context.waveNumber} (${context.waveKind}): ${context.waveGoal}")
+            dispatch.activity?.takeIf { it.isNotBlank() }?.let { append("\nActivity: $it") }
+            dispatch.error?.takeIf { it.isNotBlank() }?.let { append("\nError: $it") }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.brandSoft.compositeOver(colors.bgRaised))
+                .border(1.dp, colors.brandLine, RoundedCornerShape(10.dp))
+                .clickable(role = Role.Button) {
+                    copyTextToClipboard(androidContext, "Dispatch Details", copyPayload)
+                    copied = true
+                }
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.ContentCopy,
+                contentDescription = null,
+                tint = colors.brandText,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (copied) "Copied dispatch details" else "Copy dispatch details",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.brandText,
+            )
+        }
+    }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    manager.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+@Composable
 private fun StatusChip(
     label: String,
     dotColor: Color,
     containerColor: Color,
     contentColor: Color,
+    borderColor: Color,
 ) {
     Surface(
         color = containerColor,
-        shape = MaterialTheme.shapes.extraSmall,
+        shape = RoundedCornerShape(AncillaRadii.chip),
+        border = BorderStroke(1.dp, borderColor),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
@@ -1291,21 +2051,139 @@ private fun RunMicroChip(
     text: String,
     containerColor: Color,
     contentColor: Color,
+    borderColor: Color,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
 ) {
     Surface(
         color = containerColor,
-        shape = MaterialTheme.shapes.extraSmall,
+        shape = RoundedCornerShape(AncillaRadii.chip),
+        border = BorderStroke(1.dp, borderColor),
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = contentColor,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
+        Row(
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(11.dp),
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
+}
+
+internal enum class RunFilter(val label: String) {
+    ALL("All"),
+    LIVE("Live"),
+    COMPLETED("Completed"),
+    FAILED("Failed"),
+}
+
+internal data class RunFilterCounts(
+    val all: Int,
+    val live: Int,
+    val completed: Int,
+    val failed: Int,
+)
+
+internal fun countRunsByFilter(runs: List<OrchestratorRunSummary>): RunFilterCounts {
+    var live = 0
+    var completed = 0
+    var failed = 0
+    for (r in runs) {
+        when {
+            r.isLive -> live++
+            r.status.equals("completed", ignoreCase = true) -> completed++
+            r.status.equals("failed", ignoreCase = true) ||
+                r.status.equals("partial", ignoreCase = true) ||
+                r.status.equals("cancelled", ignoreCase = true) -> failed++
+        }
+    }
+    return RunFilterCounts(all = runs.size, live = live, completed = completed, failed = failed)
+}
+
+internal fun filterOrchestratorRuns(
+    runs: List<OrchestratorRunSummary>,
+    filter: RunFilter,
+    query: String,
+): List<OrchestratorRunSummary> {
+    val q = query.trim().lowercase(Locale.US)
+    return runs.filter { run ->
+        val matchesFilter = when (filter) {
+            RunFilter.ALL -> true
+            RunFilter.LIVE -> run.isLive
+            RunFilter.COMPLETED -> run.status.equals("completed", ignoreCase = true)
+            RunFilter.FAILED -> run.status.equals("failed", ignoreCase = true) ||
+                run.status.equals("partial", ignoreCase = true) ||
+                run.status.equals("cancelled", ignoreCase = true)
+        }
+        if (!matchesFilter) return@filter false
+        if (q.isEmpty()) return@filter true
+
+        run.prompt.lowercase(Locale.US).contains(q) ||
+            (run.sessionTitle?.lowercase(Locale.US)?.contains(q) == true) ||
+            run.topologyName.lowercase(Locale.US).contains(q) ||
+            run.lead.displayLabel.lowercase(Locale.US).contains(q) ||
+            run.executors.any { ex ->
+                ex.callsign.lowercase(Locale.US).contains(q) ||
+                    ex.displayLabel.lowercase(Locale.US).contains(q) ||
+                    ex.mode.lowercase(Locale.US).contains(q)
+            } ||
+            run.waves.any { w ->
+                w.dispatches.any { d ->
+                    d.callsign.lowercase(Locale.US).contains(q) ||
+                        d.displayLabel.lowercase(Locale.US).contains(q) ||
+                        (d.activity?.lowercase(Locale.US)?.contains(q) == true)
+                }
+            }
+    }
+}
+
+internal data class RunHistorySplit(
+    val primaryRuns: List<OrchestratorRunSummary>,
+    val earlierRuns: List<OrchestratorRunSummary>,
+    val earlierSummary: String,
+)
+
+internal fun splitEarlierRuns(runs: List<OrchestratorRunSummary>): RunHistorySplit {
+    if (runs.size <= 1) {
+        return RunHistorySplit(primaryRuns = runs, earlierRuns = emptyList(), earlierSummary = "")
+    }
+    val liveRuns = runs.filter { it.isLive }
+    val nonLive = runs.filter { !it.isLive }
+    val (primary, earlier) = if (liveRuns.isNotEmpty()) {
+        liveRuns to nonLive
+    } else {
+        listOf(runs.first()) to runs.drop(1)
+    }
+    if (earlier.isEmpty()) {
+        return RunHistorySplit(primaryRuns = primary, earlierRuns = emptyList(), earlierSummary = "")
+    }
+    val doneCount = earlier.count { it.status.equals("completed", ignoreCase = true) }
+    val failCount = earlier.count { it.status.equals("failed", ignoreCase = true) }
+    val otherCount = earlier.size - doneCount - failCount
+    val parts = buildList {
+        if (doneCount > 0) add("$doneCount done")
+        if (failCount > 0) add("$failCount failed")
+        if (otherCount > 0) add("$otherCount stopped")
+    }
+    return RunHistorySplit(
+        primaryRuns = primary,
+        earlierRuns = earlier,
+        earlierSummary = parts.joinToString(" · "),
+    )
 }
 
 internal enum class RunTone {
@@ -1448,32 +2326,155 @@ internal object RunMonitorFormatters {
     }
 }
 
-private data class RunStatusVisual(
-    val label: String,
-    val accent: Color,
+internal data class RunTokenPair(
     val container: Color,
+    val content: Color,
+    val border: Color,
+    val indicator: Color,
 )
 
-private fun runStatusStyle(status: String, amber: Color): RunStatusVisual = when (status.lowercase(Locale.US)) {
-    "running" -> RunStatusVisual("LIVE", AncillaPalette.BioEmerald, AncillaPalette.BioEmerald.copy(alpha = 0.16f))
-    "queued" -> RunStatusVisual("QUEUED", amber, amber.copy(alpha = 0.16f))
-    "completed" -> RunStatusVisual("DONE", AncillaPalette.LuminousCyan, AncillaPalette.LuminousCyan.copy(alpha = 0.16f))
-    "partial" -> RunStatusVisual("PARTIAL", amber, amber.copy(alpha = 0.16f))
-    "interrupted" -> RunStatusVisual("PAUSED", amber, amber.copy(alpha = 0.16f))
-    "failed" -> RunStatusVisual("FAILED", AncillaPalette.CoralRed, AncillaPalette.CoralRed.copy(alpha = 0.16f))
-    "cancelled" -> RunStatusVisual("STOPPED", AncillaPalette.InkMuted, AncillaPalette.SurfaceHigh)
-    else -> RunStatusVisual(status.uppercase(Locale.US), AncillaPalette.InkMuted, AncillaPalette.SurfaceHigh)
+private fun RunTokenPair.containerLabel(status: String): String = when (status.lowercase(Locale.US)) {
+    "running" -> "LIVE"
+    "queued" -> "QUEUED"
+    "completed" -> "DONE"
+    "partial" -> "PARTIAL"
+    "interrupted" -> "PAUSED"
+    "failed" -> "FAILED"
+    "cancelled" -> "STOPPED"
+    else -> status.uppercase(Locale.US)
 }
 
-private fun executionModeColor(mode: String): Color = when (mode.lowercase(Locale.US)) {
-    "workspace-write" -> AncillaPalette.BioEmerald
-    "read-only" -> AncillaPalette.LuminousCyan
-    "pure-inference" -> AncillaPalette.ElectricIndigo
-    "visual" -> Color(0xFFF59E0B)
-    else -> AncillaPalette.LuminousCyan
+internal fun resolveRunStatusVisual(
+    status: String,
+    colors: AncillaExtendedColors,
+): RunTokenPair = when (status.lowercase(Locale.US)) {
+    "running" -> RunTokenPair(
+        container = colors.cyberSoft,
+        content = colors.cyberText,
+        border = colors.cyberLine,
+        indicator = colors.cyber,
+    )
+    "queued", "partial", "interrupted" -> RunTokenPair(
+        container = colors.warnSoft,
+        content = colors.warnText,
+        border = colors.warnLine,
+        indicator = colors.warn,
+    )
+    "completed" -> RunTokenPair(
+        container = colors.okSoft,
+        content = colors.okText,
+        border = colors.ok.copy(alpha = 0.38f),
+        indicator = colors.ok,
+    )
+    "failed", "timed_out" -> RunTokenPair(
+        container = colors.dangerSoft,
+        content = colors.dangerText,
+        border = colors.danger.copy(alpha = 0.42f),
+        indicator = colors.danger,
+    )
+    else -> RunTokenPair(
+        container = colors.bgSunken,
+        content = colors.fgMuted,
+        border = colors.border,
+        indicator = colors.fgSubtle,
+    )
 }
 
-private fun shortMode(mode: String): String = when (mode.lowercase(Locale.US)) {
+internal fun resolveToneVisual(
+    tone: RunTone,
+    colors: AncillaExtendedColors,
+): RunTokenPair = when (tone) {
+    RunTone.POSITIVE -> RunTokenPair(
+        container = colors.okSoft,
+        content = colors.okText,
+        border = colors.ok.copy(alpha = 0.38f),
+        indicator = colors.ok,
+    )
+    RunTone.WARNING -> RunTokenPair(
+        container = colors.warnSoft,
+        content = colors.warnText,
+        border = colors.warnLine,
+        indicator = colors.warn,
+    )
+    RunTone.NEGATIVE -> RunTokenPair(
+        container = colors.dangerSoft,
+        content = colors.dangerText,
+        border = colors.danger.copy(alpha = 0.42f),
+        indicator = colors.danger,
+    )
+    RunTone.NEUTRAL -> RunTokenPair(
+        container = colors.bgSunken,
+        content = colors.fgMuted,
+        border = colors.border,
+        indicator = colors.fgSubtle,
+    )
+}
+
+internal fun resolveExecutionModeVisual(
+    mode: String,
+    colors: AncillaExtendedColors,
+): RunTokenPair = when (mode.lowercase(Locale.US)) {
+    "workspace-write" -> RunTokenPair(
+        container = colors.brandSoft,
+        content = colors.brandText,
+        border = colors.brandLine,
+        indicator = colors.brand,
+    )
+    "read-only" -> RunTokenPair(
+        container = colors.cyberSoft,
+        content = colors.cyberText,
+        border = colors.cyberLine,
+        indicator = colors.cyber,
+    )
+    "pure-inference" -> RunTokenPair(
+        container = colors.ionSoft,
+        content = colors.ionText,
+        border = colors.ionLine,
+        indicator = colors.ion,
+    )
+    "visual" -> RunTokenPair(
+        container = colors.warnSoft,
+        content = colors.warnText,
+        border = colors.warnLine,
+        indicator = colors.warn,
+    )
+    else -> RunTokenPair(
+        container = colors.cyberSoft,
+        content = colors.cyberText,
+        border = colors.cyberLine,
+        indicator = colors.cyber,
+    )
+}
+
+internal fun resolveTxnBadgeVisual(
+    txnMode: String?,
+    colors: AncillaExtendedColors,
+): RunTokenPair? = when (txnMode?.lowercase(Locale.US)) {
+    "degraded-in-place" -> RunTokenPair(
+        container = colors.warnSoft,
+        content = colors.warnText,
+        border = colors.warnLine,
+        indicator = colors.warn,
+    )
+    "git-worktree", "worktree", "nongit-shadow" -> RunTokenPair(
+        container = colors.bgSunken,
+        content = colors.fgMuted,
+        border = colors.border,
+        indicator = colors.brand,
+    )
+    else -> null
+}
+
+internal fun resolveRunProgressColors(
+    isFailed: Boolean,
+    colors: AncillaExtendedColors,
+): Pair<Color, Color> = if (isFailed) {
+    colors.danger to colors.warn
+} else {
+    colors.brand to colors.cyber
+}
+
+internal fun shortMode(mode: String): String = when (mode.lowercase(Locale.US)) {
     "workspace-write" -> "Write"
     "read-only" -> "Read"
     "pure-inference" -> "Pure"
@@ -1481,36 +2482,20 @@ private fun shortMode(mode: String): String = when (mode.lowercase(Locale.US)) {
     else -> mode
 }
 
-private fun humanPhase(phase: String): String =
+internal fun humanPhase(phase: String): String =
     phase.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
 
-private fun computeRunProgress(run: OrchestratorRunSummary): Float =
-    RunMonitorFormatters.computeRunProgress(run)
+internal fun humanStatus(status: String): String = when (status.lowercase(Locale.US)) {
+    "completed" -> "Completed"
+    "failed" -> "Failed"
+    "partial" -> "Partial"
+    "interrupted" -> "Interrupted"
+    "cancelled" -> "Stopped"
+    else -> status.replaceFirstChar { it.uppercaseChar() }
+}
 
-private fun formatCompactTokens(tokens: Long): String = when {
+internal fun formatCompactTokens(tokens: Long): String = when {
     tokens >= 1_000_000L -> String.format(Locale.US, "%.1fM tok", tokens / 1_000_000.0)
     tokens >= 1_000L -> String.format(Locale.US, "%.1fk tok", tokens / 1_000.0)
     else -> "$tokens tok"
-}
-
-private fun cubicPoint(p0: Offset, p1: Offset, p2: Offset, p3: Offset, t: Float): Offset {
-    val u = 1f - t
-    val tt = t * t
-    val uu = u * u
-    val uuu = uu * u
-    val ttt = tt * t
-    val x = uuu * p0.x + 3f * uu * t * p1.x + 3f * u * tt * p2.x + ttt * p3.x
-    val y = uuu * p0.y + 3f * uu * t * p1.y + 3f * u * tt * p2.y + ttt * p3.y
-    return Offset(x, y)
-}
-
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 820)
-@Composable
-private fun RunsScreenPreview() {
-    AncillaTheme {
-        RunsScreen(
-            state = PreviewFixtures.runsActiveState,
-            onRefreshRuns = {},
-        )
-    }
 }

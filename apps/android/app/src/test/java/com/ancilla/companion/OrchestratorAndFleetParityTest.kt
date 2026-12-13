@@ -1,11 +1,17 @@
 package com.ancilla.companion
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import com.ancilla.companion.core.data.ContinuityDatabase
 import com.ancilla.companion.core.data.ContinuityStore
+import com.ancilla.companion.core.model.CompanionActiveDefaultProvider
 import com.ancilla.companion.core.model.CompanionFleetSnapshot
 import com.ancilla.companion.core.model.CompanionJson
 import com.ancilla.companion.core.model.CompanionProviderSummary
 import com.ancilla.companion.core.model.CompanionSseReducer
+import com.ancilla.companion.core.model.FleetHardwareSummaryView
+import com.ancilla.companion.core.model.FleetMachineView
+import com.ancilla.companion.core.model.FleetModelServerView
 import com.ancilla.companion.core.model.OrchestratorBudgetSummary
 import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
 import com.ancilla.companion.core.model.OrchestratorDispatchSummary
@@ -27,7 +33,16 @@ import com.ancilla.companion.core.security.InMemorySecretStorage
 import com.ancilla.companion.core.security.PairedCredentials
 import com.ancilla.companion.ui.runs.RunMonitorFormatters
 import com.ancilla.companion.ui.runs.RunTone
+import com.ancilla.companion.ui.settings.SettingsBadgeTone
 import com.ancilla.companion.ui.settings.SettingsStatusFormatters
+import com.ancilla.companion.ui.theme.AncillaDarkColors
+import com.ancilla.companion.ui.theme.AncillaDarkExtendedColors
+import com.ancilla.companion.ui.theme.AncillaExtendedColors
+import com.ancilla.companion.ui.theme.AncillaLightColors
+import com.ancilla.companion.ui.theme.AncillaLightExtendedColors
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -228,27 +243,39 @@ class OrchestratorAndFleetParityTest {
             RunMonitorFormatters.harborStatusLabel(OrchestratorRunSummary(runId = "r5", txnMode = "git-worktree")),
         )
 
-        // Real provider authState badge labels
+        // Real provider authState badge labels (M4 zero-friction parity)
         assertEquals(
             "Signed in",
             SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "gemini", installed = true, authState = "authenticated")),
+        )
+        assertEquals(
+            "Signed in (Google AI Ultra)",
+            SettingsStatusFormatters.providerBadgeLabel(
+                CompanionProviderSummary(id = "gemini", installed = true, authState = "authenticated", planTier = "Google AI Ultra"),
+            ),
         )
         assertEquals(
             "Ready",
             SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "api", installed = true, authState = "ready")),
         )
         assertEquals(
-            "Missing key",
+            "Sign in required",
             SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "api", installed = true, authState = "missing-key")),
         )
         assertEquals(
-            "Sign in",
+            "Sign in required",
             SettingsStatusFormatters.providerBadgeLabel(CompanionProviderSummary(id = "gemini", installed = true, authState = "unauthenticated")),
         )
         assertEquals(
-            "Auto-install",
+            "Ready to connect",
             SettingsStatusFormatters.providerBadgeLabel(
                 CompanionProviderSummary(id = "gemini", installed = false, autoProvision = true, authState = "unauthenticated"),
+            ),
+        )
+        assertEquals(
+            "Not installed",
+            SettingsStatusFormatters.providerBadgeLabel(
+                CompanionProviderSummary(id = "opencode", installed = false, autoProvision = false, authState = "unauthenticated"),
             ),
         )
     }
@@ -586,7 +613,7 @@ class OrchestratorAndFleetParityTest {
         )
         assertEquals("6/6 armed", RunMonitorFormatters.participationBadgeText(emptyWaveRun))
 
-        // ExecutorChip state labels truthfully reflect armed, standby/unscheduled, and live/terminal dispatch states
+        // Executor state labels truthfully reflect armed, standby/unscheduled, and live/terminal dispatch states
         assertEquals("armed", RunMonitorFormatters.executorStateLabel(null, hasDispatches = false, isRunLive = true))
         assertEquals("standby", RunMonitorFormatters.executorStateLabel(null, hasDispatches = true, isRunLive = true))
         assertEquals("unscheduled", RunMonitorFormatters.executorStateLabel(null, hasDispatches = true, isRunLive = false))
@@ -596,5 +623,323 @@ class OrchestratorAndFleetParityTest {
         assertEquals("failed", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "failed"), hasDispatches = true, isRunLive = false))
         assertEquals("timed out", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "timed_out"), hasDispatches = true, isRunLive = false))
         assertEquals("stopped", RunMonitorFormatters.executorStateLabel(OrchestratorDispatchSummary(status = "cancelled"), hasDispatches = true, isRunLive = false))
+    }
+
+    @Test
+    fun zeroFrictionProvidersAndTailnetFleetFormattersMatchDesktopSpec() {
+        val gemini = CompanionProviderSummary(
+            id = "gemini",
+            displayName = "Gemini CLI",
+            vendorName = "Google",
+            subscriptionSummary = "Google AI Pro / Ultra",
+            installed = true,
+            autoProvision = true,
+            supportsInAppLogin = true,
+            authState = "authenticated",
+            accountEmail = "user@example.com",
+            planTier = "  Google AI Ultra  ",
+            accountCount = 2,
+        )
+        val claudeAuto = CompanionProviderSummary(
+            id = "claude",
+            displayName = "Claude Code",
+            vendorName = "Anthropic",
+            subscriptionSummary = "Claude Pro / Max",
+            installed = false,
+            autoProvision = true,
+            supportsInAppLogin = true,
+            authState = "unauthenticated",
+        )
+        val codexUnauth = CompanionProviderSummary(
+            id = "codex",
+            displayName = "Codex CLI",
+            vendorName = "OpenAI",
+            subscriptionSummary = "ChatGPT Plus / Pro",
+            installed = true,
+            autoProvision = true,
+            authState = "unauthenticated",
+            authSummary = "Token expired",
+        )
+        val openCodeManual = CompanionProviderSummary(
+            id = "opencode",
+            displayName = "OpenCode",
+            vendorName = "OpenCode",
+            installed = false,
+            autoProvision = false,
+            authState = "unauthenticated",
+        )
+        val directApi = CompanionProviderSummary(
+            id = "API",
+            displayName = "Direct API & Local Models",
+            vendorName = "OpenAI-compatible",
+            installed = true,
+            authState = "ready",
+            authSummary = "2 local endpoints ready",
+            accountCount = 2,
+        )
+
+        assertEquals("Signed in (Google AI Ultra)", SettingsStatusFormatters.providerBadgeLabel(gemini))
+        assertEquals(SettingsBadgeTone.OK, SettingsStatusFormatters.providerBadgeTone(gemini))
+        assertEquals("Ready to connect", SettingsStatusFormatters.providerBadgeLabel(claudeAuto))
+        assertEquals(SettingsBadgeTone.NEUTRAL, SettingsStatusFormatters.providerBadgeTone(claudeAuto))
+        assertEquals("Sign in required", SettingsStatusFormatters.providerBadgeLabel(codexUnauth))
+        assertEquals(SettingsBadgeTone.WARN, SettingsStatusFormatters.providerBadgeTone(codexUnauth))
+        assertEquals("Not installed", SettingsStatusFormatters.providerBadgeLabel(openCodeManual))
+        assertEquals(SettingsBadgeTone.NEUTRAL, SettingsStatusFormatters.providerBadgeTone(openCodeManual))
+        assertEquals("Ready", SettingsStatusFormatters.providerBadgeLabel(directApi))
+        assertEquals(SettingsBadgeTone.OK, SettingsStatusFormatters.providerBadgeTone(directApi))
+
+        val acpCustom = CompanionProviderSummary(
+            id = "acp-custom",
+            displayName = "Custom ACP Agent",
+            installed = true,
+            authState = "ready",
+        )
+        val acpGoose = CompanionProviderSummary(
+            id = "acp:goose",
+            displayName = "Goose ACP",
+            installed = false,
+            autoProvision = false,
+            authState = "unauthenticated",
+        )
+
+        // Partition separates AI Subscriptions vs Direct API & Local Models vs Custom ACP Agents
+        val partitioned = SettingsStatusFormatters.partitionProviders(
+            listOf(gemini, claudeAuto, directApi, openCodeManual, acpCustom, acpGoose),
+        )
+        assertEquals(listOf("gemini", "claude", "opencode"), partitioned.subscriptions.map { it.id })
+        assertEquals(listOf("API"), partitioned.directApi.map { it.id })
+        assertEquals(listOf("acp-custom", "acp:goose"), partitioned.customAcp.map { it.id })
+        assertFalse(partitioned.subscriptions.any { it.id == "acp-custom" || it.id.startsWith("acp:") })
+
+        // Zero-friction descriptions
+        assertEquals(
+            "Google AI Pro / Ultra. Signed in as user@example.com.",
+            SettingsStatusFormatters.resolveProviderDescription(gemini),
+        )
+        assertEquals(
+            "Claude Pro / Max. Sign in with Anthropic on Desktop — Ancilla sets up everything automatically.",
+            SettingsStatusFormatters.resolveProviderDescription(claudeAuto),
+        )
+        assertEquals(
+            "ChatGPT Plus / Pro. Token expired.",
+            SettingsStatusFormatters.resolveProviderDescription(codexUnauth),
+        )
+        val blankVendorProvider = CompanionProviderSummary(
+            id = "",
+            displayName = "",
+            vendorName = "",
+            installed = false,
+            autoProvision = true,
+        )
+        assertEquals(
+            "Sign in with Desktop provider on Desktop — Ancilla sets up everything automatically.",
+            SettingsStatusFormatters.resolveProviderDescription(blankVendorProvider),
+        )
+
+        // Active default summary
+        assertEquals(
+            "Default: Gemini CLI · gemini-2.5-pro",
+            SettingsStatusFormatters.resolveActiveDefaultSummary(
+                CompanionActiveDefaultProvider(providerId = "gemini", modelId = "gemini-2.5-pro"),
+                listOf(gemini, directApi),
+            ),
+        )
+        assertNull(SettingsStatusFormatters.resolveActiveDefaultSummary(null, listOf(gemini)))
+
+        // Tailnet fleet helpers
+        val meshMachine = FleetMachineView(
+            id = "m-mesh",
+            hostname = "mac-studio",
+            tailscaleIp = "100.64.0.22",
+            os = "darwin",
+            online = true,
+            isSelf = false,
+            modelServers = listOf(
+                FleetModelServerView(
+                    id = "mesh",
+                    kind = "ancilla-mesh",
+                    label = "Ancilla Mesh",
+                    reachable = true,
+                    models = listOf("qwen3-32b"),
+                ),
+            ),
+        )
+        assertTrue(SettingsStatusFormatters.isAutoConnectedMesh(meshMachine))
+
+        val selfOpenMachine = FleetMachineView(
+            id = "m-self",
+            hostname = "workstation",
+            online = true,
+            isSelf = true,
+            modelServers = listOf(
+                FleetModelServerView(
+                    id = "llama",
+                    kind = "llama-cpp",
+                    reachable = true,
+                    requiresAuth = false,
+                    models = listOf("medgemma-27b"),
+                ),
+            ),
+        )
+        assertTrue(SettingsStatusFormatters.isAutoConnectedMesh(selfOpenMachine))
+
+        val authOnlyMachine = FleetMachineView(
+            id = "m-auth",
+            hostname = "locked-node",
+            online = true,
+            isSelf = false,
+            modelServers = listOf(
+                FleetModelServerView(
+                    id = "vllm",
+                    kind = "openai",
+                    reachable = true,
+                    requiresAuth = true,
+                    models = listOf("llama-3"),
+                ),
+            ),
+        )
+        assertFalse(SettingsStatusFormatters.isAutoConnectedMesh(authOnlyMachine))
+        assertNotNull(SettingsStatusFormatters.classifyMachineServers(authOnlyMachine).authOnlyServer)
+
+        val fleetSnap = CompanionFleetSnapshot(
+            ok = true,
+            tailscaleConnected = true,
+            accountLogin = "calderon@ancilla.ai",
+            tailnet = "ancilla.ts.net",
+            machines = listOf(meshMachine, selfOpenMachine.copy(online = false)),
+        )
+        assertEquals("ancilla.ts.net · 1/2 online", SettingsStatusFormatters.fleetSubtitle(fleetSnap, online = true))
+        assertEquals(
+            "Tailscale · 0/0 online",
+            SettingsStatusFormatters.fleetSubtitle(
+                CompanionFleetSnapshot(tailscaleConnected = true, tailnet = "   "),
+                online = true,
+            ),
+        )
+        assertEquals(
+            "Tailscale · 0/1 online",
+            SettingsStatusFormatters.fleetSubtitle(
+                CompanionFleetSnapshot(
+                    tailscaleConnected = true,
+                    tailnet = "",
+                    machines = listOf(FleetMachineView(id = "m1", online = false)),
+                ),
+                online = true,
+            ),
+        )
+        assertEquals(
+            "ancilla.ts.net · 0/0 online",
+            SettingsStatusFormatters.fleetSubtitle(
+                CompanionFleetSnapshot(tailscaleConnected = true, tailnet = "  ancilla.ts.net  "),
+                online = true,
+            ),
+        )
+        val narrative = SettingsStatusFormatters.fleetNarrative(fleetSnap)
+        assertTrue(narrative.contains("calderon@ancilla.ai"))
+        assertTrue(narrative.contains("ancilla.ts.net"))
+        assertTrue(narrative.contains("no API key required"))
+        assertEquals(
+            "RAM 80/128 GiB free",
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 131_072, freeMemoryMiB = 81_920),
+            ),
+        )
+        assertEquals(
+            "RAM 64/64 GiB free",
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 65_536, freeMemoryMiB = 90_000),
+            ),
+        )
+        assertEquals(
+            "RAM 0/64 GiB free",
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 65_536, freeMemoryMiB = -200),
+            ),
+        )
+        assertEquals(
+            "RAM 256/512 MiB free",
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 512, freeMemoryMiB = 256),
+            ),
+        )
+        assertEquals(
+            "RAM 512/512 MiB free",
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 512, freeMemoryMiB = 1024),
+            ),
+        )
+        assertNull(
+            SettingsStatusFormatters.formatMemorySummary(
+                FleetHardwareSummaryView(totalMemoryMiB = 0, freeMemoryMiB = 128),
+            ),
+        )
+    }
+
+    @Test
+    fun m4SettingsStatusPillsAndButtonsMeetWcagAaContrastInDarkAndLightThemes() {
+        fun linearChannel(c: Float): Double =
+            if (c <= 0.03928f) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+
+        fun luminance(color: Color): Double =
+            0.2126 * linearChannel(color.red) +
+                0.7152 * linearChannel(color.green) +
+                0.0722 * linearChannel(color.blue)
+
+        fun contrastRatio(fg: Color, bg: Color): Double {
+            val l1 = luminance(fg)
+            val l2 = luminance(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
+        fun checkScheme(name: String, colors: AncillaExtendedColors, onError: Color) {
+            val surfaces = listOf("bgRaised" to colors.bgRaised, "bgSunken" to colors.bgSunken, "bg" to colors.bg)
+            for ((surfName, surf) in surfaces) {
+                val pillPairs = listOf(
+                    "okText/okSoft" to (colors.okText to colors.okSoft.compositeOver(surf)),
+                    "warnText/warnSoft" to (colors.warnText to colors.warnSoft.compositeOver(surf)),
+                    "brandText/brandSoft" to (colors.brandText to colors.brandSoft.compositeOver(surf)),
+                    "cyberText/cyberSoft" to (colors.cyberText to colors.cyberSoft.compositeOver(surf)),
+                    "ionText/ionSoft" to (colors.ionText to colors.ionSoft.compositeOver(surf)),
+                    "dangerText/dangerSoft" to (colors.dangerText to colors.dangerSoft.compositeOver(surf)),
+                    "fgMuted/surf" to (colors.fgMuted to surf),
+                    "fgSubtle/surf" to (colors.fgSubtle to surf),
+                    "fg/surf" to (colors.fg to surf),
+                )
+                for ((label, pair) in pillPairs) {
+                    val ratio = contrastRatio(pair.first, pair.second)
+                    assertTrue("$name $label on $surfName contrast $ratio must be >= 4.5", ratio >= 4.5)
+                }
+
+                // WCAG 1.4.11 non-text icon & status-dot contrast (>= 3.0:1 required; semantic *Text >= 4.5:1)
+                val nonTextTokens = listOf(
+                    "okText" to colors.okText,
+                    "warnText" to colors.warnText,
+                    "brandText" to colors.brandText,
+                    "cyberText" to colors.cyberText,
+                    "ionText" to colors.ionText,
+                    "fgSubtle" to colors.fgSubtle,
+                )
+                for ((tokName, tokColor) in nonTextTokens) {
+                    val ratio = contrastRatio(tokColor, surf)
+                    assertTrue("$name icon/dot $tokName on $surfName contrast $ratio must be >= 4.5", ratio >= 4.5)
+                }
+                for ((indName, indColor) in listOf("brand" to colors.brand, "cyber" to colors.cyber)) {
+                    val ratio = contrastRatio(indColor, surf)
+                    assertTrue("$name indicator $indName on $surfName contrast $ratio must be >= 3.0", ratio >= 3.0)
+                }
+            }
+            assertTrue(
+                "$name brandFg on brand must be >= 4.5",
+                contrastRatio(colors.brandFg, colors.brand) >= 4.5,
+            )
+            assertTrue(
+                "$name onError on danger must be >= 4.5",
+                contrastRatio(onError, colors.danger) >= 4.5,
+            )
+        }
+
+        checkScheme("Dark", AncillaDarkExtendedColors, AncillaDarkColors.onError)
+        checkScheme("Light", AncillaLightExtendedColors, AncillaLightColors.onError)
     }
 }

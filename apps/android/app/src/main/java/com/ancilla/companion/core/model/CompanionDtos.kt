@@ -856,6 +856,21 @@ object OrchestratorRunNormalizer {
     private fun JsonObject.bool(key: String): Boolean? =
         (this[key] as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
 
+    private fun sanitizeFraction(value: Double?): Double =
+        value?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+
+    private fun sanitizeNullableFraction(value: Double?): Double? =
+        value?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+
+    private fun sanitizeScore(value: Double?): Double =
+        value?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0) ?: 0.0
+
+    private fun sanitizeNonNegativeDouble(value: Double?): Double =
+        value?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+
+    private fun sanitizeNullableNonNegativeDouble(value: Double?): Double? =
+        value?.takeIf { it.isFinite() }?.coerceAtLeast(0.0)
+
     fun fromSseJson(obj: JsonObject, fallbackSessionId: String? = null): OrchestratorRunSummary? {
         val runId = obj.str("runId") ?: return null
         val blueprint = obj["blueprint"] as? JsonObject
@@ -908,13 +923,13 @@ object OrchestratorRunNormalizer {
                     mode = d.str("mode") ?: "read-only",
                     status = d.str("status") ?: "queued",
                     activity = d.str("activity")?.take(180),
-                    toolCalls = d.int("toolCalls") ?: 0,
+                    toolCalls = (d.int("toolCalls") ?: 0).coerceAtLeast(0),
                     verdict = d.str("verdict") ?: verdictsByDispatch[did],
                     error = d.str("error")?.take(200),
                 )
             }.orEmpty()
             OrchestratorWaveSummary(
-                wave = w.int("wave") ?: 1,
+                wave = (w.int("wave") ?: 1).coerceAtLeast(1),
                 kind = w.str("kind") ?: "dispatch",
                 goal = w.str("goal").orEmpty().take(200),
                 dispatches = dispatches,
@@ -929,26 +944,26 @@ object OrchestratorRunNormalizer {
         val convObj = obj["convergence"] as? JsonObject
         val convergence = convObj?.let {
             OrchestratorConvergenceSummary(
-                score = it.double("score") ?: 0.0,
+                score = sanitizeScore(it.double("score")),
                 status = it.str("status") ?: "exploring",
                 recommendation = it.str("recommendation") ?: "continue-exploring",
-                verificationCoverage = it.double("verificationCoverage") ?: 0.0,
-                agreementScore = it.double("agreementScore") ?: 0.0,
-                diversityScore = it.double("diversityScore") ?: 0.0,
-                certaintyScore = it.double("certaintyScore"),
-                missionCoverage = it.double("missionCoverage") ?: 0.0,
-                unresolvedContradictions = it.int("unresolvedContradictions") ?: 0,
-                openUncertainties = it.int("openUncertainties") ?: 0,
+                verificationCoverage = sanitizeFraction(it.double("verificationCoverage")),
+                agreementScore = sanitizeFraction(it.double("agreementScore")),
+                diversityScore = sanitizeFraction(it.double("diversityScore")),
+                certaintyScore = sanitizeNullableFraction(it.double("certaintyScore")),
+                missionCoverage = sanitizeFraction(it.double("missionCoverage")),
+                unresolvedContradictions = (it.int("unresolvedContradictions") ?: 0).coerceAtLeast(0),
+                openUncertainties = (it.int("openUncertainties") ?: 0).coerceAtLeast(0),
             )
         }
 
         val resObj = obj["resilience"] as? JsonObject
         val resilience = resObj?.let {
-            val recoveryCount = it.int("recoveryCount")
+            val recoveryCount = (it.int("recoveryCount")
                 ?: (it["recoveryDecisions"] as? JsonArray)?.size
-                ?: 0
+                ?: 0).coerceAtLeast(0)
             OrchestratorResilienceSummary(
-                stateEpoch = it.int("stateEpoch") ?: 1,
+                stateEpoch = (it.int("stateEpoch") ?: 1).coerceAtLeast(1),
                 activeRegime = it.str("activeRegime") ?: "coordinated-team",
                 validUnderLatestState = it.bool("validUnderLatestState") ?: true,
                 recoveryCount = recoveryCount,
@@ -961,21 +976,21 @@ object OrchestratorRunNormalizer {
             OrchestratorHarborSummary(
                 stage = it.str("stage") ?: "E_strict",
                 status = it.str("status") ?: "skipped",
-                passedTests = it.int("passedTests"),
-                executedTests = it.int("executedTests"),
-                baselineTests = it.int("baselineTests"),
+                passedTests = it.int("passedTests")?.coerceAtLeast(0),
+                executedTests = it.int("executedTests")?.coerceAtLeast(0),
+                baselineTests = it.int("baselineTests")?.coerceAtLeast(0),
                 hostEscapeDetected = it.bool("hostEscapeDetected") ?: false,
-                durationMs = it.long("durationMs") ?: 0L,
+                durationMs = (it.long("durationMs") ?: 0L).coerceAtLeast(0L),
             )
         }
 
         val budgetObj = obj["budgetLedger"] as? JsonObject
         val budget = budgetObj?.let {
             OrchestratorBudgetSummary(
-                totalTokens = it.long("totalTokens") ?: 0L,
-                estimatedCostUsd = it.double("estimatedCostUsd") ?: 0.0,
-                maxTotalTokens = it.long("maxTotalTokens"),
-                maxCostUsd = it.double("maxCostUsd"),
+                totalTokens = (it.long("totalTokens") ?: 0L).coerceAtLeast(0L),
+                estimatedCostUsd = sanitizeNonNegativeDouble(it.double("estimatedCostUsd")),
+                maxTotalTokens = it.long("maxTotalTokens")?.coerceAtLeast(0L),
+                maxCostUsd = sanitizeNullableNonNegativeDouble(it.double("maxCostUsd")),
                 exceeded = it.bool("exceeded") ?: false,
             )
         }
@@ -987,8 +1002,8 @@ object OrchestratorRunNormalizer {
             status = obj.str("status") ?: "queued",
             phase = obj.str("phase") ?: "initializing",
             prompt = obj.str("prompt").orEmpty().take(400),
-            wave = obj.int("wave") ?: 0,
-            maxWaves = obj.int("maxWaves") ?: 1,
+            wave = (obj.int("wave") ?: 0).coerceAtLeast(0),
+            maxWaves = (obj.int("maxWaves") ?: 1).coerceAtLeast(1),
             topologyName = obj.str("topologyName") ?: blueprint?.str("topologyName") ?: "Coordinated Team",
             strategy = obj.str("strategy") ?: config?.str("strategy") ?: "adaptive",
             lead = lead,

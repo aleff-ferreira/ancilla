@@ -1,6 +1,9 @@
 package com.ancilla.companion.ui.threads
 
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -23,9 +26,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
@@ -43,18 +48,114 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.tooling.preview.PreviewFontScale
 import androidx.compose.ui.unit.dp
+import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.components.AncillaFormatters
+import com.ancilla.companion.ui.components.AncillaHaloMark
+import com.ancilla.companion.ui.components.AncillaOrbToneMode
+import com.ancilla.companion.ui.components.ancillaCanvasGlow
+import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.preview.PreviewFixtures
+import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
-import com.ancilla.companion.ui.theme.AncillaPalette
+import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.AncillaTheme
+import com.ancilla.companion.ui.theme.LocalAncillaColors
+
+internal data class SessionStatusStyle(
+    val label: String,
+    val isRunning: Boolean,
+    val dotColor: Color,
+    val textColor: Color,
+)
+
+internal fun resolveSessionStatusStyle(
+    status: String,
+    colors: AncillaExtendedColors,
+): SessionStatusStyle {
+    val isRunning = status.equals("running", ignoreCase = true)
+    val label = status.ifBlank { "idle" }.replaceFirstChar { it.uppercaseChar() }
+    return if (isRunning) {
+        SessionStatusStyle(
+            label = label,
+            isRunning = true,
+            dotColor = colors.cyber,
+            textColor = colors.cyberText,
+        )
+    } else {
+        SessionStatusStyle(
+            label = label,
+            isRunning = false,
+            dotColor = colors.fgSubtle,
+            textColor = colors.fgMuted,
+        )
+    }
+}
+
+internal data class OrchestratorBadgeStyle(
+    val text: String,
+    val isLive: Boolean,
+    val containerColor: Color,
+    val borderColor: Color,
+    val contentColor: Color,
+)
+
+internal fun formatOrchestratorBadgeText(run: OrchestratorRunSummary): String {
+    val convPct = run.convergence?.let { " · ${it.scorePercent()}%" }.orEmpty()
+    val stateLabel = if (run.isLive) {
+        "LIVE W${run.wave}/${run.maxWaves}"
+    } else {
+        run.status.ifBlank { "completed" }.replaceFirstChar { it.uppercaseChar() }
+    }
+    return "Orchestrator · $stateLabel$convPct"
+}
+
+internal fun resolveOrchestratorBadgeStyle(
+    run: OrchestratorRunSummary,
+    colors: AncillaExtendedColors,
+): OrchestratorBadgeStyle {
+    val text = formatOrchestratorBadgeText(run)
+    val isFailed = run.status.equals("failed", ignoreCase = true) ||
+        run.status.equals("error", ignoreCase = true)
+    return when {
+        run.isLive -> OrchestratorBadgeStyle(
+            text = text,
+            isLive = true,
+            containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+            borderColor = colors.cyberLine,
+            contentColor = colors.cyberText,
+        )
+        isFailed -> OrchestratorBadgeStyle(
+            text = text,
+            isLive = false,
+            containerColor = colors.dangerSoft.compositeOver(colors.bgRaised),
+            borderColor = colors.danger.copy(alpha = 0.42f),
+            contentColor = colors.dangerText,
+        )
+        else -> OrchestratorBadgeStyle(
+            text = text,
+            isLive = false,
+            containerColor = colors.okSoft.compositeOver(colors.bgRaised),
+            borderColor = colors.ok.copy(alpha = 0.42f),
+            contentColor = colors.okText,
+        )
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -66,34 +167,38 @@ fun ThreadsScreen(
     onOpenRunMonitor: () -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
+    val colors = LocalAncillaColors.current
+    val reducedMotion = rememberAncillaReducedMotion()
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .ancillaCanvasGlow(isDark = colors.isDark, colors = colors)
             .padding(horizontal = 16.dp),
         contentPadding = PaddingValues(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "threads_header") {
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Column(modifier = Modifier.widthIn(min = 140.dp)) {
                     Text(
                         text = "Conversations",
                         style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
+                        color = colors.fg,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "${state.conversations.size} synced threads",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.fgMuted,
                     )
                 }
                 Button(
@@ -102,8 +207,8 @@ fun ThreadsScreen(
                         onNewConversation()
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        containerColor = colors.brand,
+                        contentColor = colors.brandFg,
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -116,8 +221,8 @@ fun ThreadsScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "New Thread",
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
@@ -125,11 +230,15 @@ fun ThreadsScreen(
 
         if (state.conversations.isEmpty()) {
             item(key = "threads_empty") {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .ancillaCardSurface(
+                            cornerRadius = AncillaRadii.runCard,
+                            containerColor = colors.bgRaised,
+                            borderColor = colors.border,
+                            colors = colors,
+                        ),
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
@@ -142,19 +251,19 @@ fun ThreadsScreen(
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.Chat,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
+                                tint = colors.brand,
                                 modifier = Modifier.size(20.dp),
                             )
                             Text(
                                 text = "No conversations yet",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = colors.fg,
                             )
                         }
                         Text(
                             text = "Start speaking on the Voice tab or tap New Thread—conversations stay in sync across mobile and desktop.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgMuted,
                         )
                     }
                 }
@@ -165,25 +274,18 @@ fun ThreadsScreen(
             val selected = conv.id == state.activeConversationId
             val displayTitle = AncillaFormatters.humanConversationTitle(conv.id, conv.title)
             val relativeTime = AncillaFormatters.formatRelativeTime(conv.updatedAt)
+            val cardContainer = if (selected) colors.brandSoft.compositeOver(colors.bgRaised) else colors.bgRaised
+            val cardBorder = if (selected) colors.brandLine else colors.border
 
-            Surface(
-                color = if (selected) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerLow
-                },
-                shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(
-                    width = if (selected) 1.5.dp else 1.dp,
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
+                    .ancillaCardSurface(
+                        cornerRadius = AncillaRadii.runCard,
+                        containerColor = cardContainer,
+                        borderColor = cardBorder,
+                        colors = colors,
+                    )
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                         onSelectConversation(conv.id)
@@ -208,19 +310,15 @@ fun ThreadsScreen(
                             if (selected) {
                                 Box(
                                     modifier = Modifier
-                                        .size(8.dp)
+                                        .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary),
+                                        .background(colors.brand),
                                 )
                             }
                             Text(
                                 text = displayTitle,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
+                                color = colors.fg,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -229,11 +327,7 @@ fun ThreadsScreen(
                             Text(
                                 text = relativeTime,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                color = colors.fgMuted,
                                 maxLines = 1,
                             )
                         }
@@ -246,20 +340,18 @@ fun ThreadsScreen(
                         ThreadPill(
                             text = if (conv.turns == 1) "1 turn" else "${conv.turns} turns",
                             containerColor = if (selected) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                colors.brandSoft.compositeOver(colors.bgRaised)
                             } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
+                                colors.bgSunken
                             },
-                            contentColor = if (selected) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            contentColor = if (selected) colors.brandText else colors.fgMuted,
+                            borderColor = if (selected) colors.brandLine else colors.border,
                         )
                         if (conv.museSession != null) {
                             Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = MaterialTheme.shapes.extraSmall,
+                                color = colors.cyberSoft.compositeOver(colors.bgRaised),
+                                shape = RoundedCornerShape(AncillaRadii.chip),
+                                border = BorderStroke(1.dp, colors.cyberLine),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
@@ -269,13 +361,15 @@ fun ThreadsScreen(
                                     Icon(
                                         imageVector = Icons.Default.Link,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        tint = colors.cyberText,
                                         modifier = Modifier.size(12.dp),
                                     )
                                     Text(
                                         text = "Linked to Desktop",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = colors.cyberText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -283,8 +377,9 @@ fun ThreadsScreen(
                         conv.project?.takeIf { it.isNotBlank() }?.let { proj ->
                             ThreadPill(
                                 text = proj,
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                containerColor = colors.ionSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.ionText,
+                                borderColor = colors.ionLine,
                             )
                         }
                     }
@@ -303,29 +398,33 @@ fun ThreadsScreen(
                 Icon(
                     imageVector = Icons.Default.Computer,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
+                    tint = colors.cyber,
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = "Desktop Sessions",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
+                    color = colors.fg,
                 )
             }
         }
 
         if (state.sessions.isEmpty()) {
             item(key = "sessions_empty") {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .ancillaCardSurface(
+                            cornerRadius = AncillaRadii.runCard,
+                            containerColor = colors.bgRaised,
+                            borderColor = colors.border,
+                            colors = colors,
+                        ),
                 ) {
                     Text(
                         text = "No desktop sessions synced yet. Active desktop workspace sessions appear here when connected.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.fgMuted,
                         modifier = Modifier.padding(14.dp),
                     )
                 }
@@ -334,33 +433,28 @@ fun ThreadsScreen(
 
         items(state.sessions, key = { "sess-${it.id}" }) { sess ->
             val selected = sess.id == state.selectedSessionId
-            val status = sess.resolvedStatus()
-            val isRunning = status.equals("running", ignoreCase = true)
-            val statusColor = if (isRunning) {
-                MaterialTheme.colorScheme.tertiary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            }
+            val statusStyle = resolveSessionStatusStyle(sess.resolvedStatus(), colors)
+            val linkedRun = state.orchestratorRuns.firstOrNull { it.sessionId == sess.id }
+            val isLiveOrchestrator = linkedRun?.isLive == true
+            val cardContainer = if (selected) colors.cyberSoft.compositeOver(colors.bgRaised) else colors.bgRaised
+            val cardBorder = if (selected) colors.cyberLine else colors.border
 
-            Surface(
-                color = if (selected) {
-                    MaterialTheme.colorScheme.secondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerLow
-                },
-                shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(
-                    width = if (selected) 1.5.dp else 1.dp,
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.secondary
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .animateContentSize(AncillaMotion.SpatialGentleSize)
+                    .ancillaOrbitBorder(
+                        active = isLiveOrchestrator,
+                        cornerRadius = AncillaRadii.runCard,
+                        durationMillis = AncillaMotion.DurOrbitOrchestratorMs,
+                        colors = colors,
+                    )
+                    .ancillaCardSurface(
+                        cornerRadius = AncillaRadii.runCard,
+                        containerColor = cardContainer,
+                        borderColor = if (isLiveOrchestrator) Color.Transparent else cardBorder,
+                        colors = colors,
+                    )
+                    .let { if (reducedMotion) it else it.animateContentSize(AncillaMotion.SpatialGentleSize) }
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                         onSelectSession(sess.id)
@@ -370,37 +464,46 @@ fun ThreadsScreen(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = sess.title.ifBlank { "Session ${sess.resolvedId().take(8)}" },
                             style = MaterialTheme.typography.titleSmall,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            maxLines = 1,
+                            color = colors.fg,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            modifier = Modifier
+                                .widthIn(min = 120.dp)
+                                .padding(end = 8.dp),
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(statusColor),
-                            )
+                            if (statusStyle.isRunning) {
+                                AncillaHaloMark(
+                                    size = 15.dp,
+                                    animated = true,
+                                    toneMode = AncillaOrbToneMode.CYBER,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(statusStyle.dotColor),
+                                )
+                            }
                             Text(
-                                text = status.replaceFirstChar { it.uppercaseChar() },
+                                text = statusStyle.label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = statusColor,
+                                color = statusStyle.textColor,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -412,65 +515,74 @@ fun ThreadsScreen(
                         Text(
                             text = sess.providerId ?: "default",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgMuted,
                         )
                         Text(
                             text = "·",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgSubtle,
                         )
                         Text(
                             text = "seq ${sess.lastSeq}",
                             style = AncillaTextStyles.numericMono,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.fgMuted,
                         )
                     }
 
-                    val linkedRun = state.orchestratorRuns.firstOrNull { it.sessionId == sess.id }
                     if (linkedRun != null) {
-                        val accent = if (linkedRun.isLive) AncillaPalette.BioEmerald else MaterialTheme.colorScheme.primary
-                        val convPct = linkedRun.convergence?.let { " · ${it.scorePercent()}%" }.orEmpty()
-                        Surface(
-                            color = accent.copy(alpha = 0.14f),
-                            shape = MaterialTheme.shapes.extraSmall,
-                            border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                        val badgeStyle = resolveOrchestratorBadgeStyle(linkedRun, colors)
+                        // >= 48dp clickable height floor around sleek visual badge
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .clip(MaterialTheme.shapes.extraSmall)
-                                .clickable {
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(AncillaRadii.chip))
+                                .semantics { contentDescription = badgeStyle.text }
+                                .clickable(role = Role.Button) {
                                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                                     onOpenRunMonitor()
                                 },
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Surface(
+                                color = badgeStyle.containerColor,
+                                shape = RoundedCornerShape(AncillaRadii.chip),
+                                border = BorderStroke(1.dp, badgeStyle.borderColor),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Hub,
-                                    contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = buildString {
-                                        append("Orchestrator · ")
-                                        append(if (linkedRun.isLive) "LIVE W${linkedRun.wave}/${linkedRun.maxWaves}" else linkedRun.status.replaceFirstChar { it.uppercaseChar() })
-                                        append(convPct)
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = accent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (badgeStyle.isLive) {
+                                        AncillaHaloMark(
+                                            size = 15.dp,
+                                            animated = true,
+                                            toneMode = AncillaOrbToneMode.CYBER,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Hub,
+                                            contentDescription = null,
+                                            tint = badgeStyle.contentColor,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = badgeStyle.text,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = badgeStyle.contentColor,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
 
                     AnimatedVisibility(
                         visible = selected && state.selectedSessionEvents.isNotEmpty(),
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically(),
+                        enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
+                        exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
                     ) {
                         Column(
                             modifier = Modifier
@@ -478,11 +590,11 @@ fun ThreadsScreen(
                                 .padding(top = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            HorizontalDivider(color = colors.border)
                             Text(
                                 text = "Recent Activity",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = colors.brandText,
                                 modifier = Modifier.padding(top = 4.dp),
                             )
                             for (ev in state.selectedSessionEvents.takeLast(6)) {
@@ -493,12 +605,12 @@ fun ThreadsScreen(
                                     Text(
                                         text = "#${ev.seq}",
                                         style = AncillaTextStyles.numericMono,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = colors.fgSubtle,
                                     )
                                     Text(
                                         text = ev.method,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = colors.fg,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -515,12 +627,14 @@ fun ThreadsScreen(
 @Composable
 private fun ThreadPill(
     text: String,
-    containerColor: androidx.compose.ui.graphics.Color,
-    contentColor: androidx.compose.ui.graphics.Color,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color? = null,
 ) {
     Surface(
         color = containerColor,
-        shape = MaterialTheme.shapes.extraSmall,
+        shape = RoundedCornerShape(AncillaRadii.chip),
+        border = borderColor?.let { BorderStroke(1.dp, it) },
     ) {
         Text(
             text = text,
@@ -528,15 +642,22 @@ private fun ThreadPill(
             color = contentColor,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
         )
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 780)
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
 @Composable
 private fun ThreadsScreenPopulatedPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         ThreadsScreen(
             state = PreviewFixtures.threadsPopulatedState,
             onSelectConversation = {},
@@ -546,12 +667,57 @@ private fun ThreadsScreenPopulatedPreview() {
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF04060A, widthDp = 360, heightDp = 780)
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFFF8FBFA,
+    uiMode = Configuration.UI_MODE_NIGHT_NO,
+    widthDp = 360,
+    heightDp = 780,
+)
+@Composable
+private fun ThreadsScreenPopulatedLightPreview() {
+    AncillaTheme(darkTheme = false) {
+        ThreadsScreen(
+            state = PreviewFixtures.threadsPopulatedState,
+            onSelectConversation = {},
+            onNewConversation = {},
+            onSelectSession = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
 @Composable
 private fun ThreadsScreenEmptyPreview() {
-    AncillaTheme {
+    AncillaTheme(darkTheme = true) {
         ThreadsScreen(
             state = PreviewFixtures.pairedVoiceEmptyState,
+            onSelectConversation = {},
+            onNewConversation = {},
+            onSelectSession = {},
+        )
+    }
+}
+
+@Preview(
+    showBackground = true,
+    backgroundColor = 0xFF040908,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    widthDp = 360,
+    heightDp = 780,
+)
+@PreviewFontScale
+@Composable
+private fun ThreadsScreenFontScalePreview() {
+    AncillaTheme(darkTheme = true) {
+        ThreadsScreen(
+            state = PreviewFixtures.threadsPopulatedState,
             onSelectConversation = {},
             onNewConversation = {},
             onSelectSession = {},
