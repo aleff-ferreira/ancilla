@@ -289,7 +289,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.48.5";
+export const ANCILLA_VERSION = "0.49.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.49.0
+
+### New
+
+- **Collective-intelligence Blackboard pooling, coherence checks & intra-wave DAG orchestration (`packages/daemon/src/orchestrator/engine.ts`, `parse.ts`, `prompts.ts`, `profile.ts`, `calibration.ts`, `mixedBenchmark.ts`, `types.ts`).** Added lossless Blackboard claim and evidence pooling (`ClaimPoolSummary`, `AtomicClaim`, `UnsharedEvidenceItem`, `FaultLineRecord`), anti-fragmentation `synthesisCoherence` validation (`SynthesisCoherenceReport`), correlation-discounted calibration with selective verification triggers, regime-aware execution (`direct-single` / `coordinated-team`) under bounded three-axis budget ledgers, intra-wave DAG dispatch dependencies (`dependsOnDispatchIndices`), and mixed-backend benchmark scoring.
+- **Multi-host GPU placement, bounded fleet polling & external endpoint isolation (`packages/server/src/orchestrator/placement.ts`, `runner.ts`, `catalog.ts`, `mixedBenchmark.ts`, `packages/server/src/companion/fleetPoller.ts`, `fleet.ts`, `mesh.ts`, `packages/server/src/runtime/manager.ts`).** Added `BoundedFleetPoller` and `ServerPlacementCoordinator` for thermal- and VRAM-aware GPU placement with co-host packing, transient `409`/`503` recovery, local runtime hardening, and isolated `external:<accountId>` slot-only placement (`tracksGpuTelemetry = false`) so unmanaged external API endpoints never block on local host `nvidia-smi` VRAM or thermal limits.
+- **UI collective-intelligence telemetry & placement visibility (`packages/ui/src/components/orchestrator/OrchestratorRunRow.tsx`, `OrchestratorStudioModal.tsx`, `packages/ui/src/model/orchestrator.ts`, `types.ts`).** Added `ArtifactInspector`, dispatch placement pills (`formatDispatchPlacementLabel`), claim-pool summaries (`summarizeClaimPool`), synthesis coherence readouts, hardware fleet badges (`formatHardwareFleetBadges`), and co-host pack visibility.
+- **Modular E2E & held-out causal-emergence evaluation suites (`scripts/e2e-orchestrator/`, `scripts/heldout-eval/`, `scripts/orchestrator-baseline-trace.mjs`, `scripts/orchestrator-mixed-eval.mjs`, `scripts/orchestrator-placement-eval.mjs`, `docs/`).** Added a multi-tier E2E orchestrator evaluation matrix, a 15-task held-out causal-emergence and fault-injection evaluation suite, baseline/mixed/placement evaluation scripts, and architecture review and evaluation reports.
+
+### Fixed
+
+- **External-endpoint VRAM stall & runtime resilience (`packages/server/src/orchestrator/placement.ts`, `packages/server/src/server.ts`, `packages/server/src/voice/brain.ts`).** Prevented unmanaged external local-locality API accounts from stalling behind local GPU free-VRAM thresholds or sharing the local host circuit breaker while preserving strict GPU VRAM and thermal enforcement for managed local and mesh hosts.
+
 ## 0.48.5
 
 ### Fixed

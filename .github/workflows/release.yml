@@ -35,10 +35,10 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.48.5**
-    - **Full Selected-Agent Parity in Desktop Run Monitor & Prior-Wave Tracking:** Surfaced the complete configured Lead + `1–8` Specialist ensemble roster and canonical armed/active/standby participation readout inside **Run Monitor** (`CrewPanel` + `KpiStrip`) in exact blueprint order, and added an explicit earlier-wave participants strip in `OrchestratorLiveFlow` when `>3` waves scroll earlier specialists off the canvas.
-    - **Zero Stale-Blueprint Leakage & Empty-Wave Resilience:** Eliminated stale topology names, summaries, and compiled briefings in `OrchestratorBar` and `OrchestratorStudioModal` while edits compile or fail, unstuck auto-mode executors transitioning from General/Home (and cold deep-links) into Project workspaces, and prevented empty-dispatch planning/synthesis waves from dropping armed agents or severing Wave-to-Synthesis conduits.
-    - **Truthful Android Companion Convergence & Specialist Chip States:** Fixed empty-dispatch wave handling on Android Run Monitor, prevented failed or undispatched standby agents from firing synthesis convergence pulses, and added live participation status badges (`armed`, `firing`, `queued`, `done`, `failed`, `standby`) to every specialist chip.
+    **New in 0.49.0**
+    - **Collective-Intelligence Blackboard & Intra-Wave DAG Orchestration:** Added lossless `ClaimPoolSummary` claim and evidence pooling, `synthesisCoherence` anti-fragmentation checks, correlation-discounted calibration, bounded budget ledgers, and intra-wave `dependsOnDispatchIndices` dispatch dependencies across `@ancilla/daemon`.
+    - **Thermal/VRAM-Aware Multi-Host Placement & External Endpoint Isolation:** Added `BoundedFleetPoller` and `ServerPlacementCoordinator` for GPU co-host packing, transient `409`/`503` recovery, and isolated `external:<accountId>` slot-only placement so external API endpoints never block on local GPU VRAM or thermal limits.
+    - **Orchestrator Telemetry UI & Held-Out Evaluation Suites:** Added `ArtifactInspector`, claim-pool and coherence readouts, dispatch placement pills, hardware fleet badges, and the modular E2E (`scripts/e2e-orchestrator/`) and 15-task held-out emergence (`scripts/heldout-eval/`) evaluation suites.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

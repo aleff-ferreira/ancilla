@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.48.5:** Completes cross-panel Orchestrator consistency by surfacing the full blueprint-ordered `1–8` specialist roster and armed/active/standby status inside Desktop Run Monitor (`CrewPanel` + `KpiStrip`), eliminating stale topology/briefing leakage and General→Project auto-mode stickiness in `OrchestratorBar` and `OrchestratorStudioModal`, preserving armed agents and conduits across empty-dispatch waves and `>3`-wave runs, and making Android Companion convergence pulses and specialist chip states 100% truthful. [Release notes](docs/CHANGELOG.md#0485).
+> **New in 0.49.0:** Adds collective-intelligence Blackboard claim pooling (`ClaimPoolSummary`), anti-fragmentation synthesis coherence checks, intra-wave DAG dispatch dependencies (`dependsOnDispatchIndices`), thermal- and VRAM-aware multi-host GPU placement (`ServerPlacementCoordinator` + `BoundedFleetPoller`) with isolated slot-only external API scheduling, expanded Orchestrator `ArtifactInspector` and fleet telemetry badges, and modular E2E and held-out causal-emergence evaluation suites. [Release notes](docs/CHANGELOG.md#0490).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is
