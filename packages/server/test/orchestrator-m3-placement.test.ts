@@ -1023,8 +1023,12 @@ process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => proce
       }
       assert.equal(run1View["status"], "completed");
       assert.ok(calderonRequests.length >= 1, "Calderon must serve failed-over dispatch");
+      const localHost = (hw["hosts"] as Array<Record<string, unknown>>).find((h) => h["locality"] === "local");
+      const expectedLocalHostId = String(localHost?.["hostId"] ?? "");
+      assert.ok(expectedLocalHostId.length > 0, `Expected local hostId in hardware hosts, got ${JSON.stringify(hw["hosts"])}`);
+      assert.notEqual(expectedLocalHostId, "r15a22e08", "Local hostId must be distinct from peer hostId");
       const d1 = ((run1View["waves"] as Array<{ dispatches: Array<Record<string, unknown>> }>)[0]!.dispatches)[0]!;
-      assert.ok(String(d1["hostId"]).includes("calderon"), `Expected local calderon hostId, got ${String(d1["hostId"])}`);
+      assert.equal(String(d1["hostId"]), expectedLocalHostId, `Expected local hostId ${expectedLocalHostId}, got ${String(d1["hostId"])}`);
       assert.ok(Array.isArray(d1["gpuIds"]));
       assert.equal(typeof d1["placementReason"], "string");
       assert.equal(typeof d1["decisionOverheadMs"], "number");
