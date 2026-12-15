@@ -1693,6 +1693,7 @@ export type OrchestratorLocality = "local" | "cloud" | "tailnet";
 
 export interface OrchestratorAgentProfileView {
   family: string;
+  modelLineage?: string;
   tier: "frontier" | "balanced" | "fast" | "specialist" | "visual";
   domains: string[];
   contextWindowTokens: number | null;
@@ -1709,6 +1710,7 @@ export interface OrchestratorAgentProfileView {
   residentGpus: number[];
   isLocalWeight: boolean;
   isMoe: boolean;
+  parallelSlots?: number | null;
   strengths: string[];
   constraints: string[];
   optimalPromptingStyle: string;
@@ -1734,15 +1736,40 @@ export interface OrchestratorCatalogEntry {
   profile: OrchestratorAgentProfileView;
 }
 
+export interface OrchestratorHardwareGpu {
+  index: number;
+  name: string;
+  memoryUsedMiB: number;
+  memoryTotalMiB: number;
+  utilizationPct?: number;
+  temperatureC?: number;
+  powerDrawW?: number;
+}
+
+export interface OrchestratorHardwareHost {
+  hostId: string;
+  hostname: string;
+  accountId?: string | null;
+  locality: OrchestratorLocality;
+  gpuCount: number;
+  totalGpuVramMiB: number;
+  gpus: OrchestratorHardwareGpu[];
+  sampledAt?: number;
+  telemetryAgeMs?: number;
+  circuitState?: "closed" | "open" | "half-open";
+  circuitOpen?: boolean;
+  online?: boolean;
+  rttMs?: number;
+  models?: string[];
+}
+
 export interface OrchestratorHardwareInfo {
   gpuCount: number;
   totalGpuVramMiB: number;
-  gpus: Array<{
-    index: number;
-    name: string;
-    memoryUsedMiB: number;
-    memoryTotalMiB: number;
-  }>;
+  gpus: OrchestratorHardwareGpu[];
+  hosts?: OrchestratorHardwareHost[];
+  sampledAt?: number;
+  telemetryAgeMs?: number;
 }
 
 export interface OrchestratorAgentSelection {
@@ -1833,6 +1860,13 @@ export interface OrchestratorSynergyView {
   directive: string;
 }
 
+export interface OrchestratorGpuCohostPackView {
+  packId: string;
+  groupIds: string[];
+  groupKeys: string[];
+  estimatedVramMiB: number;
+}
+
 export interface OrchestratorTeamBlueprint {
   version: 1;
   topologyId: string;
@@ -1855,7 +1889,9 @@ export interface OrchestratorTeamBlueprint {
       canCohostWithAll: boolean;
       maxGroupParallel?: number;
       serializationReason?: string | null;
+      cohostGroupId?: string | null;
     }>;
+    cohostPacks?: OrchestratorGpuCohostPackView[];
     localBatchingActive: boolean;
     estimatedPeakLocalVramMiB: number;
   };
@@ -2049,6 +2085,76 @@ export interface OrchestratorBudgetLedgerView {
   exceededReason: string | null;
 }
 
+export interface EvidenceSourceRef {
+  sourceId: string;
+  kind: "file" | "tool" | "harbor" | "citation" | "data-token" | "reasoning";
+  locator: string;
+  snippet: string;
+  verifiedByTool: boolean;
+}
+
+export interface AtomicClaim {
+  claimId: string;
+  artifactId: string;
+  agentKey: string;
+  canonicalModelId?: string | null;
+  correlationGroup: string;
+  statement: string;
+  polarity: "assert" | "caveat" | "refute";
+  confidence: "high" | "medium" | "low" | null;
+  evidenceSourceIds: string[];
+  isUnshared: boolean;
+  weight?: number;
+}
+
+export interface UnsharedEvidenceItem {
+  evidenceId: string;
+  artifactId: string;
+  agentKey: string;
+  callsign: string;
+  summary: string;
+  sourceLocators: string[];
+  corroborationStatus: "unverified" | "verified" | "contested" | "falsified";
+}
+
+export interface FaultLineRecord {
+  faultLineId: string;
+  topic: string;
+  claimIds: string[];
+  opposingArtifactIds: string[];
+  opposingFamilies: string[];
+  severity: "high" | "medium" | "low";
+  status: "open" | "arbitrating" | "resolved";
+  resolutionSummary?: string | null;
+}
+
+export interface ClaimClusterSummary {
+  clusterId: string;
+  canonicalStatement: string;
+  supportingArtifactIds: string[];
+  challengingArtifactIds: string[];
+  supportingFamilies: string[];
+  effectiveSupport: number;
+  pooledConfidence: number;
+  status: "corroborated" | "unshared-grounded" | "contested" | "falsified";
+}
+
+export interface ClaimPoolSummary {
+  clusters: ClaimClusterSummary[];
+  unsharedEvidence: UnsharedEvidenceItem[];
+  faultLines: FaultLineRecord[];
+  effectiveIndependentFamilies: number;
+}
+
+export interface SynthesisCoherenceReport {
+  passed: boolean;
+  fragmentationRiskScore: number;
+  unsharedEvidenceRecall: number;
+  unresolvedFaultLinesCount: number;
+  detectedIssues: string[];
+  repaired: boolean;
+}
+
 export interface OrchestratorArtifactView {
   artifactId: string;
   wave: number;
@@ -2065,7 +2171,12 @@ export interface OrchestratorArtifactView {
   content: string;
   keyFindings: string[];
   claims?: string[];
+  atomicClaims?: AtomicClaim[];
+  unsharedEvidence?: string[];
+  evidenceSources?: EvidenceSourceRef[];
+  extractionMethod?: "json-block" | "headings" | "prose-fallback";
   filesModified: string[];
+  filesRead?: string[];
   mediaMarkdown: string[];
   uncertainties: string[];
   confidence: "high" | "medium" | "low" | null;
@@ -2081,6 +2192,7 @@ export interface OrchestratorArtifactView {
   isolationTier?: OrchestratorIsolationTier;
   hostEscapeDetected?: boolean;
   verdictParseFallback?: boolean;
+  verdictParseAmbiguous?: boolean;
   createdAt: string;
 }
 
@@ -2109,6 +2221,11 @@ export interface OrchestratorDispatchView {
   worktreeSlot?: string | null;
   warmTurnIndex?: number;
   isolationTier?: OrchestratorIsolationTier;
+  requiresVisionInputs?: boolean;
+  hostId?: string;
+  gpuIds?: number[];
+  placementReason?: string;
+  decisionOverheadMs?: number;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -2151,6 +2268,8 @@ export interface OrchestratorRunView {
   budgetLedger?: OrchestratorBudgetLedgerView | null;
   missionChecklist?: OrchestratorMissionItemView[];
   hypotheses?: OrchestratorHypothesisView[];
+  claimPool?: ClaimPoolSummary | null;
+  synthesisCoherence?: SynthesisCoherenceReport | null;
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;

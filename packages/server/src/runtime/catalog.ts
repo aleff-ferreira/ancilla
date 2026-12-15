@@ -283,7 +283,7 @@ interface ProfileInference {
   modelFamily?: string;
 }
 
-function inferCapabilitiesForModel(repoId: string, meta: GgufMetadata | null, isSafetensors: boolean): ProfileInference {
+export function inferCapabilitiesForModel(repoId: string, meta: GgufMetadata | null, isSafetensors: boolean): ProfileInference {
   const lower = repoId.toLowerCase();
   if (lower.includes("cellgemma")) {
     return {
@@ -310,7 +310,7 @@ function inferCapabilitiesForModel(repoId: string, meta: GgufMetadata | null, is
       contextLength: 65536,
       supportsTools: true,
       isConversational: true,
-      supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+      supportedReasoningEfforts: ["none", "low", "high", "xhigh"],
       defaultReasoningEffort: null,
       modelFamily: "qwen",
     };
@@ -812,6 +812,7 @@ export function discoveredModelToFleetDetails(m: DiscoveredLocalModel): FleetMod
     supportedReasoningEfforts: [...m.supportedReasoningEfforts],
     defaultReasoningEffort: m.defaultReasoningEffort,
     hasVision: m.hasVision,
+    isMoe: m.isMoe,
     ...(m.loadSettings.parallelSlots !== undefined ? { parallelSlots: m.loadSettings.parallelSlots } : {}),
     ...(m.modelFamily ? { modelFamily: m.modelFamily } : {}),
   };

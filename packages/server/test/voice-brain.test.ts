@@ -9,7 +9,7 @@ import { runBrainReadStep } from "../src/assistant/brain-step.js";
 import { Executive, type ExecutiveHost } from "../src/assistant/executive.js";
 import { MemoryStore } from "../src/assistant/store.js";
 import { TaskStore } from "../src/assistant/tasks.js";
-import { AnthropicProvider, extractInlineToolCalls, forgetToolModes, GoogleGenAiProvider, InlineToolCallFilter, OpenAiCompatibleProvider, probeToolMode, repairToolCallArguments, ThinkTagFilter, withTextTools, withToolFallback, type BrainEvent, type BrainProvider, type BrainRequest } from "../src/voice/brain.js";
+import { AnthropicProvider, CONTEXT_OVERFLOW_RE, extractInlineToolCalls, forgetToolModes, GoogleGenAiProvider, InlineToolCallFilter, OpenAiCompatibleProvider, parseContextLimitFromError, probeToolMode, repairToolCallArguments, ThinkTagFilter, withTextTools, withToolFallback, type BrainEvent, type BrainProvider, type BrainRequest } from "../src/voice/brain.js";
 import { makeBrain, makeBrowseBrain, NO_BRAIN_CONTEXT } from "../src/voice/brains.js";
 import { applySettingsPatch, DEFAULT_VOICE_SETTINGS, VoiceSettingsStore } from "../src/voice/settings.js";
 import { prefixStableTalkerTools, TALKER_TOOL_NAMES } from "../src/voice/tool-router.js";
@@ -2410,5 +2410,171 @@ describe("M1 inference transport hardening: capability isolation, thinking/decod
     assert.equal(streamTail.calls.length, 1);
     assert.equal(batchOut.calls[0]?.name, streamTail.calls[0]?.name);
     assert.equal(batchOut.calls[0]?.arguments, streamTail.calls[0]?.arguments);
+  });
+
+  it("Tier 5 G3: OpenAiCompatibleProvider and AnthropicProvider (local: true) retry non-overflow 409 contention and fail fast on 409/503 overflow", async () => {
+    // 1. OpenAiCompatibleProvider (local: true) retries 409 "transient thermal contention" and empty 409
+    for (const bodyText of [
+      JSON.stringify({ error: { message: "transient thermal contention" } }),
+      "",
+    ]) {
+      let attempts = 0;
+      const p = new OpenAiCompatibleProvider({
+        baseUrl: "http://local-409.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            return new Response(bodyText, { status: 409, headers: { "content-type": "application/json" } });
+          }
+          return says("ok-after-409");
+        }) as unknown as typeof fetch,
+      });
+      const ev = await collect(p, request(false));
+      assert.equal(attempts, 2);
+      assert.equal(ev.filter((e) => e.type === "text").map((e) => e.delta).join(""), "ok-after-409");
+    }
+
+    // 2. OpenAiCompatibleProvider fails fast in 1 attempt on 409/503 context overflow
+    for (const status of [409, 503] as const) {
+      let attempts = 0;
+      const p = new OpenAiCompatibleProvider({
+        baseUrl: "http://local-overflow.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          attempts += 1;
+          return refuses(status, "This request exceeds the available context size of 16384 tokens");
+        }) as unknown as typeof fetch,
+      });
+      const ev = await collect(p, request(false));
+      assert.equal(attempts, 1, `status ${status} overflow must fail fast without retrying`);
+      assert.equal(ev[0]?.type, "error");
+      if (ev[0]?.type === "error") {
+        assert.equal(ev[0].code, "context-overflow");
+        assert.equal(ev[0].retryable, false);
+      }
+    }
+
+    // 3. Non-local OpenAiCompatibleProvider does NOT retry arbitrary non-matching 409
+    {
+      let attempts = 0;
+      const p = new OpenAiCompatibleProvider({
+        baseUrl: "http://remote-409.test/v1",
+        model: "gpt-5",
+        local: false,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          attempts += 1;
+          return refuses(409, "conflict with existing resource");
+        }) as unknown as typeof fetch,
+      });
+      const ev = await collect(p, request(false));
+      assert.equal(attempts, 1);
+      assert.equal(ev[0]?.type, "error");
+      if (ev[0]?.type === "error") {
+        assert.equal(ev[0].retryable, false);
+      }
+    }
+
+    // 4. AnthropicProvider (local: true via fetchSseWithTransientRetry) retries 409 "slot contention burst" and fails fast on 409/503 overflow
+    {
+      let attempts = 0;
+      const ant = new AnthropicProvider({
+        baseUrl: "http://local-ant-409.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            return refuses(409, "slot contention burst");
+          }
+          return new Response(
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ant-recovered"}}\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      const ev = await collect(ant, request(false));
+      assert.equal(attempts, 2);
+      assert.equal(ev.filter((e) => e.type === "text").map((e) => e.delta).join(""), "ant-recovered");
+    }
+
+    for (const status of [409, 503] as const) {
+      let attempts = 0;
+      const ant = new AnthropicProvider({
+        baseUrl: "http://local-ant-ovf.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          attempts += 1;
+          return refuses(status, "context_length_exceeded: maximum context length exceeded");
+        }) as unknown as typeof fetch,
+      });
+      const ev = await collect(ant, request(false));
+      assert.equal(attempts, 1, `Anthropic local ${status} overflow must fail fast`);
+      assert.equal(ev[0]?.type, "error");
+      if (ev[0]?.type === "error") {
+        assert.equal(ev[0].code, "context-overflow");
+        assert.equal(ev[0].retryable, false);
+      }
+    }
+  });
+
+  it("Tier 5 G11: >450-char padded 409/503 context-overflow responses preserve overflow phrase and context limit in errorEvent.message", async () => {
+    const paddedBody = JSON.stringify({
+      error: {
+        detail: "z".repeat(450),
+        message: "Prompt exceeds the available context size of 16384 tokens.",
+      },
+    });
+    for (const status of [409, 503] as const) {
+      let chatAttempts = 0;
+      const oai = new OpenAiCompatibleProvider({
+        baseUrl: "http://local-g11-oai.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          chatAttempts += 1;
+          return new Response(paddedBody, { status, headers: { "content-type": "application/json" } });
+        }) as unknown as typeof fetch,
+      });
+      const oaiEv = await collect(oai, request(false));
+      assert.equal(chatAttempts, 1, `OpenAiCompatibleProvider padded ${status} overflow must fail fast in 1 attempt`);
+      assert.equal(oaiEv[0]?.type, "error");
+      if (oaiEv[0]?.type === "error") {
+        assert.equal(oaiEv[0].code, "context-overflow");
+        assert.equal(oaiEv[0].retryable, false);
+        assert.equal(CONTEXT_OVERFLOW_RE.test(oaiEv[0].message), true, "errorEvent.message must preserve CONTEXT_OVERFLOW_RE phrase");
+        assert.equal(parseContextLimitFromError(oaiEv[0].message), 16384, "errorEvent.message must preserve numeric context limit");
+      }
+
+      let antAttempts = 0;
+      const ant = new AnthropicProvider({
+        baseUrl: "http://local-g11-ant.test/v1",
+        model: "qwen4",
+        local: true,
+        retryDelaysMs: [5, 5],
+        fetchImpl: (async () => {
+          antAttempts += 1;
+          return new Response(paddedBody, { status, headers: { "content-type": "application/json" } });
+        }) as unknown as typeof fetch,
+      });
+      const antEv = await collect(ant, request(false));
+      assert.equal(antAttempts, 1, `AnthropicProvider padded ${status} overflow must fail fast in 1 attempt`);
+      assert.equal(antEv[0]?.type, "error");
+      if (antEv[0]?.type === "error") {
+        assert.equal(antEv[0].code, "context-overflow");
+        assert.equal(antEv[0].retryable, false);
+        assert.equal(CONTEXT_OVERFLOW_RE.test(antEv[0].message), true, "fetchSseWithTransientRetry errorEvent.message must preserve CONTEXT_OVERFLOW_RE phrase");
+        assert.equal(parseContextLimitFromError(antEv[0].message), 16384, "fetchSseWithTransientRetry errorEvent.message must preserve numeric context limit");
+      }
+    }
   });
 });

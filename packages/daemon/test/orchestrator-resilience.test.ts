@@ -2269,4 +2269,869 @@ describe("Orchestrator truth-maintenance, fencing, and adaptive hedging", () => 
       "Wave 2 must produce an active primary artifact under the latest epoch",
     );
   });
+
+  it("recovers deterministically when all Wave 1 dispatches abort mid-flight leaving an empty Blackboard and Wave 2 Lead returns synthesize", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "repair-aware",
+        executionRegime: "coordinated-team",
+        recoveryPolicy: "adaptive",
+        hedgePolicy: "adaptive-voi",
+        verificationPolicy: "off",
+        maxWaves: 3,
+        maxParallel: 4,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    const channel = new OrchestratorChangeChannel();
+    let planCount = 0;
+    let pushedEvents = false;
+    let wave1Running = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-empty-bb-epoch-recovery",
+        sessionId: "sess-empty-bb-epoch-recovery",
+        prompt: "Audit volatile spec and produce recommendations.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+        initialPremises: [
+          makePremise("ev:spec", "domain:a", {
+            volatile: true,
+            failurePrior: 0.85,
+            substitutablePremiseId: "ev:alt",
+            estimatedBlastCostTokens: 3200,
+          }),
+          makePremise("ev:alt", "domain:b"),
+        ],
+      },
+      {
+        changeSource: channel,
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "Valid synthesis under latest epoch.", usage: null };
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Start primary",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary spec check",
+                    instructions: "Check spec",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                    premiseIds: ["ev:spec", "req:mission"],
+                    correlationGroup: "domain:a",
+                    supersedesArtifactId: null,
+                    hedgeForArtifactId: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: null,
+            };
+          }
+          // Wave 2 Lead mistakenly tries to synthesize while Blackboard is completely empty!
+          return {
+            text: JSON.stringify({
+              action: "synthesize",
+              waveGoal: "Premature synth on empty Blackboard",
+              thought: "Try synthesizing early",
+              dispatches: [],
+              synthesisGuidance: "Summarize",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+            usage: null,
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            wave1Running += 1;
+            if (!pushedEvents && wave1Running >= 2) {
+              pushedEvents = true;
+              setTimeout(() => {
+                channel.push({
+                  eventId: "ev-spec-v2",
+                  kind: "evidence",
+                  premiseId: "ev:spec",
+                  action: "update",
+                  summary: "Spec updated v1->v2",
+                  newDigest: "ev:spec@v2",
+                  timestamp: "2026-12-11T00:00:01.000Z",
+                });
+                channel.push({
+                  eventId: "ev-alt-v2",
+                  kind: "evidence",
+                  premiseId: "ev:alt",
+                  action: "update",
+                  summary: "Alt updated v1->v2",
+                  newDigest: "ev:alt@v2",
+                  timestamp: "2026-12-11T00:00:01.000Z",
+                });
+              }, 10);
+            }
+            await new Promise<void>((resolve) => {
+              if (req.signal.aborted) {
+                resolve();
+                return;
+              }
+              req.signal.addEventListener("abort", () => resolve(), { once: true });
+              setTimeout(resolve, 400);
+            });
+            return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "aborted" };
+          }
+          return { status: "completed", text: "Fresh latest-epoch primary deliverable.", usage: null, toolCalls: 0, error: null };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.view.resilience?.validUnderLatestState, true);
+    assert.deepEqual(outcome.view.resilience?.staleIssues, []);
+    assert.ok((outcome.view.resilience?.stateEpoch ?? 1) > 1, "State epoch must advance past 1");
+    assert.ok((outcome.view.waves[0]?.dispatches.length ?? 0) >= 2, "Wave 1 must include primary and hedge dispatches");
+    assert.ok(
+      outcome.view.waves[0]!.dispatches.every((d) => d.abortedStale === true),
+      "All Wave 1 dispatches must abort mid-flight before committing",
+    );
+    assert.equal(
+      outcome.view.blackboard.some((a) => a.wave === 1),
+      false,
+      "Wave 1 must leave an empty Blackboard after all dispatches abort mid-flight",
+    );
+    assert.ok(
+      outcome.view.blackboard.some((a) => a.wave === 2 && a.costCategory !== "preparation"),
+      "Wave 2 must produce an active primary artifact under the latest epoch",
+    );
+  });
+
+  it("does not override Lead synthesize with epoch primary recovery once budgetLedger.exceeded becomes true", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "repair-aware",
+        executionRegime: "coordinated-team",
+        recoveryPolicy: "adaptive",
+        hedgePolicy: "adaptive-voi",
+        verificationPolicy: "off",
+        maxWaves: 3,
+        maxParallel: 4,
+        maxTotalTokens: 150,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    const channel = new OrchestratorChangeChannel();
+    let planCount = 0;
+    let wave2ExecCalls = 0;
+    let resolvePrimaryAborted!: () => void;
+    const primaryAborted = new Promise<void>((resolve) => {
+      resolvePrimaryAborted = resolve;
+    });
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-budget-exceeded-no-epoch-recovery",
+        sessionId: "sess-budget-exceeded-no-epoch-recovery",
+        prompt: "Audit volatile spec within strict token budget.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+        initialPremises: [
+          makePremise("ev:spec", "domain:a", {
+            volatile: true,
+            failurePrior: 0.85,
+            substitutablePremiseId: "ev:alt",
+            estimatedBlastCostTokens: 3200,
+          }),
+          makePremise("ev:alt", "domain:b"),
+        ],
+      },
+      {
+        changeSource: channel,
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "Budget-bounded synthesis.", usage: null };
+          }
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Start primary",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary spec check",
+                    instructions: "Check spec",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                    premiseIds: ["ev:spec", "req:mission"],
+                    correlationGroup: "domain:a",
+                    supersedesArtifactId: null,
+                    hedgeForArtifactId: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+            };
+          }
+          // Wave 2 Lead crosses maxTotalTokens (110 + 60 = 170 > 150) while returning synthesize.
+          return {
+            text: JSON.stringify({
+              action: "synthesize",
+              waveGoal: "Stop and synthesize at budget",
+              thought: "Budget reached; synthesize available findings",
+              dispatches: [],
+              synthesisGuidance: "Summarize backup findings",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+            usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1 && req.costCategory === "preparation") {
+            await primaryAborted;
+            return {
+              status: "completed",
+              text: "Backup hedge completed within budget",
+              usage: { inputTokens: 40, outputTokens: 10, cachedInputTokens: 0, totalTokens: 50 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          if (req.wave === 1) {
+            setTimeout(() => {
+              channel.push({
+                eventId: "ev-spec-v2-budget",
+                kind: "evidence",
+                premiseId: "ev:spec",
+                action: "update",
+                summary: "Spec updated v1->v2",
+                newDigest: "ev:spec@v2",
+                timestamp: "2026-12-11T00:00:01.000Z",
+              });
+            }, 10);
+            await new Promise<void>((resolve) => {
+              if (req.signal.aborted) {
+                resolve();
+                return;
+              }
+              req.signal.addEventListener("abort", () => resolve(), { once: true });
+              setTimeout(resolve, 400);
+            });
+            resolvePrimaryAborted();
+            return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "aborted" };
+          }
+          wave2ExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Unexpected Wave 2 dispatch after budget exceeded.",
+            usage: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, totalTokens: 150 },
+            toolCalls: 0,
+            error: null,
+          };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(wave2ExecCalls, 0, "Engine must not launch unbudgeted Wave 2 dispatches once budgetLedger.exceeded is true");
+    assert.equal(outcome.view.waves.length, 1, "Wave 2 recovery wave must not be created when budget is exceeded");
+    assert.equal(outcome.view.budgetLedger?.exceeded, true);
+    assert.equal(outcome.view.budgetLedger?.totalTokens, 170);
+    assert.equal(outcome.view.resilience?.stateEpoch, 2);
+    assert.equal(
+      outcome.view.blackboard.filter((a) => a.verifiedArtifactId === null && a.costCategory !== "preparation").length,
+      0,
+      "Only the Wave 1 anticipatory preparation hedge should exist on the Blackboard",
+    );
+    assert.equal(
+      (outcome.view.resilience?.recoveryDecisions ?? []).some((d) => d.action === "local-repair"),
+      false,
+      "buildEpochPrimaryRecoveryDecision must not run when budgetLedger.exceeded is true",
+    );
+  });
+
+  it("Tier 5 G2a: plan-fail autoVerify/autoRefine fallback does not dispatch once budgetLedger.exceeded becomes true", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        executionRegime: "coordinated-team",
+        verificationPolicy: "strict",
+        maxWaves: 3,
+        maxParallel: 4,
+        maxTotalTokens: 100,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    let planCount = 0;
+    let wave2ExecCalls = 0;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-g2a-plan-fail-budget",
+        sessionId: "sess-g2a",
+        prompt: "Audit within strict token cap.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "Budget-bounded synthesis.", usage: null };
+          }
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Start primary",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary check",
+                    instructions: "Inspect",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: { inputTokens: 30, outputTokens: 20, cachedInputTokens: 0, totalTokens: 50 },
+            };
+          }
+          // Wave 2 Lead returns invalid JSON while crossing maxTotalTokens (90 + 60 = 150 > 100)
+          return {
+            text: "NOT_VALID_JSON",
+            usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Primary completed.\nConfidence: high",
+              usage: { inputTokens: 25, outputTokens: 15, cachedInputTokens: 0, totalTokens: 40 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          wave2ExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Unexpected Wave 2 verify dispatch",
+            usage: { inputTokens: 50, outputTokens: 20, cachedInputTokens: 0, totalTokens: 70 },
+            toolCalls: 0,
+            error: null,
+          };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(wave2ExecCalls, 0, "Plan-fail autoVerify/autoRefine must not dispatch once budgetLedger.exceeded is true");
+    assert.equal(outcome.view.waves.length, 1);
+    assert.equal(outcome.view.budgetLedger?.exceeded, true);
+  });
+
+  it("Tier 5 G2b: autoRecovery on synthesize does not dispatch repair wave or supersedeAllForRestart once budgetLedger.exceeded becomes true", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "repair-aware",
+        executionRegime: "coordinated-team",
+        recoveryPolicy: "adaptive",
+        hedgePolicy: "off",
+        verificationPolicy: "off",
+        maxWaves: 3,
+        maxParallel: 4,
+        maxTotalTokens: 100,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    const channel = new OrchestratorChangeChannel();
+    let planCount = 0;
+    let wave2ExecCalls = 0;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-g2b-autorecovery-budget",
+        sessionId: "sess-g2b",
+        prompt: "Audit dirty artifact within strict budget.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+        initialPremises: [makePremise("ev:spec", "domain:a")],
+      },
+      {
+        changeSource: channel,
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "Budget-bounded synthesis.", usage: null };
+          }
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Start primary",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary spec check",
+                    instructions: "Check spec",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                    premiseIds: ["ev:spec", "req:mission"],
+                    correlationGroup: "domain:a",
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: { inputTokens: 30, outputTokens: 20, cachedInputTokens: 0, totalTokens: 50 },
+            };
+          }
+          // Invalidate premise right before returning synthesize so dirty artifact exists,
+          // while Wave 2 Lead crosses maxTotalTokens (90 + 60 = 150 > 100).
+          channel.push({
+            eventId: "ev-g2b-dirty",
+            kind: "evidence",
+            premiseId: "ev:spec",
+            action: "invalidate",
+            summary: "Spec invalidated at budget boundary",
+            timestamp: "2026-12-11T00:00:02.000Z",
+          });
+          return {
+            text: JSON.stringify({
+              action: "synthesize",
+              waveGoal: "Stop and synthesize at budget",
+              thought: "Budget exceeded",
+              dispatches: [],
+              synthesisGuidance: "Summarize cleanly",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+            usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Spec v1 checked.\nConfidence: high",
+              usage: { inputTokens: 25, outputTokens: 15, cachedInputTokens: 0, totalTokens: 40 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          wave2ExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Unexpected Wave 2 autoRecovery dispatch",
+            usage: { inputTokens: 50, outputTokens: 20, cachedInputTokens: 0, totalTokens: 70 },
+            toolCalls: 0,
+            error: null,
+          };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(wave2ExecCalls, 0, "autoRecovery on synthesize must not launch Wave 2 repair once budgetLedger.exceeded is true");
+    assert.equal(outcome.view.waves.length, 1);
+    assert.equal(outcome.view.budgetLedger?.exceeded, true);
+    assert.equal(
+      (outcome.view.resilience?.recoveryDecisions ?? []).some(
+        (d) => d.action === "full-restart" || d.action === "local-repair",
+      ),
+      false,
+      "autoRecovery must not invoke supersedeAllForRestart or local-repair once budgetLedger.exceeded is true",
+    );
+  });
+
+  it("Tier 5 G2c: autoRefine on synthesize does not dispatch refinement once budgetLedger.exceeded becomes true", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        executionRegime: "coordinated-team",
+        verificationPolicy: "strict",
+        maxWaves: 4,
+        maxParallel: 4,
+        maxTotalTokens: 150,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    let planCount = 0;
+    let wave3ExecCalls = 0;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-g2c-autorefine-budget",
+        sessionId: "sess-g2c",
+        prompt: "Verify and refine within strict token budget.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "Budget-bounded synthesis.", usage: null };
+          }
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Primary",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary task",
+                    instructions: "Analyze",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: { inputTokens: 20, outputTokens: 20, cachedInputTokens: 0, totalTokens: 40 },
+            };
+          }
+          if (planCount === 2) {
+            return {
+              text: JSON.stringify({
+                action: "verify",
+                waveGoal: "W2 Verify",
+                thought: "Verify A1",
+                dispatches: [
+                  {
+                    agentKey: "exec_2",
+                    taskTitle: "Verify A1",
+                    instructions: "Verify A1",
+                    mode: "read-only",
+                    dependsOnArtifacts: ["A1"],
+                    verifyArtifactId: "A1",
+                    expectedOutput: "verdict",
+                    perspective: "critic",
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [],
+              }),
+              usage: { inputTokens: 15, outputTokens: 15, cachedInputTokens: 0, totalTokens: 30 },
+            };
+          }
+          // Wave 3 Lead crosses maxTotalTokens (140 + 60 = 200 > 150) while returning synthesize
+          return {
+            text: JSON.stringify({
+              action: "synthesize",
+              waveGoal: "Synthesize at budget cap",
+              thought: "Stop now",
+              dispatches: [],
+              synthesisGuidance: "Summarize with open issues noted",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+            usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Draft finding.\nConfidence: medium",
+              usage: { inputTokens: 30, outputTokens: 20, cachedInputTokens: 0, totalTokens: 50 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          if (req.wave === 2) {
+            return {
+              status: "completed",
+              text: "VERDICT: ISSUES_FOUND\n### Gaps\n- Needs follow-up check.",
+              usage: { inputTokens: 10, outputTokens: 10, cachedInputTokens: 0, totalTokens: 20 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          wave3ExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Unexpected Wave 3 refinement dispatch",
+            usage: { inputTokens: 50, outputTokens: 20, cachedInputTokens: 0, totalTokens: 70 },
+            toolCalls: 0,
+            error: null,
+          };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(wave3ExecCalls, 0, "autoRefine on synthesize must not launch Wave 3 refinement once budgetLedger.exceeded is true");
+    assert.equal(outcome.view.waves.length, 2);
+    assert.equal(outcome.view.budgetLedger?.exceeded, true);
+  });
+
+  it("Tier 5 G2d: autoHypothesis on synthesize does not dispatch hypothesis resolution once budgetLedger.exceeded becomes true", async () => {
+    const catalog = makeCatalog();
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+        executors: [
+          { agentKey: "exec_1", providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
+          { agentKey: "exec_2", providerId: "claude", accountId: null, modelId: "claude-sonnet-4", executionMode: "read-only" },
+        ],
+        strategy: "emergent-convergence",
+        executionRegime: "coordinated-team",
+        verificationPolicy: "off",
+        maxWaves: 3,
+        maxParallel: 4,
+        maxTotalTokens: 100,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({
+      orchestrator: config.orchestrator,
+      executors: config.executors,
+      catalog,
+      strategy: config.strategy,
+      workspaceAccess: config.workspaceAccess,
+    });
+    let planCount = 0;
+    let wave2ExecCalls = 0;
+
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "orch-g2d-autohypothesis-budget",
+        sessionId: "sess-g2d",
+        prompt: "Test hypotheses within strict token budget.",
+        config,
+        blueprint,
+        workspaceSnapshot: "",
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") {
+            return { text: "Budget-bounded synthesis.", usage: null };
+          }
+          planCount += 1;
+          if (planCount === 1) {
+            return {
+              text: JSON.stringify({
+                action: "dispatch",
+                waveGoal: "W1",
+                thought: "Start primary with open hypothesis",
+                dispatches: [
+                  {
+                    agentKey: "exec_1",
+                    taskTitle: "Primary task",
+                    instructions: "Inspect",
+                    mode: "read-only",
+                    dependsOnArtifacts: [],
+                    verifyArtifactId: null,
+                    expectedOutput: "findings",
+                    perspective: null,
+                  },
+                ],
+                synthesisGuidance: null,
+                missionChecklist: [],
+                hypotheses: [
+                  {
+                    id: "H1",
+                    statement: "Cache invalidation lags behind updates",
+                    status: "open",
+                    ownerAgentKey: "exec_1",
+                    evidenceFor: [],
+                    evidenceAgainst: [],
+                    testPlan: "Inspect cache TTL",
+                  },
+                ],
+              }),
+              usage: { inputTokens: 30, outputTokens: 20, cachedInputTokens: 0, totalTokens: 50 },
+            };
+          }
+          // Wave 2 Lead crosses maxTotalTokens (90 + 60 = 150 > 100) while returning synthesize
+          return {
+            text: JSON.stringify({
+              action: "synthesize",
+              waveGoal: "Synthesize at budget cap",
+              thought: "Stop at budget",
+              dispatches: [],
+              synthesisGuidance: "Summarize open hypotheses",
+              missionChecklist: [],
+              hypotheses: [],
+            }),
+            usage: { inputTokens: 40, outputTokens: 20, cachedInputTokens: 0, totalTokens: 60 },
+          };
+        },
+        runExecutor: async (req) => {
+          if (req.wave === 1) {
+            return {
+              status: "completed",
+              text: "### Key Findings\n- Initial probe done.\nConfidence: high",
+              usage: { inputTokens: 25, outputTokens: 15, cachedInputTokens: 0, totalTokens: 40 },
+              toolCalls: 0,
+              error: null,
+            };
+          }
+          wave2ExecCalls += 1;
+          return {
+            status: "completed",
+            text: "Unexpected Wave 2 hypothesis resolution dispatch",
+            usage: { inputTokens: 50, outputTokens: 20, cachedInputTokens: 0, totalTokens: 70 },
+            toolCalls: 0,
+            error: null,
+          };
+        },
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        now: () => Date.now(),
+      },
+      new AbortController().signal,
+    );
+
+    assert.equal(wave2ExecCalls, 0, "autoHypothesis on synthesize must not dispatch once budgetLedger.exceeded is true");
+    assert.equal(outcome.view.waves.length, 1);
+    assert.equal(outcome.view.budgetLedger?.exceeded, true);
+  });
 });

@@ -1850,6 +1850,9 @@ export class ApiAgentHost implements AgentHost {
     if (out["hasVision"] === undefined && meta.hasVision !== undefined) {
       out["hasVision"] = meta.hasVision;
     }
+    if (out["isMoe"] === undefined && meta.isMoe !== undefined) {
+      out["isMoe"] = meta.isMoe;
+    }
     if (out["parallelSlots"] === undefined && meta.parallelSlots !== undefined) {
       out["parallelSlots"] = meta.parallelSlots;
     }
@@ -2082,6 +2085,12 @@ export class ApiAgentHost implements AgentHost {
             numVal(topProvider?.["max_completion_tokens"]) ?? numVal(m["max_output_tokens"]);
           const canonicalId = strVal(m["canonical_id"]) ?? strVal(m["canonicalId"]) ?? metaDetail?.canonicalId ?? null;
           const aliasFor = strVal(m["alias_for"]) ?? strVal(m["aliasFor"]) ?? metaDetail?.aliasFor ?? null;
+          const isMoe =
+            typeof m["is_moe"] === "boolean"
+              ? m["is_moe"]
+              : typeof m["isMoe"] === "boolean"
+                ? m["isMoe"]
+                : metaDetail?.isMoe;
           out.push({
             modelId: id,
             displayLabel: strVal(m["name"]) ?? strVal(m["display_name"]) ?? metaDetail?.displayName ?? id,
@@ -2103,7 +2112,9 @@ export class ApiAgentHost implements AgentHost {
             ...(metaDetail?.isConversational !== undefined ? { isConversational: metaDetail.isConversational } : {}),
             ...(metaDetail?.modelFamily !== undefined ? { modelFamily: metaDetail.modelFamily } : {}),
             ...(metaDetail?.hasVision !== undefined ? { hasVision: metaDetail.hasVision } : {}),
+            ...(isMoe !== undefined ? { isMoe } : {}),
             ...(metaDetail?.parallelSlots !== undefined ? { parallelSlots: metaDetail.parallelSlots } : {}),
+            ...(metaDetail?.estimatedVramMiB !== undefined ? { estimatedVramMiB: metaDetail.estimatedVramMiB } : {}),
           });
         }
         if (out.length > 0) {

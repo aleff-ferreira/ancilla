@@ -17,6 +17,7 @@ export type FleetExecFn = (
 export interface FleetHttpProbeResponse {
   status: number;
   body: string;
+  headers?: Record<string, string>;
 }
 
 export type FleetHttpProbeFn = (
@@ -106,6 +107,8 @@ export interface FleetHardwareSummary {
   totalMemoryMiB: number;
   freeMemoryMiB: number;
   gpus: FleetGpuInfo[];
+  sampledAt?: number;
+  telemetryAgeMs?: number;
 }
 
 export type FleetModelServerKind =
@@ -132,7 +135,9 @@ export interface FleetModelDetails {
   isConversational?: boolean;
   modelFamily?: string;
   hasVision?: boolean;
+  isMoe?: boolean;
   parallelSlots?: number;
+  estimatedVramMiB?: number;
 }
 
 export interface FleetModelServer {
@@ -160,6 +165,9 @@ export interface FleetMachine {
   studioUrl?: string;
   modelServers: FleetModelServer[];
   hardware?: FleetHardwareSummary;
+  sampledAt?: number;
+  telemetryAgeMs?: number;
+  rttMs?: number;
 }
 
 export interface FleetSnapshot {
@@ -172,6 +180,8 @@ export interface FleetSnapshot {
   localHardware: FleetHardwareSummary;
   machines: FleetMachine[];
   updatedAt: number;
+  sampledAt?: number;
+  telemetryAgeMs?: number;
   error?: string;
 }
 
@@ -237,9 +247,18 @@ export function defaultHttpProbe(
           }
         });
         res.on("end", () => {
+          const headers: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") {
+              headers[k.toLowerCase()] = v;
+            } else if (Array.isArray(v) && v.length > 0) {
+              headers[k.toLowerCase()] = v.join(", ");
+            }
+          }
           finish({
             status: res.statusCode ?? 0,
             body: Buffer.concat(chunks).toString("utf8"),
+            headers,
           });
         });
         res.on("error", () => finish(null));
@@ -322,6 +341,7 @@ export async function collectLocalHardware(exec: FleetExecFn = defaultExec): Pro
   } catch {
     gpus = [];
   }
+  const sampledAt = Date.now();
   return {
     hostname: os.hostname(),
     platform: process.platform,
@@ -330,6 +350,8 @@ export async function collectLocalHardware(exec: FleetExecFn = defaultExec): Pro
     totalMemoryMiB: Math.round(os.totalmem() / mib),
     freeMemoryMiB: Math.round(os.freemem() / mib),
     gpus,
+    sampledAt,
+    telemetryAgeMs: 0,
   };
 }
 
@@ -363,6 +385,7 @@ interface KnownLocalModelProfile {
   defaultReasoningEffort: ReasoningEffort | null;
   modelFamily: string;
   hasVision?: boolean;
+  isMoe?: boolean;
 }
 
 function normalizeModelProfileKey(rawId: string): string {
@@ -372,7 +395,7 @@ function normalizeModelProfileKey(rawId: string): string {
   return colonIdx > 0 ? trimmed.slice(0, colonIdx).trim() : trimmed;
 }
 
-function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
+export function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
   switch (key) {
     case "cellgemma":
     case "google/cellgemma-e4b":
@@ -383,6 +406,7 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         supportedReasoningEfforts: [],
         defaultReasoningEffort: null,
         modelFamily: "cellgemma",
+        isMoe: false,
       };
     case "qwen4-uncensored":
     case "atomicchat/qwen4-35b-a3b-uncensored-gguf":
@@ -393,15 +417,17 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         supportedReasoningEfforts: ["low", "high", "xhigh"],
         defaultReasoningEffort: null,
         modelFamily: "qwen",
+        isMoe: true,
       };
     case "qwen4-long":
       return {
         contextLength: 131072,
         supportsTools: true,
         isConversational: true,
-        supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+        supportedReasoningEfforts: ["none", "low", "high", "xhigh"],
         defaultReasoningEffort: null,
         modelFamily: "qwen",
+        isMoe: true,
       };
     case "qwen4":
     case "unsloth/qwen4-35b-a3b-gguf":
@@ -409,9 +435,10 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         contextLength: 65536,
         supportsTools: true,
         isConversational: true,
-        supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+        supportedReasoningEfforts: ["none", "low", "high", "xhigh"],
         defaultReasoningEffort: null,
         modelFamily: "qwen",
+        isMoe: true,
       };
     case "medgemma":
     case "unsloth/medgemma-2-26b-a4b-it-gguf":
@@ -424,6 +451,7 @@ function matchKnownLocalProfileKey(key: string): KnownLocalModelProfile | null {
         defaultReasoningEffort: null,
         modelFamily: "gemma4",
         hasVision: true,
+        isMoe: true,
       };
     default:
       return null;
@@ -566,7 +594,14 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
           : rawCapabilities.some((c) => c === "vision" || c === "image-text-to-text")
             ? true
             : undefined;
+    const isMoe =
+      typeof rec["is_moe"] === "boolean"
+        ? rec["is_moe"]
+        : typeof rec["isMoe"] === "boolean"
+          ? rec["isMoe"]
+          : undefined;
     const parallelSlots = positiveInt(rec["parallel_slots"]) ?? positiveInt(rec["parallelSlots"]);
+    const estimatedVramMiB = positiveInt(rec["estimatedVramMiB"]) ?? positiveInt(rec["estimated_vram_mib"]);
 
     const descriptionParts: string[] = [];
     if (aliasFor) descriptionParts.push(`Alias for ${aliasFor}`);
@@ -593,7 +628,9 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (isConversational !== undefined) details.isConversational = isConversational;
     if (modelFamily !== undefined) details.modelFamily = modelFamily;
     if (hasVision !== undefined) details.hasVision = hasVision;
+    if (isMoe !== undefined) details.isMoe = isMoe;
     if (parallelSlots !== undefined) details.parallelSlots = parallelSlots;
+    if (estimatedVramMiB !== undefined) details.estimatedVramMiB = estimatedVramMiB;
     if (Object.keys(details).length > 0) {
       modelDetails[rawId] = details;
     }
@@ -645,6 +682,10 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     }
     if (target.hasVision === undefined && source.hasVision !== undefined) {
       target.hasVision = source.hasVision;
+      changed = true;
+    }
+    if (target.isMoe === undefined && source.isMoe !== undefined) {
+      target.isMoe = source.isMoe;
       changed = true;
     }
     if (target.parallelSlots === undefined && source.parallelSlots !== undefined) {
@@ -753,6 +794,10 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     }
     if (next.hasVision === undefined && profile.hasVision !== undefined) {
       next.hasVision = profile.hasVision;
+      changed = true;
+    }
+    if (next.isMoe === undefined && profile.isMoe !== undefined) {
+      next.isMoe = profile.isMoe;
       changed = true;
     }
     if (changed) {
@@ -954,6 +999,128 @@ function isMobileOs(osName: string): boolean {
   return lower === "android" || lower === "ios";
 }
 
+export function parseTelemetryAgeMsFromProbe(
+  res: FleetHttpProbeResponse | null | undefined,
+  meshData: Record<string, unknown> | null | undefined,
+  now = Date.now(),
+): number {
+  const rawHeader = res?.headers?.["x-ancilla-telemetry-age-ms"];
+  if (rawHeader !== undefined) {
+    const parsedHeader = Number(rawHeader.trim());
+    if (Number.isFinite(parsedHeader) && parsedHeader >= 0) {
+      return Math.round(parsedHeader);
+    }
+  }
+  const meshAge = meshData?.["telemetryAgeMs"];
+  if (typeof meshAge === "number" && Number.isFinite(meshAge) && meshAge >= 0) {
+    return Math.round(meshAge);
+  }
+  const rawHw = meshData?.["hardware"];
+  if (rawHw && typeof rawHw === "object" && !Array.isArray(rawHw)) {
+    const hwAge = (rawHw as Record<string, unknown>)["telemetryAgeMs"];
+    if (typeof hwAge === "number" && Number.isFinite(hwAge) && hwAge >= 0) {
+      return Math.round(hwAge);
+    }
+  }
+  const updatedAt = meshData?.["updatedAt"];
+  if (typeof updatedAt === "number" && Number.isFinite(updatedAt) && updatedAt > 0) {
+    return Math.max(0, Math.round(now - updatedAt));
+  }
+  const sampledAt = meshData?.["sampledAt"];
+  if (typeof sampledAt === "number" && Number.isFinite(sampledAt) && sampledAt > 0) {
+    return Math.max(0, Math.round(now - sampledAt));
+  }
+  return 0;
+}
+
+export interface RegisteredMeshPeerProbeResult {
+  origin: string;
+  reachable: boolean;
+  status: number;
+  rttMs: number;
+  sampledAt: number;
+  telemetryAgeMs: number;
+  hostname?: string;
+  hardware?: FleetHardwareSummary;
+  models: string[];
+  modelDetails?: Record<string, FleetModelDetails>;
+  openaiBaseUrl?: string;
+}
+
+export async function probeRegisteredMeshPeer(
+  origin: string,
+  probe: FleetHttpProbeFn = defaultHttpProbe,
+  timeoutMs = 1_800,
+  extraHeaders?: Record<string, string>,
+  forceRefresh = false,
+): Promise<RegisteredMeshPeerProbeResult> {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const startedMs = performance.now();
+  const res = await probe(
+    forceRefresh ? `${cleanOrigin}/api/mesh/info?refresh=1` : `${cleanOrigin}/api/mesh/info`,
+    timeoutMs,
+    extraHeaders,
+  );
+  const rttMs = Math.max(0, Math.round(performance.now() - startedMs));
+  const now = Date.now();
+  if (!res || res.status !== 200) {
+    return {
+      origin: cleanOrigin,
+      reachable: false,
+      status: res?.status ?? 0,
+      rttMs,
+      sampledAt: now,
+      telemetryAgeMs: 0,
+      models: [],
+    };
+  }
+  const meshData = parseJsonSafe(res.body);
+  if (!meshData || meshData["ok"] !== true) {
+    return {
+      origin: cleanOrigin,
+      reachable: false,
+      status: res.status,
+      rttMs,
+      sampledAt: now,
+      telemetryAgeMs: 0,
+      models: [],
+    };
+  }
+  const telemetryAgeMs = parseTelemetryAgeMsFromProbe(res, meshData, now);
+  const sampledAt = Math.max(0, now - telemetryAgeMs);
+  const parsedHardware = parseHardwareSummary(meshData["hardware"]);
+  const hardware = parsedHardware
+    ? {
+        ...parsedHardware,
+        sampledAt,
+        telemetryAgeMs,
+      }
+    : undefined;
+  const rawModels = Array.isArray(meshData["models"]) ? meshData["models"] : [];
+  const models = rawModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0);
+  const rawDetails = meshData["modelDetails"];
+  const modelDetails =
+    rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
+      ? (rawDetails as Record<string, FleetModelDetails>)
+      : undefined;
+  const rawOpenAiUrl = typeof meshData["openaiBaseUrl"] === "string" ? meshData["openaiBaseUrl"].trim() : "";
+  const openaiBaseUrl = rawOpenAiUrl ? rawOpenAiUrl.replace(/\/+$/, "") : `${cleanOrigin}/api/mesh/v1`;
+  const hostname = typeof meshData["hostname"] === "string" && meshData["hostname"].trim() ? meshData["hostname"].trim() : undefined;
+  return {
+    origin: cleanOrigin,
+    reachable: true,
+    status: res.status,
+    rttMs,
+    sampledAt,
+    telemetryAgeMs,
+    ...(hostname ? { hostname } : {}),
+    ...(hardware ? { hardware } : {}),
+    models,
+    ...(modelDetails ? { modelDetails } : {}),
+    openaiBaseUrl,
+  };
+}
+
 function parseHardwareSummary(raw: unknown): FleetHardwareSummary | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -990,28 +1157,37 @@ function parseHardwareSummary(raw: unknown): FleetHardwareSummary | undefined {
     totalMemoryMiB: rec["totalMemoryMiB"],
     freeMemoryMiB: typeof rec["freeMemoryMiB"] === "number" ? rec["freeMemoryMiB"] : 0,
     gpus,
+    ...(typeof rec["sampledAt"] === "number" ? { sampledAt: rec["sampledAt"] } : {}),
+    ...(typeof rec["telemetryAgeMs"] === "number" ? { telemetryAgeMs: rec["telemetryAgeMs"] } : {}),
   };
 }
 
-async function probeRemotePeer(
+export async function probeRemotePeer(
   node: { hostname: string; dnsName: string; tailscaleIp?: string },
   probe: FleetHttpProbeFn,
   timeoutMs: number,
   remoteMeshTimeoutMs = Math.max(timeoutMs, 3500),
+  skipFallbackOnMeshTimeout = false,
 ): Promise<{
   ancillaUrl?: string;
   studioUrl?: string;
   hardware?: FleetHardwareSummary;
+  sampledAt?: number;
+  telemetryAgeMs?: number;
+  rttMs?: number;
   modelServers: FleetModelServer[];
 }> {
   const meshTimeoutMs = remoteMeshTimeoutMs;
+  const startedMs = performance.now();
   const [mesh8787, mesh443] = await Promise.all([
     probe(`https://${node.dnsName}:8787/api/mesh/info`, meshTimeoutMs),
     probe(`https://${node.dnsName}/api/mesh/info`, meshTimeoutMs),
   ]);
+  const rttMs = Math.max(0, Math.round(performance.now() - startedMs));
 
   let meshOrigin: string | undefined;
   let meshData: Record<string, unknown> | null = null;
+  let meshRes: FleetHttpProbeResponse | null = null;
   for (const candidate of [
     { res: mesh8787, origin: `https://${node.dnsName}:8787` },
     { res: mesh443, origin: `https://${node.dnsName}` },
@@ -1021,12 +1197,23 @@ async function probeRemotePeer(
       if (parsed?.["ok"] === true) {
         meshOrigin = candidate.origin;
         meshData = parsed;
+        meshRes = candidate.res;
         break;
       }
     }
   }
 
-  const hardware = meshData ? parseHardwareSummary(meshData["hardware"]) : undefined;
+  const now = Date.now();
+  const telemetryAgeMs = meshData ? parseTelemetryAgeMsFromProbe(meshRes, meshData, now) : undefined;
+  const sampledAt = telemetryAgeMs !== undefined ? Math.max(0, now - telemetryAgeMs) : undefined;
+  const parsedHardware = meshData ? parseHardwareSummary(meshData["hardware"]) : undefined;
+  const hardware = parsedHardware
+    ? {
+        ...parsedHardware,
+        ...(sampledAt !== undefined ? { sampledAt } : {}),
+        ...(telemetryAgeMs !== undefined ? { telemetryAgeMs } : {}),
+      }
+    : undefined;
   const modelServers: FleetModelServer[] = [];
 
   if (meshData && meshOrigin) {
@@ -1054,9 +1241,21 @@ async function probeRemotePeer(
       return {
         ancillaUrl: meshOrigin,
         ...(hardware ? { hardware } : {}),
+        ...(sampledAt !== undefined ? { sampledAt } : {}),
+        ...(telemetryAgeMs !== undefined ? { telemetryAgeMs } : {}),
+        rttMs,
         modelServers,
       };
     }
+  }
+
+  // When bounded poller mode is active and neither /api/mesh/info probe returned a valid ok:true mesh response
+  // (including HTTP 502/503/404 from Tailscale Serve as well as null timeout), avoid a second round of slow probes.
+  if (skipFallbackOnMeshTimeout && !meshOrigin) {
+    return {
+      rttMs,
+      modelServers,
+    };
   }
 
   const [studioRemote, ancilla8787, ancilla443] = await Promise.all([
@@ -1088,6 +1287,9 @@ async function probeRemotePeer(
     ...(ancillaUrl ? { ancillaUrl } : {}),
     ...(studioRemote ? { studioUrl: `https://${node.dnsName}:8888` } : {}),
     ...(hardware ? { hardware } : {}),
+    ...(sampledAt !== undefined ? { sampledAt } : {}),
+    ...(telemetryAgeMs !== undefined ? { telemetryAgeMs } : {}),
+    rttMs,
     modelServers,
   };
 }
@@ -1132,7 +1334,9 @@ export async function discoverTailnetFleet(opts: {
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
   remoteTimeoutMs?: number;
-  preloadedServers?: FleetModelServer[];
+  skipFallbackOnMeshTimeout?: boolean;
+  skipPeerHostIds?: Set<string> | readonly string[];
+  preloadedServers?: FleetModelServer[] | Promise<FleetModelServer[]>;
   localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetSnapshot> {
@@ -1140,18 +1344,20 @@ export async function discoverTailnetFleet(opts: {
   const probe = opts.probe ?? defaultHttpProbe;
   const timeoutMs = opts.timeoutMs ?? 1200;
   const remoteTimeoutMs = opts.remoteTimeoutMs ?? Math.max(timeoutMs, 3500);
+  const skipFallbackOnMeshTimeout = opts.skipFallbackOnMeshTimeout === true;
   const bin = findTailscaleBinary();
 
-  const [localHardware, localServers, statusResult, serveResult] = await Promise.all([
+  const localServersPromise = opts.preloadedServers
+    ? Promise.resolve(opts.preloadedServers)
+    : discoverLocalModelServers({
+        probe,
+        timeoutMs,
+        backendApiKeys: opts.backendApiKeys,
+        localRuntimeServer: opts.localRuntimeServer,
+      });
+
+  const [localHardware, statusResult, serveResult] = await Promise.all([
     collectLocalHardware(exec),
-    opts.preloadedServers
-      ? Promise.resolve(opts.preloadedServers)
-      : discoverLocalModelServers({
-          probe,
-          timeoutMs,
-          backendApiKeys: opts.backendApiKeys,
-          localRuntimeServer: opts.localRuntimeServer,
-        }),
     bin
       ? exec(bin, ["status", "--json"], { timeout: 3000, windowsHide: true }).catch(() => null)
       : Promise.resolve(null),
@@ -1160,23 +1366,29 @@ export async function discoverTailnetFleet(opts: {
       : Promise.resolve(null),
   ]);
 
-  const fallbackSelf: FleetMachine = {
+  const buildFallbackSelf = async (): Promise<FleetMachine> => ({
     id: "self",
     hostname: localHardware.hostname,
     os: localHardware.platform,
     online: true,
     isSelf: true,
-    modelServers: localServers,
+    modelServers: await localServersPromise,
     hardware: localHardware,
-  };
+    sampledAt: localHardware.sampledAt ?? Date.now(),
+    telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
+    rttMs: 0,
+  });
 
   if (!statusResult) {
+    const now = Date.now();
     return {
       ok: true,
       tailscaleConnected: false,
       localHardware,
-      machines: [fallbackSelf],
-      updatedAt: Date.now(),
+      machines: [await buildFallbackSelf()],
+      updatedAt: now,
+      sampledAt: localHardware.sampledAt ?? now,
+      telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
     };
   }
 
@@ -1188,7 +1400,7 @@ export async function discoverTailnetFleet(opts: {
       ok: true,
       tailscaleConnected: false,
       localHardware,
-      machines: [fallbackSelf],
+      machines: [await buildFallbackSelf()],
       updatedAt: Date.now(),
       error: "Unable to parse tailscale status output.",
     };
@@ -1199,7 +1411,7 @@ export async function discoverTailnetFleet(opts: {
       ok: true,
       tailscaleConnected: false,
       localHardware,
-      machines: [fallbackSelf],
+      machines: [await buildFallbackSelf()],
       updatedAt: Date.now(),
       error: `Tailscale backend state is ${parsedStatus.BackendState ?? "unknown"}.`,
     };
@@ -1213,6 +1425,57 @@ export async function discoverTailnetFleet(opts: {
   const accountLogin = userInfo?.LoginName || parsedStatus.CurrentTailnet?.Name;
   const accountName = userInfo?.DisplayName;
   const tailnet = parsedStatus.CurrentTailnet?.MagicDNSSuffix;
+
+  const peersRaw = Object.values(parsedStatus.Peer ?? {}).filter(
+    (peer) => peer && (!selfUserId || sameUserId(peer.UserID, selfUserId)),
+  );
+
+  const onlineDesktopPeers = peersRaw
+    .filter((peer) => peer.Online === true && !isMobileOs(peer.OS ?? "") && cleanDnsName(peer.DNSName))
+    .slice(0, 12);
+
+  const probedById = new Map<
+    string,
+    {
+      ancillaUrl?: string;
+      studioUrl?: string;
+      hardware?: FleetHardwareSummary;
+      sampledAt?: number;
+      telemetryAgeMs?: number;
+      rttMs?: number;
+      modelServers: FleetModelServer[];
+    }
+  >();
+  const skipSet = new Set(
+    (opts.skipPeerHostIds ? [...opts.skipPeerHostIds] : []).map((s) => s.trim().toLowerCase()),
+  );
+  const peerPromises = onlineDesktopPeers.map(async (peer) => {
+    const dnsName = cleanDnsName(peer.DNSName);
+    const id = peer.ID ?? dnsName ?? "";
+    if (!dnsName || !id) return;
+    const slug = (peer.HostName?.trim() || dnsName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48);
+    if (skipSet.has(id.toLowerCase()) || (slug && skipSet.has(slug)) || skipSet.has(dnsName.toLowerCase())) {
+      return;
+    }
+    const result = await probeRemotePeer(
+      {
+        hostname: peer.HostName?.trim() || dnsName,
+        dnsName,
+        tailscaleIp: firstIpv4(peer.TailscaleIPs),
+      },
+      probe,
+      timeoutMs,
+      remoteTimeoutMs,
+      skipFallbackOnMeshTimeout,
+    );
+    probedById.set(id, result);
+  });
+
+  const [localServers] = await Promise.all([localServersPromise, ...peerPromises]);
 
   const { servers: selfModelServers, studioUrl } = mapLocalServersForTailnet(localServers, serveState.routes, selfDns);
   const servedAncillaRoute =
@@ -1233,43 +1496,10 @@ export async function discoverTailnetFleet(opts: {
     ...(studioUrl ? { studioUrl } : {}),
     modelServers: selfModelServers,
     hardware: localHardware,
+    sampledAt: localHardware.sampledAt ?? Date.now(),
+    telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
+    rttMs: 0,
   };
-
-  const peersRaw = Object.values(parsedStatus.Peer ?? {}).filter(
-    (peer) => peer && (!selfUserId || sameUserId(peer.UserID, selfUserId)),
-  );
-
-  const onlineDesktopPeers = peersRaw
-    .filter((peer) => peer.Online === true && !isMobileOs(peer.OS ?? "") && cleanDnsName(peer.DNSName))
-    .slice(0, 12);
-
-  const probedById = new Map<
-    string,
-    {
-      ancillaUrl?: string;
-      studioUrl?: string;
-      hardware?: FleetHardwareSummary;
-      modelServers: FleetModelServer[];
-    }
-  >();
-  await Promise.all(
-    onlineDesktopPeers.map(async (peer) => {
-      const dnsName = cleanDnsName(peer.DNSName);
-      const id = peer.ID ?? dnsName ?? "";
-      if (!dnsName || !id) return;
-      const result = await probeRemotePeer(
-        {
-          hostname: peer.HostName?.trim() || dnsName,
-          dnsName,
-          tailscaleIp: firstIpv4(peer.TailscaleIPs),
-        },
-        probe,
-        timeoutMs,
-        remoteTimeoutMs,
-      );
-      probedById.set(id, result);
-    }),
-  );
 
   const peerMachines: FleetMachine[] = peersRaw.map((peer) => {
     const dnsName = cleanDnsName(peer.DNSName);
@@ -1289,6 +1519,9 @@ export async function discoverTailnetFleet(opts: {
       ...(probed?.ancillaUrl ? { ancillaUrl: probed.ancillaUrl } : {}),
       ...(probed?.studioUrl ? { studioUrl: probed.studioUrl } : {}),
       ...(probed?.hardware ? { hardware: probed.hardware } : {}),
+      ...(probed?.sampledAt !== undefined ? { sampledAt: probed.sampledAt } : {}),
+      ...(probed?.telemetryAgeMs !== undefined ? { telemetryAgeMs: probed.telemetryAgeMs } : {}),
+      ...(probed?.rttMs !== undefined ? { rttMs: probed.rttMs } : {}),
       modelServers: probed?.modelServers ?? [],
     };
   });
@@ -1298,6 +1531,7 @@ export async function discoverTailnetFleet(opts: {
     return a.hostname.localeCompare(b.hostname);
   });
 
+  const now = Date.now();
   return {
     ok: true,
     tailscaleConnected: true,
@@ -1307,7 +1541,9 @@ export async function discoverTailnetFleet(opts: {
     selfMachineId: selfMachine.id,
     localHardware,
     machines: [selfMachine, ...peerMachines],
-    updatedAt: Date.now(),
+    updatedAt: now,
+    sampledAt: localHardware.sampledAt ?? now,
+    telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
   };
 }
 
@@ -1317,16 +1553,27 @@ export async function discoverProvidersSnapshot(opts: {
   exec?: FleetExecFn;
   probe?: FleetHttpProbeFn;
   timeoutMs?: number;
+  remoteTimeoutMs?: number;
+  skipFallbackOnMeshTimeout?: boolean;
+  skipPeerHostIds?: Set<string> | readonly string[];
   localRuntimeServer?: FleetModelServer | null;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<LocalProviderDiscoverySnapshot> {
-  const localServers = await discoverLocalModelServers({
+  const localServersPromise = discoverLocalModelServers({
     probe: opts.probe,
     timeoutMs: opts.timeoutMs,
     backendApiKeys: opts.backendApiKeys,
     localRuntimeServer: opts.localRuntimeServer,
   });
-  const fleet = await discoverTailnetFleet({ ...opts, preloadedServers: localServers });
+  const [localServers, fleet] = await Promise.all([
+    localServersPromise,
+    discoverTailnetFleet({
+      ...opts,
+      preloadedServers: localServersPromise,
+      skipFallbackOnMeshTimeout: opts.skipFallbackOnMeshTimeout ?? false,
+      remoteTimeoutMs: Math.min(opts.remoteTimeoutMs ?? opts.timeoutMs ?? 1_800, 1_800),
+    }),
+  ]);
   const tailnetMachines = fleet.machines.filter((m) => !m.isSelf && m.online && m.modelServers.length > 0);
   return {
     hardware: fleet.localHardware,

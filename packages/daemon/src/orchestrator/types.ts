@@ -76,6 +76,7 @@ export type SynergyKind =
 
 export interface AgentCapabilityProfile {
   family: AgentFamily;
+  modelLineage?: AgentFamily;
   tier: AgentTier;
   domains: string[];
   contextWindowTokens: number | null;
@@ -119,15 +120,40 @@ export interface OrchestratorCatalogEntry {
   profile: AgentCapabilityProfile;
 }
 
+export interface OrchestratorHardwareGpu {
+  index: number;
+  name: string;
+  memoryUsedMiB: number;
+  memoryTotalMiB: number;
+  utilizationPct?: number;
+  temperatureC?: number;
+  powerDrawW?: number;
+}
+
+export interface OrchestratorHardwareHost {
+  hostId: string;
+  hostname: string;
+  accountId?: string | null;
+  locality: ModelLocality;
+  gpuCount: number;
+  totalGpuVramMiB: number;
+  gpus: OrchestratorHardwareGpu[];
+  sampledAt?: number;
+  telemetryAgeMs?: number;
+  circuitState?: "closed" | "open" | "half-open";
+  circuitOpen?: boolean;
+  online?: boolean;
+  rttMs?: number;
+  models?: string[];
+}
+
 export interface OrchestratorHardwareInfo {
   gpuCount: number;
   totalGpuVramMiB: number;
-  gpus: Array<{
-    index: number;
-    name: string;
-    memoryUsedMiB: number;
-    memoryTotalMiB: number;
-  }>;
+  gpus: OrchestratorHardwareGpu[];
+  hosts?: OrchestratorHardwareHost[];
+  sampledAt?: number;
+  telemetryAgeMs?: number;
 }
 
 export interface OrchestratorAgentSelection {
@@ -234,6 +260,24 @@ export interface GpuScheduleGroup {
   maxGroupParallel?: number;
   /** Short explanation when `maxGroupParallel === 1` serializes duplicate same-model dispatches. */
   serializationReason?: string | null;
+  /** Pack ID assigned by the subset co-hosting planner for host-local GPU groups. */
+  cohostGroupId?: string | null;
+}
+
+export interface GpuCohostPackPlan {
+  packId: string;
+  groupIds: string[];
+  groupKeys: string[];
+  estimatedVramMiB: number;
+}
+
+export interface ExecutorPlacementHint {
+  canonicalModelId: string | null;
+  requiresVisionInputs: boolean;
+  requiresTools?: boolean;
+  estimatedVramMiB: number | null;
+  preferredAccountId: string | null;
+  allowCrossHostOverflow?: boolean;
 }
 
 export interface OrchestratorTeamBlueprint {
@@ -251,6 +295,7 @@ export interface OrchestratorTeamBlueprint {
     totalGpuVramMiB: number;
     gpuCount: number;
     cohostGroups: GpuScheduleGroup[];
+    cohostPacks?: GpuCohostPackPlan[];
     localBatchingActive: boolean;
     estimatedPeakLocalVramMiB: number;
   };
@@ -564,6 +609,76 @@ export interface OrchestratorCertaintyMetrics {
   reasons: string[];
 }
 
+export interface EvidenceSourceRef {
+  sourceId: string;
+  kind: "file" | "tool" | "harbor" | "citation" | "data-token" | "reasoning";
+  locator: string;
+  snippet: string;
+  verifiedByTool: boolean;
+}
+
+export interface AtomicClaim {
+  claimId: string;
+  artifactId: string;
+  agentKey: string;
+  canonicalModelId?: string | null;
+  correlationGroup: string;
+  statement: string;
+  polarity: "assert" | "caveat" | "refute";
+  confidence: "high" | "medium" | "low" | null;
+  evidenceSourceIds: string[];
+  isUnshared: boolean;
+  weight?: number;
+}
+
+export interface UnsharedEvidenceItem {
+  evidenceId: string;
+  artifactId: string;
+  agentKey: string;
+  callsign: string;
+  summary: string;
+  sourceLocators: string[];
+  corroborationStatus: "unverified" | "verified" | "contested" | "falsified";
+}
+
+export interface FaultLineRecord {
+  faultLineId: string;
+  topic: string;
+  claimIds: string[];
+  opposingArtifactIds: string[];
+  opposingFamilies: string[];
+  severity: "high" | "medium" | "low";
+  status: "open" | "arbitrating" | "resolved";
+  resolutionSummary?: string | null;
+}
+
+export interface ClaimClusterSummary {
+  clusterId: string;
+  canonicalStatement: string;
+  supportingArtifactIds: string[];
+  challengingArtifactIds: string[];
+  supportingFamilies: string[];
+  effectiveSupport: number;
+  pooledConfidence: number;
+  status: "corroborated" | "unshared-grounded" | "contested" | "falsified";
+}
+
+export interface ClaimPoolSummary {
+  clusters: ClaimClusterSummary[];
+  unsharedEvidence: UnsharedEvidenceItem[];
+  faultLines: FaultLineRecord[];
+  effectiveIndependentFamilies: number;
+}
+
+export interface SynthesisCoherenceReport {
+  passed: boolean;
+  fragmentationRiskScore: number;
+  unsharedEvidenceRecall: number;
+  unresolvedFaultLinesCount: number;
+  detectedIssues: string[];
+  repaired: boolean;
+}
+
 export interface OrchestratorArtifact {
   artifactId: string;
   wave: number;
@@ -580,6 +695,10 @@ export interface OrchestratorArtifact {
   content: string;
   keyFindings: string[];
   claims?: string[];
+  atomicClaims?: AtomicClaim[];
+  unsharedEvidence?: string[];
+  evidenceSources?: EvidenceSourceRef[];
+  extractionMethod?: "json-block" | "headings" | "prose-fallback";
   filesModified: string[];
   filesRead?: string[];
   mediaMarkdown: string[];
@@ -602,6 +721,7 @@ export interface OrchestratorArtifact {
   isolationTier?: ProviderIsolationTier;
   hostEscapeDetected?: boolean;
   verdictParseFallback?: boolean;
+  verdictParseAmbiguous?: boolean;
   createdAt: string;
 }
 
@@ -619,6 +739,7 @@ export interface OrchestratorDispatchRecord {
   taskTitle: string;
   instructions: string;
   dependsOnArtifacts: string[];
+  dependsOnDispatchIds?: string[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
@@ -638,6 +759,11 @@ export interface OrchestratorDispatchRecord {
   worktreeSlot?: string | null;
   warmTurnIndex?: number;
   isolationTier?: ProviderIsolationTier;
+  requiresVisionInputs?: boolean;
+  hostId?: string;
+  gpuIds?: number[];
+  placementReason?: string;
+  decisionOverheadMs?: number;
   status: OrchestratorDispatchStatus;
   activity: string | null;
   preview: string | null;
@@ -680,6 +806,8 @@ export interface OrchestratorRunView {
   budgetLedger?: OrchestratorBudgetLedger | null;
   missionChecklist?: OrchestratorMissionItem[];
   hypotheses?: OrchestratorHypothesis[];
+  claimPool?: ClaimPoolSummary | null;
+  synthesisCoherence?: SynthesisCoherenceReport | null;
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;
@@ -711,6 +839,7 @@ export interface PlannedDispatch {
   instructions: string;
   mode: ExecutorMode;
   dependsOnArtifacts: string[];
+  dependsOnDispatchIndices?: number[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
@@ -754,6 +883,36 @@ export interface ExecutorProgressUpdate {
   toolCalls?: number;
 }
 
+export type PlacementLeaseOutcome = "ok" | "busy" | "host-down" | "cancelled";
+
+export interface PlacementLeaseRequest {
+  runId: string;
+  dispatchId: string;
+  epoch: number;
+  hint: ExecutorPlacementHint;
+  candidates: OrchestratorAgentSelection[];
+  timeoutMs: number;
+  excludeHostIds?: readonly string[];
+  excludeAccountIds?: readonly (string | null)[];
+  signal?: AbortSignal;
+}
+
+export interface PlacementLeaseGrant {
+  leaseId: string;
+  selected: OrchestratorAgentSelection;
+  hostId: string;
+  gpuIds: number[];
+  placementReason?: string;
+  decisionOverheadMs?: number;
+  release: (outcome: PlacementLeaseOutcome) => Promise<void>;
+}
+
+export interface PlacementCoordinator {
+  acquireLease(req: PlacementLeaseRequest): Promise<PlacementLeaseGrant>;
+  tryAcquireLease?(req: PlacementLeaseRequest): Promise<PlacementLeaseGrant | null>;
+  close?(): Promise<void> | void;
+}
+
 export interface ExecutorRunRequest {
   runId: string;
   wave: number;
@@ -788,6 +947,12 @@ export interface ExecutorRunRequest {
   expectJsonSchema?: Record<string, unknown> | null;
   /** Explicitly disable web_fetch / web_search in this dispatch (Multi-CaMeL writer split). */
   disableWeb?: boolean;
+  /** Optional placement lease metadata granted by PlacementCoordinator. */
+  placement?: {
+    leaseId: string;
+    hostId: string;
+    gpuIds: number[];
+  };
   timeoutMs: number;
   signal: AbortSignal;
   onProgress?: (update: ExecutorProgressUpdate) => void;
@@ -799,6 +964,7 @@ export interface ExecutorRunResult {
   usage: TokenUsage | null;
   toolCalls: number;
   error: string | null;
+  failureKind?: "busy" | "host-down" | "timeout" | "error";
   mediaMarkdown?: string[];
   filesModified?: string[];
   filesRead?: string[];
@@ -872,6 +1038,8 @@ export interface OrchestratorEngineDeps {
   onEvent?(kind: string, payload: Record<string, unknown>): void;
   /** Emit an E_strict-verified procedural skill candidate for background distillation. */
   recordVerifiedSkill?(candidate: VerifiedSkillCandidate): void;
+  /** Optional cluster placement coordinator (Design B lease- & reservation-aware push). */
+  placementCoordinator?: PlacementCoordinator | null;
 }
 
 export interface OrchestratorEngineOutcome {

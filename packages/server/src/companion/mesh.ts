@@ -34,7 +34,6 @@ const meshHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
 const MESH_CATALOG_TTL_MS = 30_000;
 const MESH_CATALOG_MISS_REFRESH_MS = 2_000;
 const MESH_INFO_TTL_MS = 30_000;
-const MESH_INFO_STALE_TTL_MS = 300_000;
 
 export interface MeshCatalogResult {
   models: string[];
@@ -62,8 +61,11 @@ export class MeshCache {
   private inflightCatalog: Promise<CachedMeshCatalog> | null = null;
   private info: CachedMeshInfo | null = null;
   private inflightInfo: Promise<{ info: MeshInfoSnapshot; servers: FleetModelServer[]; routesByModel: Map<string, MeshModelRoute> }> | null = null;
+  private infoEpoch = 0;
+  private inflightInfoEpoch = 0;
 
   invalidate(): void {
+    this.infoEpoch += 1;
     this.catalog = null;
     this.info = null;
   }
@@ -153,59 +155,56 @@ export class MeshCache {
     exec?: FleetExecFn;
     probe?: FleetHttpProbeFn;
     timeoutMs?: number;
+    forceRefresh?: boolean;
   }): Promise<{ info: MeshInfoSnapshot; servers: FleetModelServer[]; routesByModel: Map<string, MeshModelRoute> }> {
     const keys = opts.backendApiKeys ?? {};
     const runtimeTag = opts.localRuntime?.enabled ? "rt:1" : "rt:0";
     const fingerprint = `${fingerprintBackendKeys(keys)}|${runtimeTag}`;
+    const forceRefresh = opts.forceRefresh === true;
+    if (forceRefresh) {
+      this.infoEpoch += 1;
+      this.info = null;
+    }
     const now = Date.now();
     const cur = this.info;
-    if (cur && cur.keyFingerprint === fingerprint) {
-      const ageMs = now - cur.fetchedAt;
+    if (!forceRefresh && cur && cur.keyFingerprint === fingerprint) {
+      const ageMs = Math.max(0, now - cur.fetchedAt);
       if (ageMs < MESH_INFO_TTL_MS) {
-        return cur.value;
-      }
-      if (ageMs < MESH_INFO_STALE_TTL_MS) {
-        if (!this.inflightInfo) {
-          const refreshTask = buildMeshInfo(opts)
-            .then((value) => {
-              this.info = { fetchedAt: Date.now(), keyFingerprint: fingerprint, value };
-              this.catalog = {
-                models: value.info.models,
-                routesByModel: value.routesByModel,
-                orderedServers: value.servers,
-                fetchedAt: Date.now(),
-                keyFingerprint: fingerprint,
-              };
-              return value;
-            })
-            .finally(() => {
-              this.inflightInfo = null;
-            });
-          this.inflightInfo = refreshTask;
-          void refreshTask.catch(() => undefined);
-        }
-        return cur.value;
+        return {
+          ...cur.value,
+          info: {
+            ...cur.value.info,
+            telemetryAgeMs: ageMs,
+          },
+        };
       }
     }
-    if (this.inflightInfo) {
+    if (!forceRefresh && this.inflightInfo && this.inflightInfoEpoch === this.infoEpoch) {
       return this.inflightInfo;
     }
+    const startEpoch = this.infoEpoch;
     const task = buildMeshInfo(opts)
       .then((value) => {
-        this.info = { fetchedAt: Date.now(), keyFingerprint: fingerprint, value };
-        this.catalog = {
-          models: value.info.models,
-          routesByModel: value.routesByModel,
-          orderedServers: value.servers,
-          fetchedAt: Date.now(),
-          keyFingerprint: fingerprint,
-        };
+        if (this.infoEpoch === startEpoch) {
+          const fetchedAt = Date.now();
+          this.info = { fetchedAt, keyFingerprint: fingerprint, value };
+          this.catalog = {
+            models: value.info.models,
+            routesByModel: value.routesByModel,
+            orderedServers: value.servers,
+            fetchedAt,
+            keyFingerprint: fingerprint,
+          };
+        }
         return value;
       })
       .finally(() => {
-        this.inflightInfo = null;
+        if (this.inflightInfo === task) {
+          this.inflightInfo = null;
+        }
       });
     this.inflightInfo = task;
+    this.inflightInfoEpoch = startEpoch;
     return task;
   }
 }
@@ -426,6 +425,7 @@ export interface MeshModelRoute {
   isConversational?: boolean;
   modelFamily?: string;
   hasVision?: boolean;
+  isMoe?: boolean;
   parallelSlots?: number;
 }
 
@@ -443,6 +443,8 @@ export interface MeshInfoSnapshot {
   backends: { kind: FleetModelServerKind; label: string; models: string[] }[];
   openaiBaseUrl?: string;
   updatedAt: number;
+  sampledAt?: number;
+  telemetryAgeMs?: number;
 }
 
 function backendPriority(kind: FleetModelServerKind): number {
@@ -502,6 +504,7 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
           ...(detail?.isConversational !== undefined ? { isConversational: detail.isConversational } : {}),
           ...(detail?.modelFamily !== undefined ? { modelFamily: detail.modelFamily } : {}),
           ...(detail?.hasVision !== undefined ? { hasVision: detail.hasVision } : {}),
+          ...(detail?.isMoe !== undefined ? { isMoe: detail.isMoe } : {}),
           ...(detail?.parallelSlots !== undefined ? { parallelSlots: detail.parallelSlots } : {}),
         });
       }
@@ -564,6 +567,7 @@ export async function buildMeshInfo(opts: {
     }
   }
 
+  const sampledAt = hardware.sampledAt ?? Date.now();
   return {
     info: {
       ok: true,
@@ -582,7 +586,9 @@ export async function buildMeshInfo(opts: {
         models: srv.models,
       })),
       ...(openaiBaseUrl ? { openaiBaseUrl } : {}),
-      updatedAt: Date.now(),
+      updatedAt: sampledAt,
+      sampledAt,
+      telemetryAgeMs: 0,
     },
     servers: orderedServers,
     routesByModel,
@@ -917,6 +923,7 @@ export async function handleMeshRequest(
   }
 
   if (method === "GET" && sub === "/info") {
+    const forceRefresh = query.get("refresh") === "1" || query.get("refresh") === "true";
     const { info } = await cache.getInfo({
       version: opts.version,
       localPort: opts.localPort,
@@ -927,9 +934,20 @@ export async function handleMeshRequest(
       exec: opts.exec,
       probe: opts.probe,
       timeoutMs: opts.timeoutMs,
+      forceRefresh,
     });
     if (res.closed || res.destroyed || res.writableEnded) return true;
-    writeJsonResponse(res, 200, info);
+    const ageMs =
+      typeof info.telemetryAgeMs === "number" && Number.isFinite(info.telemetryAgeMs) && info.telemetryAgeMs >= 0
+        ? Math.round(info.telemetryAgeMs)
+        : typeof info.sampledAt === "number"
+          ? Math.max(0, Date.now() - info.sampledAt)
+          : 0;
+    writeJsonResponse(res, 200, info, {
+      headers: {
+        "x-ancilla-telemetry-age-ms": String(ageMs),
+      },
+    });
     return true;
   }
 
@@ -967,6 +985,7 @@ export async function handleMeshRequest(
           ...(route?.isConversational !== undefined ? { is_conversational: route.isConversational } : {}),
           ...(route?.modelFamily !== undefined ? { model_family: route.modelFamily } : {}),
           ...(route?.hasVision !== undefined ? { has_vision: route.hasVision } : {}),
+          ...(route?.isMoe !== undefined ? { is_moe: route.isMoe } : {}),
           ...(route?.parallelSlots !== undefined ? { parallel_slots: route.parallelSlots } : {}),
         };
       }),
@@ -1239,6 +1258,14 @@ export async function handleMeshRequest(
       return true;
     }
 
+    const rawGpuHint = typeof req.headers["x-ancilla-gpu-ids"] === "string" ? req.headers["x-ancilla-gpu-ids"] : null;
+    const requestedGpuIds = rawGpuHint
+      ? rawGpuHint
+          .split(",")
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isInteger(n) && n >= 0)
+      : [];
+
     const acquireLocalBackend = async (): Promise<boolean> => {
       if (!isAncillaLocal || !opts.localRuntime || !localTargetModelId) return true;
       if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
@@ -1246,7 +1273,10 @@ export async function handleMeshRequest(
         return false;
       }
       try {
-        const handle = await opts.localRuntime.ensureModelReady(localTargetModelId, { acquireLease: true });
+        const handle = await opts.localRuntime.ensureModelReady(localTargetModelId, {
+          acquireLease: true,
+          ...(requestedGpuIds.length > 0 ? { gpuIds: requestedGpuIds } : {}),
+        });
         releaseLocalLease = handle.releaseLease ?? handle.acquireRequestLease();
         if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
           releaseCurrentLease();

@@ -21,14 +21,414 @@ import {
   type TokenUsage,
 } from "@ancilla/daemon";
 import { isLocalOrPrivateNetworkUrl } from "../companion/fleet.js";
-import { computeTokenCertainty, evaluateCertaintyGate } from "../providers/localHarness.js";
+import { clampRoundMaxTokens, computeTokenCertainty, evaluateCertaintyGate } from "../providers/localHarness.js";
 import { describeMs, raceStartup } from "../research/startup.js";
 import { approvalSubjectOf, planApproval, recordOf, runTurn, type SessionNotificationHandler, type TurnClock, type TurnSession } from "../research/turn.js";
 import { workerApprovalAllowed } from "../research/sessionWorkerRunner.js";
-import type { BrainTokenLogprob } from "../voice/brain.js";
+import { CONTEXT_OVERFLOW_RE, type BrainTokenLogprob } from "../voice/brain.js";
 
 const DEFAULT_STARTUP_MS = 90_000;
 const VISUAL_ENDPOINT_TIMEOUT_MS = 600_000;
+const DEFAULT_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [200, 600, 1_400];
+const DEFAULT_FAILOVER_BUSY_RETRY_DELAYS_MS: readonly number[] = [150, 400];
+const DEFAULT_REMOTE_HEADER_TIMEOUT_MS = 45_000;
+const DEFAULT_STREAM_STALL_TIMEOUT_MS = 15_000;
+const MAX_RETRY_AFTER_MS = 5_000;
+
+function mergeDirectTokenUsage(a: TokenUsage | null, b: TokenUsage | null): TokenUsage | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec >= 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(sec * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
+function isRetryableBusyResponse(status: number, body: string): boolean {
+  if (CONTEXT_OVERFLOW_RE.test(body)) return false;
+  return status === 503 || status === 409;
+}
+
+class DirectCompletionHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly isContextOverflow = false,
+  ) {
+    super(message);
+    this.name = "DirectCompletionHttpError";
+  }
+}
+
+class DirectCompletionTransportError extends Error {
+  constructor(
+    message: string,
+    readonly isHostDown = true,
+  ) {
+    super(message);
+    this.name = "DirectCompletionTransportError";
+  }
+}
+
+function classifyRunnerFailureKind(
+  errMsg: string,
+  httpStatus?: number,
+  isContextOverflow = false,
+  endpointIsLocalOrTailnet = false,
+): "busy" | "host-down" | "timeout" | "error" {
+  if (isContextOverflow || CONTEXT_OVERFLOW_RE.test(errMsg)) {
+    return "error";
+  }
+  if (
+    httpStatus === 409 ||
+    /\b409\b|runtime_busy|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|currently loading|stopped before request lease/i.test(
+      errMsg,
+    )
+  ) {
+    return "busy";
+  }
+  if (
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    /\b50[234]\b|econnrefused|econnreset|etimedout|enotfound|ehostunreach|epipe|fetch failed|socket hang up|other side closed|could not be reached|timed out starting session|stream stalled|headers timeout|aborted due to timeout/i.test(
+      errMsg,
+    )
+  ) {
+    return "host-down";
+  }
+  if (/timed out|timeout/i.test(errMsg)) {
+    return endpointIsLocalOrTailnet ? "host-down" : "timeout";
+  }
+  return "error";
+}
+
+const REASONING_TAG_PAIRS: ReadonlyArray<readonly [RegExp, RegExp]> = [
+  [/<think>/gi, /<\/think>/i],
+  [/<thought>/gi, /<\/thought>/i],
+  [/<\|thought\|>/gi, /<\|\/thought\|>/i],
+  [/<\|channel>thought/gi, /<channel\|>/i],
+];
+
+function stripReasoningBlocks(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
+    .replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, "")
+    .replace(/<\|thought\|>[\s\S]*?(?:<\|\/thought\|>|$)/gi, "")
+    .replace(/<\|channel>thought[\s\S]*?(?:<channel\|>|$)/gi, "")
+    .trim();
+}
+
+function findUnclosedReasoningPair(text: string): readonly [RegExp, RegExp] | null {
+  for (const pair of REASONING_TAG_PAIRS) {
+    const [openReGlobal, closeRe] = pair;
+    openReGlobal.lastIndex = 0;
+    let lastOpenEnd = -1;
+    let m: RegExpExecArray | null;
+    while ((m = openReGlobal.exec(text)) !== null) {
+      lastOpenEnd = m.index + m[0].length;
+    }
+    if (lastOpenEnd >= 0 && !closeRe.test(text.slice(lastOpenEnd))) {
+      return pair;
+    }
+  }
+  return null;
+}
+
+function hasUnclosedReasoningBlock(text: string): boolean {
+  return findUnclosedReasoningPair(text) !== null;
+}
+
+function stripContinuationClosingReasoningPrefix(
+  continuation: string,
+  priorContent: string,
+  priorReasoning = "",
+): string {
+  const unclosedPair = findUnclosedReasoningPair(priorContent);
+  const pairsToCheck = unclosedPair
+    ? [unclosedPair]
+    : priorReasoning.trim().length > 0
+      ? (() => {
+          const fromReasoning = findUnclosedReasoningPair(priorReasoning);
+          return fromReasoning ? [fromReasoning] : REASONING_TAG_PAIRS;
+        })()
+      : [];
+  if (pairsToCheck.length === 0) return continuation;
+
+  let earliestCut: number | null = null;
+  for (const [openReGlobal, closeRe] of pairsToCheck) {
+    const closeMatch = closeRe.exec(continuation);
+    if (!closeMatch) continue;
+    const openReSingle = new RegExp(openReGlobal.source, "i");
+    const openMatch = openReSingle.exec(continuation);
+    if (openMatch && openMatch.index < closeMatch.index) continue;
+    const cut = closeMatch.index + closeMatch[0].length;
+    if (earliestCut === null || cut < earliestCut) {
+      earliestCut = cut;
+    }
+  }
+  if (earliestCut === null) return continuation;
+  return continuation.slice(earliestCut).trimStart();
+}
+
+function isQwenModelId(modelId: string): boolean {
+  return /\bqwen/i.test(modelId);
+}
+
+function normalizeWireReasoningEffort(
+  modelId: string,
+  effort: ReasoningEffort | null | undefined,
+  localEndpoint: boolean,
+): string | null {
+  if (!effort) return null;
+  if (localEndpoint && isQwenModelId(modelId)) {
+    switch (effort) {
+      case "none":
+        return "off";
+      case "minimal":
+      case "medium":
+        return "low";
+      case "max":
+      case "ultra":
+        return "xhigh";
+      default:
+        return effort;
+    }
+  }
+  return effort;
+}
+
+function escapeControlCharsInsideJsonStrings(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "\n") {
+      out += "\\n";
+    } else if (ch === "\r") {
+      out += "\\r";
+    } else if (ch === "\t") {
+      out += "\\t";
+    } else if (ch.charCodeAt(0) < 0x20) {
+      out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function tryParseJsonObjectCandidate(candidate: string): string | null {
+  const attempts = [candidate, escapeControlCharsInsideJsonStrings(candidate)];
+  for (const base of attempts) {
+    try {
+      const parsed = JSON.parse(base);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return JSON.stringify(parsed);
+      }
+    } catch {
+      // Try closing up to 3 unclosed delimiters if truncated at end
+      let inStr = false;
+      let esc = false;
+      const stack: string[] = [];
+      for (let i = 0; i < base.length; i += 1) {
+        const c = base[i]!;
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === "\\") esc = true;
+          else if (c === '"') inStr = false;
+          continue;
+        }
+        if (c === '"') inStr = true;
+        else if (c === "{") stack.push("}");
+        else if (c === "[") stack.push("]");
+        else if ((c === "}" || c === "]") && stack[stack.length - 1] === c) stack.pop();
+      }
+      if (!inStr && stack.length > 0 && stack.length <= 3) {
+        const repaired = base.replace(/,\s*$/, "") + stack.reverse().join("");
+        try {
+          const parsed = JSON.parse(repaired);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return JSON.stringify(parsed);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isControlJsonObject(jsonStr: string): boolean {
+  try {
+    const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+    return (
+      typeof parsed["action"] === "string" ||
+      typeof parsed["decision"] === "string" ||
+      Array.isArray(parsed["dispatches"]) ||
+      Array.isArray(parsed["assignments"]) ||
+      typeof parsed["synthesisNote"] === "string" ||
+      typeof parsed["synthesisGuidance"] === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractBalancedJsonObjectSpans(text: string): { validBalanced: string[]; unclosedStarts: number[] } {
+  const validBalanced: string[] = [];
+  const unclosedStarts: number[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("{", i);
+    if (start < 0) break;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let matchedEnd = -1;
+    for (let j = start; j < text.length; j += 1) {
+      const ch = text[j]!;
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          matchedEnd = j;
+          break;
+        }
+      }
+    }
+    if (matchedEnd > start) {
+      const parsed = tryParseJsonObjectCandidate(text.slice(start, matchedEnd + 1));
+      if (parsed) {
+        validBalanced.push(parsed);
+        i = matchedEnd + 1;
+      } else {
+        i = start + 1;
+      }
+    } else {
+      unclosedStarts.push(start);
+      i = start + 1;
+    }
+  }
+  return { validBalanced, unclosedStarts };
+}
+
+function pickJsonCandidatesFromText(text: string): { control: string | null; fallback: string | null } {
+  const direct = tryParseJsonObjectCandidate(text);
+  if (direct && isControlJsonObject(direct)) {
+    return { control: direct, fallback: direct };
+  }
+
+  const { validBalanced, unclosedStarts } = extractBalancedJsonObjectSpans(text);
+  let control: string | null = null;
+  for (let i = validBalanced.length - 1; i >= 0; i -= 1) {
+    if (isControlJsonObject(validBalanced[i]!)) {
+      control = validBalanced[i]!;
+      break;
+    }
+  }
+
+  let fallbackOpenTail: string | null = null;
+  for (let i = unclosedStarts.length - 1; i >= 0; i -= 1) {
+    const tail = tryParseJsonObjectCandidate(text.slice(unclosedStarts[i]!));
+    if (!tail) continue;
+    if (!control && isControlJsonObject(tail)) {
+      control = tail;
+    }
+    if (!fallbackOpenTail) fallbackOpenTail = tail;
+  }
+
+  const balancedFallback = validBalanced.length > 0 ? validBalanced[validBalanced.length - 1]! : null;
+  return {
+    control,
+    fallback: direct ?? balancedFallback ?? fallbackOpenTail,
+  };
+}
+
+export function extractValidControlJsonObject(raw: string): string | null {
+  const stripped = stripReasoningBlocks(raw);
+  if (!stripped) return null;
+  const direct = tryParseJsonObjectCandidate(stripped);
+  if (direct && isControlJsonObject(direct)) return direct;
+
+  const fenceMatches = [...stripped.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)];
+  let fallbackFenced: string | null = null;
+  for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+    const block = fenceMatches[i]?.[1]?.trim();
+    if (!block) continue;
+    const candidate = pickJsonCandidatesFromText(block);
+    if (candidate.control) return candidate.control;
+    if (!fallbackFenced && candidate.fallback) fallbackFenced = candidate.fallback;
+  }
+
+  const strippedCandidates = pickJsonCandidatesFromText(stripped);
+  if (strippedCandidates.control) return strippedCandidates.control;
+  return fallbackFenced ?? strippedCandidates.fallback ?? direct;
+}
 
 const READ_ONLY_TOOL_NAMES = new Set([
   "list_folder",
@@ -241,6 +641,10 @@ export interface OrchestratorRunnerHost {
   fetchImpl?: typeof fetch;
   clock?: TurnClock;
   startupMs?: number;
+  transientRetryDelaysMs?: readonly number[];
+  headerTimeoutMs?: number;
+  streamStallMs?: number;
+  controlStallMs?: number;
   log?(message: string): void;
 }
 
@@ -610,9 +1014,15 @@ function summarizeToolActivity(item: Record<string, unknown>): string {
 
 function planReasoningEffortFor(spec: CompiledOrchestratorSpec): ReasoningEffort | null | undefined {
   const supported = spec.profile.supportedReasoningEfforts;
-  if (supported.includes("low")) return "low";
   if (supported.includes("minimal")) return "minimal";
-  if (supported.includes("medium")) return "medium";
+  if (supported.includes("low")) return "low";
+  if (supported.includes("medium") && !isQwenModelId(spec.modelId)) return "medium";
+  if (spec.providerId !== "api") {
+    if (spec.reasoningEffort === "none" || spec.reasoningEffort === "minimal") {
+      return spec.reasoningEffort;
+    }
+    return "low";
+  }
   return spec.reasoningEffort;
 }
 
@@ -663,6 +1073,9 @@ export class MultiProviderOrchestratorRunner {
     suppressThinking?: boolean;
     reasoningEffort?: ReasoningEffort | null;
     requestLogprobs?: boolean;
+    gpuIds?: readonly number[];
+    failoverAvailable?: boolean;
+    onUsage?: (usage: TokenUsage) => void;
     timeoutMs: number;
     signal: AbortSignal;
   }): Promise<{ text: string; usage: TokenUsage | null; certainty: OrchestratorCertaintyMetrics | null }> {
@@ -670,23 +1083,123 @@ export class MultiProviderOrchestratorRunner {
       ? params.endpoint.baseUrl.replace(/\/+$/, "")
       : `${params.endpoint.baseUrl.replace(/\/+$/, "")}/v1`;
     const url = `${v1Base}/chat/completions`;
+    const isLocalMesh = params.endpoint.local && /\/api\/mesh\//i.test(v1Base);
+    const isLocalOrTailnetEndpoint = params.endpoint.local || isLocalOrPrivateNetworkUrl(params.endpoint.baseUrl);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       ...(params.endpoint.apiKey ? { authorization: `Bearer ${params.endpoint.apiKey}` } : {}),
+      ...(isLocalMesh && params.gpuIds && params.gpuIds.length > 0
+        ? { "x-ancilla-gpu-ids": params.gpuIds.join(",") }
+        : {}),
     };
 
-    const postCompletion = async (opts: {
+    const mergeUsage = mergeDirectTokenUsage;
+
+    const deadlineMs = Date.now() + params.timeoutMs;
+    const configuredHeaderCap =
+      this.host.headerTimeoutMs ??
+      (!params.endpoint.local ? DEFAULT_REMOTE_HEADER_TIMEOUT_MS : Number.POSITIVE_INFINITY);
+    const configuredStallMs = Math.max(100, this.host.streamStallMs ?? DEFAULT_STREAM_STALL_TIMEOUT_MS);
+
+    const readBodyWithStallTimeout = async (resp: Response, fallbackText?: string | null): Promise<string> => {
+      if (fallbackText !== null && fallbackText !== undefined) return fallbackText;
+      if (!resp.body) {
+        return await resp.text();
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      const chunks: string[] = [];
+      try {
+        while (true) {
+          if (params.signal.aborted) {
+            throw new Error("Aborted");
+          }
+          const remaining = Math.max(1, deadlineMs - Date.now());
+          const chunkBudget = Math.min(configuredStallMs, remaining);
+          let stallTimer: ReturnType<typeof setTimeout> | null = null;
+          let timedOut = false;
+          const readPromise = reader.read();
+          const result = await new Promise<Awaited<typeof readPromise>>((resolve, reject) => {
+            const onAbort = () => {
+              if (stallTimer) clearTimeout(stallTimer);
+              reject(new Error("Aborted"));
+            };
+            params.signal.addEventListener("abort", onAbort, { once: true });
+            stallTimer = setTimeout(() => {
+              timedOut = true;
+              reject(
+                new DirectCompletionTransportError(
+                  `Direct endpoint stream stalled (ETIMEDOUT) after ${chunkBudget}ms waiting for response data.`,
+                  isLocalOrTailnetEndpoint,
+                ),
+              );
+            }, chunkBudget);
+            stallTimer.unref?.();
+            readPromise.then(
+              (r) => {
+                if (stallTimer) clearTimeout(stallTimer);
+                params.signal.removeEventListener("abort", onAbort);
+                resolve(r);
+              },
+              (err) => {
+                if (stallTimer) clearTimeout(stallTimer);
+                params.signal.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+            );
+          }).catch((err) => {
+            if (timedOut) {
+              void reader.cancel("stream-stall").catch(() => undefined);
+            }
+            throw err;
+          });
+          if (result.done) break;
+          if (result.value && result.value.byteLength > 0) {
+            chunks.push(decoder.decode(result.value, { stream: true }));
+          }
+        }
+        chunks.push(decoder.decode());
+        return chunks.join("");
+      } catch (err) {
+        if (err instanceof DirectCompletionTransportError || params.signal.aborted) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new DirectCompletionTransportError(
+          `Direct endpoint stream reset (ECONNRESET): ${msg}`,
+          isLocalOrTailnetEndpoint,
+        );
+      }
+    };
+
+    type PostOpts = {
       maxTokens: number;
       useSchema: boolean;
       useTemplateKwargs: boolean;
+      useReasoningBudget: boolean;
       useLogprobs: boolean;
       useReasoningEffort: boolean;
       useCachePrompt: boolean;
+      useContinueFinal: boolean;
+      suppressThinkingOverride?: boolean;
+      reasoningEffortOverride?: ReasoningEffort | null;
+      messagesOverride?: Array<Record<string, unknown>>;
       timeoutMs: number;
-    }): Promise<Response> => {
+    };
+
+    const postCompletion = async (opts: PostOpts): Promise<Response> => {
+      const effectiveSuppress = opts.suppressThinkingOverride ?? Boolean(params.suppressThinking);
+      const rawEffort =
+        opts.reasoningEffortOverride !== undefined
+          ? opts.reasoningEffortOverride
+          : effectiveSuppress
+            ? "none"
+            : params.reasoningEffort;
+      const wireEffort = normalizeWireReasoningEffort(params.modelId, rawEffort, params.endpoint.local);
+
       const body: Record<string, unknown> = {
         model: params.modelId,
-        messages: [{ role: "user", content: params.prompt }],
+        messages: opts.messagesOverride ?? [{ role: "user", content: params.prompt }],
         max_tokens: opts.maxTokens,
         ...(opts.useSchema && params.jsonSchema
           ? {
@@ -696,11 +1209,17 @@ export class MultiProviderOrchestratorRunner {
               },
             }
           : {}),
-        ...(opts.useTemplateKwargs && params.endpoint.local
+        ...(opts.useTemplateKwargs && params.endpoint.local && effectiveSuppress
           ? { chat_template_kwargs: { enable_thinking: false } }
           : {}),
-        ...(opts.useReasoningEffort && params.reasoningEffort && params.reasoningEffort !== "none"
-          ? { reasoning_effort: params.reasoningEffort }
+        ...(opts.useReasoningBudget && params.endpoint.local && effectiveSuppress
+          ? { reasoning_budget_tokens: 0 }
+          : {}),
+        ...(opts.useReasoningEffort && wireEffort
+          ? { reasoning_effort: wireEffort }
+          : {}),
+        ...(opts.useContinueFinal && opts.messagesOverride
+          ? { continue_final_message: true, add_generation_prompt: false }
           : {}),
         ...(opts.useLogprobs && params.endpoint.local
           ? { logprobs: true, top_logprobs: 4 }
@@ -709,83 +1228,190 @@ export class MultiProviderOrchestratorRunner {
           ? { cache_prompt: true }
           : {}),
       };
-      return this.doFetch()(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        redirect: "manual",
-        signal: AbortSignal.any([params.signal, AbortSignal.timeout(opts.timeoutMs)]),
-      });
+
+      const headerBudgetMs = Math.max(1, Math.min(opts.timeoutMs, configuredHeaderCap));
+      const reqController = new AbortController();
+      let headerTimedOut = false;
+      const onCallerAbort = () => reqController.abort();
+      if (params.signal.aborted) {
+        reqController.abort();
+      } else {
+        params.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      const headerTimer = setTimeout(() => {
+        headerTimedOut = true;
+        reqController.abort();
+      }, headerBudgetMs);
+      headerTimer.unref?.();
+
+      try {
+        return await this.doFetch()(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          redirect: "manual",
+          signal: reqController.signal,
+        });
+      } catch (err) {
+        if (params.signal.aborted) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (headerTimedOut || err instanceof DOMException && err.name === "TimeoutError" || /aborted due to timeout|headers timeout|timeout/i.test(msg)) {
+          throw new DirectCompletionTransportError(
+            `Direct endpoint headers/request timed out (ETIMEDOUT) after ${headerBudgetMs}ms: ${msg}`,
+            isLocalOrTailnetEndpoint,
+          );
+        }
+        throw new DirectCompletionTransportError(
+          `Direct endpoint transport failure (${/econnrefused|econnreset|etimedout|enotfound|ehostunreach|epipe|fetch failed|socket hang up/i.test(msg) ? "network" : "ECONNRESET"}): ${msg}`,
+          isLocalOrTailnetEndpoint,
+        );
+      } finally {
+        clearTimeout(headerTimer);
+        params.signal.removeEventListener("abort", onCallerAbort);
+      }
     };
 
-    const sendWithFallback = async (opts: {
-      maxTokens: number;
-      useSchema: boolean;
-      useTemplateKwargs: boolean;
-      useLogprobs: boolean;
-      useReasoningEffort: boolean;
-      useCachePrompt: boolean;
-      timeoutMs: number;
-    }): Promise<Response> => {
-      let resp = await postCompletion(opts);
-      if (
-        (resp.status === 400 || resp.status === 422) &&
-        (opts.useSchema || opts.useTemplateKwargs || opts.useLogprobs || opts.useReasoningEffort || opts.useCachePrompt)
-      ) {
-        // Drain body before retrying without provider-specific structured/thinking/logprobs/cache extensions.
-        const errBody = await resp.text().catch(() => "");
+    const retryDelays =
+      this.host.transientRetryDelaysMs ??
+      (params.failoverAvailable ? DEFAULT_FAILOVER_BUSY_RETRY_DELAYS_MS : DEFAULT_TRANSIENT_RETRY_DELAYS_MS);
+    const maxTransientRetries = retryDelays.length;
+    let transientRetriesUsed = 0;
+
+    type CompletionFetchResult = { resp: Response; drainedText: string | null };
+
+    const postWithBusyRetry = async (opts: PostOpts): Promise<CompletionFetchResult> => {
+      while (true) {
+        if (params.signal.aborted) {
+          throw new Error("Aborted");
+        }
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        const resp = await postCompletion({
+          ...opts,
+          timeoutMs: Math.min(opts.timeoutMs, remainingMs),
+        });
+        if (resp.ok || (resp.status !== 409 && resp.status !== 503)) {
+          return { resp, drainedText: null };
+        }
+        const errBody = await readBodyWithStallTimeout(resp).catch(() => "");
         if (
-          opts.useLogprobs &&
-          !/logprob/i.test(errBody) &&
-          ((opts.useTemplateKwargs || opts.useReasoningEffort) &&
-            /chat_template_kwargs|enable_thinking|reasoning_effort/i.test(errBody) ||
-            (opts.useCachePrompt && /cache_prompt/i.test(errBody)))
+          transientRetriesUsed >= maxTransientRetries ||
+          params.signal.aborted ||
+          !isRetryableBusyResponse(resp.status, errBody)
         ) {
-          resp = await postCompletion({
-            ...opts,
-            useSchema: false,
-            useTemplateKwargs: false,
-            useReasoningEffort: false,
-            useCachePrompt: /cache_prompt/i.test(errBody) ? false : opts.useCachePrompt,
-          });
-          if (resp.status === 400 || resp.status === 422) {
-            await resp.text().catch(() => "");
-            resp = await postCompletion({
-              ...opts,
-              useSchema: false,
-              useTemplateKwargs: false,
-              useLogprobs: false,
-              useReasoningEffort: false,
-              useCachePrompt: false,
-            });
-          }
-        } else {
-          resp = await postCompletion({
-            ...opts,
-            useSchema: false,
-            useTemplateKwargs: false,
-            useLogprobs: false,
-            useReasoningEffort: false,
-            useCachePrompt: false,
-          });
+          return { resp, drainedText: errBody };
+        }
+        const baseDelay = retryDelays[transientRetriesUsed] ?? 1_400;
+        const jitterFactor = 0.75 + Math.random() * 0.5;
+        const jittered = Math.max(0, Math.round(baseDelay * jitterFactor));
+        const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.("retry-after") ?? null);
+        const waitMs = retryAfterMs !== null ? Math.max(jittered, retryAfterMs) : jittered;
+        const timeLeft = deadlineMs - Date.now();
+        if (timeLeft <= 50 || waitMs >= timeLeft) {
+          return { resp, drainedText: errBody };
+        }
+        transientRetriesUsed += 1;
+        const slept = await sleepWithAbort(waitMs, params.signal);
+        if (!slept || params.signal.aborted) {
+          throw new Error("Aborted");
         }
       }
-      return resp;
+    };
+
+    const sendWithFallback = async (opts: PostOpts): Promise<CompletionFetchResult> => {
+      let cur: PostOpts = { ...opts };
+      let result = await postWithBusyRetry(cur);
+      for (let stripStep = 0; stripStep < 3; stripStep += 1) {
+        const hasExtensions =
+          cur.useSchema ||
+          cur.useTemplateKwargs ||
+          cur.useReasoningBudget ||
+          cur.useLogprobs ||
+          cur.useReasoningEffort ||
+          cur.useCachePrompt ||
+          cur.useContinueFinal;
+        if ((result.resp.status !== 400 && result.resp.status !== 422) || !hasExtensions) {
+          break;
+        }
+        const errBody = result.drainedText ?? (await readBodyWithStallTimeout(result.resp).catch(() => ""));
+        let changed = false;
+        const next: PostOpts = { ...cur };
+
+        if (cur.useContinueFinal && /continue_final_message|add_generation_prompt/i.test(errBody)) {
+          next.useContinueFinal = false;
+          changed = true;
+        }
+        if (cur.useReasoningBudget && /reasoning_budget/i.test(errBody)) {
+          next.useReasoningBudget = false;
+          changed = true;
+        }
+        if (cur.useReasoningEffort && /reasoning_effort/i.test(errBody)) {
+          next.useReasoningEffort = false;
+          changed = true;
+        }
+        if (cur.useTemplateKwargs && /chat_template_kwargs|enable_thinking/i.test(errBody)) {
+          next.useTemplateKwargs = false;
+          changed = true;
+        }
+        if (cur.useSchema && /response_format|json_schema/i.test(errBody)) {
+          next.useSchema = false;
+          changed = true;
+        }
+        if (cur.useLogprobs && /logprob/i.test(errBody)) {
+          next.useLogprobs = false;
+          changed = true;
+        }
+        if (cur.useCachePrompt && /cache_prompt/i.test(errBody)) {
+          next.useCachePrompt = false;
+          changed = true;
+        }
+
+        if (!changed) {
+          // Opaque 400/422: preserve `chat_template_kwargs` on the first strip pass unless it's the only extension left.
+          const hasNonTemplateExt =
+            cur.useSchema ||
+            cur.useContinueFinal ||
+            cur.useReasoningBudget ||
+            cur.useReasoningEffort ||
+            cur.useLogprobs ||
+            cur.useCachePrompt;
+          if (hasNonTemplateExt) {
+            next.useSchema = false;
+            next.useContinueFinal = false;
+            next.useReasoningBudget = false;
+            next.useReasoningEffort = false;
+            next.useLogprobs = false;
+            next.useCachePrompt = false;
+          } else {
+            next.useTemplateKwargs = false;
+          }
+        }
+        cur = next;
+        result = await postWithBusyRetry(cur);
+      }
+      return result;
     };
 
     const wantSchema = Boolean(params.jsonSchema);
     const wantTemplateKwargs = Boolean(params.suppressThinking && params.endpoint.local);
+    const wantReasoningBudget = Boolean(params.suppressThinking && params.endpoint.local);
     const wantLogprobs = Boolean(params.requestLogprobs && params.endpoint.local);
-    const wantReasoningEffort = Boolean(params.reasoningEffort && params.reasoningEffort !== "none");
+    const wantReasoningEffort = Boolean(
+      (params.reasoningEffort && params.reasoningEffort !== "none") ||
+        (params.suppressThinking && params.endpoint.local),
+    );
     const wantCachePrompt = params.endpoint.local === true;
 
-    const resp = await sendWithFallback({
+    const { resp, drainedText } = await sendWithFallback({
       maxTokens: params.maxTokens,
       useSchema: wantSchema,
       useTemplateKwargs: wantTemplateKwargs,
+      useReasoningBudget: wantReasoningBudget,
       useLogprobs: wantLogprobs,
       useReasoningEffort: wantReasoningEffort,
       useCachePrompt: wantCachePrompt,
+      useContinueFinal: false,
       timeoutMs: params.timeoutMs,
     });
 
@@ -810,9 +1436,13 @@ export class MultiProviderOrchestratorRunner {
       return { parsed, first, content, reasoningContent };
     };
 
-    const rawText = await resp.text();
+    const rawText = await readBodyWithStallTimeout(resp, drainedText);
     if (!resp.ok) {
-      throw new Error(`Endpoint returned HTTP ${resp.status}: ${rawText.slice(0, 260)}`);
+      throw new DirectCompletionHttpError(
+        resp.status,
+        `Endpoint returned HTTP ${resp.status}: ${rawText.slice(0, 260)}`,
+        CONTEXT_OVERFLOW_RE.test(rawText),
+      );
     }
     const initial = parseCompletionPayload(rawText);
     const initialUsage = initial.parsed ? parseDirectUsage(initial.parsed) : null;
@@ -822,68 +1452,151 @@ export class MultiProviderOrchestratorRunner {
     let effectiveReasoning = initial.reasoningContent;
     let effectiveUsage = initialUsage;
 
-    // One-shot recovery when a local thinking model burns its output budget before emitting final answer text
-    // OR truncates a structured JSON schema completion at finish_reason="length".
-    const finishReason = typeof effectiveChoice?.["finish_reason"] === "string" ? effectiveChoice["finish_reason"] : "";
-    const truncatedSchemaJson = Boolean(
-      params.jsonSchema &&
-        finishReason === "length" &&
-        effectiveContent.trim().length > 0 &&
-        (() => {
-          try {
-            JSON.parse(effectiveContent);
-            return false;
-          } catch {
-            return true;
-          }
-        })(),
-    );
-    if (
-      ((!effectiveContent.trim() && effectiveReasoning.trim().length > 0 && !params.suppressThinking && params.endpoint.local) ||
-        truncatedSchemaJson) &&
-      !params.signal.aborted
-    ) {
-      const retryMaxTokens = truncatedSchemaJson
-        ? Math.min(12_288, Math.max(params.maxTokens + 2048, 8192))
-        : Math.min(params.maxTokens, 4096);
-      this.host.log?.(
-        truncatedSchemaJson
-          ? `orchestrator: model "${params.modelId}" truncated structured JSON at ${params.maxTokens} tokens; retrying once with max_tokens=${retryMaxTokens}.`
-          : `orchestrator: model "${params.modelId}" exhausted reasoning budget; retrying once with enable_thinking=false.`,
+    try {
+      // One-shot recovery when a local thinking model burns its output budget before emitting visible answer text
+      // (including unclosed `<think>` / `<|channel>thought` blocks or `reasoning_content` even if suppressThinking
+      // was ignored by an upstream server) OR truncates a structured JSON schema completion at finish_reason="length".
+      const finishReason = typeof effectiveChoice?.["finish_reason"] === "string" ? effectiveChoice["finish_reason"] : "";
+      const visibleInitial = stripReasoningBlocks(effectiveContent);
+      const reasoningExhausted =
+        params.endpoint.local &&
+        !visibleInitial &&
+        (effectiveReasoning.trim().length > 0 ||
+          hasUnclosedReasoningBlock(effectiveContent) ||
+          finishReason === "length");
+      const truncatedSchemaJson = Boolean(
+        params.jsonSchema &&
+          finishReason === "length" &&
+          effectiveContent.trim().length > 0 &&
+          (() => {
+            try {
+              JSON.parse(effectiveContent);
+              return false;
+            } catch {
+              return true;
+            }
+          })(),
       );
-      const retryResp = await sendWithFallback({
-        maxTokens: retryMaxTokens,
-        useSchema: truncatedSchemaJson ? wantSchema : false,
-        useTemplateKwargs: params.endpoint.local,
-        useLogprobs: wantLogprobs,
-        useReasoningEffort: false,
-        useCachePrompt: wantCachePrompt,
-        timeoutMs: Math.min(params.timeoutMs, 120_000),
-      });
-      if (retryResp.ok) {
-        const retryRaw = await retryResp.text();
-        try {
-          const retried = parseCompletionPayload(retryRaw);
-          if (retried.content.trim()) {
-            effectiveChoice = retried.first;
-            effectiveContent = retried.content;
-            effectiveReasoning = "";
-            effectiveUsage = (retried.parsed ? parseDirectUsage(retried.parsed) : null) ?? initialUsage;
+
+      if (
+        (reasoningExhausted || truncatedSchemaJson) &&
+        !params.signal.aborted &&
+        deadlineMs - Date.now() > 50
+      ) {
+        const retryMaxTokens = truncatedSchemaJson
+          ? Math.min(12_288, Math.max(params.maxTokens + 2048, 8192))
+          : Math.min(params.maxTokens, 4096);
+        this.host.log?.(
+          truncatedSchemaJson
+            ? `orchestrator: model "${params.modelId}" truncated structured JSON at ${params.maxTokens} tokens; retrying once with max_tokens=${retryMaxTokens}.`
+            : `orchestrator: model "${params.modelId}" exhausted reasoning budget; retrying with enable_thinking=false.`,
+        );
+
+        let recovered = false;
+        const canContinueFinal =
+          !truncatedSchemaJson &&
+          reasoningExhausted &&
+          (effectiveReasoning.trim().length > 0 || effectiveContent.trim().length > 0);
+
+        if (canContinueFinal) {
+          const contMessages: Array<Record<string, unknown>> = [
+            { role: "user", content: params.prompt },
+            {
+              role: "assistant",
+              content: effectiveContent,
+              ...(effectiveReasoning.trim().length > 0 ? { reasoning_content: effectiveReasoning } : {}),
+            },
+          ];
+          const { resp: contResp, drainedText: contDrained } = await sendWithFallback({
+            maxTokens: retryMaxTokens,
+            useSchema: false,
+            useTemplateKwargs: true,
+            useReasoningBudget: true,
+            useLogprobs: wantLogprobs,
+            useReasoningEffort: true,
+            useCachePrompt: wantCachePrompt,
+            useContinueFinal: true,
+            suppressThinkingOverride: true,
+            reasoningEffortOverride: "none",
+            messagesOverride: contMessages,
+            timeoutMs: Math.min(params.timeoutMs, 120_000, Math.max(1, deadlineMs - Date.now())),
+          });
+          if (contResp.ok) {
+            const contRaw = await readBodyWithStallTimeout(contResp, contDrained);
+            try {
+              const retried = parseCompletionPayload(contRaw);
+              const retryUsage = retried.parsed ? parseDirectUsage(retried.parsed) : null;
+              effectiveUsage = mergeUsage(effectiveUsage, retryUsage);
+              const cleanedCont = stripContinuationClosingReasoningPrefix(
+                retried.content,
+                effectiveContent,
+                effectiveReasoning,
+              );
+              if (stripReasoningBlocks(cleanedCont).length > 0) {
+                effectiveChoice = retried.first;
+                effectiveContent = cleanedCont;
+                effectiveReasoning = "";
+                recovered = true;
+              }
+            } catch {
+              // Fall through to fresh direct-answer fallback
+            }
+          } else {
+            await readBodyWithStallTimeout(contResp, contDrained).catch(() => "");
           }
-        } catch {
-          // Fall through to report the original reasoning exhaustion error
         }
-      } else {
-        await retryResp.text().catch(() => "");
+
+        if (!recovered && !params.signal.aborted && deadlineMs - Date.now() > 50) {
+          const { resp: retryResp, drainedText: retryDrained } = await sendWithFallback({
+            maxTokens: retryMaxTokens,
+            useSchema: truncatedSchemaJson ? wantSchema : false,
+            useTemplateKwargs: params.endpoint.local,
+            useReasoningBudget: params.endpoint.local,
+            useLogprobs: wantLogprobs,
+            useReasoningEffort: params.endpoint.local,
+            useCachePrompt: wantCachePrompt,
+            useContinueFinal: false,
+            suppressThinkingOverride: true,
+            reasoningEffortOverride: "none",
+            timeoutMs: Math.min(params.timeoutMs, 120_000, Math.max(1, deadlineMs - Date.now())),
+          });
+          if (retryResp.ok) {
+            const retryRaw = await readBodyWithStallTimeout(retryResp, retryDrained);
+            try {
+              const retried = parseCompletionPayload(retryRaw);
+              const retryUsage = retried.parsed ? parseDirectUsage(retried.parsed) : null;
+              effectiveUsage = mergeUsage(effectiveUsage, retryUsage);
+              if (stripReasoningBlocks(retried.content).length > 0 || (truncatedSchemaJson && retried.content.trim().length > 0)) {
+                effectiveChoice = retried.first;
+                effectiveContent = retried.content;
+                effectiveReasoning = "";
+                recovered = true;
+              }
+            } catch {
+              // Fall through to report exhaustion
+            }
+          } else {
+            await readBodyWithStallTimeout(retryResp, retryDrained).catch(() => "");
+          }
+        }
+      }
+    } finally {
+      if (effectiveUsage) {
+        params.onUsage?.(effectiveUsage);
       }
     }
 
-    if (!effectiveContent.trim()) {
-      const hasReasoningOnly = effectiveReasoning.trim().length > 0;
+    if (!stripReasoningBlocks(effectiveContent) && !effectiveContent.trim()) {
+      const hasReasoningOnly = effectiveReasoning.trim().length > 0 || hasUnclosedReasoningBlock(effectiveContent);
       throw new Error(
         hasReasoningOnly
           ? `Model "${params.modelId}" exhausted its token budget inside reasoning before emitting a final response.`
           : `Model "${params.modelId}" returned an empty completion.`,
+      );
+    }
+    if (!stripReasoningBlocks(effectiveContent) && (hasUnclosedReasoningBlock(effectiveContent) || effectiveReasoning.trim().length > 0)) {
+      throw new Error(
+        `Model "${params.modelId}" exhausted its token budget inside reasoning before emitting a final response.`,
       );
     }
     const certainty = wantLogprobs ? parseDirectCertainty(effectiveChoice, effectiveContent, effectiveReasoning) : null;
@@ -910,6 +1623,7 @@ export class MultiProviderOrchestratorRunner {
     preserveSymlinks?: boolean;
     warmLeaseKey?: string | null;
     jsonSchema?: Record<string, unknown> | null;
+    expectJsonObject?: boolean;
     disableWeb?: boolean;
     prompt: string;
     reasoningEffort?: CompiledOrchestratorSpec["reasoningEffort"];
@@ -1039,10 +1753,29 @@ export class MultiProviderOrchestratorRunner {
     let outcome: Awaited<ReturnType<typeof runTurn>>;
     let sessionCertainty: OrchestratorCertaintyMetrics | null = null;
     let keepWarm = false;
+    const stallMs = params.control
+      ? (this.host.controlStallMs ??
+        (params.timeoutMs >= 30_000 ? Math.min(45_000, Math.round(params.timeoutMs * 0.5)) : 0))
+      : 0;
+    const stallController = stallMs > 0 ? new AbortController() : null;
+    let stalledOut = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetStallTimer = (): void => {
+      if (!stallController || stallMs <= 0 || stalledOut) return;
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalledOut = true;
+        stallController.abort();
+      }, stallMs);
+    };
+    const turnSignal = stallController ? AbortSignal.any([params.signal, stallController.signal]) : params.signal;
+    if (stallController) {
+      resetStallTimer();
+    }
     try {
       outcome = await runTurn(session, params.prompt, {
         timeoutMs: params.timeoutMs,
-        signal: params.signal,
+        signal: turnSignal,
         subscribe: (sid, handler) => this.host.subscribe(sid, handler),
         ...(this.host.clock ? { clock: this.host.clock } : {}),
         label: params.label,
@@ -1051,6 +1784,7 @@ export class MultiProviderOrchestratorRunner {
         ...(ignoreTurnIds && ignoreTurnIds.size > 0 ? { ignoreTurnIds } : {}),
         log: this.host.log,
         onNotification: (method, notif, control) => {
+          resetStallTimer();
           if (method === "approval/requested") {
             const liveAccess = params.getWorkspaceAccess ? params.getWorkspaceAccess() : params.workspaceAccess;
             const decision = params.control
@@ -1189,16 +1923,48 @@ export class MultiProviderOrchestratorRunner {
         keepWarm = true;
       }
     } finally {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
       if (!keepWarm) {
         if (warmKey) this.warmSessions.delete(warmKey);
         await this.cleanupSessionNow(session.sessionId, params.control);
       }
     }
 
-    // For control planning calls, if the final message has no JSON object but an earlier agentMessage did,
-    // combine them so multi-message CLI leads don't lose their JSON decision to trailing prose.
+    if (stalledOut && !params.signal.aborted && outcome.status === "cancelled") {
+      outcome = {
+        ...outcome,
+        status: "timed_out",
+        error: `Control turn stalled with no activity for ${stallMs}ms.`,
+      };
+    }
+
+    // For control planning calls, validate JSON and scan all agentMessages in reverse (and streamed output)
+    // so multi-message or wrapped/truncated CLI control turns don't fail on trailing prose or unescaped newlines.
     let finalText = outcome.text;
-    if (params.control && agentMessages.length > 1 && !finalText.includes("{")) {
+    if (params.control && params.expectJsonObject) {
+      const parsedFinal = extractValidControlJsonObject(finalText);
+      if (parsedFinal) {
+        finalText = parsedFinal;
+      } else {
+        let recovered: string | null = null;
+        for (let i = agentMessages.length - 1; i >= 0; i -= 1) {
+          recovered = extractValidControlJsonObject(agentMessages[i]!);
+          if (recovered) break;
+        }
+        if (!recovered && agentMessages.length > 1) {
+          recovered = extractValidControlJsonObject(agentMessages.join("\n\n"));
+        }
+        if (!recovered && streamedFull.trim()) {
+          recovered = extractValidControlJsonObject(streamedFull);
+        }
+        if (recovered) {
+          finalText = recovered;
+        }
+      }
+    } else if (params.control && agentMessages.length > 1 && !finalText.includes("{")) {
       const joined = agentMessages.join("\n\n");
       if (joined.includes("{")) finalText = joined;
     }
@@ -1235,17 +2001,37 @@ export class MultiProviderOrchestratorRunner {
     if (direct) {
       const isPlan = req.kind === "plan";
       const startedAtMs = Date.now();
+      const ctxTokens = req.orchestrator.profile.contextWindowTokens ?? 65_536;
+      const maxTokens = clampRoundMaxTokens(
+        isPlan ? 6144 : 10240,
+        ctxTokens,
+        Math.ceil(req.prompt.length / 3),
+      );
+      const effort = isPlan ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort;
+      let usageRecorded = false;
       const result = await this.directChatCompletion({
         endpoint: direct,
         modelId: req.orchestrator.modelId,
         prompt: req.prompt,
-        maxTokens: isPlan ? 6144 : 10240,
+        maxTokens,
         jsonSchema: planJsonSchema,
         suppressThinking: isPlan,
+        reasoningEffort: effort ?? null,
+        onUsage: (usage) => {
+          usageRecorded = true;
+          this.host.recordDirectUsage?.({
+            providerId: req.orchestrator.providerId,
+            accountId: req.orchestrator.accountId,
+            modelId: req.orchestrator.modelId,
+            usage,
+            durationMs: Math.max(0, Date.now() - startedAtMs),
+            kind: req.kind,
+          });
+        },
         timeoutMs: req.timeoutMs,
         signal: req.signal,
       });
-      if (result.usage) {
+      if (!usageRecorded && result.usage) {
         this.host.recordDirectUsage?.({
           providerId: req.orchestrator.providerId,
           accountId: req.orchestrator.accountId,
@@ -1258,7 +2044,15 @@ export class MultiProviderOrchestratorRunner {
       return { text: result.text, usage: result.usage };
     }
 
-    const res = await this.runSessionTurn({
+    const isPlan = req.kind === "plan";
+    const expectPlanJson = isPlan && Boolean(req.expectJsonSchema);
+    const startedAtMs = Date.now();
+    const attempt1TimeoutMs =
+      isPlan && req.timeoutMs >= 20_000
+        ? Math.max(12_000, Math.round(req.timeoutMs * 0.6))
+        : req.timeoutMs;
+
+    let res = await this.runSessionTurn({
       providerId: req.orchestrator.providerId,
       accountId: req.orchestrator.accountId,
       modelId: req.orchestrator.modelId,
@@ -1267,13 +2061,59 @@ export class MultiProviderOrchestratorRunner {
       mode: "pure-inference",
       workspaceAccess: "read-only",
       jsonSchema: planJsonSchema,
+      expectJsonObject: expectPlanJson,
       disableWeb: true,
       prompt: req.prompt,
-      reasoningEffort: req.kind === "plan" ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,
-      timeoutMs: req.timeoutMs,
+      reasoningEffort: isPlan ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,
+      timeoutMs: attempt1TimeoutMs,
       signal: req.signal,
       label: `orchestrator (${req.kind})`,
     });
+
+    const needsPlanJson = expectPlanJson && res.status === "completed" && !extractValidControlJsonObject(res.text);
+    const remainingBudgetMs = req.timeoutMs - (Date.now() - startedAtMs);
+    if (
+      isPlan &&
+      (res.status === "timed_out" || res.status === "failed" || needsPlanJson) &&
+      !req.signal.aborted &&
+      remainingBudgetMs > 2_000
+    ) {
+      const supportedEfforts = req.orchestrator.profile.supportedReasoningEfforts;
+      const retryEffort: ReasoningEffort =
+        supportedEfforts.length === 0 || supportedEfforts.includes("minimal")
+          ? "minimal"
+          : supportedEfforts.includes("low")
+            ? "low"
+            : "none";
+      this.host.log?.(
+        `orchestrator: retrying CLI ${req.kind} turn on ${req.orchestrator.providerId}/${req.orchestrator.modelId} with reasoningEffort=${retryEffort} (${needsPlanJson ? "non-JSON output" : res.status}).`,
+      );
+      const retryPrompt = needsPlanJson
+        ? `${req.prompt}\n\nCRITICAL: Reply immediately with ONLY a single valid JSON object matching the requested schema. No prose, no markdown wrapper, no tool calls.`
+        : req.prompt;
+      const retryRes = await this.runSessionTurn({
+        providerId: req.orchestrator.providerId,
+        accountId: req.orchestrator.accountId,
+        modelId: req.orchestrator.modelId,
+        title: `Orchestrator ${req.kind} (retry)`,
+        control: true,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        jsonSchema: planJsonSchema,
+        expectJsonObject: expectPlanJson,
+        disableWeb: true,
+        prompt: retryPrompt,
+        reasoningEffort: retryEffort,
+        timeoutMs: remainingBudgetMs,
+        signal: req.signal,
+        label: `orchestrator (${req.kind} retry)`,
+      });
+      if (retryRes.status === "completed" && retryRes.text.trim()) {
+        res = retryRes;
+      } else if (res.status !== "completed" || !res.text.trim()) {
+        res = retryRes;
+      }
+    }
 
     if (res.status !== "completed" || !res.text.trim()) {
       throw new Error(res.error ?? `Orchestrator ${req.kind} call ended with ${res.status}.`);
@@ -1483,7 +2323,15 @@ export class MultiProviderOrchestratorRunner {
           (typeof errObj?.["message"] === "string" ? errObj["message"] : null) ??
           (typeof parsed?.["detail"] === "string" ? parsed["detail"] : null) ??
           rawText.slice(0, 300);
-        return { status: "failed", text: "", usage: null, toolCalls: 1, error: `Visual endpoint HTTP ${resp.status}: ${detail}` };
+        const error = `Visual endpoint HTTP ${resp.status}: ${detail}`;
+        return {
+          status: "failed",
+          text: "",
+          usage: null,
+          toolCalls: 1,
+          error,
+          failureKind: classifyRunnerFailureKind(error, resp.status),
+        };
       }
       const data = Array.isArray(parsed?.["data"]) ? (parsed["data"] as unknown[]) : [];
       const first = recordOf(data[0]);
@@ -1512,12 +2360,14 @@ export class MultiProviderOrchestratorRunner {
       if (req.signal.aborted) {
         return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled during visual synthesis." };
       }
+      const error = err instanceof Error ? err.message : String(err);
       return {
         status: "failed",
         text: "",
         usage: null,
         toolCalls: 0,
-        error: err instanceof Error ? err.message : String(err),
+        error,
+        failureKind: classifyRunnerFailureKind(error),
       };
     }
   }
@@ -1533,21 +2383,30 @@ export class MultiProviderOrchestratorRunner {
       const direct = this.host.getDirectOpenAiEndpoint(req.executor.providerId, req.executor.accountId);
       if (direct) {
         req.onProgress?.({ activity: `Inference on ${req.executor.displayLabel}` });
+        const endpointIsLocalOrTailnet = direct.local || isLocalOrPrivateNetworkUrl(direct.baseUrl);
+        let usageRecorded = false;
+        let capturedUsage: TokenUsage | null = null;
+        const startedAtMs = Date.now();
         try {
           const supportedEfforts = req.executor.profile.supportedReasoningEfforts;
+          const isQwenLocal = direct.local && isQwenModelId(req.executor.modelId);
           const effectiveReasoningEffort: ReasoningEffort | null =
             req.executor.reasoningEffort !== null && req.executor.reasoningEffort !== undefined
               ? req.executor.reasoningEffort
               : direct.local && req.executor.profile.supportsReasoning
-                ? supportedEfforts.includes("medium")
-                  ? "medium"
-                  : supportedEfforts.includes("low")
+                ? isQwenLocal
+                  ? supportedEfforts.includes("low")
                     ? "low"
                     : null
+                  : supportedEfforts.includes("medium")
+                    ? "medium"
+                    : supportedEfforts.includes("low")
+                      ? "low"
+                      : null
                 : null;
           const suppressThinking = !req.executor.profile.supportsReasoning || effectiveReasoningEffort === "none";
           const ctxTokens = req.executor.profile.contextWindowTokens;
-          const maxTokens =
+          const desiredMaxTokens =
             req.executor.profile.isConversational === false
               ? 1024
               : ctxTokens && ctxTokens <= 20_000
@@ -1561,7 +2420,9 @@ export class MultiProviderOrchestratorRunner {
                       ? 10_240
                       : 8_192
                   : 4096;
-          const startedAtMs = Date.now();
+          const maxTokens = ctxTokens
+            ? clampRoundMaxTokens(desiredMaxTokens, ctxTokens, Math.ceil(req.prompt.length / 3))
+            : desiredMaxTokens;
           const res = await this.directChatCompletion({
             endpoint: direct,
             modelId: req.executor.modelId,
@@ -1571,10 +2432,24 @@ export class MultiProviderOrchestratorRunner {
             suppressThinking,
             reasoningEffort: effectiveReasoningEffort,
             requestLogprobs: direct.local === true,
+            failoverAvailable: Boolean(req.placement),
+            onUsage: (usage) => {
+              usageRecorded = true;
+              capturedUsage = mergeDirectTokenUsage(capturedUsage, usage);
+              this.host.recordDirectUsage?.({
+                providerId: req.executor.providerId,
+                accountId: req.executor.accountId,
+                modelId: req.executor.modelId,
+                usage,
+                durationMs: Math.max(0, Date.now() - startedAtMs),
+                kind: "executor",
+              });
+            },
+            ...(req.placement?.gpuIds ? { gpuIds: req.placement.gpuIds } : {}),
             timeoutMs: req.timeoutMs,
             signal: req.signal,
           });
-          if (res.usage) {
+          if (!usageRecorded && res.usage) {
             this.host.recordDirectUsage?.({
               providerId: req.executor.providerId,
               accountId: req.executor.accountId,
@@ -1594,14 +2469,21 @@ export class MultiProviderOrchestratorRunner {
           };
         } catch (err) {
           if (req.signal.aborted) {
-            return { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled." };
+            return { status: "cancelled", text: "", usage: capturedUsage, toolCalls: 0, error: "Cancelled." };
           }
+          const error = err instanceof Error ? err.message : String(err);
+          const httpStatus = err instanceof DirectCompletionHttpError ? err.status : undefined;
+          const isContextOverflow = err instanceof DirectCompletionHttpError ? err.isContextOverflow : false;
+          const transportHostDown = err instanceof DirectCompletionTransportError && err.isHostDown;
           return {
             status: "failed",
             text: "",
-            usage: null,
+            usage: capturedUsage,
             toolCalls: 0,
-            error: err instanceof Error ? err.message : String(err),
+            error,
+            failureKind: transportHostDown
+              ? "host-down"
+              : classifyRunnerFailureKind(error, httpStatus, isContextOverflow, endpointIsLocalOrTailnet),
           };
         }
       }
@@ -1640,6 +2522,18 @@ export class MultiProviderOrchestratorRunner {
       filesModified: res.filesModified,
       ...(res.filesRead.length > 0 ? { filesRead: res.filesRead } : {}),
       error: res.error,
+      ...(res.status === "failed" || res.status === "timed_out"
+        ? (() => {
+            const directMeta = this.host.getDirectOpenAiEndpoint(req.executor.providerId, req.executor.accountId);
+            const isLocalOrTailnet = Boolean(directMeta && (directMeta.local || isLocalOrPrivateNetworkUrl(directMeta.baseUrl)));
+            return {
+              failureKind:
+                res.status === "timed_out"
+                  ? classifyRunnerFailureKind(res.error ?? "timed out", undefined, false, isLocalOrTailnet)
+                  : classifyRunnerFailureKind(res.error ?? "", undefined, false, isLocalOrTailnet),
+            };
+          })()
+        : {}),
       ...(res.partialText ? { partialText: res.partialText } : {}),
       ...(res.toolTrace && res.toolTrace.length > 0 ? { toolTrace: res.toolTrace } : {}),
       ...(res.certainty ? { certainty: res.certainty } : {}),

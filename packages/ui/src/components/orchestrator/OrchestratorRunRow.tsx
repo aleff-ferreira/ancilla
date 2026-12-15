@@ -6,10 +6,12 @@ import { providerBadgeName } from "../../model/models.js";
 import {
   ORCHESTRATOR_PHASE_LABEL,
   ORCHESTRATOR_STATUS_LABEL,
+  formatDispatchPlacementLabel,
   orchestratorLive,
   orchestratorParticipationBadgeText,
   orderDispatchesByBlueprint,
   shortExecutionModeLabel,
+  summarizeClaimPool,
   summarizeRunParticipation,
 } from "../../model/orchestrator.js";
 import type {
@@ -277,13 +279,20 @@ function DispatchStatusGlyph({ status }: { status: OrchestratorDispatchView["sta
   }
 }
 
-function ArtifactInspector({
+export function ArtifactInspector({
   dispatch,
   artifact,
 }: {
   dispatch: OrchestratorDispatchView;
   artifact: OrchestratorArtifactView | null;
 }) {
+  const placementLabel = formatDispatchPlacementLabel(dispatch);
+  const overheadMs =
+    typeof dispatch.decisionOverheadMs === "number" && Number.isFinite(dispatch.decisionOverheadMs)
+      ? dispatch.decisionOverheadMs
+      : null;
+  const hasPlacementMeta = Boolean(placementLabel || dispatch.placementReason || overheadMs !== null);
+
   return (
     <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2.5">
@@ -338,6 +347,28 @@ function ArtifactInspector({
         {artifact?.content ? <CopyButton text={artifact.content} label="Copy artifact" /> : null}
       </div>
 
+      {hasPlacementMeta ? (
+        <div
+          data-inspector-placement="true"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-line/60 bg-raised/65 px-2.5 py-1.5 font-mono text-[10.5px] text-muted"
+        >
+          <span className="font-semibold tracking-wider text-subtle uppercase">Placement</span>
+          {placementLabel ? (
+            <span className="rounded bg-cyber-soft/80 px-1.5 py-0.5 text-cyber-text">
+              {placementLabel}
+            </span>
+          ) : null}
+          {dispatch.placementReason ? (
+            <span className="text-fg/90">{dispatch.placementReason}</span>
+          ) : null}
+          {overheadMs !== null ? (
+            <span className="ml-auto text-subtle tabular-nums">
+              {overheadMs < 1 ? overheadMs.toFixed(2) : overheadMs.toFixed(1)} ms
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="flex flex-col gap-1">
         <span className="font-mono text-[10px] font-semibold tracking-wider text-subtle uppercase">
           Delegated Instructions
@@ -356,6 +387,58 @@ function ArtifactInspector({
             </code>
           ))}
         </div>
+      ) : null}
+
+      {((artifact?.atomicClaims?.length ?? 0) > 0 || (artifact?.evidenceSources?.length ?? 0) > 0) ? (
+        <details className="rounded-lg border border-line/60 bg-raised/60 px-2.5 py-2 text-[11px]">
+          <summary className="cursor-pointer font-mono text-[10px] font-semibold tracking-wider text-subtle uppercase">
+            Structured Claims &amp; Evidence Sources ({artifact?.atomicClaims?.length ?? 0} claims · {artifact?.evidenceSources?.length ?? 0} sources)
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            {artifact?.atomicClaims?.length ? (
+              <div className="flex flex-col gap-1">
+                {artifact.atomicClaims.map((cl) => (
+                  <div key={cl.claimId} className="flex flex-wrap items-baseline gap-1.5 text-fg/90">
+                    <span
+                      className={cn(
+                        "rounded px-1 py-0.5 font-mono text-[9.5px] uppercase",
+                        cl.polarity === "refute"
+                          ? "bg-danger-soft text-danger-text"
+                          : cl.polarity === "caveat"
+                            ? "bg-warn-soft text-warn-text"
+                            : "bg-ok-soft/75 text-ok-text",
+                      )}
+                    >
+                      {cl.polarity}
+                    </span>
+                    {cl.isUnshared ? (
+                      <span className="rounded bg-cyber-soft px-1 py-0.5 font-mono text-[9.5px] text-cyber-text">
+                        unshared
+                      </span>
+                    ) : null}
+                    <span className="leading-snug">{cl.statement}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {artifact?.evidenceSources?.length ? (
+              <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5">
+                {artifact.evidenceSources.map((src) => (
+                  <code
+                    key={src.sourceId}
+                    className={cn(
+                      "rounded px-1.5 py-0.5 font-mono text-[10px]",
+                      src.verifiedByTool ? "bg-ok-soft/60 text-ok-text" : "bg-sunken text-muted",
+                    )}
+                    title={src.snippet}
+                  >
+                    {src.locator}
+                  </code>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </details>
       ) : null}
 
       {dispatch.error ? (
@@ -523,8 +606,10 @@ function WaveSection({
 
               {(() => {
                 const valBadge = validityBadgeMeta(artifact?.validityState);
+                const placementLabel = formatDispatchPlacementLabel(d);
                 const hasBadges = Boolean(
-                  d.perspective ||
+                  placementLabel ||
+                    d.perspective ||
                     d.retried ||
                     d.abortedStale ||
                     d.staleRejected ||
@@ -533,8 +618,26 @@ function WaveSection({
                     valBadge,
                 );
                 if (!hasBadges) return null;
+                const placementTitle = [
+                  placementLabel,
+                  d.placementReason ?? null,
+                  typeof d.decisionOverheadMs === "number" && Number.isFinite(d.decisionOverheadMs)
+                    ? `${d.decisionOverheadMs < 1 ? d.decisionOverheadMs.toFixed(2) : d.decisionOverheadMs.toFixed(1)} ms placement`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
                 return (
                   <div className="flex flex-wrap items-center gap-1">
+                    {placementLabel ? (
+                      <span
+                        data-dispatch-placement={placementLabel}
+                        title={placementTitle}
+                        className="rounded bg-cyber-soft/80 px-1.5 py-px font-mono text-[9.5px] text-cyber-text"
+                      >
+                        {placementLabel}
+                      </span>
+                    ) : null}
                     {d.perspective ? (
                       <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted">
                         {d.perspective}
@@ -2013,6 +2116,38 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               </span>
             ) : null}
           </div>
+          {(() => {
+            const cpStats = summarizeClaimPool(run.claimPool);
+            if (
+              !cpStats ||
+              (cpStats.clusterCount === 0 && cpStats.unsharedCount === 0 && cpStats.openFaultLines === 0 && cpStats.resolvedFaultLines === 0)
+            ) {
+              return null;
+            }
+            return (
+              <div className="flex flex-wrap items-center gap-2 border-t border-line/40 pt-1.5 text-[10px]">
+                <span className="rounded bg-raised px-1.5 py-0.5 text-muted">
+                  Clusters {cpStats.clusterCount}
+                </span>
+                <span className="rounded bg-cyber-soft/60 px-1.5 py-0.5 text-cyber-text">
+                  Unshared {cpStats.unsharedCount}
+                </span>
+                <span
+                  className={cn(
+                    "rounded px-1.5 py-0.5",
+                    cpStats.openFaultLines > 0
+                      ? "bg-warn-soft text-warn-text"
+                      : "bg-ok-soft/60 text-ok-text",
+                  )}
+                >
+                  {cpStats.openFaultLines > 0 ? `Open Faults ${cpStats.openFaultLines}` : "Faults Resolved"}
+                </span>
+                <span className="rounded bg-raised px-1.5 py-0.5 text-subtle">
+                  Effective Families {cpStats.effectiveIndependentFamilies}
+                </span>
+              </div>
+            );
+          })()}
           {((run.missionChecklist && run.missionChecklist.length > 0) || (run.hypotheses && run.hypotheses.length > 0)) ? (
             <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5 font-sans text-[10.5px]">
               {(run.missionChecklist ?? []).slice(0, 6).map((item) => (
@@ -2145,6 +2280,30 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               <ShieldCheckIcon size={13} />
               Emergent Synthesis · {run.blueprint.orchestrator.displayLabel}
             </span>
+            {run.synthesisCoherence ? (
+              <span
+                className={cn(
+                  "rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                  !run.synthesisCoherence.passed
+                    ? "bg-warn-soft text-warn-text"
+                    : run.synthesisCoherence.repaired
+                      ? "bg-cyber-soft text-cyber-text"
+                      : "bg-ok-soft/75 text-ok-text",
+                )}
+                title={
+                  run.synthesisCoherence.detectedIssues.length > 0
+                    ? run.synthesisCoherence.detectedIssues.join(" · ")
+                    : `Fragmentation risk ${(run.synthesisCoherence.fragmentationRiskScore * 100).toFixed(0)}%`
+                }
+              >
+                {!run.synthesisCoherence.passed
+                  ? "Fragmentation Warning"
+                  : run.synthesisCoherence.repaired
+                    ? "Repaired"
+                    : "Coherent"}{" "}
+                · Unshared Recall {Math.round(run.synthesisCoherence.unsharedEvidenceRecall * 100)}%
+              </span>
+            ) : null}
             <div className="flex items-center gap-1.5">
               {run.synthesisPath ? (
                 <Button

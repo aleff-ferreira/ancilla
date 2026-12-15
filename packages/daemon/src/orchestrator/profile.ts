@@ -8,6 +8,7 @@ import {
   type CompiledExecutorSpec,
   type CompiledOrchestratorSpec,
   type ExecutorMode,
+  type GpuCohostPackPlan,
   type GpuScheduleGroup,
   type ModelLocality,
   type OrchestratorAgentSelection,
@@ -21,11 +22,137 @@ import {
   type VisualCapability,
 } from "./types.js";
 
-const VRAM_COHOST_HEADROOM_MIB = 2048;
+export const VRAM_COHOST_HEADROOM_MIB = 2048;
+
+export interface LocalGpuPackGroupInput {
+  groupId: string;
+  groupKey: string;
+  estimatedVramMiB: number;
+  isSplittable: boolean;
+}
+
+function canFitNonSplittableOnGpus(nonSplittableVrams: readonly number[], gpuTotals: readonly number[]): boolean {
+  if (nonSplittableVrams.length === 0) return true;
+  if (gpuTotals.length === 0) return false;
+  const remaining = [...gpuTotals];
+  const place = (idx: number): boolean => {
+    if (idx >= nonSplittableVrams.length) return true;
+    const need = nonSplittableVrams[idx]!;
+    const tried = new Set<number>();
+    for (let g = 0; g < remaining.length; g += 1) {
+      const cap = remaining[g]!;
+      if (cap < need || tried.has(cap)) continue;
+      tried.add(cap);
+      remaining[g] = cap - need;
+      if (place(idx + 1)) return true;
+      remaining[g] = cap;
+    }
+    return false;
+  };
+  return place(0);
+}
+
+/**
+ * Packs host-local GPU model groups into co-hostable subsets using First-Fit Decreasing (FFD)
+ * within `totalGpuVramMiB - VRAM_COHOST_HEADROOM_MIB` while verifying that non-splittable models
+ * (transformers / visual pipelines) fit cleanly onto distinct per-GPU VRAM capacities.
+ */
+export function planLocalGpuCohostPacks(
+  groups: readonly LocalGpuPackGroupInput[],
+  hardware?: OrchestratorHardwareInfo | null,
+): GpuCohostPackPlan[] {
+  if (groups.length === 0) return [];
+  if (groups.length === 1) {
+    const only = groups[0]!;
+    return [
+      {
+        packId: "pack-1",
+        groupIds: [only.groupId],
+        groupKeys: [only.groupKey],
+        estimatedVramMiB: only.estimatedVramMiB,
+      },
+    ];
+  }
+
+  const gpuCount = hardware?.gpuCount ?? 0;
+  const totalGpuVramMiB = hardware?.totalGpuVramMiB ?? 0;
+  const effectiveCapacity = totalGpuVramMiB > 0 ? Math.max(0, totalGpuVramMiB - VRAM_COHOST_HEADROOM_MIB) : 0;
+
+  if (gpuCount < 2 || effectiveCapacity <= 0) {
+    return groups.map((g, i) => ({
+      packId: `pack-${i + 1}`,
+      groupIds: [g.groupId],
+      groupKeys: [g.groupKey],
+      estimatedVramMiB: g.estimatedVramMiB,
+    }));
+  }
+
+  const perGpuTotals =
+    hardware?.gpus && hardware.gpus.length > 0
+      ? hardware.gpus.map((g) => Math.max(0, g.memoryTotalMiB))
+      : Array.from({ length: gpuCount }, () => Math.floor(totalGpuVramMiB / gpuCount));
+  const maxSingleGpuVram = perGpuTotals.length > 0 ? Math.max(...perGpuTotals) : 0;
+
+  const canFitGroupsInPack = (candidate: readonly LocalGpuPackGroupInput[]): boolean => {
+    if (candidate.length <= 1) return true;
+    const totalVram = candidate.reduce((sum, g) => sum + g.estimatedVramMiB, 0);
+    if (totalVram > effectiveCapacity) return false;
+    const nonSplittable = candidate
+      .filter((g) => !g.isSplittable)
+      .map((g) => g.estimatedVramMiB)
+      .sort((a, b) => b - a);
+    return canFitNonSplittableOnGpus(nonSplittable, perGpuTotals);
+  };
+
+  const indexed = groups.map((g, origIndex) => ({ g, origIndex }));
+  indexed.sort((a, b) => b.g.estimatedVramMiB - a.g.estimatedVramMiB || a.origIndex - b.origIndex);
+
+  const bins: Array<{ items: Array<{ g: LocalGpuPackGroupInput; origIndex: number }>; firstOrigIndex: number }> = [];
+  for (const entry of indexed) {
+    let bestBin: (typeof bins)[number] | null = null;
+    let bestSpanningCount = Infinity;
+    let bestRemainingHeadroom = -Infinity;
+
+    for (const bin of bins) {
+      const candidate = [...bin.items.map((x) => x.g), entry.g];
+      if (!canFitGroupsInPack(candidate)) continue;
+      const spanningCount = candidate.filter((item) => item.estimatedVramMiB > maxSingleGpuVram).length;
+      const candidateTotal = candidate.reduce((sum, item) => sum + item.estimatedVramMiB, 0);
+      const remainingHeadroom = effectiveCapacity - candidateTotal;
+      if (
+        spanningCount < bestSpanningCount ||
+        (spanningCount === bestSpanningCount && remainingHeadroom > bestRemainingHeadroom)
+      ) {
+        bestBin = bin;
+        bestSpanningCount = spanningCount;
+        bestRemainingHeadroom = remainingHeadroom;
+      }
+    }
+
+    if (bestBin) {
+      bestBin.items.push(entry);
+      bestBin.firstOrigIndex = Math.min(bestBin.firstOrigIndex, entry.origIndex);
+    } else {
+      bins.push({ items: [entry], firstOrigIndex: entry.origIndex });
+    }
+  }
+
+  bins.sort((a, b) => b.items.length - a.items.length || a.firstOrigIndex - b.firstOrigIndex);
+  return bins.map((bin, idx) => {
+    const ordered = [...bin.items].sort((a, b) => a.origIndex - b.origIndex).map((x) => x.g);
+    return {
+      packId: `pack-${idx + 1}`,
+      groupIds: ordered.map((x) => x.groupId),
+      groupKeys: ordered.map((x) => x.groupKey),
+      estimatedVramMiB: ordered.reduce((sum, x) => sum + x.estimatedVramMiB, 0),
+    };
+  });
+}
 
 export interface ProfileInferenceInput {
   providerId: ProviderId;
   modelId: string;
+  canonicalId?: string | null;
   displayLabel?: string | null;
   description?: string | null;
   contextLimit?: number | null;
@@ -75,9 +202,15 @@ function detectVisualCapabilities(modelId: string, rawCaps?: readonly string[]):
   return [...out];
 }
 
-function detectFamily(modelId: string, providerId: ProviderId, explicitFamily?: string | null, isVisualOnly?: boolean): AgentFamily {
+function detectFamily(
+  modelId: string,
+  providerId: ProviderId,
+  explicitFamily?: string | null,
+  isVisualOnly?: boolean,
+  canonicalId?: string | null,
+): AgentFamily {
   if (isVisualOnly) return "visual";
-  const text = `${modelId} ${explicitFamily ?? ""}`.toLowerCase();
+  const text = `${modelId} ${canonicalId ?? ""} ${explicitFamily ?? ""}`.toLowerCase();
   if (text.includes("cellgemma")) return "cellgemma";
   if (text.includes("medgemma")) return "medgemma";
   if (text.includes("muse") || providerId === "muse") return "muse";
@@ -89,6 +222,33 @@ function detectFamily(modelId: string, providerId: ProviderId, explicitFamily?: 
   if (/deepseek/i.test(text)) return "deepseek";
   if (/llama/i.test(text)) return "llama";
   return "other";
+}
+
+/**
+ * Resolves the underlying base architecture lineage used for correlation-group deduplication
+ * (e.g. `medgemma`, `cellgemma`, and `gemma-3` share lineage `"gemma"` even when given distinct
+ * specialist callsigns/families).
+ */
+export function resolveModelLineage(
+  family: AgentFamily,
+  modelId?: string | null,
+  canonicalId?: string | null,
+): AgentFamily {
+  if (family === "medgemma" || family === "cellgemma" || family === "gemma") {
+    return "gemma";
+  }
+  if (family === "other") {
+    const text = `${modelId ?? ""} ${canonicalId ?? ""}`.toLowerCase();
+    if (/gemma/i.test(text)) return "gemma";
+    if (/qwen|qwq/i.test(text)) return "qwen";
+    if (/deepseek/i.test(text)) return "deepseek";
+    if (/llama/i.test(text)) return "llama";
+    if (/claude|sonnet|opus|haiku/i.test(text)) return "claude";
+    if (/gemini/i.test(text)) return "gemini";
+    if (/(?:^|[\s/:_-])(?:gpt|o1|o3|o4|codex)/i.test(text)) return "gpt";
+    if (/muse/i.test(text)) return "muse";
+  }
+  return family;
 }
 
 function inferEstimatedVram(input: ProfileInferenceInput): number | null {
@@ -118,7 +278,8 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
   const visualCapabilities = detectVisualCapabilities(input.modelId, input.capabilities);
   const hasChatCap = (input.capabilities ?? []).some((c) => c === "chat" || c === "text-generation");
   const isVisualOnly = visualCapabilities.length > 0 && !hasChatCap;
-  const family = detectFamily(input.modelId, input.providerId, input.modelFamily, isVisualOnly);
+  const family = detectFamily(input.modelId, input.providerId, input.modelFamily, isVisualOnly, input.canonicalId);
+  const modelLineage = resolveModelLineage(family, input.modelId, input.canonicalId);
   const locality: ModelLocality = input.locality ?? (input.providerId === "api" && /local|workstation/i.test(desc) ? "local" : "cloud");
   const isLocalWeight = locality === "local";
   const estimatedVramMiB = inferEstimatedVram(input);
@@ -127,7 +288,13 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     typeof input.parallelSlots === "number" && Number.isFinite(input.parallelSlots) && input.parallelSlots >= 1
       ? Math.trunc(input.parallelSlots)
       : null;
-  const isMoe = input.isMoe ?? /\bA\d+B\b|moe|mot\b/i.test(`${input.modelId} ${input.description ?? ""}`);
+  const isKnownMoeFamily =
+    family === "medgemma" ||
+    /\bqwen4\b/i.test(`${lower} ${(input.canonicalId ?? "").trim().toLowerCase()}`);
+  const isMoe =
+    input.isMoe ??
+    (/\bA\d+B\b|moe|mot\b/i.test(`${input.modelId} ${input.canonicalId ?? ""} ${input.description ?? ""}`) ||
+      isKnownMoeFamily);
 
   const supportedReasoningEfforts = [...(input.supportedReasoningEfforts ?? [])];
   const defaultReasoningEffort = input.defaultReasoningEffort ?? null;
@@ -368,6 +535,7 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
 
   return {
     family,
+    modelLineage,
     tier,
     domains: [...domains],
     contextWindowTokens,
@@ -790,7 +958,8 @@ export function compileTeamBlueprint(params: {
   }
   const cohostGroups: GpuScheduleGroup[] = [];
   const localHostGroups: GpuScheduleGroup[] = [];
-  for (const { group, executors: groupExecs, isLocalHost } of localGroupsMap.values()) {
+  const localPackInputs: LocalGpuPackGroupInput[] = [];
+  for (const [groupKey, { group, executors: groupExecs, isLocalHost }] of localGroupsMap.entries()) {
     const hasVisualMode = groupExecs.some((ex) => ex.executionMode === "visual");
     const hasVisionModel = groupExecs.some((ex) => ex.profile.hasVision);
     const declaredSlots = groupExecs
@@ -806,13 +975,13 @@ export function compileTeamBlueprint(params: {
     } else if (minDeclaredSlots !== null && minDeclaredSlots <= 1) {
       maxGroupParallel = 1;
       serializationReason = isLocalHost ? "local runtime exposes 1 inference slot" : "self-hosted peer exposes 1 inference slot";
-    } else if (hasVisionModel) {
+    } else if (minDeclaredSlots !== null) {
+      maxGroupParallel = Math.max(1, Math.min(4, minDeclaredSlots));
+    } else if (hasVisionModel && groupExecs.some((ex) => ex.executionMode !== "pure-inference")) {
       maxGroupParallel = 1;
       serializationReason = isLocalHost
         ? "multimodal vision encoder & KV prefill contention on shared local model"
         : "multimodal vision encoder & KV prefill contention on shared self-hosted peer model";
-    } else if (minDeclaredSlots !== null) {
-      maxGroupParallel = Math.max(1, Math.min(4, minDeclaredSlots));
     } else if (isLocalHost && gpuCount <= 1 && group.estimatedVramMiB >= 16_000) {
       maxGroupParallel = 1;
       serializationReason = "heavy local model on single GPU";
@@ -824,14 +993,26 @@ export function compileTeamBlueprint(params: {
     cohostGroups.push(group);
     if (isLocalHost) {
       localHostGroups.push(group);
+      localPackInputs.push({
+        groupId: group.groupId,
+        groupKey,
+        estimatedVramMiB: group.estimatedVramMiB,
+        isSplittable: groupExecs.every((ex) => ex.executionMode !== "visual" && ex.profile.supportsTools),
+      });
     }
   }
   const sumLocalVram = localHostGroups.reduce((acc, g) => acc + g.estimatedVramMiB, 0);
-  const effectiveCapacity = totalGpuVramMiB > 0 ? totalGpuVramMiB - VRAM_COHOST_HEADROOM_MIB : 0;
-  const canAllCohost =
-    localHostGroups.length <= 1 || (effectiveCapacity > 0 && sumLocalVram <= effectiveCapacity && gpuCount >= 2);
+  const cohostPacks = planLocalGpuCohostPacks(localPackInputs, params.hardware);
+  const packIdByGroupId = new Map<string, string>();
+  for (const pack of cohostPacks) {
+    for (const gid of pack.groupIds) {
+      packIdByGroupId.set(gid, pack.packId);
+    }
+  }
+  const canAllCohost = localHostGroups.length <= 1 || cohostPacks.length <= 1;
   for (const g of localHostGroups) {
     g.canCohostWithAll = canAllCohost;
+    g.cohostGroupId = packIdByGroupId.get(g.groupId) ?? null;
   }
   const localBatchingActive = localHostGroups.length > 1 && !canAllCohost;
 
@@ -839,10 +1020,10 @@ export function compileTeamBlueprint(params: {
     totalGpuVramMiB,
     gpuCount,
     cohostGroups,
+    cohostPacks,
     localBatchingActive,
-    estimatedPeakLocalVramMiB: canAllCohost
-      ? sumLocalVram
-      : localHostGroups.reduce((max, g) => Math.max(max, g.estimatedVramMiB), 0),
+    estimatedPeakLocalVramMiB:
+      cohostPacks.length > 0 ? Math.max(...cohostPacks.map((p) => p.estimatedVramMiB)) : 0,
   };
 
   // Detect active emergent synergy mechanics.
@@ -997,14 +1178,19 @@ export function compileTeamBlueprint(params: {
         directive: "Local models fit simultaneously on your GPUs; dispatch them in parallel within the same wave without weight eviction.",
       });
     } else {
+      const hasSubsetCohosting = cohostPacks.some((p) => p.groupIds.length >= 2);
       warnings.push(
-        `Combined local executor VRAM (~${(sumLocalVram / 1024).toFixed(1)} GiB) exceeds ${totalGpuVramMiB > 0 ? `${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM` : "single-load GPU capacity"}; Ancilla will automatically batch local weight groups sequentially while running cloud agents in parallel.`,
+        hasSubsetCohosting
+          ? `Combined local executor VRAM (~${(sumLocalVram / 1024).toFixed(1)} GiB) exceeds ${totalGpuVramMiB > 0 ? `${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM` : "single-load GPU capacity"}; Ancilla will co-host compatible subsets across ${cohostPacks.length} packs while running cloud agents in parallel.`
+          : `Combined local executor VRAM (~${(sumLocalVram / 1024).toFixed(1)} GiB) exceeds ${totalGpuVramMiB > 0 ? `${(totalGpuVramMiB / 1024).toFixed(1)} GiB VRAM` : "single-load GPU capacity"}; Ancilla will automatically batch local weight groups sequentially while running cloud agents in parallel.`,
       );
       synergies.push({
         id: "syn-gpu-batch",
         kind: "gpu-cohost-scheduling",
-        title: "VRAM-Aware Local Weight Batching",
-        summary: `Automatically batches same-weight tasks together and sequences incompatible local weights cleanly to prevent GPU OOM or swap thrashing.`,
+        title: hasSubsetCohosting ? "VRAM-Aware Subset Co-Hosting & Batching" : "VRAM-Aware Local Weight Batching",
+        summary: hasSubsetCohosting
+          ? `Co-hosts compatible local weight subsets concurrently across ${cohostPacks.length} packs and sequences remaining weights cleanly to prevent GPU OOM or swap thrashing.`
+          : `Automatically batches same-weight tasks together and sequences incompatible local weights cleanly to prevent GPU OOM or swap thrashing.`,
         agents: localHostAgents,
         directive: "Group tasks targeting the same local model within the same wave so its loaded weights and KV slots are reused before switching weights.",
       });

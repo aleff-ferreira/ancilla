@@ -1,7 +1,11 @@
 import { computeSemanticDigest, extractFileReferencesFromText } from "./resilience.js";
+import { resolveModelLineage } from "./profile.js";
 import type { ProviderIsolationTier } from "../providers/types.js";
 import type {
+  AgentFamily,
+  AtomicClaim,
   CompiledExecutorSpec,
+  EvidenceSourceRef,
   ExecutorMode,
   OrchestratorArtifact,
   OrchestratorCertaintyMetrics,
@@ -171,13 +175,17 @@ export function isIndependentVerification(params: {
     const verifier = nonVisual.find((e) => e.agentKey === params.verifierAgentKey);
     const target = nonVisual.find((e) => e.agentKey === params.targetAgentKey);
     if (verifier && target) {
+      const lineageOf = (e: CompiledExecutorSpec): AgentFamily =>
+        e.profile.modelLineage ?? resolveModelLineage(e.profile.family, e.modelId, e.canonicalId);
+      const targetLineage = lineageOf(target);
+      const verifierLineage = lineageOf(verifier);
       const hasCrossFamilyPeer = nonVisual.some(
         (e) =>
           e.agentKey !== target.agentKey &&
-          e.profile.family !== target.profile.family &&
+          lineageOf(e) !== targetLineage &&
           !(params.unavailableAgentKeys?.has(e.agentKey)),
       );
-      if (hasCrossFamilyPeer && verifier.profile.family === target.profile.family) {
+      if (hasCrossFamilyPeer && verifierLineage === targetLineage) {
         return false;
       }
     }
@@ -731,6 +739,20 @@ export function parseWaveDecision(
     const supersedesArtifactId = rawSupersedes ? (extractKnownArtifactIds(rawSupersedes)[0] ?? null) : null;
     const rawHedgeFor = typeof rec["hedgeForArtifactId"] === "string" ? rec["hedgeForArtifactId"] : null;
     const hedgeForArtifactId = rawHedgeFor ? (extractKnownArtifactIds(rawHedgeFor)[0] ?? null) : null;
+    const currentIdx = dispatches.length;
+    const dependsOnDispatchIndices = Array.isArray(rec["dependsOnDispatchIndices"])
+      ? [
+          ...new Set(
+            rec["dependsOnDispatchIndices"].filter(
+              (depIdx): depIdx is number =>
+                typeof depIdx === "number" &&
+                Number.isInteger(depIdx) &&
+                depIdx >= 0 &&
+                depIdx < currentIdx,
+            ),
+          ),
+        ]
+      : [];
 
     usedWaveKeys.add(resolved.agentKey);
     dispatches.push({
@@ -739,6 +761,7 @@ export function parseWaveDecision(
       instructions,
       mode,
       dependsOnArtifacts,
+      ...(dependsOnDispatchIndices.length > 0 ? { dependsOnDispatchIndices } : {}),
       verifyArtifactId,
       expectedOutput,
       ...(perspective ? { perspective } : {}),
@@ -877,22 +900,81 @@ export function parseWaveDecision(
 
 const IMAGE_LINK_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 
+const METADATA_BOUNDARY_RE =
+  /^\s*(?:[-*•]\s*)?(?:\*{1,2}|`)?(?:confidence|verdict|files?\s+(?:modified|changed|touched|created)|rationale)\b(?:\*{1,2}|`)?\s*[:=-]/i;
+
 function extractSectionLines(text: string, headingPattern: RegExp): string[] {
   const lines = text.split(/\r?\n/);
   let capturing = false;
+  let fenceDelim: string | null = null;
   const out: string[] = [];
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (/^#{1,4}\s+/.test(trimmed) || /^\*\*[A-Z][A-Z\s/_-]+:?\*\*$/i.test(trimmed)) {
-      const normalized = trimmed.replace(/^#+\s*/, "").replace(/^\*\*|\*\*$/g, "").replace(/:$/, "").trim();
+    const fenceMatch = /^(```+|~~~+)/.exec(trimmed);
+    if (fenceMatch) {
+      const mark = fenceMatch[1]![0]!;
+      const len = fenceMatch[1]!.length;
+      if (fenceDelim === null) {
+        fenceDelim = mark.repeat(len);
+      } else if (fenceDelim[0] === mark && len >= fenceDelim.length && trimmed === mark.repeat(len)) {
+        fenceDelim = null;
+      }
+      continue;
+    }
+    if (fenceDelim !== null) continue;
+
+    const mdHeadingMatch = /^#{1,4}\s+(.+)$/.exec(trimmed);
+    const boldHeadingMatch = /^\*{1,2}([^*\n]{2,80}?)\*{1,2}\s*:?\s*(.*)$/.exec(trimmed);
+    const plainLabelMatch =
+      !mdHeadingMatch && !boldHeadingMatch ? /^([A-Za-z][A-Za-z\s/_-]{1,40}):\s*(.*)$/.exec(trimmed) : null;
+
+    if (mdHeadingMatch) {
+      const normalized = mdHeadingMatch[1]!
+        .replace(/^\*\*|\*\*$/g, "")
+        .replace(/`+/g, "")
+        .replace(/:.*$/, "")
+        .trim();
       if (headingPattern.test(normalized)) {
         capturing = true;
         continue;
       }
       if (capturing) break;
+      continue;
     }
+
+    if (boldHeadingMatch) {
+      const label = boldHeadingMatch[1]!.replace(/:$/, "").trim();
+      const remainder = (boldHeadingMatch[2] ?? "").replace(/^\s*:\s*/, "").trim();
+      if (headingPattern.test(label)) {
+        capturing = true;
+        if (remainder && remainder.toLowerCase() !== "none" && remainder !== "—") {
+          out.push(remainder.slice(0, 320));
+          if (out.length >= 12) break;
+        }
+        continue;
+      }
+      if (capturing) break;
+    }
+
+    if (plainLabelMatch) {
+      const label = plainLabelMatch[1]!.trim();
+      const remainder = (plainLabelMatch[2] ?? "").trim();
+      if (headingPattern.test(label)) {
+        capturing = true;
+        if (remainder && remainder.toLowerCase() !== "none" && remainder !== "—") {
+          out.push(remainder.slice(0, 320));
+          if (out.length >= 12) break;
+        }
+        continue;
+      }
+      if (capturing && METADATA_BOUNDARY_RE.test(trimmed)) break;
+    }
+
     if (!capturing) continue;
     if (!trimmed) continue;
+    if (METADATA_BOUNDARY_RE.test(trimmed) || /^---+$/.test(trimmed)) {
+      break;
+    }
     const bullet = trimmed.replace(/^[-*•]\s+|^\d+\.\s+/, "").trim();
     if (bullet && bullet.toLowerCase() !== "none" && bullet !== "—") {
       out.push(bullet.slice(0, 320));
@@ -903,12 +985,18 @@ function extractSectionLines(text: string, headingPattern: RegExp): string[] {
 }
 
 function extractConfidence(text: string): "high" | "medium" | "low" | null {
-  const inline = /(?:\*{1,2})?\bconfidence(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?\s*(high|medium|low)\b/i.exec(text);
+  const inline =
+    /^\s*(?:[-*•>#]+\s*)?(?:\*{1,2}|`)?\bconfidence\b(?:\s*[:=-]\s*(?:\*{1,2}|`)?|(?:\*{1,2}|`)?\s*[:=-])\s*(?:\*{1,2}|`)?\s*(high|medium|low)\b(?:\*{1,2}|`)?/im.exec(
+      text,
+    );
   if (inline) {
     const v = inline[1]!.toLowerCase();
     return v === "high" || v === "medium" || v === "low" ? v : null;
   }
-  const heading = /^#{1,4}\s*confidence\s*\n+\s*(?:[-*]\s*)?(?:\*{1,2})?(high|medium|low)\b/im.exec(text);
+  const heading =
+    /^#{1,4}\s*(?:\*{1,2}|`)?confidence(?:\*{1,2}|`)?\s*:?\s*\n+\s*(?:[-*•]\s*)?(?:\*{1,2}|`)?(high|medium|low)\b/im.exec(
+      text,
+    );
   if (heading) {
     const v = heading[1]!.toLowerCase();
     return v === "high" || v === "medium" || v === "low" ? v : null;
@@ -917,7 +1005,7 @@ function extractConfidence(text: string): "high" | "medium" | "low" | null {
 }
 
 const NEGATED_OR_RESOLVED_FINDING_RE =
-  /(?:^|\b)(?:(?:no|zero|0|without|neither|none of the)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|issues?|flaws?|bugs?|warnings?|gaps?|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?)(?:\s*(?:,|or|and|nor)\s*(?:no\s+)?(?:[a-z0-9_-]+\s+){0,2}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|issues?|flaws?|bugs?|warnings?|gaps?|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?))*|(?:fixed|resolved|addressed|cleared|corrected|eliminated)\s+(?:all\s+|every\s+|the\s+|this\s+|that\s+)?(?:contradict\w*|issues?|flaws?|bugs?|warnings?|gaps?|edge\s+cases?)|(?:not|never|isn't|aren't|wasn't|weren't)\s+(?:contradict\w*|falsif\w*|incorrect|flaw\w*|missing\b))\b/gi;
+  /(?:^|\b)(?:(?:no|zero|0|without|neither|none of the)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|race\s+condition|issues?|flaws?|bugs?|warnings?|gaps?|bypass\w*|deadlock\w*|leak\w*|crash\w*|regress\w*|vulnerab\w*|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?)(?:\s*(?:,|or|and|nor)\s*(?:no\s+)?(?:[a-z0-9_-]+\s+){0,2}?(?:contradict\w*|falsif\w*|incorrect(?:\s+claims?)?|fatal\s+flaw\w*|critical\s+bug\w*|race\s+condition|issues?|flaws?|bugs?|warnings?|gaps?|bypass\w*|deadlock\w*|leak\w*|crash\w*|regress\w*|vulnerab\w*|missing(?:\s+[a-z0-9_-]+)?|edge\s+cases?))*|(?:fixed|resolved|addressed|cleared|corrected|eliminated)\s+(?:all\s+|every\s+|the\s+|this\s+|that\s+)?(?:contradict\w*|race\s+condition|issues?|flaws?|bugs?|warnings?|gaps?|bypass\w*|deadlock\w*|leak\w*|crash\w*|regress\w*|vulnerab\w*|edge\s+cases?)|(?:not|never|isn't|aren't|wasn't|weren't)\s+(?:contradict\w*|falsif\w*|incorrect|flaw\w*|bypass\w*|broken|vulnerab\w*|missing\b))\b/gi;
 
 function normalizeParsedVerdict(raw: string): VerificationVerdict | null {
   const lower = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -953,44 +1041,79 @@ function tryExtractJsonVerdict(text: string): VerificationVerdict | null {
   return null;
 }
 
-export function extractVerdictWithMeta(
+export function classifyVerificationVerdict(
   text: string,
   isVerification: boolean,
-): { verdict: VerificationVerdict | null; fallback: boolean } {
-  if (!isVerification) return { verdict: null, fallback: false };
-  const jsonVerdict = tryExtractJsonVerdict(text);
-  if (jsonVerdict) return { verdict: jsonVerdict, fallback: false };
+): { verdict: VerificationVerdict | null; fallback: boolean; ambiguous: boolean } {
+  if (!isVerification) return { verdict: null, fallback: false, ambiguous: false };
+  const cleaned = stripThinkBlocks(text);
+  const jsonVerdict = tryExtractJsonVerdict(cleaned);
+  if (jsonVerdict) return { verdict: jsonVerdict, fallback: false, ambiguous: false };
 
-  const inline = /(?:\*{1,2})?\bverdict(?:\*{1,2})?\s*[:=-]\s*(?:\*{1,2})?\s*(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b/i.exec(text);
-  const heading = /^#{1,4}\s*verdict\s*\n+\s*(?:[-*]\s*)?(?:\*{1,2})?(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b/im.exec(text);
+  const inline =
+    /(?:\*{1,2}|`|"|')?\bverdict(?:\s*[:=-]\s*(?:\*{1,2}|`|"|')?|(?:\*{1,2}|`|"|')?\s*[:=-])\s*(?:\*{1,2}|`|"|')?\s*(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b(?:\*{1,2}|`|"|')?/i.exec(
+      cleaned,
+    );
+  const heading =
+    /^#{1,4}\s*(?:\*{1,2}|`|"|')?verdict(?:\*{1,2}|`|"|')?\s*:?\s*\n+\s*(?:[-*]\s*)?(?:\*{1,2}|`|"|')?(verified|issues[-_\s]?found|contradicted|pass|passed|fail|failed)\b(?:\*{1,2}|`|"|')?/im.exec(
+      cleaned,
+    );
   const m = inline ?? heading;
   if (m) {
     const normalized = normalizeParsedVerdict(m[1]!);
-    if (normalized) return { verdict: normalized, fallback: false };
+    if (normalized) return { verdict: normalized, fallback: false, ambiguous: false };
   }
 
   // Strip explicitly negated or resolved findings before scanning heuristic issue keywords
   // so phrases like "No contradictions or incorrect claims found" or "fixed the bug" never trigger false failures.
-  const stripped = stripThinkBlocks(text).replace(NEGATED_OR_RESOLVED_FINDING_RE, " ");
+  const stripped = cleaned.replace(NEGATED_OR_RESOLVED_FINDING_RE, " ");
   if (/\b(?:contradict\w*|falsif\w*|incorrect|critical bug\w*|fatal flaw\w*)\b/i.test(stripped)) {
-    return { verdict: "contradicted", fallback: true };
+    return { verdict: "contradicted", fallback: true, ambiguous: false };
   }
-  if (/\b(?:issue\w*|flaw\w*|bug\w*|warning\w*|gap\w*|missing|edge case\w*)\b/i.test(stripped)) {
-    return { verdict: "issues-found", fallback: true };
+  if (
+    /\b(?:issue\w*|flaw\w*|bug\w*|warning\w*|gap\w*|missing|edge case\w*|race\s+condition|bypass\w*|deadlock\w*|leak\w*|crash\w*|regress\w*|vulnerab\w*|broken|invalid\w*)\b/i.test(
+      stripped,
+    )
+  ) {
+    return { verdict: "issues-found", fallback: true, ambiguous: false };
   }
   if (
     /\b(?:verified|confirmed accurate|all checks pass(?:ed)?|passes? all checks|no contradictions|no issues found|zero issues|looks good|lgtm)\b/i.test(
-      text,
+      cleaned,
     )
   ) {
-    return { verdict: "verified", fallback: true };
+    return { verdict: "verified", fallback: true, ambiguous: false };
   }
   // Ambiguous prose with no explicit verdict or clean confirmation defaults conservatively to issues-found.
-  return { verdict: "issues-found", fallback: true };
+  return { verdict: "issues-found", fallback: true, ambiguous: true };
+}
+
+export function extractVerdictWithMeta(
+  text: string,
+  isVerification: boolean,
+): { verdict: VerificationVerdict | null; fallback: boolean } {
+  const meta = classifyVerificationVerdict(text, isVerification);
+  return { verdict: meta.verdict, fallback: meta.fallback };
+}
+
+export function isActionableVerificationIssue(
+  v: Pick<
+    OrchestratorArtifact,
+    "verdict" | "verdictParseFallback" | "verdictParseAmbiguous" | "uncertainties" | "keyFindings"
+  >,
+): boolean {
+  if (v.verdict === "contradicted") return true;
+  if (v.verdict !== "issues-found") return false;
+  if (!v.verdictParseFallback) return true;
+  if (v.uncertainties.length > 0) return true;
+  if (v.verdictParseAmbiguous === false) return true;
+  if (v.verdictParseAmbiguous === true) return false;
+  // Legacy artifact without verdictParseAmbiguous flag:
+  return v.keyFindings.length > 0;
 }
 
 export function extractVerdict(text: string, isVerification: boolean): VerificationVerdict | null {
-  return extractVerdictWithMeta(text, isVerification).verdict;
+  return classifyVerificationVerdict(text, isVerification).verdict;
 }
 
 function buildCompactSummary(text: string, keyFindings: readonly string[]): string {
@@ -1004,9 +1127,235 @@ function buildCompactSummary(text: string, keyFindings: readonly string[]): stri
   return (paragraphs[0] ?? text.trim()).slice(0, 280);
 }
 
+const SIGNED_TOKEN_RE = /(?:^|[\s(,;\[])([+-][A-Za-z][A-Za-z0-9_-]{1,24})\b/g;
+const INLINE_PATH_LINE_RE =
+  /(?:^|[\s(`"'[])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8}(?::\d+(?:-\d+)?)?)/g;
+const SALIENT_PROSE_CUE_RE =
+  /\b(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?\s*(?:ms|s|us|ns|kb|mb|gb|gib|mib|hz|x)\b|\d+\.\d+\b|p\s*[<=>]\s*0?\.\d+|n\s*=\s*\d+|\d{1,2}:\d{2}|v\d+(?:\.\d+)*|because|causes?|caused|leads?\s+to|correlat\w*|inhibit\w*|activat\w*|repress\w*|reliev\w*|suppress\w*|increas\w*|decreas\w*|deplet\w*|downregulat\w*|upregulat\w*|contrary|however|whereas|bypass\w*|error|bug\w*|flaw\w*|fails?|fail(?:ed|ing|ure)|mismatch|drops?|dropped|confirmed|verified|triggers?|triggered|amplif\w*|stall\w*|contradict\w*|counterexample|race\s+condition|deadlock\w*|leak\w*)\b/i;
+const PROSE_NEGATED_NOMINAL_RE =
+  /\b(?:no|zero|0|without|free\s+of)\s+(?:[a-z0-9_-]+\s+){0,2}?(?:anomal\w*|error\w*|issue\w*|bug\w*|fail\w*|fault\w*|mismatch\w*|conflict\w*|leak\w*|stall\w*|warning\w*|regress\w*)\b/gi;
+const PROSE_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "onto", "upon",
+  "have", "has", "had", "was", "were", "are", "been", "being", "will", "would",
+  "could", "should", "about", "after", "before", "under", "over", "between",
+  "through", "during", "while", "where", "when", "which", "their", "there",
+  "these", "those", "such", "than", "then", "also", "only", "some", "each",
+]);
+const EPISTEMIC_HEDGE_RE =
+  /\b(?:uncertain\w*|may|might|could|likely|limited|small\s+sample|n\s*=\s*\d+|unknown|cannot\s+verify|not\s+performed|no\s+independent|missing|caveat|however|preliminary|unverified)\b/i;
+const CLAIM_NEGATION_RE =
+  /\b(?:not|never|no|none|neither|nor|cannot|can't|doesn't|does not|didn't|did not|isn't|is not|aren't|false|refutes?|contradict\w*|absent|fails?\s+to)\b/i;
+const CLAIM_CAVEAT_RE = /\b(?:caveat|uncertain|may|might|could|tentative|partial|limited)\b/i;
+const DOWNREGULATION_CUE_RE =
+  /\b(?:downregulat\w*|inhibit\w*|suppress\w*|repress\w*|deplet\w*|silenc\w*|knocked\s+out|ablat\w*|negative\s+for)\b/i;
+
+const DIFF_CODE_ASSIGN_OR_CALL_RE =
+  /^[+-](?![+-])\s*(?:(?:const|let|var|function|class|import|export|return|if|else|for|while|type|interface|def|async|await|try|catch|throw)\b.*|[A-Za-z_$][\w$.]*\s*(?:[+\-*/]?=|===|!==|==|!=|<=|>=|=>|\+\+|--)\s*.*|[A-Za-z_$][\w$.]*\([^)]*\)\s*[;{]?\s*$|.*[;{}]\s*$|\/\/.*|\/\*.*|\*\/.*)/;
+
+function stripCodeAndDiffBlocksForTokens(text: string): string {
+  const withoutFences = text
+    .replace(/```[\s\S]*?```/g, "\n")
+    .replace(/```[\s\S]*$/g, "\n")
+    .replace(/~~~[\s\S]*?~~~/g, "\n")
+    .replace(/~~~[\s\S]*$/g, "\n");
+  const out: string[] = [];
+  let inDiffHunk = false;
+  for (const line of withoutFences.split(/\r?\n/)) {
+    if (/^@@\s*-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@/.test(line) || /^@@[^\n]*@@/.test(line)) {
+      inDiffHunk = true;
+      continue;
+    }
+    if (/^(?:diff --git |index [0-9a-f]+\.\.[0-9a-f]+|(?:\+\+\+|---)\s+\S+)/.test(line)) {
+      inDiffHunk = true;
+      continue;
+    }
+    if (inDiffHunk) {
+      if (/^\s*$/.test(line) || !/^[+\- \\]/.test(line)) {
+        inDiffHunk = false;
+        if (!/^\s*$/.test(line)) out.push(line);
+      }
+      continue;
+    }
+    if (DIFF_CODE_ASSIGN_OR_CALL_RE.test(line)) {
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+function extractSignedMarkerLists(text: string): { pos: string[]; neg: string[] } {
+  const pos: string[] = [];
+  const neg: string[] = [];
+  SIGNED_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SIGNED_TOKEN_RE.exec(text)) !== null) {
+    const tok = m[1]!;
+    const stem = tok.slice(1).toLowerCase();
+    if (tok.startsWith("+")) pos.push(stem);
+    else if (tok.startsWith("-")) neg.push(stem);
+  }
+  return { pos, neg };
+}
+
+function inferClaimPolarity(statement: string): AtomicClaim["polarity"] {
+  if (/^Negative\/downregulated markers:/i.test(statement)) return "refute";
+  if (CLAIM_NEGATION_RE.test(statement)) return "refute";
+  const { pos, neg } = extractSignedMarkerLists(statement);
+  if (neg.length > 0 && pos.length === 0) return "refute";
+  if (DOWNREGULATION_CUE_RE.test(statement)) return "refute";
+  if (CLAIM_CAVEAT_RE.test(statement)) return "caveat";
+  return "assert";
+}
+
+function tryExtractTier1JsonBlock(text: string): {
+  keyFindings: string[];
+  claims: string[];
+  rawAtomicClaims: Array<{
+    statement: string;
+    polarity?: AtomicClaim["polarity"];
+    confidence?: AtomicClaim["confidence"];
+    evidenceSourceIds?: string[];
+  }>;
+  uncertainties: string[];
+  unsharedEvidence: string[];
+  rawEvidenceSources: Array<{
+    kind?: EvidenceSourceRef["kind"];
+    locator: string;
+    snippet?: string;
+    verifiedByTool?: boolean;
+  }>;
+  confidence: "high" | "medium" | "low" | null;
+} | null {
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  const fenced: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = fenceRe.exec(text)) !== null) {
+    if (m[1]?.trim()) fenced.push(m[1].trim());
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    fenced.push(trimmed);
+  }
+  for (let i = fenced.length - 1; i >= 0; i -= 1) {
+    const cand = fenced[i]!;
+    if (!cand.includes("{")) continue;
+    for (const attempt of [cand, sanitizeJsonCandidate(cand)]) {
+      try {
+        const parsed = JSON.parse(attempt) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const rec = parsed as Record<string, unknown>;
+        const hasStructuredField =
+          Array.isArray(rec["keyFindings"]) ||
+          Array.isArray(rec["claims"]) ||
+          Array.isArray(rec["atomicClaims"]) ||
+          Array.isArray(rec["uncertainties"]) ||
+          Array.isArray(rec["evidenceSources"]) ||
+          Array.isArray(rec["unsharedEvidence"]) ||
+          Array.isArray(rec["counterexamples"]);
+        if (!hasStructuredField) continue;
+
+        const cleanStrList = (val: unknown, cap = 12): string[] =>
+          Array.isArray(val)
+            ? val
+                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                .map((x) => x.trim().slice(0, 320))
+                .slice(0, cap)
+            : [];
+
+        const keyFindings = cleanStrList(rec["keyFindings"], 12);
+        const counterexamples = cleanStrList(rec["counterexamples"], 8);
+        const rawClaims = Array.isArray(rec["claims"]) ? rec["claims"] : [];
+        const stringClaims = rawClaims
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim().slice(0, 320));
+        const rawAtomicClaims: Array<{
+          statement: string;
+          polarity?: AtomicClaim["polarity"];
+          confidence?: AtomicClaim["confidence"];
+          evidenceSourceIds?: string[];
+        }> = [];
+        for (const item of [...(Array.isArray(rec["atomicClaims"]) ? rec["atomicClaims"] : []), ...rawClaims]) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const cr = item as Record<string, unknown>;
+          const statement = typeof cr["statement"] === "string" ? cr["statement"].trim().slice(0, 360) : "";
+          if (!statement) continue;
+          const pol = cr["polarity"] === "assert" || cr["polarity"] === "caveat" || cr["polarity"] === "refute"
+            ? cr["polarity"]
+            : undefined;
+          const conf = cr["confidence"] === "high" || cr["confidence"] === "medium" || cr["confidence"] === "low"
+            ? cr["confidence"]
+            : undefined;
+          const srcIds = Array.isArray(cr["evidenceSourceIds"])
+            ? cr["evidenceSourceIds"].filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+            : undefined;
+          rawAtomicClaims.push({ statement, polarity: pol, confidence: conf, evidenceSourceIds: srcIds });
+        }
+        const mergedClaims = [
+          ...stringClaims,
+          ...rawAtomicClaims.map((c) => c.statement.slice(0, 320)),
+        ].slice(0, 12);
+        const uncertainties = [
+          ...cleanStrList(rec["uncertainties"], 12),
+          ...counterexamples.filter((ce) => !keyFindings.includes(ce)),
+        ].slice(0, 12);
+        const unsharedEvidence = cleanStrList(rec["unsharedEvidence"], 10);
+
+        const rawEvidenceSources: Array<{
+          kind?: EvidenceSourceRef["kind"];
+          locator: string;
+          snippet?: string;
+          verifiedByTool?: boolean;
+        }> = [];
+        if (Array.isArray(rec["evidenceSources"])) {
+          for (const es of rec["evidenceSources"]) {
+            if (typeof es === "string" && es.trim()) {
+              rawEvidenceSources.push({ locator: es.trim().slice(0, 200) });
+            } else if (es && typeof es === "object" && !Array.isArray(es)) {
+              const er = es as Record<string, unknown>;
+              const locator = typeof er["locator"] === "string" ? er["locator"].trim().slice(0, 200) : "";
+              if (!locator) continue;
+              const kind =
+                er["kind"] === "file" ||
+                er["kind"] === "tool" ||
+                er["kind"] === "harbor" ||
+                er["kind"] === "citation" ||
+                er["kind"] === "data-token" ||
+                er["kind"] === "reasoning"
+                  ? er["kind"]
+                  : undefined;
+              rawEvidenceSources.push({
+                kind,
+                locator,
+                snippet: typeof er["snippet"] === "string" ? er["snippet"].trim().slice(0, 280) : undefined,
+                verifiedByTool: typeof er["verifiedByTool"] === "boolean" ? er["verifiedByTool"] : undefined,
+              });
+            }
+          }
+        }
+        const rawConf = typeof rec["confidence"] === "string" ? rec["confidence"].trim().toLowerCase() : "";
+        const confidence = rawConf === "high" || rawConf === "medium" || rawConf === "low" ? rawConf : null;
+        return {
+          keyFindings: keyFindings.length > 0 ? keyFindings : mergedClaims.slice(0, 6),
+          claims: mergedClaims,
+          rawAtomicClaims,
+          uncertainties,
+          unsharedEvidence,
+          rawEvidenceSources,
+          confidence,
+        };
+      } catch {
+        // Hardening Note #9: truncated or malformed non-schema JSON safely falls back to Tier 2/3.
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Distills an executor's raw text output into a structured Blackboard artifact while preserving
- * full content, inline visual Markdown links, modified files, uncertainties, and verification verdict.
+ * full content, inline visual Markdown links, modified files, uncertainties, atomic claims,
+ * evidence source refs, and verification verdict.
  */
 export function buildBlackboardArtifact(params: {
   artifactId: string;
@@ -1020,6 +1369,7 @@ export function buildBlackboardArtifact(params: {
   extraMediaMarkdown?: readonly string[];
   extraFilesModified?: readonly string[];
   extraFilesRead?: readonly string[];
+  toolTrace?: readonly string[];
   explicitDecisionDigest?: string | null;
   certainty?: OrchestratorCertaintyMetrics | null;
   perspective?: string | null;
@@ -1031,11 +1381,181 @@ export function buildBlackboardArtifact(params: {
   createdAt: string;
 }): OrchestratorArtifact {
   const content = stripThinkBlocks(params.rawText);
-  const keyFindings = extractSectionLines(content, /^key\s+findings|findings|highlights|takeaways$/i);
-  const explicitClaims = extractSectionLines(content, /^claims|assertions|verified\s+facts|evidence$/i);
-  const claims = (explicitClaims.length > 0 ? explicitClaims : keyFindings).slice(0, 8);
+
+  // 3-Tier Multi-Format Extraction Cascade: Tier 1 (json-block) -> Tier 2 (headings) -> Tier 3 (prose-fallback)
+  const tier1 = tryExtractTier1JsonBlock(content);
+  const tier2KeyFindings = extractSectionLines(
+    content,
+    /^(?:key\s+findings|findings|highlights|takeaways|summary\s+of\s+findings|analysis|diagnosis|recommendations)$/i,
+  );
+  const tier2ExplicitClaims = extractSectionLines(
+    content,
+    /^(?:claims|atomic\s+claims|assertions|verified\s+facts|evidence|hypotheses)$/i,
+  );
+  const tier2Uncertainties = extractSectionLines(
+    content,
+    /^(?:uncertaint(?:y|ies)|open\s+questions|risks?|caveats|limitations|gaps)$/i,
+  );
   const parsedFiles = extractSectionLines(content, /^files?\s+(?:modified|changed|touched|created)$/i);
-  const uncertainties = extractSectionLines(content, /^uncertaint(?:y|ies)|open\s+questions|risks?|caveats$/i);
+
+  let extractionMethod: OrchestratorArtifact["extractionMethod"] = "headings";
+  let keyFindings: string[] = [];
+  let explicitClaims: string[] = [];
+  let uncertainties: string[] = [];
+  let unsharedEvidence: string[] = [];
+
+  if (
+    tier1 &&
+    (tier1.keyFindings.length > 0 || tier1.claims.length > 0 || tier1.rawAtomicClaims.length > 0)
+  ) {
+    extractionMethod = "json-block";
+    keyFindings = tier1.keyFindings;
+    explicitClaims = tier1.claims;
+    uncertainties = tier1.uncertainties.length > 0 ? tier1.uncertainties : tier2Uncertainties;
+    unsharedEvidence = tier1.unsharedEvidence;
+  } else if (tier2KeyFindings.length > 0 || tier2ExplicitClaims.length > 0) {
+    extractionMethod = "headings";
+    keyFindings = tier2KeyFindings;
+    explicitClaims = tier2ExplicitClaims;
+    uncertainties = tier2Uncertainties;
+  } else {
+    extractionMethod = "prose-fallback";
+    uncertainties = [...tier2Uncertainties];
+  }
+
+  // Always scan stripped prose for signed domain tokens (data-token refs), and synthesize directional
+  // findings when Tier 1/2 yielded nothing (Hardening Note #8: strip code & unified diffs first).
+  const strippedForTokens = stripCodeAndDiffBlocksForTokens(content);
+  const posTokens: string[] = [];
+  const negTokens: string[] = [];
+  const seenTokens = new Set<string>();
+  SIGNED_TOKEN_RE.lastIndex = 0;
+  let tokMatch: RegExpExecArray | null;
+  while ((tokMatch = SIGNED_TOKEN_RE.exec(strippedForTokens)) !== null) {
+    const tok = tokMatch[1]!;
+    if (seenTokens.has(tok)) continue;
+    seenTokens.add(tok);
+    if (tok.startsWith("+")) posTokens.push(tok);
+    else if (tok.startsWith("-")) negTokens.push(tok);
+  }
+  const signedTokens = [...posTokens, ...negTokens];
+
+  if (extractionMethod === "prose-fallback") {
+    const proseFindings: string[] = [];
+    if (signedTokens.length >= 2) {
+      if (posTokens.length > 0) {
+        proseFindings.push(`Positive/upregulated markers: ${posTokens.slice(0, 10).join(", ")}`);
+      }
+      if (negTokens.length > 0) {
+        proseFindings.push(`Negative/downregulated markers: ${negTokens.slice(0, 10).join(", ")}`);
+      }
+    }
+    const candidateLines = strippedForTokens
+      .split(/\r?\n/)
+      .flatMap((line) => line.split(/(?<=[.!?])\s+/))
+      .map((s) => s.replace(/^[-*•#>\d.\s]+/, "").trim())
+      .filter((s) => s.length >= 16 && !METADATA_BOUNDARY_RE.test(s) && !/^---+$/.test(s));
+
+    const nLines = candidateLines.length;
+    if (nLines > 0) {
+      const tplCounts = new Map<string, number>();
+      const tokenDf = new Map<string, number>();
+      const lineData = candidateLines.map((sentence, idx) => {
+        const tpl = sentence
+          .toLowerCase()
+          .replace(/^\[[^\]\n]{1,40}\]\s*/, "")
+          .replace(/\d+/g, "#")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 120);
+        tplCounts.set(tpl, (tplCounts.get(tpl) ?? 0) + 1);
+        const toks = [
+          ...new Set(
+            sentence
+              .toLowerCase()
+              .replace(/^\[[^\]\n]{1,40}\]\s*/, "")
+              .replace(/\d+/g, "#")
+              .replace(/[^a-z0-9_#./:-]+/g, " ")
+              .split(/\s+/)
+              .map((t) => t.replace(/^[:./-]+|[:./-]+$/g, ""))
+              .filter((t) => t.length >= 3 && t !== "#" && !PROSE_STOPWORDS.has(t)),
+          ),
+        ];
+        for (const t of toks) {
+          tokenDf.set(t, (tokenDf.get(t) ?? 0) + 1);
+        }
+        return { sentence, idx, tpl, toks };
+      });
+
+      const scored = lineData
+        .map((item) => {
+          const cueText = item.sentence
+            .replace(/^\[[^\]\n]{1,40}\]\s*/, "")
+            .replace(PROSE_NEGATED_NOMINAL_RE, " ");
+          const hasCue = SALIENT_PROSE_CUE_RE.test(cueText);
+          const hasFileRef = /[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8}/.test(cueText);
+          const hasIdent =
+            /\b(?:[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+|[a-z][a-z0-9]+(?:_[a-z0-9]+)+)\b|(?:^|[\s(,;\[])[+-][A-Za-z][A-Za-z0-9_-]{1,24}\b/.test(
+              cueText,
+            );
+          const tplCount = tplCounts.get(item.tpl) ?? 1;
+          const idfScore =
+            nLines >= 4 && item.toks.length > 0
+              ? Math.min(
+                  10,
+                  item.toks
+                    .map((t) => Math.log((nLines + 1) / ((tokenDf.get(t) ?? 1) + 1)))
+                    .sort((a, b) => b - a)
+                    .slice(0, 5)
+                    .reduce((s, v) => s + v, 0),
+                )
+              : 0;
+          const score =
+            (hasCue ? 8 : 0) +
+            (hasFileRef ? 7 : 0) +
+            (hasIdent ? 5 : 0) +
+            idfScore -
+            (tplCount > 1 ? 5 * Math.log2(tplCount) : 0);
+          const admitted = score > 0 && (hasCue || hasFileRef || hasIdent || (tplCount === 1 && idfScore >= 4.5));
+          return { ...item, score, admitted };
+        })
+        .filter((item) => item.admitted)
+        .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+
+      const slots = Math.max(0, 12 - proseFindings.length);
+      const picked: Array<{ idx: number; clipped: string }> = [];
+      const seenClips = new Set<string>(proseFindings);
+      for (const item of scored) {
+        if (picked.length >= slots) break;
+        const clipped = item.sentence.slice(0, 320);
+        if (!seenClips.has(clipped)) {
+          seenClips.add(clipped);
+          picked.push({ idx: item.idx, clipped });
+        }
+      }
+      picked.sort((a, b) => a.idx - b.idx);
+      for (const p of picked) {
+        proseFindings.push(p.clipped);
+      }
+    }
+    keyFindings = proseFindings.slice(0, 12);
+
+    if (uncertainties.length === 0) {
+      const hedgeOut: string[] = [];
+      for (const sentence of candidateLines) {
+        if (hedgeOut.length >= 6) break;
+        if (EPISTEMIC_HEDGE_RE.test(sentence)) {
+          const clipped = sentence.slice(0, 320);
+          if (!hedgeOut.includes(clipped)) {
+            hedgeOut.push(clipped);
+          }
+        }
+      }
+      uncertainties = hedgeOut;
+    }
+  }
+
+  const claims = (explicitClaims.length > 0 ? explicitClaims : keyFindings).slice(0, 12);
 
   const mediaSet = new Set<string>(params.extraMediaMarkdown ?? []);
   let m: RegExpExecArray | null;
@@ -1054,12 +1574,153 @@ export function buildBlackboardArtifact(params: {
   ]);
 
   const certainty = params.certainty ?? null;
-  const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : extractConfidence(content);
-  const verdictMeta = extractVerdictWithMeta(content, Boolean(params.verifyArtifactId));
+  const parsedConf = tier1?.confidence ?? extractConfidence(content);
+  const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : parsedConf;
+  const verdictMeta = classifyVerificationVerdict(content, Boolean(params.verifyArtifactId));
   const verdict = verdictMeta.verdict;
   const summary = buildCompactSummary(content, keyFindings);
   const filesModified = [...filesSet];
   const filesRead = [...filesReadSet];
+
+  // Assemble deduplicated EvidenceSourceRef[]
+  const evidenceSources: EvidenceSourceRef[] = [];
+  const seenSourceKeys = new Set<string>();
+  const pushSource = (ref: Omit<EvidenceSourceRef, "sourceId">): void => {
+    if (evidenceSources.length >= 32) return;
+    const normKey = `${ref.kind}:${ref.locator.toLowerCase()}`;
+    if (seenSourceKeys.has(normKey)) return;
+    seenSourceKeys.add(normKey);
+    evidenceSources.push({
+      sourceId: `src:${params.artifactId}:${evidenceSources.length + 1}`,
+      ...ref,
+    });
+  };
+
+  for (const f of filesModified) {
+    pushSource({
+      kind: "file",
+      locator: f,
+      snippet: `Modified file ${f}`,
+      verifiedByTool: true,
+    });
+  }
+  for (const f of filesRead) {
+    const verifiedByTool = Boolean(params.extraFilesRead?.includes(f));
+    pushSource({
+      kind: "file",
+      locator: f,
+      snippet: `${verifiedByTool ? "Read via tool" : "Referenced file"} ${f}`,
+      verifiedByTool,
+    });
+  }
+  if (params.harbor) {
+    const h = params.harbor;
+    pushSource({
+      kind: "harbor",
+      locator: `harbor:${h.id}`,
+      snippet: `${h.stage} ${h.status}${h.executedTests !== null ? ` (${h.passedTests ?? 0}/${h.executedTests})` : ""}`.slice(0, 280),
+      verifiedByTool: h.status === "passed" && !h.hostEscapeDetected && h.tamperedPaths.length === 0,
+    });
+  }
+  for (const tr of params.toolTrace ?? []) {
+    const clean = tr.trim();
+    if (!clean) continue;
+    pushSource({
+      kind: "tool",
+      locator: clean.slice(0, 120),
+      snippet: clean.slice(0, 280),
+      verifiedByTool: true,
+    });
+  }
+  INLINE_PATH_LINE_RE.lastIndex = 0;
+  let spanMatch: RegExpExecArray | null;
+  while ((spanMatch = INLINE_PATH_LINE_RE.exec(content)) !== null) {
+    const span = spanMatch[1]!;
+    const baseFile = span.replace(/:\d+(?:-\d+)?$/, "");
+    pushSource({
+      kind: "file",
+      locator: span,
+      snippet: `Inline span ${span}`,
+      verifiedByTool: Boolean(params.extraFilesRead?.includes(baseFile) || filesModified.includes(baseFile)),
+    });
+  }
+  for (const tok of signedTokens.slice(0, 16)) {
+    pushSource({
+      kind: "data-token",
+      locator: tok,
+      snippet: `Signed marker token ${tok}`,
+      verifiedByTool: false,
+    });
+  }
+  for (const es of tier1?.rawEvidenceSources ?? []) {
+    pushSource({
+      kind: es.kind ?? "citation",
+      locator: es.locator,
+      snippet: es.snippet ?? es.locator,
+      verifiedByTool: es.verifiedByTool ?? false,
+    });
+  }
+
+  // Construct AtomicClaim[]
+  const lineage =
+    params.executor.profile.modelLineage ??
+    resolveModelLineage(params.executor.profile.family, params.executor.modelId, params.executor.canonicalId);
+  const correlationGroup = `family:${lineage}`;
+  const canonicalModelId = params.executor.canonicalId ?? params.executor.modelId;
+
+  const linkEvidenceIds = (statement: string): string[] => {
+    const lowerStmt = statement.toLowerCase();
+    const matched = evidenceSources
+      .filter((src) => {
+        const locLower = src.locator.toLowerCase();
+        const baseLoc = locLower.replace(/:\d+(?:-\d+)?$/, "");
+        return lowerStmt.includes(locLower) || (baseLoc.length >= 4 && lowerStmt.includes(baseLoc));
+      })
+      .map((s) => s.sourceId);
+    if (matched.length > 0) return matched.slice(0, 6);
+    const toolBacked = evidenceSources.filter((s) => s.verifiedByTool).slice(0, 3).map((s) => s.sourceId);
+    return toolBacked;
+  };
+
+  const atomicClaims: AtomicClaim[] = [];
+  if (tier1 && tier1.rawAtomicClaims.length > 0) {
+    for (const rc of tier1.rawAtomicClaims.slice(0, 16)) {
+      atomicClaims.push({
+        claimId: `${params.artifactId}:C${atomicClaims.length + 1}`,
+        artifactId: params.artifactId,
+        agentKey: params.executor.agentKey,
+        canonicalModelId,
+        correlationGroup,
+        statement: rc.statement.slice(0, 360),
+        polarity: rc.polarity ?? inferClaimPolarity(rc.statement),
+        confidence: rc.confidence ?? confidence,
+        evidenceSourceIds:
+          rc.evidenceSourceIds && rc.evidenceSourceIds.length > 0
+            ? rc.evidenceSourceIds
+            : linkEvidenceIds(rc.statement),
+        isUnshared: false,
+      });
+    }
+  } else {
+    const claimTexts = (explicitClaims.length > 0 ? explicitClaims : keyFindings).slice(0, 16);
+    for (const text of claimTexts) {
+      const statement = text.trim().slice(0, 360);
+      if (!statement) continue;
+      atomicClaims.push({
+        claimId: `${params.artifactId}:C${atomicClaims.length + 1}`,
+        artifactId: params.artifactId,
+        agentKey: params.executor.agentKey,
+        canonicalModelId,
+        correlationGroup,
+        statement,
+        polarity: inferClaimPolarity(statement),
+        confidence,
+        evidenceSourceIds: linkEvidenceIds(statement),
+        isUnshared: false,
+      });
+    }
+  }
+
   const decisionDigest = computeSemanticDigest({
     text: content,
     claims,
@@ -1084,6 +1745,10 @@ export function buildBlackboardArtifact(params: {
     content,
     keyFindings,
     ...(claims.length > 0 ? { claims } : {}),
+    ...(atomicClaims.length > 0 ? { atomicClaims } : {}),
+    ...(unsharedEvidence.length > 0 ? { unsharedEvidence } : {}),
+    ...(evidenceSources.length > 0 ? { evidenceSources } : {}),
+    extractionMethod,
     filesModified,
     ...(filesRead.length > 0 ? { filesRead } : {}),
     mediaMarkdown: [...mediaSet],
@@ -1098,7 +1763,12 @@ export function buildBlackboardArtifact(params: {
     ...(params.taintTags && params.taintTags.length > 0 ? { taintTags: [...new Set(params.taintTags)] } : {}),
     ...(params.isolationTier ? { isolationTier: params.isolationTier } : {}),
     ...(params.hostEscapeDetected ? { hostEscapeDetected: true } : {}),
-    ...(verdictMeta.fallback ? { verdictParseFallback: true } : {}),
+    ...(verdictMeta.fallback
+      ? {
+          verdictParseFallback: true,
+          verdictParseAmbiguous: verdictMeta.ambiguous,
+        }
+      : {}),
     decisionDigest,
     createdAt: params.createdAt,
   };

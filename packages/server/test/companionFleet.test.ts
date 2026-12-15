@@ -323,7 +323,7 @@ describe("Companion Tailscale fleet discovery and local hardware telemetry", () 
     assert.equal(parsed.modelDetails["google/cellgemma-e4b"]?.isConversational, false);
 
     assert.equal(parsed.modelDetails["qwen4"]?.contextLength, 65536);
-    assert.deepEqual(parsed.modelDetails["qwen4"]?.supportedReasoningEfforts, ["none", "low", "medium", "high", "xhigh"]);
+    assert.deepEqual(parsed.modelDetails["qwen4"]?.supportedReasoningEfforts, ["none", "low", "high", "xhigh"]);
     assert.equal(parsed.modelDetails["qwen4"]?.defaultReasoningEffort, null);
     assert.equal(parsed.modelDetails["qwen4"]?.supportsTools, true);
     assert.equal(parsed.modelDetails["qwen4"]?.isConversational, true);

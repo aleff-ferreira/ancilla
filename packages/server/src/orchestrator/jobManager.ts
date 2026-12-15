@@ -13,6 +13,7 @@ import {
   type OrchestratorRunView,
   type OrchestratorTaskProfile,
   type OrchestratorWorkspaceAccess,
+  type PlacementCoordinator,
   type VerifiedSkillCandidate,
   type WorkspaceTxnManager,
 } from "@ancilla/daemon";
@@ -47,6 +48,7 @@ export interface OrchestratorJobManagerOptions {
   writeSynthesis?(thread: OrchestratorThreadContext, record: OrchestratorRunRecord, synthesis: string): Promise<string | null>;
   txnManager?: WorkspaceTxnManager | null;
   onVerifiedSkill?(candidate: VerifiedSkillCandidate): void;
+  placementCoordinator?: PlacementCoordinator | null;
   now?(): number;
   log?(message: string): void;
 }
@@ -449,6 +451,9 @@ export class OrchestratorJobManager {
                     }
                   },
                 }
+              : {}),
+            ...(this.options.placementCoordinator
+              ? { placementCoordinator: this.options.placementCoordinator }
               : {}),
           },
           controller.signal,

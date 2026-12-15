@@ -1,4 +1,5 @@
 import type {
+  ClaimPoolSummary,
   OrchestratorAgentSelection,
   OrchestratorCatalogEntry,
   OrchestratorCatalogSnapshot,
@@ -6,6 +7,7 @@ import type {
   OrchestratorDispatchView,
   OrchestratorExecutionRegime,
   OrchestratorExecutorMode,
+  OrchestratorHardwareInfo,
   OrchestratorHedgePolicy,
   OrchestratorLocality,
   OrchestratorRecoveryPolicy,
@@ -1025,6 +1027,194 @@ export function summarizeRunParticipation(
     participatedKeys,
     participatedCount: participatedKeys.size,
     standbyExecutors,
+  };
+}
+
+const STALE_TELEMETRY_AGE_MS = 30_000;
+const HOT_GPU_TEMP_C = 80;
+
+export interface HardwareFleetBadge {
+  hostId: string;
+  label: string;
+  tone: "ok" | "warn" | "danger" | "neutral";
+  title: string;
+}
+
+/**
+ * Formats a compact dispatch placement label (`<hostId> · GPU 0,1`) for UI pills and inspectors.
+ * Returns `null` when no placement host is recorded.
+ */
+export function formatDispatchPlacementLabel(
+  d: Pick<OrchestratorDispatchView, "hostId" | "gpuIds" | "providerId"> | null | undefined,
+): string | null {
+  if (!d) return null;
+  const host = typeof d.hostId === "string" ? d.hostId.trim() : "";
+  if (!host) return null;
+  const gpuIds = Array.isArray(d.gpuIds)
+    ? d.gpuIds.filter((g): g is number => typeof g === "number" && Number.isFinite(g))
+    : [];
+  return gpuIds.length > 0 ? `${host} · GPU ${gpuIds.join(",")}` : host;
+}
+
+/**
+ * Summarizes per-host fleet health, thermal headroom (>=80°C), utilization, circuit breaker
+ * state, and telemetry freshness (>30s stale) into compact status badges.
+ */
+export function formatHardwareFleetBadges(
+  hardware: OrchestratorHardwareInfo | null | undefined,
+): HardwareFleetBadge[] {
+  if (!hardware || !Array.isArray(hardware.hosts) || hardware.hosts.length === 0) {
+    return [];
+  }
+
+  return hardware.hosts.map((host) => {
+    const hostId = (host.hostId || host.hostname || "host").trim();
+    const displayHost = (host.hostname || host.hostId || "host").trim();
+    const isOffline = host.online === false;
+    const isCircuitOpen = host.circuitOpen === true || host.circuitState === "open";
+    const isHalfOpen = host.circuitState === "half-open";
+
+    const ageMs =
+      typeof host.telemetryAgeMs === "number" && Number.isFinite(host.telemetryAgeMs)
+        ? Math.max(0, host.telemetryAgeMs)
+        : typeof hardware.telemetryAgeMs === "number" && Number.isFinite(hardware.telemetryAgeMs)
+          ? Math.max(0, hardware.telemetryAgeMs)
+          : null;
+    const isStale = ageMs !== null && ageMs > STALE_TELEMETRY_AGE_MS;
+
+    const gpus = Array.isArray(host.gpus) ? host.gpus : [];
+    const safeGpuCount =
+      typeof host.gpuCount === "number" && Number.isFinite(host.gpuCount) && host.gpuCount >= 0
+        ? Math.trunc(host.gpuCount)
+        : gpus.length;
+    const temps = gpus
+      .map((g) => g.temperatureC)
+      .filter((t): t is number => typeof t === "number" && Number.isFinite(t));
+    const utils = gpus
+      .map((g) => g.utilizationPct)
+      .filter((u): u is number => typeof u === "number" && Number.isFinite(u));
+    const peakTempC = temps.length > 0 ? Math.max(...temps) : null;
+    const peakUtilPct = utils.length > 0 ? Math.max(...utils) : null;
+    const isHot = peakTempC !== null && peakTempC >= HOT_GPU_TEMP_C;
+
+    const tone: HardwareFleetBadge["tone"] =
+      isOffline || isCircuitOpen
+        ? "danger"
+        : isHalfOpen || isHot || isStale
+          ? "warn"
+          : safeGpuCount > 0 || host.online === true
+            ? "ok"
+            : "neutral";
+
+    let label: string;
+    if (isOffline) {
+      label = `${displayHost} · offline`;
+    } else if (isCircuitOpen) {
+      label = `${displayHost} · circuit open`;
+    } else {
+      const parts: string[] = [displayHost];
+      if (isHalfOpen) parts.push("half-open");
+      if (safeGpuCount > 0) {
+        if (peakTempC !== null) parts.push(`${Math.round(peakTempC)}°C`);
+        if (peakUtilPct !== null) parts.push(`${Math.round(peakUtilPct)}%`);
+        if (peakTempC === null && peakUtilPct === null) parts.push(`${safeGpuCount}× GPU`);
+      }
+      if (isStale) parts.push("stale");
+      label = parts.join(" · ");
+    }
+
+    const totalVramGiB =
+      typeof host.totalGpuVramMiB === "number" && Number.isFinite(host.totalGpuVramMiB) && host.totalGpuVramMiB >= 0
+        ? `${(host.totalGpuVramMiB / 1024).toFixed(0)} GiB`
+        : null;
+    const titleParts: string[] = [
+      `${displayHost} (${hostId}) · ${host.locality}`,
+      totalVramGiB ? `${safeGpuCount}× GPU · ${totalVramGiB}` : `${safeGpuCount}× GPU`,
+    ];
+    if (isOffline) {
+      titleParts.push("offline");
+    } else if (isCircuitOpen) {
+      titleParts.push("circuit open");
+    } else if (isHalfOpen) {
+      titleParts.push("circuit half-open");
+    } else if (host.circuitState) {
+      titleParts.push(`circuit ${host.circuitState}`);
+    }
+    if (typeof host.rttMs === "number" && Number.isFinite(host.rttMs)) {
+      titleParts.push(`${Math.round(host.rttMs)} ms RTT`);
+    }
+    if (ageMs !== null) {
+      titleParts.push(`telemetry ${Math.round(ageMs / 1000)}s old${isStale ? " (stale)" : ""}`);
+    }
+    if (gpus.length > 0) {
+      const gpuDetails = gpus
+        .map((g) => {
+          const stats: string[] = [];
+          if (
+            typeof g.memoryUsedMiB === "number" &&
+            Number.isFinite(g.memoryUsedMiB) &&
+            g.memoryUsedMiB >= 0 &&
+            typeof g.memoryTotalMiB === "number" &&
+            Number.isFinite(g.memoryTotalMiB) &&
+            g.memoryTotalMiB >= 0
+          ) {
+            stats.push(`${Math.round(g.memoryUsedMiB)}/${Math.round(g.memoryTotalMiB)} MiB`);
+          } else if (
+            typeof g.memoryTotalMiB === "number" &&
+            Number.isFinite(g.memoryTotalMiB) &&
+            g.memoryTotalMiB >= 0
+          ) {
+            stats.push(`${Math.round(g.memoryTotalMiB)} MiB total`);
+          }
+          if (typeof g.utilizationPct === "number" && Number.isFinite(g.utilizationPct)) {
+            stats.push(`${Math.round(g.utilizationPct)}% util`);
+          }
+          if (typeof g.temperatureC === "number" && Number.isFinite(g.temperatureC)) {
+            stats.push(`${Math.round(g.temperatureC)}°C${g.temperatureC >= HOT_GPU_TEMP_C ? " hot" : ""}`);
+          }
+          if (typeof g.powerDrawW === "number" && Number.isFinite(g.powerDrawW)) {
+            stats.push(`${Math.round(g.powerDrawW)}W`);
+          }
+          const gpuIdx = typeof g.index === "number" && Number.isFinite(g.index) ? String(Math.trunc(g.index)) : "?";
+          return stats.length > 0 ? `GPU${gpuIdx} ${g.name} (${stats.join(", ")})` : `GPU${gpuIdx} ${g.name}`;
+        })
+        .join("; ");
+      titleParts.push(gpuDetails);
+    }
+
+    return {
+      hostId,
+      label,
+      tone,
+      title: titleParts.join(" · "),
+    };
+  });
+}
+
+export interface ClaimPoolSummaryStats {
+  clusterCount: number;
+  unsharedCount: number;
+  openFaultLines: number;
+  resolvedFaultLines: number;
+  effectiveIndependentFamilies: number;
+}
+
+/**
+ * Summarizes collective-intelligence claim pool counts for compact UI telemetry pills.
+ * Returns `null` when `claimPool` is absent (e.g. legacy persisted runs).
+ */
+export function summarizeClaimPool(
+  claimPool: ClaimPoolSummary | null | undefined,
+): ClaimPoolSummaryStats | null {
+  if (!claimPool) return null;
+  const openFaultLines = claimPool.faultLines.filter((f) => f.status !== "resolved").length;
+  const resolvedFaultLines = claimPool.faultLines.length - openFaultLines;
+  return {
+    clusterCount: claimPool.clusters.length,
+    unsharedCount: claimPool.unsharedEvidence.length,
+    openFaultLines,
+    resolvedFaultLines,
+    effectiveIndependentFamilies: claimPool.effectiveIndependentFamilies,
   };
 }
 

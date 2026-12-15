@@ -1,24 +1,34 @@
 import { addUsage, ZERO_USAGE } from "../research/types.js";
 import { classifyProviderIsolationProfile } from "../providers/types.js";
 import {
+  CrossInhibitoryStoppingGuard,
   LyapunovProgressGuard,
   computeCompetencePosterior,
   createBudgetLedger,
   evaluateVerificationVoC,
   inferCalibrationDomain,
   makeCalibrationKey,
+  poolBlackboardClaims,
   recordBudgetUsage,
 } from "./calibration.js";
 import {
   ORCHESTRATOR_VERDICT_JSON_SCHEMA,
   buildBlackboardArtifact,
   buildOrchestratorWaveJsonSchema,
+  isActionableVerificationIssue,
   isIndependentVerification,
   isPureVisualUpscaler,
   parseWaveDecision,
   stripThinkBlocks,
 } from "./parse.js";
-import { buildExecutorTaskPrompt, buildOrchestratorWavePrompt, buildSynthesisPrompt, WAVE_RETRY_NUDGE } from "./prompts.js";
+import { planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
+import {
+  buildExecutorTaskPrompt,
+  buildOrchestratorWavePrompt,
+  buildSynthesisPrompt,
+  extractSalientExcerpts,
+  WAVE_RETRY_NUDGE,
+} from "./prompts.js";
 import {
   AdaptiveVoIHedgeController,
   OrchestratorTruthMaintenanceGraph,
@@ -38,8 +48,14 @@ import type {
   TxnWorktreeLease,
 } from "./txnTypes.js";
 import type {
+  ClaimPoolSummary,
   CompiledExecutorSpec,
   ExecutorMode,
+  ExecutorPlacementHint,
+  ExecutorRunRequest,
+  ExecutorRunResult,
+  ModelLocality,
+  OrchestratorAgentSelection,
   OrchestratorArtifact,
   OrchestratorChangeEvent,
   OrchestratorConvergenceMetrics,
@@ -51,10 +67,16 @@ import type {
   OrchestratorHypothesis,
   OrchestratorMissionItem,
   OrchestratorRunView,
+  OrchestratorTeamBlueprint,
   OrchestratorWaveDecision,
   OrchestratorWaveRecord,
+  PlacementLeaseGrant,
+  PlacementLeaseOutcome,
+  PlacementLeaseRequest,
   PlannedDispatch,
+  SynthesisCoherenceReport,
 } from "./types.js";
+import type { OrchestratorBudgetLedger } from "./txnTypes.js";
 
 function isoAt(ms: number): string {
   return new Date(ms).toISOString();
@@ -157,6 +179,86 @@ async function runWithConcurrency<T>(
     }
   });
   await Promise.all(workers);
+}
+
+const NEGATED_VISION_PHRASE_RE =
+  /\b(?:0|zero|no|without)\s+(?:images?|pictures?|photos?|scans?|visuals?|screenshots?|diagrams?|charts?|x-?rays?|radiographs?|slices?)\b|\btext[- ]only\b/gi;
+const EXPLICIT_IMAGE_REF_RE =
+  /\.(?:png|jpe?g|webp|gif|bmp|tiff?|dicom|dcm)\b|\/api\/mesh\/media\/|data:image\/|!\[[^\]]*\]\([^)]+\)|\bread_image\b/i;
+const POSITIVE_VISUAL_CUE_RE =
+  /\b(?:image|images|screenshot|screenshots|diagram|diagrams|chart|charts|xray|x-rays?|radiograph|radiographs|ct\s*scans?|mri|histopathology|slice|slices|visually|visual\s+(?:inspect|inspection|review|audit|analysis)|photo|photos|picture|pictures)\b/i;
+
+export function inferDispatchRequiresVisionInputs(params: {
+  mode: ExecutorMode;
+  hasVision: boolean;
+  taskTitle: string;
+  instructions: string;
+  inputMedia?: readonly string[];
+}): boolean {
+  if (params.mode === "visual") return true;
+  if (!params.hasVision) return false;
+  if ((params.inputMedia?.length ?? 0) > 0) return true;
+  const combined = `${params.taskTitle}\n${params.instructions}`;
+  if (/\/api\/mesh\/media\/|data:image\/|!\[[^\]]*\]\([^)]+\)/i.test(combined)) return true;
+  if (params.mode === "pure-inference") return false;
+  const scrubbed = combined.replace(NEGATED_VISION_PHRASE_RE, " ");
+  if (EXPLICIT_IMAGE_REF_RE.test(scrubbed)) return true;
+  return POSITIVE_VISUAL_CUE_RE.test(scrubbed);
+}
+
+export function buildExecutorPlacementHint(
+  executor: CompiledExecutorSpec,
+  requiresVisionInputs: boolean,
+  allowCrossHostOverflow = true,
+  requiresTools?: boolean,
+): ExecutorPlacementHint {
+  return {
+    canonicalModelId: executor.canonicalId ?? executor.modelId,
+    requiresVisionInputs,
+    ...(requiresTools !== undefined ? { requiresTools } : {}),
+    estimatedVramMiB: executor.profile.estimatedVramMiB ?? null,
+    preferredAccountId: executor.accountId,
+    allowCrossHostOverflow,
+  };
+}
+
+export const CONTEXT_OVERFLOW_RE =
+  /exceeds?\s+(?:the\s+)?(?:available\s+)?context\s+(?:size|length|window)|exceeds?\s+available\s+context|insufficient\s+context\s+window|exceed_context_size|maximum\s+context\s+(?:length|window|tokens)|context[_\s-]length[_\s-]?exceeded|max_model_len|\bn_ctx(?:_seq)?\b|prompt\s+is\s+too\s+long|exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens|too\s+many\s+(?:input\s+)?tokens|input\s+(?:length|tokens?)[^.\n]{0,40}exceed|requested\s+\d[\d,]*\s+tokens\s+(?:in\s+the\s+messages|exceed)/i;
+
+export function classifyPlacementOutcome(
+  result: ExecutorRunResult | null | undefined,
+  err: unknown,
+  aborted: boolean,
+): PlacementLeaseOutcome {
+  if (aborted || result?.status === "cancelled") {
+    return "cancelled";
+  }
+  if (result?.status === "completed" && result.text.trim().length > 0) {
+    return "ok";
+  }
+  if (result?.failureKind === "busy") {
+    return "busy";
+  }
+  if (result?.failureKind === "host-down") {
+    return "host-down";
+  }
+  const errMsg = result?.error ?? (err instanceof Error ? err.message : String(err ?? ""));
+  if (
+    /\b409\b|runtime_busy|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|currently loading|stopped before request lease/i.test(
+      errMsg,
+    ) &&
+    !CONTEXT_OVERFLOW_RE.test(errMsg)
+  ) {
+    return "busy";
+  }
+  if (
+    /econnrefused|econnreset|etimedout|enotfound|ehostunreach|epipe|fetch failed|socket hang up|other side closed|could not be reached|timed out starting session|\b50[234]\b/i.test(
+      errMsg,
+    )
+  ) {
+    return "host-down";
+  }
+  return "ok";
 }
 
 const ORTHOGONAL_FALLBACK_LENSES: ReadonlyArray<{ title: string; perspective: string; directive: string }> = [
@@ -753,16 +855,35 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
   };
 }
 
+function hasActionableIssues(
+  view: Pick<OrchestratorRunView, "blackboard" | "waves"> & { blueprint?: OrchestratorRunView["blueprint"] },
+  claimPool: ClaimPoolSummary | null | undefined,
+): boolean {
+  const unresolved = findUnresolvedVerifications(view);
+  if (unresolved.some((v) => isActionableVerificationIssue(v))) {
+    return true;
+  }
+  return Boolean(claimPool?.faultLines.some((f) => f.status !== "resolved"));
+}
+
 function buildAutoRefinementDecision(
   view: OrchestratorRunView,
   executors: readonly CompiledExecutorSpec[],
   attemptedRefineVerificationIds: ReadonlySet<string>,
-  opts: { includeIssuesFound: boolean; maxDispatches: number },
+  opts: { includeIssuesFound: boolean; maxDispatches: number; claimPool?: ClaimPoolSummary | null },
 ): { decision: OrchestratorWaveDecision; addressedVerificationId: string } | null {
   const unresolved = findUnresolvedVerifications(view).filter(
     (v) =>
       !attemptedRefineVerificationIds.has(v.artifactId) &&
-      (v.verdict === "contradicted" || (opts.includeIssuesFound && v.verdict === "issues-found")),
+      (v.verdict === "contradicted" ||
+        (opts.includeIssuesFound &&
+          v.verdict === "issues-found" &&
+          (isActionableVerificationIssue(v) ||
+            Boolean(
+              opts.claimPool?.faultLines.some(
+                (f) => f.status !== "resolved" && f.opposingArtifactIds.includes(v.artifactId),
+              ),
+            )))),
   );
   if (unresolved.length === 0) return null;
 
@@ -792,9 +913,19 @@ function buildAutoRefinementDecision(
     targetVer.artifactId,
   ];
 
-  // If a hard contradiction occurred between two distinct non-visual agents and maxDispatches >= 2, run a dialectical debate!
+  const hasLinkedHighFaultLine = Boolean(
+    opts.claimPool?.faultLines.some(
+      (f) =>
+        f.status !== "resolved" &&
+        f.severity === "high" &&
+        targetVer.verifiedArtifactId !== null &&
+        f.opposingArtifactIds.includes(targetVer.verifiedArtifactId),
+    ),
+  );
+
+  // If a hard contradiction or linked high-severity fault line occurred between two distinct non-visual agents and maxDispatches >= 2, run a dialectical debate!
   if (
-    targetVer.verdict === "contradicted" &&
+    (targetVer.verdict === "contradicted" || (targetVer.verdict === "issues-found" && hasLinkedHighFaultLine)) &&
     verifierExec &&
     verifierExec.agentKey !== builder.agentKey &&
     verifierExec.executionMode !== "visual" &&
@@ -972,6 +1103,7 @@ function mergeHypotheses(
 
 export function isRetryableTransientError(errText: string | null): boolean {
   if (!errText) return false;
+  if (CONTEXT_OVERFLOW_RE.test(errText)) return false;
   return /stalled|timed?\s*out|could not be reached|econnreset|socket hang up|empty response|runtime_busy|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|loading model|currently loading|is no longer ready|stopped before request lease|temporarily unavailable|service unavailable|overloaded|\b(?:408|409|429|502|503|504)\b/i.test(errText);
 }
 
@@ -1021,7 +1153,10 @@ function buildAutoVerificationDecision(
     optsPick?: { onlyUnutilized?: boolean },
   ): CompiledExecutorSpec | null => {
     const targetExec = executors.find((e) => e.agentKey === target.agentKey);
-    const targetFamily = targetExec?.profile.family ?? null;
+    const targetLineage = targetExec
+      ? (targetExec.profile.modelLineage ??
+         resolveModelLineage(targetExec.profile.family, targetExec.modelId, targetExec.canonicalId))
+      : null;
     const pool = executors.filter((e) => {
       if (e.agentKey === target.agentKey || e.executionMode === "visual") return false;
       if (opts.unavailableAgentKeys?.has(e.agentKey)) return false;
@@ -1044,8 +1179,10 @@ function buildAutoVerificationDecision(
     });
     if (pool.length === 0) return null;
     const ranked = [...pool].sort((a, b) => {
-      const aCrossFam = targetFamily === null || a.profile.family !== targetFamily ? 0 : 1;
-      const bCrossFam = targetFamily === null || b.profile.family !== targetFamily ? 0 : 1;
+      const aLineage = a.profile.modelLineage ?? resolveModelLineage(a.profile.family, a.modelId, a.canonicalId);
+      const bLineage = b.profile.modelLineage ?? resolveModelLineage(b.profile.family, b.modelId, b.canonicalId);
+      const aCrossFam = targetLineage === null || aLineage !== targetLineage ? 0 : 1;
+      const bCrossFam = targetLineage === null || bLineage !== targetLineage ? 0 : 1;
       if (aCrossFam !== bCrossFam) return aCrossFam - bCrossFam;
       const aUnutil = !activeAgentKeys.has(a.agentKey) && !usedVerifierKeys.has(a.agentKey) ? 0 : 1;
       const bUnutil = !activeAgentKeys.has(b.agentKey) && !usedVerifierKeys.has(b.agentKey) ? 0 : 1;
@@ -1141,11 +1278,11 @@ function buildAutoVerificationDecision(
       verifier.profile.supportsTools && verifier.executionMode !== "pure-inference" ? "read-only" : "pure-inference";
     return {
       agentKey: verifier.agentKey,
-      taskTitle: `Verify ${target.artifactId} (${target.callsign})`,
+      taskTitle: `Verify Candidate ${target.artifactId}`,
       ...(perspective ? { perspective } : {}),
       instructions: targetCertaintyGated
-        ? `Independently audit Artifact ${target.artifactId} produced by ${target.callsign}. Native token-level certainty gating flagged elevated uncertainty (${certaintyDetail}). Verify every key claim, inspect edge cases or files if tools are available, and report any flaws, contradictions, or missing checks.`
-        : `Independently audit Artifact ${target.artifactId} produced by ${target.callsign}. Verify key claims, inspect edge cases or files if tools are available, and report any flaws, contradictions, or missing checks.`,
+        ? `Independently audit Candidate Artifact ${target.artifactId}. Native token-level certainty gating flagged elevated uncertainty (${certaintyDetail}). Verify every key claim, inspect edge cases or files if tools are available, and report any flaws, contradictions, or missing checks.`
+        : `Independently audit Candidate Artifact ${target.artifactId}. Verify key claims, inspect edge cases or files if tools are available, and report any flaws, contradictions, or missing checks.`,
       mode: verifyMode,
       dependsOnArtifacts: [target.artifactId],
       verifyArtifactId: target.artifactId,
@@ -1176,22 +1313,579 @@ function buildAutoVerificationDecision(
   };
 }
 
+function buildAutoFaultLineDebateDecision(
+  view: OrchestratorRunView,
+  claimPool: ClaimPoolSummary | null | undefined,
+  executors: readonly CompiledExecutorSpec[],
+  attemptedFaultLineIds: ReadonlySet<string>,
+  maxDispatches: number,
+): { decision: OrchestratorWaveDecision; addressedFaultLineId: string } | null {
+  if (!claimPool || maxDispatches < 2) return null;
+  const nonVisual = executors.filter((e) => e.executionMode !== "visual");
+  if (nonVisual.length < 2) return null;
+
+  const unresolvedVerifyTargets = new Set(
+    findUnresolvedVerifications(view)
+      .filter((v) => isActionableVerificationIssue(v))
+      .map((v) => v.verifiedArtifactId)
+      .filter((id): id is string => Boolean(id)),
+  );
+
+  const targetFault = claimPool.faultLines.find(
+    (f) =>
+      f.status !== "resolved" &&
+      f.severity === "high" &&
+      !attemptedFaultLineIds.has(f.faultLineId) &&
+      f.opposingArtifactIds.length >= 2 &&
+      !f.opposingArtifactIds.some((id) => unresolvedVerifyTargets.has(id)),
+  );
+  if (!targetFault) return null;
+
+  const artById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
+  const oppArts = targetFault.opposingArtifactIds
+    .map((id) => artById.get(id))
+    .filter((a): a is OrchestratorArtifact => Boolean(a));
+  if (oppArts.length < 2) return null;
+
+  const chosenExecs: CompiledExecutorSpec[] = [];
+  for (const art of oppArts) {
+    const ex = nonVisual.find((e) => e.agentKey === art.agentKey);
+    if (ex && !chosenExecs.some((c) => c.agentKey === ex.agentKey)) {
+      chosenExecs.push(ex);
+    }
+  }
+  for (const ex of nonVisual) {
+    if (chosenExecs.length >= Math.min(3, maxDispatches)) break;
+    if (!chosenExecs.some((c) => c.agentKey === ex.agentKey)) {
+      chosenExecs.push(ex);
+    }
+  }
+  if (chosenExecs.length < 2) return null;
+
+  return {
+    addressedFaultLineId: targetFault.faultLineId,
+    decision: {
+      thought: `Open high-severity fault line ${targetFault.faultLineId} ("${targetFault.topic}") separates ${targetFault.opposingArtifactIds.join(" vs ")}; launching targeted dialectical arbitration.`,
+      action: "debate",
+      waveGoal: `Arbitrate Fault Line ${targetFault.faultLineId}`,
+      dispatches: chosenExecs.slice(0, maxDispatches).map((ex, idx) => ({
+        agentKey: ex.agentKey,
+        taskTitle: `Arbitrate ${targetFault.faultLineId} (Candidate ${idx + 1})`,
+        perspective: idx === 0 ? "Empirical Claim Defender" : "Dialectical Falsifier",
+        instructions: `Arbitrate the direct contradiction on "${targetFault.topic}" between Candidate 1 and Candidate 2. Steelman the opposing view, isolate the decisive empirical test or source line, and resolve the contradiction.`,
+        mode: ex.profile.supportsTools && ex.executionMode !== "pure-inference" ? "read-only" : "pure-inference",
+        dependsOnArtifacts: targetFault.opposingArtifactIds,
+        verifyArtifactId: null,
+        expectedOutput: "Decisive evidence-grounded resolution of the fault line.",
+      })),
+      synthesisGuidance: null,
+    },
+  };
+}
+
+function hasSynthesisBudgetHeadroom(
+  budgetLedger: OrchestratorBudgetLedger,
+  blueprint: OrchestratorTeamBlueprint,
+  blackboard: readonly OrchestratorArtifact[],
+): boolean {
+  if (budgetLedger.exceeded) return false;
+  if (budgetLedger.maxTotalTokens === null && budgetLedger.maxCostUsd === null) return true;
+  const totalBBChars = blackboard.filter((a) => isArtifactActive(a)).reduce((s, a) => s + a.content.length, 0);
+  const synthReserveTokens = Math.max(1500, Math.min(8000, Math.ceil(totalBBChars / 4) + 1300));
+  const verifyReserveTokens = 2000;
+  if (
+    budgetLedger.maxTotalTokens !== null &&
+    budgetLedger.totalTokens + synthReserveTokens + verifyReserveTokens > budgetLedger.maxTotalTokens
+  ) {
+    return false;
+  }
+  if (budgetLedger.maxCostUsd !== null) {
+    const cloudSynthReserveUsd = blueprint.orchestrator.locality === "cloud" ? 0.025 : 0;
+    const cloudVerifyReserveUsd = blueprint.executors.some((e) => e.locality === "cloud") ? 0.015 : 0;
+    if (budgetLedger.estimatedCostUsd + cloudSynthReserveUsd + cloudVerifyReserveUsd > budgetLedger.maxCostUsd) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computePriorityVerificationState(params: {
+  view: OrchestratorRunView;
+  blackboard: readonly OrchestratorArtifact[];
+  blueprint: OrchestratorTeamBlueprint;
+  executorByKey: ReadonlyMap<string, CompiledExecutorSpec>;
+  input: Pick<OrchestratorEngineInput, "config" | "taskProfile" | "hasWorkspace">;
+  deps: Pick<OrchestratorEngineDeps, "getCalibration">;
+  attemptedVerifyArtifactIds: ReadonlySet<string>;
+  unavailableAgentKeys: ReadonlySet<string>;
+  budgetLedger: OrchestratorBudgetLedger;
+}): {
+  claimPool: ClaimPoolSummary;
+  priorityVerifyIds: Set<string>;
+  hasCrispCertaintyCoverage: boolean;
+} {
+  const {
+    view,
+    blackboard,
+    blueprint,
+    executorByKey,
+    input,
+    deps,
+    attemptedVerifyArtifactIds,
+    unavailableAgentKeys,
+    budgetLedger,
+  } = params;
+  const claimPool = poolBlackboardClaims({
+    blackboard: view.blackboard,
+    blueprint,
+    waves: view.waves,
+    getCalibration: deps.getCalibration,
+    hasWorkspace: input.hasWorkspace,
+  });
+  view.claimPool = claimPool;
+
+  const hasCrispCertaintyCoverage = blackboard.some(
+    (a) =>
+      a.verifiedArtifactId === null &&
+      a.mode !== "visual" &&
+      a.certainty &&
+      a.certainty.tokenCount >= 16 &&
+      !a.certainty.shouldVerify &&
+      a.certainty.meanMargin >= 2.0 &&
+      a.certainty.lowConfidenceRatio < 0.05,
+  );
+  const headroomOk = hasSynthesisBudgetHeadroom(budgetLedger, blueprint, blackboard);
+  const priorityVerifyIds = new Set<string>();
+
+  for (const a of blackboard) {
+    if (
+      a.mode === "visual" ||
+      a.verdict !== null ||
+      attemptedVerifyArtifactIds.has(a.artifactId) ||
+      blackboard.some(
+        (v) =>
+          v.verifiedArtifactId === a.artifactId &&
+          isIndependentVerification({
+            verifierAgentKey: v.agentKey,
+            targetAgentKey: a.agentKey,
+            executors: blueprint.executors,
+            unavailableAgentKeys,
+          }),
+      )
+    ) {
+      continue;
+    }
+    if (
+      a.certainty?.shouldVerify === true ||
+      a.hostEscapeDetected ||
+      a.harbor?.status === "tampered" ||
+      a.harbor?.status === "failed"
+    ) {
+      priorityVerifyIds.add(a.artifactId);
+      continue;
+    }
+    if (input.config.verificationPolicy === "auto" && blueprint.capabilities.hasCrossFamilyVerification) {
+      const exSpec = executorByKey.get(a.agentKey);
+      if (exSpec) {
+        const isCodingWrite = a.mode === "workspace-write" && a.filesModified.length > 0 && a.harbor?.status !== "passed";
+        const highStakes = Boolean(input.taskProfile?.highStakes);
+        const domain = inferCalibrationDomain(a.mode, input.hasWorkspace, exSpec.profile.domains);
+        const posterior = computeCompetencePosterior({
+          exact: deps.getCalibration?.(makeCalibrationKey(exSpec.providerId, exSpec.modelId, domain)),
+          modelFallback: deps.getCalibration?.(makeCalibrationKey(exSpec.providerId, exSpec.modelId, "*")),
+          familyFallback: deps.getCalibration?.(makeCalibrationKey("family", exSpec.profile.family, domain)),
+        });
+        const inOpenFaultLine = claimPool.faultLines.some(
+          (f) => f.status !== "resolved" && f.opposingArtifactIds.includes(a.artifactId),
+        );
+        const hasGroundedUnshared = claimPool.unsharedEvidence.some(
+          (u) => u.artifactId === a.artifactId && u.sourceLocators.length > 0,
+        );
+        const isHardRisk = Boolean(
+          isCodingWrite ||
+            highStakes ||
+            a.confidence === "low" ||
+            a.verdictParseFallback ||
+            (a.taintTags && a.taintTags.length > 0) ||
+            inOpenFaultLine,
+        );
+        const isWellCalibratedClean =
+          !posterior.coldStartLocked &&
+          posterior.conservativePassBound >= 0.88 &&
+          claimPool.faultLines.length === 0 &&
+          !hasGroundedUnshared;
+        if (!isWellCalibratedClean) {
+          const shouldCheckVoC =
+            isHardRisk ||
+            a.certainty != null ||
+            ((posterior.coldStartLocked || posterior.conservativePassBound < 0.88) &&
+              a.certainty == null &&
+              (!hasCrispCertaintyCoverage || hasGroundedUnshared || inOpenFaultLine));
+          if (shouldCheckVoC) {
+            if (!isHardRisk && a.certainty == null && !headroomOk) {
+              continue;
+            }
+            const voc = evaluateVerificationVoC({
+              posterior,
+              certainty: a.certainty ?? null,
+              harbor: a.harbor ?? null,
+              highStakes,
+              isCodingWrite,
+              unobservedCertainty: a.certainty == null,
+              hasOpenFaultLines: inOpenFaultLine,
+              hasUnsharedEvidence: hasGroundedUnshared,
+            });
+            if (voc.shouldVerify) {
+              priorityVerifyIds.add(a.artifactId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { claimPool, priorityVerifyIds, hasCrispCertaintyCoverage };
+}
+
+function buildExtractiveProblemSpaceFallback(params: {
+  objective: string;
+  blackboard: readonly OrchestratorArtifact[];
+  claimPool: ClaimPoolSummary | null | undefined;
+  reason: string;
+}): string {
+  const { objective, blackboard, claimPool, reason } = params;
+  const active = blackboard.filter((a) => isArtifactActive(a));
+  const pool = claimPool ?? poolBlackboardClaims({ blackboard: active });
+  const lines: string[] = [
+    `> *Problem-space extractive synthesis constructed from Blackboard claim pool (${reason}).*`,
+    ``,
+    `## Synthesized Findings: ${objective.slice(0, 140)}`,
+  ];
+
+  if (pool.clusters.length > 0) {
+    lines.push(``, `### Corroborated & Grounded Claims`);
+    const sorted = [...pool.clusters].sort((a, b) =>
+      b.pooledConfidence !== a.pooledConfidence
+        ? b.pooledConfidence - a.pooledConfidence
+        : b.effectiveSupport - a.effectiveSupport,
+    );
+    for (const cl of sorted.slice(0, 12)) {
+      lines.push(
+        `- **[${cl.status} · ${Math.round(cl.pooledConfidence * 100)}%]** ${cl.canonicalStatement} (support: ${cl.supportingFamilies.join(", ")})`,
+      );
+    }
+  } else {
+    const fallbackPoints = active.flatMap((a) =>
+      (a.keyFindings.length > 0 ? a.keyFindings : [extractSalientExcerpts(a.content, 240)]).slice(0, 3),
+    );
+    if (fallbackPoints.length > 0) {
+      lines.push(``, `### Key Analytical Findings`);
+      for (const pt of [...new Set(fallbackPoints)].slice(0, 10)) {
+        lines.push(`- ${pt}`);
+      }
+    }
+  }
+
+  const nonFalsifiedUnshared = pool.unsharedEvidence.filter((u) => u.corroborationStatus !== "falsified");
+  if (nonFalsifiedUnshared.length > 0) {
+    lines.push(``, `### Privately Held / Unshared Evidence`);
+    for (const ue of nonFalsifiedUnshared.slice(0, 10)) {
+      const srcStr = ue.sourceLocators.length > 0 ? ` [${ue.sourceLocators.join(", ")}]` : "";
+      lines.push(`- **[${ue.corroborationStatus}]** ${ue.summary}${srcStr}`);
+    }
+  }
+
+  const allUncertainties = [...new Set(active.flatMap((a) => a.uncertainties))].slice(0, 8);
+  if (pool.faultLines.length > 0 || allUncertainties.length > 0) {
+    lines.push(``, `### Fault Lines & Open Uncertainties`);
+    for (const fl of pool.faultLines.slice(0, 6)) {
+      lines.push(
+        `- **[${fl.severity.toUpperCase()} · ${fl.status}]** ${fl.topic}${fl.resolutionSummary ? ` — ${fl.resolutionSummary}` : ""}`,
+      );
+    }
+    for (const unc of allUncertainties) {
+      lines.push(`- ${unc}`);
+    }
+  }
+
+  const allSources = [
+    ...new Set([
+      ...active.flatMap((a) => (a.evidenceSources ?? []).map((s) => s.locator)),
+      ...active.flatMap((a) => a.filesModified),
+    ]),
+  ].slice(0, 14);
+  if (allSources.length > 0) {
+    lines.push(``, `### Grounded Evidence & Modified Files`);
+    for (const src of allSources) {
+      lines.push(`- \`${src}\``);
+    }
+  }
+
+  const allMedia = [...new Set(active.flatMap((a) => a.mediaMarkdown))];
+  if (allMedia.length > 0) {
+    lines.push(``, `### Visual Deliverables`, ...allMedia);
+  }
+
+  const contributors = [...new Set(active.map((a) => `${a.callsign} (${a.artifactId})`))];
+  lines.push(
+    ``,
+    `### Ensemble Synergy Summary`,
+    `- Synthesized ${pool.clusters.length} claim cluster(s), ${nonFalsifiedUnshared.length} unshared item(s), and ${pool.faultLines.length} fault line(s) across ${contributors.join(", ") || "active artifacts"}.`,
+  );
+
+  return lines.join("\n");
+}
+
+function stripSynergySummaryFooter(text: string): string {
+  const match = /\n+#{1,4}\s*Ensemble Synergy Summary\b[^\n]*(?:\n|$)/i.exec(text);
+  if (!match) return text;
+  const afterHeading = text.slice(match.index + match[0].length);
+  const nonMediaAfter = afterHeading.replace(/\n*#{1,4}\s*Visual Deliverables\b[\s\S]*$/i, "");
+  if (/^#{1,4}\s+\S/m.test(nonMediaAfter) || nonMediaAfter.trim().length > 1_200) {
+    return text;
+  }
+  return text.slice(0, match.index);
+}
+
+const RECALL_STOPWORDS = new Set([
+  "about", "above", "across", "after", "against", "almost", "along", "already", "also",
+  "although", "always", "among", "another", "around", "because", "before", "behind", "below",
+  "between", "beyond", "both", "cannot", "could", "does", "done", "during", "each", "either",
+  "enough", "every", "following", "found", "from", "further", "given", "have", "having", "here",
+  "however", "including", "into", "itself", "just", "large", "less", "like", "likely", "little",
+  "made", "make", "many", "more", "most", "much", "must", "near", "need", "needs", "neither",
+  "never", "next", "none", "note", "noted", "only", "other", "others", "otherwise", "over",
+  "part", "present", "quite", "rather", "really", "reported", "result", "results", "same",
+  "several", "should", "show", "shows", "since", "small", "some", "someone", "something",
+  "still", "such", "than", "that", "their", "them", "then", "there", "these", "they", "thing",
+  "things", "this", "those", "though", "through", "thus", "under", "until", "upon", "used",
+  "using", "very", "want", "well", "were", "what", "when", "where", "whether", "which",
+  "while", "with", "within", "without", "would", "your",
+]);
+
+function isHighSpecificityToken(rawTok: string): boolean {
+  const clean = rawTok.replace(/^[^a-zA-Z0-9+-]+|[^a-zA-Z0-9]+$/g, "");
+  if (clean.length < 2) return false;
+  return (
+    /\d/.test(clean) ||
+    /[_./:-]/.test(clean) ||
+    /^[A-Z]{2,}[0-9]*$/.test(clean) ||
+    /[a-z][A-Z]/.test(clean)
+  );
+}
+
+function isTokenRecalledInText(summary: string, locators: readonly string[], lowerBody: string): boolean {
+  for (const loc of locators) {
+    const clean = loc.trim().toLowerCase();
+    if (!clean || clean.startsWith("harbor:")) continue;
+    if (lowerBody.includes(clean)) return true;
+    const base = clean.replace(/:\d+(?:-\d+)?$/, "");
+    if (base.length >= 5 && lowerBody.includes(base)) return true;
+  }
+
+  const bodyWordSet = new Set(
+    lowerBody
+      .replace(/[^a-z0-9_./:-]+/g, " ")
+      .split(/\s+/)
+      .filter(Boolean),
+  );
+  const bodyHasToken = (tok: string): boolean => {
+    if (bodyWordSet.has(tok)) return true;
+    if (/[_./:-]/.test(tok) || /\d/.test(tok)) return lowerBody.includes(tok);
+    return false;
+  };
+
+  const rawPieces = summary.split(/\s+/).filter(Boolean);
+  const specificTokens = [
+    ...new Set(
+      rawPieces
+        .filter((p) => isHighSpecificityToken(p))
+        .map((p) => p.toLowerCase().replace(/^[^a-z0-9_./:+-]+|[^a-z0-9]+$/g, ""))
+        .filter((p) => p.length >= 2),
+    ),
+  ];
+  if (specificTokens.length > 0) {
+    let specHits = 0;
+    for (const st of specificTokens) {
+      if (bodyHasToken(st)) specHits += 1;
+    }
+    const requiredSpec = Math.min(specificTokens.length, Math.max(1, Math.ceil(specificTokens.length * 0.5)));
+    if (specHits < requiredSpec) return false;
+  }
+
+  const allNormTokens = [
+    ...new Set(
+      summary
+        .toLowerCase()
+        .replace(/[^a-z0-9_./:-]+/g, " ")
+        .split(/\s+/)
+        .filter((t) => t.length >= 4),
+    ),
+  ];
+  const contentTokens = allNormTokens.filter((t) => !RECALL_STOPWORDS.has(t));
+  const activeTokens = contentTokens.length > 0 ? contentTokens : allNormTokens;
+  if (activeTokens.length === 0) return true;
+
+  let hits = 0;
+  for (const t of activeTokens) {
+    if (bodyHasToken(t)) hits += 1;
+  }
+  const required =
+    activeTokens.length <= 2
+      ? activeTokens.length
+      : Math.max(2, Math.ceil(activeTokens.length * 0.45));
+  return hits >= required;
+}
+
+const GENERIC_STATUS_STUB_RE =
+  /^(?:(?:completed|finished|performed|ran|executed|rerouted|retried|recovered|done(?:\s+with)?)\b.*|\S+\s+completed(?:\s+the)?\s+assigned\s+task|.{1,100}\s+(?:complete|completed|finished|done)(?:\s+(?:cleanly|successfully|ok))?|done(?:\s+checking)?|(?:contribution|report|output|update)\s+(?:from|by)\s+\S+|stage\s+\d+\s+\w+(?:\s*\([^)]*\))?)\.?$/i;
+
+const SUBSTANTIVE_HEADING_CUE_RE =
+  /\b(?:bug\w*|flaw\w*|leak\w*|bypass\w*|race\b|contradict\w*|counterexample|error\w*|fails?|fail(?:ed|ure)|mismatch\w*|missing|dropped|drops|violat\w*|vulnerab\w*|deadlock\w*|overflow\w*|pathogenic|frameshift|variant|mutation|fusion|hotspot|drives|causes?|caused|leads?\s+to|inhibit\w*|activat\w*|suppress\w*|repress\w*|correlat\w*|elevat\w*|deplet\w*|downregulat\w*|upregulat\w*)\b|\bc\.\d+[+-]?\d*[ACGT>]+|\bchr[0-9XYM]+:\d+|\b[A-Z]{2,}[0-9]+\b|\b[A-Za-z]+-[A-Za-z0-9-]+\b|\bport\s+\d+\b|\d+(?:\.\d+)?%/i;
+
+function isGenericStatusStub(statement: string): boolean {
+  const clean = statement.trim();
+  return clean.length === 0 || GENERIC_STATUS_STUB_RE.test(clean);
+}
+
+function hasSubstantiveHeadingClaim(art: OrchestratorArtifact | undefined): boolean {
+  if (art?.extractionMethod !== "headings") return false;
+  const claimTexts = (art.atomicClaims ?? []).map((c) => c.statement.trim()).filter(Boolean);
+  return claimTexts.some(
+    (s) =>
+      s.length >= 12 &&
+      s.split(/\s+/).length >= 3 &&
+      !isGenericStatusStub(s) &&
+      SUBSTANTIVE_HEADING_CUE_RE.test(s),
+  );
+}
+
+export function evaluateSynthesisCoherence(params: {
+  synthesisText: string;
+  claimPool: ClaimPoolSummary | null | undefined;
+  blackboard: readonly OrchestratorArtifact[];
+  blueprint: OrchestratorTeamBlueprint;
+}): SynthesisCoherenceReport {
+  const { synthesisText, claimPool, blackboard, blueprint } = params;
+  const bodyWithoutFooter = stripSynergySummaryFooter(synthesisText);
+  const lowerBody = bodyWithoutFooter.toLowerCase();
+  const detectedIssues: string[] = [];
+
+  const artifactHeadings = bodyWithoutFooter.match(/^#{1,4}\s*A\d+\b/gm)?.length ?? 0;
+  const genericAgentHeadings =
+    bodyWithoutFooter.match(/^#{1,4}\s*(?:Agent\s+\d+|Executor\s+\d+|Report\s+(?:from|by)\b)/gim)?.length ?? 0;
+  let callsignHeadings = 0;
+  const callsignTokens = [
+    ...new Set(
+      [
+        ...blueprint.executors.map((e) => e.callsign),
+        ...blackboard.map((a) => a.callsign),
+      ]
+        .map((c) => c.trim())
+        .filter((c) => c.length >= 3),
+    ),
+  ];
+  const headingLines = bodyWithoutFooter.match(/^#{1,4}\s+[^\n]+$/gm) ?? [];
+  for (const hl of headingLines) {
+    const upperHl = hl.toUpperCase();
+    if (
+      callsignTokens.some((cs) =>
+        new RegExp(`(?:^|[^A-Z0-9-])${cs.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^A-Z0-9-])`).test(upperHl),
+      )
+    ) {
+      callsignHeadings += 1;
+    }
+  }
+
+  const perAgentHeadingCount = Math.max(artifactHeadings, callsignHeadings, genericAgentHeadings);
+  let fragmentationRiskScore = 0;
+  if (perAgentHeadingCount >= 2) {
+    fragmentationRiskScore = Math.min(1, 0.55 + (perAgentHeadingCount - 2) * 0.15);
+    detectedIssues.push(
+      `Detected ${perAgentHeadingCount} per-agent/artifact section headings instead of problem-space synthesis.`,
+    );
+  } else if (perAgentHeadingCount === 1) {
+    fragmentationRiskScore = 0.25;
+  }
+
+  const artById = new Map(blackboard.map((a) => [a.artifactId, a]));
+  const nonFalsifiedUnshared = (claimPool?.unsharedEvidence ?? []).filter(
+    (u) => u.corroborationStatus !== "falsified",
+  );
+  let totalUnsharedWeight = 0;
+  let recalledUnsharedWeight = 0;
+  let groundedUnsharedWeight = 0;
+  const missingUnshared: string[] = [];
+
+  for (const ue of nonFalsifiedUnshared) {
+    const art = artById.get(ue.artifactId);
+    const hasLocator = ue.sourceLocators.some((l) => !l.startsWith("harbor:"));
+    const isSubstantiveHeadings =
+      art?.extractionMethod === "headings" &&
+      (hasSubstantiveHeadingClaim(art) || (art.atomicClaims?.length ?? 0) >= 2 || art.content.length >= 180);
+    const weight =
+      hasLocator || art?.extractionMethod === "json-block"
+        ? 3.0
+        : isSubstantiveHeadings
+          ? 2.0
+          : 0.5;
+    totalUnsharedWeight += weight;
+    if (weight >= 2.0) groundedUnsharedWeight += weight;
+    if (isTokenRecalledInText(ue.summary, ue.sourceLocators, lowerBody)) {
+      recalledUnsharedWeight += weight;
+    } else if (weight >= 2.0) {
+      missingUnshared.push(`${ue.evidenceId} (${ue.artifactId}): ${ue.summary.slice(0, 80)}`);
+    }
+  }
+
+  const unsharedEvidenceRecall =
+    totalUnsharedWeight > 0 ? Number((recalledUnsharedWeight / totalUnsharedWeight).toFixed(3)) : 1;
+  if (groundedUnsharedWeight > 0 && unsharedEvidenceRecall < 0.5) {
+    detectedIssues.push(
+      `Unshared evidence recall ${(unsharedEvidenceRecall * 100).toFixed(0)}% < 50% (missed: ${missingUnshared.slice(0, 2).join("; ")}).`,
+    );
+  }
+
+  const highFaultLines = (claimPool?.faultLines ?? []).filter(
+    (f) => f.status !== "resolved" && f.severity === "high",
+  );
+  let missedHighFaults = 0;
+  for (const fl of highFaultLines) {
+    if (!isTokenRecalledInText(fl.topic, [], lowerBody)) {
+      missedHighFaults += 1;
+    }
+  }
+  if (missedHighFaults > 0) {
+    detectedIssues.push(`${missedHighFaults} open high-severity fault line(s) not addressed in synthesis.`);
+  }
+
+  const passed =
+    fragmentationRiskScore < 0.45 &&
+    (groundedUnsharedWeight === 0 || unsharedEvidenceRecall >= 0.5) &&
+    missedHighFaults === 0;
+
+  return {
+    passed,
+    fragmentationRiskScore: Number(fragmentationRiskScore.toFixed(3)),
+    unsharedEvidenceRecall,
+    unresolvedFaultLinesCount: highFaultLines.length,
+    detectedIssues,
+    repaired: false,
+  };
+}
+
 function buildFallbackSynthesisFromBlackboard(
   objective: string,
   blackboard: readonly OrchestratorArtifact[],
   reason: string,
+  claimPool?: ClaimPoolSummary | null,
 ): string {
-  const lines: string[] = [
-    `> *Synthesized directly from completed team Blackboard artifacts (${reason}).*`,
-    ``,
-    `## Summary for: ${objective.slice(0, 140)}`,
-  ];
-  for (const art of blackboard) {
-    lines.push(``);
-    lines.push(`### ${art.artifactId} · ${art.callsign} (${art.displayLabel} — ${art.role})`);
-    lines.push(art.content.trim());
-  }
-  return lines.join("\n");
+  return buildExtractiveProblemSpaceFallback({
+    objective,
+    blackboard,
+    claimPool,
+    reason,
+  });
 }
 
 function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
@@ -1624,6 +2318,15 @@ export async function runOrchestratorEngine(
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
+    if (view.blackboard.length > 0) {
+      view.claimPool = poolBlackboardClaims({
+        blackboard: view.blackboard,
+        blueprint,
+        waves: view.waves,
+        getCalibration: deps.getCalibration,
+        hasWorkspace: input.hasWorkspace,
+      });
+    }
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
     deps.onUpdate(cloneView(view));
@@ -1652,6 +2355,15 @@ export async function runOrchestratorEngine(
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
+    if (view.blackboard.length > 0) {
+      view.claimPool = poolBlackboardClaims({
+        blackboard: view.blackboard,
+        blueprint,
+        waves: view.waves,
+        getCalibration: deps.getCalibration,
+        hasWorkspace: input.hasWorkspace,
+      });
+    }
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
     const snap = cloneView(view);
@@ -1672,6 +2384,12 @@ export async function runOrchestratorEngine(
   const promoteMutex = new AsyncMutex();
   const attemptedVerifyArtifactIds = new Set<string>();
   const attemptedRefineVerificationIds = new Set<string>();
+  const attemptedFaultLineIds = new Set<string>();
+  const stoppingGuard = new CrossInhibitoryStoppingGuard();
+  const seenStoppingSourceLocators = new Set<string>();
+  const lastClaimPolarityByKey = new Map<string, string>();
+  const MAX_CONTRADICTION_GRACE_WAVES = 2;
+  let graceWavesUsed = 0;
   const activeLeases = new Map<string, DispatchLease>();
   const recentlyChangedArtifactIds = new Set<string>();
   const boughtHedges: Array<{
@@ -1762,18 +2480,24 @@ export async function runOrchestratorEngine(
       } else if (verifyTarget) {
         const verifyMode: ExecutorMode =
           ex.profile.supportsTools && ex.executionMode !== "pure-inference" ? "read-only" : "pure-inference";
+        const includeVisionPrompt = inferDispatchRequiresVisionInputs({
+          mode: verifyMode,
+          hasVision: ex.profile.hasVision,
+          taskTitle: "",
+          instructions: input.prompt,
+        });
         added.push({
           agentKey: ex.agentKey,
           taskTitle: `${ex.role} — Independent Analysis & Audit of ${verifyTarget.artifactId}`,
           perspective: `${ex.role} · ${lens.perspective}`,
           instructions: [
             `You are a user-selected team member (${ex.callsign} · ${ex.displayLabel} · ${ex.role}) contributing an independent perspective under the lens **${lens.perspective}**.`,
-            ex.profile.hasVision && ex.profile.supportsTools && verifyMode !== "pure-inference"
+            includeVisionPrompt && ex.profile.supportsTools && verifyMode !== "pure-inference"
               ? `Inspect any relevant workspace images/scans directly using \`list_folder\` and \`read_image\` before forming conclusions.`
               : verifyMode === "pure-inference"
                 ? `Answer directly from the user mission and referenced Blackboard artifacts without invoking external tools.`
                 : `Inspect relevant workspace files/evidence directly to verify claims and surface independent domain insights.`,
-            `Contribute your own specialist analysis of the user mission and independently audit Artifact ${verifyTarget.artifactId} (${verifyTarget.callsign}) for gaps, counterexamples, or domain-specific corrections with an explicit verification verdict.`,
+            `Contribute your own specialist analysis of the user mission and independently audit Candidate Artifact ${verifyTarget.artifactId} for gaps, counterexamples, or domain-specific corrections with an explicit verification verdict.`,
             ``,
             `Mission:`,
             input.prompt,
@@ -1788,6 +2512,12 @@ export async function runOrchestratorEngine(
         });
       } else {
         const isPureInf = mode === "pure-inference";
+        const includeVisionPrompt = inferDispatchRequiresVisionInputs({
+          mode,
+          hasVision: ex.profile.hasVision,
+          taskTitle: "",
+          instructions: input.prompt,
+        });
         added.push({
           agentKey: ex.agentKey,
           taskTitle: `${ex.role} — ${lens.title}`,
@@ -1795,7 +2525,7 @@ export async function runOrchestratorEngine(
           instructions: [
             `You are a user-selected team member (${ex.callsign} · ${ex.displayLabel} · ${ex.role}) contributing an independent perspective under the lens **${lens.perspective}**:`,
             lens.directive,
-            ex.profile.hasVision && ex.profile.supportsTools && !isPureInf
+            includeVisionPrompt && ex.profile.supportsTools && !isPureInf
               ? `Inspect any relevant workspace images/scans directly via \`list_folder\` and \`read_image\`.`
               : isPureInf
                 ? `Do NOT invoke tools; provide your specialist domain analysis directly from the mission and referenced Blackboard artifacts.`
@@ -1826,13 +2556,14 @@ export async function runOrchestratorEngine(
     contextText?: string,
   ): ExecutorMode => {
     let adjustedMode = rawMode;
+    const scrubbedContext = (contextText ?? input.prompt).replace(NEGATED_VISION_PHRASE_RE, " ");
     if (
       rawMode === "pure-inference" &&
       ex.profile.hasVision &&
       ex.profile.supportsTools &&
       ex.executionMode !== "pure-inference" &&
       input.hasWorkspace &&
-      VISUAL_INSPECTION_CUE_RE.test(contextText ?? input.prompt)
+      VISUAL_INSPECTION_CUE_RE.test(scrubbedContext)
     ) {
       adjustedMode = "read-only";
       deps.log?.(
@@ -2280,10 +3011,80 @@ export async function runOrchestratorEngine(
 
     let waveNum = Math.max(1, view.waves.length + 1);
     let lastRestartEpoch = -1;
+    let lastEmptyRecoveryEpoch = -1;
     let finalSynthesis: string | null = null;
 
+    const buildEpochPrimaryRecoveryDecision = (reason: string): OrchestratorWaveDecision => {
+      const fallbackPrimary = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
+      const effectiveAccess = tm.getWorkspaceAccess();
+      const validIds = tm
+        .listPremises()
+        .filter((p) => p.status === "valid")
+        .map((p) => p.id);
+      tm.recordDecision({
+        epoch: tm.getStateEpoch(),
+        action: "local-repair",
+        blastRadius: 1,
+        affectedArtifactIds: [],
+        preservedArtifactIds: tm.getActiveArtifacts().map((a) => a.artifactId),
+        rationale: reason,
+        timestamp: isoAt(deps.now()),
+      });
+      return {
+        ...fallbackPrimary,
+        action: "repair",
+        waveGoal: `Primary Execution Under Latest Epoch (E${tm.getStateEpoch()})`,
+        thought: reason,
+        dispatches: fallbackPrimary.dispatches.map((d) => ({
+          ...d,
+          mode: clampModeToAccess(d.mode, effectiveAccess),
+          premiseIds: validIds,
+          costCategory: "repair" as const,
+        })),
+      };
+    };
+
+    const effectiveMaxWaves = () => config.maxWaves + graceWavesUsed;
+
     for (let synthCycle = 0; synthCycle < 3; synthCycle += 1) {
-      for (; waveNum <= config.maxWaves; waveNum += 1) {
+      for (; ; waveNum += 1) {
+        if (waveNum > config.maxWaves) {
+          const activeBoardForGrace = view.blackboard.filter((a) => isArtifactActive(a));
+          const unresolvedForGrace = findUnresolvedVerifications(view).filter((v) =>
+            isActionableVerificationIssue(v),
+          );
+          const hasUnverifiedPostResForGrace = unresolvedForGrace.some((uv) =>
+            activeBoardForGrace.some((later) => {
+              if (later.wave <= uv.wave || later.salvagedPartial || later.verdict !== null || later.mode === "visual") {
+                return false;
+              }
+              if (attemptedVerifyArtifactIds.has(later.artifactId)) return false;
+              const depsList = view.waves
+                .flatMap((w) => w.dispatches)
+                .find((d) => d.artifactId === later.artifactId)?.dependsOnArtifacts;
+              return Boolean(
+                depsList &&
+                  (depsList.includes(uv.artifactId) ||
+                    (uv.verifiedArtifactId !== null && depsList.includes(uv.verifiedArtifactId))),
+              );
+            }),
+          );
+          const hasOpenHighFaultGrace =
+            (view.claimPool?.faultLines.some((f) => f.status !== "resolved" && f.severity === "high") ?? false);
+          const canUseContradictionGraceWave =
+            graceWavesUsed < MAX_CONTRADICTION_GRACE_WAVES &&
+            config.verificationPolicy !== "off" &&
+            config.strategy !== "fast-delegate" &&
+            !budgetLedger.exceeded &&
+            !signal.aborted &&
+            blueprint.executors.filter((e) => e.executionMode !== "visual").length >= 2 &&
+            (unresolvedForGrace.length > 0 || hasUnverifiedPostResForGrace || hasOpenHighFaultGrace);
+          if (!canUseContradictionGraceWave) {
+            break;
+          }
+          graceWavesUsed += 1;
+          view.maxWaves = Math.max(view.maxWaves, waveNum);
+        }
         drainPendingChanges();
         if (signal.aborted) {
           partialReason = "Run stopped by user.";
@@ -2479,7 +3280,7 @@ export async function runOrchestratorEngine(
           config: { ...config, workspaceAccess: tm.getWorkspaceAccess() },
           objective: input.prompt,
           waveNumber: waveNum,
-          maxWaves: config.maxWaves,
+          maxWaves: effectiveMaxWaves(),
           waves: view.waves,
           blackboard: view.blackboard,
           workspaceSnapshot: input.workspaceSnapshot,
@@ -2489,6 +3290,7 @@ export async function runOrchestratorEngine(
           resilience: view.resilience,
           missionChecklist: view.missionChecklist,
           hypotheses: view.hypotheses,
+          claimPool: view.claimPool,
         });
 
         try {
@@ -2587,24 +3389,53 @@ export async function runOrchestratorEngine(
           // high-value verification, contradiction resolution, or selected-executor participation is pending,
           // execute it cleanly rather than aborting!
           let deterministicFallback: OrchestratorWaveDecision | null = null;
-          if (config.verificationPolicy !== "off" && view.blackboard.length > 0 && waveNum <= config.maxWaves) {
+          if (config.verificationPolicy !== "off" && !budgetLedger.exceeded && view.blackboard.length > 0 && waveNum <= effectiveMaxWaves()) {
+            const activeForPlanFail = view.blackboard.filter((a) => isArtifactActive(a));
+            const verifyState = computePriorityVerificationState({
+              view,
+              blackboard: activeForPlanFail,
+              blueprint,
+              executorByKey,
+              input,
+              deps,
+              attemptedVerifyArtifactIds,
+              unavailableAgentKeys: currentUnavailableAgentKeys,
+              budgetLedger,
+            });
             const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
-              includeIssuesFound: config.strategy === "emergent-convergence" || config.verificationPolicy === "strict",
+              includeIssuesFound: hasActionableIssues(view, verifyState.claimPool),
               maxDispatches: maxWaveDispatches,
+              claimPool: verifyState.claimPool,
             });
             if (autoRefine) {
               attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
               deterministicFallback = autoRefine.decision;
             } else if (
-              !hasVerificationWave &&
-              (config.verificationPolicy === "strict" || config.strategy === "emergent-convergence")
+              (!hasVerificationWave &&
+                (config.verificationPolicy === "strict" || config.strategy === "emergent-convergence")) ||
+              verifyState.priorityVerifyIds.size > 0
             ) {
-              deterministicFallback = buildAutoVerificationDecision(view.blackboard, blueprint.executors, {
-                onlyCertaintyUncertain: false,
+              const onlyCertaintyUncertain =
+                config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence";
+              deterministicFallback = buildAutoVerificationDecision(activeForPlanFail, blueprint.executors, {
+                onlyCertaintyUncertain,
+                priorityArtifactIds: verifyState.priorityVerifyIds,
                 attemptedVerifyArtifactIds,
                 unavailableAgentKeys: currentUnavailableAgentKeys,
                 maxDispatches: maxWaveDispatches,
               });
+            } else {
+              const autoFaultDebate = buildAutoFaultLineDebateDecision(
+                view,
+                verifyState.claimPool,
+                blueprint.executors,
+                attemptedFaultLineIds,
+                maxWaveDispatches,
+              );
+              if (autoFaultDebate) {
+                attemptedFaultLineIds.add(autoFaultDebate.addressedFaultLineId);
+                deterministicFallback = autoFaultDebate.decision;
+              }
             }
           }
           if (
@@ -2612,7 +3443,7 @@ export async function runOrchestratorEngine(
             enforceSelectedParticipation &&
             !budgetLedger.exceeded &&
             view.blackboard.length > 0 &&
-            waveNum <= config.maxWaves
+            waveNum <= effectiveMaxWaves()
           ) {
             const missingOnPlanFailure = getUnutilizedSelectedExecutors({
               executors: blueprint.executors,
@@ -2640,6 +3471,24 @@ export async function runOrchestratorEngine(
                   synthesisGuidance: null,
                 };
               }
+            }
+          }
+          if (
+            !deterministicFallback &&
+            (config.recoveryPolicy ?? "adaptive") !== "off" &&
+            !budgetLedger.exceeded &&
+            waveNum <= config.maxWaves &&
+            tm.getStateEpoch() > 1 &&
+            lastEmptyRecoveryEpoch !== tm.getStateEpoch()
+          ) {
+            const activePrimaryCountOnPlanFail = tm
+              .getActiveArtifacts()
+              .filter((a) => a.verifiedArtifactId === null && a.costCategory !== "preparation").length;
+            if (activePrimaryCountOnPlanFail === 0) {
+              lastEmptyRecoveryEpoch = tm.getStateEpoch();
+              deterministicFallback = buildEpochPrimaryRecoveryDecision(
+                `Wave ${waveNum} planning failed (${planError ?? "invalid JSON"}) with zero valid active primary artifacts at epoch E${tm.getStateEpoch()}; dispatching fresh primary wave.`,
+              );
             }
           }
           if (deterministicFallback) {
@@ -2703,6 +3552,7 @@ export async function runOrchestratorEngine(
         }
         if (
           (tm.getDirtyPrimaryArtifacts().length > 0 || tm.getUncoveredRequirements().length > 0) &&
+          !budgetLedger.exceeded &&
           waveNum <= config.maxWaves &&
           (config.recoveryPolicy ?? "adaptive") !== "off"
         ) {
@@ -2761,82 +3611,34 @@ export async function runOrchestratorEngine(
           return depsList.includes(uv.artifactId) || (uv.verifiedArtifactId !== null && depsList.includes(uv.verifiedArtifactId));
         }),
       );
-      const priorityVerifyIds = new Set<string>();
-      for (const a of activeBoardForVerify) {
-        if (
-          a.mode === "visual" ||
-          a.verdict !== null ||
-          attemptedVerifyArtifactIds.has(a.artifactId) ||
-          activeBoardForVerify.some(
-            (v) =>
-              v.verifiedArtifactId === a.artifactId &&
-              isIndependentVerification({
-                verifierAgentKey: v.agentKey,
-                targetAgentKey: a.agentKey,
-                executors: blueprint.executors,
-                unavailableAgentKeys: currentUnavailableAgentKeys,
-              }),
-          )
-        ) {
-          continue;
-        }
-        if (
-          a.certainty?.shouldVerify === true ||
-          a.hostEscapeDetected ||
-          a.harbor?.status === "tampered" ||
-          a.harbor?.status === "failed"
-        ) {
-          priorityVerifyIds.add(a.artifactId);
-          continue;
-        }
-        if (config.verificationPolicy === "auto" && deps.getCalibration && blueprint.capabilities.hasCrossFamilyVerification) {
-          const exSpec = executorByKey.get(a.agentKey);
-          if (exSpec) {
-            const isCodingWrite = a.mode === "workspace-write" && a.filesModified.length > 0;
-            const highStakes = Boolean(input.taskProfile?.highStakes);
-            const domain = inferCalibrationDomain(a.mode, input.hasWorkspace, exSpec.profile.domains);
-            const posterior = computeCompetencePosterior({
-              exact: deps.getCalibration(makeCalibrationKey(exSpec.providerId, exSpec.modelId, domain)),
-              modelFallback: deps.getCalibration(makeCalibrationKey(exSpec.providerId, exSpec.modelId, "*")),
-              familyFallback: deps.getCalibration(makeCalibrationKey("family", exSpec.profile.family, domain)),
-            });
-            const hasRiskSignal =
-              isCodingWrite ||
-              highStakes ||
-              a.confidence === "low" ||
-              Boolean(a.verdictParseFallback) ||
-              Boolean(a.taintTags?.length) ||
-              Boolean(a.certainty) ||
-              !posterior.coldStartLocked;
-            if (hasRiskSignal) {
-              const voc = evaluateVerificationVoC({
-                posterior,
-                certainty: a.certainty ?? null,
-                harbor: a.harbor ?? null,
-                highStakes,
-                isCodingWrite,
-              });
-              if (voc.shouldVerify) {
-                priorityVerifyIds.add(a.artifactId);
-              }
-            }
-          }
-        }
-      }
+      const verifyState = computePriorityVerificationState({
+        view,
+        blackboard: activeBoardForVerify,
+        blueprint,
+        executorByKey,
+        input,
+        deps,
+        attemptedVerifyArtifactIds,
+        unavailableAgentKeys: currentUnavailableAgentKeys,
+        budgetLedger,
+      });
+      const priorityVerifyIds = verifyState.priorityVerifyIds;
       const hasUnauditedUncertainArtifact = priorityVerifyIds.size > 0;
       if (
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
         !budgetLedger.exceeded &&
         activeBoardForVerify.length > 0 &&
-        waveNum <= config.maxWaves &&
+        waveNum <= effectiveMaxWaves() &&
         (((config.verificationPolicy === "strict" || config.strategy === "emergent-convergence") &&
-          (!hasVerificationWave || hasUnverifiedPostResolutionArtifact)) ||
+          !hasVerificationWave) ||
+          hasUnverifiedPostResolutionArtifact ||
           hasUnauditedUncertainArtifact)
       ) {
         const onlyCertaintyUncertain =
-          (config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence") ||
-          (hasVerificationWave && !hasUnverifiedPostResolutionArtifact);
+          ((config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence") ||
+            hasVerificationWave) &&
+          !hasUnverifiedPostResolutionArtifact;
         const autoVerify = buildAutoVerificationDecision(activeBoardForVerify, blueprint.executors, {
           onlyCertaintyUncertain,
           priorityArtifactIds: priorityVerifyIds,
@@ -2852,12 +3654,14 @@ export async function runOrchestratorEngine(
       if (
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
+        !budgetLedger.exceeded &&
         activeBoardForVerify.length > 0 &&
-        waveNum <= config.maxWaves
+        waveNum <= effectiveMaxWaves()
       ) {
         const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
-          includeIssuesFound: config.strategy === "emergent-convergence" || config.verificationPolicy === "strict",
+          includeIssuesFound: hasActionableIssues(view, verifyState.claimPool),
           maxDispatches: maxWaveDispatches,
+          claimPool: verifyState.claimPool,
         });
         if (autoRefine) {
           attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
@@ -2867,9 +3671,30 @@ export async function runOrchestratorEngine(
 
       if (
         decision.action === "synthesize" &&
+        config.verificationPolicy !== "off" &&
+        !budgetLedger.exceeded &&
+        activeBoardForVerify.length > 0 &&
+        waveNum <= effectiveMaxWaves()
+      ) {
+        const autoFaultDebate = buildAutoFaultLineDebateDecision(
+          view,
+          verifyState.claimPool,
+          blueprint.executors,
+          attemptedFaultLineIds,
+          maxWaveDispatches,
+        );
+        if (autoFaultDebate) {
+          attemptedFaultLineIds.add(autoFaultDebate.addressedFaultLineId);
+          decision = autoFaultDebate.decision;
+        }
+      }
+
+      if (
+        decision.action === "synthesize" &&
         config.strategy === "emergent-convergence" &&
+        !budgetLedger.exceeded &&
         !attemptedHypothesisResolution &&
-        waveNum <= config.maxWaves
+        waveNum <= effectiveMaxWaves()
       ) {
         const autoHyp = buildAutoHypothesisResolutionDecision(view, blueprint.executors, maxWaveDispatches);
         if (autoHyp) {
@@ -2886,7 +3711,7 @@ export async function runOrchestratorEngine(
         enforceSelectedParticipation &&
         !budgetLedger.exceeded &&
         view.blackboard.length > 0 &&
-        waveNum <= config.maxWaves
+        waveNum <= effectiveMaxWaves()
       ) {
         const missingSelected = getUnutilizedSelectedExecutors({
           executors: blueprint.executors,
@@ -2920,6 +3745,104 @@ export async function runOrchestratorEngine(
         }
       }
 
+      // Hardening Note #6: Evaluate CrossInhibitoryStoppingGuard strictly AFTER verification, refinement,
+      // fault-line debate, hypothesis resolution, and selected-executor participation checks.
+      const hasMandatoryPendingVerify = activeBoardForVerify.some(
+        (a) =>
+          a.mode !== "visual" &&
+          a.verdict === null &&
+          !attemptedVerifyArtifactIds.has(a.artifactId) &&
+          !activeBoardForVerify.some(
+            (v) =>
+              v.verifiedArtifactId === a.artifactId &&
+              isIndependentVerification({
+                verifierAgentKey: v.agentKey,
+                targetAgentKey: a.agentKey,
+                executors: blueprint.executors,
+                unavailableAgentKeys: currentUnavailableAgentKeys,
+              }),
+          ) &&
+          (a.certainty?.shouldVerify === true ||
+            a.hostEscapeDetected ||
+            a.harbor?.status === "tampered" ||
+            a.harbor?.status === "failed" ||
+            (a.mode === "workspace-write" && a.filesModified.length > 0 && a.harbor?.status !== "passed") ||
+            Boolean(input.taskProfile?.highStakes) ||
+            a.confidence === "low" ||
+            Boolean(a.taintTags && a.taintTags.length > 0) ||
+            verifyState.claimPool.faultLines.some(
+              (f) => f.status !== "resolved" && f.opposingArtifactIds.includes(a.artifactId),
+            )),
+      );
+      const pendingVerifyBlocksStop = hasVerificationWave
+        ? hasMandatoryPendingVerify || hasUnverifiedPostResolutionArtifact
+        : priorityVerifyIds.size > 0;
+      if (
+        waveNum >= 2 &&
+        decision.action !== "synthesize" &&
+        decision.action !== "verify" &&
+        decision.action !== "refine" &&
+        decision.action !== "debate" &&
+        decision.action !== "repair" &&
+        decision.action !== "restart" &&
+        tm.getRegime() === "coordinated-team" &&
+        config.strategy !== "fast-delegate" &&
+        !pendingVerifyBlocksStop &&
+        unresolvedVerifications.length === 0 &&
+        tm.certifyCompletionValidity().valid
+      ) {
+        const openHighFaults = verifyState.claimPool.faultLines.filter(
+          (f) => f.status !== "resolved" && f.severity === "high",
+        ).length;
+        const missingNow = enforceSelectedParticipation
+          ? getUnutilizedSelectedExecutors({
+              executors: blueprint.executors,
+              blackboard: view.blackboard,
+              waves: view.waves,
+              excludeAttemptedKeys: forcedParticipationAgentKeys,
+              excludeFailed: true,
+              minWaveExclusive: resumedWaveFloor,
+            }).length
+          : 0;
+        if (openHighFaults === 0 && missingNow === 0 && view.waves.length >= 2) {
+          const convNow = computeConvergenceMetrics(view);
+          let newSources = 0;
+          let flips = 0;
+          for (const art of activeBoardForVerify) {
+            if (art.wave === view.waves[view.waves.length - 1]?.wave) {
+              for (const s of art.evidenceSources ?? []) {
+                const k = `${s.kind}:${s.locator.toLowerCase()}`;
+                if (!seenStoppingSourceLocators.has(k)) newSources += 1;
+              }
+              for (const c of art.atomicClaims ?? []) {
+                const key = c.statement.toLowerCase().slice(0, 60);
+                const prevPol = lastClaimPolarityByKey.get(key);
+                if (prevPol && prevPol !== c.polarity) flips += 1;
+              }
+            }
+          }
+          const stopCheck = stoppingGuard.observeWave({
+            wave: waveNum - 1,
+            openFaultLines: verifyState.claimPool.faultLines.filter((f) => f.status !== "resolved").length,
+            marginalNovelty: convNow.marginalGain,
+            newEvidenceSourcesCount: newSources,
+            polarityFlips: flips,
+            hasPendingVerification: false,
+            diffHash: `w${waveNum - 1}-fl${openHighFaults}-ns${newSources}`,
+          });
+          if (stopCheck.shouldStop) {
+            deps.log?.(`orchestrator: ${stopCheck.reason}`);
+            decision = {
+              thought: stopCheck.reason,
+              action: "synthesize",
+              waveGoal: "Cross-Inhibitory Optimal Convergence",
+              dispatches: [],
+              synthesisGuidance: null,
+            };
+          }
+        }
+      }
+
       if (decision.action === "synthesize") {
         synthesisGuidance = decision.synthesisGuidance;
         const activePrimaryCount = tm
@@ -2930,39 +3853,18 @@ export async function runOrchestratorEngine(
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
         } else if (
           activePrimaryCount === 0 &&
+          !budgetLedger.exceeded &&
           (config.recoveryPolicy ?? "adaptive") !== "off" &&
-          waveNum <= config.maxWaves &&
-          tm.getStateEpoch() > 1
+          waveNum <= effectiveMaxWaves() &&
+          tm.getStateEpoch() > 1 &&
+          lastEmptyRecoveryEpoch !== tm.getStateEpoch()
         ) {
           // Guard against premature synthesis when mid-run invalidation/abort left zero active primary artifacts
           // (e.g. only anticipatory preparation hedges or superseded artifacts remain on the Blackboard).
-          const fallbackPrimary = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
-          const effectiveAccess = tm.getWorkspaceAccess();
-          const validIds = tm
-            .listPremises()
-            .filter((p) => p.status === "valid")
-            .map((p) => p.id);
-          tm.recordDecision({
-            epoch: tm.getStateEpoch(),
-            action: "local-repair",
-            blastRadius: 1,
-            affectedArtifactIds: [],
-            preservedArtifactIds: tm.getActiveArtifacts().map((a) => a.artifactId),
-            rationale: `Blocked premature synthesis at epoch E${tm.getStateEpoch()} because zero active primary artifacts exist under the latest state; dispatching fresh primary wave.`,
-            timestamp: isoAt(deps.now()),
-          });
-          decision = {
-            ...fallbackPrimary,
-            action: "repair",
-            waveGoal: `Primary Execution Under Latest Epoch (E${tm.getStateEpoch()})`,
-            thought: `Blocked premature synthesis: zero valid active primary artifacts exist under epoch E${tm.getStateEpoch()}; executing fresh primary work before synthesizing.`,
-            dispatches: fallbackPrimary.dispatches.map((d) => ({
-              ...d,
-              mode: clampModeToAccess(d.mode, effectiveAccess),
-              premiseIds: validIds,
-              costCategory: "repair" as const,
-            })),
-          };
+          lastEmptyRecoveryEpoch = tm.getStateEpoch();
+          decision = buildEpochPrimaryRecoveryDecision(
+            `Blocked premature synthesis at epoch E${tm.getStateEpoch()} because zero active primary artifacts exist under the latest state; dispatching fresh primary wave.`,
+          );
         } else {
           view.wave = view.waves.length;
           break;
@@ -2971,13 +3873,13 @@ export async function runOrchestratorEngine(
 
       // Selected-executor participation Exit Paths 1 & 2:
       // - fast-delegate (exits immediately after the executed wave, including Wave 1 or resumed/recovered waves)
-      // - final-wave exhaustion (waveNum === config.maxWaves, last chance before synthesis)
-      // Preserves staged Wave 1 -> Wave 2 pipelines in adaptive/pipeline-verify when waveNum < config.maxWaves.
+      // - final-wave exhaustion (waveNum === effectiveMaxWaves(), last chance before synthesis)
+      // Preserves staged Wave 1 -> Wave 2 pipelines in adaptive/pipeline-verify when waveNum < effectiveMaxWaves().
       if (
         enforceSelectedParticipation &&
         !budgetLedger.exceeded &&
         decision.action !== "synthesize" &&
-        (config.strategy === "fast-delegate" || waveNum === config.maxWaves)
+        (config.strategy === "fast-delegate" || waveNum === effectiveMaxWaves())
       ) {
         const plannedAgentKeys = new Set(decision.dispatches.map((d) => d.agentKey));
         const missingForFinalExit = getUnutilizedSelectedExecutors({
@@ -3055,6 +3957,34 @@ export async function runOrchestratorEngine(
         .map((p) => p.id);
 
       const plannedDigestsByDispatch = new Map<string, Record<string, string>>();
+      const plannedIds = decision.dispatches.map(() => `d${nextDispatchNumber++}`);
+      const dagEdges: number[][] = decision.dispatches.map(() => []);
+      const canReachIdx = (fromIdx: number, targetIdx: number, visited = new Set<number>()): boolean => {
+        if (fromIdx === targetIdx) return true;
+        if (visited.has(fromIdx)) return false;
+        visited.add(fromIdx);
+        for (const dep of dagEdges[fromIdx] ?? []) {
+          if (canReachIdx(dep, targetIdx, visited)) return true;
+        }
+        return false;
+      };
+      for (let idx = 0; idx < decision.dispatches.length; idx += 1) {
+        const rawIndices = decision.dispatches[idx]?.dependsOnDispatchIndices ?? [];
+        for (const depIdx of rawIndices) {
+          if (
+            typeof depIdx === "number" &&
+            Number.isInteger(depIdx) &&
+            depIdx >= 0 &&
+            depIdx < decision.dispatches.length &&
+            depIdx !== idx &&
+            !dagEdges[idx]!.includes(depIdx) &&
+            !canReachIdx(depIdx, idx)
+          ) {
+            dagEdges[idx]!.push(depIdx);
+          }
+        }
+      }
+
       const waveRecord: OrchestratorWaveRecord = {
         wave: waveNum,
         kind: waveKind,
@@ -3062,9 +3992,10 @@ export async function runOrchestratorEngine(
         orchestratorThought: decision.thought,
         startedAt: isoAt(deps.now()),
         endedAt: null,
-        dispatches: decision.dispatches.map((d) => {
+        dispatches: decision.dispatches.map((d, idx) => {
           const ex = executorByKey.get(d.agentKey)!;
-          const dispatchId = `d${nextDispatchNumber++}`;
+          const dispatchId = plannedIds[idx]!;
+          const dependsOnDispatchIds = dagEdges[idx]!.map((depIdx) => plannedIds[depIdx]!);
           const effectiveMode = resolveEffectiveDispatchMode(
             d.mode,
             ex,
@@ -3124,6 +4055,7 @@ export async function runOrchestratorEngine(
             taskTitle: d.taskTitle,
             instructions: d.instructions,
             dependsOnArtifacts: [...d.dependsOnArtifacts],
+            ...(dependsOnDispatchIds.length > 0 ? { dependsOnDispatchIds } : {}),
             verifyArtifactId: d.verifyArtifactId,
             expectedOutput: d.expectedOutput,
             ...(d.perspective ? { perspective: d.perspective } : {}),
@@ -3137,7 +4069,7 @@ export async function runOrchestratorEngine(
             costCategory: dispatchCostCategory,
             isolationTier,
             status: "queued",
-            activity: "Queued",
+            activity: dependsOnDispatchIds.length > 0 ? "Waiting for upstream dependency" : "Queued",
             preview: null,
             toolCalls: 0,
             startedAt: null,
@@ -3172,9 +4104,94 @@ export async function runOrchestratorEngine(
         candidate: CandidatePatchBundle;
       }> = [];
 
-      const executeSingleDispatch = async (rec: OrchestratorDispatchRecord, isSerialRetry = false): Promise<void> => {
+      const dispatchNeedsVision = new Map<string, boolean>();
+      const computeDispatchNeedsVision = (rec: OrchestratorDispatchRecord): boolean => {
+        const ex = executorByKey.get(rec.agentKey)!;
+        const referencedArtifacts = rec.dependsOnArtifacts
+          .map((id) => view.blackboard.find((a) => a.artifactId === id))
+          .filter((a): a is OrchestratorArtifact => Boolean(a));
+        const inputMedia = referencedArtifacts.flatMap((a) => a.mediaMarkdown);
+        const needsVision = inferDispatchRequiresVisionInputs({
+          mode: rec.mode,
+          hasVision: ex.profile.hasVision,
+          taskTitle: rec.taskTitle,
+          instructions: rec.instructions,
+          inputMedia,
+        });
+        dispatchNeedsVision.set(rec.dispatchId, needsVision);
+        rec.requiresVisionInputs = needsVision;
+        return needsVision;
+      };
+      for (const rec of waveRecord.dispatches) {
+        computeDispatchNeedsVision(rec);
+      }
+
+      const buildPlacementRequest = (
+        rec: OrchestratorDispatchRecord,
+        reqEpoch: number,
+        reqSignal: AbortSignal,
+        excludeHostIds?: readonly string[],
+        excludeAccountIds?: readonly (string | null)[],
+      ): PlacementLeaseRequest => {
+        const ex = executorByKey.get(rec.agentKey)!;
+        const dispatchVisionRequired = dispatchNeedsVision.get(rec.dispatchId) === true;
+        const needsTools = rec.mode === "read-only" || rec.mode === "workspace-write";
+        const hint = buildExecutorPlacementHint(ex, dispatchVisionRequired, ex.locality !== "cloud", needsTools);
+        const targetCanon = (ex.canonicalId ?? ex.modelId).toLowerCase();
+        const candidateSpecs = [
+          ex,
+          ...blueprint.executors.filter((cand) => {
+            if (cand.agentKey === ex.agentKey) return false;
+            const candCanon = (cand.canonicalId ?? cand.modelId).toLowerCase();
+            if (candCanon !== targetCanon && cand.modelId.toLowerCase() !== ex.modelId.toLowerCase()) return false;
+            if (needsTools && !cand.profile.supportsTools) return false;
+            if (dispatchVisionRequired && !cand.profile.hasVision) return false;
+            return true;
+          }),
+        ];
+        const candidates: OrchestratorAgentSelection[] = candidateSpecs.map((c) => ({
+          agentKey: c.agentKey,
+          providerId: c.providerId,
+          accountId: c.accountId,
+          modelId: c.modelId,
+          role: c.role,
+          executionMode: c.executionMode,
+          reasoningEffort: c.reasoningEffort,
+        }));
+        const isSelfHostedMultimodalToolExecutor =
+          (ex.locality === "local" || ex.locality === "tailnet") &&
+          ex.profile.hasVision &&
+          ex.profile.supportsTools &&
+          rec.mode !== "pure-inference" &&
+          rec.mode !== "visual";
+        const effectiveTimeoutMs = isSelfHostedMultimodalToolExecutor
+          ? Math.max(config.executorTimeoutMs, LOCAL_MULTIMODAL_EXECUTOR_TIMEOUT_FLOOR_MS)
+          : config.executorTimeoutMs;
+        return {
+          runId: input.runId,
+          dispatchId: rec.dispatchId,
+          epoch: reqEpoch,
+          hint,
+          candidates,
+          timeoutMs: effectiveTimeoutMs,
+          ...(excludeHostIds && excludeHostIds.length > 0 ? { excludeHostIds } : {}),
+          ...(excludeAccountIds && excludeAccountIds.length > 0 ? { excludeAccountIds } : {}),
+          signal: reqSignal,
+        };
+      };
+
+      const executeSingleDispatch = async (
+        rec: OrchestratorDispatchRecord,
+        isSerialRetry = false,
+        preacquiredLease?: PlacementLeaseGrant,
+      ): Promise<void> => {
+        let unconsumedPreacquiredLease = preacquiredLease;
         const ex = executorByKey.get(rec.agentKey)!;
         if (signal.aborted) {
+          if (unconsumedPreacquiredLease) {
+            await unconsumedPreacquiredLease.release("cancelled").catch(() => undefined);
+            unconsumedPreacquiredLease = undefined;
+          }
           rec.status = "cancelled";
           rec.activity = "Cancelled";
           rec.endedAt = isoAt(deps.now());
@@ -3260,10 +4277,10 @@ export async function runOrchestratorEngine(
             return;
           }
 
-          // Pre-dispatch stale-queue fence: if this dispatch waited in a GPU batch / write-mutex queue
+          // Pre-dispatch stale-queue fence: if this dispatch waited in a GPU batch / write-mutex / retry queue
           // while one of its planned premises, dependencies, or correlation domains changed, skip it
           // BEFORE loading the model or executing stale wave-plan instructions!
-          if (config.epochFencing !== false && !isSerialRetry && rec.startEpoch !== undefined && tm.getStateEpoch() > rec.startEpoch) {
+          if (config.epochFencing !== false && rec.startEpoch !== undefined && tm.getStateEpoch() > rec.startEpoch) {
             let queuedStaleReason: string | null = null;
             const plannedVersions = rec.premiseSnapshot ?? {};
             const plannedDigests = plannedDigestsByDispatch.get(rec.dispatchId) ?? {};
@@ -3322,6 +4339,7 @@ export async function runOrchestratorEngine(
           const startEpoch = tm.getStateEpoch();
           rec.startEpoch = startEpoch;
           rec.premiseSnapshot = snap.versions;
+          plannedDigestsByDispatch.set(rec.dispatchId, snap.digests);
           rec.actionFingerprint = actionFp;
           rec.status = "running";
           rec.startedAt = isoAt(t0);
@@ -3415,12 +4433,16 @@ export async function runOrchestratorEngine(
             const effectiveTimeoutMs = isSelfHostedMultimodalToolExecutor
               ? Math.max(config.executorTimeoutMs, LOCAL_MULTIMODAL_EXECUTOR_TIMEOUT_FLOOR_MS)
               : config.executorTimeoutMs;
-            const executeTurn = (turnPrompt: string) =>
+            const executeTurn = (
+              turnPrompt: string,
+              targetExecutor: CompiledExecutorSpec = ex,
+              placement?: { leaseId: string; hostId: string; gpuIds: number[] },
+            ) =>
               deps.runExecutor({
                 runId: input.runId,
                 wave: waveNum,
                 dispatchId: rec.dispatchId,
-                executor: ex,
+                executor: targetExecutor,
                 mode: rec.mode,
                 workspaceAccess: tm.getWorkspaceAccess(),
                 getWorkspaceAccess: () => tm.getWorkspaceAccess(),
@@ -3447,6 +4469,7 @@ export async function runOrchestratorEngine(
                   ? { expectJsonSchema: ORCHESTRATOR_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown> }
                   : {}),
                 disableWeb: rec.mode === "workspace-write" || isVerifyDispatch,
+                ...(placement ? { placement } : {}),
                 timeoutMs: effectiveTimeoutMs,
                 signal: dispatchSignal,
                 onProgress: (upd) => {
@@ -3458,18 +4481,194 @@ export async function runOrchestratorEngine(
                 },
               });
 
-            let result = await executeTurn(promptText);
-            let totalCallTokens = result.usage?.totalTokens ?? 0;
-            let totalToolCalls = result.toolCalls;
-            if (result.usage) {
-              rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
-              view.usage = addUsage(view.usage, result.usage);
-              recordBudgetUsage(budgetLedger, {
-                usage: result.usage,
-                locality: ex.locality,
-                isLocalWeight: ex.profile.isLocalWeight,
-                family: ex.profile.family,
-              });
+            let effectiveExecutor: CompiledExecutorSpec = ex;
+            let activePlacement: { leaseId: string; hostId: string; gpuIds: number[] } | undefined;
+            let result!: ExecutorRunResult;
+            let totalCallTokens = 0;
+            let totalToolCalls = 0;
+
+            if (deps.placementCoordinator) {
+              const coordinator = deps.placementCoordinator;
+              const dispatchVisionRequired = dispatchNeedsVision.get(rec.dispatchId) === true;
+              const needsTools = rec.mode === "read-only" || rec.mode === "workspace-write";
+              const hint = buildExecutorPlacementHint(ex, dispatchVisionRequired, ex.locality !== "cloud", needsTools);
+              const maxPlacementAttempts = ex.locality === "cloud" ? 1 : 3;
+              const excludeHostIds: string[] = [];
+              const excludeAccountIds: (string | null)[] = [];
+              let reroutingToAlternateHost = false;
+
+              for (let attempt = 0; attempt < maxPlacementAttempts; attempt += 1) {
+                if (dispatchSignal.aborted) {
+                  result = { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled." };
+                  break;
+                }
+                let placementLease: PlacementLeaseGrant;
+                try {
+                  if (attempt === 0 && unconsumedPreacquiredLease) {
+                    placementLease = unconsumedPreacquiredLease;
+                    unconsumedPreacquiredLease = undefined;
+                  } else {
+                    placementLease = await coordinator.acquireLease(
+                      buildPlacementRequest(rec, startEpoch, dispatchSignal, excludeHostIds, excludeAccountIds),
+                    );
+                  }
+                } catch (leaseErr) {
+                  if (result) {
+                    break;
+                  }
+                  result = {
+                    status: dispatchSignal.aborted ? "cancelled" : "failed",
+                    text: "",
+                    usage: null,
+                    toolCalls: 0,
+                    error: leaseErr instanceof Error ? leaseErr.message : String(leaseErr),
+                    ...(dispatchSignal.aborted ? {} : { failureKind: "host-down" as const }),
+                  };
+                  break;
+                }
+
+                if (
+                  attempt > 0 &&
+                  excludeHostIds.includes(placementLease.hostId) &&
+                  excludeAccountIds.includes(placementLease.selected.accountId)
+                ) {
+                  await placementLease.release("cancelled").catch(() => undefined);
+                  break;
+                }
+
+                let leaseOutcome: PlacementLeaseOutcome = "cancelled";
+                let attemptErr: unknown = null;
+                let attemptRes: ExecutorRunResult | null = null;
+                try {
+                  if (
+                    dispatchSignal.aborted ||
+                    (config.epochFencing !== false && tm.getStateEpoch() > startEpoch)
+                  ) {
+                    const staleAborted =
+                      leaseAbort.signal.aborted ||
+                      (config.epochFencing !== false && tm.getStateEpoch() > startEpoch);
+                    if (staleAborted && !signal.aborted) {
+                      rec.abortedStale = true;
+                    }
+                    leaseOutcome = "cancelled";
+                    attemptRes = {
+                      status: "cancelled",
+                      text: "",
+                      usage: null,
+                      toolCalls: 0,
+                      error: staleAborted
+                        ? "Proactively aborted before launch after stale epoch change."
+                        : "Cancelled.",
+                    };
+                  } else {
+                    if (reroutingToAlternateHost) {
+                      rec.retried = true;
+                      reroutingToAlternateHost = false;
+                    }
+                    rec.hostId = placementLease.hostId;
+                    rec.gpuIds = [...placementLease.gpuIds];
+                    if (placementLease.placementReason) rec.placementReason = placementLease.placementReason;
+                    if (placementLease.decisionOverheadMs !== undefined) {
+                      rec.decisionOverheadMs = placementLease.decisionOverheadMs;
+                    }
+                    rec.providerId = placementLease.selected.providerId;
+                    rec.accountId = placementLease.selected.accountId;
+                    rec.modelId = placementLease.selected.modelId;
+                    const selectedAccountId = placementLease.selected.accountId;
+                    const matchedSpec = blueprint.executors.find(
+                      (c) =>
+                        c.providerId === placementLease.selected.providerId &&
+                        c.accountId === selectedAccountId &&
+                        c.modelId === placementLease.selected.modelId,
+                    );
+                    const inferredLocality: ModelLocality =
+                      matchedSpec?.locality ??
+                      (selectedAccountId === "api-mesh-local" || selectedAccountId === "api-calderon-local"
+                        ? "local"
+                        : selectedAccountId?.startsWith("api-mesh-")
+                          ? "tailnet"
+                          : placementLease.hostId.startsWith("cloud:")
+                            ? "cloud"
+                            : ex.locality);
+                    effectiveExecutor = {
+                      ...ex,
+                      providerId: placementLease.selected.providerId,
+                      accountId: selectedAccountId,
+                      modelId: placementLease.selected.modelId,
+                      locality: inferredLocality,
+                    };
+                    activePlacement = {
+                      leaseId: placementLease.leaseId,
+                      hostId: placementLease.hostId,
+                      gpuIds: [...placementLease.gpuIds],
+                    };
+                    emitUpdate();
+
+                    attemptRes = await executeTurn(promptText, effectiveExecutor, activePlacement);
+                    leaseOutcome = classifyPlacementOutcome(attemptRes, null, dispatchSignal.aborted);
+                  }
+                } catch (err) {
+                  attemptErr = err;
+                  leaseOutcome = classifyPlacementOutcome(null, err, dispatchSignal.aborted);
+                  attemptRes = {
+                    status: dispatchSignal.aborted ? "cancelled" : "failed",
+                    text: "",
+                    usage: null,
+                    toolCalls: 0,
+                    error: err instanceof Error ? err.message : String(err),
+                  };
+                } finally {
+                  await placementLease.release(leaseOutcome).catch(() => undefined);
+                }
+
+                result = attemptRes;
+                totalCallTokens += result.usage?.totalTokens ?? 0;
+                totalToolCalls += result.toolCalls;
+                if (result.usage) {
+                  rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
+                  view.usage = addUsage(view.usage, result.usage);
+                  recordBudgetUsage(budgetLedger, {
+                    usage: result.usage,
+                    locality: effectiveExecutor.locality,
+                    isLocalWeight: effectiveExecutor.profile.isLocalWeight,
+                    family: effectiveExecutor.profile.family,
+                  });
+                }
+
+                const canFailover =
+                  (leaseOutcome === "host-down" || leaseOutcome === "busy") &&
+                  !dispatchSignal.aborted &&
+                  !isSerialRetry &&
+                  attempt + 1 < maxPlacementAttempts &&
+                  hint.allowCrossHostOverflow !== false;
+                if (!canFailover) {
+                  if (attemptErr && result.status !== "cancelled") {
+                    throw attemptErr;
+                  }
+                  break;
+                }
+                if (!excludeHostIds.includes(placementLease.hostId)) excludeHostIds.push(placementLease.hostId);
+                if (!excludeAccountIds.includes(placementLease.selected.accountId)) {
+                  excludeAccountIds.push(placementLease.selected.accountId);
+                }
+                reroutingToAlternateHost = true;
+                rec.activity = "Rerouting dispatch to alternate host";
+                emitUpdate();
+              }
+            } else {
+              result = await executeTurn(promptText);
+              totalCallTokens = result.usage?.totalTokens ?? 0;
+              totalToolCalls = result.toolCalls;
+              if (result.usage) {
+                rec.usage = rec.usage ? addUsage(rec.usage, result.usage) : result.usage;
+                view.usage = addUsage(view.usage, result.usage);
+                recordBudgetUsage(budgetLedger, {
+                  usage: result.usage,
+                  locality: ex.locality,
+                  isLocalWeight: ex.profile.isLocalWeight,
+                  family: ex.profile.family,
+                });
+              }
             }
 
             let candidateBundle: CandidatePatchBundle | null = null;
@@ -3564,7 +4763,89 @@ export async function runOrchestratorEngine(
                       `Fix ONLY the production code in your isolated worktree without modifying, skipping, or weakening baseline tests.`,
                       harborOutcome.outputExcerpt ? `\nHarbor output:\n\`\`\`\n${harborOutcome.outputExcerpt.slice(-2400)}\n\`\`\`` : "",
                     ].join("\n");
-                    const microRes = await executeTurn(repairPrompt);
+                    let microRes: ExecutorRunResult;
+                    if (deps.placementCoordinator) {
+                      let microLease: PlacementLeaseGrant;
+                      try {
+                        const baseReq = buildPlacementRequest(rec, startEpoch, dispatchSignal);
+                        const dispatchVisionRequired = dispatchNeedsVision.get(rec.dispatchId) === true;
+                        const needsTools = rec.mode === "read-only" || rec.mode === "workspace-write";
+                        const microReq: PlacementLeaseRequest = effectiveWarmKey
+                          ? {
+                              ...baseReq,
+                              hint: buildExecutorPlacementHint(effectiveExecutor, dispatchVisionRequired, false, needsTools),
+                              candidates: [
+                                {
+                                  agentKey: effectiveExecutor.agentKey,
+                                  providerId: effectiveExecutor.providerId,
+                                  accountId: effectiveExecutor.accountId,
+                                  modelId: effectiveExecutor.modelId,
+                                  role: effectiveExecutor.role,
+                                  executionMode: effectiveExecutor.executionMode,
+                                  reasoningEffort: effectiveExecutor.reasoningEffort,
+                                },
+                              ],
+                            }
+                          : baseReq;
+                        microLease = await deps.placementCoordinator.acquireLease(microReq);
+                      } catch (leaseErr) {
+                        deps.log?.(
+                          `orchestrator: warm micro-loop lease failed for ${rec.dispatchId} turn ${mTurn}: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+                        );
+                        break;
+                      }
+
+                      let microLeaseOutcome: PlacementLeaseOutcome = "cancelled";
+                      try {
+                        if (dispatchSignal.aborted) {
+                          microLeaseOutcome = "cancelled";
+                          microRes = { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled." };
+                        } else {
+                          const microSelectedAccountId = microLease.selected.accountId;
+                          const microMatchedSpec = blueprint.executors.find(
+                            (c) =>
+                              c.providerId === microLease.selected.providerId &&
+                              c.accountId === microSelectedAccountId &&
+                              c.modelId === microLease.selected.modelId,
+                          );
+                          const microInferredLocality: ModelLocality =
+                            microMatchedSpec?.locality ??
+                            (microSelectedAccountId === "api-mesh-local" || microSelectedAccountId === "api-calderon-local"
+                              ? "local"
+                              : microSelectedAccountId?.startsWith("api-mesh-")
+                                ? "tailnet"
+                                : microLease.hostId.startsWith("cloud:")
+                                  ? "cloud"
+                                  : effectiveExecutor.locality);
+                          effectiveExecutor = {
+                            ...effectiveExecutor,
+                            providerId: microLease.selected.providerId,
+                            accountId: microSelectedAccountId,
+                            modelId: microLease.selected.modelId,
+                            locality: microInferredLocality,
+                          };
+                          activePlacement = {
+                            leaseId: microLease.leaseId,
+                            hostId: microLease.hostId,
+                            gpuIds: [...microLease.gpuIds],
+                          };
+                          rec.hostId = microLease.hostId;
+                          rec.gpuIds = [...microLease.gpuIds];
+                          if (microLease.placementReason) rec.placementReason = microLease.placementReason;
+                          emitUpdate();
+
+                          microRes = await executeTurn(repairPrompt, effectiveExecutor, activePlacement);
+                          microLeaseOutcome = classifyPlacementOutcome(microRes, null, dispatchSignal.aborted);
+                        }
+                      } catch (microErr) {
+                        microLeaseOutcome = classifyPlacementOutcome(null, microErr, dispatchSignal.aborted);
+                        throw microErr;
+                      } finally {
+                        await microLease.release(microLeaseOutcome).catch(() => undefined);
+                      }
+                    } else {
+                      microRes = await executeTurn(repairPrompt, effectiveExecutor, activePlacement);
+                    }
                     totalToolCalls += microRes.toolCalls;
                     totalCallTokens += microRes.usage?.totalTokens ?? 0;
                     if (microRes.usage) {
@@ -3572,9 +4853,9 @@ export async function runOrchestratorEngine(
                       view.usage = addUsage(view.usage, microRes.usage);
                       recordBudgetUsage(budgetLedger, {
                         usage: microRes.usage,
-                        locality: ex.locality,
-                        isLocalWeight: ex.profile.isLocalWeight,
-                        family: ex.profile.family,
+                        locality: effectiveExecutor.locality,
+                        isLocalWeight: effectiveExecutor.profile.isLocalWeight,
+                        family: effectiveExecutor.profile.family,
                       });
                     }
                     if (microRes.status !== "completed" || !microRes.text.trim()) {
@@ -3642,7 +4923,7 @@ export async function runOrchestratorEngine(
             const callTokens = totalCallTokens;
             const authoritativeFilesModified = [...mergedFilesModified];
 
-            if (leaseAbort.signal.aborted && !signal.aborted) {
+            if ((leaseAbort.signal.aborted || rec.abortedStale) && !signal.aborted) {
               rec.abortedStale = true;
               rec.status = "cancelled";
               rec.activity = "Aborted mid-flight (stale epoch)";
@@ -3765,7 +5046,7 @@ export async function runOrchestratorEngine(
               const effectiveIsolationTier =
                 result.isolationTier ??
                 rec.isolationTier ??
-                classifyProviderIsolationProfile(ex.providerId, {
+                classifyProviderIsolationProfile(effectiveExecutor.providerId, {
                   bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
                 }).tier;
               const rawArtifactText = promotionNote
@@ -3776,7 +5057,7 @@ export async function runOrchestratorEngine(
                 artifactId,
                 wave: waveNum,
                 dispatchId: rec.dispatchId,
-                executor: ex,
+                executor: effectiveExecutor,
                 mode: rec.mode,
                 taskTitle: rec.taskTitle,
                 rawText: rawArtifactText,
@@ -3784,6 +5065,7 @@ export async function runOrchestratorEngine(
                 extraMediaMarkdown: result.mediaMarkdown,
                 extraFilesModified: authoritativeFilesModified,
                 extraFilesRead: result.filesRead,
+                toolTrace: result.toolTrace,
                 explicitDecisionDigest: result.decisionDigest ?? null,
                 certainty: result.certainty ?? null,
                 perspective: rec.perspective ?? null,
@@ -3816,7 +5098,7 @@ export async function runOrchestratorEngine(
               // Update online calibration ledger from deterministic Harbor outcomes or independent verification verdicts.
               if (harborOutcome && (harborOutcome.status === "passed" || harborOutcome.status === "failed" || harborOutcome.status === "tampered")) {
                 recordCalibrationOutcome({
-                  ex,
+                  ex: effectiveExecutor,
                   mode: rec.mode,
                   passed: harborOutcome.status === "passed" && !hostEscapeDetected,
                   confidence: artifact.confidence,
@@ -4066,26 +5348,35 @@ export async function runOrchestratorEngine(
         };
 
         const runSerializedInPlace = rec.mode === "workspace-write" && (!txnRun || txnRun.txnMode === "degraded-in-place");
-        if (runSerializedInPlace) {
-          rec.activity = "Waiting for workspace write slot";
-          emitUpdate();
-          try {
-            await writeMutex.run(signal, runCore);
-          } catch (err) {
-            rec.status = signal.aborted ? "cancelled" : "failed";
-            rec.activity = signal.aborted ? "Cancelled" : "Failed";
-            rec.error = err instanceof Error ? err.message : String(err);
-            rec.endedAt = isoAt(deps.now());
+        try {
+          if (runSerializedInPlace) {
+            rec.activity = "Waiting for workspace write slot";
             emitUpdate();
+            try {
+              await writeMutex.run(signal, runCore);
+            } catch (err) {
+              rec.status = signal.aborted ? "cancelled" : "failed";
+              rec.activity = signal.aborted ? "Cancelled" : "Failed";
+              rec.error = err instanceof Error ? err.message : String(err);
+              rec.endedAt = isoAt(deps.now());
+              emitUpdate();
+            }
+          } else {
+            await runCore();
           }
-        } else {
-          await runCore();
+        } finally {
+          if (unconsumedPreacquiredLease) {
+            await unconsumedPreacquiredLease.release("cancelled").catch(() => undefined);
+            unconsumedPreacquiredLease = undefined;
+          }
         }
       };
 
-      // Schedule wave dispatches with VRAM-aware local weight batching, per-model local slot bounding
-      // (preventing same-model vision/single-slot GPU contention like 2x medgemma), and full cloud parallelism.
-      const runDispatch = (rec: OrchestratorDispatchRecord) => executeSingleDispatch(rec, false);
+      // Schedule wave dispatches via a deadlock-free intra-wave DAG + lease/VRAM ready-queue scheduler:
+      // - Eliminates wave-barrier head-of-line stalls (dependsOnDispatchIndices, non-blocking tryAcquireLease,
+      //   dynamic VRAM pack release under localBatchingActive, and inline non-blocking transient retry).
+      // - Preserves per-group slot caps, per-group vision serialization, per-group retry serialization,
+      //   ATMS pre-dispatch stale-queue fencing, epoch fencing, Harbor isolation, and Lead bypasses.
       const groupCapByKey = new Map<string, number>();
       for (const g of blueprint.gpuSchedule.cohostGroups) {
         const cap =
@@ -4100,20 +5391,34 @@ export async function runOrchestratorEngine(
         }
       }
 
-      const cloudLane: OrchestratorDispatchRecord[] = [];
-      const hostLocalGroups = new Map<string, OrchestratorDispatchRecord[]>();
-      const tailnetGroups = new Map<string, OrchestratorDispatchRecord[]>();
-      for (const rec of waveRecord.dispatches) {
-        const ex = executorByKey.get(rec.agentKey)!;
-        if (ex.gpuGroupKey) {
-          const targetMap = ex.profile.isLocalWeight ? hostLocalGroups : tailnetGroups;
-          const bucket = targetMap.get(ex.gpuGroupKey) ?? [];
-          bucket.push(rec);
-          targetMap.set(ex.gpuGroupKey, bucket);
-        } else {
-          cloudLane.push(rec);
-        }
+      const groupPackInputByKey = new Map<string, LocalGpuPackGroupInput>();
+      for (const ex of blueprint.executors) {
+        if (!ex.gpuGroupKey || !ex.profile.isLocalWeight || groupPackInputByKey.has(ex.gpuGroupKey)) continue;
+        const groupSpecs = blueprint.executors.filter(
+          (e) => e.gpuGroupKey === ex.gpuGroupKey && e.profile.isLocalWeight,
+        );
+        const cohostGrp = blueprint.gpuSchedule.cohostGroups.find((g) =>
+          g.agentKeys.some((k) => groupSpecs.some((e) => e.agentKey === k)),
+        );
+        const estimatedVramMiB =
+          cohostGrp?.estimatedVramMiB ??
+          Math.max(...groupSpecs.map((e) => e.profile.estimatedVramMiB ?? (e.executionMode === "visual" ? 18_000 : 12_000)));
+        groupPackInputByKey.set(ex.gpuGroupKey, {
+          groupId: cohostGrp?.groupId ?? ex.gpuGroupKey,
+          groupKey: ex.gpuGroupKey,
+          estimatedVramMiB,
+          isSplittable: groupSpecs.every((e) => e.executionMode !== "visual" && e.profile.supportsTools),
+        });
       }
+
+      const localHardwareSummary =
+        blueprint.gpuSchedule.gpuCount > 0 && blueprint.gpuSchedule.totalGpuVramMiB > 0
+          ? {
+              gpuCount: blueprint.gpuSchedule.gpuCount,
+              totalGpuVramMiB: blueprint.gpuSchedule.totalGpuVramMiB,
+              gpus: [],
+            }
+          : null;
 
       const markQueuedCancelled = (recs: readonly OrchestratorDispatchRecord[]): void => {
         const nowIsoStr = isoAt(deps.now());
@@ -4129,102 +5434,371 @@ export async function runOrchestratorEngine(
         if (changed) emitUpdate();
       };
 
-      const waveSem = new AsyncSemaphore(config.maxParallel);
-      const runBoundedDispatch = async (rec: OrchestratorDispatchRecord): Promise<void> => {
-        if (signal.aborted) {
-          markQueuedCancelled([rec]);
-          return;
-        }
-        try {
-          await waveSem.run(signal, () => runDispatch(rec));
-        } catch {
-          if (signal.aborted) {
-            markQueuedCancelled([rec]);
+      const dispatchById = new Map<string, OrchestratorDispatchRecord>();
+      for (const rec of waveRecord.dispatches) {
+        dispatchById.set(rec.dispatchId, rec);
+      }
+
+      const pendingDeps = new Map<string, Set<string>>();
+      const dependentsById = new Map<string, string[]>();
+      const readyQueue: OrchestratorDispatchRecord[] = [];
+      for (const rec of waveRecord.dispatches) {
+        const validDepIds = (rec.dependsOnDispatchIds ?? []).filter((id) => dispatchById.has(id));
+        if (validDepIds.length > 0) {
+          pendingDeps.set(rec.dispatchId, new Set(validDepIds));
+          for (const depId of validDepIds) {
+            const list = dependentsById.get(depId) ?? [];
+            list.push(rec.dispatchId);
+            dependentsById.set(depId, list);
           }
+        } else {
+          readyQueue.push(rec);
+        }
+      }
+
+      const hydrateReadyDispatch = (rec: OrchestratorDispatchRecord): void => {
+        const depIds = rec.dependsOnDispatchIds ?? [];
+        if (depIds.length === 0) return;
+        let addedArtifact = false;
+        for (const depDispatchId of depIds) {
+          const upRec = dispatchById.get(depDispatchId);
+          if (upRec?.artifactId && !rec.dependsOnArtifacts.includes(upRec.artifactId)) {
+            rec.dependsOnArtifacts.push(upRec.artifactId);
+            addedArtifact = true;
+          }
+        }
+        if (addedArtifact) {
+          const ex = executorByKey.get(rec.agentKey)!;
+          const currentMode = clampModeToAccess(rec.mode, tm.getWorkspaceAccess());
+          const isolatedWorktree = Boolean(
+            currentMode === "workspace-write" &&
+              txnRun &&
+              txnRun.txnMode !== "degraded-in-place" &&
+              deps.txnManager,
+          );
+          rec.actionFingerprint = computeActionFingerprint({
+            taskTitle: rec.taskTitle,
+            mode: currentMode,
+            premiseSnapshot: rec.premiseSnapshot ?? {},
+            agentKey: ex.agentKey,
+            perspective: rec.perspective ?? null,
+            dependsOnArtifacts: rec.dependsOnArtifacts,
+            verifyArtifactId: rec.verifyArtifactId,
+            hedgeForArtifactId: rec.hedgeForArtifactId ?? null,
+            supersedesArtifactId: rec.supersedesArtifactId ?? null,
+            isolatedWorktree,
+          });
+          computeDispatchNeedsVision(rec);
         }
       };
 
-      const runLocalGroup = async (groupKey: string, groupRecs: OrchestratorDispatchRecord[]): Promise<void> => {
+      const cascadeCancelDependents = (failedRec: OrchestratorDispatchRecord): void => {
+        const queue: OrchestratorDispatchRecord[] = [failedRec];
+        const nowIsoStr = isoAt(deps.now());
+        let changed = false;
+        while (queue.length > 0) {
+          const src = queue.shift()!;
+          const children = dependentsById.get(src.dispatchId) ?? [];
+          for (const childId of children) {
+            pendingDeps.delete(childId);
+            const childRec = dispatchById.get(childId);
+            if (!childRec || childRec.status !== "queued") continue;
+            const staleUpstream = Boolean(src.abortedStale || src.staleRejected);
+            childRec.status = "cancelled";
+            childRec.activity = staleUpstream ? "Skipped stale (upstream cancelled)" : "Skipped (upstream dependency failed)";
+            childRec.error = `Skipped because upstream dispatch ${src.dispatchId} (${src.taskTitle}) did not complete (${src.error ?? src.status}).`;
+            childRec.endedAt = nowIsoStr;
+            if (staleUpstream) childRec.abortedStale = true;
+            changed = true;
+            queue.push(childRec);
+          }
+        }
+        if (changed) emitUpdate();
+      };
+
+      const activeLocalUsage = new Map<
+        string,
+        { activeCount: number; activeVisionCount: number; hasRetryInFlight: boolean }
+      >();
+      const activeHostLocalKeys = new Set<string>();
+      const pendingRetryIds = new Set<string>();
+      const inFlightPromises = new Map<string, Promise<void>>();
+
+      const canAdmitNonCoordinator = (
+        rec: OrchestratorDispatchRecord,
+        isRetry: boolean,
+      ): { ok: true } | { ok: false; waitSlot: boolean } => {
+        const ex = executorByKey.get(rec.agentKey)!;
+        if (!ex.gpuGroupKey) return { ok: true };
+        const groupKey = ex.gpuGroupKey;
+        const usage = activeLocalUsage.get(groupKey) ?? {
+          activeCount: 0,
+          activeVisionCount: 0,
+          hasRetryInFlight: false,
+        };
         const groupCap = groupCapByKey.get(groupKey) ?? config.maxParallel;
-        if (groupRecs.length > groupCap) {
-          for (const queuedRec of groupRecs.slice(groupCap)) {
-            if (queuedRec.status === "queued") {
-              queuedRec.activity = "Waiting for local GPU slot";
+        const needsVision = dispatchNeedsVision.get(rec.dispatchId) === true;
+        if (usage.activeCount >= groupCap) {
+          return { ok: false, waitSlot: true };
+        }
+        if (needsVision && usage.activeVisionCount > 0) {
+          return { ok: false, waitSlot: true };
+        }
+        if (isRetry && usage.hasRetryInFlight) {
+          return { ok: false, waitSlot: true };
+        }
+        if (ex.profile.isLocalWeight && blueprint.gpuSchedule.localBatchingActive) {
+          if (!activeHostLocalKeys.has(groupKey) && activeHostLocalKeys.size > 0) {
+            if (!blueprint.gpuSchedule.cohostPacks || blueprint.gpuSchedule.cohostPacks.length === 0) {
+              return { ok: false, waitSlot: true };
+            }
+            const activeInputs = [...activeHostLocalKeys]
+              .map((k) => groupPackInputByKey.get(k))
+              .filter((x): x is LocalGpuPackGroupInput => Boolean(x));
+            const candidateInput = groupPackInputByKey.get(groupKey);
+            if (candidateInput) {
+              const packs = planLocalGpuCohostPacks([...activeInputs, candidateInput], localHardwareSummary);
+              if (packs.length > 1) {
+                return { ok: false, waitSlot: true };
+              }
+            } else {
+              return { ok: false, waitSlot: true };
             }
           }
-          emitUpdate();
         }
-        await runWithConcurrency(groupRecs, groupCap, async (rec) => {
-          if (signal.aborted) {
-            markQueuedCancelled([rec]);
-            return;
+        return { ok: true };
+      };
+
+      const onDispatchSettled = (rec: OrchestratorDispatchRecord): void => {
+        const shouldRetryInline =
+          !signal.aborted &&
+          (rec.status === "failed" || rec.status === "timed_out") &&
+          !rec.retried &&
+          !rec.abortedStale &&
+          !rec.staleRejected &&
+          !rec.duplicateRejected &&
+          isRetryableTransientError(rec.error);
+        if (shouldRetryInline) {
+          rec.retried = true;
+          rec.status = "queued";
+          rec.activity = "Retrying (transient recovery)";
+          pendingRetryIds.add(rec.dispatchId);
+          readyQueue.push(rec);
+          deps.log?.(
+            `orchestrator: wave ${waveNum} dispatch ${rec.dispatchId} (${rec.callsign}) failed transiently; re-queued inline for recovery.`,
+          );
+          emitUpdate();
+          return;
+        }
+
+        const succeeded = rec.status === "completed" && rec.artifactId !== null;
+        if (succeeded) {
+          let wokeChild = false;
+          for (const childId of dependentsById.get(rec.dispatchId) ?? []) {
+            const depsSet = pendingDeps.get(childId);
+            if (!depsSet) continue;
+            depsSet.delete(rec.dispatchId);
+            if (depsSet.size === 0) {
+              pendingDeps.delete(childId);
+              const childRec = dispatchById.get(childId);
+              if (childRec && childRec.status === "queued") {
+                hydrateReadyDispatch(childRec);
+                childRec.activity = "Queued";
+                readyQueue.push(childRec);
+                wokeChild = true;
+              }
+            }
           }
-          await runBoundedDispatch(rec);
+          if (wokeChild) emitUpdate();
+        } else {
+          cascadeCancelDependents(rec);
+        }
+      };
+
+      const launchDispatch = (
+        rec: OrchestratorDispatchRecord,
+        isRetry: boolean,
+        preacquiredLease?: PlacementLeaseGrant,
+      ): void => {
+        const ex = executorByKey.get(rec.agentKey)!;
+        const needsVision = dispatchNeedsVision.get(rec.dispatchId) === true;
+        const trackLocalSlot = !deps.placementCoordinator && ex.gpuGroupKey !== null;
+        const groupKey = ex.gpuGroupKey;
+        if (trackLocalSlot && groupKey) {
+          const cur = activeLocalUsage.get(groupKey) ?? {
+            activeCount: 0,
+            activeVisionCount: 0,
+            hasRetryInFlight: false,
+          };
+          cur.activeCount += 1;
+          if (needsVision) cur.activeVisionCount += 1;
+          if (isRetry) cur.hasRetryInFlight = true;
+          activeLocalUsage.set(groupKey, cur);
+          if (ex.profile.isLocalWeight) {
+            activeHostLocalKeys.add(groupKey);
+          }
+        }
+
+        const promise = (async () => {
+          try {
+            await executeSingleDispatch(rec, isRetry, preacquiredLease);
+          } finally {
+            if (trackLocalSlot && groupKey) {
+              const cur = activeLocalUsage.get(groupKey);
+              if (cur) {
+                cur.activeCount = Math.max(0, cur.activeCount - 1);
+                if (needsVision) cur.activeVisionCount = Math.max(0, cur.activeVisionCount - 1);
+                if (isRetry) cur.hasRetryInFlight = false;
+                if (cur.activeCount === 0) {
+                  activeLocalUsage.delete(groupKey);
+                  activeHostLocalKeys.delete(groupKey);
+                }
+              }
+            }
+            inFlightPromises.delete(rec.dispatchId);
+            onDispatchSettled(rec);
+          }
+        })();
+        inFlightPromises.set(rec.dispatchId, promise);
+      };
+
+      const waitForAbortOrNextCompletion = async (): Promise<void> => {
+        if (inFlightPromises.size === 0) return;
+        const raceList = [...inFlightPromises.values()];
+        if (signal.aborted) {
+          await Promise.allSettled(raceList);
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", done);
+            resolve();
+          };
+          signal.addEventListener("abort", done, { once: true });
+          void Promise.race(raceList).then(done, done);
         });
       };
 
-      const hasLocalSlotContention =
-        [...hostLocalGroups.entries()].some(([k, recs]) => recs.length > (groupCapByKey.get(k) ?? config.maxParallel)) ||
-        [...tailnetGroups.entries()].some(([k, recs]) => recs.length > (groupCapByKey.get(k) ?? config.maxParallel));
+      while (readyQueue.length > 0 || inFlightPromises.size > 0) {
+        if (signal.aborted) {
+          const waitingRecs = [
+            ...readyQueue,
+            ...[...pendingDeps.keys()].map((id) => dispatchById.get(id)).filter((r): r is OrchestratorDispatchRecord => Boolean(r)),
+          ];
+          readyQueue.length = 0;
+          pendingDeps.clear();
+          markQueuedCancelled(waitingRecs);
+          if (inFlightPromises.size > 0) {
+            await Promise.allSettled(inFlightPromises.values());
+          }
+          break;
+        }
 
-      if (blueprint.gpuSchedule.localBatchingActive) {
-        const lanes: Promise<void>[] = [];
-        if (cloudLane.length > 0) {
-          lanes.push(runWithConcurrency(cloudLane, config.maxParallel, runBoundedDispatch));
-        }
-        for (const [groupKey, groupRecs] of tailnetGroups.entries()) {
-          lanes.push(runLocalGroup(groupKey, groupRecs));
-        }
-        if (hostLocalGroups.size > 0) {
-          lanes.push(
-            (async () => {
-              for (const [groupKey, groupRecs] of hostLocalGroups.entries()) {
-                if (signal.aborted) {
-                  markQueuedCancelled(groupRecs);
-                  continue;
+        if (readyQueue.length > 0 && inFlightPromises.size < config.maxParallel) {
+          const snapshot = readyQueue.splice(0, readyQueue.length);
+          const deferred: OrchestratorDispatchRecord[] = [];
+          let markedWaiting = false;
+
+          for (let i = 0; i < snapshot.length; i += 1) {
+            const rec = snapshot[i]!;
+            if (inFlightPromises.size >= config.maxParallel) {
+              deferred.push(rec, ...snapshot.slice(i + 1));
+              break;
+            }
+            if (rec.status !== "queued") continue;
+            const isRetry = pendingRetryIds.has(rec.dispatchId);
+            const ex = executorByKey.get(rec.agentKey)!;
+
+            if (!deps.placementCoordinator) {
+              const adm = canAdmitNonCoordinator(rec, isRetry);
+              if (!adm.ok) {
+                if (adm.waitSlot && rec.activity !== "Waiting for local GPU slot") {
+                  rec.activity = "Waiting for local GPU slot";
+                  markedWaiting = true;
                 }
-                await runLocalGroup(groupKey, groupRecs);
+                deferred.push(rec);
+                continue;
               }
-            })(),
-          );
-        }
-        await Promise.all(lanes);
-      } else if (hasLocalSlotContention) {
-        const lanes: Promise<void>[] = [];
-        if (cloudLane.length > 0) {
-          lanes.push(runWithConcurrency(cloudLane, config.maxParallel, runBoundedDispatch));
-        }
-        for (const [groupKey, groupRecs] of hostLocalGroups.entries()) {
-          lanes.push(runLocalGroup(groupKey, groupRecs));
-        }
-        for (const [groupKey, groupRecs] of tailnetGroups.entries()) {
-          lanes.push(runLocalGroup(groupKey, groupRecs));
-        }
-        await Promise.all(lanes);
-      } else {
-        await runWithConcurrency(waveRecord.dispatches, config.maxParallel, runDispatch);
-      }
+              pendingRetryIds.delete(rec.dispatchId);
+              launchDispatch(rec, isRetry);
+            } else {
+              const coordinator = deps.placementCoordinator;
+              drainPendingChanges();
+              const alreadyStale =
+                config.epochFencing !== false &&
+                rec.startEpoch !== undefined &&
+                tm.getStateEpoch() > rec.startEpoch;
+              const runSerializedInPlace =
+                rec.mode === "workspace-write" && (!txnRun || txnRun.txnMode === "degraded-in-place");
+              const remainingReadyCount = snapshot.length - i + deferred.length;
+              const useTryProbe =
+                typeof coordinator.tryAcquireLease === "function" &&
+                ex.locality !== "cloud" &&
+                !runSerializedInPlace &&
+                !alreadyStale &&
+                (remainingReadyCount > 1 || inFlightPromises.size > 0);
 
-      // Automatic serial 1-at-a-time recovery for dispatches that failed with transient/stall errors.
-      if (!signal.aborted && waveRecord.dispatches.length >= 1) {
-        const transientFailed = waveRecord.dispatches.filter(
-          (rec) =>
-            (rec.status === "failed" || rec.status === "timed_out") &&
-            !rec.retried &&
-            !rec.abortedStale &&
-            !rec.staleRejected &&
-            !rec.duplicateRejected &&
-            isRetryableTransientError(rec.error),
-        );
-        if (transientFailed.length > 0) {
-          deps.log?.(
-            `orchestrator: wave ${waveNum} had ${transientFailed.length} transient/stalled dispatch(es); retrying serially (1-at-a-time).`,
-          );
-          for (const rec of transientFailed) {
-            if (signal.aborted) break;
-            await executeSingleDispatch(rec, true);
+              if (!useTryProbe) {
+                pendingRetryIds.delete(rec.dispatchId);
+                launchDispatch(rec, isRetry);
+              } else {
+                let grant: PlacementLeaseGrant | null = null;
+                let probeThrew = false;
+                try {
+                  grant = await coordinator.tryAcquireLease!(
+                    buildPlacementRequest(rec, tm.getStateEpoch(), signal),
+                  );
+                } catch {
+                  probeThrew = true;
+                }
+                if (probeThrew) {
+                  // Delegate error handling to executeSingleDispatch (acquireLease failure -> fail-fast + cascade).
+                  pendingRetryIds.delete(rec.dispatchId);
+                  launchDispatch(rec, isRetry);
+                } else if (grant !== null) {
+                  pendingRetryIds.delete(rec.dispatchId);
+                  launchDispatch(rec, isRetry, grant);
+                } else {
+                  if (rec.activity !== "Waiting for local GPU slot") {
+                    rec.activity = "Waiting for local GPU slot";
+                    markedWaiting = true;
+                  }
+                  deferred.push(rec);
+                }
+              }
+            }
+          }
+
+          if (markedWaiting) {
+            emitUpdate();
+          }
+          if (deferred.length > 0) {
+            readyQueue.push(...deferred);
+          }
+
+          // Zero-busy-spin fallback: if nothing is currently running and all ready dispatches are waiting
+          // on external GPU contention via tryAcquireLease, block on the head dispatch with acquireLease().
+          if (inFlightPromises.size === 0 && readyQueue.length > 0 && !signal.aborted) {
+            const head = readyQueue.shift()!;
+            const headIsRetry = pendingRetryIds.delete(head.dispatchId);
+            launchDispatch(head, headIsRetry);
           }
         }
+
+        if (inFlightPromises.size > 0) {
+          await waitForAbortOrNextCompletion();
+        }
+      }
+
+      if (pendingDeps.size > 0) {
+        const orphaned = [...pendingDeps.keys()]
+          .map((id) => dispatchById.get(id))
+          .filter((r): r is OrchestratorDispatchRecord => Boolean(r));
+        pendingDeps.clear();
+        markQueuedCancelled(orphaned);
       }
 
       // Wave-end atomic batch promotion: now that every parallel worktree and Harbor run in this wave has finished,
@@ -4401,6 +5975,16 @@ export async function runOrchestratorEngine(
       }
 
       waveRecord.endedAt = isoAt(deps.now());
+      for (const art of view.blackboard) {
+        if (art.wave === waveNum && isArtifactActive(art)) {
+          for (const s of art.evidenceSources ?? []) {
+            seenStoppingSourceLocators.add(`${s.kind}:${s.locator.toLowerCase()}`);
+          }
+          for (const c of art.atomicClaims ?? []) {
+            lastClaimPolarityByKey.set(c.statement.toLowerCase().slice(0, 60), c.polarity);
+          }
+        }
+      }
       await checkpoint();
 
       // Never advance into Wave 2 planning on a completely empty Blackboard when Wave 1 yielded zero artifacts
@@ -4480,16 +6064,64 @@ export async function runOrchestratorEngine(
       const activePrimaryArtifacts = tm
         .getActiveArtifacts()
         .filter((a) => a.verifiedArtifactId === null && a.costCategory !== "preparation");
+      const synthClaimPool = poolBlackboardClaims({
+        blackboard: view.blackboard,
+        blueprint,
+        waves: view.waves,
+        getCalibration: deps.getCalibration,
+        hasWorkspace: input.hasWorkspace,
+      });
+      view.claimPool = synthClaimPool;
+
+      const canBypassPeerHandoff = ((): boolean => {
+        if (tm.getRegime() !== "peer-handoff" || activePrimaryArtifacts.length < 1 || !tm.certifyCompletionValidity().valid) {
+          return false;
+        }
+        const authoritative = activePrimaryArtifacts[activePrimaryArtifacts.length - 1]!;
+        const bypassCoherence = evaluateSynthesisCoherence({
+          synthesisText: authoritative.content.trim(),
+          claimPool: synthClaimPool,
+          blackboard: activePrimaryArtifacts,
+          blueprint,
+        });
+        if (bypassCoherence.fragmentationRiskScore >= 0.45 || bypassCoherence.unresolvedFaultLinesCount > 0) {
+          return false;
+        }
+        const stage1Arts = activePrimaryArtifacts.slice(0, -1);
+        const lowerAuth = authoritative.content.toLowerCase();
+        const hasSubstantiveDroppedStage1Unshared = stage1Arts.some((s1) => {
+          const isSubstantive =
+            s1.extractionMethod === "json-block" ||
+            hasSubstantiveHeadingClaim(s1) ||
+            (s1.atomicClaims?.length ?? 0) >= 2 ||
+            s1.content.length >= 200 ||
+            (s1.evidenceSources ?? []).some(
+              (src) => src.kind === "data-token" || (src.kind === "file" && /:\d+/.test(src.locator)),
+            );
+          if (!isSubstantive) return false;
+          const stage1Unshared = synthClaimPool.unsharedEvidence.filter(
+            (u) => u.artifactId === s1.artifactId && u.corroborationStatus !== "falsified",
+          );
+          return stage1Unshared.some((u) => !isTokenRecalledInText(u.summary, u.sourceLocators, lowerAuth));
+        });
+        return !hasSubstantiveDroppedStage1Unshared;
+      })();
+
       const canBypassLeadSynthesis =
         !synthPartialReason &&
-        ((tm.getRegime() === "direct-single" && activePrimaryArtifacts.length >= 1) ||
-          (tm.getRegime() === "peer-handoff" && activePrimaryArtifacts.length >= 1 && tm.certifyCompletionValidity().valid));
+        ((tm.getRegime() === "direct-single" && activePrimaryArtifacts.length >= 1) || canBypassPeerHandoff);
 
       const synthStartEpoch = tm.getStateEpoch();
       finalSynthesis = null;
       if (canBypassLeadSynthesis) {
         const authoritative = activePrimaryArtifacts[activePrimaryArtifacts.length - 1]!;
         finalSynthesis = authoritative.content.trim();
+        view.synthesisCoherence = evaluateSynthesisCoherence({
+          synthesisText: finalSynthesis,
+          claimPool: synthClaimPool,
+          blackboard: activePrimaryArtifacts,
+          blueprint,
+        });
       } else {
         view.phase = "synthesizing";
         await checkpoint();
@@ -4507,6 +6139,7 @@ export async function runOrchestratorEngine(
           missionChecklist: view.missionChecklist,
           hypotheses: view.hypotheses,
           artifactWeights,
+          claimPool: synthClaimPool,
         });
 
         const synthAbort = new AbortController();
@@ -4552,6 +6185,149 @@ export async function runOrchestratorEngine(
           }
           const cleaned = stripThinkBlocks(synthRes.text);
           finalSynthesis = cleaned || synthRes.text.trim() || null;
+
+          // Post-Synthesis Coherence Gate + at most 1 bounded repair pass (Hardening Note #7).
+          if (finalSynthesis && !staleAfterSynth) {
+            const activeForCoherence = view.blackboard.filter((a) => isArtifactActive(a));
+            const initialCoherence = evaluateSynthesisCoherence({
+              synthesisText: finalSynthesis,
+              claimPool: synthClaimPool,
+              blackboard: activeForCoherence,
+              blueprint,
+            });
+            view.synthesisCoherence = initialCoherence;
+
+            if (
+              !initialCoherence.passed &&
+              !budgetLedger.exceeded &&
+              !signal.aborted &&
+              !hardStopSignal.aborted &&
+              !synthPartialReason &&
+              hasSynthesisBudgetHeadroom(budgetLedger, blueprint, activeForCoherence)
+            ) {
+              const repairPrompt = [
+                synthesisPrompt,
+                ``,
+                `## COHERENCE REPAIR REQUIRED (FINAL BOUNDED PASS)`,
+                `Your previous draft failed coherence validation:`,
+                ...initialCoherence.detectedIssues.map((iss) => `- ${iss}`),
+                ``,
+                `Rewrite the synthesis strictly by problem space (eliminating per-agent/artifact headings), integrating all grounded unshared evidence items and addressing high-severity fault lines.`,
+                ``,
+                `Previous Draft:`,
+                finalSynthesis.slice(0, 6000),
+              ].join("\n");
+              try {
+                const repairRes = await deps.callOrchestrator({
+                  kind: "synthesize",
+                  prompt: repairPrompt,
+                  orchestrator: blueprint.orchestrator,
+                  timeoutMs: config.orchestratorTimeoutMs,
+                  signal: synthSignal,
+                  expectJsonSchema: false,
+                });
+                if (repairRes.usage) {
+                  view.usage = addUsage(view.usage, repairRes.usage);
+                  recordBudgetUsage(budgetLedger, {
+                    usage: repairRes.usage,
+                    locality: blueprint.orchestrator.locality,
+                    isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+                    family: blueprint.orchestrator.profile.family,
+                  });
+                  tm.recordCost("coordination", repairRes.usage.totalTokens, 1);
+                } else {
+                  tm.recordCost("coordination", 0, 1);
+                }
+                const repairedText = stripThinkBlocks(repairRes.text) || repairRes.text.trim();
+                if (repairedText) {
+                  const repairedCoherence = {
+                    ...evaluateSynthesisCoherence({
+                      synthesisText: repairedText,
+                      claimPool: synthClaimPool,
+                      blackboard: activeForCoherence,
+                      blueprint,
+                    }),
+                    repaired: true,
+                  };
+                  const strictlyImproved =
+                    repairedCoherence.fragmentationRiskScore < initialCoherence.fragmentationRiskScore ||
+                    repairedCoherence.unsharedEvidenceRecall > initialCoherence.unsharedEvidenceRecall;
+                  const acceptRepaired =
+                    repairedCoherence.passed ||
+                    (strictlyImproved &&
+                      repairedCoherence.fragmentationRiskScore <= initialCoherence.fragmentationRiskScore &&
+                      repairedCoherence.unsharedEvidenceRecall >= initialCoherence.unsharedEvidenceRecall &&
+                      repairedCoherence.fragmentationRiskScore < 0.45);
+                  if (acceptRepaired) {
+                    finalSynthesis = repairedText;
+                    view.synthesisCoherence = repairedCoherence;
+                  } else if (
+                    initialCoherence.fragmentationRiskScore < 0.45 &&
+                    initialCoherence.unsharedEvidenceRecall >= 0.5 &&
+                    initialCoherence.unresolvedFaultLinesCount === 0
+                  ) {
+                    view.synthesisCoherence = { ...initialCoherence, repaired: true };
+                  } else {
+                    finalSynthesis = buildExtractiveProblemSpaceFallback({
+                      objective: input.prompt,
+                      blackboard: activeForCoherence,
+                      claimPool: synthClaimPool,
+                      reason: "coherence repair did not resolve fragmentation",
+                    });
+                    view.synthesisCoherence = {
+                      ...evaluateSynthesisCoherence({
+                        synthesisText: finalSynthesis,
+                        claimPool: synthClaimPool,
+                        blackboard: activeForCoherence,
+                        blueprint,
+                      }),
+                      repaired: true,
+                    };
+                  }
+                } else if (initialCoherence.fragmentationRiskScore >= 0.45) {
+                  finalSynthesis = buildExtractiveProblemSpaceFallback({
+                    objective: input.prompt,
+                    blackboard: activeForCoherence,
+                    claimPool: synthClaimPool,
+                    reason: "coherence repair returned empty output",
+                  });
+                  view.synthesisCoherence = {
+                    ...evaluateSynthesisCoherence({
+                      synthesisText: finalSynthesis,
+                      claimPool: synthClaimPool,
+                      blackboard: activeForCoherence,
+                      blueprint,
+                    }),
+                    repaired: true,
+                  };
+                }
+              } catch (repairErr) {
+                if (hardStopSignal.aborted && !input.stopWritesSynthesis) {
+                  throw repairErr;
+                }
+                // Hardening Note #7d: deterministic fallback if bounded repair call fails.
+                if (initialCoherence.fragmentationRiskScore >= 0.45) {
+                  finalSynthesis = buildExtractiveProblemSpaceFallback({
+                    objective: input.prompt,
+                    blackboard: activeForCoherence,
+                    claimPool: synthClaimPool,
+                    reason: "coherence repair failed; deterministic problem-space fallback",
+                  });
+                  view.synthesisCoherence = {
+                    ...evaluateSynthesisCoherence({
+                      synthesisText: finalSynthesis,
+                      claimPool: synthClaimPool,
+                      blackboard: activeForCoherence,
+                      blueprint,
+                    }),
+                    repaired: true,
+                  };
+                } else {
+                  view.synthesisCoherence = { ...initialCoherence, repaired: false };
+                }
+              }
+            }
+          }
         } catch (err) {
           if (hardStopSignal.aborted && !input.stopWritesSynthesis) {
             finalizeEpisodeLearning();
@@ -4610,6 +6386,17 @@ export async function runOrchestratorEngine(
     }
 
     const activeArts = view.blackboard.filter((a) => isArtifactActive(a));
+    const finalClaimPool =
+      view.claimPool ??
+      poolBlackboardClaims({
+        blackboard: view.blackboard,
+        blueprint,
+        waves: view.waves,
+        getCalibration: deps.getCalibration,
+        hasWorkspace: input.hasWorkspace,
+      });
+    view.claimPool = finalClaimPool;
+
     if (enforceSelectedParticipation) {
       const missingFinal = getUnutilizedSelectedExecutors({
         executors: blueprint.executors,
@@ -4626,7 +6413,14 @@ export async function runOrchestratorEngine(
         input.prompt,
         activeArts,
         partialReason ?? "synthesis returned empty output",
+        finalClaimPool,
       );
+      view.synthesisCoherence = evaluateSynthesisCoherence({
+        synthesisText: finalSynthesis,
+        claimPool: finalClaimPool,
+        blackboard: activeArts,
+        blueprint,
+      });
     } else {
       // Preserve any verified Blackboard visual media links verbatim if the Lead omitted them.
       const missingMedia = [...new Set(activeArts.flatMap((a) => a.mediaMarkdown))].filter(
@@ -4635,6 +6429,14 @@ export async function runOrchestratorEngine(
       if (missingMedia.length > 0) {
         finalSynthesis = `${finalSynthesis.trimEnd()}\n\n### Visual Deliverables\n${missingMedia.join("\n")}`;
       }
+      if (!view.synthesisCoherence) {
+        view.synthesisCoherence = evaluateSynthesisCoherence({
+          synthesisText: finalSynthesis,
+          claimPool: finalClaimPool,
+          blackboard: activeArts,
+          blueprint,
+        });
+      }
     }
 
     finalizeEpisodeLearning();
@@ -4642,6 +6444,19 @@ export async function runOrchestratorEngine(
       runHostEscapeDetected || activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
     if (hadTamperOrEscape && !partialReason) {
       partialReason = "One or more candidate patches were blocked by E_strict Harbor tamper or host-integrity checks.";
+    }
+    const unresolvedContradictionsFinal = findUnresolvedVerifications(view).filter((v) =>
+      isActionableVerificationIssue(v),
+    ).length;
+    const openHighFaultLinesFinal = finalClaimPool.faultLines.filter(
+      (f) => f.status !== "resolved" && f.severity === "high",
+    ).length;
+    if (
+      config.verificationPolicy !== "off" &&
+      (unresolvedContradictionsFinal > 0 || openHighFaultLinesFinal > 0) &&
+      !partialReason
+    ) {
+      partialReason = `Unresolved contradiction(s) or open high-severity fault line(s) remain (${unresolvedContradictionsFinal} verification contradiction(s), ${openHighFaultLinesFinal} open high-severity fault line(s)).`;
     }
     const hadFailures = view.waves.some((w) => w.dispatches.some((d) => d.status === "failed" || d.status === "timed_out"));
     const finalStatus: "completed" | "partial" = partialReason || hadFailures ? "partial" : "completed";

@@ -5,8 +5,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ControllerProvider } from "../src/app/context.js";
 import type { AncillaClient, EventHandler } from "../src/client.js";
 import { OrchestratorBar } from "../src/components/orchestrator/OrchestratorBar.js";
-import { OrchestratorLiveChangeComposer, OrchestratorRunRow } from "../src/components/orchestrator/OrchestratorRunRow.js";
-import { OrchestratorStrategyControls } from "../src/components/orchestrator/OrchestratorStudioModal.js";
+import {
+  ArtifactInspector,
+  OrchestratorLiveChangeComposer,
+  OrchestratorRunRow,
+} from "../src/components/orchestrator/OrchestratorRunRow.js";
+import {
+  OrchestratorStrategyControls,
+  OrchestratorStudioContent,
+} from "../src/components/orchestrator/OrchestratorStudioModal.js";
 import { Transcript } from "../src/components/thread/Transcript.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
 import { AncillaController, type Platform } from "../src/model/controller.js";
@@ -15,6 +22,8 @@ import { defaultPrefs, initialState, Store, type AppState, type ThreadState } fr
 import {
   defaultOrchestratorDraft,
   filterOrchestratorCatalog,
+  formatDispatchPlacementLabel,
+  formatHardwareFleetBadges,
   groupCatalogByAccount,
   loadPersistedOrchestratorDraft,
   ORCHESTRATOR_DRAFT_STORAGE_KEY,
@@ -24,12 +33,14 @@ import {
   resolveInitialOrchestratorDraft,
   savePersistedOrchestratorDraft,
   selectionRefKey,
+  summarizeClaimPool,
 } from "../src/model/orchestrator.js";
 import type {
   AncillaEvent,
   OrchestratorCatalogEntry,
   OrchestratorCatalogSnapshot,
   OrchestratorConfigView,
+  OrchestratorHardwareInfo,
   OrchestratorRunView,
   OrchestratorTeamBlueprint,
   SessionSummary,
@@ -1756,5 +1767,855 @@ describe("orchestrator React component rendering (SSR)", () => {
     await failCtrl.refreshOrchestratorBlueprint();
     assert.equal(failCtrl.store.get().orchestratorBlueprint, null, "failed compile must clear stale orchestratorBlueprint");
     assert.equal(failCtrl.store.get().orchestratorBlueprintLoading, false);
+  });
+});
+
+describe("F10 additive hardware fleet & dispatch placement visibility", () => {
+  it("formats dispatch placement labels null-safely across local GPUs, cloud hosts, and missing fields", () => {
+    assert.equal(formatDispatchPlacementLabel(null), null);
+    assert.equal(formatDispatchPlacementLabel(undefined), null);
+    assert.equal(formatDispatchPlacementLabel({ providerId: "codex" }), null);
+    assert.equal(formatDispatchPlacementLabel({ providerId: "api", hostId: "   ", gpuIds: [0] }), null);
+    assert.equal(formatDispatchPlacementLabel({ providerId: "codex", hostId: "cloud", gpuIds: [] }), "cloud");
+    assert.equal(
+      formatDispatchPlacementLabel({ providerId: "api", hostId: "calderon", gpuIds: [0] }),
+      "calderon · GPU 0",
+    );
+    assert.equal(
+      formatDispatchPlacementLabel({ providerId: "api", hostId: "calderon", gpuIds: [0, 1] }),
+      "calderon · GPU 0,1",
+    );
+    assert.equal(
+      formatDispatchPlacementLabel({ providerId: "api", hostId: "r15a22e08", gpuIds: [Number.NaN, 0] }),
+      "r15a22e08 · GPU 0",
+    );
+  });
+
+  it("formats hardware fleet badges across 0-GPU, cool, hot (>=80C), stale (>30s), circuit-open, half-open, and offline hosts", () => {
+    assert.deepEqual(formatHardwareFleetBadges(null), []);
+    assert.deepEqual(formatHardwareFleetBadges(undefined), []);
+    assert.deepEqual(
+      formatHardwareFleetBadges({
+        gpuCount: 2,
+        totalGpuVramMiB: 49_152,
+        gpus: [
+          { index: 0, name: "RTX 4090", memoryUsedMiB: 1024, memoryTotalMiB: 24_576 },
+          { index: 1, name: "RTX 4090", memoryUsedMiB: 1024, memoryTotalMiB: 24_576 },
+        ],
+      }),
+      [],
+      "omitting hosts preserves legacy single-badge header with zero spurious fleet pills",
+    );
+
+    const mixedHardware: OrchestratorHardwareInfo = {
+      gpuCount: 2,
+      totalGpuVramMiB: 49_152,
+      gpus: [
+        { index: 0, name: "RTX 4090", memoryUsedMiB: 8192, memoryTotalMiB: 24_576, utilizationPct: 45, temperatureC: 62 },
+        { index: 1, name: "RTX 4090", memoryUsedMiB: 2048, memoryTotalMiB: 24_576, utilizationPct: 12, temperatureC: 54 },
+      ],
+      hosts: [
+        {
+          hostId: "calderon",
+          hostname: "calderon",
+          locality: "local",
+          gpuCount: 2,
+          totalGpuVramMiB: 49_152,
+          gpus: [
+            { index: 0, name: "RTX 4090", memoryUsedMiB: 8192, memoryTotalMiB: 24_576, utilizationPct: 45, temperatureC: 62, powerDrawW: 210 },
+            { index: 1, name: "RTX 4090", memoryUsedMiB: 2048, memoryTotalMiB: 24_576, utilizationPct: 12, temperatureC: 54, powerDrawW: 110 },
+          ],
+          telemetryAgeMs: 2_500,
+          circuitState: "closed",
+          circuitOpen: false,
+          online: true,
+        },
+        {
+          hostId: "hot-node",
+          hostname: "hot-node",
+          locality: "tailnet",
+          gpuCount: 1,
+          totalGpuVramMiB: 12_288,
+          gpus: [
+            { index: 0, name: "RTX 5070", memoryUsedMiB: 6000, memoryTotalMiB: 12_288, utilizationPct: 88, temperatureC: 84 },
+          ],
+          telemetryAgeMs: 4_000,
+          circuitState: "closed",
+          online: true,
+        },
+        {
+          hostId: "stale-node",
+          hostname: "stale-node",
+          locality: "tailnet",
+          gpuCount: 1,
+          totalGpuVramMiB: 12_288,
+          gpus: [{ index: 0, name: "RTX 5070", memoryUsedMiB: 1000, memoryTotalMiB: 12_288, temperatureC: 50 }],
+          telemetryAgeMs: 45_000,
+          online: true,
+        },
+        {
+          hostId: "r15a22e08",
+          hostname: "R15A22E08",
+          locality: "tailnet",
+          gpuCount: 1,
+          totalGpuVramMiB: 12_288,
+          gpus: [{ index: 0, name: "RTX 5070", memoryUsedMiB: 0, memoryTotalMiB: 12_288 }],
+          circuitState: "open",
+          circuitOpen: true,
+          online: true,
+        },
+        {
+          hostId: "probe-node",
+          hostname: "probe-node",
+          locality: "tailnet",
+          gpuCount: 0,
+          totalGpuVramMiB: 0,
+          gpus: [],
+          circuitState: "half-open",
+          online: true,
+        },
+        {
+          hostId: "offline-node",
+          hostname: "offline-node",
+          locality: "tailnet",
+          gpuCount: 0,
+          totalGpuVramMiB: 0,
+          gpus: [],
+          online: false,
+        },
+      ],
+    };
+
+    const badges = formatHardwareFleetBadges(mixedHardware);
+    assert.equal(badges.length, 6);
+
+    const calderon = badges.find((b) => b.hostId === "calderon")!;
+    assert.equal(calderon.tone, "ok");
+    assert.match(calderon.label, /calderon/);
+    assert.match(calderon.label, /62°C/);
+    assert.match(calderon.label, /45%/);
+    assert.match(calderon.title, /210W/);
+
+    const hot = badges.find((b) => b.hostId === "hot-node")!;
+    assert.equal(hot.tone, "warn");
+    assert.match(hot.label, /84°C/);
+    assert.match(hot.title, /hot/);
+
+    const stale = badges.find((b) => b.hostId === "stale-node")!;
+    assert.equal(stale.tone, "warn");
+    assert.match(stale.label, /stale/);
+    assert.match(stale.title, /stale/);
+
+    const circuitOpen = badges.find((b) => b.hostId === "r15a22e08")!;
+    assert.equal(circuitOpen.tone, "danger");
+    assert.match(circuitOpen.label, /R15A22E08 · circuit open/);
+
+    const halfOpen = badges.find((b) => b.hostId === "probe-node")!;
+    assert.equal(halfOpen.tone, "warn");
+    assert.match(halfOpen.label, /half-open/);
+
+    const offline = badges.find((b) => b.hostId === "offline-node")!;
+    assert.equal(offline.tone, "danger");
+    assert.match(offline.label, /offline-node · offline/);
+  });
+
+  it("Tier 5 G9: formatHardwareFleetBadges guards non-finite gpuCount, totalGpuVramMiB, memoryUsedMiB, and memoryTotalMiB", () => {
+    const badges = formatHardwareFleetBadges({
+      gpuCount: Number.NaN,
+      totalGpuVramMiB: Number.POSITIVE_INFINITY,
+      gpus: [],
+      hosts: [
+        {
+          hostId: "calderon",
+          hostname: "calderon",
+          locality: "local",
+          gpuCount: Number.NaN,
+          totalGpuVramMiB: Number.NaN,
+          gpus: [
+            {
+              index: Number.NaN,
+              name: "RTX 4090",
+              memoryUsedMiB: Number.NaN,
+              memoryTotalMiB: Number.POSITIVE_INFINITY,
+              utilizationPct: Number.NaN,
+              temperatureC: Number.NEGATIVE_INFINITY,
+              powerDrawW: Number.NaN,
+            },
+          ],
+          online: true,
+          circuitState: "closed",
+        },
+      ],
+    });
+    assert.equal(badges.length, 1);
+    assert.doesNotMatch(badges[0]!.label, /NaN|Infinity/i);
+    assert.doesNotMatch(badges[0]!.title, /NaN|Infinity/i);
+    assert.match(badges[0]!.title, /1x GPU|1\u00d7 GPU/);
+  });
+
+  it("renders multi-host fleet badges, parallelSlots pills, and co-host packs in OrchestratorStudioContent SSR and omits safely when absent", () => {
+    const baseCatalog = makeCatalog();
+    const tailnetEntry: OrchestratorCatalogEntry = {
+      ...baseCatalog.models[2]!,
+      refKey: selectionRefKey({ providerId: "api", accountId: "mesh-r15", modelId: "qwen3-30b" }),
+      accountId: "mesh-r15",
+      accountLabel: "R15A22E08 (Tailnet)",
+      modelId: "qwen3-30b",
+      canonicalId: "qwen3-30b",
+      displayLabel: "Qwen3 30B",
+      locality: "tailnet",
+      profile: {
+        ...baseCatalog.models[2]!.profile,
+        supportsTools: true,
+        residentGpus: [0],
+        parallelSlots: 4,
+      },
+    };
+    const richCatalog: OrchestratorCatalogSnapshot = {
+      ...baseCatalog,
+      models: [
+        // Cloud model with parallelSlots should NOT display slots pill
+        { ...baseCatalog.models[0]!, profile: { ...baseCatalog.models[0]!.profile, parallelSlots: 4 } },
+        baseCatalog.models[1]!,
+        { ...baseCatalog.models[2]!, profile: { ...baseCatalog.models[2]!.profile, parallelSlots: 2 } },
+        baseCatalog.models[3]!,
+        tailnetEntry,
+      ],
+      hardware: {
+        ...baseCatalog.hardware,
+        sampledAt: 1_700_000_000_000,
+        telemetryAgeMs: 1_200,
+        hosts: [
+          {
+            hostId: "calderon",
+            hostname: "calderon",
+            locality: "local",
+            gpuCount: 2,
+            totalGpuVramMiB: 49_152,
+            gpus: [
+              { index: 0, name: "RTX 4090", memoryUsedMiB: 4096, memoryTotalMiB: 24_576, utilizationPct: 30, temperatureC: 58 },
+              { index: 1, name: "RTX 4090", memoryUsedMiB: 0, memoryTotalMiB: 24_576, utilizationPct: 0, temperatureC: 44 },
+            ],
+            telemetryAgeMs: 1_200,
+            circuitState: "closed",
+            online: true,
+          },
+          {
+            hostId: "r15a22e08",
+            hostname: "R15A22E08",
+            locality: "tailnet",
+            gpuCount: 1,
+            totalGpuVramMiB: 12_288,
+            gpus: [
+              { index: 0, name: "RTX 5070", memoryUsedMiB: 2048, memoryTotalMiB: 12_288, utilizationPct: 75, temperatureC: 83 },
+            ],
+            telemetryAgeMs: 45_000,
+            circuitState: "open",
+            circuitOpen: true,
+            online: true,
+          },
+        ],
+      },
+    };
+
+    const cfg: OrchestratorConfigView = {
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [
+        { agentKey: "exec_1", providerId: "api", accountId: "local-gpu", modelId: "cellgemma" },
+        { agentKey: "exec_2", providerId: "api", accountId: "mesh-r15", modelId: "qwen3-30b" },
+      ],
+      strategy: "adaptive",
+      verificationPolicy: "auto",
+      workspaceAccess: "workspace-write",
+      maxWaves: 4,
+      maxParallel: 3,
+      executorTimeoutMs: 120_000,
+      orchestratorTimeoutMs: 120_000,
+    };
+    const bp = makeBlueprint(cfg, richCatalog);
+    const bpWithPacks: OrchestratorTeamBlueprint = {
+      ...bp,
+      gpuSchedule: {
+        ...bp.gpuSchedule,
+        cohostGroups: [
+          {
+            groupId: "g1",
+            canonicalModelId: "cellgemma",
+            agentKeys: ["exec_1"],
+            estimatedVramMiB: 20_480,
+            canCohostWithAll: true,
+            cohostGroupId: "pack-1",
+          },
+          {
+            groupId: "g2",
+            canonicalModelId: "qwen3-30b",
+            agentKeys: ["exec_2"],
+            estimatedVramMiB: 18_432,
+            canCohostWithAll: true,
+            cohostGroupId: "pack-2",
+          },
+        ],
+        cohostPacks: [
+          { packId: "pack-1", groupIds: ["g1"], groupKeys: ["cellgemma"], estimatedVramMiB: 20_480 },
+          { packId: "pack-2", groupIds: ["g2"], groupKeys: ["qwen3-30b"], estimatedVramMiB: 18_432 },
+        ],
+      },
+    };
+
+    const richStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      connection: "open",
+      sessions: { "s-orch": SESSION },
+      route: { kind: "thread", sessionId: "s-orch" },
+      orchestratorStudioOpen: true,
+      orchestratorCatalog: richCatalog,
+      orchestratorBlueprint: bpWithPacks,
+      orchestratorDraft: {
+        orchestrator: cfg.orchestrator,
+        executors: cfg.executors,
+        strategy: cfg.strategy,
+        verificationPolicy: cfg.verificationPolicy,
+        workspaceAccess: cfg.workspaceAccess,
+        maxWaves: cfg.maxWaves,
+        maxParallel: cfg.maxParallel,
+      },
+    });
+
+    const richHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: richStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorStudioContent),
+        }),
+      }),
+    );
+
+    assert.match(richHtml, /data-hardware-host="calderon"/);
+    assert.match(richHtml, /calderon · 58°C · 30%/);
+    assert.match(richHtml, /data-hardware-host="r15a22e08"/);
+    assert.match(richHtml, /R15A22E08 · circuit open/);
+    assert.match(richHtml, /2 slots/);
+    assert.match(richHtml, /4 slots/);
+    assert.match(richHtml, /data-cohost-packs="2"/);
+    assert.match(richHtml, /2 Co-Host Packs/);
+    assert.match(richHtml, /cellgemma \(20\.0 GiB\) · qwen3-30b \(18\.0 GiB\)/);
+
+    // Backward-compatibility: omit hosts, parallelSlots, cohostPacks
+    const legacyBp = makeBlueprint(cfg, baseCatalog);
+    const legacyStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      connection: "open",
+      sessions: { "s-orch": SESSION },
+      route: { kind: "thread", sessionId: "s-orch" },
+      orchestratorStudioOpen: true,
+      orchestratorCatalog: baseCatalog,
+      orchestratorBlueprint: legacyBp,
+      orchestratorDraft: {
+        orchestrator: cfg.orchestrator,
+        executors: cfg.executors,
+        strategy: cfg.strategy,
+        verificationPolicy: cfg.verificationPolicy,
+        workspaceAccess: cfg.workspaceAccess,
+        maxWaves: cfg.maxWaves,
+        maxParallel: cfg.maxParallel,
+      },
+    });
+    const legacyHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: legacyStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorStudioContent),
+        }),
+      }),
+    );
+    assert.match(legacyHtml, /2× GPU · 48 GiB/);
+    assert.doesNotMatch(legacyHtml, /data-hardware-host=/);
+    assert.doesNotMatch(legacyHtml, /\bslots</);
+    assert.doesNotMatch(legacyHtml, /data-cohost-packs=/);
+  });
+
+  it("renders dispatch placement pills in WaveSection and placement metadata in ArtifactInspector while staying backward-compatible", () => {
+    const catalog = makeCatalog();
+    const cfg: OrchestratorConfigView = {
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [{ agentKey: "exec_1", providerId: "api", accountId: "local-gpu", modelId: "cellgemma" }],
+      strategy: "adaptive",
+      verificationPolicy: "auto",
+      workspaceAccess: "read-only",
+      maxWaves: 3,
+      maxParallel: 2,
+      executorTimeoutMs: 120_000,
+      orchestratorTimeoutMs: 120_000,
+    };
+    const bp = makeBlueprint(cfg, catalog);
+
+    const placedDispatch: OrchestratorRunView["waves"][number]["dispatches"][number] = {
+      dispatchId: "d-placed-1",
+      wave: 1,
+      agentKey: "exec_1",
+      callsign: "CELLGEMMA",
+      modelId: "cellgemma",
+      displayLabel: "CellGemma",
+      providerId: "api",
+      accountId: "local-gpu",
+      role: "Genomics Oracle",
+      mode: "pure-inference",
+      taskTitle: "Score marker genes",
+      instructions: "Analyze marker genes",
+      dependsOnArtifacts: [],
+      verifyArtifactId: null,
+      expectedOutput: null,
+      hostId: "calderon",
+      gpuIds: [0, 1],
+      placementReason: "overflow-scored:calderon:gpu[0,1](fit)",
+      decisionOverheadMs: 0.42,
+      requiresVisionInputs: false,
+      status: "completed",
+      activity: "Done",
+      preview: "Markers scored",
+      toolCalls: 0,
+      startedAt: "2026-10-01T00:01:00.000Z",
+      endedAt: "2026-10-01T00:01:05.000Z",
+      durationMs: 5000,
+      usage: { inputTokens: 120, outputTokens: 80, cachedInputTokens: 0, totalTokens: 200 },
+      artifactId: "A1",
+      error: null,
+    };
+
+    const legacyDispatch: OrchestratorRunView["waves"][number]["dispatches"][number] = {
+      dispatchId: "d-legacy-2",
+      wave: 1,
+      agentKey: "exec_1",
+      callsign: "CELLGEMMA",
+      modelId: "cellgemma",
+      displayLabel: "CellGemma",
+      providerId: "api",
+      accountId: "local-gpu",
+      role: "Genomics Oracle",
+      mode: "pure-inference",
+      taskTitle: "Legacy task",
+      instructions: "Legacy instructions",
+      dependsOnArtifacts: [],
+      verifyArtifactId: null,
+      expectedOutput: null,
+      status: "completed",
+      activity: "Done",
+      preview: "Done",
+      toolCalls: 0,
+      startedAt: "2026-10-01T00:01:00.000Z",
+      endedAt: "2026-10-01T00:01:05.000Z",
+      durationMs: 5000,
+      usage: null,
+      artifactId: "A2",
+      error: null,
+    };
+
+    const runWithPlacement: OrchestratorRunView = {
+      runId: "orch-placed-1",
+      sessionId: "s-orch",
+      status: "completed",
+      phase: "done",
+      prompt: "Analyze clusters",
+      wave: 1,
+      maxWaves: 3,
+      blueprint: bp,
+      config: cfg,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "Analyze clusters",
+          orchestratorThought: "Run CellGemma",
+          startedAt: "2026-10-01T00:01:00.000Z",
+          endedAt: "2026-10-01T00:01:05.000Z",
+          dispatches: [placedDispatch],
+        },
+      ],
+      blackboard: [
+        {
+          artifactId: "A1",
+          wave: 1,
+          dispatchId: "d-placed-1",
+          agentKey: "exec_1",
+          callsign: "CELLGEMMA",
+          modelId: "cellgemma",
+          displayLabel: "CellGemma",
+          providerId: "api",
+          role: "Genomics Oracle",
+          mode: "pure-inference",
+          taskTitle: "Score marker genes",
+          summary: "Markers scored",
+          content: "Markers scored cleanly.",
+          keyFindings: [],
+          filesModified: [],
+          mediaMarkdown: [],
+          uncertainties: [],
+          confidence: "high",
+          verdict: null,
+          verifiedArtifactId: null,
+          createdAt: "2026-10-01T00:01:05.000Z",
+        },
+      ],
+      synergiesTriggered: [],
+      synthesis: "Complete.",
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 120, outputTokens: 80, cachedInputTokens: 0, totalTokens: 200 },
+      createdAt: "2026-10-01T00:01:00.000Z",
+      startedAt: "2026-10-01T00:01:00.000Z",
+      endedAt: "2026-10-01T00:01:06.000Z",
+    };
+
+    const rowStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      connection: "open",
+      sessions: { "s-orch": SESSION },
+    });
+
+    const placedRowHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: runWithPlacement, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(placedRowHtml, /data-dispatch-placement="calderon · GPU 0,1"/);
+    assert.match(placedRowHtml, /overflow-scored:calderon:gpu\[0,1\]\(fit\)/);
+    assert.match(placedRowHtml, /0\.42 ms placement/);
+    // WaveSection callsign shrink-0 class must remain untouched
+    assert.match(placedRowHtml, /shrink-0 truncate font-mono text-\[11px\] font-semibold text-fg">CELLGEMMA<\/span>/);
+
+    const legacyRowHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, {
+            run: {
+              ...runWithPlacement,
+              runId: "orch-legacy-1",
+              waves: [{ ...runWithPlacement.waves[0]!, dispatches: [legacyDispatch] }],
+            },
+            sessionId: "s-orch",
+            latest: true,
+          }),
+        }),
+      }),
+    );
+    assert.doesNotMatch(legacyRowHtml, /data-dispatch-placement=/);
+
+    const placedInspectorHtml = renderToStaticMarkup(
+      createElement(ArtifactInspector, {
+        dispatch: placedDispatch,
+        artifact: runWithPlacement.blackboard[0]!,
+      }),
+    );
+    assert.match(placedInspectorHtml, /data-inspector-placement="true"/);
+    assert.match(placedInspectorHtml, /calderon · GPU 0,1/);
+    assert.match(placedInspectorHtml, /overflow-scored:calderon:gpu\[0,1\]\(fit\)/);
+    assert.match(placedInspectorHtml, /0\.42 ms/);
+
+    const legacyInspectorHtml = renderToStaticMarkup(
+      createElement(ArtifactInspector, {
+        dispatch: legacyDispatch,
+        artifact: null,
+      }),
+    );
+    assert.doesNotMatch(legacyInspectorHtml, /data-inspector-placement=/);
+  });
+
+  it("renders M2 claimPool telemetry, Structured Claims & Evidence Sources, and synthesisCoherence gracefully when present and omits when absent", () => {
+    assert.equal(summarizeClaimPool(undefined), null);
+    assert.equal(summarizeClaimPool(null), null);
+
+    const claimPoolSummary = summarizeClaimPool({
+      clusters: [
+        {
+          clusterId: "C1",
+          canonicalStatement: "Bipotent lineage marker co-expression confirmed",
+          supportingArtifactIds: ["A1", "A2"],
+          challengingArtifactIds: [],
+          supportingFamilies: ["medgemma", "qwen4"],
+          effectiveSupport: 1.45,
+          pooledConfidence: 0.88,
+          status: "corroborated",
+        },
+      ],
+      unsharedEvidence: [
+        {
+          evidenceId: "U1",
+          artifactId: "A1",
+          agentKey: "medgemma",
+          callsign: "MEDGEMMA",
+          summary: "Unique GATA2 chromatin accessibility peak at chr3:128M",
+          sourceLocators: ["analysis/atac_peaks.bed:14"],
+          corroborationStatus: "unverified",
+        },
+      ],
+      faultLines: [
+        {
+          faultLineId: "FL1",
+          topic: "Cluster 4 trajectory polarity",
+          claimIds: ["A1:C2"],
+          opposingArtifactIds: ["A1", "A2"],
+          opposingFamilies: ["medgemma", "qwen4"],
+          severity: "high",
+          status: "open",
+        },
+      ],
+      effectiveIndependentFamilies: 2,
+    });
+    assert.deepEqual(claimPoolSummary, {
+      clusterCount: 1,
+      unsharedCount: 1,
+      openFaultLines: 1,
+      resolvedFaultLines: 0,
+      effectiveIndependentFamilies: 2,
+    });
+
+    const m2Artifact: OrchestratorRunView["blackboard"][number] = {
+      artifactId: "A1",
+      wave: 1,
+      dispatchId: "d-m2-1",
+      agentKey: "exec_1",
+      callsign: "MEDGEMMA",
+      modelId: "medgemma",
+      displayLabel: "MedGemma",
+      providerId: "api",
+      role: "Specialist",
+      mode: "read-only",
+      taskTitle: "Inspect marker evidence",
+      summary: "Identified unshared GATA2 peak.",
+      content: "### Key Findings\n- Unique GATA2 peak at analysis/atac_peaks.bed:14",
+      keyFindings: ["Unique GATA2 peak at analysis/atac_peaks.bed:14"],
+      filesModified: [],
+      filesRead: ["analysis/atac_peaks.bed"],
+      mediaMarkdown: [],
+      uncertainties: [],
+      confidence: "high",
+      verdict: null,
+      verifiedArtifactId: null,
+      extractionMethod: "json-block",
+      atomicClaims: [
+        {
+          claimId: "A1:C1",
+          artifactId: "A1",
+          agentKey: "exec_1",
+          canonicalModelId: "medgemma-27b",
+          correlationGroup: "family:gemma",
+          statement: "Unique GATA2 chromatin accessibility peak at chr3:128M",
+          polarity: "assert",
+          confidence: "high",
+          evidenceSourceIds: ["S1"],
+          isUnshared: true,
+        },
+      ],
+      evidenceSources: [
+        {
+          sourceId: "S1",
+          kind: "tool",
+          locator: "analysis/atac_peaks.bed:14",
+          snippet: "chr3 128199000 128200100 GATA2",
+          verifiedByTool: true,
+        },
+      ],
+      createdAt: "2026-10-01T00:01:05.000Z",
+    };
+
+    const m2Cfg: OrchestratorConfigView = {
+      orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
+      executors: [{ agentKey: "exec_1", providerId: "api", accountId: "local-gpu", modelId: "cellgemma" }],
+      strategy: "adaptive",
+      verificationPolicy: "auto",
+      workspaceAccess: "read-only",
+      maxWaves: 3,
+      maxParallel: 2,
+      executorTimeoutMs: 120_000,
+      orchestratorTimeoutMs: 120_000,
+    };
+    const m2Bp = makeBlueprint(m2Cfg, makeCatalog());
+
+    const m2Run: OrchestratorRunView = {
+      runId: "orch-m2-1",
+      sessionId: "s-orch",
+      prompt: "Analyze hidden profile markers",
+      status: "completed",
+      phase: "done",
+      wave: 1,
+      maxWaves: 3,
+      config: m2Cfg,
+      blueprint: m2Bp,
+      waves: [
+        {
+          wave: 1,
+          kind: "dispatch",
+          goal: "Wave 1",
+          orchestratorThought: "Analyze marker evidence independently",
+          dispatches: [
+            {
+              dispatchId: "d-m2-1",
+              wave: 1,
+              agentKey: "exec_1",
+              callsign: "MEDGEMMA",
+              modelId: "medgemma",
+              displayLabel: "MedGemma",
+              providerId: "api",
+              accountId: "local-gpu",
+              role: "Specialist",
+              taskTitle: "Inspect marker evidence",
+              instructions: "Analyze marker evidence independently",
+              mode: "read-only",
+              dependsOnArtifacts: [],
+              verifyArtifactId: null,
+              expectedOutput: null,
+              status: "completed",
+              activity: "Done",
+              preview: "Done",
+              artifactId: "A1",
+              error: null,
+              toolCalls: 1,
+              startedAt: "2026-10-01T00:01:01.000Z",
+              endedAt: "2026-10-01T00:01:05.000Z",
+              durationMs: 4000,
+              usage: null,
+            },
+          ],
+          startedAt: "2026-10-01T00:01:00.000Z",
+          endedAt: "2026-10-01T00:01:06.000Z",
+        },
+      ],
+      blackboard: [m2Artifact],
+      convergence: {
+        score: 78,
+        status: "converged",
+        verificationCoverage: 1,
+        agreementScore: 0.75,
+        diversityScore: 1,
+        marginalGain: 0.1,
+        certaintyScore: 0.9,
+        missionCoverage: 1,
+        openUncertainties: 0,
+        unresolvedContradictions: 0,
+        recommendation: "ready-to-synthesize",
+        rationale: "Resolved via cross-model check.",
+      },
+      claimPool: {
+        clusters: [
+          {
+            clusterId: "C1",
+            canonicalStatement: "Bipotent lineage marker co-expression confirmed",
+            supportingArtifactIds: ["A1"],
+            challengingArtifactIds: [],
+            supportingFamilies: ["medgemma"],
+            effectiveSupport: 1,
+            pooledConfidence: 0.85,
+            status: "unshared-grounded",
+          },
+        ],
+        unsharedEvidence: [
+          {
+            evidenceId: "U1",
+            artifactId: "A1",
+            agentKey: "medgemma",
+            callsign: "MEDGEMMA",
+            summary: "Unique GATA2 chromatin accessibility peak at chr3:128M",
+            sourceLocators: ["analysis/atac_peaks.bed:14"],
+            corroborationStatus: "unverified",
+          },
+        ],
+        faultLines: [
+          {
+            faultLineId: "FL1",
+            topic: "Cluster 4 trajectory polarity",
+            claimIds: ["A1:C1"],
+            opposingArtifactIds: ["A1", "A2"],
+            opposingFamilies: ["medgemma", "qwen4"],
+            severity: "high",
+            status: "open",
+          },
+        ],
+        effectiveIndependentFamilies: 2,
+      },
+      synthesisCoherence: {
+        passed: true,
+        repaired: true,
+        unsharedEvidenceRecall: 1,
+        unresolvedFaultLinesCount: 0,
+        fragmentationRiskScore: 0.0,
+        detectedIssues: [],
+      },
+      synergiesTriggered: [],
+      synthesis: "## Integrated Findings\nGATA2 peak verified at analysis/atac_peaks.bed:14.",
+      synthesisPath: null,
+      failure: null,
+      usage: { inputTokens: 120, outputTokens: 80, cachedInputTokens: 0, totalTokens: 200 },
+      createdAt: "2026-10-01T00:01:00.000Z",
+      startedAt: "2026-10-01T00:01:00.000Z",
+      endedAt: "2026-10-01T00:01:06.000Z",
+    };
+
+    const rowStore = new Store<AppState>({
+      ...initialState(defaultPrefs("2026-10-01T00:00:00.000Z")),
+      connection: "open",
+      sessions: { "s-orch": SESSION },
+    });
+
+    const m2RowHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, { run: m2Run, sessionId: "s-orch", latest: true }),
+        }),
+      }),
+    );
+    assert.match(m2RowHtml, /Clusters 1/);
+    assert.match(m2RowHtml, /Unshared 1/);
+    assert.match(m2RowHtml, /Open Faults 1/);
+    assert.match(m2RowHtml, /Effective Families 2/);
+    assert.match(m2RowHtml, /Repaired/);
+    assert.match(m2RowHtml, /Unshared Recall 100%/);
+
+    const legacyRunHtml = renderToStaticMarkup(
+      createElement(ControllerProvider, {
+        controller: { store: rowStore } as unknown as AncillaController,
+        children: createElement(TooltipProvider, {
+          children: createElement(OrchestratorRunRow, {
+            run: {
+              ...m2Run,
+              runId: "orch-legacy-no-m2",
+              claimPool: undefined,
+              synthesisCoherence: undefined,
+            },
+            sessionId: "s-orch",
+            latest: true,
+          }),
+        }),
+      }),
+    );
+    assert.doesNotMatch(legacyRunHtml, /Effective Families/);
+    assert.doesNotMatch(legacyRunHtml, /Unshared Recall/);
+
+    const m2InspectorHtml = renderToStaticMarkup(
+      createElement(ArtifactInspector, {
+        dispatch: m2Run.waves[0]!.dispatches[0]!,
+        artifact: m2Artifact,
+      }),
+    );
+    assert.match(m2InspectorHtml, /Structured Claims &amp; Evidence Sources/);
+    assert.match(m2InspectorHtml, /Unique GATA2 chromatin accessibility peak at chr3:128M/);
+    assert.match(m2InspectorHtml, /analysis\/atac_peaks\.bed:14/);
+
+    const legacyArtInspectorHtml = renderToStaticMarkup(
+      createElement(ArtifactInspector, {
+        dispatch: m2Run.waves[0]!.dispatches[0]!,
+        artifact: {
+          ...m2Artifact,
+          atomicClaims: undefined,
+          evidenceSources: undefined,
+          extractionMethod: undefined,
+        },
+      }),
+    );
+    assert.doesNotMatch(legacyArtInspectorHtml, /Structured Claims &amp; Evidence Sources/);
   });
 });

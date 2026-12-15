@@ -464,10 +464,12 @@ async function fetchSseWithTransientRetry(opts: {
   requestTimeoutMs: number;
   retryDelaysMs: readonly number[];
   hasTools: boolean;
+  local?: boolean;
 }): Promise<FetchAttemptResult> {
   let response: Response;
   let attemptAbort: AbortController;
   let errorDetail = "";
+  let rawErrorDetail = "";
   for (let transientAttempt = 0; ; transientAttempt += 1) {
     let attempt: { response: Response; attemptAbort: AbortController; clearHeaderTimer: () => void };
     try {
@@ -506,7 +508,11 @@ async function fetchSseWithTransientRetry(opts: {
       return { ok: true, response, attemptAbort };
     }
 
-    if (TRANSIENT_RETRY_STATUS.has(response.status) && transientAttempt < opts.retryDelaysMs.length) {
+    if (
+      response.status !== 503 &&
+      TRANSIENT_RETRY_STATUS.has(response.status) &&
+      transientAttempt < opts.retryDelaysMs.length
+    ) {
       const baseDelay = opts.retryDelaysMs[transientAttempt]!;
       const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
       const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
@@ -519,15 +525,29 @@ async function fetchSseWithTransientRetry(opts: {
     }
 
     try {
-      errorDetail = (await response.text()).slice(0, 400);
+      rawErrorDetail = await response.text();
+      errorDetail = rawErrorDetail.slice(0, 400);
     } catch {
+      rawErrorDetail = "";
+      errorDetail = "";
       /* the body is only for the message */
     } finally {
       attempt.clearHeaderTimer();
     }
+    const isOverflowDetail = CONTEXT_OVERFLOW_RE.test(rawErrorDetail);
+    if (response.status === 503 && !isOverflowDetail && transientAttempt < opts.retryDelaysMs.length) {
+      const baseDelay = opts.retryDelaysMs[transientAttempt]!;
+      const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
+      const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
+      if (!(await sleepWithAbort(waitMs, opts.outerSignal))) {
+        return { ok: false, aborted: true };
+      }
+      continue;
+    }
     if (
       response.status === 409 &&
-      TRANSIENT_STREAM_ERROR_RE.test(errorDetail) &&
+      !isOverflowDetail &&
+      (opts.local === true || TRANSIENT_STREAM_ERROR_RE.test(rawErrorDetail)) &&
       transientAttempt < opts.retryDelaysMs.length
     ) {
       const waitMs = opts.retryDelaysMs[transientAttempt]!;
@@ -539,19 +559,26 @@ async function fetchSseWithTransientRetry(opts: {
     break;
   }
 
-  const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(errorDetail);
+  const detailForMatch = rawErrorDetail || errorDetail;
+  const isOverflow =
+    (OVERFLOW_STATUS.has(response.status) || response.status === 409 || response.status === 503) &&
+    CONTEXT_OVERFLOW_RE.test(detailForMatch);
   const toolsRefused =
     !isOverflow &&
     opts.hasTools &&
     TOOL_REFUSAL_STATUS.has(response.status) &&
-    TOOLS_NOT_TAKEN.test(errorDetail);
-  const isBusy409 = response.status === 409 && TRANSIENT_STREAM_ERROR_RE.test(errorDetail);
+    TOOLS_NOT_TAKEN.test(detailForMatch);
+  const isBusy409 =
+    response.status === 409 &&
+    !isOverflow &&
+    (opts.local === true || TRANSIENT_STREAM_ERROR_RE.test(detailForMatch));
+  const displayDetail = formatHttpErrorDetail(errorDetail, detailForMatch, isOverflow);
   return {
     ok: false,
     aborted: false,
     errorEvent: {
       type: "error",
-      message: `The model answered ${response.status}${errorDetail ? `: ${errorDetail}` : ""}`,
+      message: `The model answered ${response.status}${displayDetail ? `: ${displayDetail}` : ""}`,
       retryable: !isOverflow && (isBusy409 || response.status === 408 || response.status === 429 || response.status >= 500),
       ...(isOverflow
         ? { code: "context-overflow" as const }
@@ -560,6 +587,36 @@ async function fetchSseWithTransientRetry(opts: {
           : {}),
     },
   };
+}
+
+function formatHttpErrorDetail(detail: string, overflowSource: string, isOverflow: boolean): string {
+  if (!isOverflow) return detail;
+  const hasOverflowMatch = CONTEXT_OVERFLOW_RE.test(detail);
+  const fullLimit = parseContextLimitFromError(overflowSource);
+  const hasLimitMatch = fullLimit === null || parseContextLimitFromError(detail) !== null;
+  if (hasOverflowMatch && hasLimitMatch) return detail;
+
+  const parts: string[] = [];
+  if (detail) {
+    parts.push(detail.slice(0, 180));
+  }
+  const ovfMatch = CONTEXT_OVERFLOW_RE.exec(overflowSource);
+  if (ovfMatch) {
+    const start = Math.max(0, ovfMatch.index - 80);
+    const end = Math.min(overflowSource.length, ovfMatch.index + ovfMatch[0].length + 140);
+    const snippet = overflowSource.slice(start, end).trim();
+    if (snippet && !parts.some((p) => p.includes(snippet))) {
+      parts.push(snippet);
+    }
+  }
+  let combined = parts.join(" ... ");
+  if (!CONTEXT_OVERFLOW_RE.test(combined)) {
+    combined = combined ? `${combined} (context_length_exceeded)` : "context_length_exceeded";
+  }
+  if (fullLimit !== null && parseContextLimitFromError(combined) === null) {
+    combined = `${combined} (context_length=${fullLimit})`;
+  }
+  return combined;
 }
 
 export function parseContextLimitFromError(detail: string): number | null {
@@ -4561,6 +4618,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       let response: Response;
       let attemptAbort: AbortController;
       let errorDetail: string | null = null;
+      let rawErrorDetail: string | null = null;
       let paramAttempts = 0;
       for (;;) {
         let attempt: { response: Response; attemptAbort: AbortController; clearHeaderTimer: () => void };
@@ -4603,10 +4661,15 @@ export class OpenAiCompatibleProvider implements BrainProvider {
         if (response.ok && response.body) {
           attempt.clearHeaderTimer();
           errorDetail = null;
+          rawErrorDetail = null;
           break;
         }
 
-        if (TRANSIENT_RETRY_STATUS.has(response.status) && transientAttempt < retryDelays.length) {
+        if (
+          response.status !== 503 &&
+          TRANSIENT_RETRY_STATUS.has(response.status) &&
+          transientAttempt < retryDelays.length
+        ) {
           const baseDelay = retryDelays[transientAttempt]!;
           const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
           const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
@@ -4617,19 +4680,33 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           continue;
         }
 
+        let rawDetail = "";
         let detail = "";
         try {
-          detail = (await response.text()).slice(0, 500);
+          rawDetail = await response.text();
+          detail = rawDetail.slice(0, 500);
         } catch {
           /* the body is only for the message */
         } finally {
           attempt.clearHeaderTimer();
         }
         errorDetail = detail;
+        rawErrorDetail = rawDetail;
+
+        const isOverflowDetail = CONTEXT_OVERFLOW_RE.test(rawDetail);
+        if (response.status === 503 && !isOverflowDetail && transientAttempt < retryDelays.length) {
+          const baseDelay = retryDelays[transientAttempt]!;
+          const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null);
+          const waitMs = retryAfterMs !== null ? Math.max(baseDelay, retryAfterMs) : baseDelay;
+          transientAttempt += 1;
+          if (!(await sleepWithAbort(waitMs, request.signal))) return;
+          continue;
+        }
 
         if (
           response.status === 409 &&
-          TRANSIENT_STREAM_ERROR_RE.test(detail) &&
+          !isOverflowDetail &&
+          (o.local === true || TRANSIENT_STREAM_ERROR_RE.test(rawDetail)) &&
           transientAttempt < retryDelays.length
         ) {
           const waitMs = retryDelays[transientAttempt]!;
@@ -4735,16 +4812,23 @@ export class OpenAiCompatibleProvider implements BrainProvider {
 
       if (!response.ok || !response.body) {
         const detail = (errorDetail ?? "").slice(0, 400);
-        const isOverflow = OVERFLOW_STATUS.has(response.status) && CONTEXT_OVERFLOW_RE.test(detail);
+        const overflowSource = rawErrorDetail ?? detail;
+        const isOverflow =
+          (OVERFLOW_STATUS.has(response.status) || response.status === 409 || response.status === 503) &&
+          CONTEXT_OVERFLOW_RE.test(overflowSource);
         const toolsRefused =
           !isOverflow &&
           request.tools.length > 0 &&
           TOOL_REFUSAL_STATUS.has(response.status) &&
-          TOOLS_NOT_TAKEN.test(detail);
-        const isBusy409 = response.status === 409 && TRANSIENT_STREAM_ERROR_RE.test(detail);
+          TOOLS_NOT_TAKEN.test(overflowSource);
+        const isBusy409 =
+          response.status === 409 &&
+          !isOverflow &&
+          (o.local === true || TRANSIENT_STREAM_ERROR_RE.test(overflowSource));
+        const displayDetail = formatHttpErrorDetail(detail, overflowSource, isOverflow);
         yield {
           type: "error",
-          message: `The model answered ${response.status}${detail ? `: ${detail}` : ""}`,
+          message: `The model answered ${response.status}${displayDetail ? `: ${displayDetail}` : ""}`,
           retryable: !isOverflow && (isBusy409 || response.status === 408 || response.status === 429 || response.status >= 500),
           ...(isOverflow
             ? { code: "context-overflow" as const }
@@ -5070,6 +5154,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
       requestTimeoutMs,
       retryDelaysMs: retryDelays,
       hasTools: request.tools.length > 0,
+      local: o.local === true,
     });
     if (!fetched.ok) {
       if (!fetched.aborted) yield fetched.errorEvent;
@@ -5371,6 +5456,7 @@ export class AnthropicProvider implements BrainProvider {
       requestTimeoutMs,
       retryDelaysMs: retryDelays,
       hasTools: request.tools.length > 0,
+      local: o.local === true,
     });
     if (!fetched.ok) {
       if (!fetched.aborted) yield fetched.errorEvent;
@@ -5676,6 +5762,7 @@ export class GoogleGenAiProvider implements BrainProvider {
       requestTimeoutMs,
       retryDelaysMs: retryDelays,
       hasTools: request.tools.length > 0,
+      local: o.local === true,
     });
     if (!fetched.ok) {
       if (!fetched.aborted) yield fetched.errorEvent;

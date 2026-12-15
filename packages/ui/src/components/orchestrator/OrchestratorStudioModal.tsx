@@ -12,6 +12,7 @@ import {
   ensembleFromBlueprint,
   filterOrchestratorCatalog,
   formatContextCompact,
+  formatHardwareFleetBadges,
   groupCatalogByAccount,
   nextExecutorExecutionMode,
   resolveOrchestratorEnsemble,
@@ -582,10 +583,13 @@ function CapabilityPills({ entry }: { entry: OrchestratorCatalogEntry }) {
   if (entry.profile.domains.includes("uncensored-analysis")) {
     pills.push({ label: "Uncensored", tone: "warn" });
   }
+  if ((entry.locality === "local" || entry.locality === "tailnet") && (entry.profile.parallelSlots ?? 0) >= 2) {
+    pills.push({ label: `${entry.profile.parallelSlots} slots`, tone: "cyber" });
+  }
 
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-      {pills.slice(0, 5).map((p) => (
+      {pills.slice(0, 6).map((p) => (
         <span
           key={p.label}
           className={cn(
@@ -837,6 +841,23 @@ export function OrchestratorStrategyControls({
 export function OrchestratorStudioModal() {
   const controller = useController();
   const isOpen = useApp((s) => s.orchestratorStudioOpen);
+
+  return (
+    <Modal
+      open={isOpen}
+      onOpenChange={(next) => controller.setOrchestratorStudioOpen(next)}
+      title="Orchestrator Ensemble Studio"
+      hideTitle
+      bare
+      className="orchestrator-studio top-[5vh] flex max-h-[90vh] w-[min(1120px,calc(100vw-32px))] flex-col overflow-hidden"
+    >
+      <OrchestratorStudioContent />
+    </Modal>
+  );
+}
+
+export function OrchestratorStudioContent() {
+  const controller = useController();
   const catalog = useApp((s) => s.orchestratorCatalog);
   const catalogLoading = useApp((s) => s.orchestratorCatalogLoading);
   const catalogError = useApp((s) => s.orchestratorCatalogError);
@@ -867,6 +888,7 @@ export function OrchestratorStudioModal() {
   }, [draft.executors]);
 
   const hardware = catalog?.hardware;
+  const fleetBadges = useMemo(() => (hardware ? formatHardwareFleetBadges(hardware) : []), [hardware]);
   const presets = catalog?.presets ?? [];
   const strategyLabel = ORCHESTRATOR_STRATEGIES.find((st) => st.value === draft.strategy)?.short ?? "Adaptive";
   const ensemble = useMemo(
@@ -898,14 +920,7 @@ export function OrchestratorStudioModal() {
   };
 
   return (
-    <Modal
-      open={isOpen}
-      onOpenChange={(next) => controller.setOrchestratorStudioOpen(next)}
-      title="Orchestrator Ensemble Studio"
-      hideTitle
-      bare
-      className="orchestrator-studio top-[5vh] flex max-h-[90vh] w-[min(1120px,calc(100vw-32px))] flex-col overflow-hidden"
-    >
+    <>
       {/* Top Studio Header */}
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line/80 bg-sunken/40 px-5 py-3.5 sm:px-6">
         <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -933,6 +948,30 @@ export function OrchestratorStudioModal() {
               <CpuIcon size={12} className="text-cyber-text" />
               {hardware.gpuCount}× GPU · {(hardware.totalGpuVramMiB / 1024).toFixed(0)} GiB
             </span>
+          ) : null}
+          {fleetBadges.length > 0 ? (
+            <div className="hidden items-center gap-1.5 md:flex">
+              {fleetBadges.map((badge) => (
+                <span
+                  key={badge.hostId}
+                  data-hardware-host={badge.hostId}
+                  data-hardware-tone={badge.tone}
+                  title={badge.title}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10.5px] font-medium",
+                    badge.tone === "danger"
+                      ? "border-danger/45 bg-danger-soft/75 text-danger-text"
+                      : badge.tone === "warn"
+                        ? "border-warn-line/60 bg-warn-soft/75 text-warn-text"
+                        : badge.tone === "ok"
+                          ? "border-ok-text/30 bg-ok-soft/65 text-ok-text"
+                          : "border-line/70 bg-sunken/75 text-muted",
+                  )}
+                >
+                  {badge.label}
+                </span>
+              ))}
+            </div>
           ) : null}
           <Button
             size="sm"
@@ -1256,6 +1295,25 @@ export function OrchestratorStudioModal() {
                   </div>
                 </div>
               ) : null}
+
+              {syncedBlueprint && (syncedBlueprint.gpuSchedule.cohostPacks?.length ?? 0) > 1 ? (
+                <div
+                  data-cohost-packs={syncedBlueprint.gpuSchedule.cohostPacks!.length}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyber-line/45 bg-cyber-soft/45 px-3 py-2 text-xs text-cyber-text"
+                  title={syncedBlueprint.gpuSchedule.cohostPacks!
+                    .map((p) => `${p.packId}: ${p.groupKeys.join(" + ")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`)
+                    .join(" | ")}
+                >
+                  <span className="font-mono text-[10.5px] font-semibold uppercase">
+                    {syncedBlueprint.gpuSchedule.cohostPacks!.length} Co-Host Packs
+                  </span>
+                  <span className="font-mono text-[10.5px] text-muted">
+                    {syncedBlueprint.gpuSchedule.cohostPacks!
+                      .map((p) => `${p.groupKeys.join("+")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`)
+                      .join(" · ")}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             {/* Active Roster (Editable Mode & Role) */}
@@ -1453,6 +1511,6 @@ export function OrchestratorStudioModal() {
           </Button>
         </div>
       </footer>
-    </Modal>
+    </>
   );
 }

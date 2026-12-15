@@ -1,13 +1,17 @@
+import type {
+  ModelLocality,
+  OrchestratorCatalogEntry,
+  OrchestratorCatalogSnapshot,
+  OrchestratorHardwareGpu,
+  OrchestratorHardwareHost,
+  OrchestratorHardwareInfo,
+  ProviderId,
+  ReasoningEffort,
+} from "@ancilla/daemon";
 import {
   buildSmartPresets,
   inferAgentCapabilityProfile,
   makeModelRefKey,
-  type ModelLocality,
-  type OrchestratorCatalogEntry,
-  type OrchestratorCatalogSnapshot,
-  type OrchestratorHardwareInfo,
-  type ProviderId,
-  type ReasoningEffort,
 } from "@ancilla/daemon";
 import { isLocalOrPrivateNetworkUrl, isLocalOrTailscaleUrl } from "../companion/fleet.js";
 import { estimateModelVramMiB, type LocalRuntimeManager, type LocalRuntimeStatusSnapshot } from "../runtime/manager.js";
@@ -42,6 +46,7 @@ export interface OrchestratorCatalogHost {
   listProviders(refresh: boolean): Promise<{ providers: ProviderSummaryEntry[] }>;
   resolveModelsForScope(providerId: ProviderId, accountId: string | null, force: boolean): Promise<{ models: unknown }>;
   localRuntime?: LocalRuntimeManager | null;
+  getClusterHardware?(refresh: boolean): Promise<OrchestratorHardwareInfo | null>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,6 +86,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | nul
 function classifyLocality(providerId: ProviderId, accountId: string | null, apiBaseUrl?: string | null): ModelLocality {
   if (providerId !== "api") return "cloud";
   if (accountId === "api-mesh-local") return "local";
+  if (accountId && accountId.startsWith("api-mesh-")) return "tailnet";
   if (!apiBaseUrl) return "cloud";
   try {
     const host = new URL(apiBaseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -109,18 +115,56 @@ function parseEfforts(raw: Record<string, unknown>): ReasoningEffort[] {
   return out;
 }
 
+function normalizeHostSlug(raw: string): string {
+  return (
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48) || "local"
+  );
+}
+
 function hardwareFromLocalStatus(status: LocalRuntimeStatusSnapshot | null): OrchestratorHardwareInfo {
-  const gpus = (status?.hardware.gpus ?? []).map((g) => ({
+  const gpus: OrchestratorHardwareGpu[] = (status?.hardware.gpus ?? []).map((g) => ({
     index: g.index,
     name: g.name,
     memoryUsedMiB: g.memoryUsedMiB,
     memoryTotalMiB: g.memoryTotalMiB,
+    utilizationPct: g.utilizationPct,
+    temperatureC: g.temperatureC,
+    ...(g.powerDrawW !== undefined ? { powerDrawW: g.powerDrawW } : {}),
   }));
   const totalGpuVramMiB = gpus.reduce((sum, g) => sum + g.memoryTotalMiB, 0);
+  const now = Date.now();
+  const sampledAt = status?.sampledAt ?? status?.hardware.sampledAt ?? status?.updatedAt ?? now;
+  const telemetryAgeMs = status?.hardware.telemetryAgeMs ?? Math.max(0, now - sampledAt);
+  const hostname = status?.hardware.hostname?.trim() || "local";
+  const hosts: OrchestratorHardwareHost[] = [
+    {
+      hostId: normalizeHostSlug(hostname),
+      hostname,
+      accountId: "api-mesh-local",
+      locality: "local",
+      gpuCount: gpus.length,
+      totalGpuVramMiB,
+      gpus,
+      sampledAt,
+      telemetryAgeMs,
+      circuitState: "closed",
+      circuitOpen: false,
+      online: true,
+      rttMs: 0,
+    },
+  ];
   return {
     gpuCount: gpus.length,
     totalGpuVramMiB,
     gpus,
+    hosts,
+    sampledAt,
+    telemetryAgeMs,
   };
 }
 
@@ -242,16 +286,19 @@ export async function buildOrchestratorCatalog(
   }
 
   const targets = collectCatalogTargets(providersView.providers);
-  const resolvedLists = await Promise.all(
-    targets.map(async (target) => {
-      const fetched = await withTimeout(
-        host.resolveModelsForScope(target.providerId, target.accountId, refresh),
-        PROVIDER_CATALOG_TIMEOUT_MS,
-      );
-      const rawModels = fetched ? extractRawModels(fetched) : [];
-      return { target, rawModels };
-    }),
-  );
+  const [resolvedLists, clusterHardware] = await Promise.all([
+    Promise.all(
+      targets.map(async (target) => {
+        const fetched = await withTimeout(
+          host.resolveModelsForScope(target.providerId, target.accountId, refresh),
+          PROVIDER_CATALOG_TIMEOUT_MS,
+        );
+        const rawModels = fetched ? extractRawModels(fetched) : [];
+        return { target, rawModels };
+      }),
+    ),
+    host.getClusterHardware ? host.getClusterHardware(refresh).catch(() => null) : Promise.resolve(null),
+  ]);
 
   const entries: OrchestratorCatalogEntry[] = [];
   const seenRefKeys = new Set<string>();
@@ -342,7 +389,13 @@ export async function buildOrchestratorCatalog(
         : [];
       const efforts = parseEfforts(raw);
       const rawDefaultEffort = typeof raw["defaultReasoningEffort"] === "string" ? (raw["defaultReasoningEffort"] as ReasoningEffort) : null;
-      const estimatedVramMiB = localMeta ? estimateModelVramMiB(localMeta) : null;
+      const rawEstimatedVram =
+        typeof raw["estimatedVramMiB"] === "number" && Number.isFinite(raw["estimatedVramMiB"]) && raw["estimatedVramMiB"] > 0
+          ? Math.round(raw["estimatedVramMiB"])
+          : typeof raw["estimated_vram_mib"] === "number" && Number.isFinite(raw["estimated_vram_mib"]) && raw["estimated_vram_mib"] > 0
+            ? Math.round(raw["estimated_vram_mib"])
+            : null;
+      const estimatedVramMiB = localMeta ? estimateModelVramMiB(localMeta) : rawEstimatedVram;
       const residentGpus =
         target.locality === "local"
           ? (residentGpusByModel.get(modelId.toLowerCase()) ??
@@ -366,6 +419,7 @@ export async function buildOrchestratorCatalog(
       const profile = inferAgentCapabilityProfile({
         providerId: target.providerId,
         modelId,
+        canonicalId,
         displayLabel,
         description,
         contextLimit,
@@ -381,7 +435,12 @@ export async function buildOrchestratorCatalog(
             : typeof raw["has_vision"] === "boolean"
               ? raw["has_vision"]
               : localMeta?.hasVision,
-        isMoe: localMeta?.isMoe,
+        isMoe:
+          typeof raw["isMoe"] === "boolean"
+            ? raw["isMoe"]
+            : typeof raw["is_moe"] === "boolean"
+              ? raw["is_moe"]
+              : localMeta?.isMoe,
         sizeBytes: localMeta?.sizeBytes ?? null,
         estimatedVramMiB,
         residentGpus,
@@ -409,7 +468,37 @@ export async function buildOrchestratorCatalog(
     }
   }
 
-  const hardware = hardwareFromLocalStatus(localStatus);
+  const fallbackHardware = hardwareFromLocalStatus(localStatus);
+  const patchedClusterHosts =
+    clusterHardware?.hosts && clusterHardware.hosts.length > 0
+      ? clusterHardware.hosts.map((host, idx) =>
+          (host.locality === "local" || idx === 0) &&
+          host.gpus.length === 0 &&
+          fallbackHardware.gpus.length > 0
+            ? {
+                ...host,
+                gpuCount: fallbackHardware.gpuCount,
+                totalGpuVramMiB: fallbackHardware.totalGpuVramMiB,
+                gpus: fallbackHardware.gpus,
+              }
+            : host,
+        )
+      : fallbackHardware.hosts;
+  const hardware: OrchestratorHardwareInfo = clusterHardware
+    ? {
+        ...clusterHardware,
+        ...(clusterHardware.gpuCount === 0 && fallbackHardware.gpuCount > 0
+          ? {
+              gpuCount: fallbackHardware.gpuCount,
+              totalGpuVramMiB: fallbackHardware.totalGpuVramMiB,
+              gpus: fallbackHardware.gpus,
+            }
+          : {}),
+        hosts: patchedClusterHosts,
+        sampledAt: clusterHardware.sampledAt ?? fallbackHardware.sampledAt,
+        telemetryAgeMs: clusterHardware.telemetryAgeMs ?? fallbackHardware.telemetryAgeMs,
+      }
+    : fallbackHardware;
   const presets = buildSmartPresets(entries);
 
   return {

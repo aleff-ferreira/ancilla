@@ -2000,11 +2000,11 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     });
 
     assert.equal(recordedEfforts.length, 2);
-    assert.equal(recordedEfforts[0]?.effort, "low", "CLI plan turn must cap frontier Lead effort to low for fast JSON routing");
+    assert.equal(recordedEfforts[0]?.effort, "minimal", "CLI plan turn must prefer minimal reasoning effort for fast JSON routing");
     assert.equal(recordedEfforts[1]?.effort, "high", "CLI synthesize turn must preserve configured frontier effort");
   });
 
-  it("allocates 10240 max_tokens with medium reasoning_effort for local 64K thinking executors and recovers once on reasoning exhaustion", async () => {
+  it("allocates 10240 max_tokens with low reasoning_effort for local 64K thinking qwen4 executors and recovers once on reasoning exhaustion", async () => {
     const bp = compileTeamBlueprint({
       orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-full-1.0" },
       executors: [{ providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "pure-inference" }],
@@ -2031,14 +2031,14 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
             contextLimit: 65_536,
             supportsTools: true,
             isConversational: true,
-            supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+            supportedReasoningEfforts: ["none", "low", "high", "xhigh"],
             defaultReasoningEffort: null,
           }),
         },
       ],
     });
 
-    // (a) Happy path passes max_tokens=10240 and reasoning_effort="medium"
+    // (a) Happy path passes max_tokens=10240 and reasoning_effort="low"
     const normalBodies: Array<Record<string, unknown>> = [];
     const normalRunner = new MultiProviderOrchestratorRunner({
       startSession: async () => {
@@ -2073,7 +2073,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     assert.equal(okRes.status, "completed");
     assert.equal(normalBodies.length, 1);
     assert.equal(normalBodies[0]?.["max_tokens"], 10_240);
-    assert.equal(normalBodies[0]?.["reasoning_effort"], "medium");
+    assert.equal(normalBodies[0]?.["reasoning_effort"], "low");
 
     // (b) Reasoning budget exhaustion automatically retries once with enable_thinking=false + logprobs
     const recoveryBodies: Array<Record<string, unknown>> = [];
@@ -2141,7 +2141,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     assert.ok(recRes.certainty && recRes.certainty.tokenCount === 3, "recovered answer must compute logprob certainty");
     assert.equal(recoveryBodies.length, 2);
     assert.equal(recoveryBodies[0]?.["max_tokens"], 10_240);
-    assert.equal(recoveryBodies[0]?.["reasoning_effort"], "medium");
+    assert.equal(recoveryBodies[0]?.["reasoning_effort"], "low");
     assert.deepEqual(recoveryBodies[1]?.["chat_template_kwargs"], { enable_thinking: false });
     assert.equal(recoveryBodies[1]?.["logprobs"], true);
     assert.equal(recoveryBodies[1]?.["max_tokens"], 4096);
@@ -4157,6 +4157,689 @@ describe("CALM-V Phase 1 server security & host hardening", () => {
     } finally {
       await apiHost.close();
       await new Promise<void>((resolve) => meshServer.close(() => resolve()));
+    }
+  });
+});
+
+describe("M2 F5b: directChatCompletion bounded 409/503 retry", () => {
+  function mkDirectRunnerAndExecutor(opts: {
+    baseUrl: string;
+    transientRetryDelaysMs?: readonly number[];
+  }) {
+    const runner = new MultiProviderOrchestratorRunner({
+      startSession: async () => {
+        throw new Error("unused");
+      },
+      subscribe: () => () => undefined,
+      getDirectOpenAiEndpoint: () => ({ baseUrl: opts.baseUrl, apiKey: null, local: true }),
+      ...(opts.transientRetryDelaysMs ? { transientRetryDelaysMs: opts.transientRetryDelaysMs } : {}),
+    });
+    const profile = inferAgentCapabilityProfile({
+      providerId: "api",
+      modelId: "cellgemma",
+      locality: "local",
+      supportsTools: false,
+      isConversational: false,
+    });
+    const executor = {
+      agentKey: "exec_1",
+      callsign: "CellGemma",
+      refKey: makeModelRefKey("api", "api-mesh-local", "cellgemma"),
+      providerId: "api" as const,
+      providerDisplayName: "Ancilla Mesh",
+      accountId: "api-mesh-local",
+      accountLabel: "Local",
+      modelId: "cellgemma",
+      canonicalId: "google/cellgemma-e4b",
+      displayLabel: "cellgemma",
+      locality: "local" as const,
+      role: "Specialist",
+      executionMode: "pure-inference" as const,
+      reasoningEffort: null,
+      profile,
+      gpuGroupKey: "google/cellgemma-e4b",
+      canRunInParallelWithLead: true,
+      verifierCandidates: [],
+    };
+    return { runner, executor };
+  }
+
+  it("retries 409 runtime_busy and 503 with Retry-After and succeeds in runExecutor and callOrchestrator", async () => {
+    let attempts = 0;
+    const srv = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        attempts += 1;
+        if (attempts === 1) {
+          res.writeHead(409, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "runtime_busy" } }));
+          return;
+        }
+        if (attempts === 2) {
+          res.writeHead(503, { "content-type": "application/json", "retry-after": "0.01" });
+          res.end(JSON.stringify({ error: { message: "Service unavailable" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "c1", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "recovered-ok" } }] }));
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    try {
+      const { runner, executor } = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        transientRetryDelaysMs: [5, 10, 15],
+      });
+      const resExec = await runner.runExecutor({
+        runId: "f5b-1",
+        wave: 1,
+        dispatchId: "d1",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Retry 409/503",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+      });
+      assert.equal(attempts, 3);
+      assert.equal(resExec.status, "completed");
+      assert.equal(resExec.text, "recovered-ok");
+
+      // Also verify callOrchestrator path retries 503 cleanly
+      attempts = 1; // next request hits 503 once then 200
+      const ctrlRes = await runner.callOrchestrator({
+        kind: "synthesize",
+        prompt: "Summarize",
+        orchestrator: {
+          refKey: executor.refKey,
+          providerId: "api",
+          providerDisplayName: "Ancilla Mesh",
+          accountId: "api-mesh-local",
+          accountLabel: "Local",
+          modelId: "cellgemma",
+          canonicalId: "google/cellgemma-e4b",
+          displayLabel: "cellgemma",
+          locality: "local",
+          reasoningEffort: null,
+          profile: executor.profile,
+        },
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+      });
+      assert.equal(attempts, 3);
+      assert.equal(ctrlRes.text, "recovered-ok");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("exhausts MAX_TRANSIENT_RETRIES cleanly without double-reading response body, composes 409->422->200, respects AbortSignal/tight deadline, and fails fast on 401", async () => {
+    // 1. Exhaustion on persistent 409
+    let persistAttempts = 0;
+    const persistSrv = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        persistAttempts += 1;
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "runtime_busy persisted" } }));
+      });
+    });
+    await new Promise<void>((r) => persistSrv.listen(0, "127.0.0.1", r));
+    const pPort = (persistSrv.address() as { port: number }).port;
+    try {
+      const { runner, executor } = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${pPort}/v1`,
+        transientRetryDelaysMs: [5, 5],
+      });
+      const res = await runner.runExecutor({
+        runId: "f5b-exhaust",
+        wave: 1,
+        dispatchId: "d1",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Persist 409",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+      });
+      assert.equal(persistAttempts, 3, "1 initial + 2 retries = 3 attempts");
+      assert.equal(res.status, "failed");
+      assert.match(res.error ?? "", /Endpoint returned HTTP 409:.*runtime_busy persisted/);
+
+      // 2. Tight timeoutMs prevents sleeping past deadline
+      persistAttempts = 0;
+      const tightRunner = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${pPort}/v1`,
+        transientRetryDelaysMs: [500, 1000],
+      });
+      const t0 = Date.now();
+      const tightRes = await tightRunner.runner.runExecutor({
+        runId: "f5b-tight",
+        wave: 1,
+        dispatchId: "d2",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Tight deadline",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 120,
+        signal: new AbortController().signal,
+      });
+      assert.equal(persistAttempts, 1, "tight deadline must not sleep 500ms+ past timeoutMs");
+      assert.equal(tightRes.status, "failed");
+      assert.ok(Date.now() - t0 < 400);
+
+      // 3. AbortSignal cancels immediately during backoff sleep
+      const ac = new AbortController();
+      const abortRunner = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${pPort}/v1`,
+        transientRetryDelaysMs: [2_000],
+      });
+      setTimeout(() => ac.abort(), 30);
+      const abStart = Date.now();
+      const abRes = await abortRunner.runner.runExecutor({
+        runId: "f5b-abort",
+        wave: 1,
+        dispatchId: "d3",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Abort during backoff",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 5_000,
+        signal: ac.signal,
+      });
+      assert.equal(abRes.status, "cancelled");
+      assert.ok(Date.now() - abStart < 500, "AbortSignal must interrupt backoff sleep immediately");
+    } finally {
+      await new Promise<void>((r) => persistSrv.close(() => r()));
+    }
+
+    // 4. 409 -> 422 parameter stripping -> 503 -> 200 composition, and 401 fast-fail
+    let step = 0;
+    const compSrv = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        step += 1;
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        if (step === 1) {
+          res.writeHead(409, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "runtime_busy" } }));
+          return;
+        }
+        if (step === 2 && parsed["logprobs"]) {
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "logprobs unsupported" } }));
+          return;
+        }
+        if (step === 3) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "loading model" } }));
+          return;
+        }
+        if (step === 5) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "unauthorized" } }));
+          return;
+        }
+        assert.equal(parsed["logprobs"], undefined);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "c4", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "composed-ok" } }] }));
+      });
+    });
+    await new Promise<void>((r) => compSrv.listen(0, "127.0.0.1", r));
+    const cPort = (compSrv.address() as { port: number }).port;
+    try {
+      const { runner, executor } = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${cPort}/v1`,
+        transientRetryDelaysMs: [5, 5, 5],
+      });
+      const compRes = await runner.runExecutor({
+        runId: "f5b-compose",
+        wave: 1,
+        dispatchId: "d4",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Compose 409/422/503",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+      });
+      assert.equal(step, 4);
+      assert.equal(compRes.status, "completed");
+      assert.equal(compRes.text, "composed-ok");
+
+      const authRes = await runner.runExecutor({
+        runId: "f5b-401",
+        wave: 1,
+        dispatchId: "d5",
+        executor,
+        mode: "pure-inference",
+        workspaceAccess: "read-only",
+        taskTitle: "Fast fail 401",
+        prompt: "hi",
+        rawInstructions: "hi",
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+      });
+      assert.equal(step, 5, "non-retryable 401 must fail in 1 attempt with 0 retries");
+      assert.equal(authRes.status, "failed");
+      assert.match(authRes.error ?? "", /Endpoint returned HTTP 401/);
+    } finally {
+      await new Promise<void>((r) => compSrv.close(() => r()));
+    }
+  });
+
+  it("retries non-overflow 409 contention/empty bodies and fails fast on 409/503 context overflow", async () => {
+    let mode: "thermal-contention" | "slot-contention" | "empty-409" | "overflow-409" | "overflow-503" =
+      "thermal-contention";
+    let attempts = 0;
+    const srv = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        attempts += 1;
+        if (mode === "overflow-409") {
+          res.writeHead(409, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: "This request exceeds the available context size of 16384 tokens" },
+            }),
+          );
+          return;
+        }
+        if (mode === "overflow-503") {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+          return;
+        }
+        if (attempts === 1) {
+          res.writeHead(409, { "content-type": "application/json" });
+          if (mode === "empty-409") {
+            res.end();
+          } else {
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: mode === "thermal-contention" ? "transient thermal contention" : "slot contention burst",
+                  type: "server_error",
+                },
+              }),
+            );
+          }
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "c-409-contention",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: `ok-${mode}` } }],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const { runner, executor } = mkDirectRunnerAndExecutor({
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        transientRetryDelaysMs: [5, 5],
+      });
+      const runOnce = (dispatchId: string) =>
+        runner.runExecutor({
+          runId: "f5b-contention",
+          wave: 1,
+          dispatchId,
+          executor,
+          mode: "pure-inference",
+          workspaceAccess: "read-only",
+          taskTitle: `409 ${mode}`,
+          prompt: "hi",
+          rawInstructions: "hi",
+          timeoutMs: 5_000,
+          signal: new AbortController().signal,
+        });
+
+      for (const retryCase of ["thermal-contention", "slot-contention", "empty-409"] as const) {
+        mode = retryCase;
+        attempts = 0;
+        const okRes = await runOnce(`d-${retryCase}`);
+        assert.equal(attempts, 2, `${retryCase} 409 must retry and succeed on attempt 2`);
+        assert.equal(okRes.status, "completed");
+        assert.equal(okRes.text, `ok-${retryCase}`);
+      }
+
+      for (const overflowCase of ["overflow-409", "overflow-503"] as const) {
+        mode = overflowCase;
+        attempts = 0;
+        const failRes = await runOnce(`d-${overflowCase}`);
+        assert.equal(attempts, 1, `${overflowCase} must fail fast in 1 attempt with 0 retries`);
+        assert.equal(failRes.status, "failed");
+        assert.equal(failRes.failureKind, "error");
+      }
+
+      // Tier 5 G6: >300-char padded 409 & 503 context-overflow payloads must still classify as failureKind="error" (not "busy"/"host-down")
+      const pad = "x".repeat(320);
+      for (const status of [409, 503] as const) {
+        attempts = 0;
+        const paddedSrv = createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            attempts += 1;
+            res.writeHead(status, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  detail: pad,
+                  message: "Prompt exceeds the available context size of 16384 tokens.",
+                },
+              }),
+            );
+          });
+        });
+        await new Promise<void>((r) => paddedSrv.listen(0, "127.0.0.1", r));
+        const pPort = (paddedSrv.address() as { port: number }).port;
+        try {
+          const { runner: pRunner, executor: pExec } = mkDirectRunnerAndExecutor({
+            baseUrl: `http://127.0.0.1:${pPort}/v1`,
+            transientRetryDelaysMs: [5, 5],
+          });
+          const pRes = await pRunner.runExecutor({
+            runId: `g6-pad-${status}`,
+            wave: 1,
+            dispatchId: `d-pad-${status}`,
+            executor: pExec,
+            mode: "pure-inference",
+            workspaceAccess: "read-only",
+            taskTitle: "Padded overflow",
+            prompt: "hi",
+            rawInstructions: "hi",
+            timeoutMs: 5_000,
+            signal: new AbortController().signal,
+          });
+          assert.equal(attempts, 1, `padded ${status} overflow must fail fast in 1 attempt`);
+          assert.equal(pRes.status, "failed");
+          assert.equal(pRes.failureKind, "error", `padded ${status} overflow must classify as "error"`);
+        } finally {
+          await new Promise<void>((r) => paddedSrv.close(() => r()));
+        }
+      }
+
+      // Tier 5 G3: read-only executor dispatch via ApiAgentHost + OpenAiCompatibleProvider (local: true)
+      // retries 409 "transient thermal contention" -> 200 and fails fast on 409 context_length_exceeded
+      const wsDir = await mkdtemp(join(tmpdir(), "ancilla-g3-apihost-"));
+      try {
+        let g3Mode: "contention" | "overflow" = "contention";
+        let g3Attempts = 0;
+        const g3Srv = createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            if (req.method === "GET" && req.url?.includes("/models")) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ object: "list", data: [{ id: "qwen4", context_length: 32768 }] }));
+              return;
+            }
+            g3Attempts += 1;
+            if (g3Mode === "overflow") {
+              res.writeHead(409, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { message: "context_length_exceeded" } }));
+              return;
+            }
+            if (g3Attempts === 1) {
+              res.writeHead(409, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { message: "transient thermal contention" } }));
+              return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: "ro-recovered" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+            );
+          });
+        });
+        await new Promise<void>((r) => g3Srv.listen(0, "127.0.0.1", r));
+        const g3Port = (g3Srv.address() as { port: number }).port;
+        const apiHost = new ApiAgentHost({
+          apiKind: "openai",
+          baseUrl: `http://127.0.0.1:${g3Port}/v1`,
+          resolveApiKey: () => null,
+          local: true,
+          defaultModelId: "qwen4",
+          projectForSession: () => wsDir,
+        });
+        await apiHost.start("0.48.3");
+        try {
+          const mgr = new SessionManager(apiHost.connection, {
+            providerId: apiHost.providerId,
+            capabilities: apiHost.capabilities,
+          });
+          const listeners = new Map<string, Set<(method: string, params: Record<string, unknown>) => void>>();
+          mgr.onNotification((n) => {
+            const p = (n.params as Record<string, unknown> | undefined) ?? {};
+            const sid = typeof p["sessionId"] === "string" ? p["sessionId"] : "";
+            for (const fn of listeners.get(sid) ?? []) fn(n.method, p);
+          });
+          const g3Runner = new MultiProviderOrchestratorRunner({
+            startSession: async (spec) => {
+              const started = await mgr.startSession({
+                workspaceRoot: wsDir,
+                approvalMode: "denyUnmatched",
+                sessionPolicy: {
+                  ...spec.sessionPolicy,
+                  mode:
+                    spec.mode === "workspace-write"
+                      ? "workspace-write"
+                      : spec.mode === "pure-inference"
+                        ? "pure-inference"
+                        : "read-only",
+                  explicitWorkspaceRoot: wsDir,
+                  disableWeb: true,
+                  suppressSelfVerification: true,
+                },
+              });
+              return { sessionId: started.sessionId, manager: mgr };
+            },
+            subscribe: (sid, handler) => {
+              const set = listeners.get(sid) ?? new Set();
+              set.add(handler);
+              listeners.set(sid, set);
+              return () => set.delete(handler);
+            },
+            cleanupSession: (sid) => {
+              void apiHost.forgetSessionAsync(sid);
+            },
+            getDirectOpenAiEndpoint: () => null,
+          });
+          const g3Exec = {
+            ...executor,
+            modelId: "qwen4",
+            canonicalId: "unsloth/qwen4-35b-a3b-gguf",
+            executionMode: "read-only" as const,
+            profile: inferAgentCapabilityProfile({
+              providerId: "api",
+              modelId: "qwen4",
+              locality: "local",
+              supportsTools: true,
+              isConversational: false,
+            }),
+          };
+
+          const okRo = await g3Runner.runExecutor({
+            runId: "g3-ro-retry",
+            wave: 1,
+            dispatchId: "d-g3-1",
+            executor: g3Exec,
+            mode: "read-only",
+            workspaceAccess: "read-only",
+            taskTitle: "RO 409 contention",
+            prompt: "Inspect repo",
+            rawInstructions: "Inspect repo",
+            timeoutMs: 5_000,
+            signal: new AbortController().signal,
+          });
+          assert.equal(g3Attempts, 2, "OpenAiCompatibleProvider (local: true) must retry 409 thermal contention");
+          assert.equal(okRo.status, "completed");
+          assert.match(okRo.text, /ro-recovered/);
+
+          g3Mode = "overflow";
+          g3Attempts = 0;
+          const failRo = await g3Runner.runExecutor({
+            runId: "g3-ro-ovf",
+            wave: 1,
+            dispatchId: "d-g3-2",
+            executor: g3Exec,
+            mode: "read-only",
+            workspaceAccess: "read-only",
+            taskTitle: "RO 409 overflow",
+            prompt: "Inspect repo",
+            rawInstructions: "Inspect repo",
+            timeoutMs: 5_000,
+            signal: new AbortController().signal,
+          });
+          assert.equal(g3Attempts, 1, "409 context_length_exceeded must fail fast in 1 attempt");
+          assert.equal(failRo.status, "failed");
+        } finally {
+          await apiHost.close();
+          await new Promise<void>((r) => g3Srv.close(() => r()));
+        }
+      } finally {
+        await rm(wsDir, { recursive: true, force: true });
+      }
+
+      // Tier 5 G11: >450-char padded 409 & 503 context-overflow payloads through MultiProviderOrchestratorRunner +
+      // ApiAgentHost (read-only & workspace-write) + OpenAiCompatibleProvider (local: true) fail fast in 1 attempt
+      // and classify as failureKind === "error" (never "busy" or "host-down").
+      const g11WsDir = await mkdtemp(join(tmpdir(), "ancilla-g11-apihost-"));
+      try {
+        const g11Pad = "z".repeat(450);
+        let g11Status: 409 | 503 = 409;
+        let g11Attempts = 0;
+        const g11Srv = createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            if (req.method === "GET" && req.url?.includes("/models")) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ object: "list", data: [{ id: "qwen4", context_length: 32768 }] }));
+              return;
+            }
+            g11Attempts += 1;
+            res.writeHead(g11Status, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  detail: g11Pad,
+                  message: "Prompt exceeds the available context size of 16384 tokens.",
+                },
+              }),
+            );
+          });
+        });
+        await new Promise<void>((r) => g11Srv.listen(0, "127.0.0.1", r));
+        const g11Port = (g11Srv.address() as { port: number }).port;
+        const g11Host = new ApiAgentHost({
+          apiKind: "openai",
+          baseUrl: `http://127.0.0.1:${g11Port}/v1`,
+          resolveApiKey: () => null,
+          local: true,
+          defaultModelId: "qwen4",
+          projectForSession: () => g11WsDir,
+        });
+        await g11Host.start("0.48.3");
+        try {
+          const mgr = new SessionManager(g11Host.connection, {
+            providerId: g11Host.providerId,
+            capabilities: g11Host.capabilities,
+          });
+          const listeners = new Map<string, Set<(method: string, params: Record<string, unknown>) => void>>();
+          mgr.onNotification((n) => {
+            const p = (n.params as Record<string, unknown> | undefined) ?? {};
+            const sid = typeof p["sessionId"] === "string" ? p["sessionId"] : "";
+            for (const fn of listeners.get(sid) ?? []) fn(n.method, p);
+          });
+          const g11Runner = new MultiProviderOrchestratorRunner({
+            startSession: async (spec) => {
+              const started = await mgr.startSession({
+                workspaceRoot: g11WsDir,
+                approvalMode: "denyUnmatched",
+                sessionPolicy: {
+                  ...spec.sessionPolicy,
+                  mode:
+                    spec.mode === "workspace-write"
+                      ? "workspace-write"
+                      : spec.mode === "pure-inference"
+                        ? "pure-inference"
+                        : "read-only",
+                  explicitWorkspaceRoot: g11WsDir,
+                  disableWeb: true,
+                  suppressSelfVerification: true,
+                },
+              });
+              return { sessionId: started.sessionId, manager: mgr };
+            },
+            subscribe: (sid, handler) => {
+              const set = listeners.get(sid) ?? new Set();
+              set.add(handler);
+              listeners.set(sid, set);
+              return () => set.delete(handler);
+            },
+            cleanupSession: (sid) => {
+              void g11Host.forgetSessionAsync(sid);
+            },
+            getDirectOpenAiEndpoint: () => null,
+          });
+          for (const execMode of ["read-only", "workspace-write"] as const) {
+            const g11Exec = {
+              ...executor,
+              modelId: "qwen4",
+              canonicalId: "unsloth/qwen4-35b-a3b-gguf",
+              executionMode: execMode,
+              profile: inferAgentCapabilityProfile({
+                providerId: "api",
+                modelId: "qwen4",
+                locality: "local",
+                supportsTools: true,
+                isConversational: false,
+              }),
+            };
+            for (const status of [409, 503] as const) {
+              g11Status = status;
+              g11Attempts = 0;
+              const failRes = await g11Runner.runExecutor({
+                runId: `g11-${execMode}-${status}`,
+                wave: 1,
+                dispatchId: `d-g11-${execMode}-${status}`,
+                executor: g11Exec,
+                mode: execMode,
+                workspaceAccess: execMode,
+                taskTitle: `G11 ${execMode} ${status} padded overflow`,
+                prompt: "Inspect repo",
+                rawInstructions: "Inspect repo",
+                timeoutMs: 5_000,
+                signal: new AbortController().signal,
+              });
+              assert.equal(g11Attempts, 1, `padded ${status} overflow in ${execMode} must fail fast in 1 attempt`);
+              assert.equal(failRes.status, "failed");
+              assert.equal(failRes.failureKind, "error", `padded ${status} overflow in ${execMode} must classify as error, not busy/host-down`);
+            }
+          }
+        } finally {
+          await g11Host.close();
+          await new Promise<void>((r) => g11Srv.close(() => r()));
+        }
+      } finally {
+        await rm(g11WsDir, { recursive: true, force: true });
+      }
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
     }
   });
 });

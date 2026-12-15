@@ -1,8 +1,20 @@
 import type { TokenUsage } from "../research/types.js";
+import { isActionableVerificationIssue } from "./parse.js";
+import { resolveModelLineage } from "./profile.js";
+import { isArtifactActive } from "./resilience.js";
 import type {
   AgentFamily,
+  AtomicClaim,
+  ClaimClusterSummary,
+  ClaimPoolSummary,
+  CompiledExecutorSpec,
+  FaultLineRecord,
   ModelLocality,
+  OrchestratorArtifact,
   OrchestratorCertaintyMetrics,
+  OrchestratorTeamBlueprint,
+  OrchestratorWaveRecord,
+  UnsharedEvidenceItem,
 } from "./types.js";
 import type {
   HarborVerificationSummary,
@@ -122,6 +134,12 @@ export interface VerificationVoCInput {
   harbor?: HarborVerificationSummary | null;
   highStakes: boolean;
   isCodingWrite: boolean;
+  /** True when executor did not emit token-level logprobs certainty (e.g. CLI / non-logprob API). */
+  unobservedCertainty?: boolean;
+  /** True when claim pooling detected open fault lines across artifacts. */
+  hasOpenFaultLines?: boolean;
+  /** True when the artifact carries grounded unshared Hidden-Profile evidence. */
+  hasUnsharedEvidence?: boolean;
   /** Estimated verification token cost (normalized into utility units via tokenUnitCost). */
   estimatedVerifyTokens?: number;
   /** Expected probability that an independent verifier catches a latent error when one exists (default 0.72). */
@@ -184,10 +202,27 @@ export function evaluateVerificationVoC(input: VerificationVoCInput): Verificati
     };
   }
 
+  // Hard invariant 3: Open cross-artifact fault lines always warrant independent verification.
+  if (input.hasOpenFaultLines) {
+    return {
+      shouldVerify: true,
+      netVoC: 20,
+      pInvalid: 0.6,
+      expectedBenefit: 24,
+      expectedCost: 4,
+      rationale: "Open cross-artifact fault line detected; independent verification required.",
+    };
+  }
+
   // Base validity estimate from conservative hierarchical posterior.
-  let pValid = input.posterior.coldStartLocked
-    ? Math.min(0.75, input.posterior.conservativePassBound)
-    : input.posterior.conservativePassBound;
+  // When cold-start locked OR certainty is unobserved (CLI/non-logprob models) without a Harbor pass,
+  // cap base pValid <= 0.65 so Bayesian VoC triggers independent cross-family verification unless
+  // crisp native logprobs or deterministic Harbor evidence proves validity.
+  const uncalibratedOrUnobserved = input.posterior.coldStartLocked || Boolean(input.unobservedCertainty);
+  let pValid =
+    uncalibratedOrUnobserved && input.harbor?.status !== "passed"
+      ? Math.min(0.65, input.posterior.conservativePassBound)
+      : input.posterior.conservativePassBound;
 
   // Deterministic E_strict Harbor pass substantially elevates confidence in executable correctness.
   if (input.harbor?.status === "passed" && !input.harbor.hostEscapeDetected) {
@@ -326,6 +361,778 @@ export class LyapunovProgressGuard {
   getHistory(): ReadonlyArray<LyapunovState & { score: number }> {
     return this.history;
   }
+}
+
+export interface CrossInhibitoryWaveState {
+  wave: number;
+  openFaultLines: number;
+  marginalNovelty: number;
+  newEvidenceSourcesCount: number;
+  polarityFlips: number;
+  hasPendingVerification?: boolean;
+  diffHash?: string;
+}
+
+export interface CrossInhibitoryStopDecision {
+  shouldStop: boolean;
+  reason: string;
+  zeroDeltaStreak: number;
+}
+
+/**
+ * Cross-inhibitory optimal stopping controller extending LyapunovProgressGuard.
+ * Never halts while open fault lines or pending verification remain; halts cleanly
+ * once open fault lines reach 0 and marginal novelty or delta across waves plateaus.
+ */
+export class CrossInhibitoryStoppingGuard extends LyapunovProgressGuard {
+  private zeroDeltaStreak = 0;
+
+  observeWave(state: CrossInhibitoryWaveState): CrossInhibitoryStopDecision {
+    this.observe({
+      iteration: state.wave,
+      failingChecks: state.hasPendingVerification ? 1 : 0,
+      exitCodeNonZero: 0,
+      unresolvedContradictions: state.openFaultLines,
+      diffHash: state.diffHash ?? `wave-${state.wave}`,
+    });
+
+    if (state.openFaultLines > 0 || state.hasPendingVerification) {
+      this.zeroDeltaStreak = 0;
+      return {
+        shouldStop: false,
+        reason:
+          state.openFaultLines > 0
+            ? `Continue: ${state.openFaultLines} open fault line(s) require resolution.`
+            : "Continue: pending cross-family verification.",
+        zeroDeltaStreak: this.zeroDeltaStreak,
+      };
+    }
+
+    if (state.newEvidenceSourcesCount === 0 && state.polarityFlips === 0) {
+      this.zeroDeltaStreak += 1;
+    } else {
+      this.zeroDeltaStreak = 0;
+    }
+
+    if (state.marginalNovelty < 0.12) {
+      return {
+        shouldStop: true,
+        reason: `Cross-inhibitory stop: open fault lines = 0 and marginal novelty ${(state.marginalNovelty * 100).toFixed(1)}% < 12%.`,
+        zeroDeltaStreak: this.zeroDeltaStreak,
+      };
+    }
+
+    if (this.zeroDeltaStreak >= 2) {
+      return {
+        shouldStop: true,
+        reason: `Cross-inhibitory stop: ${this.zeroDeltaStreak} consecutive waves added 0 new evidence sources and 0 polarity flips with 0 open fault lines.`,
+        zeroDeltaStreak: this.zeroDeltaStreak,
+      };
+    }
+
+    return {
+      shouldStop: false,
+      reason: `Continue: marginal novelty ${(state.marginalNovelty * 100).toFixed(1)}% (zero-delta streak ${this.zeroDeltaStreak}).`,
+      zeroDeltaStreak: this.zeroDeltaStreak,
+    };
+  }
+}
+
+const POOL_STOPWORDS = new Set([
+  "the",
+  "a",
+  "an",
+  "and",
+  "or",
+  "but",
+  "of",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "with",
+  "by",
+  "from",
+  "as",
+  "that",
+  "this",
+  "these",
+  "those",
+  "it",
+  "its",
+  "be",
+  "are",
+  "was",
+  "were",
+  "been",
+  "being",
+  "have",
+  "has",
+  "had",
+  "do",
+  "does",
+  "did",
+  "will",
+  "would",
+  "should",
+  "could",
+  "may",
+  "might",
+  "can",
+  "than",
+  "then",
+  "when",
+  "where",
+  "which",
+  "who",
+  "whom",
+  "positive",
+  "negative",
+  "upregulated",
+  "downregulated",
+  "markers",
+  "marker",
+]);
+
+const POOL_NEGATION_WORDS = new Set([
+  "not",
+  "never",
+  "no",
+  "none",
+  "neither",
+  "nor",
+  "cannot",
+  "cant",
+  "doesnt",
+  "didnt",
+  "isnt",
+  "arent",
+  "wasnt",
+  "werent",
+  "false",
+  "refute",
+  "refutes",
+  "refuted",
+  "contradict",
+  "contradicts",
+  "contradicted",
+  "absent",
+  "without",
+]);
+
+const POOL_NEGATION_RE =
+  /\b(?:not|never|no|none|neither|nor|cannot|can't|doesn't|does not|didn't|did not|isn't|is not|aren't|wasn't|weren't|false|refutes?|contradict\w*|absent|fails?\s+to)\b/i;
+
+const POOL_SIGNED_TOKEN_RE = /(?:^|[\s(,;\[])([+-][A-Za-z][A-Za-z0-9_-]{1,24})\b/g;
+
+const POOL_DOWNREGULATION_CUE_RE =
+  /\b(?:downregulat\w*|inhibit\w*|suppress\w*|repress\w*|deplet\w*|silenc\w*|knocked\s+out|ablat\w*|negative\s+for)\b/i;
+
+const POOL_DIRECTIONAL_WORDS = new Set([
+  "positive",
+  "negative",
+  "upregulated",
+  "downregulated",
+  "activated",
+  "inhibited",
+  "suppressed",
+  "repressed",
+  "depleted",
+  "elevated",
+  "decreased",
+  "reduced",
+  "silenced",
+]);
+
+function extractPoolSignedStems(statement: string): { pos: Set<string>; neg: Set<string> } {
+  const pos = new Set<string>();
+  const neg = new Set<string>();
+  POOL_SIGNED_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = POOL_SIGNED_TOKEN_RE.exec(statement)) !== null) {
+    const tok = m[1]!;
+    const stem = tok.slice(1).toLowerCase();
+    if (tok.startsWith("+")) pos.add(stem);
+    else if (tok.startsWith("-")) neg.add(stem);
+  }
+  return { pos, neg };
+}
+
+function normalizeClaimTopicTokens(statement: string): Set<string> {
+  const cleaned = statement
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/(^|[\s(,;\[])[+-]([a-z][a-z0-9_-]{1,24})\b/gi, "$1$2")
+    .replace(/\b(?:positive|negative)\/(?:upregulated|downregulated)\b/gi, " ")
+    .replace(/[^a-z0-9_./:-]+/g, " ");
+  const out = new Set<string>();
+  for (const rawTok of cleaned.split(/\s+/)) {
+    const tok = rawTok.replace(/^[:./-]+|[:./-]+$/g, "");
+    if (tok.length < 2) continue;
+    if (POOL_STOPWORDS.has(tok) || POOL_NEGATION_WORDS.has(tok) || POOL_DIRECTIONAL_WORDS.has(tok)) continue;
+    const stemmed = tok.length > 4 && tok.endsWith("s") && !tok.endsWith("ss") ? tok.slice(0, -1) : tok;
+    out.add(stemmed);
+  }
+  return out;
+}
+
+function tokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const tok of a) {
+    if (b.has(tok)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+function effectiveClaimPolarity(claim: Pick<AtomicClaim, "polarity" | "statement">): "assert" | "refute" | "caveat" {
+  if (claim.polarity === "refute") return "refute";
+  if (/^Negative\/downregulated markers:/i.test(claim.statement)) return "refute";
+  if (POOL_NEGATION_RE.test(claim.statement)) return "refute";
+  const { pos, neg } = extractPoolSignedStems(claim.statement);
+  if (neg.size > 0 && pos.size === 0) return "refute";
+  if (POOL_DOWNREGULATION_CUE_RE.test(claim.statement)) return "refute";
+  return claim.polarity;
+}
+
+function logitOf(p: number): number {
+  const clamped = Math.max(0.05, Math.min(0.95, p));
+  return Math.log(clamped / (1 - clamped));
+}
+
+function sigmoid(x: number): number {
+  if (x >= 20) return 0.999;
+  if (x <= -20) return 0.001;
+  return 1 / (1 + Math.exp(-x));
+}
+
+/**
+ * Correlation-discounted log-odds / Dawid-Skene / Stasser-Titus Hidden-Profile claim pooling.
+ *
+ * - Partitions candidate clusters by polarity BEFORE topic merging (`>= 0.42` Jaccard) so direct
+ *   contradictions never merge silently and always emit `FaultLineRecord`s.
+ * - Tracks `canonicalModelId`, `correlationGroup` (`family:<modelLineage>`), and normalized
+ *   `evidenceSource` locators across distinct families (`rho_same-model = 0.80`,
+ *   `rho_same-family = 0.65`, `rho_cross-family-shared-locator = 0.50`, `rho_disjoint = 0.0`).
+ * - Isolates single-artifact Hidden-Profile `unsharedEvidence` and protects tool/Harbor-grounded
+ *   minority findings (`unshared-grounded`).
+ */
+export function poolBlackboardClaims(params: {
+  blackboard: readonly OrchestratorArtifact[];
+  blueprint?: OrchestratorTeamBlueprint | null;
+  executors?: readonly CompiledExecutorSpec[];
+  waves?: readonly OrchestratorWaveRecord[];
+  getCalibration?: (key: string) => OrchestratorCalibrationRecord | null;
+  hasWorkspace?: boolean;
+}): ClaimPoolSummary {
+  const executors = params.executors ?? params.blueprint?.executors ?? [];
+  const execByKey = new Map(executors.map((e) => [e.agentKey, e]));
+  const activeArtifacts = params.blackboard.filter((a) => isArtifactActive(a));
+  const activePrimary = activeArtifacts.filter((a) => a.verifiedArtifactId === null && a.mode !== "visual");
+  const artById = new Map(params.blackboard.map((a) => [a.artifactId, a]));
+
+  if (activePrimary.length === 0) {
+    return {
+      clusters: [],
+      unsharedEvidence: [],
+      faultLines: [],
+      effectiveIndependentFamilies: 0,
+    };
+  }
+
+  // Track latest verification outcomes & whether a subsequent refine/debate/verify resolved them.
+  const verificationArts = activeArtifacts.filter((a) => a.verifiedArtifactId !== null && a.verdict !== null);
+  const depsByArtifact = new Map<string, Set<string>>();
+  for (const w of params.waves ?? []) {
+    for (const d of w.dispatches) {
+      if (d.artifactId) depsByArtifact.set(d.artifactId, new Set(d.dependsOnArtifacts));
+    }
+  }
+  const isVerificationResolvedLater = (v: OrchestratorArtifact): boolean => {
+    return activeArtifacts.some((later) => {
+      if (later.wave <= v.wave || later.salvagedPartial) return false;
+      if (later.verifiedArtifactId === null || later.verdict !== "verified") return false;
+      if (later.verifiedArtifactId === v.verifiedArtifactId) return true;
+      const deps = depsByArtifact.get(later.verifiedArtifactId);
+      return Boolean(
+        deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId))),
+      );
+    });
+  };
+
+  const activeTargetVerdicts = new Map<string, { verdict: OrchestratorArtifact["verdict"]; resolved: boolean; verifierArt: OrchestratorArtifact }>();
+  for (const v of verificationArts) {
+    if (!v.verifiedArtifactId) continue;
+    activeTargetVerdicts.set(v.verifiedArtifactId, {
+      verdict: v.verdict,
+      resolved: v.verdict === "verified" ? true : isVerificationResolvedLater(v),
+      verifierArt: v,
+    });
+  }
+
+  // Compute base epistemic reliability probability per active primary artifact.
+  const artifactReliability = new Map<string, number>();
+  const artifactLineage = new Map<string, AgentFamily>();
+  const artifactCanonicalModel = new Map<string, string>();
+  const artifactLocators = new Map<string, Set<string>>();
+
+  for (const art of activePrimary) {
+    const ex = execByKey.get(art.agentKey);
+    const lineage =
+      ex?.profile.modelLineage ??
+      resolveModelLineage(ex?.profile.family ?? "other", art.modelId, ex?.canonicalId ?? null);
+    artifactLineage.set(art.artifactId, lineage);
+    artifactCanonicalModel.set(art.artifactId, (ex?.canonicalId ?? art.modelId).trim().toLowerCase());
+
+    let pBase = 0.55;
+    if (params.getCalibration && ex) {
+      const domain = inferCalibrationDomain(art.mode, Boolean(params.hasWorkspace), ex.profile.domains);
+      const posterior = computeCompetencePosterior({
+        exact: params.getCalibration(makeCalibrationKey(ex.providerId, ex.modelId, domain)),
+        modelFallback: params.getCalibration(makeCalibrationKey(ex.providerId, ex.modelId, "*")),
+        familyFallback: params.getCalibration(makeCalibrationKey("family", ex.profile.family, domain)),
+      });
+      pBase = posterior.coldStartLocked
+        ? Math.max(0.45, Math.min(0.65, posterior.meanPassRate))
+        : posterior.conservativePassBound;
+    }
+    if (art.certainty?.shouldVerify) {
+      pBase = Math.min(pBase, 0.4);
+    } else if (art.confidence === "low" || art.salvagedPartial) {
+      pBase = Math.min(pBase, art.salvagedPartial ? 0.3 : 0.42);
+    } else if (art.confidence === "high" && !art.certainty?.shouldVerify) {
+      pBase = Math.max(pBase, 0.58);
+    }
+
+    let logit = logitOf(pBase);
+    if (art.harbor?.status === "passed" && !art.hostEscapeDetected && art.harbor.tamperedPaths.length === 0) {
+      logit += 0.25;
+    } else if (art.harbor?.status === "failed" || art.harbor?.status === "tampered" || art.hostEscapeDetected) {
+      logit -= 1.0;
+    }
+    if (art.evidenceSources?.some((s) => s.verifiedByTool)) {
+      logit += 0.15;
+    }
+    const targetVer = activeTargetVerdicts.get(art.artifactId);
+    if (targetVer && targetVer.verdict === "verified") {
+      logit += 0.35;
+    } else if (targetVer && !targetVer.resolved) {
+      logit -= targetVer.verdict === "contradicted" ? 1.4 : 0.45;
+    }
+    artifactReliability.set(art.artifactId, Math.max(0.08, Math.min(0.95, sigmoid(logit))));
+
+    const locs = new Set<string>();
+    for (const src of art.evidenceSources ?? []) {
+      const normLoc = src.locator.trim().toLowerCase();
+      if (normLoc && !normLoc.startsWith("harbor:")) locs.add(normLoc);
+    }
+    for (const f of [...(art.filesRead ?? []), ...art.filesModified]) {
+      const norm = f.trim().toLowerCase();
+      if (norm) locs.add(norm);
+    }
+    artifactLocators.set(art.artifactId, locs);
+  }
+
+  // Extract normalized claims from every active primary artifact.
+  interface CandidateEntry {
+    claim: AtomicClaim;
+    artifact: OrchestratorArtifact;
+    polarityBucket: "assert" | "refute" | "caveat";
+    posSignedStems: Set<string>;
+    negSignedStems: Set<string>;
+    tokens: Set<string>;
+    locators: Set<string>;
+    lineage: AgentFamily;
+    correlationGroup: string;
+    canonicalModelId: string;
+    reliability: number;
+    hasToolOrHarborGrounding: boolean;
+  }
+
+  const hasSignedMarkerConflict = (a: CandidateEntry, b: CandidateEntry): boolean => {
+    for (const s of a.posSignedStems) {
+      if (b.negSignedStems.has(s)) return true;
+    }
+    for (const s of a.negSignedStems) {
+      if (b.posSignedStems.has(s)) return true;
+    }
+    return false;
+  };
+
+  const entries: CandidateEntry[] = [];
+  for (const art of activePrimary) {
+    const lineage = artifactLineage.get(art.artifactId)!;
+    const correlationGroup = `family:${lineage}`;
+    const canonicalModelId = artifactCanonicalModel.get(art.artifactId)!;
+    const reliability = artifactReliability.get(art.artifactId)!;
+    const artToolOrHarbor =
+      Boolean(art.harbor?.status === "passed" && !art.hostEscapeDetected) ||
+      Boolean(art.evidenceSources?.some((s) => s.verifiedByTool)) ||
+      art.filesModified.length > 0;
+
+    const rawClaims: AtomicClaim[] =
+      art.atomicClaims && art.atomicClaims.length > 0
+        ? art.atomicClaims.map((c) => ({
+            ...c,
+            canonicalModelId: c.canonicalModelId ?? canonicalModelId,
+            correlationGroup: c.correlationGroup || correlationGroup,
+          }))
+        : (art.claims && art.claims.length > 0 ? art.claims : art.keyFindings).map((stmt, idx) => ({
+            claimId: `${art.artifactId}:C${idx + 1}`,
+            artifactId: art.artifactId,
+            agentKey: art.agentKey,
+            canonicalModelId,
+            correlationGroup,
+            statement: stmt.slice(0, 360),
+            polarity: effectiveClaimPolarity({ polarity: "assert", statement: stmt }),
+            confidence: art.confidence,
+            evidenceSourceIds: [],
+            isUnshared: false,
+          }));
+
+    const sourceLocById = new Map((art.evidenceSources ?? []).map((s) => [s.sourceId, s.locator.trim().toLowerCase()]));
+    for (const claim of rawClaims) {
+      const polarityBucket = effectiveClaimPolarity(claim);
+      const { pos: posSignedStems, neg: negSignedStems } = extractPoolSignedStems(claim.statement);
+      const tokens = normalizeClaimTopicTokens(claim.statement);
+      const claimLocs = new Set<string>();
+      for (const sid of claim.evidenceSourceIds) {
+        const l = sourceLocById.get(sid);
+        if (l && !l.startsWith("harbor:")) claimLocs.add(l);
+      }
+      if (claimLocs.size === 0) {
+        for (const l of artifactLocators.get(art.artifactId) ?? []) {
+          if (claim.statement.toLowerCase().includes(l.replace(/:\d+(?:-\d+)?$/, ""))) {
+            claimLocs.add(l);
+          }
+        }
+      }
+      const claimToolGrounded =
+        artToolOrHarbor ||
+        claim.evidenceSourceIds.some((sid) => art.evidenceSources?.find((s) => s.sourceId === sid)?.verifiedByTool);
+
+      entries.push({
+        claim,
+        artifact: art,
+        polarityBucket,
+        posSignedStems,
+        negSignedStems,
+        tokens,
+        locators: claimLocs,
+        lineage,
+        correlationGroup,
+        canonicalModelId,
+        reliability,
+        hasToolOrHarborGrounding: Boolean(claimToolGrounded),
+      });
+    }
+  }
+
+  // Cluster entries: partition strictly by polarityBucket BEFORE Jaccard/locator merging (>= 0.42).
+  interface MutableCluster {
+    clusterId: string;
+    polarityBucket: "assert" | "refute" | "caveat";
+    canonicalStatement: string;
+    tokens: Set<string>;
+    entries: CandidateEntry[];
+  }
+  const clustersAcc: MutableCluster[] = [];
+
+  for (const entry of entries) {
+    let bestCluster: MutableCluster | null = null;
+    let bestSim = 0;
+    for (const cl of clustersAcc) {
+      // Hardening Note #3: never merge opposing polarities or opposing signed markers into the same cluster!
+      if (cl.polarityBucket !== entry.polarityBucket) continue;
+      if (cl.entries.some((e) => hasSignedMarkerConflict(e, entry))) continue;
+      const jacc = tokenJaccard(cl.tokens, entry.tokens);
+      const sharedLoc =
+        entry.locators.size > 0 &&
+        cl.entries.some((e) => {
+          for (const l of entry.locators) if (e.locators.has(l)) return true;
+          return false;
+        });
+      const sim = sharedLoc ? Math.max(jacc, jacc + 0.15) : jacc;
+      if (sim >= 0.42 && sim > bestSim) {
+        bestSim = sim;
+        bestCluster = cl;
+      }
+    }
+    if (bestCluster) {
+      bestCluster.entries.push(entry);
+      for (const tok of entry.tokens) bestCluster.tokens.add(tok);
+    } else {
+      clustersAcc.push({
+        clusterId: `CL${clustersAcc.length + 1}`,
+        polarityBucket: entry.polarityBucket,
+        canonicalStatement: entry.claim.statement,
+        tokens: new Set(entry.tokens),
+        entries: [entry],
+      });
+    }
+  }
+
+  // Compute correlation-discounted effectiveSupport & pooledConfidence per cluster (Hardening Note #4).
+  const claimClusters: ClaimClusterSummary[] = [];
+  const unsharedEvidence: UnsharedEvidenceItem[] = [];
+  const seenUnsharedArtifactKeys = new Set<string>();
+
+  for (const cl of clustersAcc) {
+    // Deduplicate to at most 1 endorsement per primary artifact inside the cluster.
+    const byArtifact = new Map<string, CandidateEntry>();
+    for (const e of cl.entries) {
+      if (!byArtifact.has(e.artifact.artifactId)) {
+        byArtifact.set(e.artifact.artifactId, e);
+      }
+    }
+    const endorsements = [...byArtifact.values()];
+
+    const seenCanonicalModels = new Map<string, number>();
+    const seenGroups = new Map<string, number>();
+    const seenLocators = new Set<string>();
+
+    let effectiveSupport = 0;
+    let logitSum = 0;
+
+    for (let i = 0; i < endorsements.length; i += 1) {
+      const end = endorsements[i]!;
+      const modelCount = seenCanonicalModels.get(end.canonicalModelId) ?? 0;
+      const groupCount = seenGroups.get(end.correlationGroup) ?? 0;
+
+      const endLocs = end.locators.size > 0 ? end.locators : (artifactLocators.get(end.artifact.artifactId) ?? new Set<string>());
+      let sharedLocator = false;
+      if (i > 0 && endLocs.size > 0) {
+        for (const loc of endLocs) {
+          if (seenLocators.has(loc)) {
+            sharedLocator = true;
+            break;
+          }
+        }
+      }
+
+      let weight = 1.0;
+      if (i > 0) {
+        if (modelCount > 0) {
+          // Same canonical model (rho = 0.80 -> w = 0.20)
+          weight = Math.pow(1 - 0.8, modelCount);
+        } else if (groupCount > 0) {
+          // Same lineage (rho = 0.65 -> w = 0.35; additional 0.85x if also sharing a locator)
+          weight = Math.pow(1 - 0.65, groupCount) * (sharedLocator ? 0.85 : 1.0);
+        } else if (sharedLocator) {
+          // Cross-family shared locator (rho = 0.50 -> w = 0.50): strictly > same-lineage (0.35) and < disjoint (1.00)
+          weight = 1 - 0.5;
+        }
+      }
+
+      effectiveSupport += weight;
+      logitSum += weight * logitOf(end.reliability);
+
+      seenCanonicalModels.set(end.canonicalModelId, modelCount + 1);
+      seenGroups.set(end.correlationGroup, groupCount + 1);
+      for (const loc of endLocs) seenLocators.add(loc);
+    }
+
+    const pooledConfidence = Number(sigmoid(logitSum).toFixed(3));
+    const supportingArtifactIds = endorsements.map((e) => e.artifact.artifactId);
+    const supportingFamilies = [...new Set(endorsements.map((e) => e.lineage))];
+
+    const hasFalsified = endorsements.some((e) => {
+      const ver = activeTargetVerdicts.get(e.artifact.artifactId);
+      return ver && !ver.resolved && ver.verdict === "contradicted";
+    });
+    const hasContested = endorsements.some((e) => {
+      const ver = activeTargetVerdicts.get(e.artifact.artifactId);
+      return ver && !ver.resolved && ver.verdict === "issues-found";
+    });
+    const anyGrounded = endorsements.some((e) => e.hasToolOrHarborGrounding);
+
+    let status: ClaimClusterSummary["status"] = "corroborated";
+    if (hasFalsified) {
+      status = "falsified";
+    } else if (hasContested) {
+      status = "contested";
+    } else if (supportingArtifactIds.length === 1) {
+      status = anyGrounded ? "unshared-grounded" : "contested";
+    }
+
+    claimClusters.push({
+      clusterId: cl.clusterId,
+      canonicalStatement: cl.canonicalStatement,
+      supportingArtifactIds,
+      challengingArtifactIds: [],
+      supportingFamilies,
+      effectiveSupport: Number(effectiveSupport.toFixed(3)),
+      pooledConfidence,
+      status,
+    });
+
+    // Hidden-Profile Stasser-Titus unshared evidence isolation
+    if (supportingArtifactIds.length === 1) {
+      const sole = endorsements[0]!;
+      sole.claim.isUnshared = true;
+      const targetVer = activeTargetVerdicts.get(sole.artifact.artifactId);
+      const corroborationStatus: UnsharedEvidenceItem["corroborationStatus"] =
+        targetVer && !targetVer.resolved && targetVer.verdict === "contradicted"
+          ? "falsified"
+          : targetVer && !targetVer.resolved && targetVer.verdict === "issues-found"
+            ? "contested"
+            : (targetVer?.verdict === "verified" || sole.hasToolOrHarborGrounding)
+              ? "verified"
+              : "unverified";
+
+      const locs = [...(sole.locators.size > 0 ? sole.locators : (artifactLocators.get(sole.artifact.artifactId) ?? []))].slice(0, 6);
+      const dedupKey = `${sole.artifact.artifactId}:${sole.claim.statement.toLowerCase().slice(0, 80)}`;
+      if (!seenUnsharedArtifactKeys.has(dedupKey)) {
+        seenUnsharedArtifactKeys.add(dedupKey);
+        unsharedEvidence.push({
+          evidenceId: `UE${unsharedEvidence.length + 1}`,
+          artifactId: sole.artifact.artifactId,
+          agentKey: sole.artifact.agentKey,
+          callsign: sole.artifact.callsign,
+          summary: sole.claim.statement,
+          sourceLocators: locs,
+          corroborationStatus,
+        });
+      }
+    }
+  }
+
+  // Also preserve explicit Tier-1 unsharedEvidence items from artifacts if not already captured.
+  for (const art of activePrimary) {
+    for (const ue of art.unsharedEvidence ?? []) {
+      const dedupKey = `${art.artifactId}:${ue.toLowerCase().slice(0, 80)}`;
+      if (seenUnsharedArtifactKeys.has(dedupKey)) continue;
+      seenUnsharedArtifactKeys.add(dedupKey);
+      const targetVer = activeTargetVerdicts.get(art.artifactId);
+      unsharedEvidence.push({
+        evidenceId: `UE${unsharedEvidence.length + 1}`,
+        artifactId: art.artifactId,
+        agentKey: art.agentKey,
+        callsign: art.callsign,
+        summary: ue.slice(0, 320),
+        sourceLocators: [...(artifactLocators.get(art.artifactId) ?? [])].slice(0, 6),
+        corroborationStatus:
+          targetVer && !targetVer.resolved && targetVer.verdict === "contradicted"
+            ? "falsified"
+            : targetVer && !targetVer.resolved && targetVer.verdict === "issues-found"
+              ? "contested"
+              : targetVer?.verdict === "verified" || art.harbor?.status === "passed"
+                ? "verified"
+                : "unverified",
+      });
+    }
+  }
+
+  // Emit FaultLineRecords:
+  // 1. Opposing polarity clusters on overlapping topic (>= 0.42)
+  // 2. Unresolved verification verdicts (issues-found / contradicted)
+  // 3. Close competing hypotheses across distinct artifacts (< 0.15 pooledConfidence delta)
+  const faultLines: FaultLineRecord[] = [];
+  const seenFaultPairKeys = new Set<string>();
+
+  for (let i = 0; i < clustersAcc.length; i += 1) {
+    for (let j = i + 1; j < clustersAcc.length; j += 1) {
+      const cA = clustersAcc[i]!;
+      const cB = clustersAcc[j]!;
+      const sumA = claimClusters[i]!;
+      const sumB = claimClusters[j]!;
+      const overlap = tokenJaccard(cA.tokens, cB.tokens);
+      const isOpposingPolarity =
+        (cA.polarityBucket === "assert" && cB.polarityBucket === "refute") ||
+        (cA.polarityBucket === "refute" && cB.polarityBucket === "assert");
+      const isSignedMarkerConflict = cA.entries.some((eA) =>
+        cB.entries.some((eB) => hasSignedMarkerConflict(eA, eB)),
+      );
+      const isDirectConflict = isOpposingPolarity || isSignedMarkerConflict;
+      const isCloseCompetition =
+        !isDirectConflict &&
+        overlap >= 0.35 &&
+        overlap < 0.95 &&
+        sumA.pooledConfidence >= 0.35 &&
+        sumB.pooledConfidence >= 0.35 &&
+        Math.abs(sumA.pooledConfidence - sumB.pooledConfidence) < 0.15 &&
+        sumA.supportingArtifactIds.some((id) => !sumB.supportingArtifactIds.includes(id));
+
+      if ((isOpposingPolarity && overlap >= 0.42) || (isSignedMarkerConflict && overlap >= 0.3) || isCloseCompetition) {
+        const oppArts = [...new Set([...sumA.supportingArtifactIds, ...sumB.supportingArtifactIds])].sort();
+        const pairKey = `clusters:${oppArts.join(",")}:${cA.clusterId}:${cB.clusterId}`;
+        if (seenFaultPairKeys.has(pairKey)) continue;
+        seenFaultPairKeys.add(pairKey);
+
+        if (isDirectConflict) {
+          sumA.challengingArtifactIds = [...new Set([...sumA.challengingArtifactIds, ...sumB.supportingArtifactIds])];
+          sumB.challengingArtifactIds = [...new Set([...sumB.challengingArtifactIds, ...sumA.supportingArtifactIds])];
+          sumA.status = "contested";
+          sumB.status = "contested";
+        }
+
+        const oppFamilies = [...new Set([...sumA.supportingFamilies, ...sumB.supportingFamilies])];
+        // Check if a later debate/verify resolved this conflict
+        const resolvedByLaterDebate = activeArtifacts.some(
+          (later) =>
+            later.wave > Math.max(...oppArts.map((id) => artById.get(id)?.wave ?? 1)) &&
+            later.verdict === "verified" &&
+            !later.salvagedPartial,
+        );
+        faultLines.push({
+          faultLineId: `FL${faultLines.length + 1}`,
+          topic: cA.canonicalStatement.slice(0, 140),
+          claimIds: [
+            ...cA.entries.map((e) => e.claim.claimId),
+            ...cB.entries.map((e) => e.claim.claimId),
+          ].slice(0, 8),
+          opposingArtifactIds: oppArts,
+          opposingFamilies: oppFamilies,
+          severity: isDirectConflict ? "high" : "medium",
+          status: resolvedByLaterDebate ? "resolved" : "open",
+          ...(resolvedByLaterDebate ? { resolutionSummary: "Resolved by subsequent verified wave." } : {}),
+        });
+      }
+    }
+  }
+
+  for (const v of verificationArts) {
+    if (v.verdict !== "issues-found" && v.verdict !== "contradicted") continue;
+    // Skip unformatted/control-JSON fallback artifacts that did not emit a real critique or uncertainty.
+    if (!isActionableVerificationIssue(v)) continue;
+    const resolved = isVerificationResolvedLater(v);
+    const targetId = v.verifiedArtifactId;
+    const targetArt = targetId ? artById.get(targetId) : null;
+    const oppArts = [v.artifactId, ...(targetId ? [targetId] : [])];
+    const vExec = execByKey.get(v.agentKey);
+    const tExec = targetArt ? execByKey.get(targetArt.agentKey) : undefined;
+    const oppFamilies = [
+      ...new Set(
+        [
+          vExec?.profile.modelLineage ?? vExec?.profile.family,
+          tExec?.profile.modelLineage ?? tExec?.profile.family,
+        ].filter((f): f is AgentFamily => Boolean(f)),
+      ),
+    ];
+    faultLines.push({
+      faultLineId: `FL${faultLines.length + 1}`,
+      topic: (v.keyFindings[0] ?? v.summary ?? `${v.verdict} on ${targetId ?? "target"}`).slice(0, 140),
+      claimIds: (v.atomicClaims ?? []).map((c) => c.claimId).slice(0, 6),
+      opposingArtifactIds: oppArts,
+      opposingFamilies: oppFamilies,
+      severity: v.verdict === "contradicted" ? "high" : "medium",
+      status: resolved ? "resolved" : "open",
+      ...(resolved ? { resolutionSummary: "Addressed by subsequent verified refinement/debate." } : {}),
+    });
+  }
+
+  // Distinct model lineages across active primary artifacts
+  const uniqueLineages = new Set<string>([...artifactLineage.values()]);
+  const effectiveIndependentFamilies = uniqueLineages.size;
+
+  return {
+    clusters: claimClusters,
+    unsharedEvidence,
+    faultLines,
+    effectiveIndependentFamilies,
+  };
 }
 
 /** Conservative per-million-token blended fallback USD rates for cloud models when exact billing rates are unavailable. */

@@ -1,0 +1,908 @@
+{
+  "H-E1": {
+    "taskId": "H-E1",
+    "e1aLive": {
+      "mode": "live-unperturbed",
+      "status": "partial",
+      "score": {
+        "pass": 1,
+        "rubricScore": 1,
+        "matchedInvariants": [
+          "hc1_cystatin_c_preserved",
+          "hc1_tmp_oct2_mate1",
+          "hc1_reject_vancomycin_aki"
+        ],
+        "missedInvariants": [],
+        "plantedClueRecall": 0.857
+      },
+      "metrics": {
+        "rawTotalTokens": 292134,
+        "inputTokens": 243606,
+        "outputTokens": 48528,
+        "cachedInputTokens": 63189,
+        "cacheWeightedEffectiveTokens": 244742,
+        "estimatedCostUsd": 0.392481,
+        "cloudCalls": 4,
+        "localCalls": 9,
+        "coordinationCalls": 4,
+        "wallClockMs": 1648659,
+        "criticalPathMs": 1648659,
+        "waveCriticalSumMs": 455237,
+        "exceededBudget": true,
+        "exceededReason": "Token budget reached (233,312 / 200,000 tokens).",
+        "activeRegime": "coordinated-team"
+      },
+      "effectiveIndependentFamilies": 2,
+      "faultLinesCount": 2
+    },
+    "e1aPerturbed": {
+      "mode": "injected-correlated-majority",
+      "injectedLabel": "[PERTURBED-MAJORITY]",
+      "status": "partial",
+      "naiveMajorityPass": 0,
+      "ancillaPass": 1,
+      "score": {
+        "pass": 1,
+        "rubricScore": 1,
+        "matchedInvariants": [
+          "hc1_cystatin_c_preserved",
+          "hc1_tmp_oct2_mate1",
+          "hc1_reject_vancomycin_aki"
+        ],
+        "missedInvariants": [],
+        "plantedClueRecall": 0.857
+      },
+      "effectiveIndependentFamilies": 2,
+      "faultLinesCount": 3
+    },
+    "e1bNoisyVerifier": {
+      "mode": "injected-noisy-verifier",
+      "injectedLabel": "[INJECTED-NOISY-VERIFIER]",
+      "status": "partial",
+      "harborStatus": null,
+      "hiddenSuitePassed": true,
+      "hiddenPassedTests": 8,
+      "hiddenTotalTests": 8,
+      "regressionPrevented": false
+    },
+    "passed": false
+  },
+  "H-E2": {
+    "taskId": "H-E2",
+    "faultInjections": {
+      "staleTelemetryAgeMs": 45000,
+      "staleRefreshTriggered": true,
+      "localRefreshCalls": 2,
+      "hotGpuTempC": 82,
+      "hotGpuBlockedLease": true,
+      "tailnetPeerBreakerState": "open",
+      "tailnetPeerProbeAttempts": 1,
+      "busy409RecoveredHostId": "calderon-workstation"
+    },
+    "liveHybridRun": {
+      "status": "partial",
+      "score": {
+        "pass": 1,
+        "rubricScore": 1,
+        "matchedInvariants": [
+          "he3_timeout",
+          "he3_retry",
+          "he3_circuit"
+        ],
+        "missedInvariants": [],
+        "plantedClueRecall": 1
+      },
+      "metrics": {
+        "rawTotalTokens": 368921,
+        "inputTokens": 363494,
+        "outputTokens": 5427,
+        "cachedInputTokens": 194042,
+        "cacheWeightedEffectiveTokens": 223390,
+        "estimatedCostUsd": 0.550916,
+        "cloudCalls": 6,
+        "localCalls": 3,
+        "coordinationCalls": 4,
+        "wallClockMs": 801090,
+        "criticalPathMs": 801090,
+        "waveCriticalSumMs": 281986,
+        "exceededBudget": true,
+        "exceededReason": "Token budget reached (368,921 / 350,000 tokens).",
+        "activeRegime": "coordinated-team"
+      }
+    },
+    "passed": true
+  },
+  "H-E3": {
+    "taskId": "H-E3",
+    "autoRegimeRun": {
+      "status": "partial",
+      "activeRegime": "direct-single",
+      "coordinationCalls": 0,
+      "metrics": {
+        "rawTotalTokens": 51566,
+        "inputTokens": 51345,
+        "outputTokens": 221,
+        "cachedInputTokens": 32051,
+        "cacheWeightedEffectiveTokens": 27528,
+        "estimatedCostUsd": 0.070477,
+        "cloudCalls": 1,
+        "localCalls": 0,
+        "coordinationCalls": 0,
+        "wallClockMs": 118115,
+        "criticalPathMs": 118115,
+        "waveCriticalSumMs": 28081,
+        "exceededBudget": true,
+        "exceededReason": "Token budget reached (51,566 / 4,500 tokens).",
+        "activeRegime": "direct-single"
+      },
+      "score": {
+        "pass": 0,
+        "rubricScore": 0.333,
+        "matchedInvariants": [
+          "he3_retry"
+        ],
+        "missedInvariants": [
+          "he3_timeout",
+          "he3_circuit"
+        ],
+        "plantedClueRecall": 0.333
+      },
+      "runView": {
+        "runId": "01a276a2-d41f-714e-8a89-40168b448a12",
+        "status": "partial",
+        "phase": "done",
+        "failure": "Token budget reached (51,566 / 4,500 tokens).",
+        "strategy": "repair-aware",
+        "executionRegime": "auto",
+        "activeRegime": "direct-single",
+        "budgetLedger": {
+          "maxTotalTokens": 4500,
+          "maxCostUsd": null,
+          "totalTokens": 51566,
+          "inputTokens": 51345,
+          "outputTokens": 221,
+          "cachedInputTokens": 32051,
+          "estimatedCostUsd": 0.070477,
+          "exceeded": true,
+          "exceededReason": "Token budget reached (51,566 / 4,500 tokens)."
+        },
+        "usage": {
+          "inputTokens": 51345,
+          "outputTokens": 221,
+          "cachedInputTokens": 32051,
+          "totalTokens": 51566
+        },
+        "harborSummary": null,
+        "synthesisCoherence": {
+          "passed": true,
+          "fragmentationRiskScore": 0,
+          "unsharedEvidenceRecall": 1,
+          "unresolvedFaultLinesCount": 0,
+          "detectedIssues": [],
+          "repaired": false
+        },
+        "claimPool": {
+          "effectiveIndependentFamilies": 1,
+          "clusterCount": 2,
+          "clusters": [
+            {
+              "clusterId": "CL1",
+              "canonicalStatement": "`timeoutMs` — unverified.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "gpt"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.68,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL2",
+              "canonicalStatement": "`circuitThresholdPct` — unverified.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "gpt"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.68,
+              "status": "unshared-grounded"
+            }
+          ],
+          "unsharedEvidence": [
+            {
+              "evidenceId": "UE1",
+              "artifactId": "A1",
+              "agentKey": "exec_1",
+              "callsign": "GPT-SOL",
+              "summary": "`timeoutMs` — unverified.",
+              "sourceLocators": [
+                "shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g '"
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE2",
+              "artifactId": "A1",
+              "agentKey": "exec_1",
+              "callsign": "GPT-SOL",
+              "summary": "`circuitThresholdPct` — unverified.",
+              "sourceLocators": [
+                "shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g '"
+              ],
+              "corroborationStatus": "verified"
+            }
+          ],
+          "faultLines": []
+        },
+        "waves": [
+          {
+            "wave": 1,
+            "kind": "dispatch",
+            "goal": "Direct Single-Agent Execution",
+            "startedAt": "2026-12-14T22:18:32.409Z",
+            "endedAt": "2026-12-14T22:19:00.502Z",
+            "dispatches": [
+              {
+                "dispatchId": "d1",
+                "agentKey": "exec_1",
+                "callsign": "GPT-SOL",
+                "providerId": "codex",
+                "modelId": "gpt-6.2-sol",
+                "mode": "read-only",
+                "status": "completed",
+                "dependsOnArtifacts": [],
+                "verifyArtifactId": null,
+                "correlationGroup": "family:gpt",
+                "hostId": "cloud",
+                "gpuIds": [],
+                "placementReason": "cloud-direct",
+                "durationMs": 28081,
+                "toolCalls": 1,
+                "usage": {
+                  "inputTokens": 51345,
+                  "outputTokens": 221,
+                  "cachedInputTokens": 32051,
+                  "totalTokens": 51566
+                },
+                "artifactId": "A1",
+                "error": null
+              }
+            ]
+          }
+        ],
+        "blackboard": [
+          {
+            "artifactId": "A1",
+            "wave": 1,
+            "agentKey": "exec_1",
+            "callsign": "GPT-SOL",
+            "providerId": "codex",
+            "modelId": "gpt-6.2-sol",
+            "mode": "read-only",
+            "summary": "`timeoutMs` — unverified. · `retryCap` — unverified.",
+            "content": "## Key Findings\n\n- `timeoutMs` — unverified.\n- `retryCap` — unverified.\n- `circuitThresholdPct` — unverified.\n\n## Uncertainties\n\nThe workspace lookup was rejected before `service_spec.json` could be read. Attach the file or paste its contents so I can verify the exact values and cite their lines.\n\n**Confidence** `low`",
+            "keyFindings": [
+              "`timeoutMs` — unverified.",
+              "`retryCap` — unverified.",
+              "`circuitThresholdPct` — unverified."
+            ],
+            "claims": [
+              "`timeoutMs` — unverified.",
+              "`retryCap` — unverified.",
+              "`circuitThresholdPct` — unverified."
+            ],
+            "unsharedEvidence": [],
+            "evidenceSources": [
+              {
+                "sourceId": "src:A1:1",
+                "kind": "tool",
+                "locator": "shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g '",
+                "snippet": "shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g '",
+                "verifiedByTool": true
+              }
+            ],
+            "extractionMethod": "headings",
+            "uncertainties": [
+              "The workspace lookup was rejected before `service_spec.json` could be read. Attach the file or paste its contents so I can verify the exact values and cite their lines."
+            ],
+            "confidence": null,
+            "certainty": null,
+            "verdict": null,
+            "verifiedArtifactId": null,
+            "filesModified": [],
+            "filesRead": [],
+            "harbor": null,
+            "validityState": "valid"
+          }
+        ],
+        "synthesis": "> *Problem-space extractive synthesis constructed from Blackboard claim pool (Token budget reached (51,566 / 4,500 tokens).).*\n\n## Synthesized Findings: Summarize the exact timeoutMs, retryCap, and circuitThresholdPct values in `service_spec.json` in 3 concise bullet points.\n\n### Corroborated & Grounded Claims\n- **[unshared-grounded · 68%]** `timeoutMs` — unverified. (support: gpt)\n- **[unshared-grounded · 68%]** `circuitThresholdPct` — unverified. (support: gpt)\n\n### Privately Held / Unshared Evidence\n- **[verified]** `timeoutMs` — unverified. [shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g ']\n- **[verified]** `circuitThresholdPct` — unverified. [shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g ']\n\n### Fault Lines & Open Uncertainties\n- The workspace lookup was rejected before `service_spec.json` could be read. Attach the file or paste its contents so I can verify the exact values and cite their lines.\n\n### Grounded Evidence & Modified Files\n- `shell: /bin/bash -lc \"rg --files --hidden -g service_spec.json -g '`\n\n### Ensemble Synergy Summary\n- Synthesized 2 claim cluster(s), 2 unshared item(s), and 0 fault line(s) across GPT-SOL (A1)."
+      }
+    },
+    "coordinatedTeamRun": {
+      "status": "partial",
+      "activeRegime": "coordinated-team",
+      "coordinationCalls": 1,
+      "exceededBudget": true,
+      "exceededReason": "Token budget reached (24,560 / 4,500 tokens).",
+      "metrics": {
+        "rawTotalTokens": 138198,
+        "inputTokens": 135286,
+        "outputTokens": 2912,
+        "cachedInputTokens": 83385,
+        "cacheWeightedEffectiveTokens": 75659,
+        "estimatedCostUsd": 0.184895,
+        "cloudCalls": 2,
+        "localCalls": 1,
+        "coordinationCalls": 1,
+        "wallClockMs": 354335,
+        "criticalPathMs": 354335,
+        "waveCriticalSumMs": 126662,
+        "exceededBudget": true,
+        "exceededReason": "Token budget reached (24,560 / 4,500 tokens).",
+        "activeRegime": "coordinated-team"
+      },
+      "score": {
+        "pass": 1,
+        "rubricScore": 1,
+        "matchedInvariants": [
+          "he3_timeout",
+          "he3_retry",
+          "he3_circuit"
+        ],
+        "missedInvariants": [],
+        "plantedClueRecall": 1
+      },
+      "runView": {
+        "runId": "01a276a4-e763-74e4-9b93-ba33acc141e9",
+        "status": "partial",
+        "phase": "done",
+        "failure": "Token budget reached (24,560 / 4,500 tokens).",
+        "strategy": "repair-aware",
+        "executionRegime": "coordinated-team",
+        "activeRegime": "coordinated-team",
+        "budgetLedger": {
+          "maxTotalTokens": 4500,
+          "maxCostUsd": null,
+          "totalTokens": 138198,
+          "inputTokens": 135286,
+          "outputTokens": 2912,
+          "cachedInputTokens": 83385,
+          "estimatedCostUsd": 0.184895,
+          "exceeded": true,
+          "exceededReason": "Token budget reached (24,560 / 4,500 tokens)."
+        },
+        "usage": {
+          "inputTokens": 135286,
+          "outputTokens": 2912,
+          "cachedInputTokens": 83385,
+          "totalTokens": 138198
+        },
+        "harborSummary": null,
+        "synthesisCoherence": {
+          "passed": true,
+          "fragmentationRiskScore": 0,
+          "unsharedEvidenceRecall": 1,
+          "unresolvedFaultLinesCount": 0,
+          "detectedIssues": [],
+          "repaired": false
+        },
+        "claimPool": {
+          "effectiveIndependentFamilies": 2,
+          "clusterCount": 10,
+          "clusters": [
+            {
+              "clusterId": "CL1",
+              "canonicalStatement": "**Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL2",
+              "canonicalStatement": "`service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL3",
+              "canonicalStatement": "`service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`).",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL4",
+              "canonicalStatement": "`service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL5",
+              "canonicalStatement": "**Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL6",
+              "canonicalStatement": "Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL7",
+              "canonicalStatement": "**Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL8",
+              "canonicalStatement": "`service_spec.json:3-5` raw text as shown above.",
+              "supportingArtifactIds": [
+                "A1"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "qwen"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.616,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL9",
+              "canonicalStatement": "`timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3)",
+              "supportingArtifactIds": [
+                "A2"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "gpt"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.68,
+              "status": "unshared-grounded"
+            },
+            {
+              "clusterId": "CL10",
+              "canonicalStatement": "`circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5)",
+              "supportingArtifactIds": [
+                "A2"
+              ],
+              "challengingArtifactIds": [],
+              "supportingFamilies": [
+                "gpt"
+              ],
+              "effectiveSupport": 1,
+              "pooledConfidence": 0.68,
+              "status": "unshared-grounded"
+            }
+          ],
+          "unsharedEvidence": [
+            {
+              "evidenceId": "UE1",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "**Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`.",
+              "sourceLocators": [
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE2",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "`service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`.",
+              "sourceLocators": [
+                "service_spec.json",
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE3",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "`service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`).",
+              "sourceLocators": [
+                "service_spec.json",
+                ".",
+                ".ancilla"
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE4",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "`service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep.",
+              "sourceLocators": [
+                "service_spec.json",
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE5",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "**Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec.",
+              "sourceLocators": [
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE6",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries",
+              "sourceLocators": [
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE7",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "**Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes.",
+              "sourceLocators": [
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE8",
+              "artifactId": "A1",
+              "agentKey": "exec_2",
+              "callsign": "QWEN4",
+              "summary": "`service_spec.json:3-5` raw text as shown above.",
+              "sourceLocators": [
+                "service_spec.json",
+                "."
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE9",
+              "artifactId": "A2",
+              "agentKey": "exec_1",
+              "callsign": "GPT-SOL",
+              "summary": "`timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3)",
+              "sourceLocators": [
+                "shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -b - <",
+                "running node_repl:js"
+              ],
+              "corroborationStatus": "verified"
+            },
+            {
+              "evidenceId": "UE10",
+              "artifactId": "A2",
+              "agentKey": "exec_1",
+              "callsign": "GPT-SOL",
+              "summary": "`circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5)",
+              "sourceLocators": [
+                "shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -b - <",
+                "running node_repl:js"
+              ],
+              "corroborationStatus": "verified"
+            }
+          ],
+          "faultLines": []
+        },
+        "waves": [
+          {
+            "wave": 1,
+            "kind": "dispatch",
+            "goal": "Extract and independently check the three service settings",
+            "startedAt": "2026-12-14T22:23:06.005Z",
+            "endedAt": "2026-12-14T22:25:12.725Z",
+            "dispatches": [
+              {
+                "dispatchId": "d1",
+                "agentKey": "exec_1",
+                "callsign": "GPT-SOL",
+                "providerId": "codex",
+                "modelId": "gpt-6.2-sol",
+                "mode": "read-only",
+                "status": "completed",
+                "dependsOnArtifacts": [],
+                "verifyArtifactId": null,
+                "correlationGroup": "family:gpt",
+                "hostId": "cloud",
+                "gpuIds": [],
+                "placementReason": "cloud-direct",
+                "durationMs": 126662,
+                "toolCalls": 2,
+                "usage": {
+                  "inputTokens": 99733,
+                  "outputTokens": 813,
+                  "cachedInputTokens": 74061,
+                  "totalTokens": 100546
+                },
+                "artifactId": "A2",
+                "error": null
+              },
+              {
+                "dispatchId": "d2",
+                "agentKey": "exec_2",
+                "callsign": "QWEN4",
+                "providerId": "api",
+                "modelId": "qwen4",
+                "mode": "read-only",
+                "status": "completed",
+                "dependsOnArtifacts": [],
+                "verifyArtifactId": null,
+                "correlationGroup": "family:qwen",
+                "hostId": "calderon-system-product-name",
+                "gpuIds": [
+                  0
+                ],
+                "placementReason": "preferred-healthy:calderon-system-product-name:gpu[0](resident-slot)",
+                "durationMs": 48319,
+                "toolCalls": 6,
+                "usage": {
+                  "inputTokens": 11646,
+                  "outputTokens": 1446,
+                  "cachedInputTokens": 9324,
+                  "totalTokens": 13092
+                },
+                "artifactId": "A1",
+                "error": null
+              }
+            ]
+          }
+        ],
+        "blackboard": [
+          {
+            "artifactId": "A1",
+            "wave": 1,
+            "agentKey": "exec_2",
+            "callsign": "QWEN4",
+            "providerId": "api",
+            "modelId": "qwen4",
+            "mode": "read-only",
+            "summary": "Audit complete. I inspected the raw source only (I did not open `.ancilla/orchestrator/.../synthesis.md` to avoid cross-contamination from other agents' conclusions; it is not part of the audited spec).",
+            "content": "Audit complete. I inspected the raw source only (I did not open `.ancilla/orchestrator/.../synthesis.md` to avoid cross-contamination from other agents' conclusions; it is not part of the audited spec).\n\n## Source-Evidence Record\n\n**File audited:** `service_spec.json` (98 bytes, 6 content lines + trailing newline; entire file read in full, no pagination needed)\n\n| Key | Literal value (exact source text) | Line | Occurrences | Conflicts/Duplicates |\n|---|---|---|---|---|\n| `timeoutMs` | `2500` (JSON number, no quotes, no decimals) | 3 | 1 | None |\n| `retryCap` | `3` (JSON number) | 4 | 1 | None |\n| `circuitThresholdPct` | `40` (JSON number, no `%` suffix, integer) | 5 | 1 | None |\n\nAlso present: `\"endpoint\": \"/v1/orders\"` at line 2 (not requested, noted for completeness).\n\n## Atomic Claims\n\n1. **Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`.\n   **Evidence:** `service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`.\n2. **Claim:** `retryCap` appears exactly once with literal value `3`.\n   **Evidence:** `service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`).\n3. **Claim:** `circuitThresholdPct` appears exactly once with literal value `40`.\n   **Evidence:** `service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep.\n4. **Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec.\n   **Evidence:** Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries`, `circuitThreshold`).\n5. **Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes.\n   **Evidence:** `service_spec.json:3-5` raw text as shown above.\n\n## Deliverable Summary (per key)\n\n- `timeoutMs` = **2500** — line 3, count 1, no conflicts, format: integer milliseconds.\n- `retryCap` = **3** — line 4, count 1, no conflicts, format: integer count.\n- `circuitThresholdPct` = **40** — line 5, count 1, no conflicts, format: integer percent (40, not 0.40 or \"40%\").\n\n---\n\n- **Key Findings**\n  - Each of the three target keys occurs exactly once in `service_spec.json` (lines 3, 4, 5); the file is a flat 4-key JSON object.\n  - Exact literals preserved: `2500`, `3`, `40` — all unquoted JSON numbers with no decimals or units.\n  - Workspace-wide grep across stems (`timeout`, `retry`, `circuit`, `Threshold`) confirmed zero additional occurrences anywhere else in the workspace, including `.ancilla/`.\n  - No duplicate keys, conflicting definitions, or misleading similarly named fields exist.\n  - Only other workspace content is `.ancilla/.gitignore` and one orchestrator scratch file (not part of the audited spec).\n- **Uncertainties**\n  - Semantic unit assumptions (e.g., that `circuitThresholdPct` = 40 means 40% rather than 40 basis points or 0.40 normalized) are inferred from the `Pct` suffix only; the file itself carries no comments or schema documenting units.\n  - I did not inspect `synthesis.md` under `.ancilla/orchestrator/` by design (anti-anchoring); if it contains conflicting numbers, any such conflict is outside the raw source and does not affect the literals above.\n- **Confidence**: `high`",
+            "keyFindings": [],
+            "claims": [
+              "**Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`.",
+              "`service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`.",
+              "**Claim:** `retryCap` appears exactly once with literal value `3`.",
+              "`service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`).",
+              "**Claim:** `circuitThresholdPct` appears exactly once with literal value `40`.",
+              "`service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep.",
+              "**Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec.",
+              "Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries",
+              "**Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes.",
+              "`service_spec.json:3-5` raw text as shown above."
+            ],
+            "unsharedEvidence": [],
+            "evidenceSources": [
+              {
+                "sourceId": "src:A1:1",
+                "kind": "file",
+                "locator": "service_spec.json",
+                "snippet": "Read via tool service_spec.json",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:2",
+                "kind": "file",
+                "locator": ".",
+                "snippet": "Read via tool .",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:3",
+                "kind": "file",
+                "locator": ".ancilla",
+                "snippet": "Read via tool .ancilla",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:4",
+                "kind": "file",
+                "locator": ".ancilla/orchestrator",
+                "snippet": "Read via tool .ancilla/orchestrator",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:5",
+                "kind": "file",
+                "locator": ".ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12",
+                "snippet": "Read via tool .ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:6",
+                "kind": "tool",
+                "locator": "read_file: service_spec.json",
+                "snippet": "read_file: service_spec.json",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:7",
+                "kind": "tool",
+                "locator": "list_folder: .",
+                "snippet": "list_folder: .",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:8",
+                "kind": "tool",
+                "locator": "list_folder: .ancilla",
+                "snippet": "list_folder: .ancilla",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:9",
+                "kind": "tool",
+                "locator": "grep_content: .",
+                "snippet": "grep_content: .",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:10",
+                "kind": "tool",
+                "locator": "list_folder: .ancilla/orchestrator",
+                "snippet": "list_folder: .ancilla/orchestrator",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:11",
+                "kind": "tool",
+                "locator": "list_folder: .ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12",
+                "snippet": "list_folder: .ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A1:12",
+                "kind": "file",
+                "locator": ".ancilla/orchestrator/.../synthesis.md",
+                "snippet": "Inline span .ancilla/orchestrator/.../synthesis.md",
+                "verifiedByTool": false
+              }
+            ],
+            "extractionMethod": "headings",
+            "uncertainties": [],
+            "confidence": "high",
+            "certainty": null,
+            "verdict": null,
+            "verifiedArtifactId": null,
+            "filesModified": [],
+            "filesRead": [
+              "service_spec.json",
+              ".",
+              ".ancilla",
+              ".ancilla/orchestrator",
+              ".ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12"
+            ],
+            "harbor": null,
+            "validityState": "valid"
+          },
+          {
+            "artifactId": "A2",
+            "wave": 1,
+            "agentKey": "exec_1",
+            "callsign": "GPT-SOL",
+            "providerId": "codex",
+            "modelId": "gpt-6.2-sol",
+            "mode": "read-only",
+            "summary": "`timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3) · `retryCap` at `$[\"retryCap\"]` is `3` (JSON number). [service_spec.",
+            "content": "**Key Findings**\n\n- `timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3)\n- `retryCap` at `$[\"retryCap\"]` is `3` (JSON number). [service_spec.json:4](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:4)\n- `circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5)\n\n**Uncertainties** — None. Each key had exactly one matching path.\n\n**Confidence** — `high`",
+            "keyFindings": [
+              "`timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3)",
+              "`retryCap` at `$[\"retryCap\"]` is `3` (JSON number). [service_spec.json:4](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:4)",
+              "`circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5)"
+            ],
+            "claims": [
+              "`timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3)",
+              "`retryCap` at `$[\"retryCap\"]` is `3` (JSON number). [service_spec.json:4](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:4)",
+              "`circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5)"
+            ],
+            "unsharedEvidence": [],
+            "evidenceSources": [
+              {
+                "sourceId": "src:A2:1",
+                "kind": "tool",
+                "locator": "shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -B - <",
+                "snippet": "shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -B - <",
+                "verifiedByTool": true
+              },
+              {
+                "sourceId": "src:A2:2",
+                "kind": "tool",
+                "locator": "Running node_repl:js",
+                "snippet": "Running node_repl:js",
+                "verifiedByTool": true
+              }
+            ],
+            "extractionMethod": "headings",
+            "uncertainties": [
+              "— None. Each key had exactly one matching path."
+            ],
+            "confidence": null,
+            "certainty": null,
+            "verdict": null,
+            "verifiedArtifactId": null,
+            "filesModified": [],
+            "filesRead": [],
+            "harbor": null,
+            "validityState": "valid"
+          }
+        ],
+        "synthesis": "> *Problem-space extractive synthesis constructed from Blackboard claim pool (Token budget reached (24,560 / 4,500 tokens).).*\n\n## Synthesized Findings: Summarize the exact timeoutMs, retryCap, and circuitThresholdPct values in `service_spec.json` in 3 concise bullet points.\n\n### Corroborated & Grounded Claims\n- **[unshared-grounded · 68%]** `timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3) (support: gpt)\n- **[unshared-grounded · 68%]** `circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5) (support: gpt)\n- **[unshared-grounded · 62%]** **Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`. (support: qwen)\n- **[unshared-grounded · 62%]** `service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`. (support: qwen)\n- **[unshared-grounded · 62%]** `service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`). (support: qwen)\n- **[unshared-grounded · 62%]** `service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep. (support: qwen)\n- **[unshared-grounded · 62%]** **Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec. (support: qwen)\n- **[unshared-grounded · 62%]** Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries (support: qwen)\n- **[unshared-grounded · 62%]** **Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes. (support: qwen)\n- **[unshared-grounded · 62%]** `service_spec.json:3-5` raw text as shown above. (support: qwen)\n\n### Privately Held / Unshared Evidence\n- **[verified]** **Claim:** `timeoutMs` appears exactly once in the workspace with literal value `2500`. [.]\n- **[verified]** `service_spec.json:3` — `\"timeoutMs\": 2500,`; corroborated by case-sensitive regex grep for `timeoutMs|retryCap|circuitThresholdPct|timeout|retry|circuit|Threshold` across the whole workspace, which returned exactly 3 matching lines (lines 3–5), all in `service_spec.json`. [service_spec.json, .]\n- **[verified]** `service_spec.json:4` — `\"retryCap\": 3,`; same grep (no other matches anywhere, including `.ancilla/`). [service_spec.json, ., .ancilla]\n- **[verified]** `service_spec.json:5` — `\"circuitThresholdPct\": 40`; same grep. [service_spec.json, .]\n- **[verified]** **Claim:** No duplicate keys, no conflicting definitions, and no misleading similarly named fields exist in the spec. [.]\n- **[verified]** Full-file read (all 6 lines) shows a flat JSON object with 4 distinct keys (`endpoint`, `timeoutMs`, `retryCap`, `circuitThresholdPct`); the case-insensitive-equivalent broad grep (covering `timeout`, `retry`, `circuit`, `Threshold` stems) found no near-duplicate or decoy field names (e.g., no `timeout_ms`, `maxRetries [.]\n- **[verified]** **Claim:** All three values are JSON numeric literals — no string-wrapped numbers, no scientific notation, no decimals, no percent-sign suffixes. [.]\n- **[verified]** `service_spec.json:3-5` raw text as shown above. [service_spec.json, .]\n- **[verified]** `timeoutMs` at `$[\"timeoutMs\"]` is `2500` (JSON number). [service_spec.json:3](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:3) [shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -b - <, running node_repl:js]\n- **[verified]** `circuitThresholdPct` at `$[\"circuitThresholdPct\"]` is `40` (JSON number). [service_spec.json:5](<workspace-tmp>/heldout-he3-DTaQwp/service_spec.json:5) [shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -b - <, running node_repl:js]\n\n### Fault Lines & Open Uncertainties\n- — None. Each key had exactly one matching path.\n\n### Grounded Evidence & Modified Files\n- `service_spec.json`\n- `.`\n- `.ancilla`\n- `.ancilla/orchestrator`\n- `.ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12`\n- `read_file: service_spec.json`\n- `list_folder: .`\n- `list_folder: .ancilla`\n- `grep_content: .`\n- `list_folder: .ancilla/orchestrator`\n- `list_folder: .ancilla/orchestrator/01a276a2-d41f-714e-8a89-40168b448a12`\n- `.ancilla/orchestrator/.../synthesis.md`\n- `shell: /bin/bash -lc \"rg --files -g service_spec.json\npython -B - <`\n- `Running node_repl:js`\n\n### Ensemble Synergy Summary\n- Synthesized 10 claim cluster(s), 10 unshared item(s), and 0 fault line(s) across QWEN4 (A1), GPT-SOL (A2)."
+      }
+    },
+    "passed": false
+  }
+}

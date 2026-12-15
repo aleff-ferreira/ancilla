@@ -176,12 +176,21 @@ import { AuthorizationHub, LaunchManager, type PlannedSpawn } from "./assistant/
 import { awaitsApproval, parseTaskSpec } from "./assistant/tasks.js";
 import { discoverLanIpv4, MdnsAdvertiser } from "./companion/discovery.js";
 import {
+  collectLocalHardware,
   discoverProvidersSnapshot,
   discoverTailnetFleet,
   extractModelMetadataFromOpenAiPayload,
   isLocalOrPrivateNetworkUrl,
+  type FleetExecFn,
   type FleetSnapshot,
 } from "./companion/fleet.js";
+import {
+  BoundedFleetPoller,
+  extractOriginFromApiBaseUrl,
+  HostCircuitBreakerRegistry,
+  type RegisteredMeshPeerTarget,
+} from "./companion/fleetPoller.js";
+import { ServerPlacementCoordinator } from "./orchestrator/placement.js";
 import {
   buildMeshModelCatalog,
   handleMeshRequest,
@@ -1106,6 +1115,9 @@ export class AncillaServer {
   private fleetCache: { at: number; value: FleetSnapshot } | null = null;
   private inflightFleet: Promise<FleetSnapshot> | null = null;
   private inflightMeshSync: Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }> | null = null;
+  private readonly hostCircuitBreakers = new HostCircuitBreakerRegistry();
+  private fleetPoller: BoundedFleetPoller | null = null;
+  private placementCoordinator: ServerPlacementCoordinator | null = null;
   private cloudSyncManager: CloudSyncManager | null = null;
   private readonly trustedHosts: ReadonlySet<string>;
   private readonly enforceHost: boolean;
@@ -1492,6 +1504,16 @@ export class AncillaServer {
       { enabled: serverOpts.dataDirLock !== false },
     );
 
+    this.localRuntime =
+      serverOpts.localRuntime !== undefined
+        ? serverOpts.localRuntime
+        : !this.options.cloudMode && this.options.dataDir !== ":memory:"
+          ? new LocalRuntimeManager({
+              dataDir: this.options.dataDir,
+              log: (line) => this.log(line),
+            })
+          : null;
+
     if (this.ownerLock.state !== "contended") {
       this.openStore();
     }
@@ -1505,15 +1527,6 @@ export class AncillaServer {
         if (nextHost) this.dynamicTrustedHosts.add(nextHost);
       },
     });
-    this.localRuntime =
-      serverOpts.localRuntime !== undefined
-        ? serverOpts.localRuntime
-        : !this.options.cloudMode && this.options.dataDir !== ":memory:"
-          ? new LocalRuntimeManager({
-              dataDir: this.options.dataDir,
-              log: (line) => this.log(line),
-            })
-          : null;
 
     this.server = createServer((req, res) => {
       void this.route(req, res).catch((err) => this.fail(res, 500, String(err)));
@@ -2476,9 +2489,82 @@ export class AncillaServer {
       this.modelTrials.delete(sid);
       this.notifyStats.delete(sid);
     };
+    const listRegisteredMeshPeers = (): RegisteredMeshPeerTarget[] => {
+      if (this.storeClosed || !this.store) return [];
+      const accounts = this.store.listProviderAccounts("api");
+      const peers: RegisteredMeshPeerTarget[] = [];
+      for (const acct of accounts) {
+        if (!acct.id.startsWith("api-mesh-") || acct.id === "api-mesh-local") continue;
+        const origin = extractOriginFromApiBaseUrl(acct.apiBaseUrl);
+        if (!origin) continue;
+        const hostId = acct.id.slice("api-mesh-".length) || acct.id;
+        peers.push({
+          accountId: acct.id,
+          hostId,
+          hostname: acct.name || hostId,
+          origin,
+          apiKey: this.resolveAccountApiKey(acct),
+        });
+      }
+      return peers;
+    };
+
+    const fleetExec = this.hasCustomExec ? this.toFleetExec() : undefined;
+    const isolateInMemoryServers = this.hasCustomExec && this.options.dataDir === ":memory:";
+    this.fleetPoller = new BoundedFleetPoller({
+      breakerRegistry: this.hostCircuitBreakers,
+      listRegisteredMeshPeers,
+      getLocalHardware: async (forceRefresh) => {
+        if (this.localRuntime) {
+          return this.localRuntime.getHardwareSummary(forceRefresh).catch(() => collectLocalHardware(fleetExec));
+        }
+        return collectLocalHardware(fleetExec);
+      },
+      discoverFleet: async ({ timeoutMs, skipPeerHostIds }) => {
+        if (this.closed || this.storeClosed) return null;
+        const listenAddr = this.server.address();
+        const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
+        const tunnel = this.companionTunnel.snapshot();
+        const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
+        const localRuntimeServer = this.localRuntime ? await this.localRuntime.asFleetModelServer() : null;
+        const snapshot = await discoverTailnetFleet({
+          localPort,
+          ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+          ...(fleetExec ? { exec: fleetExec } : {}),
+          ...(isolateInMemoryServers
+            ? {
+                preloadedServers:
+                  localRuntimeServer?.reachable && localRuntimeServer.models.length > 0 ? [localRuntimeServer] : [],
+              }
+            : {}),
+          backendApiKeys,
+          localRuntimeServer,
+          timeoutMs: 800,
+          remoteTimeoutMs: Math.min(timeoutMs, 1_400),
+          skipFallbackOnMeshTimeout: true,
+          ...(skipPeerHostIds && skipPeerHostIds.size > 0 ? { skipPeerHostIds } : {}),
+        });
+        this.fleetCache = { at: Date.now(), value: snapshot };
+        return snapshot;
+      },
+      log: (message) => this.log(message),
+    });
+
+    this.placementCoordinator = new ServerPlacementCoordinator({
+      getCatalog: () => this.getOrchestratorCatalog(false),
+      getCachedCatalog: () => this.orchestratorCatalogCache?.snapshot ?? null,
+      localRuntime: this.localRuntime,
+      getLocalRuntime: () => this.localRuntime,
+      fleetPoller: this.fleetPoller,
+      breakerRegistry: this.hostCircuitBreakers,
+      listRegisteredPeers: listRegisteredMeshPeers,
+      log: (message) => this.log(message),
+    });
+
     this.orchestratorJobs = new OrchestratorJobManager({
       store: this.store,
       txnManager: orchestratorTxnManager,
+      placementCoordinator: this.placementCoordinator,
       onVerifiedSkill: (candidate) => {
         const assistant = this.assistantFor(false);
         assistant?.enqueueVerifiedOrchestratorSkill(candidate);
@@ -5441,6 +5527,9 @@ export class AncillaServer {
       }, 1500);
       this.meshSyncTimer.unref?.();
     }
+    if (!this.closed && !this.options.cloudMode) {
+      this.fleetPoller?.start();
+    }
     return { port: boundPort, host: this.options.host };
   }
 
@@ -5768,24 +5857,110 @@ export class AncillaServer {
     };
   }
 
+  private clusterSnapshotToFleet(clusterSnap: {
+    localHost: {
+      hostname: string;
+      gpus: {
+        index: number;
+        name: string;
+        memoryUsedMiB: number;
+        memoryTotalMiB: number;
+        utilizationPct?: number;
+        temperatureC?: number;
+        powerDrawW?: number;
+      }[];
+      sampledAt: number;
+      telemetryAgeMs: number;
+    };
+    fleetSnapshot: FleetSnapshot | null;
+  }): FleetSnapshot {
+    if (clusterSnap.fleetSnapshot) {
+      return clusterSnap.fleetSnapshot;
+    }
+    const now = Date.now();
+    return {
+      ok: true,
+      tailscaleConnected: false,
+      localHardware: {
+        hostname: clusterSnap.localHost.hostname,
+        platform: process.platform,
+        arch: process.arch,
+        cpuCount: 1,
+        totalMemoryMiB: 0,
+        freeMemoryMiB: 0,
+        gpus: clusterSnap.localHost.gpus.map((g) => ({
+          index: g.index,
+          name: g.name,
+          memoryUsedMiB: g.memoryUsedMiB,
+          memoryTotalMiB: g.memoryTotalMiB,
+          utilizationPct: g.utilizationPct ?? 0,
+          temperatureC: g.temperatureC ?? 0,
+          ...(g.powerDrawW !== undefined ? { powerDrawW: g.powerDrawW } : {}),
+        })),
+        sampledAt: clusterSnap.localHost.sampledAt,
+        telemetryAgeMs: clusterSnap.localHost.telemetryAgeMs,
+      },
+      machines: [],
+      updatedAt: now,
+      sampledAt: clusterSnap.localHost.sampledAt,
+      telemetryAgeMs: clusterSnap.localHost.telemetryAgeMs,
+    };
+  }
+
   private async companionFleet(force = false): Promise<FleetSnapshot> {
-    if (!force && this.fleetCache && Date.now() - this.fleetCache.at < 15_000) {
+    const now = Date.now();
+    if (!force && this.fleetCache && now - this.fleetCache.at < 15_000) {
       return this.fleetCache.value;
+    }
+    if (!force && this.fleetPoller && !this.fleetPoller.isStopped()) {
+      const latest = this.fleetPoller.getLatestSnapshot();
+      if (latest?.fleetSnapshot && now - latest.sampledAt < 30_000) {
+        if (now - latest.sampledAt >= 15_000 && !this.inflightFleet) {
+          void this.fleetPoller.pollNow({ forceRefresh: false }).catch(() => undefined);
+        }
+        this.fleetCache = { at: latest.sampledAt, value: latest.fleetSnapshot };
+        return latest.fleetSnapshot;
+      }
     }
     if (this.inflightFleet) {
       return this.inflightFleet;
+    }
+    if (this.fleetPoller && !this.fleetPoller.isStopped()) {
+      const task = this.fleetPoller
+        .pollNow(force ? { forceRefresh: true, allowHalfOpenRecovery: true } : { forceRefresh: false })
+        .then((clusterSnap) => {
+          const snap = this.clusterSnapshotToFleet(clusterSnap);
+          this.fleetCache = { at: Date.now(), value: snap };
+          return snap;
+        })
+        .finally(() => {
+          this.inflightFleet = null;
+        });
+      this.inflightFleet = task;
+      return task;
     }
     const listenAddr = this.server.address();
     const localPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     const tunnel = this.companionTunnel.snapshot();
     const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
+    const fleetExec = this.hasCustomExec ? this.toFleetExec() : undefined;
+    const isolateInMemoryServers = this.hasCustomExec && this.options.dataDir === ":memory:";
     const task = Promise.resolve(this.localRuntime ? this.localRuntime.asFleetModelServer() : null)
       .then((localRuntimeServer) =>
         discoverTailnetFleet({
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+          ...(fleetExec ? { exec: fleetExec } : {}),
+          ...(isolateInMemoryServers
+            ? {
+                preloadedServers:
+                  localRuntimeServer?.reachable && localRuntimeServer.models.length > 0 ? [localRuntimeServer] : [],
+              }
+            : {}),
           backendApiKeys,
           localRuntimeServer,
+          remoteTimeoutMs: 1_800,
+          skipFallbackOnMeshTimeout: true,
         }),
       )
       .then((snapshot) => {
@@ -5797,6 +5972,16 @@ export class AncillaServer {
       });
     this.inflightFleet = task;
     return task;
+  }
+
+  private toFleetExec(): FleetExecFn {
+    return async (file, args, options) => {
+      const res = await this.options.exec(file, args, { timeoutMs: options.timeout });
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr?.trim() || `${file} exited with code ${res.exitCode}`);
+      }
+      return { stdout: res.stdout, stderr: res.stderr ?? "" };
+    };
   }
 
   private localListeningPort(): number {
@@ -6129,6 +6314,8 @@ export class AncillaServer {
       clearTimeout(this.meshSyncTimer);
       this.meshSyncTimer = null;
     }
+    this.fleetPoller?.stop();
+    this.placementCoordinator?.close();
     this.titleQueue.length = 0;
     // Research jobs go first: their workers still need the hosts to take the interrupts. A server refused by the
     // folder's lock never opened them, nor the store.
@@ -8708,8 +8895,12 @@ export class AncillaServer {
         await discoverProvidersSnapshot({
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
+          exec: this.toFleetExec(),
           backendApiKeys,
           localRuntimeServer,
+          skipFallbackOnMeshTimeout: true,
+          timeoutMs: 900,
+          remoteTimeoutMs: 1_400,
         }),
       );
       return true;
@@ -12482,6 +12673,16 @@ export class AncillaServer {
         resolveModelsForScope: (providerId, accountId, force) =>
           this.resolveLiveModelCatalog(providerId, accountId, force),
         localRuntime: this.localRuntime,
+        getClusterHardware: async (force) => {
+          if (!this.fleetPoller) return null;
+          if (force || !this.fleetPoller.getLatestSnapshot()) {
+            await this.fleetPoller.pollNow({
+              forceRefresh: force,
+              allowHalfOpenRecovery: force,
+            });
+          }
+          return this.fleetPoller.getClusterHardwareInfo();
+        },
       },
       { refresh },
     );
@@ -12785,33 +12986,32 @@ export class AncillaServer {
         throw new Error("Orchestrator stopped waiting for session start.");
       }
       const targetCwd = spec.worktreePath?.trim() ? spec.worktreePath.trim() : thread.cwd;
-      const workspaceRoot =
+      const isControlOrPureInference = spec.control || spec.mode === "pure-inference";
+      const museWorkspaceRoot = isControlOrPureInference ? "" : this.hostPathFor(targetCwd);
+      const workspaceRoot: string | undefined =
         providerId === "muse"
-          ? this.hostPathFor(targetCwd)
+          ? museWorkspaceRoot || undefined
           : providerId === "api"
             ? spec.worktreePath?.trim()
               ? spec.worktreePath.trim()
               : await this.localRootFor(thread.cwd)
             : this.cliHostPathFor(targetCwd, providerId);
-      const effectivePolicy: SessionExecutionPolicy | undefined =
-        providerId === "muse"
-          ? undefined
-          : {
-              ...(spec.sessionPolicy ?? {
-                mode: spec.control
-                  ? "pure-inference"
-                  : spec.mode === "workspace-write"
-                    ? "workspace-write"
-                    : "read-only",
-              }),
-              explicitWorkspaceRoot: !thread.hasWorkspace ? "" : workspaceRoot,
-              ...(this.options.dataDir !== ":memory:" ? { maskDataDir: this.options.dataDir } : {}),
-            };
+      const effectivePolicy: SessionExecutionPolicy = {
+        ...(spec.sessionPolicy ?? {
+          mode: spec.control
+            ? "pure-inference"
+            : spec.mode === "workspace-write"
+              ? "workspace-write"
+              : "read-only",
+        }),
+        explicitWorkspaceRoot: !thread.hasWorkspace || (providerId === "muse" && isControlOrPureInference) ? "" : (workspaceRoot ?? ""),
+        ...(this.options.dataDir !== ":memory:" ? { maskDataDir: this.options.dataDir } : {}),
+      };
       started = await host.manager.startSession({
-        workspaceRoot,
+        ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
         ...(spec.modelId ? { modelId: spec.modelId } : {}),
         ...(isReadOnly ? { approvalMode: "denyUnmatched" as const } : {}),
-        ...(effectivePolicy ? { sessionPolicy: effectivePolicy } : {}),
+        sessionPolicy: effectivePolicy,
       });
     } finally {
       spec.giveUp?.removeEventListener("abort", onGiveUp);

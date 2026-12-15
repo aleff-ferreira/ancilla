@@ -1,11 +1,14 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import {
   collectLocalHardware,
+  parseNvidiaSmiCsv,
   type FleetExecFn,
   type FleetGpuInfo,
   type FleetHardwareSummary,
@@ -18,6 +21,7 @@ import {
   discoverLlamaServerBinary,
   discoverPythonTransformersRuntime,
   installLlamaRuntimeChannel,
+  parseCudaVisibleDevicesEnv,
   type ResolvedLlamaBinary,
   type ResolvedPythonRuntime,
   type RuntimeExecFn,
@@ -40,8 +44,88 @@ import { ensureHfWorkerScript } from "./hfWorker.js";
 
 const SLOT_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 const DEFAULT_LOAD_TIMEOUT_MS = 180_000;
-const VRAM_SAFETY_MARGIN_MIB = 1536;
+export const VRAM_SAFETY_MARGIN_MIB = 1536;
+export const MIN_LLAMA_FIT_FREE_VRAM_MIB = 6_144;
 const MIN_SINGLE_GPU_MOE_FREE_MIB = 16_384;
+export const GPU_THERMAL_THRESHOLD_C = 80;
+const HARDWARE_CACHE_TTL_MS = 1_750;
+
+const execFileAsync = promisify(execFile);
+const defaultRuntimeFleetExec: FleetExecFn = (file, args, options) => execFileAsync(file, args, options);
+
+function parseFiniteMetric(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseNvidiaSmiCsvWithUuids(csvText: string): {
+  gpus: FleetGpuInfo[];
+  uuidByIndex: Map<number, string>;
+} {
+  const gpus: FleetGpuInfo[] = [];
+  const uuidByIndex = new Map<number, string>();
+  for (const rawLine of csvText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",").map((p) => p.trim());
+    if (parts.length < 7 || !/^(?:GPU|MIG)-[A-Za-z0-9._/-]+$/i.test(parts[1] ?? "")) {
+      continue;
+    }
+    const index = parseFiniteMetric(parts[0]);
+    const uuid = parts[1];
+    const name = parts[2];
+    const memoryUsedMiB = parseFiniteMetric(parts[3]);
+    const memoryTotalMiB = parseFiniteMetric(parts[4]);
+    const utilizationPct = parseFiniteMetric(parts[5]);
+    const temperatureC = parseFiniteMetric(parts[6]);
+    const powerDrawW = parseFiniteMetric(parts[7]);
+    if (
+      index === null ||
+      !uuid ||
+      !name ||
+      memoryUsedMiB === null ||
+      memoryTotalMiB === null ||
+      utilizationPct === null ||
+      temperatureC === null
+    ) {
+      continue;
+    }
+    const idx = Math.trunc(index);
+    uuidByIndex.set(idx, uuid);
+    gpus.push({
+      index: idx,
+      name,
+      memoryUsedMiB: Math.round(memoryUsedMiB),
+      memoryTotalMiB: Math.round(memoryTotalMiB),
+      utilizationPct: Math.round(utilizationPct),
+      temperatureC: Math.round(temperatureC),
+      ...(powerDrawW !== null ? { powerDrawW: Math.round(powerDrawW * 10) / 10 } : {}),
+    });
+  }
+  if (gpus.length > 0) {
+    return { gpus, uuidByIndex };
+  }
+  return {
+    gpus: parseNvidiaSmiCsv(csvText),
+    uuidByIndex: new Map<number, string>(),
+  };
+}
+
+function matchesCudaVisibleToken(gpuIndex: number, gpuUuid: string | undefined, token: string): boolean {
+  if (/^\d+$/.test(token)) {
+    return gpuIndex === Number.parseInt(token, 10);
+  }
+  if (!gpuUuid) return false;
+  const normUuid = gpuUuid.trim().toLowerCase();
+  const normTok = token.trim().toLowerCase();
+  if (!normTok) return false;
+  if (normUuid === normTok) return true;
+  if ((normTok.startsWith("gpu-") || normTok.startsWith("mig-")) && normTok.length >= 8) {
+    return normUuid.startsWith(normTok);
+  }
+  return false;
+}
 
 export interface ResidentInstanceSnapshot {
   instanceId: string;
@@ -74,6 +158,7 @@ export interface LocalRuntimeStatusSnapshot {
   models: DiscoveredLocalModel[];
   instances: ResidentInstanceSnapshot[];
   updatedAt: number;
+  sampledAt?: number;
 }
 
 export interface GpuPlacementPlan {
@@ -169,8 +254,15 @@ export function planGpuPlacement(params: {
   requestedGpuIds?: number[] | null;
   cohostPolicy: CohostPolicy;
   keepExisting?: boolean;
+  maxTemperatureC?: number;
+  estimatedVramMiBOverride?: number | null;
 }): GpuPlacementPlan {
-  const estimatedVramMiB = estimateModelVramMiB(params.model);
+  const estimatedVramMiB =
+    typeof params.estimatedVramMiBOverride === "number" &&
+    Number.isFinite(params.estimatedVramMiBOverride) &&
+    params.estimatedVramMiBOverride > 0
+      ? Math.round(params.estimatedVramMiBOverride)
+      : estimateModelVramMiB(params.model);
   const gpus = params.gpus;
 
   if (gpus.length === 0) {
@@ -203,6 +295,48 @@ export function planGpuPlacement(params: {
 
   const instancesOnGpu = (gpuIdx: number) => params.resident.filter((inst) => inst.gpuIds.includes(gpuIdx));
 
+  const thermalThresholdC =
+    typeof params.maxTemperatureC === "number" && Number.isFinite(params.maxTemperatureC)
+      ? params.maxTemperatureC
+      : GPU_THERMAL_THRESHOLD_C;
+  const isHotGpu = (g: FleetGpuInfo): boolean =>
+    Number.isFinite(g.temperatureC) && g.temperatureC >= thermalThresholdC;
+
+  const compareGpusForPlacement = (a: FleetGpuInfo, b: FleetGpuInfo): number => {
+    const aHot = isHotGpu(a) ? 1 : 0;
+    const bHot = isHotGpu(b) ? 1 : 0;
+    if (aHot !== bHot) return aHot - bHot;
+    const aOcc = instancesOnGpu(a.index).length;
+    const bOcc = instancesOnGpu(b.index).length;
+    if (aOcc !== bOcc) return aOcc - bOcc;
+    const aUtilBucket = Math.round((Number.isFinite(a.utilizationPct) ? a.utilizationPct : 0) / 15);
+    const bUtilBucket = Math.round((Number.isFinite(b.utilizationPct) ? b.utilizationPct : 0) / 15);
+    if (aUtilBucket !== bUtilBucket) return aUtilBucket - bUtilBucket;
+    const aTempBucket = Math.round((Number.isFinite(a.temperatureC) ? a.temperatureC : 0) / 5);
+    const bTempBucket = Math.round((Number.isFinite(b.temperatureC) ? b.temperatureC : 0) / 5);
+    if (aTempBucket !== bTempBucket) return aTempBucket - bTempBucket;
+    const freeDiff = freeOf(b.index) - freeOf(a.index);
+    if (freeDiff !== 0) return freeDiff;
+    return a.index - b.index;
+  };
+
+  const pickMinimalGpuSubset = (pool: readonly FleetGpuInfo[]): number[] | null => {
+    if (pool.length === 0) return null;
+    const sorted = [...pool].sort(compareGpusForPlacement);
+    const chosen: number[] = [];
+    let sum = 0;
+    for (const g of sorted) {
+      chosen.push(g.index);
+      sum += freeOf(g.index);
+      if (sum >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) {
+        return chosen.sort((a, b) => a - b);
+      }
+    }
+    return null;
+  };
+
+  const minLlamaFitRequiredFree = Math.min(estimatedVramMiB, MIN_LLAMA_FIT_FREE_VRAM_MIB) + VRAM_SAFETY_MARGIN_MIB;
+
   // 1. Explicit GPU pin requested by caller or model override.
   if (params.requestedGpuIds && params.requestedGpuIds.length > 0) {
     const valid = [...new Set(params.requestedGpuIds.filter((id) => gpuByIndex.has(id)))].sort((a, b) => a - b);
@@ -218,8 +352,13 @@ export function planGpuPlacement(params: {
     const targetIds = valid;
     const conflicting = params.resident.filter((inst) => inst.gpuIds.some((id) => targetIds.includes(id)));
     const freeTotal = targetIds.reduce((sum, id) => sum + freeOf(id), 0);
+    const requiredPinFree =
+      params.model.backend === "transformers"
+        ? estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB
+        : minLlamaFitRequiredFree;
+    const allTargetsHaveMargin = targetIds.every((id) => freeOf(id) >= VRAM_SAFETY_MARGIN_MIB);
     const fitsWithoutEviction =
-      conflicting.length === 0 ||
+      (conflicting.length === 0 && freeTotal >= requiredPinFree && allTargetsHaveMargin) ||
       (freeTotal >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB && targetIds.every((id) => freeOf(id) >= 2048));
     if (fitsWithoutEviction) {
       return { gpuIds: targetIds, evictIds: [], fitMode: "on", estimatedVramMiB };
@@ -245,6 +384,18 @@ export function planGpuPlacement(params: {
         ...(onlyStarting ? { blockedByStarting: true } : {}),
       };
     }
+    const maxPinPhysical = targetIds.reduce((sum, id) => sum + (gpuByIndex.get(id)?.memoryTotalMiB ?? 0), 0);
+    const reclaimablePin = conflicting.reduce((sum, c) => sum + Math.min(c.estimatedVramMiB, maxPinPhysical), 0);
+    const projectedPinFree = Math.min(maxPinPhysical, freeTotal + reclaimablePin);
+    if (projectedPinFree < requiredPinFree) {
+      return {
+        gpuIds: targetIds,
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+        conflictReason: `GPU ${targetIds.join(",")} only projects ${projectedPinFree} MiB free VRAM (requires >= ${requiredPinFree} MiB including ${VRAM_SAFETY_MARGIN_MIB} MiB safety margin).`,
+      };
+    }
     return {
       gpuIds: targetIds,
       evictIds: conflicting.map((c) => c.instanceId),
@@ -255,12 +406,7 @@ export function planGpuPlacement(params: {
 
   // 2. Transformers single-GPU models (e.g. cellgemma-e4b): place on the single best GPU.
   if (params.model.backend === "transformers") {
-    const ranked = [...gpus].sort((a, b) => {
-      const aOccupied = instancesOnGpu(a.index).length;
-      const bOccupied = instancesOnGpu(b.index).length;
-      if (aOccupied !== bOccupied) return aOccupied - bOccupied;
-      return freeOf(b.index) - freeOf(a.index);
-    });
+    const ranked = [...gpus].sort(compareGpusForPlacement);
     for (const g of ranked) {
       if (freeOf(g.index) >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) {
         return { gpuIds: [g.index], evictIds: [], fitMode: "on", estimatedVramMiB };
@@ -275,18 +421,31 @@ export function planGpuPlacement(params: {
         conflictReason: `No single GPU has ${estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB} MiB free for ${params.model.backend} co-hosting.`,
       };
     }
-    // Prefer evicting an idle single-GPU instance on a GPU with sufficient total VRAM.
+    // Prefer evicting an idle single-GPU instance on a cool GPU with sufficient total VRAM.
     const candidates = [...gpus]
-      .filter((g) => g.memoryTotalMiB >= estimatedVramMiB + 512)
+      .filter((g) => g.memoryTotalMiB >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB)
       .sort((a, b) => {
         const aBusy = instancesOnGpu(a.index).some((i) => isInUse(i)) ? 1 : 0;
         const bBusy = instancesOnGpu(b.index).some((i) => isInUse(i)) ? 1 : 0;
         if (aBusy !== bBusy) return aBusy - bBusy;
+        const aHot = isHotGpu(a) ? 1 : 0;
+        const bHot = isHotGpu(b) ? 1 : 0;
+        if (aHot !== bHot) return aHot - bHot;
         const aLast = Math.max(0, ...instancesOnGpu(a.index).map((i) => i.lastUsedAt));
         const bLast = Math.max(0, ...instancesOnGpu(b.index).map((i) => i.lastUsedAt));
-        return aLast - bLast;
+        if (aLast !== bLast) return aLast - bLast;
+        return compareGpusForPlacement(a, b);
       });
-    const chosen = candidates[0] ?? ranked[0]!;
+    if (candidates.length === 0) {
+      return {
+        gpuIds: [ranked[0]!.index],
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+        conflictReason: `No single GPU has >= ${estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB} MiB total VRAM for ${params.model.backend}.`,
+      };
+    }
+    const chosen = candidates[0]!;
     const blocking = instancesOnGpu(chosen.index);
     const busyBlocking = blocking.filter((i) => isInUse(i));
     if (busyBlocking.length > 0) {
@@ -302,6 +461,17 @@ export function planGpuPlacement(params: {
         ...(onlyStarting ? { blockedByStarting: true } : {}),
       };
     }
+    const reclaimableChosen = blocking.reduce((sum, b) => sum + Math.min(b.estimatedVramMiB, chosen.memoryTotalMiB), 0);
+    const projectedChosenFree = Math.min(chosen.memoryTotalMiB, freeOf(chosen.index) + reclaimableChosen);
+    if (projectedChosenFree < estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) {
+      return {
+        gpuIds: [chosen.index],
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+        conflictReason: `GPU ${chosen.index} only projects ${projectedChosenFree} MiB free VRAM (requires ${estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB} MiB for ${params.model.backend}).`,
+      };
+    }
     return {
       gpuIds: [chosen.index],
       evictIds: blocking.map((b) => b.instanceId),
@@ -312,16 +482,12 @@ export function planGpuPlacement(params: {
 
   // 3. llama.cpp GGUF models.
   const allGpuIndices = gpus.map((g) => g.index).sort((a, b) => a - b);
+  const weightsMiB = Math.ceil(params.model.sizeBytes / (1024 * 1024));
 
-  // 3a. If the model comfortably fits on a single free GPU without eviction, place it there so other GPUs remain free!
+  // 3a. If the model comfortably fits on a single free GPU without eviction, place it there (cool GPUs first) so other GPUs remain free!
   const freeSingleGpus = [...gpus]
     .filter((g) => freeOf(g.index) >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB)
-    .sort((a, b) => {
-      const aOcc = instancesOnGpu(a.index).length;
-      const bOcc = instancesOnGpu(b.index).length;
-      if (aOcc !== bOcc) return aOcc - bOcc;
-      return freeOf(b.index) - freeOf(a.index);
-    });
+    .sort(compareGpusForPlacement);
   if (freeSingleGpus.length > 0 && params.cohostPolicy !== "always-evict") {
     return {
       gpuIds: [freeSingleGpus[0]!.index],
@@ -331,12 +497,13 @@ export function planGpuPlacement(params: {
     };
   }
 
-  // 3b. If another model is already resident on a subset of GPUs and co-hosting is "auto",
-  // allow an MoE GGUF model to co-host on a completely free GPU via `--fit on` rather than evicting!
+  // 3b. When co-hosting is "auto" and the model is MoE, place on a single cool unoccupied GPU via `--fit on`
+  // when either another model is already resident OR the model's weights fit single-GPU bounds (preserving
+  // remaining GPUs for co-hosting and avoiding hot GPUs) instead of greedily spanning all GPUs.
   if (params.resident.length > 0 && params.cohostPolicy === "auto" && params.model.isMoe) {
     const unoccupied = gpus
       .filter((g) => instancesOnGpu(g.index).length === 0 && freeOf(g.index) >= MIN_SINGLE_GPU_MOE_FREE_MIB)
-      .sort((a, b) => freeOf(b.index) - freeOf(a.index));
+      .sort(compareGpusForPlacement);
     if (unoccupied.length > 0) {
       return {
         gpuIds: [unoccupied[0]!.index],
@@ -345,24 +512,117 @@ export function planGpuPlacement(params: {
         estimatedVramMiB,
       };
     }
+  } else if (params.resident.length === 0 && params.cohostPolicy === "auto" && params.model.isMoe) {
+    const usableCoolForSpan = gpus.filter((g) => !isHotGpu(g) && freeOf(g.index) >= VRAM_SAFETY_MARGIN_MIB);
+    const canSpanMultiCool =
+      usableCoolForSpan.length >= 2 && pickMinimalGpuSubset(usableCoolForSpan) !== null;
+    const hasAnyHotGpu = gpus.some(isHotGpu);
+    const singleGpuMoeCandidates = gpus
+      .filter((g) => {
+        if (isHotGpu(g) || freeOf(g.index) < MIN_SINGLE_GPU_MOE_FREE_MIB) return false;
+        return (
+          weightsMiB <= g.memoryTotalMiB ||
+          (!canSpanMultiCool && estimatedVramMiB <= g.memoryTotalMiB * 1.4) ||
+          (hasAnyHotGpu && weightsMiB <= g.memoryTotalMiB * 1.6)
+        );
+      })
+      .sort(compareGpusForPlacement);
+    if (singleGpuMoeCandidates.length > 0) {
+      return {
+        gpuIds: [singleGpuMoeCandidates[0]!.index],
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+      };
+    }
   }
 
-  // 3c. If no other model is resident, span all available GPUs for maximum full-VRAM speed.
+  // 3c. If no other model is resident, select the minimal cool GPU subset (or span all cool GPUs under prefer-speed),
+  // falling back to all usable GPUs with `--fit on` when single/cool subsets do not cover the model.
+  // Never schedule `--fit on` onto GPUs with < VRAM_SAFETY_MARGIN_MIB free or < minLlamaFitRequiredFree total free.
+  const usableGpus = gpus.filter((g) => freeOf(g.index) >= VRAM_SAFETY_MARGIN_MIB);
+  const usableCoolGpus = usableGpus.filter((g) => !isHotGpu(g));
+  const usableFreeTotal = usableGpus.reduce((sum, g) => sum + freeOf(g.index), 0);
+  const usableIndices = usableGpus.map((g) => g.index).sort((a, b) => a - b);
   if (params.resident.length === 0) {
+    if (usableGpus.length === 0 || usableFreeTotal < minLlamaFitRequiredFree) {
+      return {
+        gpuIds: usableIndices.length > 0 ? usableIndices : allGpuIndices,
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+        conflictReason: `Insufficient free VRAM across usable GPUs (${usableFreeTotal} MiB < ${minLlamaFitRequiredFree} MiB required including ${VRAM_SAFETY_MARGIN_MIB} MiB safety margin).`,
+      };
+    }
+    if (params.cohostPolicy === "prefer-speed") {
+      const coolFreeTotal = usableCoolGpus.reduce((sum, g) => sum + freeOf(g.index), 0);
+      if (usableCoolGpus.length > 0 && coolFreeTotal >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) {
+        return {
+          gpuIds: usableCoolGpus.map((g) => g.index).sort((a, b) => a - b),
+          evictIds: [],
+          fitMode: "on",
+          estimatedVramMiB,
+        };
+      }
+      if (usableCoolGpus.length > 0 && coolFreeTotal >= minLlamaFitRequiredFree) {
+        return {
+          gpuIds: usableCoolGpus.map((g) => g.index).sort((a, b) => a - b),
+          evictIds: [],
+          fitMode: "on",
+          estimatedVramMiB,
+        };
+      }
+      return {
+        gpuIds: usableIndices,
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+      };
+    }
+    const minimalCool = pickMinimalGpuSubset(usableCoolGpus);
+    if (minimalCool) {
+      return {
+        gpuIds: minimalCool,
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+      };
+    }
+    const minimalAny = pickMinimalGpuSubset(usableGpus);
+    if (minimalAny) {
+      return {
+        gpuIds: minimalAny,
+        evictIds: [],
+        fitMode: "on",
+        estimatedVramMiB,
+      };
+    }
     return {
-      gpuIds: allGpuIndices,
+      gpuIds: usableIndices,
       evictIds: [],
       fitMode: "on",
       estimatedVramMiB,
     };
   }
 
-  // 3d. Otherwise check if spanning currently unoccupied GPUs gives enough VRAM without eviction.
-  const unoccupiedGpus = gpus.filter((g) => instancesOnGpu(g.index).length === 0);
-  const unoccupiedFree = unoccupiedGpus.reduce((sum, g) => sum + freeOf(g.index), 0);
-  if (unoccupiedGpus.length > 0 && unoccupiedFree >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) {
+  // 3d. Otherwise check if spanning a minimal subset of currently unoccupied GPUs (cool first) gives enough VRAM without eviction.
+  const unoccupiedGpus = gpus.filter(
+    (g) => instancesOnGpu(g.index).length === 0 && freeOf(g.index) >= VRAM_SAFETY_MARGIN_MIB,
+  );
+  const unoccupiedCool = unoccupiedGpus.filter((g) => !isHotGpu(g));
+  const minimalUnoccupiedCool = pickMinimalGpuSubset(unoccupiedCool);
+  if (minimalUnoccupiedCool) {
     return {
-      gpuIds: unoccupiedGpus.map((g) => g.index).sort((a, b) => a - b),
+      gpuIds: minimalUnoccupiedCool,
+      evictIds: [],
+      fitMode: "on",
+      estimatedVramMiB,
+    };
+  }
+  const minimalUnoccupiedAny = pickMinimalGpuSubset(unoccupiedGpus);
+  if (minimalUnoccupiedAny) {
+    return {
+      gpuIds: minimalUnoccupiedAny,
       evictIds: [],
       fitMode: "on",
       estimatedVramMiB,
@@ -371,7 +631,7 @@ export function planGpuPlacement(params: {
 
   if (params.keepExisting) {
     return {
-      gpuIds: allGpuIndices,
+      gpuIds: usableIndices.length > 0 ? usableIndices : allGpuIndices,
       evictIds: [],
       fitMode: "on",
       estimatedVramMiB,
@@ -379,7 +639,8 @@ export function planGpuPlacement(params: {
     };
   }
 
-  // 3e. Evict only LRU idle instances until enough VRAM is freed (never kill active streams or starting loads).
+  // 3e. Evict only LRU idle instances until enough VRAM is freed (never kill active streams or starting loads),
+  // preferring cool GPUs when a cool subset has sufficient physical VRAM.
   const idleByLru = [...params.resident]
     .filter((inst) => !isInUse(inst))
     .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
@@ -404,19 +665,79 @@ export function planGpuPlacement(params: {
     };
   }
 
-  const maxPhysicalVram = availableGpuIndices.reduce((sum, id) => sum + (gpuByIndex.get(id)?.memoryTotalMiB ?? 0), 0);
+  const availableCoolIds = availableGpuIndices.filter((id) => {
+    const g = gpuByIndex.get(id);
+    return g ? !isHotGpu(g) : true;
+  });
+  const projectedAfterIdleOnGpu = (id: number): number => {
+    const g = gpuByIndex.get(id);
+    if (!g) return 0;
+    const reclaimable = idleByLru
+      .filter((inst) => inst.gpuIds.includes(id))
+      .reduce((sum, inst) => sum + inst.estimatedVramMiB, 0);
+    return Math.min(g.memoryTotalMiB, freeOf(id) + reclaimable);
+  };
+  const marginCapableIds = availableGpuIndices.filter((id) => projectedAfterIdleOnGpu(id) >= VRAM_SAFETY_MARGIN_MIB);
+  if (marginCapableIds.length === 0) {
+    return {
+      gpuIds: availableGpuIndices,
+      evictIds: [],
+      fitMode: "on",
+      estimatedVramMiB,
+      conflictReason: `Insufficient free VRAM on GPU(s) [${availableGpuIndices.join(", ")}] even after idle eviction (requires >= ${VRAM_SAFETY_MARGIN_MIB} MiB safety margin per GPU).`,
+    };
+  }
+  const marginCapableCoolIds = availableCoolIds.filter((id) => marginCapableIds.includes(id));
+  const coolPhysicalTotal = marginCapableCoolIds.reduce((sum, id) => sum + (gpuByIndex.get(id)?.memoryTotalMiB ?? 0), 0);
+  const poolForEvictIds =
+    marginCapableCoolIds.length > 0 && coolPhysicalTotal >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB
+      ? marginCapableCoolIds
+      : marginCapableIds;
+  const poolGpusSorted = poolForEvictIds
+    .map((id) => gpuByIndex.get(id))
+    .filter((g): g is FleetGpuInfo => Boolean(g))
+    .sort((a, b) => {
+      const aHot = isHotGpu(a) ? 1 : 0;
+      const bHot = isHotGpu(b) ? 1 : 0;
+      if (aHot !== bHot) return aHot - bHot;
+      const aLast = Math.max(0, ...instancesOnGpu(a.index).map((i) => i.lastUsedAt));
+      const bLast = Math.max(0, ...instancesOnGpu(b.index).map((i) => i.lastUsedAt));
+      if (aLast !== bLast) return aLast - bLast;
+      return compareGpusForPlacement(a, b);
+    });
+  const targetGpuIds: number[] = [];
+  let targetPhysicalSum = 0;
+  for (const g of poolGpusSorted) {
+    targetGpuIds.push(g.index);
+    targetPhysicalSum += g.memoryTotalMiB;
+    if (targetPhysicalSum >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) break;
+  }
+  const finalTargetGpuIds =
+    targetGpuIds.length > 0 ? targetGpuIds.sort((a, b) => a - b) : poolForEvictIds;
+
+  const maxPhysicalVram = finalTargetGpuIds.reduce((sum, id) => sum + (gpuByIndex.get(id)?.memoryTotalMiB ?? 0), 0);
   const evictIds: string[] = [];
-  let projectedFree = availableGpuIndices.reduce((sum, id) => sum + freeOf(id), 0);
+  let projectedFree = finalTargetGpuIds.reduce((sum, id) => sum + freeOf(id), 0);
   for (const inst of idleByLru) {
-    if (!inst.gpuIds.some((id) => availableGpuIndices.includes(id))) continue;
+    if (!inst.gpuIds.some((id) => finalTargetGpuIds.includes(id))) continue;
     evictIds.push(inst.instanceId);
     const reclaimable = Math.min(inst.estimatedVramMiB, maxPhysicalVram);
     projectedFree = Math.min(maxPhysicalVram, projectedFree + reclaimable);
     if (projectedFree >= estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB) break;
   }
 
+  if (projectedFree < minLlamaFitRequiredFree) {
+    return {
+      gpuIds: finalTargetGpuIds,
+      evictIds: [],
+      fitMode: "on",
+      estimatedVramMiB,
+      conflictReason: `Insufficient free VRAM on GPU(s) [${finalTargetGpuIds.join(", ")}] even after idle eviction (${projectedFree} MiB < ${minLlamaFitRequiredFree} MiB required including ${VRAM_SAFETY_MARGIN_MIB} MiB safety margin).`,
+    };
+  }
+
   return {
-    gpuIds: availableGpuIndices,
+    gpuIds: finalTargetGpuIds,
     evictIds,
     fitMode: "on",
     estimatedVramMiB,
@@ -560,15 +881,189 @@ export class LocalRuntimeManager {
   private catalogById = new Map<string, DiscoveredLocalModel>();
   private lastScanAt = 0;
   private inflightScan: Promise<DiscoveredLocalModel[]> | null = null;
+  private hardwareCache: { raw: FleetHardwareSummary; value: FleetHardwareSummary; fetchedAt: number } | null = null;
+  private inflightHardwareQuery: Promise<FleetHardwareSummary> | null = null;
+  private inflightHardwareEpoch = 0;
+  private hardwareCacheEpoch = 0;
+  private gpuUuidByIndex = new Map<number, string>();
+  private visibleCudaNvmlIndices: number[] | null = null;
+  private lastCudaVisibleDevicesEnv: string | undefined = process.env["CUDA_VISIBLE_DEVICES"];
+
+  private invalidateHardwareCache(): void {
+    this.hardwareCacheEpoch += 1;
+    this.hardwareCache = null;
+  }
+
+  private filterHardwareByCudaVisibleDevices(hw: FleetHardwareSummary): FleetHardwareSummary {
+    const cudaVisible = parseCudaVisibleDevicesEnv();
+    if (!cudaVisible.restricted) {
+      this.visibleCudaNvmlIndices = null;
+      return hw;
+    }
+    if (cudaVisible.disableAll) {
+      this.visibleCudaNvmlIndices = [];
+      return {
+        ...hw,
+        gpus: [],
+      };
+    }
+    if (cudaVisible.numericIndices !== null) {
+      const allowedSet = new Set(cudaVisible.numericIndices);
+      this.visibleCudaNvmlIndices = cudaVisible.numericIndices.filter((idx) => hw.gpus.some((g) => g.index === idx));
+      const filteredGpus = hw.gpus.filter((g) => allowedSet.has(g.index));
+      return {
+        ...hw,
+        gpus: filteredGpus,
+      };
+    }
+
+    if (this.gpuUuidByIndex.size > 0) {
+      const orderedVisibleIndices: number[] = [];
+      const seen = new Set<number>();
+      for (const token of cudaVisible.tokens) {
+        for (const gpu of hw.gpus) {
+          if (seen.has(gpu.index)) continue;
+          if (matchesCudaVisibleToken(gpu.index, this.gpuUuidByIndex.get(gpu.index), token)) {
+            seen.add(gpu.index);
+            orderedVisibleIndices.push(gpu.index);
+          }
+        }
+      }
+      this.visibleCudaNvmlIndices = orderedVisibleIndices;
+      return {
+        ...hw,
+        gpus: hw.gpus.filter((g) => seen.has(g.index)),
+      };
+    }
+
+    // Backwards-compatible fallback when mocked nvidia-smi exec omits UUID column:
+    // cap exposed NVML GPUs to discovered llama-server accelerator device count when smaller.
+    const accelDevices = (this.llamaBinary?.devices ?? []).filter((d) =>
+      /^(?:cuda|vulkan|rocm|hip)\d+$/i.test(d.id),
+    );
+    if (accelDevices.length > 0 && accelDevices.length < hw.gpus.length) {
+      const capped = hw.gpus.slice(0, accelDevices.length);
+      this.visibleCudaNvmlIndices = capped.map((g) => g.index);
+      return {
+        ...hw,
+        gpus: capped,
+      };
+    }
+    if (accelDevices.length === 0 || this.visibleCudaNvmlIndices === null) {
+      this.visibleCudaNvmlIndices = null;
+    }
+    return hw;
+  }
+
+  private async queryLocalHardwareWithOptionalUuids(
+    needUuids: boolean,
+    expectedEpoch: number,
+  ): Promise<FleetHardwareSummary> {
+    if (!needUuids) {
+      if (this.hardwareCacheEpoch === expectedEpoch) {
+        this.gpuUuidByIndex.clear();
+      }
+      return collectLocalHardware(this.exec);
+    }
+    const mib = 1024 * 1024;
+    const execFn = this.exec ?? defaultRuntimeFleetExec;
+    let gpus: FleetGpuInfo[] = [];
+    let uuidByIndex = new Map<number, string>();
+    try {
+      const { stdout } = await execFn(
+        "nvidia-smi",
+        [
+          "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+          "--format=csv,noheader,nounits",
+        ],
+        { timeout: 2000, windowsHide: true },
+      );
+      const parsed = parseNvidiaSmiCsvWithUuids(stdout);
+      gpus = parsed.gpus;
+      uuidByIndex = parsed.uuidByIndex;
+    } catch {
+      gpus = [];
+    }
+    if (this.hardwareCacheEpoch === expectedEpoch) {
+      this.gpuUuidByIndex = uuidByIndex;
+    }
+    const sampledAt = Date.now();
+    return {
+      hostname: os.hostname(),
+      platform: process.platform,
+      arch: process.arch,
+      cpuCount: os.cpus().length,
+      totalMemoryMiB: Math.round(os.totalmem() / mib),
+      freeMemoryMiB: Math.round(os.freemem() / mib),
+      gpus,
+      sampledAt,
+      telemetryAgeMs: 0,
+    };
+  }
+
+  async getHardwareSummary(forceRefresh = false): Promise<FleetHardwareSummary> {
+    const currentCudaEnv = process.env["CUDA_VISIBLE_DEVICES"];
+    if (this.lastCudaVisibleDevicesEnv !== currentCudaEnv) {
+      this.lastCudaVisibleDevicesEnv = currentCudaEnv;
+      this.visibleCudaNvmlIndices = null;
+      this.gpuUuidByIndex.clear();
+      this.invalidateHardwareCache();
+    }
+    if (forceRefresh) {
+      this.invalidateHardwareCache();
+    }
+    const now = Date.now();
+    if (!forceRefresh && this.hardwareCache && now - this.hardwareCache.fetchedAt < HARDWARE_CACHE_TTL_MS) {
+      const filtered = this.filterHardwareByCudaVisibleDevices(this.hardwareCache.raw);
+      this.hardwareCache = { ...this.hardwareCache, value: filtered };
+      return filtered;
+    }
+    if (!forceRefresh && this.inflightHardwareQuery && this.inflightHardwareEpoch === this.hardwareCacheEpoch) {
+      return this.inflightHardwareQuery;
+    }
+    const startEpoch = this.hardwareCacheEpoch;
+    const cudaVisible = parseCudaVisibleDevicesEnv();
+    const needUuids = cudaVisible.restricted && !cudaVisible.disableAll && cudaVisible.numericIndices === null;
+    const task = this.queryLocalHardwareWithOptionalUuids(needUuids, startEpoch)
+      .then((rawHw) => {
+        if (this.hardwareCacheEpoch !== startEpoch) {
+          return rawHw;
+        }
+        const hw = this.filterHardwareByCudaVisibleDevices(rawHw);
+        if (this.hardwareCacheEpoch === startEpoch) {
+          this.hardwareCache = { raw: rawHw, value: hw, fetchedAt: Date.now() };
+        }
+        return hw;
+      })
+      .finally(() => {
+        if (this.inflightHardwareQuery === task) {
+          this.inflightHardwareQuery = null;
+        }
+      });
+    this.inflightHardwareQuery = task;
+    this.inflightHardwareEpoch = startEpoch;
+    return task;
+  }
 
   private readonly instances = new Map<string, ResidentInstanceInternal>();
   private readonly inflightLoads = new Map<string, Promise<ResidentInstanceInternal>>();
+  private readonly inflightLoadMeta = new Map<
+    string,
+    {
+      canonicalId: string;
+      contextLength: number;
+      requestedGpuIds: number[] | null;
+      gpuIds: number[] | null;
+    }
+  >();
   private readonly pendingLeases = new Map<
     string,
     {
       instanceKey: string;
+      baseKey: string;
       canonicalId: string;
       minContextLength: number;
+      requestedGpuIds: number[] | null;
       allowLargerContextReuse: boolean;
       count: number;
     }
@@ -577,18 +1072,37 @@ export class LocalRuntimeManager {
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
+  private stripGpuTagFromKey(key: string): string {
+    const idx = key.indexOf("@gpu:");
+    return idx >= 0 ? key.slice(0, idx) : key;
+  }
+
   private addPendingLease(params: {
     instanceKey: string;
     canonicalId: string;
     minContextLength: number;
+    requestedGpuIds?: readonly number[] | null;
     allowLargerContextReuse: boolean;
   }): () => void {
+    const requestedGpuIds =
+      params.requestedGpuIds && params.requestedGpuIds.length > 0
+        ? [...params.requestedGpuIds].sort((a, b) => a - b)
+        : null;
+    const baseKey = this.stripGpuTagFromKey(params.instanceKey);
     const mapKey = `${params.instanceKey}|${params.allowLargerContextReuse ? "reuse" : "exact"}`;
     const cur = this.pendingLeases.get(mapKey);
     if (cur) {
       cur.count += 1;
     } else {
-      this.pendingLeases.set(mapKey, { ...params, count: 1 });
+      this.pendingLeases.set(mapKey, {
+        instanceKey: params.instanceKey,
+        baseKey,
+        canonicalId: params.canonicalId,
+        minContextLength: params.minContextLength,
+        requestedGpuIds,
+        allowLargerContextReuse: params.allowLargerContextReuse,
+        count: 1,
+      });
     }
     let released = false;
     return () => {
@@ -602,16 +1116,23 @@ export class LocalRuntimeManager {
   }
 
   private pendingLeaseCountFor(
-    inst: Pick<ResidentInstanceInternal, "instanceId" | "canonicalId" | "contextLength">,
+    inst: Pick<ResidentInstanceInternal, "instanceId" | "canonicalId" | "contextLength" | "gpuIds">,
   ): number {
+    const instBaseKey = this.stripGpuTagFromKey(inst.instanceId);
+    const instGpusSorted = [...inst.gpuIds].sort((a, b) => a - b).join(",");
     let total = 0;
     for (const entry of this.pendingLeases.values()) {
       if (entry.count <= 0) continue;
+      const gpusCompatible =
+        !entry.requestedGpuIds ||
+        entry.requestedGpuIds.join(",") === instGpusSorted;
       if (
         entry.instanceKey === inst.instanceId ||
+        (entry.baseKey === instBaseKey && gpusCompatible) ||
         (entry.allowLargerContextReuse &&
           entry.canonicalId === inst.canonicalId &&
-          inst.contextLength >= entry.minContextLength)
+          inst.contextLength >= entry.minContextLength &&
+          gpusCompatible)
       ) {
         total += entry.count;
       }
@@ -955,6 +1476,76 @@ export class LocalRuntimeManager {
     return [...this.instances.values()].map((i) => this.toSnapshot(i));
   }
 
+  listMatchingResidentInstances(
+    modelId?: string | null,
+    opts?: { minContextLength?: number; includeStarting?: boolean; gpuIds?: readonly number[] | null },
+  ): ResidentInstanceSnapshot[] {
+    const allowedStatuses = opts?.includeStarting ? new Set(["ready", "starting"]) : new Set(["ready"]);
+    const matchingList = [...this.instances.values()].filter((i) => allowedStatuses.has(i.status));
+    if (matchingList.length === 0) return [];
+    const targetGpuTag =
+      opts?.gpuIds && opts.gpuIds.length > 0 ? [...opts.gpuIds].sort((a, b) => a - b).join(",") : null;
+    const gpuMatches = (inst: ResidentInstanceInternal): boolean =>
+      !targetGpuTag || [...inst.gpuIds].sort((a, b) => a - b).join(",") === targetGpuTag;
+    const ctxMatches = (inst: ResidentInstanceInternal): boolean =>
+      !opts?.minContextLength || inst.contextLength >= opts.minContextLength;
+
+    let candidates: ResidentInstanceInternal[];
+    if (!modelId || !modelId.trim()) {
+      candidates = matchingList.filter((i) => ctxMatches(i) && gpuMatches(i));
+    } else {
+      const norm = modelId.trim().toLowerCase();
+      const resolved = this.resolveCatalogModel(modelId);
+      const resolvedCanon = resolved?.canonicalId.toLowerCase() ?? null;
+      candidates = matchingList.filter((inst) => {
+        if (!ctxMatches(inst) || !gpuMatches(inst)) return false;
+        if (inst.modelId.toLowerCase() === norm || inst.canonicalId.toLowerCase() === norm) return true;
+        if (inst.aliases.has(modelId) || [...inst.aliases].some((a) => a.toLowerCase() === norm)) return true;
+        if (resolvedCanon && inst.canonicalId.toLowerCase() === resolvedCanon) return true;
+        return false;
+      });
+    }
+
+    candidates.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+    return candidates.map((inst) => {
+      const snap = this.toSnapshot(inst);
+      const pending = this.pendingLeaseCountFor(inst);
+      return pending > 0 ? { ...snap, activeRequests: snap.activeRequests + pending } : snap;
+    });
+  }
+
+  private findReusableResidentInstance(
+    modelId: string,
+    instanceKey: string,
+    minContextLength: number,
+    requestedGpuIds?: readonly number[] | null,
+    hasExplicitContextLength = false,
+  ): ResidentInstanceInternal | null {
+    const exact = this.instances.get(instanceKey);
+    if (exact && exact.status === "ready") return exact;
+    if (!hasExplicitContextLength && (!requestedGpuIds || requestedGpuIds.length === 0)) {
+      return this.getResidentInstance(modelId, { minContextLength });
+    }
+    if (requestedGpuIds && requestedGpuIds.length > 0 && !hasExplicitContextLength) {
+      const targetTag = [...requestedGpuIds].sort((a, b) => a - b).join(",");
+      const resolved = this.resolveCatalogModel(modelId);
+      const targetCanon = resolved?.canonicalId.toLowerCase() ?? modelId.trim().toLowerCase();
+      for (const inst of this.instances.values()) {
+        if (inst.status !== "ready") continue;
+        if (inst.contextLength < minContextLength) continue;
+        const matchesModel =
+          inst.modelId.toLowerCase() === modelId.trim().toLowerCase() ||
+          inst.canonicalId.toLowerCase() === targetCanon ||
+          [...inst.aliases].some((a) => a.toLowerCase() === modelId.trim().toLowerCase());
+        if (!matchesModel) continue;
+        if ([...inst.gpuIds].sort((a, b) => a - b).join(",") === targetTag) {
+          return inst;
+        }
+      }
+    }
+    return null;
+  }
+
   getResidentInstance(
     modelId?: string | null,
     opts?: { minContextLength?: number; includeStarting?: boolean },
@@ -1011,7 +1602,35 @@ export class LocalRuntimeManager {
       if (!m) continue;
       byNum.set(Number.parseInt(m[2]!, 10), d.id);
     }
-    const mapped = gpuIds.map((id) => byNum.get(id)).filter((d): d is string => Boolean(d));
+
+    // When CUDA_VISIBLE_DEVICES restricts or reorders NVML GPU indices (numeric or UUID), llama-server
+    // enumerates CUDA devices sequentially starting at cuda0. Map NVML physical
+    // indices to CUDA visible ordinals before looking up byNum.
+    const cudaVisible = parseCudaVisibleDevicesEnv();
+    const visibleIndices =
+      cudaVisible.restricted && cudaVisible.numericIndices && cudaVisible.numericIndices.length > 0
+        ? cudaVisible.numericIndices
+        : cudaVisible.restricted
+          ? this.visibleCudaNvmlIndices
+          : null;
+    const mapped = gpuIds
+      .map((nvmlId) => {
+        if (cudaVisible.restricted && visibleIndices !== null) {
+          const ordinal = visibleIndices.indexOf(nvmlId);
+          if (ordinal >= 0) {
+            return byNum.get(ordinal);
+          }
+          return undefined;
+        }
+        const direct = byNum.get(nvmlId);
+        if (direct) return direct;
+        // Fallback only when CUDA_VISIBLE_DEVICES uses UUID(s) and hardware visibility has not yet been resolved
+        if (cudaVisible.restricted && visibleIndices === null && gpuIds.length === 1 && accelDevices.length === 1) {
+          return accelDevices[0]!.id;
+        }
+        return undefined;
+      })
+      .filter((d): d is string => Boolean(d));
     return mapped.length > 0 ? mapped.join(",") : null;
   }
 
@@ -1306,9 +1925,11 @@ export class LocalRuntimeManager {
       if (this.instances.get(inst.instanceId) === inst) {
         this.instances.delete(inst.instanceId);
       }
+      this.invalidateHardwareCache();
     });
 
     this.instances.set(inst.instanceId, inst);
+    this.invalidateHardwareCache();
     this.log(
       `[local-runtime] starting ${inst.backend} model=${inst.modelId} port=${port} gpus=[${inst.gpuIds.join(",")}] ctx=${inst.contextLength}`,
     );
@@ -1344,6 +1965,7 @@ export class LocalRuntimeManager {
       if (exitedCode !== null || exitedSignal !== null) {
         const tail = inst.logLines.slice(-8).join(" | ");
         this.instances.delete(inst.instanceId);
+        this.invalidateHardwareCache();
         throw new Error(
           `${inst.backend} exited during startup for "${inst.modelId}" (code=${exitedCode ?? "null"}, signal=${exitedSignal ?? "null"})${tail ? `: ${tail}` : ""}`,
         );
@@ -1401,6 +2023,7 @@ export class LocalRuntimeManager {
           await this.restoreAutosaveBestEffort(inst);
           inst.status = "ready";
           inst.lastUsedAt = Date.now();
+          this.invalidateHardwareCache();
           // Also attach any other aliases pointing to the same canonical model + context.
           for (const entry of this.catalog) {
             if (
@@ -1447,10 +2070,12 @@ export class LocalRuntimeManager {
     if (inst.status === "stopping" && inst.child.exitCode !== null) {
       this.instances.delete(inst.instanceId);
       this.cleanupKeyFile(inst);
+      this.invalidateHardwareCache();
       return;
     }
     inst.status = "stopping";
     this.instances.delete(inst.instanceId);
+    this.invalidateHardwareCache();
     this.log(`[local-runtime] stopping model=${inst.modelId} pid=${inst.child.pid ?? "?"} (${reason})`);
 
     const killProc = (sig: NodeJS.Signals) => {
@@ -1526,11 +2151,13 @@ export class LocalRuntimeManager {
 
     for (let attemptIdx = 0; attemptIdx < 2; attemptIdx += 1) {
       // Fast path: already resident and ready.
-      const existing =
-        this.instances.get(instanceKey) ??
-        (!opts.gpuIds && !opts.contextLength
-          ? this.getResidentInstance(modelId, { minContextLength: contextLength })
-          : null);
+      const existing = this.findReusableResidentInstance(
+        modelId,
+        instanceKey,
+        contextLength,
+        requestedGpuIds,
+        opts.contextLength !== undefined,
+      );
       if (existing && existing.status === "ready" && this.instances.get(existing.instanceId) === existing) {
         existing.lastUsedAt = Date.now();
         if (acquireLease) {
@@ -1540,18 +2167,47 @@ export class LocalRuntimeManager {
         return this.wrapInstanceHandle(existing);
       }
 
+      const sortedRequestedGpus =
+        requestedGpuIds && requestedGpuIds.length > 0 ? [...requestedGpuIds].sort((a, b) => a - b) : null;
       const releasePending = acquireLease
         ? this.addPendingLease({
             instanceKey,
             canonicalId: model.canonicalId,
             minContextLength: contextLength,
+            requestedGpuIds: sortedRequestedGpus,
             allowLargerContextReuse: !opts.gpuIds && !opts.contextLength,
           })
         : null;
       try {
-        // Deduplicate concurrent cold loads for the exact same instance key.
+        // Deduplicate concurrent cold loads for the exact same instance key or compatible `@gpu:X` load.
         let loadTask = this.inflightLoads.get(instanceKey);
         if (!loadTask) {
+          for (const [k, existingTask] of this.inflightLoads.entries()) {
+            const meta = this.inflightLoadMeta.get(k);
+            if (!meta) continue;
+            if (meta.canonicalId !== model.canonicalId) continue;
+            if (opts.contextLength !== undefined ? meta.contextLength !== contextLength : meta.contextLength < contextLength) {
+              continue;
+            }
+            const knownGpus = meta.gpuIds ?? meta.requestedGpuIds;
+            if (sortedRequestedGpus) {
+              if (knownGpus && knownGpus.join(",") === sortedRequestedGpus.join(",")) {
+                loadTask = existingTask;
+                break;
+              }
+            } else if (!knownGpus || knownGpus.length > 0) {
+              loadTask = existingTask;
+              break;
+            }
+          }
+        }
+        if (!loadTask) {
+          this.inflightLoadMeta.set(instanceKey, {
+            canonicalId: model.canonicalId,
+            contextLength,
+            requestedGpuIds: sortedRequestedGpus,
+            gpuIds: sortedRequestedGpus,
+          });
           loadTask = (async () => {
             const effectiveModel: DiscoveredLocalModel = {
               ...model,
@@ -1570,16 +2226,18 @@ export class LocalRuntimeManager {
             }> => {
               for (let waitRound = 0; waitRound < 6; waitRound += 1) {
                 const outcome = await this.withPlacementLock(async () => {
-                  const already =
-                    this.instances.get(instanceKey) ??
-                    (!opts.gpuIds && !opts.contextLength
-                      ? this.getResidentInstance(modelId, { minContextLength: contextLength })
-                      : null);
+                  const already = this.findReusableResidentInstance(
+                    modelId,
+                    instanceKey,
+                    contextLength,
+                    requestedGpuIds,
+                    opts.contextLength !== undefined,
+                  );
                   if (already && already.status === "ready" && this.instances.get(already.instanceId) === already) {
                     return { kind: "ready" as const, inst: already };
                   }
 
-                  const hardware = await collectLocalHardware(this.exec);
+                  const hardware = await this.getHardwareSummary(false);
                   const plan = planGpuPlacement({
                     model: effectiveModel,
                     gpus: hardware.gpus,
@@ -1629,6 +2287,8 @@ export class LocalRuntimeManager {
                     estimatedVramMiB: plan.estimatedVramMiB,
                     includeMtp,
                   });
+                  const meta = this.inflightLoadMeta.get(instanceKey);
+                  if (meta) meta.gpuIds = [...plan.gpuIds].sort((a, b) => a - b);
                   return { kind: "spawned" as const, spawned, plan };
                 });
 
@@ -1695,6 +2355,7 @@ export class LocalRuntimeManager {
             }
           })().finally(() => {
             this.inflightLoads.delete(instanceKey);
+            this.inflightLoadMeta.delete(instanceKey);
           });
 
           this.inflightLoads.set(instanceKey, loadTask);
@@ -2041,10 +2702,25 @@ export class LocalRuntimeManager {
   }
 
   async status(opts: { refresh?: boolean } = {}): Promise<LocalRuntimeStatusSnapshot> {
-    const [hardware, models] = await Promise.all([
-      collectLocalHardware(this.exec),
+    const startCudaEnv = process.env["CUDA_VISIBLE_DEVICES"];
+    let hardwareEpochAfterFetch = this.hardwareCacheEpoch;
+    const [rawHardware, models] = await Promise.all([
+      this.getHardwareSummary(opts.refresh === true).then((hw) => {
+        hardwareEpochAfterFetch = this.hardwareCacheEpoch;
+        return hw;
+      }),
       this.ensureInitialized(opts.refresh === true),
     ]);
+    const hardwareStale =
+      this.hardwareCacheEpoch !== hardwareEpochAfterFetch ||
+      process.env["CUDA_VISIBLE_DEVICES"] !== startCudaEnv ||
+      Boolean(this.hardwareCache && this.hardwareCache.raw !== rawHardware && this.hardwareCache.value !== rawHardware);
+    const hardware = hardwareStale
+      ? rawHardware
+      : this.filterHardwareByCudaVisibleDevices(rawHardware);
+    if (!hardwareStale && this.hardwareCache && this.hardwareCache.raw === rawHardware && hardware !== rawHardware) {
+      this.hardwareCache = { ...this.hardwareCache, value: hardware };
+    }
     return {
       enabled: this.enabled,
       hfCacheDir: resolveHfHubCacheDir(this.config.hfCacheDir),
@@ -2067,6 +2743,7 @@ export class LocalRuntimeManager {
       models,
       instances: this.listInstances(),
       updatedAt: Date.now(),
+      sampledAt: hardware.sampledAt ?? Date.now(),
     };
   }
 

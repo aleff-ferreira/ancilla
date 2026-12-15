@@ -324,6 +324,33 @@ export function resolveLibraryPathsForLlama(binPath: string, dataDir?: string): 
   return { accelerator, libraryPaths: paths, ...(cudaMajor ? { cudaMajor } : {}) };
 }
 
+export function parseCudaVisibleDevicesEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): { restricted: boolean; disableAll: boolean; numericIndices: number[] | null; tokens: string[] } {
+  const raw = env["CUDA_VISIBLE_DEVICES"];
+  if (raw === undefined) {
+    return { restricted: false, disableAll: false, numericIndices: null, tokens: [] };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "-1" || /^nodevfiles$/i.test(trimmed)) {
+    return { restricted: true, disableAll: true, numericIndices: [], tokens: [] };
+  }
+  const tokens = trimmed
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return { restricted: true, disableAll: true, numericIndices: [], tokens: [] };
+  }
+  const allNumeric = tokens.every((t) => /^\d+$/.test(t));
+  return {
+    restricted: true,
+    disableAll: false,
+    numericIndices: allNumeric ? tokens.map((t) => Number.parseInt(t, 10)) : null,
+    tokens,
+  };
+}
+
 export function buildRuntimeSpawnEnv(libraryPaths: readonly string[], extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
   env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID";

@@ -2002,3 +2002,218 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
     }
   });
 });
+
+describe("M2 F5a: planGpuPlacement Thermal/Subset Ranking & LocalRuntimeManager Hardware Cache", () => {
+  it("places idle MoE fitting single-GPU bounds on 1 cool GPU with --fit on while preserving multi-GPU span for 54GB models", () => {
+    const dual4090 = [
+      { index: 0, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 4, temperatureC: 50 },
+      { index: 1, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 2, temperatureC: 48 },
+    ];
+    const medgemma = {
+      sizeBytes: 24_200 * 1024 * 1024,
+      backend: "llama.cpp" as const,
+      isMoe: true,
+      contextLength: 131_072,
+      hasVision: true,
+      hasMtp: false,
+      loadSettings: { contextLength: 131_072, parallelSlots: 2, kvCacheType: "q8_0" as const },
+    };
+    const medPlan = planGpuPlacement({ model: medgemma, gpus: dual4090, resident: [], cohostPolicy: "auto" });
+    assert.equal(medPlan.gpuIds.length, 1);
+    assert.equal(medPlan.fitMode, "on");
+
+    const huge54g = {
+      ...medgemma,
+      sizeBytes: 54_000 * 1024 * 1024,
+      contextLength: 65_536,
+      loadSettings: { contextLength: 65_536, parallelSlots: 2, kvCacheType: "q8_0" as const },
+    };
+    const hugePlan = planGpuPlacement({ model: huge54g, gpus: dual4090, resident: [], cohostPolicy: "auto" });
+    assert.deepEqual(hugePlan.gpuIds, [0, 1]);
+    assert.equal(hugePlan.fitMode, "on");
+
+    // 3-GPU host minimal subset: 36 GiB model on 3x 24 GiB GPUs picks 2 cool GPUs, not all 3
+    const triple4090 = [
+      { index: 0, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 80, temperatureC: 84 },
+      { index: 1, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 5, temperatureC: 49 },
+      { index: 2, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 10, temperatureC: 52 },
+    ];
+    const qwen36g = {
+      sizeBytes: 34_800 * 1024 * 1024,
+      backend: "llama.cpp" as const,
+      isMoe: false,
+      contextLength: 32_768,
+      hasVision: false,
+      hasMtp: false,
+      loadSettings: { contextLength: 32_768, parallelSlots: 2, kvCacheType: "q8_0" as const },
+    };
+    const subsetPlan = planGpuPlacement({ model: qwen36g, gpus: triple4090, resident: [], cohostPolicy: "auto" });
+    assert.deepEqual(subsetPlan.gpuIds, [1, 2], "must pick the 2 cool GPUs [1, 2] instead of spanning hot GPU 0");
+  });
+
+  it("avoids >=80C hot GPUs and high-utilization GPUs across transformers, single-GPU llama.cpp, MoE, and eviction", () => {
+    const hotZeroCoolOne = [
+      { index: 0, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 5, temperatureC: 84 },
+      { index: 1, name: "RTX 4090", memoryUsedMiB: 200, memoryTotalMiB: 24_564, utilizationPct: 5, temperatureC: 51 },
+    ];
+    const tfModel = {
+      sizeBytes: 10_000 * 1024 * 1024,
+      backend: "transformers" as const,
+      isMoe: false,
+      contextLength: 16_384,
+      hasVision: false,
+      hasMtp: false,
+      loadSettings: { contextLength: 16_384 },
+    };
+    assert.deepEqual(
+      planGpuPlacement({ model: tfModel, gpus: hotZeroCoolOne, resident: [], cohostPolicy: "auto" }).gpuIds,
+      [1],
+    );
+
+    const smallGguf = {
+      sizeBytes: 4_000 * 1024 * 1024,
+      backend: "llama.cpp" as const,
+      isMoe: false,
+      contextLength: 32_768,
+      hasVision: false,
+      hasMtp: false,
+      loadSettings: { contextLength: 32_768, parallelSlots: 2, kvCacheType: "q8_0" as const },
+    };
+    assert.deepEqual(
+      planGpuPlacement({ model: smallGguf, gpus: hotZeroCoolOne, resident: [], cohostPolicy: "auto" }).gpuIds,
+      [1],
+    );
+
+    const medMoe = { ...smallGguf, sizeBytes: 24_200 * 1024 * 1024, isMoe: true };
+    assert.deepEqual(
+      planGpuPlacement({ model: medMoe, gpus: hotZeroCoolOne, resident: [], cohostPolicy: "auto" }).gpuIds,
+      [1],
+    );
+
+    // When both GPUs are <80C, prefer cooler/lower-utilization GPU
+    const utilSkewed = [
+      { index: 0, name: "RTX 4090", memoryUsedMiB: 100, memoryTotalMiB: 24_564, utilizationPct: 75, temperatureC: 72 },
+      { index: 1, name: "RTX 4090", memoryUsedMiB: 200, memoryTotalMiB: 24_564, utilizationPct: 5, temperatureC: 50 },
+    ];
+    assert.deepEqual(
+      planGpuPlacement({ model: smallGguf, gpus: utilSkewed, resident: [], cohostPolicy: "auto" }).gpuIds,
+      [1],
+    );
+
+    // Eviction also prefers cool GPU over hot GPU
+    const evictGpus = [
+      { index: 0, name: "RTX 4090", memoryUsedMiB: 16_000, memoryTotalMiB: 24_564, utilizationPct: 0, temperatureC: 84 },
+      { index: 1, name: "RTX 4090", memoryUsedMiB: 16_000, memoryTotalMiB: 24_564, utilizationPct: 0, temperatureC: 52 },
+    ];
+    const evictPlan = planGpuPlacement({
+      model: { ...smallGguf, sizeBytes: 12_000 * 1024 * 1024 },
+      gpus: evictGpus,
+      resident: [
+        { instanceId: "idle-0", gpuIds: [0], activeRequests: 0, lastUsedAt: 100, estimatedVramMiB: 15_000, status: "ready" },
+        { instanceId: "idle-1", gpuIds: [1], activeRequests: 0, lastUsedAt: 200, estimatedVramMiB: 15_000, status: "ready" },
+      ],
+      cohostPolicy: "always-evict",
+    });
+    assert.deepEqual(evictPlan.gpuIds, [1]);
+    assert.deepEqual(evictPlan.evictIds, ["idle-1"]);
+  });
+
+  it("caches hardware telemetry within 1750ms, coalesces inflight probes, and invalidates on refresh/spawn/unload", async () => {
+    const dir = await makeTempDir("ancilla-hw-cache-");
+    const dataDir = join(dir, "data");
+    const hfHub = join(dir, "hf");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(join(hfHub, "models--TestOrg--ModelA-GGUF", "snapshots", "rev-a"), { recursive: true });
+    const gguf = buildSyntheticGgufV3([
+      { key: "general.architecture", type: "string", value: "llama" },
+      { key: "llama.context_length", type: "uint32", value: 32768 },
+    ]);
+    await writeFile(join(hfHub, "models--TestOrg--ModelA-GGUF", "snapshots", "rev-a", "A.gguf"), Buffer.concat([gguf, Buffer.alloc(1024)]));
+    const fakeLlama = join(dir, "llama-server");
+    await writeFile(fakeLlama, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const workerScript = join(dir, "worker.mjs");
+    await writeFile(
+      workerScript,
+      `import http from "node:http";
+const args = process.argv.slice(2);
+const port = Number(args[args.indexOf("--port") + 1] || "0");
+const srv = http.createServer((_req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ status: "ok" }));
+});
+srv.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => process.exit(0)); });
+`,
+    );
+    writeLocalRuntimeConfig(dataDir, {
+      ...DEFAULT_LOCAL_RUNTIME_CONFIG,
+      llamaServerPath: fakeLlama,
+      hfCacheDir: hfHub,
+      keepKvOnUnload: false,
+      aliases: [{ name: "model-a", target: "TestOrg/ModelA-GGUF", loadSettings: { contextLength: 8192 } }],
+    });
+
+    let nvidiaSmiSpawns = 0;
+    const origNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+
+    const manager = new LocalRuntimeManager({
+      dataDir,
+      exec: async (file) => {
+        if (file === "nvidia-smi") {
+          nvidiaSmiSpawns += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return { stdout: "0, NVIDIA GeForce RTX 4090, 100, 24564, 0, 45, 20.0\n", stderr: "" };
+        }
+        throw new Error("no tailscale");
+      },
+      runtimeExec: async (_f, args) => {
+        if (args.includes("--version")) return { stdout: "version: 1.1.0 (build 13000)\n", stderr: "" };
+        if (args.includes("--list-devices")) return { stdout: "Available devices:\n  CUDA0: RTX 4090 (24564 MiB, 23000 MiB free)\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      spawner: (spec) => ({
+        child: spawn(process.execPath, [workerScript, ...spec.args], { env: spec.env, stdio: ["ignore", "pipe", "pipe"] }),
+        ...(spec.apiKeyFile ? { apiKeyFile: spec.apiKeyFile } : {}),
+      }),
+      loadTimeoutMs: 5_000,
+    });
+
+    try {
+      // Concurrent status() calls coalesce into 1 nvidia-smi spawn
+      await Promise.all([manager.status(), manager.status(), manager.status()]);
+      assert.equal(nvidiaSmiSpawns, 1, "concurrent status() calls must coalesce");
+
+      // Repeated status() within TTL reuses cache
+      fakeNow += 500;
+      await manager.status();
+      assert.equal(nvidiaSmiSpawns, 1, "status() within 1750ms must reuse cache");
+
+      // Explicit refresh=true invalidates/bypasses cache
+      await manager.status({ refresh: true });
+      assert.equal(nvidiaSmiSpawns, 2, "status({ refresh: true }) must bypass cache");
+
+      // ensureModelReady() reuses fresh cache (<1750ms) for planning, then invalidates cache when spawned+ready
+      await manager.ensureModelReady("model-a");
+      assert.equal(nvidiaSmiSpawns, 2, "ensureModelReady reuses recent cache for placement");
+
+      // Post-load status() sees invalidated cache and spawns fresh nvidia-smi
+      await manager.status();
+      assert.equal(nvidiaSmiSpawns, 3, "spawn+ready must invalidate hardware cache");
+
+      // Unload invalidates cache too
+      await manager.unloadModel("model-a", { force: true });
+      await manager.status();
+      assert.equal(nvidiaSmiSpawns, 4, "unloadModel must invalidate hardware cache");
+
+      // After >1750ms TTL expires, status() refreshes automatically
+      fakeNow += 2_000;
+      await manager.status();
+      assert.equal(nvidiaSmiSpawns, 5, "expired TTL must trigger fresh nvidia-smi");
+    } finally {
+      Date.now = origNow;
+      await manager.close();
+    }
+  });
+});
