@@ -120,10 +120,12 @@ describe("Linux worker packaging, fallback staging & crash recovery", () => {
       });
       assert.equal(staged.staged, true);
       assert.ok(existsSync(staged.path));
-      const dirMode = statSync(dirname(staged.path)).mode & 0o777;
-      const fileMode = statSync(staged.path).mode & 0o777;
-      assert.equal(dirMode, 0o700);
-      assert.equal(fileMode, 0o600);
+      if (process.platform !== "win32") {
+        const dirMode = statSync(dirname(staged.path)).mode & 0o777;
+        const fileMode = statSync(staged.path).mode & 0o777;
+        assert.equal(dirMode, 0o700);
+        assert.equal(fileMode, 0o600);
+      }
       assert.equal(readFileSync(staged.path, "utf8"), EMBEDDED_LINUX_WORKER_PY);
 
       // Explicit workerPath precedence
@@ -139,28 +141,34 @@ describe("Linux worker packaging, fallback staging & crash recovery", () => {
       assert.equal(fromEnv.path, staged.path);
 
       // Run real python3 worker from staged embedded path
-      const backend = new LinuxMachineBackend({
-        forceEmbeddedFallback: true,
-        runtimeDir: tmpRoot,
-        env: { DISPLAY: "" },
-      });
-      try {
-        const caps = await backend.getCapabilities();
-        assert.equal(caps.displayServer, "x11");
-        assert.ok(caps.degradedReasons?.includes("no_display_server"));
-        const sys = await backend.getSystemInfo();
-        assert.equal(sys.platform, "linux");
-        assert.ok(sys.cpuCount >= 1);
-        assert.ok(sys.totalMemBytes > 0);
-      } finally {
-        await backend.dispose();
+      if (process.platform === "linux") {
+        const backend = new LinuxMachineBackend({
+          forceEmbeddedFallback: true,
+          runtimeDir: tmpRoot,
+          env: { DISPLAY: "" },
+        });
+        try {
+          const caps = await backend.getCapabilities();
+          assert.equal(caps.displayServer, "x11");
+          assert.ok(caps.degradedReasons?.includes("no_display_server"));
+          const sys = await backend.getSystemInfo();
+          assert.equal(sys.platform, "linux");
+          assert.ok(sys.cpuCount >= 1);
+          assert.ok(sys.totalMemBytes > 0);
+        } finally {
+          await backend.dispose();
+        }
       }
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 
-  it("auto-restarts the real Python worker after an unexpected crash", async () => {
+  it("auto-restarts the real Python worker after an unexpected crash", async (t) => {
+    if (process.platform !== "linux") {
+      t.skip("Linux worker crash-restart test requires Linux");
+      return;
+    }
     const tmpRoot = await fs.mkdtemp(join(os.tmpdir(), "ancilla-crash-"));
     const backend = new LinuxMachineBackend({
       forceEmbeddedFallback: true,
