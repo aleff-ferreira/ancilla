@@ -7,7 +7,14 @@ import { DEFAULT_CREW_WIDTH, ZOOM_MAX, ZOOM_MIN, defaultPrefs, revivePrefs } fro
 import { crewBusy, crewView, orchestratorItemId, type AgentVM } from "../src/model/crew.js";
 import { takeWantedTab } from "../src/model/wantedTab.js";
 import { modelIdError, modelMenu, modelsShown, offeredByAnother, tryTypedModel } from "../src/model/models.js";
-import type { AncillaEvent, ModelCatalog, ModelOption, OrchestratorRunView, ProjectView, ProviderId, SessionSummary, SkillEntry, TranscriptLoad, UserInputRequest, ViewEvent, ResearchConfig, ResearchExport, ResearchExportFormat, ResearchRunView, ResearchSettings } from "../src/types.js";
+import type {
+  AncillaEvent, CompanionApprovalDecideResult, ConnectedTurnRequest, ConnectedTurnResult,
+  MachineEmergencyStopResetResult, MachineEmergencyStopResult, MachineSafetyCheckInput,
+  MachineSafetyCheckResult, MachineStatusView, ModelCatalog, ModelOption, OrchestratorRunView,
+  PendingAuthorizationView, ProjectView, ProviderId, SessionSummary, SkillEntry, TranscriptLoad,
+  UserInputRequest, ViewEvent, ResearchConfig, ResearchExport, ResearchExportFormat,
+  ResearchRunView, ResearchSettings,
+} from "../src/types.js";
 import { historyEvents } from "./fixtures/probe.js";
 import { fakeResearchRun, runningResearch } from "./fixtures/research.js";
 import { LIVE_1_4_0, LIVE_1_4_7, answer } from "./fixtures/picker-catalogs.js";
@@ -130,6 +137,15 @@ export class MockAncillaRpcClient implements AncillaClient {
   public cancelledLoginCalls: Array<{ id: string | null; loginId: string }> = [];
   public writes: Array<{ path: string; content: string; baseMtimeMs: number | null }> = [];
   public writeError: Error | null = null;
+  public machineStatusReply: MachineStatusView | null = null;
+  public machineStatusError: Error | null = null;
+  public machineEmergencyStopped = false;
+  public machineStopCalls: Array<string | undefined> = [];
+  public machineResetCalls = 0;
+  public companionTurnCalls: Array<{ conversationId: string; body: ConnectedTurnRequest }> = [];
+  public companionApprovalCalls: Array<{ approvalId: string; allow: boolean }> = [];
+  public companionApprovals: PendingAuthorizationView[] = [];
+  public companionSyncCalls = 0;
 
   public transcript: () => Promise<TranscriptLoad> = async () => load();
   public sendResult: () => Promise<{ turnId: string | null; disposition: string | null }> = async () => ({ turnId: "t9", disposition: "started" });
@@ -406,6 +422,68 @@ export class MockAncillaRpcClient implements AncillaClient {
   async searchFiles(_query?: unknown): Promise<any[]> { return []; }
   async openFileExternally(_cwd?: string, _path?: string): Promise<void> {}
   fileUrl(cwd: string, path: string): string { return `/raw?${cwd}&${path}`; }
+  async getMachineStatus(): Promise<MachineStatusView> {
+    if (this.machineStatusError) throw this.machineStatusError;
+    return this.machineStatusReply ?? {
+      ok: true,
+      backend: "mock",
+      capabilities: { ax: true, hid: true, screenCapture: true, clipboard: true, windowManage: true, multiDisplay: false, displayServer: "mock" },
+      emergencyStopped: this.machineEmergencyStopped,
+      emergencyState: {
+        halted: this.machineEmergencyStopped,
+        haltedAt: this.machineEmergencyStopped ? 1_700_000_001_000 : null,
+        reason: this.machineEmergencyStopped ? "mock_stop" : null,
+        triggeredBy: this.machineEmergencyStopped ? "ui" : null,
+        triggerCount: this.machineStopCalls.length,
+        lastResetAt: null,
+        lastReleasedInputs: [],
+      },
+      heldInputs: [],
+      activeLease: null,
+      boundTarget: null,
+      recentSafetyEvents: [],
+    };
+  }
+  async triggerMachineEmergencyStop(reason?: string): Promise<MachineEmergencyStopResult> {
+    this.machineStopCalls.push(reason);
+    this.machineEmergencyStopped = true;
+    return { ok: true, haltedAt: 1_700_000_001_000, reason: reason ?? "api_emergency_stop", releasedInputs: [], emergencyStopped: true };
+  }
+  async resetMachineEmergencyStop(): Promise<MachineEmergencyStopResetResult> {
+    this.machineResetCalls += 1;
+    this.machineEmergencyStopped = false;
+    return { ok: true, resetAt: 1_700_000_002_000, emergencyStopped: false };
+  }
+  async checkMachineSafety(input: MachineSafetyCheckInput): Promise<MachineSafetyCheckResult> {
+    return {
+      ok: true, verdict: "allow", decision: "allow", blocked: false, requiresConfirmation: false,
+      flagged: false, homoglyphDetected: false, fastPath: true, forcePrompt: false,
+      layer: 3, riskLevel: "low", riskScore: 0, reason: `allowed ${input.action}`,
+    };
+  }
+  async sendCompanionTurn(conversationId: string, body: ConnectedTurnRequest): Promise<ConnectedTurnResult> {
+    this.companionTurnCalls.push({ conversationId, body });
+    return {
+      ok: true,
+      conversationId,
+      turn: 1,
+      userUtterance: { id: 1, turn: 1, text: body.text, serverSeq: 1 },
+      assistantUtterance: { id: 2, turn: 1, text: "Done.", serverSeq: 2 },
+      serverSeq: 2,
+      toolsRan: ["machine_observe"],
+      pendingApprovals: [...this.companionApprovals],
+      deduplicated: false,
+    };
+  }
+  async decideCompanionApproval(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult> {
+    this.companionApprovalCalls.push({ approvalId, allow });
+    this.companionApprovals = this.companionApprovals.filter((a) => a.id !== approvalId);
+    return { ok: true, message: allow ? "Allowed" : "Denied", pending: [...this.companionApprovals] };
+  }
+  async listCompanionApprovals(): Promise<PendingAuthorizationView[]> {
+    this.companionSyncCalls += 1;
+    return [...this.companionApprovals];
+  }
   subscribe(handler: EventHandler) {
     this.handler = handler;
     return () => { this.handler = null; };
@@ -6905,5 +6983,153 @@ describe("per-provider default chat models and scoped preferences", () => {
     await Promise.all([bgPromise, refreshPromise]);
     assert.deepEqual(calls, [false, true], "manual refresh must still run with refresh:true after background poll settles");
     assert.equal(ctrl.store.get().planUsageLoading, false);
+  });
+
+  it("handles machine status boot, SSE emergency-stop/safety/companion events, and assistant turn + approval actions", async () => {
+    const client = new MockAncillaRpcClient();
+    client.companionApprovals = [{
+      id: "auth_1",
+      kind: "muse-approval",
+      title: "Click submit button",
+      detail: "machine_mouse click (400, 300)",
+      allowLabel: "Allow",
+      denyLabel: "Cancel",
+      createdAt: 1_700_000_000_000,
+      createdTurn: 1,
+    }];
+    const { controller, stop } = await started(client);
+    try {
+      await settleController();
+
+      assert.equal(controller.store.get().machineStatus?.backend, "mock");
+      assert.equal(controller.store.get().machineStatus?.emergencyStopped, false);
+      assert.equal(client.companionSyncCalls, 0, "boot must not eagerly call companion sync");
+
+      // SSE: machine-emergency-stop halts & records event
+      client.handler?.({
+        type: "machine-emergency-stop",
+        halted: true,
+        emergencyStopped: true,
+        state: {
+          halted: true,
+          haltedAt: 1_700_000_000_500,
+          reason: "esc_double_press",
+          triggeredBy: "hotkey",
+          triggerCount: 1,
+          lastResetAt: null,
+          lastReleasedInputs: [{ kind: "key", input: "Shift" }],
+        },
+        event: { id: 10, type: "emergency_triggered", timestampMs: 1_700_000_000_500, reason: "esc_double_press" },
+        at: 1_700_000_000_500,
+      });
+      assert.equal(controller.store.get().machineStatus?.emergencyStopped, true);
+      assert.equal(controller.store.get().machineStatus?.recentSafetyEvents.at(-1)?.id, 10);
+
+      // SSE: machine-safety-event appends to recentSafetyEvents
+      client.handler?.({
+        type: "machine-safety-event",
+        event: { id: 11, type: "safety_blocked", timestampMs: 1_700_000_000_600, reason: "hard_deny" },
+        at: 1_700_000_000_600,
+      });
+      assert.equal(controller.store.get().machineStatus?.recentSafetyEvents.at(-1)?.type, "safety_blocked");
+
+      // Reset emergency stop via controller
+      const resetOk = await controller.resetEmergencyStop();
+      assert.equal(resetOk, true);
+      assert.equal(client.machineResetCalls, 1);
+      assert.equal(controller.store.get().machineStatus?.emergencyStopped, false);
+
+      // Trigger emergency stop via controller
+      const stopOk = await controller.triggerEmergencyStop("manual_test");
+      assert.equal(stopOk, true);
+      assert.deepEqual(client.machineStopCalls, ["manual_test"]);
+      assert.equal(controller.store.get().machineStatus?.emergencyStopped, true);
+
+      // SSE: companion-turn bumps companionTurnRev even when server reports source: "voice"
+      const revBefore = controller.store.get().companionTurnRev;
+      client.handler?.({
+        type: "companion-turn",
+        conversationId: "cv_1",
+        turn: 1,
+        role: "assistant",
+        serverSeq: 2,
+        source: "voice",
+      });
+      assert.equal(controller.store.get().companionTurnRev, revBefore + 1);
+
+      // sendAssistantTurn forces source: "text" and syncs pendingApprovals
+      const turnRes = await controller.sendAssistantTurn("cv_1", "Check the screen", { createIfMissing: true });
+      assert.equal(client.companionTurnCalls.length, 1);
+      assert.equal(client.companionTurnCalls[0]?.body.source, "text");
+      assert.deepEqual(turnRes.toolsRan, ["machine_observe"]);
+      assert.equal(controller.store.get().companionApprovals.length, 1);
+
+      // SSE: companion-approval updates companionApprovals and sets attention mood
+      client.handler?.({
+        type: "companion-approval",
+        current: client.companionApprovals[0] ?? null,
+        pending: client.companionApprovals,
+      });
+      assert.equal(controller.store.get().assistantReaction?.mood, "attention");
+
+      // decideCompanionApproval resolves approval and clears companionApprovals
+      const decideRes = await controller.decideCompanionApproval("auth_1", true);
+      assert.equal(decideRes.ok, true);
+      assert.deepEqual(client.companionApprovalCalls, [{ approvalId: "auth_1", allow: true }]);
+      assert.equal(controller.store.get().companionApprovals.length, 0);
+    } finally {
+      stop();
+    }
+  });
+
+  it("preserves cross-subsystem SafetyEventRecord entries sharing id=1 while deduplicating identical tuples", async () => {
+    const client = new MockAncillaRpcClient();
+    const baseStatus = await client.getMachineStatus();
+    client.getMachineStatus = async () => ({
+      ...baseStatus,
+      recentSafetyEvents: [
+        { id: 1, type: "lease_acquired", timestampMs: 1_700_000_001_000, reason: "lease" },
+        { id: 1, type: "emergency_triggered", timestampMs: 1_700_000_002_000, reason: "estop" },
+      ],
+    });
+
+    const { controller, stop } = await started(client);
+    try {
+      await settleController();
+      assert.equal(controller.store.get().machineStatus?.recentSafetyEvents.length, 2);
+
+      // Distinct event from safety subsystem sharing id: 1
+      client.handler?.({
+        type: "machine-safety-event",
+        event: { id: 1, type: "safety_blocked", timestampMs: 1_700_000_003_000, reason: "rm -rf /" },
+        at: 1_700_000_003_000,
+      });
+      // Another lease_acquired sharing id: 1 at a newer timestamp
+      client.handler?.({
+        type: "machine-safety-event",
+        event: { id: 1, type: "lease_acquired", timestampMs: 1_700_000_004_000, reason: "lease_2" },
+        at: 1_700_000_004_000,
+      });
+      // Exact duplicate (same id, type, timestampMs) should be deduplicated
+      client.handler?.({
+        type: "machine-safety-event",
+        event: { id: 1, type: "safety_blocked", timestampMs: 1_700_000_003_000, reason: "rm -rf /" },
+        at: 1_700_000_003_000,
+      });
+
+      const events = controller.store.get().machineStatus?.recentSafetyEvents ?? [];
+      assert.equal(events.length, 4);
+      assert.deepEqual(
+        events.map((e) => `${e.type}:${e.id}:${e.timestampMs}`),
+        [
+          "lease_acquired:1:1700000001000",
+          "emergency_triggered:1:1700000002000",
+          "lease_acquired:1:1700000004000",
+          "safety_blocked:1:1700000003000",
+        ],
+      );
+    } finally {
+      stop();
+    }
   });
 });

@@ -6,7 +6,8 @@ import { parseUserAuthorizationIntent, type AuthorizationHub, type PendingAuthor
 import type { AssistantService } from "../assistant/service.js";
 import { NotFoundError, ValidationError } from "../assistant/store.js";
 import { makeBrain, makeBrowseBrain, type BrainContext, type BrainFactoryDeps, type ChosenBrain, type MuseExecRunner, type ResolvedApiAccount } from "./brains.js";
-import type { BrainProvider, BrainRequest, ChatMessage, ToolCall } from "./brain.js";
+import { MACHINE_TOOL_NAMES } from "../machine/tools.js";
+import type { BrainProvider, BrainRequest, ChatImage, ChatMessage, ToolCall } from "./brain.js";
 import type { MuseBrainHost, MuseThreadBrain } from "./muse-brain.js";
 import { AssistantVoiceHost, TaskHub } from "./assistant-host.js";
 import type { UiContextUpdate } from "./host.js";
@@ -127,7 +128,13 @@ export interface VoiceServiceDeps {
   /** For tests: what the installer is given instead of its defaults. */
   installer?: Partial<InstallerDeps>;
   /** Emits an event whenever an utterance is recorded into `utterances` + `utterance_sync`. */
-  onUtteranceRecorded?: (ev: { conversationId: string; turn: number; role: "user" | "assistant"; serverSeq: number }) => void;
+  onUtteranceRecorded?: (ev: {
+    conversationId: string;
+    turn: number;
+    role: "user" | "assistant";
+    serverSeq: number;
+    source?: "voice" | "text" | "event";
+  }) => void;
 }
 
 export interface VoiceAttachAuthContext {
@@ -1145,7 +1152,14 @@ export class VoiceService {
       }
     }
 
-    const action = ownCall ? ownCall.session.requestedControl(cleanText, source) : directLiveAction(cleanText, host.persona().name);
+    const rawAction = ownCall ? ownCall.session.requestedControl(cleanText, source) : directLiveAction(cleanText, host.persona().name);
+    const action =
+      !ownCall &&
+      rawAction &&
+      typeof rawAction === "object" &&
+      (rawAction.kind === "press_control" || rawAction.kind === "set_field")
+        ? null
+        : rawAction;
     const control = action && ownCall
       ? await ownCall.session.applyLiveAction(action)
       : action && typeof action === "string" && action.startsWith("open_") && this.deps.computer?.ancilla
@@ -1169,12 +1183,15 @@ export class VoiceService {
       const context = standalone ? null : await host.context(cleanText, source);
       const detected = guessLanguage(cleanText);
       const replyLang = detected === "unknown" ? "en" : detected;
+      const availableTools = standalone ? [] : host.tools();
+      const hasMachineTools = availableTools.some((t) => MACHINE_TOOL_NAMES.has(t.name));
       const prompt = standalone ? { ...standalonePrefix(host.persona()), context: "" } : buildSystemPrompt(host.persona(), new Date(this.scheduler.now()), replyLang, {
         compact: talker,
         codeSwitched: hasCodeSwitch(cleanText),
         liveState: host.liveState(),
-        liveControls: host.tools().some((t) => t.name === "control_app"),
-        hasHarness: host.tools().some((t) => t.name === "read_thread"),
+        liveControls: availableTools.some((t) => t.name === "control_app"),
+        hasHarness: availableTools.some((t) => t.name === "read_thread"),
+        machineControl: hasMachineTools,
       });
       const fullContext = [approvalOutcomeNote, context, prompt.context]
         .filter((part): part is string => Boolean(part && part.trim() !== ""))
@@ -1187,10 +1204,11 @@ export class VoiceService {
       ];
       const tools = standalone
         ? []
-        : selectToolsForTurn(cleanText, host.tools(), [], {
+        : selectToolsForTurn(cleanText, availableTools, [], {
             talker,
             prefixCache: chosen.brain.capabilities.prefixCache === true,
             hasHistory: priorHistory.length > 0,
+            includeMachineTools: hasMachineTools,
           });
       const rounds: ChatMessage[] = [];
       const abort = new AbortController();
@@ -1236,6 +1254,10 @@ export class VoiceService {
             preambleFallback = roundText;
           }
           rounds.push({ role: "assistant", content: roundText, toolCalls: calls });
+          const roundImages: ChatImage[] = [];
+          const MAX_ROUND_IMAGES = 4;
+          const MAX_ROUND_IMAGE_BYTES = 8 * 1024 * 1024;
+          let roundImageBytes = 0;
           for (const call of calls) {
             const result = await host.runTool(call, { turn, signal: abort.signal });
             toolsRan.push(call.name);
@@ -1248,6 +1270,25 @@ export class VoiceService {
               name: call.name,
               content: result.text,
               ...(result.narration ? { spokenNarration: result.narration } : {}),
+            });
+            if ("images" in result && Array.isArray((result as { images?: unknown }).images)) {
+              for (const img of (result as { images: readonly ChatImage[] }).images) {
+                if (!img || typeof img.base64Data !== "string" || typeof img.mediaType !== "string" || img.base64Data.length === 0) {
+                  continue;
+                }
+                const estBytes = Math.ceil((img.base64Data.length * 3) / 4);
+                if (roundImages.length < MAX_ROUND_IMAGES && roundImageBytes + estBytes <= MAX_ROUND_IMAGE_BYTES) {
+                  roundImages.push({ base64Data: img.base64Data, mediaType: img.mediaType });
+                  roundImageBytes += estBytes;
+                }
+              }
+            }
+          }
+          if (roundImages.length > 0) {
+            rounds.push({
+              role: "user",
+              content: "[Attached machine-control observation image(s). Inspect and continue.]",
+              images: roundImages,
             });
           }
         }
@@ -1297,6 +1338,7 @@ export class VoiceService {
         turn: committed.commitTurn,
         role: "user",
         serverSeq: committed.committedUser.serverSeq,
+        source,
       });
     }
     if (committed.assistantSaved) {
@@ -1305,6 +1347,7 @@ export class VoiceService {
         turn: committed.commitTurn,
         role: "assistant",
         serverSeq: committed.assistantSaved.serverSeq,
+        source,
       });
     }
 

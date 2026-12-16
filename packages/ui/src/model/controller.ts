@@ -1,11 +1,12 @@
 import { errorKind, errorMessage, noAnswer, type AncillaClient } from "../client.js";
 import type {
   ApprovalMode, ApprovalRequest, AssistantEventView, AssistantStatusView, AssistantWaitingView,
-  CloudRootEntry, DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
-  AttachmentView, GitHubRepoList, GoalAction, GoogleDriveFolderList, LinuxDesktopStatus, LinuxSetupView, AncillaEvent, ModelCatalog,
-  ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, ProjectView,
+  CloudRootEntry, CompanionApprovalDecideResult, ConnectedTurnResult, DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
+  AttachmentView, EmergencyStopState, GitHubRepoList, GoalAction, GoogleDriveFolderList, LinuxDesktopStatus, LinuxSetupView, AncillaEvent,
+  MachineSafetyCheckInput, MachineSafetyCheckResult, MachineStatusView, ModelCatalog,
+  ModelOption, ModelsStatus, MspItem, OutgoingAttachment, OutputRange, PendingAuthorizationView, ProjectView,
   ProviderAccountView, ProviderCapabilities, ProviderId, ReasoningEffort, ResearchConfig, ResearchExportFormat,
-  ResearchRunView, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
+  ResearchRunView, SafetyEventRecord, SessionSummary, SkillEntry, SubagentAction, TaskAction, UserInputAnswer,
   UserInputRequest, ViewEvent, WorkflowAction,
   OrchestratorAgentSelection, OrchestratorCatalogEntry, OrchestratorChangeEventInput, OrchestratorPreset, OrchestratorRunView,
 } from "../types.js";
@@ -429,6 +430,7 @@ export class AncillaController {
   private linuxSetupRev: number = 0;
   private linuxSetupPollHandle: unknown | null = null;
   private linuxDesktopRev: number = 0;
+  private machineStatusRev: number = 0;
   private preYolo: { defaultMode: ApprovalMode; threads: Record<string, ApprovalMode | null> } | null = null;
   private returnRoute: Route | null = null;
   private readonly modelRevs = new Map<string, number>();
@@ -614,6 +616,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
 
       this.update((st) => ({ ...st, env: detectedEnv }));
       void this.loadAssistantGlance();
+      void this.loadMachineStatus();
 
       if (detectedEnv.platform === "linux") {
         void this.refreshLinuxSetup();
@@ -1980,6 +1983,7 @@ if (rev === this.yoloSettingsRev) {
         if (shouldResync && this.state.boot === "ready") {
           this.resyncAfterLost();
           void this.loadAssistantGlance();
+          void this.loadMachineStatus();
           // Whatever the Sentinel found while the stream was down is news now.
           void this.readDesktop();
         }
@@ -2204,6 +2208,86 @@ if (rev === this.yoloSettingsRev) {
         this.desktopChanged(event);
         break;
       }
+      case "machine-emergency-stop": {
+        this.machineStatusRev += 1;
+        const wasStopped = this.state.machineStatus?.emergencyStopped === true;
+        this.update((st) => {
+          const prev = st.machineStatus;
+          const mergedEvents = appendSafetyEvent(prev?.recentSafetyEvents ?? [], event.event);
+          const nextStatus: MachineStatusView = prev
+            ? {
+                ...prev,
+                emergencyStopped: event.emergencyStopped,
+                emergencyState: event.state,
+                heldInputs: event.halted ? [] : prev.heldInputs,
+                recentSafetyEvents: mergedEvents,
+              }
+            : {
+                ok: true,
+                backend: "unknown",
+                capabilities: {
+                  ax: false,
+                  hid: false,
+                  screenCapture: false,
+                  clipboard: false,
+                  windowManage: false,
+                  multiDisplay: false,
+                },
+                emergencyStopped: event.emergencyStopped,
+                emergencyState: event.state,
+                heldInputs: [],
+                activeLease: null,
+                recentSafetyEvents: mergedEvents,
+              };
+          return { ...st, machineStatus: nextStatus, machineStatusError: null };
+        });
+        if (!this.state.machineStatus || this.state.machineStatus.backend === "unknown") {
+          void this.loadMachineStatus();
+        }
+        if (event.halted && !wasStopped) {
+          this.toast("error", "Machine control emergency stopped", event.state.reason ?? undefined);
+        } else if (!event.halted && wasStopped) {
+          this.toast("info", "Machine emergency stop reset");
+        }
+        break;
+      }
+      case "machine-safety-event": {
+        this.update((st) => {
+          if (!st.machineStatus) return st;
+          return {
+            ...st,
+            machineStatus: {
+              ...st.machineStatus,
+              recentSafetyEvents: appendSafetyEvent(st.machineStatus.recentSafetyEvents, event.event),
+            },
+          };
+        });
+        if (
+          event.event.type === "lease_acquired" ||
+          event.event.type === "release_all" ||
+          event.event.type === "binding_broken"
+        ) {
+          void this.loadMachineStatus();
+        }
+        break;
+      }
+      case "companion-approval": {
+        const pending = Array.isArray(event.pending) ? event.pending : [];
+        this.update((st) => ({
+          ...st,
+          companionApprovals: pending,
+          assistantReaction: pending.length > 0 ? { mood: "attention", at: this.platform.now() } : st.assistantReaction,
+        }));
+        break;
+      }
+      case "companion-turn": {
+        this.update((st) => ({
+          ...st,
+          companionTurnRev: st.companionTurnRev + 1,
+          assistantRev: st.assistantRev + 1,
+        }));
+        break;
+      }
       case "sessions-changed": {
         this.scheduleRefresh();
         break;
@@ -2415,6 +2499,228 @@ if (rev === this.yoloSettingsRev) {
   voice<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     if (!this.client.voice) return Promise.reject(new Error("This version of Ancilla has no voice."));
     return this.client.voice<T>(method, path, body);
+  }
+
+  /** One call of the companion HTTP surface. */
+  companion<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    if (!this.client.companion) return Promise.reject(new Error("This version of Ancilla has no companion surface."));
+    return this.client.companion<T>(method, path, body);
+  }
+
+  /** Loads current machine-control backend status, capabilities, active lease, and emergency-stop state. */
+  async loadMachineStatus(): Promise<MachineStatusView | null> {
+    if (!this.client.getMachineStatus) return null;
+    const rev = ++this.machineStatusRev;
+    try {
+      const status = await this.client.getMachineStatus();
+      if (this.disposed || rev !== this.machineStatusRev) return status;
+      this.update((st) => ({ ...st, machineStatus: status, machineStatusError: null }));
+      return status;
+    } catch (err) {
+      if (this.disposed || rev !== this.machineStatusRev) return null;
+      const statusCode = typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null;
+      if (statusCode === 401 || statusCode === 403 || statusCode === 404) {
+        this.update((st) => ({ ...st, machineStatusError: null }));
+        return null;
+      }
+      this.update((st) => ({ ...st, machineStatusError: errorMessage(err) }));
+      return null;
+    }
+  }
+
+  /** Triggers global machine-control emergency stop and safely releases all held inputs. */
+  async triggerEmergencyStop(reason?: string): Promise<boolean> {
+    if (!this.client.triggerMachineEmergencyStop || this.state.busy["machine:stop"]) return false;
+    this.setBusy("machine:stop", true);
+    try {
+      const res = await this.client.triggerMachineEmergencyStop(reason);
+      if (this.disposed) return true;
+      this.machineStatusRev += 1;
+      this.update((st) => {
+        const prev = st.machineStatus;
+        const nextEmergency: EmergencyStopState = {
+          halted: true,
+          haltedAt: res.haltedAt,
+          reason: res.reason,
+          triggeredBy: prev?.emergencyState.triggeredBy ?? "ui",
+          triggerCount: (prev?.emergencyState.triggerCount ?? 0) + 1,
+          lastResetAt: prev?.emergencyState.lastResetAt ?? null,
+          lastReleasedInputs: res.releasedInputs,
+        };
+        const nextStatus: MachineStatusView = prev
+          ? {
+              ...prev,
+              emergencyStopped: true,
+              emergencyState: nextEmergency,
+              heldInputs: [],
+            }
+          : {
+              ok: true,
+              backend: "unknown",
+              capabilities: {
+                ax: false,
+                hid: false,
+                screenCapture: false,
+                clipboard: false,
+                windowManage: false,
+                multiDisplay: false,
+              },
+              emergencyStopped: true,
+              emergencyState: nextEmergency,
+              heldInputs: [],
+              activeLease: null,
+              recentSafetyEvents: [],
+            };
+        return { ...st, machineStatus: nextStatus, machineStatusError: null };
+      });
+      void this.loadMachineStatus();
+      this.toast("error", "Machine control emergency stopped", res.reason);
+      return true;
+    } catch (err) {
+      if (!this.disposed) {
+        this.toast("error", "Could not trigger emergency stop", errorMessage(err));
+      }
+      return false;
+    } finally {
+      if (!this.disposed) this.setBusy("machine:stop", false);
+    }
+  }
+
+  /** Resets the machine-control emergency-stop latch. */
+  async resetEmergencyStop(): Promise<boolean> {
+    if (!this.client.resetMachineEmergencyStop || this.state.busy["machine:reset"]) return false;
+    this.setBusy("machine:reset", true);
+    try {
+      const res = await this.client.resetMachineEmergencyStop();
+      if (this.disposed) return true;
+      this.machineStatusRev += 1;
+      this.update((st) => {
+        const prev = st.machineStatus;
+        if (!prev) return st;
+        return {
+          ...st,
+          machineStatusError: null,
+          machineStatus: {
+            ...prev,
+            emergencyStopped: false,
+            emergencyState: {
+              ...prev.emergencyState,
+              halted: false,
+              lastResetAt: res.resetAt,
+            },
+          },
+        };
+      });
+      void this.loadMachineStatus();
+      this.toast("info", "Machine emergency stop reset");
+      return true;
+    } catch (err) {
+      if (!this.disposed) {
+        this.toast("error", "Could not reset emergency stop", errorMessage(err));
+      }
+      return false;
+    } finally {
+      if (!this.disposed) this.setBusy("machine:reset", false);
+    }
+  }
+
+  /** Evaluates an action against the backend machine safety gate. */
+  async checkMachineSafety(input: MachineSafetyCheckInput): Promise<MachineSafetyCheckResult | null> {
+    if (!this.client.checkMachineSafety) return null;
+    return this.client.checkMachineSafety(input);
+  }
+
+  /** Sends a connected Assistant text turn and syncs any pending AuthorizationHub approvals. */
+  async sendAssistantTurn(
+    conversationId: string,
+    text: string,
+    opts?: {
+      project?: string | null;
+      activeSessionId?: string | null;
+      createIfMissing?: boolean;
+      clientTurnId?: string;
+      deviceId?: string;
+      title?: string;
+    },
+  ): Promise<ConnectedTurnResult> {
+    const payload = {
+      text,
+      source: "text" as const,
+      ...(opts?.project !== undefined ? { project: opts.project } : {}),
+      ...(opts?.activeSessionId !== undefined ? { activeSessionId: opts.activeSessionId } : {}),
+      ...(opts?.createIfMissing !== undefined ? { createIfMissing: opts.createIfMissing } : {}),
+      ...(opts?.clientTurnId ? { clientTurnId: opts.clientTurnId } : {}),
+      ...(opts?.deviceId ? { deviceId: opts.deviceId } : {}),
+      ...(opts?.title ? { title: opts.title } : {}),
+    };
+    const result = this.client.sendCompanionTurn
+      ? await this.client.sendCompanionTurn(conversationId, payload)
+      : await this.companion<ConnectedTurnResult>(
+          "POST",
+          `/conversations/${encodeURIComponent(conversationId)}/turns`,
+          payload,
+        );
+    if (!this.disposed) {
+      this.update((st) => ({
+        ...st,
+        companionApprovals: Array.isArray(result.pendingApprovals) ? result.pendingApprovals : st.companionApprovals,
+        companionTurnRev: st.companionTurnRev + 1,
+        assistantRev: st.assistantRev + 1,
+      }));
+    }
+    return result;
+  }
+
+  /** Decides a pending AuthorizationHub approval request (`allow` or deny). */
+  async decideCompanionApproval(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult> {
+    const res = this.client.decideCompanionApproval
+      ? await this.client.decideCompanionApproval(approvalId, allow)
+      : await this.companion<CompanionApprovalDecideResult>(
+          "POST",
+          `/approvals/${encodeURIComponent(approvalId)}/decide`,
+          { allow },
+        );
+    if (!this.disposed) {
+      this.update((st) => ({
+        ...st,
+        companionApprovals: Array.isArray(res.pending) ? res.pending : st.companionApprovals.filter((p) => p.id !== approvalId),
+      }));
+      if (!res.ok && res.message) {
+        this.toast("error", "Authorization decision failed", res.message);
+      }
+    }
+    return res;
+  }
+
+  /** Refreshes pending AuthorizationHub approvals from `/api/companion/sync` when Assistant is opened. */
+  async loadCompanionApprovals(): Promise<PendingAuthorizationView[]> {
+    if (this.client.listCompanionApprovals) {
+      try {
+        const pending = await this.client.listCompanionApprovals();
+        if (!this.disposed) {
+          this.update((st) => ({ ...st, companionApprovals: pending }));
+        }
+        return pending;
+      } catch {
+        return this.state.companionApprovals;
+      }
+    }
+    if (this.client.companion) {
+      try {
+        const sync = await this.client.companion<{ pendingApprovals?: PendingAuthorizationView[] }>(
+          "GET",
+          "/sync?sinceSeq=9007199254740991&sessionCursor=9007199254740991&limit=1",
+        );
+        const pending = sync.pendingApprovals ?? [];
+        if (!this.disposed) {
+          this.update((st) => ({ ...st, companionApprovals: pending }));
+        }
+        return pending;
+      } catch {
+        return this.state.companionApprovals;
+      }
+    }
+    return this.state.companionApprovals;
   }
 
   /** One call of the browser's HTTP surface: download preferences and native folder selection. */
@@ -7318,4 +7624,11 @@ this.update((st) => {
   private upsertSession(session: SessionSummary): void {
     this.update((st) => ({ ...st, sessions: { ...st.sessions, [session.sessionId]: session } }));
   }
+}
+
+function appendSafetyEvent(existing: readonly SafetyEventRecord[], next: SafetyEventRecord): SafetyEventRecord[] {
+  const filtered = existing.filter(
+    (item) => !(item.id === next.id && item.type === next.type && item.timestampMs === next.timestampMs),
+  );
+  return [...filtered, next].slice(-40);
 }

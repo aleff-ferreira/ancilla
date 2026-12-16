@@ -5,7 +5,23 @@ import os from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { AuthorizationHub } from "../assistant/launcher.js";
-import type { ToolCall, ToolSpec } from "./brain.js";
+import { createAssistantMachineContext } from "../machine/policy.js";
+import { DANGEROUS_SHELL_ENV_NAME_RE, computeSafetyHash } from "../machine/safety.js";
+import type { MachineControlService } from "../machine/service.js";
+import {
+  MACHINE_TOOL_NAMES,
+  buildMachineSafetyCheckInput,
+  executeMachineTool,
+  getMachineToolDefinitions,
+  isWindowsOpenAppAction,
+  normalizeBatchStepForGate,
+  resolveAxAction,
+  resolveMachineToolAlias,
+  toBrainToolSpecs,
+  validateOpenTargetArgs,
+} from "../machine/tools.js";
+import type { AxSnapshot, MachineCallerContext, MachineToolResult } from "../machine/types.js";
+import type { ChatImage, ToolCall, ToolSpec } from "./brain.js";
 import { resolveByFuzzyName, scoreNameMatch } from "./harness.js";
 import type { ToolResult } from "./host.js";
 import { collapseSpelledLetters } from "./normalize.js";
@@ -252,21 +268,24 @@ const POSIX_PTY_SHIM = [
 const SENSITIVE_TERMINAL_ENV_RE =
   /^ANCILLA_|_(?:API_KEY|API_TOKEN|SECRET|SECRET_ACCESS_KEY|SESSION_TOKEN|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|BOT_TOKEN|PERSONAL_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|AUTHKEY|SERVICE_ROLE_KEY)$|^(?:AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN|HF_TOKEN|NPM_TOKEN|FIREBASE_TOKEN|VERCEL_TOKEN|SLACK_TOKEN|DISCORD_TOKEN|MUSE_TOKEN|CLOUDSDK_AUTH_ACCESS_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|DATABASE_URL|PGPASSWORD|MYSQL_PWD|REDIS_PASSWORD|TAILSCALE_AUTHKEY|TS_AUTHKEY)$/i;
 
+const DANGEROUS_PROCESS_ENV_RE = /^(?:BASH_ENV|ENV|BASH_FUNC_.*|LD_PRELOAD|LD_AUDIT|DYLD_.*)$/i;
+
 /**
- * Returns a copy of `process.env` with `ANCILLA_*` server/MCP tokens and common credential
- * variables scrubbed before spawning child terminal shells.
+ * Returns a copy of `process.env` with `ANCILLA_*` server/MCP tokens, common credential
+ * variables, and dangerous shell/loader injection overrides scrubbed before spawning child terminal shells.
  */
 export function scrubbedTerminalEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    if (SENSITIVE_TERMINAL_ENV_RE.test(k)) continue;
+    if (SENSITIVE_TERMINAL_ENV_RE.test(k) || DANGEROUS_PROCESS_ENV_RE.test(k)) continue;
     clean[k] = v;
   }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
       if (typeof v !== "string") continue;
-      if (/^ANCILLA_/i.test(k)) continue;
+      if (!k || k.includes("=") || k.includes("\0") || v.includes("\0")) continue;
+      if (SENSITIVE_TERMINAL_ENV_RE.test(k) || DANGEROUS_SHELL_ENV_NAME_RE.test(k)) continue;
       clean[k] = v;
     }
   }
@@ -950,10 +969,15 @@ export interface AncillaAppControlBridge {
   browser?: BrowserAutomationBridge | null;
 }
 
+export interface ComputerToolResult extends ToolResult {
+  images?: readonly ChatImage[];
+}
+
 export interface ComputerToolsDeps {
   terminal: TerminalSessionManager;
   ancilla?: AncillaAppControlBridge | null;
   authorizations?: AuthorizationHub | null;
+  machineControl?: MachineControlService | (() => MachineControlService | null) | null;
   isPreAuthorized: () => boolean;
   /** Call-scoped focused Ancilla thread ID, when known (prevents cross-call focus clobbering). */
   focusedSessionId?: () => string | null | undefined;
@@ -1197,14 +1221,162 @@ export function looksReadOnlyShellCommand(cmd: string): boolean {
 }
 
 // =====================================================================================================================
+// MachineControlService Delegation & Safety Helpers
+// =====================================================================================================================
+
+export { buildMachineSafetyCheckInput as buildSafetyCheckInputForTool };
+
+const ASCII_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const URI_SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/;
+const ALLOWED_OPEN_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+function hasUriSchemeRequiringUrlValidation(target: string): boolean {
+  return URI_SCHEME_PREFIX_RE.test(target) && !WINDOWS_DRIVE_PREFIX_RE.test(target);
+}
+
+const EXTENDED_COMPUTER_MACHINE_VERBS = new Set([
+  "observe",
+  "inspect",
+  "list_displays",
+  "ax_query",
+  "ax_press",
+  "ax_type",
+  "ax_focus",
+  "drag",
+  "hold_mouse",
+  "release_mouse",
+  "hold_key",
+  "release_key",
+  "release_all",
+  "move_resize_window",
+  "window_state",
+  "wait_for",
+  "batch",
+  "emergency_stop",
+  "env_info",
+  "process_inspect",
+]);
+
+function formatMachineToolResultText(res: MachineToolResult): string {
+  const payload: Record<string, unknown> = {
+    ok: res.ok,
+    data: res.data,
+    ...(res.text !== undefined ? { text: res.text } : {}),
+    ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
+    ...(res.error !== undefined ? { error: res.error } : {}),
+    ...(res.images?.length
+      ? {
+          imagesCount: res.images.length,
+          images: res.images.map((i) => ({
+            mimeType: i.mimeType,
+            width: i.width,
+            height: i.height,
+            ...(i.displayId ? { displayId: i.displayId } : {}),
+            base64Bytes: i.base64.length,
+          })),
+        }
+      : {}),
+  };
+  return JSON.stringify(payload);
+}
+
+function toComputerToolResult(res: MachineToolResult): ComputerToolResult {
+  const images: ChatImage[] | undefined = res.images?.length
+    ? res.images.map((i) => ({ base64Data: i.base64, mediaType: i.mimeType }))
+    : undefined;
+  return {
+    ok: res.ok,
+    text: formatMachineToolResultText(res),
+    ...(images ? { images } : {}),
+  };
+}
+
+function isMutatingMachineCall(name: string, args: Record<string, unknown>): boolean {
+  const resolved = resolveMachineToolAlias(name, args);
+  const lower = resolved ? resolved.canonicalTool : name.trim().toLowerCase();
+  const effectiveArgs = resolved ? resolved.args : args;
+  const act = typeof effectiveArgs["action"] === "string" ? effectiveArgs["action"].trim().toLowerCase() : "";
+  switch (lower) {
+    case "machine_observe":
+    case "machine_inspect":
+    case "machine_list_displays":
+    case "machine_system_info":
+    case "machine_wait_for":
+      return false;
+    case "machine_ax":
+      return resolveAxAction(effectiveArgs) !== "ax_query";
+    case "machine_windows":
+      return act !== "list_windows" && act !== "list" && act !== "";
+    case "machine_clipboard":
+      return act === "write" || act === "clipboard_write" || act === "set";
+    case "machine_process":
+      return act === "signal" || act === "process_signal" || act === "kill";
+    case "machine_emergency_stop":
+      return act === "reset" || act === "clear";
+    case "machine_terminal_session":
+      return act !== "list" && act !== "read";
+    case "machine_fs_ops": {
+      const fsAct = (
+        typeof effectiveArgs["action"] === "string"
+          ? effectiveArgs["action"]
+          : typeof effectiveArgs["op"] === "string"
+            ? effectiveArgs["op"]
+            : typeof effectiveArgs["operation"] === "string"
+              ? effectiveArgs["operation"]
+              : ""
+      )
+        .trim()
+        .toLowerCase();
+      return !READ_ONLY_FS_ACTIONS.has(fsAct);
+    }
+    case "machine_mouse":
+    case "machine_keyboard":
+      return act !== "release_all";
+    case "machine_terminal_exec": {
+      const rawEnv = effectiveArgs["env"];
+      if (rawEnv !== undefined && (typeof rawEnv !== "object" || rawEnv === null || Array.isArray(rawEnv) || Object.keys(rawEnv).length > 0)) {
+        return true;
+      }
+      const cmdRaw = effectiveArgs["command"] ?? effectiveArgs["cmd"] ?? effectiveArgs["script"];
+      const cmd = typeof cmdRaw === "string" ? cmdRaw : "";
+      return !looksReadOnlyShellCommand(cmd);
+    }
+    case "machine_batch":
+      return true;
+    default:
+      return true;
+  }
+}
+
+// =====================================================================================================================
 // ComputerTools Executor
 // =====================================================================================================================
 
 export class ComputerTools {
   constructor(private readonly deps: ComputerToolsDeps) {}
 
+  private resolveMachineControl(): MachineControlService | null {
+    const mc = this.deps.machineControl;
+    if (!mc) return null;
+    return typeof mc === "function" ? mc() ?? null : mc;
+  }
+
+  handles(name: string): boolean {
+    return COMPUTER_TOOL_NAMES.has(name) || MACHINE_TOOL_NAMES.has(name);
+  }
+
   specs(): ToolSpec[] {
-    return COMPUTER_TOOLS.filter((t) => t.name !== "ancilla_control" || Boolean(this.deps.ancilla));
+    const base = COMPUTER_TOOLS.filter((t) => t.name !== "ancilla_control" || Boolean(this.deps.ancilla));
+    if (!this.resolveMachineControl()) {
+      return base;
+    }
+    const machineSpecs: ToolSpec[] = toBrainToolSpecs(getMachineToolDefinitions({ surface: "assistant" })).map((spec) => ({
+      name: spec.name,
+      description: spec.description,
+      parameters: { ...spec.parameters },
+    }));
+    return [...machineSpecs, ...base];
   }
 
   private async resolveBaseCwd(projectName?: string, explicitCwd?: string): Promise<string> {
@@ -1252,17 +1424,30 @@ export class ComputerTools {
     detail: string;
     turn: number;
     execute: () => Promise<string>;
-  }): Promise<ToolResult> {
-    if (this.deps.isPreAuthorized()) {
+    forcePrompt?: boolean;
+    jsonMode?: boolean;
+  }): Promise<ComputerToolResult> {
+    if (this.deps.isPreAuthorized() && !opts.forcePrompt) {
       return opts
         .execute()
         .then((text) => ({ ok: true, text }))
-        .catch((err) => ({ ok: false, text: err instanceof Error ? err.message : String(err) }));
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            text: opts.jsonMode
+              ? JSON.stringify({ ok: false, data: {}, error: { code: "execution_failed", message }, text: message })
+              : message,
+          };
+        });
     }
     if (!this.deps.authorizations) {
+      const message = `Action "${opts.title}" requires authorization (enable YOLO mode or confirm on screen).`;
       return Promise.resolve({
         ok: false,
-        text: `Action "${opts.title}" requires authorization (enable YOLO mode or confirm on screen).`,
+        text: opts.jsonMode
+          ? JSON.stringify({ ok: false, data: {}, error: { code: "authorization_required", message }, text: message })
+          : message,
       });
     }
     const auth = this.deps.authorizations.request({
@@ -1282,26 +1467,606 @@ export class ComputerTools {
         }
       },
     });
+    const queuedMessage = `Authorization required: "${auth.title}" is queued for user confirmation. Tell the user briefly what you queued and ask them to click ${auth.allowLabel} or say "go ahead". Do not say it ran yet.`;
+    if (opts.jsonMode) {
+      return Promise.resolve({
+        ok: true,
+        text: JSON.stringify({
+          ok: true,
+          data: {
+            queued: true,
+            authorizationId: auth.id,
+            message: queuedMessage,
+          },
+          text: queuedMessage,
+        }),
+      });
+    }
     return Promise.resolve({
       ok: true,
-      text: `Authorization required: "${auth.title}" is queued for user confirmation. Tell the user briefly what you queued and ask them to click ${auth.allowLabel} or say "go ahead". Do not say it ran yet.`,
+      text: queuedMessage,
     });
   }
 
-  async run(call: ToolCall, context: { turn: number; signal?: AbortSignal } = { turn: 0 }): Promise<ToolResult> {
+  private async resolveMachineCwd(args: Record<string, unknown>): Promise<string | undefined> {
+    const projArg = typeof args["project"] === "string" ? args["project"].trim() : "";
+    if (projArg && this.deps.ancilla) {
+      const proj = await this.deps.ancilla.resolveProjectPath(projArg).catch(() => null);
+      if (proj && (await isExistingDir(proj.cwd))) {
+        return proj.cwd;
+      }
+    }
+    const depCwd = this.deps.projectCwd?.()?.trim();
+    if (depCwd && (await isExistingDir(depCwd))) {
+      return depCwd;
+    }
+    if (this.deps.ancilla) {
+      const cur = await this.deps.ancilla.currentProjectPath().catch(() => null);
+      if (cur && (await isExistingDir(cur.cwd))) {
+        return cur.cwd;
+      }
+    }
+    return undefined;
+  }
+
+  private async preEvaluateBatchSteps(
+    service: MachineControlService,
+    rawSteps: unknown[],
+    ctx: MachineCallerContext,
+  ): Promise<{
+    deniedReason: string | null;
+    forcePrompt: boolean;
+    confirmReason?: string;
+    preEvaluatedForcePromptEntries: Array<{
+      action: string;
+      approvalHash?: string;
+      args?: Record<string, unknown>;
+      axLabel?: string;
+    }>;
+  }> {
+    let axSnap: AxSnapshot | null | undefined = undefined;
+    let forcePrompt = false;
+    let confirmReason: string | undefined;
+    const preEvaluatedForcePromptEntries: Array<{
+      action: string;
+      approvalHash?: string;
+      args?: Record<string, unknown>;
+      axLabel?: string;
+    }> = [];
+
+    for (const rawStep of rawSteps) {
+      if (typeof rawStep !== "object" || rawStep === null || Array.isArray(rawStep)) continue;
+      const normalized = normalizeBatchStepForGate(rawStep as Record<string, unknown>);
+      if (!normalized) continue;
+
+      if (normalized.canonicalTool === "machine_ax") {
+        const axAct = resolveAxAction(normalized.args);
+        const hasRef =
+          (normalized.args["ref"] ??
+            normalized.args["elementRef"] ??
+            normalized.args["targetRef"] ??
+            normalized.args["id"] ??
+            normalized.args["elementId"]) !== undefined;
+        if (
+          (axAct === "ax_press" || axAct === "ax_type" || axAct === "ax_focus") &&
+          hasRef &&
+          axSnap === undefined
+        ) {
+          axSnap = await service
+            .getBackend()
+            .queryAccessibility({})
+            .catch(() => null);
+        }
+      }
+
+      const checkInput = buildMachineSafetyCheckInput(
+        normalized.canonicalTool,
+        normalized.args,
+        ctx,
+        axSnap ?? null,
+      );
+      if (!checkInput) continue;
+      const evalRes = await service.evaluateSafety(checkInput);
+      if (evalRes.verdict === "deny") {
+        return {
+          deniedReason: evalRes.reason || "Batch step denied by safety gate",
+          forcePrompt: false,
+          preEvaluatedForcePromptEntries: [],
+        };
+      }
+      if (evalRes.verdict === "confirm" && (!this.deps.isPreAuthorized() || evalRes.forcePrompt)) {
+        forcePrompt = true;
+        if (!confirmReason) confirmReason = evalRes.reason;
+        if (evalRes.forcePrompt) {
+          const axLabel =
+            normalized.canonicalTool === "machine_ax" &&
+            checkInput.args?.["ref"] === undefined &&
+            typeof checkInput.label === "string" &&
+            checkInput.label.trim()
+              ? checkInput.label.trim()
+              : undefined;
+          preEvaluatedForcePromptEntries.push({
+            action: checkInput.action,
+            ...(evalRes.approvalHash ? { approvalHash: evalRes.approvalHash } : {}),
+            ...(checkInput.args ? { args: checkInput.args } : {}),
+            ...(axLabel !== undefined ? { axLabel } : {}),
+          });
+        }
+      }
+    }
+
+    return {
+      deniedReason: null,
+      forcePrompt,
+      ...(confirmReason ? { confirmReason } : {}),
+      preEvaluatedForcePromptEntries,
+    };
+  }
+
+  private async runMachineTool(
+    name: string,
+    rawArgs: Record<string, unknown>,
+    context: { turn: number; signal?: AbortSignal },
+  ): Promise<ComputerToolResult> {
+    const service = this.resolveMachineControl();
+    if (!service) {
+      return toComputerToolResult({
+        ok: false,
+        data: {},
+        error: {
+          code: "machine_control_unavailable",
+          message: "MachineControlService is not configured in this context.",
+          retryable: false,
+        },
+      });
+    }
+
+    const resolvedTop = resolveMachineToolAlias(name, rawArgs);
+    const canonicalTool = resolvedTop ? resolvedTop.canonicalTool : name;
+    const cwd = await this.resolveMachineCwd(rawArgs);
+    const leaseTimeoutMs =
+      typeof rawArgs["leaseTimeoutMs"] === "number" && Number.isFinite(rawArgs["leaseTimeoutMs"]) && rawArgs["leaseTimeoutMs"] >= 0
+        ? rawArgs["leaseTimeoutMs"]
+        : undefined;
+    const noWait = typeof rawArgs["noWait"] === "boolean" ? rawArgs["noWait"] : undefined;
+
+    const effectiveArgs: Record<string, unknown> = { ...(resolvedTop ? resolvedTop.args : rawArgs) };
+    if (
+      canonicalTool === "machine_terminal_exec" &&
+      typeof effectiveArgs["project"] === "string" &&
+      effectiveArgs["cwd"] === undefined &&
+      effectiveArgs["workingDirectory"] === undefined &&
+      effectiveArgs["dir"] === undefined &&
+      cwd
+    ) {
+      effectiveArgs["cwd"] = cwd;
+    }
+
+    const preApprovedForcePrompts: Array<{
+      key: string;
+      digestKey: string;
+      action: string;
+      axLabel?: string;
+      axTextLength?: number;
+    }> = [];
+    const recordPreApprovedForcePrompt = (
+      action: string,
+      approvalHash: string | undefined,
+      checkArgs?: Record<string, unknown>,
+      axLabel?: string,
+    ): void => {
+      const digestKey = computeSafetyHash(action, checkArgs);
+      const key = approvalHash || digestKey;
+      const axLabelNorm = typeof axLabel === "string" && axLabel.trim() ? axLabel.trim().toLowerCase() : undefined;
+      const axTextLen =
+        axLabelNorm !== undefined && action === "ax_type" && typeof checkArgs?.["text"] === "string"
+          ? checkArgs["text"].length
+          : undefined;
+      preApprovedForcePrompts.push({
+        key,
+        digestKey,
+        action,
+        ...(axLabelNorm !== undefined ? { axLabel: axLabelNorm } : {}),
+        ...(axTextLen !== undefined ? { axTextLength: axTextLen } : {}),
+      });
+    };
+    const consumePreApprovedForcePrompt = (req: {
+      action: string;
+      approvalHash?: string;
+      args?: Record<string, unknown>;
+      targetElementName?: string;
+    }): boolean => {
+      const digestKey = computeSafetyHash(req.action, req.args);
+      const key = req.approvalHash || digestKey;
+      let idx = preApprovedForcePrompts.findIndex((e) => e.key === key || (req.approvalHash ? e.digestKey === digestKey : false));
+      if (idx < 0 && typeof req.targetElementName === "string") {
+        const targetLow = req.targetElementName.toLowerCase();
+        idx = preApprovedForcePrompts.findIndex(
+          (e) =>
+            e.axLabel !== undefined &&
+            e.action === req.action &&
+            targetLow.includes(e.axLabel) &&
+            (e.action !== "ax_type" || e.axTextLength === undefined || req.args?.["textLength"] === e.axTextLength),
+        );
+      }
+      if (idx >= 0) {
+        preApprovedForcePrompts.splice(idx, 1);
+        return true;
+      }
+      return false;
+    };
+
+    let batchResumeIndex = 0;
+
+    const machineCtx = createAssistantMachineContext({
+      authorizations: this.deps.authorizations,
+      isPreAuthorized: this.deps.isPreAuthorized,
+      turn: context.turn,
+      ...(cwd ? { cwd } : {}),
+      ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+      ...(noWait !== undefined ? { noWait } : {}),
+      ...(context.signal ? { signal: context.signal } : {}),
+      executeDeferred: async (approvedReq) => {
+        if (approvedReq.forcePrompt) {
+          recordPreApprovedForcePrompt(
+            approvedReq.action,
+            approvedReq.approvalHash,
+            approvedReq.args,
+            approvedReq.targetElementName,
+          );
+        }
+        const execArgs =
+          canonicalTool === "machine_batch" && Array.isArray(effectiveArgs["steps"]) && batchResumeIndex > 0
+            ? { ...effectiveArgs, steps: (effectiveArgs["steps"] as unknown[]).slice(batchResumeIndex) }
+            : effectiveArgs;
+        const res = await executeMachineTool(service, name, execArgs, oneShotApprovedCtx);
+        if (res.ok && res.data["queued"] === true && typeof res.data["stoppedAtIndex"] === "number") {
+          batchResumeIndex += res.data["stoppedAtIndex"];
+        }
+        return { ok: res.ok, message: formatMachineToolResultText(res) };
+      },
+    });
+
+    const oneShotApprovedCtx: MachineCallerContext = {
+      callerType: "assistant",
+      callerId: "ancilla-assistant",
+      ...(cwd ? { cwd } : {}),
+      turn: context.turn,
+      preAuthorized: true,
+      approvalMode: "allowAll",
+      ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+      ...(noWait !== undefined ? { noWait } : {}),
+      ...(context.signal ? { signal: context.signal } : {}),
+      authorize: async (req) => {
+        if (req.forcePrompt && !consumePreApprovedForcePrompt(req)) {
+          return machineCtx.authorize(req);
+        }
+        return {
+          approved: true,
+          scope: "once",
+          ...(req.approvalHash ? { approvedHash: req.approvalHash } : {}),
+          reason: "approved",
+        };
+      },
+    };
+
+    const isEmergencyStopTool = canonicalTool === "machine_emergency_stop";
+    const isReleaseAllCall =
+      (canonicalTool === "machine_mouse" || canonicalTool === "machine_keyboard") &&
+      typeof effectiveArgs["action"] === "string" &&
+      effectiveArgs["action"].trim().toLowerCase() === "release_all";
+
+    if (service.getEmergencyStopController().isHalted() && !isEmergencyStopTool && !isReleaseAllCall) {
+      const res = await executeMachineTool(service, name, effectiveArgs, machineCtx);
+      return toComputerToolResult(res);
+    }
+
+    // Pre-validate machine_windows open_app target (control chars & URI scheme) BEFORE queueing/executing
+    if (canonicalTool === "machine_windows" && isWindowsOpenAppAction(effectiveArgs)) {
+      const openCheck = validateOpenTargetArgs(effectiveArgs);
+      if (!openCheck.ok) {
+        return toComputerToolResult({
+          ok: false,
+          data: {},
+          error: {
+            code: openCheck.code,
+            message: openCheck.message,
+            retryable: false,
+          },
+        });
+      }
+    }
+
+    // Pre-validate machine_batch structure & nested/open_app steps BEFORE shouldQueueMutating / queueOrAuthorize
+    if (canonicalTool === "machine_batch") {
+      const rawSteps = effectiveArgs["steps"];
+      if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+        return toComputerToolResult({
+          ok: false,
+          data: {},
+          error: {
+            code: "invalid_arguments",
+            message: "machine_batch requires a non-empty steps array",
+            retryable: false,
+          },
+        });
+      }
+      const serviceMax = typeof service.getMaxBatchSteps === "function" ? service.getMaxBatchSteps() : 25;
+      const maxSteps = machineCtx.policy?.maxBatchSteps ?? serviceMax ?? 25;
+      if (rawSteps.length > maxSteps) {
+        return toComputerToolResult({
+          ok: false,
+          data: { stepCount: rawSteps.length, maxBatchSteps: maxSteps },
+          error: {
+            code: "batch_limit_exceeded",
+            message: `Batch step count ${rawSteps.length} exceeds limit ${maxSteps}`,
+            retryable: false,
+          },
+        });
+      }
+      for (let i = 0; i < rawSteps.length; i += 1) {
+        const rawStep = rawSteps[i];
+        const rawProto = typeof rawStep === "object" && rawStep !== null ? Object.getPrototypeOf(rawStep) : null;
+        if (
+          typeof rawStep !== "object" ||
+          rawStep === null ||
+          Array.isArray(rawStep) ||
+          (rawProto !== Object.prototype && rawProto !== null)
+        ) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "invalid_arguments",
+              message: `Batch step ${i} must be an object`,
+              retryable: false,
+            },
+          });
+        }
+        const normalizedStep = normalizeBatchStepForGate(rawStep as Record<string, unknown>);
+        if (!normalizedStep) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "invalid_arguments",
+              message: `Batch step ${i} is missing a valid tool or action`,
+              retryable: false,
+            },
+          });
+        }
+        if (normalizedStep.invalidActionKind) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "invalid_arguments",
+              message: `Invalid action kind "${normalizedStep.rawTool}" in batch step ${i}`,
+              retryable: false,
+            },
+          });
+        }
+        if (normalizedStep.unknown) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "unknown_tool",
+              message: `Unknown machine tool: ${normalizedStep.rawTool}`,
+              retryable: false,
+            },
+          });
+        }
+        const rawToolLow = normalizedStep.rawTool.trim().toLowerCase();
+        const actFieldLow =
+          typeof normalizedStep.args["action"] === "string" ? normalizedStep.args["action"].trim().toLowerCase() : "";
+        const kindFieldLow =
+          typeof normalizedStep.args["kind"] === "string" ? normalizedStep.args["kind"].trim().toLowerCase() : "";
+        const isNestedActBatch =
+          (rawToolLow === "machine_act" || rawToolLow === "act") &&
+          (actFieldLow === "batch" ||
+            actFieldLow === "machine_batch" ||
+            kindFieldLow === "batch" ||
+            kindFieldLow === "machine_batch");
+        if (normalizedStep.canonicalTool === "machine_batch" || isNestedActBatch) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "invalid_arguments",
+              message: `Nested "${normalizedStep.rawTool}" is not allowed inside machine_batch`,
+              retryable: false,
+            },
+          });
+        }
+        if (normalizedStep.canonicalTool === "machine_windows" && isWindowsOpenAppAction(normalizedStep.args)) {
+          const openCheck = validateOpenTargetArgs(normalizedStep.args);
+          if (!openCheck.ok) {
+            return toComputerToolResult({
+              ok: false,
+              data: {},
+              error: {
+                code: openCheck.code,
+                message: openCheck.message,
+                retryable: false,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const mutating = isMutatingMachineCall(canonicalTool, effectiveArgs);
+    let batchForcePrompt = false;
+    let singleForcePrompt = false;
+    let batchConfirmReason: string | undefined;
+    let singleConfirmReason: string | undefined;
+
+    if (canonicalTool === "machine_batch") {
+      const batchSafety = await this.preEvaluateBatchSteps(
+        service,
+        effectiveArgs["steps"] as unknown[],
+        machineCtx,
+      );
+      if (batchSafety.deniedReason) {
+        return toComputerToolResult({
+          ok: false,
+          data: {},
+          error: {
+            code: "safety_denied",
+            message: batchSafety.deniedReason,
+            retryable: false,
+          },
+        });
+      }
+      batchForcePrompt = batchSafety.forcePrompt;
+      batchConfirmReason = batchSafety.confirmReason;
+      if (batchForcePrompt) {
+        for (const entry of batchSafety.preEvaluatedForcePromptEntries) {
+          recordPreApprovedForcePrompt(entry.action, entry.approvalHash, entry.args, entry.axLabel);
+        }
+      }
+    } else if (mutating && !this.deps.isPreAuthorized()) {
+      let axSnap: AxSnapshot | null = null;
+      if (canonicalTool === "machine_ax") {
+        const axAct = resolveAxAction(effectiveArgs);
+        const hasRef =
+          (effectiveArgs["ref"] ??
+            effectiveArgs["elementRef"] ??
+            effectiveArgs["targetRef"] ??
+            effectiveArgs["id"] ??
+            effectiveArgs["elementId"]) !== undefined;
+        if ((axAct === "ax_press" || axAct === "ax_type" || axAct === "ax_focus") && hasRef) {
+          const tableId = typeof effectiveArgs["tableId"] === "string" ? effectiveArgs["tableId"] : undefined;
+          axSnap =
+            service.getLastAxSnapshot(tableId) ??
+            (await service
+              .getBackend()
+              .queryAccessibility({})
+              .catch(() => null));
+        }
+      }
+      const checkInput = buildMachineSafetyCheckInput(canonicalTool, effectiveArgs, machineCtx, axSnap);
+      if (checkInput) {
+        const evalRes = await service.evaluateSafety(checkInput);
+        if (evalRes.verdict === "deny") {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "safety_denied",
+              message: evalRes.reason || "Action denied by safety gate",
+              retryable: false,
+            },
+          });
+        }
+        if (evalRes.verdict === "confirm" && evalRes.forcePrompt) {
+          singleConfirmReason = evalRes.reason;
+          singleForcePrompt = true;
+          const axLabel =
+            canonicalTool === "machine_ax" &&
+            checkInput.args?.["ref"] === undefined &&
+            typeof checkInput.label === "string" &&
+            checkInput.label.trim()
+              ? checkInput.label.trim()
+              : undefined;
+          recordPreApprovedForcePrompt(checkInput.action, evalRes.approvalHash, checkInput.args, axLabel);
+        }
+      }
+    }
+
+    const shouldQueueMutating =
+      (mutating && !this.deps.isPreAuthorized()) || (canonicalTool === "machine_batch" && batchForcePrompt);
+
+    if (shouldQueueMutating) {
+      const actLabel =
+        canonicalTool === "machine_ax"
+          ? resolveAxAction(effectiveArgs)
+          : typeof effectiveArgs["action"] === "string"
+            ? effectiveArgs["action"]
+            : canonicalTool;
+      const cmdLabel =
+        typeof effectiveArgs["command"] === "string"
+          ? effectiveArgs["command"]
+          : typeof effectiveArgs["cmd"] === "string"
+            ? effectiveArgs["cmd"]
+            : typeof effectiveArgs["script"] === "string"
+              ? effectiveArgs["script"]
+              : undefined;
+      const pathLabel =
+        typeof effectiveArgs["path"] === "string"
+          ? effectiveArgs["path"]
+          : typeof effectiveArgs["filePath"] === "string"
+            ? effectiveArgs["filePath"]
+            : typeof effectiveArgs["targetPath"] === "string"
+              ? effectiveArgs["targetPath"]
+              : typeof effectiveArgs["from"] === "string"
+                ? effectiveArgs["from"]
+                : undefined;
+      const title =
+        canonicalTool === "machine_terminal_exec" && cmdLabel !== undefined
+          ? `Run command: ${cmdLabel.slice(0, 72)}`
+          : canonicalTool === "machine_fs_ops" && pathLabel !== undefined
+            ? `${actLabel} ${basename(pathLabel)}`
+            : canonicalTool === "machine_batch"
+              ? `Run machine_batch (${Array.isArray(effectiveArgs["steps"]) ? effectiveArgs["steps"].length : 0} steps)`
+              : `${canonicalTool}: ${actLabel}`;
+      const detail =
+        batchConfirmReason ||
+        singleConfirmReason ||
+        (cmdLabel !== undefined
+          ? `${cmdLabel}${cwd ? `\ncwd: ${cwd}` : ""}`
+          : pathLabel !== undefined
+            ? pathLabel
+            : JSON.stringify(effectiveArgs).slice(0, 240));
+
+      return await this.queueOrAuthorize({
+        title,
+        detail,
+        turn: context.turn,
+        forcePrompt: canonicalTool === "machine_batch" ? batchForcePrompt : singleForcePrompt,
+        jsonMode: true,
+        execute: async () => {
+          const execArgs =
+            canonicalTool === "machine_batch" && Array.isArray(effectiveArgs["steps"]) && batchResumeIndex > 0
+              ? { ...effectiveArgs, steps: (effectiveArgs["steps"] as unknown[]).slice(batchResumeIndex) }
+              : effectiveArgs;
+          const res = await executeMachineTool(service, name, execArgs, oneShotApprovedCtx);
+          if (!res.ok) {
+            throw new Error(res.error?.message || res.text || "Action failed");
+          }
+          if (res.data["queued"] === true && typeof res.data["stoppedAtIndex"] === "number") {
+            batchResumeIndex += res.data["stoppedAtIndex"];
+          }
+          return formatMachineToolResultText(res);
+        },
+      });
+    }
+
+    const res = await executeMachineTool(service, name, effectiveArgs, machineCtx);
+    if (res.ok && res.data["queued"] === true && typeof res.data["stoppedAtIndex"] === "number") {
+      batchResumeIndex += res.data["stoppedAtIndex"];
+    }
+    return toComputerToolResult(res);
+  }
+
+  async run(call: ToolCall, context: { turn: number; signal?: AbortSignal } = { turn: 0 }): Promise<ComputerToolResult> {
     const args = parseArgs(call);
     try {
+      if (MACHINE_TOOL_NAMES.has(call.name)) {
+        return await this.runMachineTool(call.name, args, context);
+      }
       switch (call.name) {
         case "ancilla_control":
           return await this.runAncillaControl(args, context.turn);
         case "terminal_exec":
           return await this.runTerminalExec(args, context);
         case "terminal_session":
-          return await this.runTerminalSession(args, context.turn);
+          return await this.runTerminalSession(args, context);
         case "fs_ops":
-          return await this.runFsOps(args, context.turn);
+          return await this.runFsOps(args, context);
         case "computer_use":
-          return await this.runComputerUse(args, context.turn);
+          return await this.runComputerUse(args, context);
         default:
           return { ok: false, text: `Unknown computer tool: ${call.name}` };
       }
@@ -1314,7 +2079,7 @@ export class ComputerTools {
    * Unified gateway invoked by `control_app` for talkers and connected turns so even small local
    * models with the pinned `TALKER_TOOL_NAMES` set have complete app, terminal, fs, and computer control.
    */
-  async runControlAppExtension(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ToolResult | null> {
+  async runControlAppExtension(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ComputerToolResult | null> {
     const rawAction = str(args["action"], 80).toLowerCase();
     const rawParams = obj(args["params"]);
     const value = str(args["value"], 4000);
@@ -1327,6 +2092,33 @@ export class ComputerTools {
       }
     }
     const params: Record<string, unknown> = { ...topLevelExtras, ...rawParams };
+
+    if (rawAction === "emergency_stop" || rawAction === "machine_emergency_stop") {
+      if (this.resolveMachineControl()) {
+        const subAct = str(params["action"] ?? label, 30).toLowerCase() || "trigger";
+        const reason = str(params["reason"] ?? value, 500);
+        return this.runMachineTool(
+          "machine_emergency_stop",
+          { ...params, action: subAct, ...(reason ? { reason } : {}) },
+          context,
+        );
+      }
+      return null;
+    }
+
+    if (rawAction === "machine" || rawAction.startsWith("machine_")) {
+      if (!this.resolveMachineControl()) {
+        return { ok: false, text: "MachineControlService is not configured in this context." };
+      }
+      const rawVerb = rawAction.startsWith("machine_")
+        ? rawAction
+        : str(params["tool"] ?? params["action"] ?? label ?? value, 80).toLowerCase() || "observe";
+      const resolved = resolveMachineToolAlias(rawVerb, params);
+      if (resolved && MACHINE_TOOL_NAMES.has(resolved.canonicalTool)) {
+        return this.runMachineTool(resolved.canonicalTool, resolved.args, context);
+      }
+      return { ok: false, text: `Unknown machine action "${rawVerb}".` };
+    }
 
     if (rawAction === "ancilla") {
       const subAction = str(params["action"] ?? params["subAction"] ?? label ?? value, 80);
@@ -1370,7 +2162,7 @@ export class ComputerTools {
             action: subSessionAction || "list",
             ...(value && !params["command"] && !params["input"] ? { command: value, input: value } : {}),
           },
-          context.turn,
+          context,
         );
       }
       const cmd = str(params["command"] ?? value ?? label, 4000);
@@ -1383,7 +2175,7 @@ export class ComputerTools {
         action: fsAction,
       };
       if (!fsArgs["path"] && value) fsArgs["path"] = value;
-      return this.runFsOps(fsArgs, context.turn);
+      return this.runFsOps(fsArgs, context);
     }
     if (rawAction === "computer") {
       const compAction = str(params["action"] ?? params["subAction"] ?? label, 50).toLowerCase() || "capabilities";
@@ -1396,7 +2188,19 @@ export class ComputerTools {
         if (!compArgs["target"]) compArgs["target"] = value;
         if (!compArgs["service"]) compArgs["service"] = value;
       }
-      return this.runComputerUse(compArgs, context.turn);
+      if (this.resolveMachineControl() && EXTENDED_COMPUTER_MACHINE_VERBS.has(compAction)) {
+        const compBaseArgs: Record<string, unknown> = { ...params };
+        if (value) {
+          if (!compBaseArgs["query"]) compBaseArgs["query"] = value;
+          if (!compBaseArgs["target"]) compBaseArgs["target"] = value;
+          if (!compBaseArgs["service"]) compBaseArgs["service"] = value;
+        }
+        const resolved = resolveMachineToolAlias(compAction, compBaseArgs);
+        if (resolved) {
+          return this.runMachineTool(resolved.canonicalTool, resolved.args, context);
+        }
+      }
+      return this.runComputerUse(compArgs, context);
     }
 
     // High-ergonomics direct shortcuts for small talker models and connected chat
@@ -1555,7 +2359,7 @@ export class ComputerTools {
           ...params,
           ...(value && !params["query"] && !params["service"] ? { query: value, service: value } : {}),
         },
-        context.turn,
+        context,
       );
     }
     return null;
@@ -1582,9 +2386,29 @@ export class ComputerTools {
     });
   }
 
-  private async runTerminalExec(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ToolResult> {
+  private async runTerminalExec(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ComputerToolResult> {
     const command = str(args["command"], 4000);
     if (!command) return { ok: false, text: "Provide a command to execute." };
+    if (this.resolveMachineControl()) {
+      const cwd = await this.resolveBaseCwd(str(args["project"], 160), str(args["cwd"], 600));
+      const timeoutMs = num(args["timeoutMs"], 30_000, 500, 300_000);
+      const rawEnv = obj(args["env"]);
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawEnv)) {
+        if (typeof v === "string") env[k] = v;
+      }
+      return this.runMachineTool(
+        "machine_terminal_exec",
+        {
+          ...args,
+          command,
+          cwd,
+          timeoutMs,
+          ...(Object.keys(env).length > 0 ? { env } : {}),
+        },
+        context,
+      );
+    }
     if (CATASTROPHIC_SHELL_RE.test(command)) {
       return { ok: false, text: "Blocked catastrophic host-destructive shell command." };
     }
@@ -1609,7 +2433,7 @@ export class ComputerTools {
       return `${header}\n${body}`;
     };
 
-    if (looksReadOnlyShellCommand(command) || this.deps.isPreAuthorized()) {
+    if ((Object.keys(env).length === 0 && looksReadOnlyShellCommand(command)) || this.deps.isPreAuthorized()) {
       const res = await this.deps.terminal.exec({
         command,
         cwd,
@@ -1629,8 +2453,16 @@ export class ComputerTools {
     });
   }
 
-  private async runTerminalSession(args: Record<string, unknown>, turn: number): Promise<ToolResult> {
+  private async runTerminalSession(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ComputerToolResult> {
     const action = str(args["action"], 30).toLowerCase();
+    if (this.resolveMachineControl()) {
+      const nextArgs: Record<string, unknown> = { ...args, action };
+      if (action === "start") {
+        nextArgs["cwd"] = await this.resolveBaseCwd(str(args["project"], 160), str(args["cwd"], 600));
+      }
+      return this.runMachineTool("machine_terminal_session", nextArgs, context);
+    }
+    const turn = context.turn;
     if (action === "list") {
       const list = this.deps.terminal.listSessions();
       if (list.length === 0) return { ok: true, text: "No active or recent terminal sessions." };
@@ -1708,10 +2540,42 @@ export class ComputerTools {
     return { ok: false, text: `Unknown terminal_session action "${action}".` };
   }
 
-  private async runFsOps(args: Record<string, unknown>, turn: number): Promise<ToolResult> {
+  private async runFsOps(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ComputerToolResult> {
     const action = str(args["action"], 30).toLowerCase();
     const project = str(args["project"], 160);
-    const target = await this.resolveTargetPath(str(args["path"], 1000), project);
+    const rawPath = str(args["path"], 1000);
+    const target = rawPath ? await this.resolveTargetPath(rawPath, project) : await this.resolveBaseCwd(project);
+
+    if (this.resolveMachineControl()) {
+      if (action === "delete") {
+        const normalized = resolve(target);
+        if (parse(normalized).root === normalized || normalized === "/" || normalized === resolve(os.homedir()) || normalized.length <= 3) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "safety_denied",
+              message: `Refusing to delete protected root/home path "${normalized}".`,
+              retryable: false,
+            },
+          });
+        }
+      }
+      const destRaw = str(args["destination"] ?? args["dest"], 1000);
+      const dest = destRaw ? await this.resolveTargetPath(destRaw, project) : undefined;
+      return this.runMachineTool(
+        "machine_fs_ops",
+        {
+          ...args,
+          action,
+          path: target,
+          ...(dest !== undefined ? { destination: dest } : {}),
+        },
+        context,
+      );
+    }
+
+    const turn = context.turn;
 
     if (READ_ONLY_FS_ACTIONS.has(action)) {
       if (action === "stat") {
@@ -2047,8 +2911,244 @@ export class ComputerTools {
     };
   }
 
-  private async runComputerUse(args: Record<string, unknown>, turn: number): Promise<ToolResult> {
+  private async runComputerUse(args: Record<string, unknown>, context: { turn: number; signal?: AbortSignal }): Promise<ComputerToolResult> {
     const action = str(args["action"], 50).toLowerCase();
+    const turn = context.turn;
+    const mc = this.resolveMachineControl();
+
+    if (mc) {
+      if (action === "capabilities") {
+        const [caps, mCaps] = await Promise.all([this.detectCapabilities(), mc.getCapabilities()]);
+        const installed = Object.entries(caps["binaries"] as Record<string, boolean>)
+          .filter(([, ok]) => ok)
+          .map(([k]) => k);
+        const text = [
+          `Platform: ${caps["platform"]} (${caps["arch"]}) | Desktop Display: ${caps["hasDesktopDisplay"] ? (caps["display"] || caps["waylandDisplay"] || "native") : "headless/none"}`,
+          `Interactive PTY: ${caps["ptyAvailable"] ? "available (python3 pty)" : "pipe fallback"} | Integrated Browser CDP: ${caps["browserAutomation"] ? "available" : "unavailable"}`,
+          `Machine Backend: ax=${mCaps.ax} hid=${mCaps.hid} screen=${mCaps.screenCapture} clipboard=${mCaps.clipboard} windows=${mCaps.windowManage} multiDisplay=${mCaps.multiDisplay}`,
+          `Installed utilities: ${installed.join(", ")}`,
+        ].join("\n");
+        return toComputerToolResult({
+          ok: true,
+          data: { ...caps, machineCapabilities: mCaps },
+          text,
+        });
+      }
+
+      if (action === "system_info") {
+        return this.runMachineTool("machine_system_info", { action: "system_info" }, context);
+      }
+      if (action === "gpu_status") {
+        const sysRes = await mc.getSystemInfo();
+        const sysObj = sysRes.ok ? (sysRes.data["system"] as { gpus?: Array<{ name?: string; memoryTotalMb?: number; memoryUsedMb?: number; utilizationPct?: number }> } | undefined) : undefined;
+        if (sysObj?.gpus && sysObj.gpus.length > 0) {
+          const text = `GPUs:\n${sysObj.gpus.map((g, idx) => `${idx}, ${g.name ?? "GPU"}, ${g.utilizationPct ?? "?"}%, ${g.memoryUsedMb ?? "?"}/${g.memoryTotalMb ?? "?"} MiB`).join("\n")}`;
+          return toComputerToolResult({ ...sysRes, data: { gpus: sysObj.gpus }, text });
+        }
+        // Fallback to nvidia-smi below when backend system info does not include GPU metrics
+      }
+      if (action === "process_list") {
+        return this.runMachineTool(
+          "machine_process",
+          { action: "list", ...(typeof args["query"] === "string" && args["query"].trim() ? { query: args["query"] } : {}) },
+          context,
+        );
+      }
+      if (action === "process_kill") {
+        const pid = num(args["pid"], 0, 0, 4_194_304);
+        if (pid <= 1 || pid === process.pid) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: { code: "safety_denied", message: `Refusing to signal protected PID ${pid}.`, retryable: false },
+          });
+        }
+        const sig = args["signal"] === "SIGKILL" || args["signal"] === "SIGINT" ? args["signal"] : "SIGTERM";
+        return this.runMachineTool("machine_process", { action: "signal", pid, signal: sig }, context);
+      }
+      if (action === "clipboard_read") {
+        return this.runMachineTool("machine_clipboard", { action: "read" }, context);
+      }
+      if (action === "clipboard_write") {
+        return this.runMachineTool("machine_clipboard", { action: "write", text: typeof args["text"] === "string" ? args["text"] : "" }, context);
+      }
+      if (action === "screenshot" && str(args["target"], 40).toLowerCase() !== "browser") {
+        return this.runMachineTool("machine_observe", { includeScreenshot: true, forceImage: true }, context);
+      }
+      if (action === "list_windows") {
+        return this.runMachineTool("machine_windows", { action: "list_windows" }, context);
+      }
+      if (action === "focus_window") {
+        return this.runMachineTool(
+          "machine_windows",
+          {
+            action: "focus_window",
+            ...(typeof args["windowId"] === "string" ? { windowId: args["windowId"] } : {}),
+            ...(typeof args["query"] === "string" ? { title: args["query"] } : {}),
+            ...(typeof args["target"] === "string" && !args["query"] ? { title: args["target"] } : {}),
+            ...(typeof args["pid"] === "number" ? { pid: args["pid"] } : {}),
+          },
+          context,
+        );
+      }
+      if (action === "click" || action === "double_click" || action === "move_mouse" || action === "scroll") {
+        const mappedBtn =
+          args["button"] === 2
+            ? "middle"
+            : args["button"] === 3
+              ? "right"
+              : args["button"] === 1
+                ? "left"
+                : typeof args["button"] === "string"
+                  ? args["button"]
+                  : undefined;
+        const mouseAct = action === "move_mouse" ? "move" : action;
+        const mouseArgs: Record<string, unknown> = {
+          action: mouseAct,
+          coordSpace: typeof args["coordSpace"] === "string" ? args["coordSpace"] : "frame",
+          ...(typeof args["x"] === "number" ? { x: args["x"] } : {}),
+          ...(typeof args["y"] === "number" ? { y: args["y"] } : {}),
+          ...(mappedBtn ? { button: mappedBtn } : {}),
+          ...(action === "scroll" ? { dy: num(args["delta"], 3, -50, 50) } : {}),
+        };
+        return this.runMachineTool("machine_mouse", mouseArgs, context);
+      }
+      if (action === "type_text") {
+        return this.runMachineTool("machine_keyboard", { action: "type_text", text: args["text"] ?? "" }, context);
+      }
+      if (action === "press_key") {
+        return this.runMachineTool("machine_keyboard", { action: "press_key", key: args["key"] ?? "" }, context);
+      }
+      if (action === "open_app" || action === "open_url") {
+        const openCheck = validateOpenTargetArgs(action === "open_url" ? { ...args, kind: "url" } : args);
+        if (!openCheck.ok) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: {
+              code: openCheck.code,
+              message: openCheck.message,
+              retryable: false,
+            },
+          });
+        }
+        const rawTarget = args["target"] ?? args["url"];
+        if (typeof rawTarget === "string" && ASCII_CONTROL_CHARS_RE.test(rawTarget)) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: { code: "invalid_arguments", message: `Invalid control characters in target for ${action}.`, retryable: false },
+          });
+        }
+        const target = str(rawTarget, 500);
+        if (!target) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: { code: "invalid_arguments", message: `Provide target for ${action}.`, retryable: false },
+          });
+        }
+        if (ASCII_CONTROL_CHARS_RE.test(target)) {
+          return toComputerToolResult({
+            ok: false,
+            data: {},
+            error: { code: "invalid_arguments", message: `Invalid control characters in target for ${action}.`, retryable: false },
+          });
+        }
+        if (action === "open_url" || hasUriSchemeRequiringUrlValidation(target)) {
+          try {
+            const parsedUrl = new URL(target);
+            if (!ALLOWED_OPEN_URL_PROTOCOLS.has(parsedUrl.protocol)) {
+              return toComputerToolResult({
+                ok: false,
+                data: {},
+                error: { code: "safety_denied", message: `Unsupported URL protocol "${parsedUrl.protocol}" for ${action}.`, retryable: false },
+              });
+            }
+          } catch {
+            return toComputerToolResult({
+              ok: false,
+              data: {},
+              error: { code: "invalid_arguments", message: `Invalid URL "${target}" for ${action}.`, retryable: false },
+            });
+          }
+        }
+        return this.runMachineTool(
+          "machine_windows",
+          { action: "open_app", target, kind: action === "open_url" ? "url" : "app" },
+          context,
+        );
+      }
+      if (action.startsWith("browser_")) {
+        const avail = await mc.browserAvailable().catch(() => null);
+        if (avail && avail.error?.code !== "delegate_unavailable") {
+          if (!avail.ok) {
+            return toComputerToolResult(avail);
+          }
+          const cdpCtx = createAssistantMachineContext({
+            authorizations: this.deps.authorizations,
+            isPreAuthorized: this.deps.isPreAuthorized,
+            turn,
+            ...(context.signal ? { signal: context.signal } : {}),
+          });
+          if (action === "browser_snapshot") {
+            return toComputerToolResult(await mc.browserSnapshot(cdpCtx));
+          }
+          if (action === "browser_screenshot") {
+            return toComputerToolResult(await mc.browserScreenshot(cdpCtx));
+          }
+          const runMutatingBrowser = async (title: string, detail: string, fn: (oneShotCtx: MachineCallerContext) => Promise<MachineToolResult>) => {
+            const oneShot: MachineCallerContext = {
+              callerType: "assistant",
+              callerId: "ancilla-assistant",
+              turn,
+              preAuthorized: true,
+              approvalMode: "allowAll",
+              ...(context.signal ? { signal: context.signal } : {}),
+              authorize: async (req) =>
+                req.forcePrompt
+                  ? cdpCtx.authorize(req)
+                  : { approved: true, scope: "once", reason: "approved" },
+            };
+            if (!this.deps.isPreAuthorized()) {
+              return this.queueOrAuthorize({
+                title,
+                detail,
+                turn,
+                jsonMode: true,
+                execute: async () => {
+                  const res = await fn(oneShot);
+                  if (!res.ok) throw new Error(res.error?.message || res.text || "Browser action failed");
+                  return formatMachineToolResultText(res);
+                },
+              });
+            }
+            return toComputerToolResult(await fn(oneShot));
+          };
+          if (action === "browser_open") {
+            const url = str(args["target"] ?? args["url"], 1000);
+            if (!url) return toComputerToolResult({ ok: false, data: {}, error: { code: "invalid_arguments", message: "Provide target URL for browser_open." } });
+            return runMutatingBrowser(`Open URL in browser: ${url.slice(0, 64)}`, url, (c) => mc.browserOpen(url, c));
+          }
+          if (action === "browser_click") {
+            const selector = str(args["target"], 400);
+            if (!selector) return toComputerToolResult({ ok: false, data: {}, error: { code: "invalid_arguments", message: "Provide CSS selector in target for browser_click." } });
+            return runMutatingBrowser(`Click browser element: ${selector.slice(0, 60)}`, selector, (c) => mc.browserClick(selector, c));
+          }
+          if (action === "browser_type") {
+            const selector = str(args["target"], 400);
+            const text = typeof args["text"] === "string" ? args["text"] : "";
+            if (!selector) return toComputerToolResult({ ok: false, data: {}, error: { code: "invalid_arguments", message: "Provide CSS selector in target for browser_type." } });
+            return runMutatingBrowser(`Type into browser element: ${selector.slice(0, 60)}`, `${selector} <- ${text.slice(0, 120)}`, (c) => mc.browserType(selector, text, bool(args["submit"], false), c));
+          }
+          if (action === "browser_eval") {
+            const expr = str(args["target"] ?? args["text"], 4000);
+            if (!expr) return toComputerToolResult({ ok: false, data: {}, error: { code: "invalid_arguments", message: "Provide JavaScript expression in target for browser_eval." } });
+            return runMutatingBrowser("Evaluate JS in browser", expr.slice(0, 200), (c) => mc.browserEvaluate(expr, c));
+          }
+        }
+      }
+    }
 
     if (action === "capabilities") {
       const caps = await this.detectCapabilities();
@@ -2570,19 +3670,27 @@ export class ComputerTools {
     }
 
     if (action === "open_app" || action === "open_url") {
-      const target = str(args["target"] ?? args["url"], 500);
-      if (!target) return { ok: false, text: `Provide target for ${action}.` };
-      if (/[\r\n\0]/.test(target)) {
+      const openCheck = validateOpenTargetArgs(action === "open_url" ? { ...args, kind: "url" } : args);
+      if (!openCheck.ok) {
+        return { ok: false, text: openCheck.message };
+      }
+      const rawTarget = args["target"] ?? args["url"];
+      if (typeof rawTarget === "string" && ASCII_CONTROL_CHARS_RE.test(rawTarget)) {
         return { ok: false, text: `Invalid control characters in target for ${action}.` };
       }
-      if (action === "open_url") {
+      const target = str(rawTarget, 500);
+      if (!target) return { ok: false, text: `Provide target for ${action}.` };
+      if (ASCII_CONTROL_CHARS_RE.test(target)) {
+        return { ok: false, text: `Invalid control characters in target for ${action}.` };
+      }
+      if (action === "open_url" || hasUriSchemeRequiringUrlValidation(target)) {
         try {
           const parsedUrl = new URL(target);
-          if (!["http:", "https:", "mailto:"].includes(parsedUrl.protocol)) {
-            return { ok: false, text: `Unsupported URL protocol "${parsedUrl.protocol}" for open_url.` };
+          if (!ALLOWED_OPEN_URL_PROTOCOLS.has(parsedUrl.protocol)) {
+            return { ok: false, text: `Unsupported URL protocol "${parsedUrl.protocol}" for ${action}.` };
           }
         } catch {
-          return { ok: false, text: `Invalid URL "${target}" for open_url.` };
+          return { ok: false, text: `Invalid URL "${target}" for ${action}.` };
         }
       }
       const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "powershell.exe" : (await whichBin("xdg-open"));

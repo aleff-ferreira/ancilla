@@ -1,5 +1,15 @@
 // Formatting and presentation utilities: timestamps, durations, tokens, diffs
-import type { ApprovalRequest, MspItem } from "../types.js";
+import type {
+  ApprovalRequest,
+  MachineActionReceipt,
+  MachineAxElementSummary,
+  MachineControlTier,
+  MachineProcessBind,
+  MachineRect,
+  MachineTurnImage,
+  MachineWindowSummary,
+  MspItem,
+} from "../types.js";
 import { GOAL_TOOLS } from "./goal.js";
 // Compact relative time formatting: "now", "4m", "3h", "2d", "3w", or short calendar date
 export function relativeTime(iso: string | null | undefined, now: number = Date.now()): string {
@@ -248,6 +258,7 @@ export type ToolKind =
   | "plan"
   | "agent"
   | "goal"
+  | "machine"
   | "generic";
 const PATH_KEYS = ["path", "file_path", "filePath", "filename", "file", "target_file", "targetFile"];
 const PATTERN_KEYS = ["pattern", "query", "regex", "search", "q"];
@@ -256,6 +267,9 @@ export function toolKind(tool: string | undefined, args: Record<string, unknown>
   // Muse's goal tools, checked first so `create_goal` never reads as writing a file.
   if (tool && GOAL_TOOLS.has(tool)) {
     return "goal";
+  }
+  if (tool && tool.startsWith("machine_")) {
+    return "machine";
   }
   const extractedTokens = new Set(
     (tool ?? "")
@@ -316,8 +330,294 @@ const VERBS: Record<ToolKind, [string, string]> = {
   plan: ["Updated the plan", "Updating the plan"],
   agent: ["Delegated", "Delegating"],
   goal: ["Updated the goal", "Updating the goal"],
+  machine: ["Controlled machine", "Controlling machine"],
   generic: ["Used", "Using"],
 };
+
+function fmtCoords(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  if (typeof args["x"] === "number" && typeof args["y"] === "number") {
+    return `(${Math.round(args["x"])}, ${Math.round(args["y"])})`;
+  }
+  return null;
+}
+
+function fmtRect(obj: unknown): string | null {
+  if (!obj || typeof obj !== "object") return null;
+  const r = obj as Record<string, unknown>;
+  if (typeof r["width"] === "number" && typeof r["height"] === "number") {
+    const pos = typeof r["x"] === "number" && typeof r["y"] === "number" ? ` @ ${Math.round(r["x"])},${Math.round(r["y"])}` : "";
+    return `${Math.round(r["width"])}×${Math.round(r["height"])}${pos}`;
+  }
+  return null;
+}
+
+function fmtRef(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  const ref = args["ref"];
+  if (typeof ref === "number" && Number.isFinite(ref)) return `#${ref}`;
+  if (typeof ref === "string" && ref.trim()) return ref.trim().startsWith("#") ? ref.trim() : `#${ref.trim()}`;
+  return pickString(args, ["label", "target", "name"]);
+}
+
+function describeMachineTool(
+  tool: string,
+  args: Record<string, unknown> | null,
+  isInProgress: boolean,
+  explanatoryNote: string | null,
+): ToolDescription {
+  const action = pickString(args, ["action"]) ?? "";
+  switch (tool) {
+    case "machine_observe": {
+      const displayId = pickString(args, ["displayId"]);
+      const regionStr = fmtRect(args?.["region"]);
+      const flags = [
+        args?.["axFirst"] === true ? "axFirst" : null,
+        args?.["som"] === true ? "SoM" : null,
+        args?.["diff"] === true || args?.["diffAgainstPrev"] === true ? "diff" : null,
+      ].filter(Boolean);
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Observing screen" : "Observed screen",
+        subject: regionStr ?? displayId ?? "active display",
+        mono: Boolean(regionStr || displayId),
+        note: flags.length > 0 ? flags.join(" · ") : explanatoryNote,
+      };
+    }
+    case "machine_inspect": {
+      const regionStr = fmtRect(args?.["region"] ?? args) ?? pickString(args, ["displayId"]);
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Inspecting region" : "Inspected region",
+        subject: regionStr,
+        mono: true,
+        note: explanatoryNote,
+      };
+    }
+    case "machine_list_displays":
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Listing displays" : "Listed displays",
+        subject: null,
+        mono: false,
+        note: explanatoryNote,
+      };
+    case "machine_ax": {
+      const refLabel = fmtRef(args);
+      if (action === "ax_press" || action === "press") {
+        return { kind: "machine", verb: isInProgress ? "Pressing" : "Pressed", subject: refLabel, mono: true, note: explanatoryNote };
+      }
+      if (action === "ax_type" || action === "type") {
+        const textVal = pickString(args, ["text"]);
+        const preview = textVal ? (textVal.length > 48 ? `${textVal.slice(0, 45)}...` : textVal) : null;
+        return { kind: "machine", verb: isInProgress ? "Typing into" : "Typed into", subject: refLabel, mono: true, note: preview ?? explanatoryNote };
+      }
+      if (action === "ax_focus" || action === "focus") {
+        return { kind: "machine", verb: isInProgress ? "Focusing" : "Focused", subject: refLabel, mono: true, note: explanatoryNote };
+      }
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Querying UI" : "Queried UI",
+        subject: pickString(args, ["name", "query", "role", "label", "windowId"]),
+        mono: false,
+        note: explanatoryNote,
+      };
+    }
+    case "machine_mouse": {
+      const coords = fmtCoords(args);
+      const button = pickString(args, ["button"]);
+      switch (action) {
+        case "double_click":
+          return { kind: "machine", verb: isInProgress ? "Double-clicking" : "Double-clicked", subject: coords, mono: true, note: button };
+        case "move":
+          return { kind: "machine", verb: isInProgress ? "Moving pointer" : "Moved pointer", subject: coords, mono: true, note: explanatoryNote };
+        case "drag": {
+          const fromObj = args?.["from"] as Record<string, unknown> | undefined;
+          const toObj = args?.["to"] as Record<string, unknown> | undefined;
+          const fx = typeof args?.["fromX"] === "number" ? args["fromX"] : typeof fromObj?.["x"] === "number" ? fromObj["x"] : null;
+          const fy = typeof args?.["fromY"] === "number" ? args["fromY"] : typeof fromObj?.["y"] === "number" ? fromObj["y"] : null;
+          const tx = typeof args?.["toX"] === "number" ? args["toX"] : typeof toObj?.["x"] === "number" ? toObj["x"] : null;
+          const ty = typeof args?.["toY"] === "number" ? args["toY"] : typeof toObj?.["y"] === "number" ? toObj["y"] : null;
+          const dragSubject = fx !== null && fy !== null && tx !== null && ty !== null
+            ? `(${Math.round(fx)}, ${Math.round(fy)}) → (${Math.round(tx)}, ${Math.round(ty)})`
+            : coords;
+          return { kind: "machine", verb: isInProgress ? "Dragging" : "Dragged", subject: dragSubject, mono: true, note: button };
+        }
+        case "scroll": {
+          const dir = pickString(args, ["direction"]);
+          const dy = typeof args?.["dy"] === "number" ? `dy=${args["dy"]}` : null;
+          const dx = typeof args?.["dx"] === "number" ? `dx=${args["dx"]}` : null;
+          return { kind: "machine", verb: isInProgress ? "Scrolling" : "Scrolled", subject: dir ?? ([dx, dy].filter(Boolean).join(" ") || coords), mono: true, note: coords };
+        }
+        case "hold_mouse":
+          return { kind: "machine", verb: isInProgress ? "Holding mouse" : "Held mouse", subject: button ?? "left", mono: true, note: coords };
+        case "release_mouse":
+          return { kind: "machine", verb: isInProgress ? "Releasing mouse" : "Released mouse", subject: button ?? "left", mono: true, note: coords };
+        case "release_all":
+          return { kind: "machine", verb: isInProgress ? "Releasing inputs" : "Released inputs", subject: null, mono: false, note: null };
+        default:
+          return {
+            kind: "machine",
+            verb: isInProgress ? "Clicking" : "Clicked",
+            subject: coords ?? button ?? null,
+            mono: true,
+            note: button && button !== "left" && coords ? button : explanatoryNote,
+          };
+      }
+    }
+    case "machine_keyboard": {
+      if (action === "type_text") {
+        const textVal = pickString(args, ["text"]);
+        const preview = textVal ? (textVal.length > 48 ? `${textVal.slice(0, 45)}...` : textVal) : null;
+        return { kind: "machine", verb: isInProgress ? "Typing text" : "Typed text", subject: preview, mono: true, note: explanatoryNote };
+      }
+      if (action === "press_key" || action === "hold_key" || action === "release_key") {
+        const mods = Array.isArray(args?.["modifiers"]) ? (args["modifiers"] as unknown[]).filter((m): m is string => typeof m === "string") : [];
+        const key = pickString(args, ["key"]) ?? (Array.isArray(args?.["keys"]) ? (args["keys"] as unknown[]).filter((k): k is string => typeof k === "string").join("+") : pickString(args, ["keys"]));
+        const combo = key ? [...mods, key].join("+") : null;
+        const verb = action === "hold_key"
+          ? (isInProgress ? "Holding key" : "Held key")
+          : action === "release_key"
+            ? (isInProgress ? "Releasing key" : "Released key")
+            : (isInProgress ? "Pressing key" : "Pressed key");
+        return { kind: "machine", verb, subject: combo, mono: true, note: explanatoryNote };
+      }
+      if (action === "release_all") {
+        return { kind: "machine", verb: isInProgress ? "Releasing keys" : "Released keys", subject: null, mono: false, note: null };
+      }
+      return { kind: "machine", verb: isInProgress ? "Using keyboard" : "Used keyboard", subject: action || null, mono: true, note: explanatoryNote };
+    }
+    case "machine_windows": {
+      const targetWin = pickString(args, ["title", "appName", "windowId", "target", "executable", "command"]);
+      switch (action) {
+        case "list_windows":
+          return { kind: "machine", verb: isInProgress ? "Listing windows" : "Listed windows", subject: null, mono: false, note: explanatoryNote };
+        case "focus_window":
+          return { kind: "machine", verb: isInProgress ? "Focusing window" : "Focused window", subject: targetWin, mono: false, note: explanatoryNote };
+        case "move_resize_window":
+          return { kind: "machine", verb: isInProgress ? "Resizing window" : "Resized window", subject: targetWin ?? fmtRect(args?.["bounds"] ?? args), mono: true, note: explanatoryNote };
+        case "window_state":
+          return { kind: "machine", verb: isInProgress ? "Updating window" : "Updated window", subject: pickString(args, ["state"]) ?? targetWin, mono: false, note: targetWin };
+        case "open_app":
+          return { kind: "machine", verb: isInProgress ? "Opening app" : "Opened app", subject: targetWin, mono: true, note: explanatoryNote };
+        default:
+          return { kind: "machine", verb: isInProgress ? "Managing window" : "Managed window", subject: targetWin, mono: false, note: explanatoryNote };
+      }
+    }
+    case "machine_clipboard":
+      return {
+        kind: "machine",
+        verb: action === "write" ? (isInProgress ? "Writing clipboard" : "Wrote clipboard") : (isInProgress ? "Reading clipboard" : "Read clipboard"),
+        subject: pickString(args, ["kind"]) ?? (action === "write" ? "text" : "auto"),
+        mono: true,
+        note: explanatoryNote,
+      };
+    case "machine_process": {
+      const pidVal = typeof args?.["pid"] === "number" ? `pid ${args["pid"]}` : null;
+      const targetProc = pidVal ?? pickString(args, ["query", "user"]);
+      const verb = action === "signal"
+        ? (isInProgress ? "Signaling process" : "Signaled process")
+        : action === "inspect"
+          ? (isInProgress ? "Inspecting process" : "Inspected process")
+          : (isInProgress ? "Listing processes" : "Listed processes");
+      return { kind: "machine", verb, subject: targetProc, mono: true, note: pickString(args, ["signal"]) ?? explanatoryNote };
+    }
+    case "machine_system_info":
+      return {
+        kind: "machine",
+        verb: action === "env_info"
+          ? (isInProgress ? "Reading environment" : "Read environment")
+          : (isInProgress ? "Reading system info" : "Read system info"),
+        subject: pickString(args, ["filter"]),
+        mono: true,
+        note: explanatoryNote,
+      };
+    case "machine_wait_for": {
+      const waitKind = pickString(args, ["kind"]);
+      const waitTarget = pickString(args, ["text", "contains", "name", "title", "appName"]) ?? (typeof args?.["pid"] === "number" ? `pid ${args["pid"]}` : null);
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Waiting for" : "Waited for",
+        subject: [waitKind, waitTarget].filter(Boolean).join(": ") || null,
+        mono: Boolean(waitTarget),
+        note: explanatoryNote,
+      };
+    }
+    case "machine_batch": {
+      const steps = Array.isArray(args?.["steps"]) ? args["steps"].length : null;
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Running machine batch" : "Ran machine batch",
+        subject: steps !== null ? `${steps} ${steps === 1 ? "step" : "steps"}` : null,
+        mono: false,
+        note: explanatoryNote,
+      };
+    }
+    case "machine_emergency_stop": {
+      const verb = action === "reset"
+        ? (isInProgress ? "Resetting emergency stop" : "Reset emergency stop")
+        : action === "status"
+          ? (isInProgress ? "Checking emergency stop" : "Checked emergency stop")
+          : (isInProgress ? "Triggering emergency stop" : "Triggered emergency stop");
+      return {
+        kind: "machine",
+        verb,
+        subject: pickString(args, ["reason"]),
+        mono: false,
+        note: explanatoryNote,
+      };
+    }
+    case "machine_terminal_exec":
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Running" : "Ran",
+        subject: pickString(args, ["command", "cmd"]),
+        mono: true,
+        note: pickString(args, ["cwd"]) ?? explanatoryNote,
+      };
+    case "machine_terminal_session": {
+      const sessTarget = pickString(args, ["command", "sessionId", "signal"]);
+      return {
+        kind: "machine",
+        verb: action ? `${humanize(action)} terminal` : (isInProgress ? "Terminal session" : "Terminal session"),
+        subject: sessTarget,
+        mono: true,
+        note: explanatoryNote,
+      };
+    }
+    case "machine_fs_ops": {
+      const fsVerbMap: Record<string, [string, string]> = {
+        list: ["Listed", "Listing"],
+        stat: ["Inspected", "Inspecting"],
+        read: ["Read", "Reading"],
+        grep: ["Searched", "Searching"],
+        find: ["Found", "Finding"],
+        write: ["Wrote", "Writing"],
+        edit: ["Edited", "Editing"],
+        mkdir: ["Created folder", "Creating folder"],
+        move: ["Moved", "Moving"],
+        copy: ["Copied", "Copying"],
+        delete: ["Deleted", "Deleting"],
+      };
+      const pair = fsVerbMap[action] ?? ["Accessed", "Accessing"];
+      return {
+        kind: "machine",
+        verb: pair[isInProgress ? 1 : 0],
+        subject: pickPathSubject(args) ?? pickString(args, ["query", "destination", "dest"]),
+        mono: true,
+        note: pickString(args, ["query"]) ?? explanatoryNote,
+      };
+    }
+    default:
+      return {
+        kind: "machine",
+        verb: isInProgress ? "Controlling machine" : "Controlled machine",
+        subject: humanize(tool),
+        mono: false,
+        note: explanatoryNote,
+      };
+  }
+}
 export function describeTool(item: MspItem): ToolDescription {
   const parsedArguments = parseArgs(item.args);
   const detectedKind = toolKind(item.tool, parsedArguments);
@@ -390,6 +690,8 @@ export function describeTool(item: MspItem): ToolDescription {
       }
       return { kind: detectedKind, verb: isInProgress ? "Checking the goal" : "Checked the goal", subject: null, mono: false, note: null };
     }
+    case "machine":
+      return describeMachineTool(item.tool ?? "machine", parsedArguments, isInProgress, explanatoryNote);
     default: {
       const fallbackString = parsedArguments ? Object.values(parsedArguments).find((v): v is string => typeof v === "string" && v.length < 160) : null;
       return {
@@ -709,12 +1011,28 @@ export function describeApproval(request: ApprovalRequest): ApprovalDescription 
     }
     case "process":
       return { title: "Start a process", detail: targetSubject.command ?? targetSubject.target ?? assembledStagesCommand ?? null, mono: true };
-    case "tool":
+    case "tool": {
+      const toolName = targetSubject.toolName ?? request.toolName ?? "tool";
+      if (toolName.startsWith("machine_")) {
+        const parsed = parseArgs(request.rawArgs);
+        const action = pickString(parsed, ["action"]);
+        const desc = describeMachineTool(toolName, parsed, false, null);
+        const actionHint = action ? ` (${action})` : "";
+        const formattedDetail = desc.subject
+          ? `${desc.subject}${request.rawArgs ? `\n${request.rawArgs}` : ""}`
+          : (request.rawArgs ?? null);
+        return {
+          title: `Run ${humanize(toolName).toLowerCase()}${actionHint}`,
+          detail: formattedDetail,
+          mono: true,
+        };
+      }
       return {
-        title: `Use the ${humanize(targetSubject.toolName ?? request.toolName ?? "tool").toLowerCase()} tool`,
+        title: `Use the ${humanize(toolName).toLowerCase()} tool`,
         detail: request.rawArgs ?? null,
         mono: true,
       };
+    }
     default:
       return {
         title: `Allow ${humanize(targetSubject.kind).toLowerCase()}`,
@@ -732,4 +1050,328 @@ export function modelDisplayName(modelId: string | null | undefined): string {
     return "Unknown model";
   }
   return modelId.replace(/-contributor$/i, "");
+}
+
+const SAFE_MACHINE_IMAGE_MIME_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
+const VALID_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+const SAFE_DATA_IMAGE_URI_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/i;
+const MACHINE_CONTROL_TIERS = new Set<MachineControlTier>(["os", "cdp", "ax", "hid"]);
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
+function isFiniteNumber(val: unknown): val is number {
+  return typeof val === "number" && Number.isFinite(val);
+}
+
+/**
+ * Validates raster image MIME types allowed for machine-control image rendering.
+ */
+export function sanitizeMachineImageMimeType(mimeType: unknown): string | null {
+  if (typeof mimeType !== "string") return null;
+  const normalized = mimeType.trim().toLowerCase();
+  return SAFE_MACHINE_IMAGE_MIME_RE.test(normalized) ? normalized : null;
+}
+
+/**
+ * Allows only safe raster `data:image/(png|jpeg|jpg|webp|gif);base64,...` URIs
+ * or same-origin `/api/...` paths. Rejects `javascript:`, `vbscript:`,
+ * `data:image/svg+xml`, `data:text/html`, `//...`, and remote `http(s)://` URLs.
+ */
+export function sanitizeMachineImageSrc(src: unknown): string | null {
+  if (typeof src !== "string") return null;
+  const trimmed = src.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  const dataMatch = SAFE_DATA_IMAGE_URI_RE.exec(trimmed);
+  if (dataMatch) {
+    const payload = dataMatch[2]!;
+    if (!VALID_BASE64_RE.test(payload)) return null;
+    return `data:${dataMatch[1]!.toLowerCase()};base64,${payload}`;
+  }
+  if (!trimmed.startsWith("/api/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return null;
+  }
+  const pathEnd = trimmed.search(/[?#]/);
+  const rawPath = pathEnd === -1 ? trimmed : trimmed.slice(0, pathEnd);
+  if (!rawPath.startsWith("/api/") || rawPath.includes("//") || /%2e/i.test(rawPath)) {
+    return null;
+  }
+  if (rawPath.split("/").some((seg) => seg === "." || seg === "..")) {
+    return null;
+  }
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (
+    !decodedPath.startsWith("/api/") ||
+    decodedPath.includes("\\") ||
+    decodedPath.includes("//") ||
+    /[\u0000-\u001f\u007f]/.test(decodedPath) ||
+    decodedPath.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed, "http://ancilla.local");
+    if (
+      parsed.origin !== "http://ancilla.local" ||
+      !parsed.pathname.startsWith("/api/") ||
+      parsed.pathname.includes("//") ||
+      parsed.pathname.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a validated `<img src>` from a `MachineTurnImage` object, or `null`
+ * if neither `url` nor `base64` passes strict MIME/scheme/base64 checks.
+ */
+export function resolveMachineImageSrc(img: Pick<MachineTurnImage, "mimeType" | "base64" | "url">): string | null {
+  if (typeof img.url === "string" && img.url.trim().length > 0) {
+    return sanitizeMachineImageSrc(img.url);
+  }
+  if (typeof img.base64 === "string") {
+    const trimmed = img.base64.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    if (trimmed.toLowerCase().startsWith("data:")) {
+      const hasExplicitMime = typeof img.mimeType === "string" && img.mimeType.trim().length > 0;
+      if (hasExplicitMime && !sanitizeMachineImageMimeType(img.mimeType)) {
+        return null;
+      }
+      return sanitizeMachineImageSrc(trimmed);
+    }
+    const safeMime = sanitizeMachineImageMimeType(img.mimeType || "image/png");
+    if (!safeMime || !VALID_BASE64_RE.test(trimmed)) return null;
+    return `data:${safeMime};base64,${trimmed}`;
+  }
+  return null;
+}
+
+function parseMachineRect(val: unknown): MachineRect | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const x = val["x"];
+  const y = val["y"];
+  const width = val["width"];
+  const height = val["height"];
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(width) || !isFiniteNumber(height)) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function parseMachineWindowSummary(val: unknown): MachineWindowSummary | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const title = val["title"];
+  const appName = val["appName"];
+  if (typeof title !== "string" || typeof appName !== "string") return undefined;
+  const pid = isFiniteNumber(val["pid"]) ? val["pid"] : undefined;
+  const startTime = isFiniteNumber(val["startTime"]) ? val["startTime"] : undefined;
+  const bounds = parseMachineRect(val["bounds"]);
+  return {
+    id: typeof val["id"] === "string" ? val["id"] : "",
+    title,
+    appName,
+    ...(pid !== undefined ? { pid } : {}),
+    ...(startTime !== undefined ? { startTime } : {}),
+    ...(bounds ? { bounds } : {}),
+  };
+}
+
+function parseMachineAxElementSummary(val: unknown): MachineAxElementSummary | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const ref = val["ref"];
+  const role = val["role"];
+  const name = val["name"];
+  if (!isFiniteNumber(ref) || typeof role !== "string" || typeof name !== "string") {
+    return undefined;
+  }
+  const bounds = parseMachineRect(val["bounds"]);
+  return {
+    ref,
+    role,
+    name,
+    ...(bounds ? { bounds } : {}),
+  };
+}
+
+function parseMachineProcessBind(val: unknown): MachineProcessBind | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const pid = val["pid"];
+  const startTime = val["startTime"];
+  if (!isFiniteNumber(pid) || !isFiniteNumber(startTime)) return undefined;
+  return {
+    pid,
+    startTime,
+    ...(typeof val["windowId"] === "string" ? { windowId: val["windowId"] } : {}),
+    ...(typeof val["appName"] === "string" ? { appName: val["appName"] } : {}),
+  };
+}
+
+function parseMachineTimings(val: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(val)) {
+    if (FORBIDDEN_RECORD_KEYS.has(k)) continue;
+    if (isFiniteNumber(v)) {
+      out[k] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function parseMachineReceipt(val: unknown): MachineActionReceipt | undefined {
+  if (!isPlainObject(val)) return undefined;
+  const action = val["action"];
+  const tier = val["tier"];
+  const elapsedMs = val["elapsedMs"];
+  if (
+    typeof action !== "string" ||
+    action.length === 0 ||
+    typeof tier !== "string" ||
+    !MACHINE_CONTROL_TIERS.has(tier as MachineControlTier) ||
+    !isFiniteNumber(elapsedMs) ||
+    elapsedMs < 0
+  ) {
+    return undefined;
+  }
+  const activeWindow = parseMachineWindowSummary(val["activeWindow"]);
+  const focusedElement = parseMachineAxElementSummary(val["focusedElement"]);
+  const changedRect = parseMachineRect(val["changedRect"]);
+  const targetBound = parseMachineProcessBind(val["targetBound"]);
+  const timings = parseMachineTimings(val["timings"]);
+  return {
+    action,
+    tier: tier as MachineControlTier,
+    elapsedMs,
+    ...(activeWindow ? { activeWindow } : {}),
+    ...(focusedElement ? { focusedElement } : {}),
+    ...(changedRect ? { changedRect } : {}),
+    ...(targetBound ? { targetBound } : {}),
+    ...(timings ? { timings } : {}),
+  };
+}
+
+export interface ParsedMachineToolOutput {
+  ok: boolean;
+  data: Record<string, unknown>;
+  text?: string;
+  narration?: string;
+  receipt?: MachineActionReceipt;
+  error?: { code: string; message: string; retryable?: boolean };
+  imagesCount?: number;
+  images?: MachineTurnImage[];
+}
+
+/**
+ * Safely parses `ApiAgentHost` / MCP serialized `machine_*` tool JSON output without throwing on partial or plain text.
+ */
+export function parseMachineToolOutput(visibleOutput?: string | null): ParsedMachineToolOutput | null {
+  if (!visibleOutput || typeof visibleOutput !== "string") {
+    return null;
+  }
+  const trimmed = visibleOutput.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) {
+    return null;
+  }
+  const rec = parsed;
+  const hasMachineShape =
+    typeof rec["ok"] === "boolean" &&
+    (typeof rec["receipt"] === "object" ||
+      typeof rec["data"] === "object" ||
+      typeof rec["error"] === "object" ||
+      typeof rec["text"] === "string" ||
+      Array.isArray(rec["images"]));
+  if (!hasMachineShape) {
+    return null;
+  }
+
+  const rawData = isPlainObject(rec["data"]) ? rec["data"] : {};
+  const receipt = parseMachineReceipt(rec["receipt"]);
+  const rawError = isPlainObject(rec["error"])
+    ? (rec["error"] as { code?: unknown; message?: unknown; retryable?: unknown })
+    : undefined;
+
+  const rawImages = Array.isArray(rec["images"]) ? rec["images"] : undefined;
+  const images: MachineTurnImage[] | undefined = rawImages
+    ? rawImages
+        .filter((img): img is Record<string, unknown> => isPlainObject(img))
+        .map((img) => {
+          const hasExplicitMime = typeof img["mimeType"] === "string";
+          const safeMime = hasExplicitMime ? sanitizeMachineImageMimeType(img["mimeType"]) : "image/png";
+          const safeUrl = sanitizeMachineImageSrc(img["url"]);
+          const rawBase64 = typeof img["base64"] === "string"
+            ? img["base64"]
+            : typeof img["data"] === "string"
+              ? img["data"]
+              : undefined;
+          let safeBase64: string | undefined;
+          if (typeof rawBase64 === "string") {
+            const trimmedB64 = rawBase64.trim();
+            if (trimmedB64.toLowerCase().startsWith("data:")) {
+              const checkedUri = sanitizeMachineImageSrc(trimmedB64);
+              if (checkedUri && safeMime) {
+                safeBase64 = checkedUri;
+              }
+            } else if (safeMime && VALID_BASE64_RE.test(trimmedB64)) {
+              safeBase64 = trimmedB64;
+            }
+          }
+          const width = isFiniteNumber(img["width"]) && img["width"] >= 0 ? img["width"] : undefined;
+          const height = isFiniteNumber(img["height"]) && img["height"] >= 0 ? img["height"] : undefined;
+          const base64Bytes = isFiniteNumber(img["base64Bytes"]) && img["base64Bytes"] >= 0 ? img["base64Bytes"] : undefined;
+          return {
+            mimeType: safeMime ?? "",
+            ...(safeBase64 !== undefined ? { base64: safeBase64 } : {}),
+            ...(safeUrl !== null ? { url: safeUrl } : {}),
+            ...(width !== undefined ? { width } : {}),
+            ...(height !== undefined ? { height } : {}),
+            ...(typeof img["displayId"] === "string" ? { displayId: img["displayId"] } : {}),
+            ...(base64Bytes !== undefined ? { base64Bytes } : {}),
+          };
+        })
+    : undefined;
+
+  const imagesCount = isFiniteNumber(rec["imagesCount"]) && rec["imagesCount"] >= 0
+    ? rec["imagesCount"]
+    : undefined;
+
+  return {
+    ok: Boolean(rec["ok"]),
+    data: rawData,
+    ...(typeof rec["text"] === "string" ? { text: rec["text"] } : {}),
+    ...(typeof rec["narration"] === "string" ? { narration: rec["narration"] } : {}),
+    ...(receipt ? { receipt } : {}),
+    ...(rawError && typeof rawError.message === "string"
+      ? {
+          error: {
+            code: typeof rawError.code === "string" ? rawError.code : "error",
+            message: rawError.message,
+            ...(typeof rawError.retryable === "boolean" ? { retryable: rawError.retryable } : {}),
+          },
+        }
+      : {}),
+    ...(imagesCount !== undefined ? { imagesCount } : {}),
+    ...(images ? { images } : {}),
+  };
 }

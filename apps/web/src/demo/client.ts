@@ -6,14 +6,16 @@
 import { AncillaError, orchestratorLive, parseModelCatalog, researchLive, selectionRefKey } from "@ancilla/ui";
 import type {
   AccountView, ThreadProvider, ProviderId, AncillaClient, AncillaEvent, ApprovalDecisionInput, ApprovalMode,
-  ApprovalRequest, AttachmentView, CloudRootEntry, DirectoryListing, EnvironmentStatus, EventHandler,
+  ApprovalRequest, AttachmentView, CloudRootEntry, CompanionApprovalDecideResult, ConnectedTurnRequest,
+  ConnectedTurnResult, DirectoryListing, EnvironmentStatus, EventHandler,
   FileContent, FileEntry, FileListing, GitHubRepoList, GoalAction, GoogleDriveFolderList,
-  GoogleDriveSyncResult, LiveView, ModelCatalog, ModelOption,
+  GoogleDriveSyncResult, LiveView, MachineEmergencyStopResetResult, MachineEmergencyStopResult,
+  MachineSafetyCheckInput, MachineSafetyCheckResult, MachineStatusView, ModelCatalog, ModelOption,
   MspItem, OrchestratorAgentSelection, OrchestratorArtifactView, OrchestratorCatalogEntry, OrchestratorCatalogSnapshot,
   OrchestratorCompiledExecutorView, OrchestratorCompiledLeadView, OrchestratorConfigView, OrchestratorDispatchView,
   OrchestratorExecutionRegime, OrchestratorExecutorMode, OrchestratorHedgePolicy, OrchestratorPreset,
   OrchestratorRecoveryPolicy, OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
-  OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess, OutputRange, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
+  OrchestratorVerificationPolicy, OrchestratorWorkspaceAccess, OutputRange, PendingAuthorizationView, PlanUsage, PlanUsageByAccount, ProjectView, ResearchConfig,
   ResearchRunView, ResearchSettings, ResearchWorkerView, SandboxSettings, SessionSummary,
   ShellRun, SkillCatalog, TaskAction, TitleSettings, TranscriptLoad, TurnOptions,
   UsageBucket, UsageReport, UsageThread, ViewEvent, WorkflowAction, YoloSettings,
@@ -111,6 +113,14 @@ export class DemoAncillaClient implements AncillaClient {
   private readonly activeOrchestratorRuns = new Map<string, OrchestratorRunView>();
   private readonly scheduledOrchestratorTimers = new Map<string, ScheduledTimerHandle>();
   private readonly assistantController = new DemoAssistant();
+  private demoMachineStopped = false;
+  private demoMachineHaltedAt: number | null = null;
+  private demoMachineResetAt: number | null = null;
+  private demoMachineReason: string | null = null;
+  private demoMachineTriggerCount = 0;
+  private demoMachineSafetySeq = 0;
+  private demoCompanionSeq = 0;
+  private demoPendingApprovals: PendingAuthorizationView[] = [];
   constructor(readonly scenario: Scenario = "running") {
     const initializedSeed = seed(this.baselineTimestamp, scenario);
 
@@ -2699,6 +2709,170 @@ export class DemoAncillaClient implements AncillaClient {
 
   async assistant<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     return this.assistantController.handle<T>(method, path, body);
+  }
+
+  async getMachineStatus(): Promise<MachineStatusView> {
+    return {
+      ok: true,
+      backend: "mock",
+      capabilities: {
+        ax: true,
+        hid: true,
+        screenCapture: true,
+        clipboard: true,
+        windowManage: true,
+        multiDisplay: false,
+        displayServer: "mock",
+      },
+      emergencyStopped: this.demoMachineStopped,
+      emergencyState: {
+        halted: this.demoMachineStopped,
+        haltedAt: this.demoMachineHaltedAt,
+        reason: this.demoMachineReason,
+        triggeredBy: this.demoMachineStopped ? "demo_user" : null,
+        triggerCount: this.demoMachineTriggerCount,
+        lastResetAt: this.demoMachineResetAt,
+        lastReleasedInputs: [],
+      },
+      heldInputs: [],
+      activeLease: null,
+      boundTarget: null,
+      recentSafetyEvents: [],
+      cachedDisplayFrames: 1,
+      cachedAxTables: 1,
+      disposed: false,
+    };
+  }
+
+  async triggerMachineEmergencyStop(reason?: string): Promise<MachineEmergencyStopResult> {
+    const now = Date.now();
+    const resolvedReason = reason?.trim() || "api_emergency_stop";
+    this.demoMachineStopped = true;
+    this.demoMachineHaltedAt = now;
+    this.demoMachineReason = resolvedReason;
+    this.demoMachineTriggerCount += 1;
+    this.demoMachineSafetySeq += 1;
+    this.dispatchToSubscribers({
+      type: "machine-emergency-stop",
+      halted: true,
+      emergencyStopped: true,
+      state: {
+        halted: true,
+        haltedAt: now,
+        reason: resolvedReason,
+        triggeredBy: "demo_user",
+        triggerCount: this.demoMachineTriggerCount,
+        lastResetAt: this.demoMachineResetAt,
+        lastReleasedInputs: [],
+      },
+      event: {
+        id: this.demoMachineSafetySeq,
+        type: "emergency_triggered",
+        timestampMs: now,
+        reason: resolvedReason,
+      },
+      at: now,
+    });
+    return {
+      ok: true,
+      haltedAt: now,
+      reason: resolvedReason,
+      releasedInputs: [],
+      emergencyStopped: true,
+    };
+  }
+
+  async resetMachineEmergencyStop(): Promise<MachineEmergencyStopResetResult> {
+    const now = Date.now();
+    this.demoMachineStopped = false;
+    this.demoMachineResetAt = now;
+    this.demoMachineSafetySeq += 1;
+    this.dispatchToSubscribers({
+      type: "machine-emergency-stop",
+      halted: false,
+      emergencyStopped: false,
+      state: {
+        halted: false,
+        haltedAt: this.demoMachineHaltedAt,
+        reason: this.demoMachineReason,
+        triggeredBy: null,
+        triggerCount: this.demoMachineTriggerCount,
+        lastResetAt: now,
+        lastReleasedInputs: [],
+      },
+      event: {
+        id: this.demoMachineSafetySeq,
+        type: "emergency_reset",
+        timestampMs: now,
+      },
+      at: now,
+    });
+    return {
+      ok: true,
+      resetAt: now,
+      emergencyStopped: false,
+    };
+  }
+
+  async checkMachineSafety(input: MachineSafetyCheckInput): Promise<MachineSafetyCheckResult> {
+    return {
+      ok: true,
+      verdict: "allow",
+      decision: "allow",
+      blocked: false,
+      requiresConfirmation: false,
+      flagged: false,
+      homoglyphDetected: false,
+      fastPath: true,
+      forcePrompt: false,
+      layer: 3,
+      riskLevel: "low",
+      riskScore: 0,
+      reason: `Demo safety check allowed ${input.action}`,
+    };
+  }
+
+  async sendCompanionTurn(conversationId: string, body: ConnectedTurnRequest): Promise<ConnectedTurnResult> {
+    this.demoCompanionSeq += 2;
+    const seq = this.demoCompanionSeq;
+    const replyText = `Demo mode received "${body.text.trim()}". On a live Ancilla server, connected assistant turns invoke built-in machine_observe, machine_ax, machine_mouse, machine_keyboard, and OS tools.`;
+    this.dispatchToSubscribers({
+      type: "companion-turn",
+      conversationId,
+      turn: seq,
+      role: "assistant",
+      serverSeq: seq,
+      source: body.source ?? "text",
+    });
+    return {
+      ok: true,
+      conversationId,
+      turn: seq,
+      userUtterance: { id: seq - 1, turn: seq, text: body.text, serverSeq: seq - 1 },
+      assistantUtterance: { id: seq, turn: seq, text: replyText, serverSeq: seq },
+      serverSeq: seq,
+      toolsRan: [],
+      pendingApprovals: [...this.demoPendingApprovals],
+      deduplicated: false,
+    };
+  }
+
+  async decideCompanionApproval(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult> {
+    this.demoPendingApprovals = this.demoPendingApprovals.filter((a) => a.id !== approvalId);
+    this.dispatchToSubscribers({
+      type: "companion-approval",
+      current: this.demoPendingApprovals[0] ?? null,
+      pending: [...this.demoPendingApprovals],
+    });
+    return {
+      ok: true,
+      message: allow ? "Approved in demo mode." : "Denied in demo mode.",
+      pending: [...this.demoPendingApprovals],
+    };
+  }
+
+  async listCompanionApprovals(): Promise<PendingAuthorizationView[]> {
+    return [...this.demoPendingApprovals];
   }
 
   async getResearchSettings(): Promise<ResearchSettings> {

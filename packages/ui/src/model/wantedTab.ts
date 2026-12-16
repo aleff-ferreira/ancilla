@@ -1,4 +1,4 @@
-export const ASSISTANT_TABS = ["home", "memory", "tasks", "connectors", "desktop", "persona", "voice", "settings"] as const;
+export const ASSISTANT_TABS = ["home", "chat", "memory", "tasks", "connectors", "desktop", "persona", "voice", "settings"] as const;
 export type AssistantTab = typeof ASSISTANT_TABS[number];
 
 /**

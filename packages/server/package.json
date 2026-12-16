@@ -9,7 +9,7 @@
     "ancilla-server": "dist/src/cli.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs'),p=require('path');fs.mkdirSync(p.dirname('dist/src/machine/backends/linux_worker.py'),{recursive:true});fs.copyFileSync('src/machine/backends/linux_worker.py','dist/src/machine/backends/linux_worker.py')\"",
     "test": "npm run build && node --input-type=commonjs -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('dist/test').filter(f=>f.endsWith('.test.js')&&f!=='voice-brain.test.js').map(f=>'dist/test/'+f);const res=cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'});process.exit(res.status??1)\" && node --test dist/test/voice-brain.test.js",
     "clean": "rimraf dist"
   },

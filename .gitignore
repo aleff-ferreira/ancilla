@@ -77,3 +77,8 @@ apps/android/local.properties
 *.aab
 *.keystore
 *.jks
+
+# Python Bytecode & Held-Out Partial Checkpoints
+__pycache__/
+*.pyc
+scripts/heldout-eval/results/partial/

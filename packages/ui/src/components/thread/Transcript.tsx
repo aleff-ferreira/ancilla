@@ -120,6 +120,7 @@ function generateTurnWorkSummary(items: MspItem[]): string {
   let inspectionCount = 0;
   let queryCount = 0;
   let targetUpdateCount = 0;
+  let machineCount = 0;
   let miscellaneousCount = 0;
 
   for (const it of items) {
@@ -132,6 +133,7 @@ function generateTurnWorkSummary(items: MspItem[]): string {
       else if (toolType === "read" || toolType === "list") inspectionCount += 1;
       else if (toolType === "search" || toolType === "web") queryCount += 1;
       else if (toolType === "goal") targetUpdateCount += 1;
+      else if (toolType === "machine") machineCount += 1;
       else miscellaneousCount += 1;
     }
   }
@@ -142,6 +144,7 @@ function generateTurnWorkSummary(items: MspItem[]): string {
   if (inspectionCount) chunks.push(formatPluralTally(inspectionCount, "file read", "files read"));
   if (queryCount) chunks.push(formatPluralTally(queryCount, "search", "searches"));
   if (targetUpdateCount) chunks.push(formatPluralTally(targetUpdateCount, "goal update", "goal updates"));
+  if (machineCount) chunks.push(formatPluralTally(machineCount, "machine action", "machine actions"));
   if (miscellaneousCount) chunks.push(formatPluralTally(miscellaneousCount, "tool call", "tool calls"));
   return chunks.join(", ");
 }

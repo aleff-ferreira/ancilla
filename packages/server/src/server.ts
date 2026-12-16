@@ -248,6 +248,22 @@ import { BrowseRunner } from "./browser/runner.js";
 import { BrowseAgent } from "./browser/agent.js";
 import { BrowseSites, hostKind, isRestrictedAssistantUrl, originOf } from "./browser/sites.js";
 import { ServiceSurface, type SurfaceGate } from "./browser/surface.js";
+import {
+  createMcpMachineContext,
+  createNodeFsDelegate,
+  executeMachineTool,
+  getMachineToolDefinitions,
+  MachineControlService,
+  mapSessionPolicyToMachinePolicy,
+  resolveMachineToolAlias,
+  toMcpCallResult,
+  toMcpToolDefinitions,
+  type CreateMachineBackendOptions,
+  type MachineBackend,
+  type MachineBackendKind,
+  type MachineSafetyGate,
+  type SafetyCheckInput,
+} from "./machine/index.js";
 import { AuditLog } from "./connectors/audit.js";
 import { ConnectorAgent } from "./connectors/agent.js";
 import { makeOpener } from "./connectors/connection.js";
@@ -422,6 +438,10 @@ export interface ServerOptions {
   backupDir?: string;
   localRuntime?: LocalRuntimeManager | null;
   readCodexQuota?: (accountId: string | null) => Promise<SubscriptionUsage | null>;
+  machineControl?: MachineControlService;
+  machineBackend?: MachineBackend | MachineBackendKind;
+  machineBackendOptions?: Omit<CreateMachineBackendOptions, "kind">;
+  machineEscapeMonitor?: boolean;
 }
 
 interface StartToken {
@@ -1249,6 +1269,10 @@ export class AncillaServer {
       | "backupDir"
       | "localRuntime"
       | "readCodexQuota"
+      | "machineControl"
+      | "machineBackend"
+      | "machineBackendOptions"
+      | "machineEscapeMonitor"
     >
   > &
     Pick<
@@ -1317,6 +1341,11 @@ export class AncillaServer {
   private authorizationHub: AuthorizationHub | null = null;
   private launchManager: LaunchManager | null = null;
   private readonly terminalSessions = new TerminalSessionManager();
+  private readonly machineBackendOption?: MachineBackend | MachineBackendKind;
+  private readonly machineBackendOptions?: Omit<CreateMachineBackendOptions, "kind">;
+  private readonly machineEscapeMonitorOption?: boolean;
+  private machineControl: MachineControlService | null = null;
+  private machineStopUnsub: (() => void) | null = null;
   private readonly researchEngine: ResearchEngine;
   private readonly researchMaxWorkers: number | undefined;
   private readonly researchStartupOverride: { option: number | undefined; env: string | undefined };
@@ -1357,6 +1386,12 @@ export class AncillaServer {
     this.readCodexQuotaFn = serverOpts.readCodexQuota;
     this.providerHostFactory = serverOpts.providerHostFactory;
     this.masterKey = serverOpts.masterKey ?? null;
+    this.machineBackendOption = serverOpts.machineBackend;
+    this.machineBackendOptions = serverOpts.machineBackendOptions;
+    this.machineEscapeMonitorOption = serverOpts.machineEscapeMonitor;
+    if (serverOpts.machineControl) {
+      this.attachMachineControl(serverOpts.machineControl);
+    }
 
     this.hostStartTimeoutMs = resolveHostStartTimeoutMs({
       option: serverOpts.hostStartTimeoutMs,
@@ -2193,6 +2228,7 @@ export class AncillaServer {
           terminal: this.terminalSessions,
           ancilla: this.ancillaControlBridge(),
           authorizations: this.authorizationsFor(),
+          machineControl: () => this.machineControlFor(),
           isPreAuthorized: () => {
             try {
               return this.store.getYoloSettings().enabled;
@@ -2210,7 +2246,7 @@ export class AncillaServer {
             turn: ev.turn,
             role: ev.role,
             serverSeq: ev.serverSeq,
-            source: "voice",
+            source: ev.source ?? "voice",
           });
         },
         onUiContextChange: (update) => {
@@ -3448,6 +3484,94 @@ export class AncillaServer {
         }
       },
     };
+  }
+
+  get machineControlService(): MachineControlService {
+    return this.machineControlFor();
+  }
+
+  get machineSafety(): MachineSafetyGate {
+    return this.machineControlFor().safety;
+  }
+
+  private attachMachineControl(svc: MachineControlService): MachineControlService {
+    this.machineControl = svc;
+    this.machineStopUnsub?.();
+    this.machineStopUnsub = svc.getEmergencyStopController().subscribe((ev) => {
+      if (ev.type === "emergency_triggered") {
+        this.emit("ancilla", {
+          type: "machine-emergency-stop",
+          halted: true,
+          emergencyStopped: true,
+          state: svc.getEmergencyStopController().getState(),
+          event: ev,
+          at: ev.timestampMs,
+        });
+      } else if (ev.type === "emergency_reset") {
+        this.emit("ancilla", {
+          type: "machine-emergency-stop",
+          halted: false,
+          emergencyStopped: false,
+          state: svc.getEmergencyStopController().getState(),
+          event: ev,
+          at: ev.timestampMs,
+        });
+      } else {
+        this.emit("ancilla", {
+          type: "machine-safety-event",
+          event: ev,
+          at: ev.timestampMs,
+        });
+      }
+    });
+    return svc;
+  }
+
+  private machineControlFor(): MachineControlService {
+    if (this.machineControl) {
+      return this.machineControl;
+    }
+    const validKinds = new Set<MachineBackendKind>(["auto", "linux", "macos", "windows", "mock"]);
+    let directBackend: MachineBackend | undefined;
+    let resolvedKind: MachineBackendKind = "auto";
+    if (this.machineBackendOption && typeof this.machineBackendOption === "object") {
+      directBackend = this.machineBackendOption;
+    } else if (typeof this.machineBackendOption === "string" && validKinds.has(this.machineBackendOption)) {
+      resolvedKind = this.machineBackendOption;
+    } else {
+      const envKind = process.env["ANCILLA_MACHINE_BACKEND"]?.trim().toLowerCase() as MachineBackendKind | undefined;
+      if (envKind && validKinds.has(envKind)) {
+        resolvedKind = envKind;
+      }
+    }
+    const enableEscapeMonitor =
+      this.machineEscapeMonitorOption === true ||
+      (this.machineEscapeMonitorOption !== false &&
+        !this.options.cloudMode &&
+        process.platform === "linux" &&
+        resolvedKind !== "mock" &&
+        directBackend?.name !== "mock" &&
+        !this.hasCustomHostFactory &&
+        this.options.dataDir !== ":memory:" &&
+        Boolean(process.env["DISPLAY"]));
+
+    const svc = new MachineControlService({
+      ...(directBackend
+        ? { backend: directBackend }
+        : {
+            backendOptions: {
+              ...(this.machineBackendOptions ?? {}),
+              kind: resolvedKind,
+              platform: this.machineBackendOptions?.platform ?? process.platform,
+            },
+          }),
+      platform: process.platform,
+      enableEscapeMonitor,
+      terminal: this.terminalSessions,
+      fs: createNodeFsDelegate({ workspaceRoots: this.options.workspaceRoots }),
+      browser: this.browserAutomationBridge(),
+    });
+    return this.attachMachineControl(svc);
   }
 
   private emitAppControl(control: AppUiControlEvent): void {
@@ -6321,6 +6445,8 @@ export class AncillaServer {
     // folder's lock never opened them, nor the store.
     await this.researchJobs?.close();
     await this.orchestratorJobs?.close();
+    this.machineStopUnsub?.();
+    this.machineStopUnsub = null;
     this.sse.close();
     this.mdnsAdvertiser?.close();
     this.mdnsAdvertiser = null;
@@ -6338,6 +6464,10 @@ export class AncillaServer {
       this.launchManager ? this.launchManager.stopAll({ graceMs: this.hostWaits.shellsMs }) : undefined,
     ]);
     this.launchManager = null;
+    if (this.machineControl) {
+      await this.machineControl.dispose().catch(() => undefined);
+      this.machineControl = null;
+    }
     this.terminalSessions.closeAll();
     this.authorizationHub?.clear();
     this.authorizationHub = null;
@@ -8526,6 +8656,7 @@ export class AncillaServer {
                   required: ["goal", "cwd"],
                 },
               },
+              ...toMcpToolDefinitions(getMachineToolDefinitions({ surface: "mcp" })),
             ],
           },
         });
@@ -8627,10 +8758,105 @@ export class AncillaServer {
           }
           return true;
         }
+        if (this.closed) {
+          this.json(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32000, message: "Server is shutting down." },
+          });
+          return true;
+        }
+        const rawMachineArgs = params["arguments"] === undefined ? {} : params["arguments"];
+        const argRec = asRecord(rawMachineArgs);
+        const headerSessionId = headerText(req, "x-ancilla-session-id")?.trim() || null;
+        const toolLower = toolName.trim().toLowerCase();
+        const isTerminalSessionCall =
+          toolLower === "machine_terminal_session" ||
+          toolLower === "terminal_session" ||
+          toolLower === "pty_session" ||
+          toolLower === "shell_session";
+        const mcpSessionId =
+          headerSessionId ??
+          str(params["sessionId"]) ??
+          str(argRec?.["ancillaSessionId"]) ??
+          (!isTerminalSessionCall ? str(argRec?.["sessionId"]) : null) ??
+          null;
+        const leaseTimeoutMs =
+          typeof argRec?.["leaseTimeoutMs"] === "number" &&
+          Number.isFinite(argRec["leaseTimeoutMs"]) &&
+          argRec["leaseTimeoutMs"] >= 0
+            ? argRec["leaseTimeoutMs"]
+            : undefined;
+        const noWait = typeof argRec?.["noWait"] === "boolean" ? argRec["noWait"] : undefined;
+
+        let mcpCtx: ReturnType<typeof createMcpMachineContext>;
+        if (mcpSessionId) {
+          const found = this.store.findSession(mcpSessionId);
+          if (!found) {
+            this.json(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              result: toMcpCallResult({
+                ok: false,
+                data: {},
+                error: {
+                  code: "safety_denied",
+                  message: `Unknown sessionId "${mcpSessionId}" for MCP machine call.`,
+                  retryable: false,
+                },
+              }),
+            });
+            return true;
+          }
+          const isOrchestrator = this.orchestratorControlSessions.has(mcpSessionId);
+          const isResearch = this.researchControlSessions.has(mcpSessionId);
+          const sessionApprovalMode = this.approvalModeApplied.get(mcpSessionId) ?? "onRequest";
+          const sessionPolicyMode = isOrchestrator
+            ? "pure-inference"
+            : isResearch || sessionApprovalMode === "denyUnmatched"
+              ? "read-only"
+              : "workspace-write";
+          const policy = mapSessionPolicyToMachinePolicy({ mode: sessionPolicyMode }, found.cwd);
+          const effectivePolicy =
+            !isOrchestrator && !isResearch && sessionApprovalMode === "denyUnmatched"
+              ? { ...policy, allowGui: true }
+              : policy;
+          mcpCtx = createMcpMachineContext({
+            callerId: `mcp:${mcpSessionId}`,
+            sessionId: mcpSessionId,
+            cwd: found.cwd,
+            workspaceRoot: found.cwd,
+            preAuthorized: !isOrchestrator && !isResearch && sessionApprovalMode === "allowAll",
+            policy: effectivePolicy,
+            ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+            ...(noWait !== undefined ? { noWait } : {}),
+          });
+        } else {
+          mcpCtx = createMcpMachineContext({
+            callerId: "ancilla-mcp",
+            preAuthorized: this.store.getYoloSettings().enabled,
+            ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+            ...(noWait !== undefined ? { noWait } : {}),
+          });
+        }
+
+        const machineResult = await executeMachineTool(this.machineControlFor(), toolName, rawMachineArgs, mcpCtx);
+        if (
+          !machineResult.ok &&
+          machineResult.error?.code === "unknown_tool" &&
+          !resolveMachineToolAlias(toolName, argRec ?? {})
+        ) {
+          this.json(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Unknown MCP tool: ${toolName}` },
+          });
+          return true;
+        }
         this.json(res, 200, {
           jsonrpc: "2.0",
           id,
-          error: { code: -32601, message: `Unknown MCP tool: ${toolName}` },
+          result: toMcpCallResult(machineResult),
         });
         return true;
       }
@@ -8679,6 +8905,61 @@ export class AncillaServer {
       await this.resolveDefaultThreadProvider();
       this.sendAssistant(res, await handleVoice(this.voiceFor(), { method, path, query: url.searchParams, body: () => this.readBody(req) }));
       return true;
+    }
+    if (path === "/api/machine/status" || path === "/api/machine/emergency-stop" || path === "/api/machine/emergency-stop/reset" || path === "/api/machine/safety/check") {
+      if (!this.isServerAuthorized(req, opts)) {
+        throw new HttpError(403, "Only an authenticated server admin session may access machine control.");
+      }
+      if (path === "/api/machine/status" && method === "GET") {
+        const statusRes = await this.machineControlFor().getStatus();
+        this.json(res, 200, {
+          ok: statusRes.ok,
+          ...statusRes.data,
+          ...(statusRes.receipt ? { receipt: statusRes.receipt } : {}),
+        });
+        return true;
+      }
+      if (path === "/api/machine/emergency-stop" && method === "POST") {
+        const body = await this.readBody(req);
+        const rawReason = body["reason"];
+        if (rawReason !== undefined && typeof rawReason !== "string") {
+          throw new HttpError(400, "reason must be a string.");
+        }
+        const reason = rawReason && rawReason.trim() ? rawReason.trim() : "api_emergency_stop";
+        const stopRes = await this.machineControlFor().triggerEmergencyStop(reason, { triggeredBy: "api" });
+        this.json(res, 200, { ...stopRes, emergencyStopped: true });
+        return true;
+      }
+      if (path === "/api/machine/emergency-stop/reset" && method === "POST") {
+        await this.readBody(req);
+        const resetRes = this.machineControlFor().resetEmergencyStop();
+        this.json(res, 200, { ...resetRes, emergencyStopped: false });
+        return true;
+      }
+      if (path === "/api/machine/safety/check" && method === "POST") {
+        const body = await this.readBody(req);
+        try {
+          const evalRes = await this.machineControlFor().evaluateSafety(body as unknown as SafetyCheckInput);
+          this.json(res, evalRes.ok ? 200 : 400, evalRes);
+        } catch (err) {
+          this.json(res, 500, {
+            ok: false,
+            verdict: "deny",
+            decision: "block",
+            blocked: true,
+            requiresConfirmation: true,
+            flagged: true,
+            homoglyphDetected: false,
+            fastPath: false,
+            forcePrompt: true,
+            layer: 0,
+            riskLevel: "critical",
+            riskScore: 1,
+            reason: err instanceof Error ? `Safety check failed closed: ${err.message}` : "Safety check failed closed",
+          });
+        }
+        return true;
+      }
     }
     if (isCompanionPath(path)) {
       const reply = await handleCompanion(
@@ -16141,6 +16422,7 @@ export class AncillaServer {
           journal: this.store.sessionJournal(),
           isControlSession: (id) => this.researchControlSessions.has(id) || this.orchestratorControlSessions.has(id),
           projectForSession: id => this.assistantScope(id).project ?? "",
+          machineControl: () => (this.closed ? null : this.machineControlFor()),
           workingMemoryCompactor: (sess, prefix, project) =>
             this.assistantFor(false)?.workingMemory.compactChatHistory({
               sessionId: sess.sessionId,
@@ -16220,6 +16502,17 @@ export class AncillaServer {
               ANCILLA_ASSISTANT_MCP_TOKEN: this.assistantMcpToken,
             }
           : {};
+      if (providerId === "codex" && !isOrchestratorPosture && mcpPort > 0) {
+        const mcpUrl = `http://127.0.0.1:${mcpPort}/api/assistant/mcp`;
+        if (!plan.args.some((a) => a.includes("mcp_servers.ancilla_assistant"))) {
+          plan.args.push(
+            "-c",
+            `mcp_servers.ancilla_assistant.url=${JSON.stringify(mcpUrl)}`,
+            "-c",
+            'mcp_servers.ancilla_assistant.bearer_token_env_var="ANCILLA_ASSISTANT_MCP_TOKEN"',
+          );
+        }
+      }
       const baseCliEnv = Object.fromEntries(
         Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
       );

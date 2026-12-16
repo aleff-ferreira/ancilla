@@ -190,6 +190,7 @@ export class AcpAgentHost implements AgentHost {
   private readonly peer: StdioJsonRpcPeer;
   private readonly runtime: CanonicalSessionRuntime;
   private agentLoadSessionSupported = false;
+  private agentMcpHttpSupported = false;
   private readonly discoveredModels = new Map<string, Record<string, unknown>>();
   private modelConfigOptionId: string | null = null;
   private thoughtLevelConfigOptionId: string | null = null;
@@ -263,6 +264,8 @@ export class AcpAgentHost implements AgentHost {
       const record = asRecord(initResult);
       const agentCaps = asRecord(record?.["agentCapabilities"]);
       this.agentLoadSessionSupported = agentCaps?.["loadSession"] === true;
+      const mcpCaps = asRecord(agentCaps?.["mcpCapabilities"]);
+      this.agentMcpHttpSupported = mcpCaps?.["http"] === true;
       const agentInfo = asRecord(record?.["agentInfo"]);
       return {
         initializeResult: {
@@ -328,6 +331,24 @@ export class AcpAgentHost implements AgentHost {
 
   // ------------------------------------------------------------------ Session & Turn Hooks
 
+  private mcpServersForSession(sessionPolicy?: SessionExecutionPolicy): Record<string, unknown>[] {
+    if (!this.agentMcpHttpSupported) return [];
+    if (sessionPolicy && (sessionPolicy.mode !== "workspace-write" || sessionPolicy.disableNetwork)) {
+      return [];
+    }
+    const mcpUrl = str(this.target.env?.["ANCILLA_ASSISTANT_MCP_URL"]);
+    const mcpToken = str(this.target.env?.["ANCILLA_ASSISTANT_MCP_TOKEN"]);
+    if (!mcpUrl || !mcpToken) return [];
+    return [
+      {
+        name: "ancilla-assistant",
+        type: "http",
+        url: mcpUrl,
+        headers: [{ name: "Authorization", value: `Bearer ${mcpToken}` }],
+      },
+    ];
+  }
+
   private async handleStartSession(opts: {
     sessionId: string;
     workspaceRoot: string;
@@ -336,10 +357,11 @@ export class AcpAgentHost implements AgentHost {
     sessionPolicy?: SessionExecutionPolicy;
   }): Promise<{ externalSessionId?: string | null; modelId?: string | null }> {
     let rawRes: unknown;
+    const mcpServers = this.mcpServersForSession(opts.sessionPolicy);
     try {
       rawRes = await this.peer.request("session/new", {
         cwd: opts.workspaceRoot,
-        mcpServers: [],
+        mcpServers,
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -351,7 +373,14 @@ export class AcpAgentHost implements AgentHost {
           "Sign in with your Google account in Settings -> Providers (Gemini CLI) to use Google AI Pro, AI Ultra, or Gemini Code Assist.",
         );
       }
-      throw error;
+      if (mcpServers.length > 0) {
+        rawRes = await this.peer.request("session/new", {
+          cwd: opts.workspaceRoot,
+          mcpServers: [],
+        });
+      } else {
+        throw error;
+      }
     }
     const res = asRecord(rawRes);
     const extId = str(res?.["sessionId"]);
@@ -381,17 +410,33 @@ export class AcpAgentHost implements AgentHost {
     session: CanonicalSessionState,
   ): Promise<{ externalSessionId?: string | null; modelId?: string | null }> {
     if (session.externalSessionId && this.agentLoadSessionSupported) {
+      const mcpServers = this.mcpServersForSession(session.sessionPolicy);
       try {
         const res = asRecord(
           await this.peer.request("session/load", {
             sessionId: session.externalSessionId,
             cwd: session.workspaceRoot,
-            mcpServers: [],
+            mcpServers,
           }),
         );
         const model = this.captureModelsFromSessionReply(res);
         return { externalSessionId: session.externalSessionId, modelId: model ?? session.modelId };
       } catch {
+        if (mcpServers.length > 0) {
+          try {
+            const res = asRecord(
+              await this.peer.request("session/load", {
+                sessionId: session.externalSessionId,
+                cwd: session.workspaceRoot,
+                mcpServers: [],
+              }),
+            );
+            const model = this.captureModelsFromSessionReply(res);
+            return { externalSessionId: session.externalSessionId, modelId: model ?? session.modelId };
+          } catch {
+            /* Fall back to creating a fresh ACP session seeded with prior history */
+          }
+        }
         /* Fall back to creating a fresh ACP session seeded with prior history */
       }
     }

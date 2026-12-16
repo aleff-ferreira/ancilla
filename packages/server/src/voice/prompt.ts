@@ -37,7 +37,7 @@ export function buildSystemPrompt(
   persona: Persona,
   now: Date,
   lang: Lang,
-  options: { compact?: boolean; codeSwitched?: boolean; liveState?: LiveCallState | null; liveControls?: boolean; hasHarness?: boolean } = {},
+  options: { compact?: boolean; codeSwitched?: boolean; liveState?: LiveCallState | null; liveControls?: boolean; hasHarness?: boolean; machineControl?: boolean } = {},
 ): CallPrompt {
   const who = persona.callsUser ? ` Its user is called ${persona.callsUser}.` : "";
   const language = persona.language
@@ -66,13 +66,20 @@ export function buildSystemPrompt(
     lines.push(
       options.compact
         ? 'You have full control of Ancilla and this computer through control_app (direct actions like list_threads, read_thread, open_thread, find_project, open_project, open_settings, navigate, orchestrator_status, extend_task, resume_task, local_runtime_status, refresh_providers, run_command, process_list, gpu_status, plus sub-gateways action="fs", action="terminal", action="computer", action="ancilla" with sub-action in label or params.action). When asked to hang up now, call control_app with {"action":"end_call"}. Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before reporting what it is doing, never confuse a thread with a background task, never invent results, and never extend or modify a task unless explicitly asked.'
-        : 'You have full control of Ancilla and this computer through your tools (control_app, ancilla_control, terminal_exec, terminal_session, fs_ops, computer_use). When the user asks to hang up now, call control_app with {"action":"end_call"}. Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before describing its execution, progress, commands, or results; never guess from titles or confuse a thread with an unrelated background task; if multiple threads match, name the candidates instead of guessing; and never extend, pause, or modify a task unless the user explicitly asked. A spoken promise does not operate the app.',
+        : 'You have full control of Ancilla and this computer through your tools (control_app, ancilla_control, terminal_exec, terminal_session, fs_ops, computer_use, and machine_* tools when present). When the user asks to hang up now, call control_app with {"action":"end_call"}. Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before describing its execution, progress, commands, or results; never guess from titles or confuse a thread with an unrelated background task; if multiple threads match, name the candidates instead of guessing; and never extend, pause, or modify a task unless the user explicitly asked. A spoken promise does not operate the app.',
     );
   } else if (options.hasHarness) {
     lines.push(
       options.compact
         ? "Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before reporting what it is doing, never confuse a thread with a background task, and never invent progress or results."
         : "Threads (list_threads/read_thread) and background tasks (list_tasks/task_status) are distinct: always inspect a thread with read_thread before describing its execution, progress, commands, or results; never guess from titles or confuse a thread with an unrelated background task; and if multiple threads match, name the candidates instead of guessing.",
+    );
+  }
+  if (options.machineControl === true || (options.liveControls && options.machineControl !== false)) {
+    lines.push(
+      options.compact
+        ? "Machine control priority (4 tiers): 1. OS/FS first (terminal_exec/machine_terminal_exec, terminal_session/machine_terminal_session, fs_ops/machine_fs_ops, machine_process, machine_system_info, machine_clipboard). 2. Browser CDP (browse / computer_use browser_*) over GUI clicks for web pages. 3. Semantic GUI (machine_windows, machine_ax ax_query and #ref verbs ax_press/ax_type/ax_focus) before raw coordinates. 4. Visual perception and HID (machine_observe/machine_inspect, machine_mouse, machine_keyboard, machine_wait_for, machine_batch for multi-step sequences, machine_emergency_stop to halt). Never claim a confirmation-gated action executed while queued or unapproved."
+        : "For computer control, prefer the lowest-cost deterministic tier first across 4 tiers: Tier 1 (OS/FS): terminal_exec/machine_terminal_exec, terminal_session/machine_terminal_session, fs_ops/machine_fs_ops, machine_process, machine_system_info, and machine_clipboard first. Tier 2 (Browser CDP): browse or computer_use browser_* over raw GUI clicks for web pages. Tier 3 (Semantic GUI & Windows): machine_windows and machine_ax (ax_query, #ref verbs ax_press/ax_type/ax_focus) before raw coordinates. Tier 4 (Visual Perception, HID, Macros & Safety): machine_observe/machine_inspect, machine_mouse, machine_keyboard, machine_wait_for, machine_batch for multi-step sequences, and machine_emergency_stop to halt immediately. Never claim a confirmation-gated action executed while it is queued or unapproved.",
     );
   }
   if (persona.tone) lines.push(`How you sound: ${persona.tone}`);

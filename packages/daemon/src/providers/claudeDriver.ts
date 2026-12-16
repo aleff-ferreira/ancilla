@@ -45,6 +45,7 @@ interface SessionProcessState {
   sawProtocolEvent: boolean;
   spawnedEffort: string | null;
   settingsFilePath: string | null;
+  mcpConfigFilePath: string | null;
   activeTurn: {
     turnId: string;
     startedAtMs: number;
@@ -95,6 +96,28 @@ function writeClaudeSettingsTempFile(sessionId: string, patch: Record<string, un
   return filePath;
 }
 
+function writeClaudeMcpConfigTempFile(sessionId: string, mcpUrl: string, mcpToken: string): string {
+  const payload = {
+    mcpServers: {
+      "ancilla-assistant": {
+        type: "http",
+        url: mcpUrl,
+        headers: {
+          Authorization: `Bearer ${mcpToken}`,
+        },
+      },
+    },
+  };
+  const filePath = join(tmpdir(), `ancilla-claude-mcp-${sessionId.slice(0, 12)}-${randomUUID().slice(0, 8)}.json`);
+  writeFileSync(filePath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+  try {
+    if (process.platform !== "win32") chmodSync(filePath, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return filePath;
+}
+
 function safeUnlinkFile(path: string | null | undefined): void {
   if (!path) return;
   try {
@@ -127,12 +150,13 @@ const OPTIONAL_CLAUDE_POLICY_FLAGS = [
   "--permission-prompts",
   "--effort",
   "--json-schema",
+  "--mcp-config",
   "--strict-mcp-config",
   "--disable-slash-commands",
   "--no-session-persistence",
   "--tools",
 ] as const;
-const VALUE_TAKING_OPTIONAL_FLAGS = new Set(["--permission-prompts", "--effort", "--json-schema", "--tools"]);
+const VALUE_TAKING_OPTIONAL_FLAGS = new Set(["--permission-prompts", "--effort", "--json-schema", "--mcp-config", "--tools"]);
 const CLI_FLAG_ERROR_RE = /unknown\s+option|unrecognized\s+(?:option|argument|flag)|invalid\s+option|unexpected\s+(?:argument|option|flag)/i;
 
 function detectRejectedCliFlags(stderrText: string): string[] {
@@ -506,6 +530,8 @@ export class ClaudeCliStreamHost implements AgentHost {
     } finally {
       safeUnlinkFile(proc.settingsFilePath);
       proc.settingsFilePath = null;
+      safeUnlinkFile(proc.mcpConfigFilePath);
+      proc.mcpConfigFilePath = null;
     }
   }
 
@@ -765,6 +791,7 @@ export class ClaudeCliStreamHost implements AgentHost {
 
     const policy: SessionExecutionPolicy | undefined = session.sessionPolicy;
     let settingsFilePath: string | null = null;
+    let mcpConfigFilePath: string | null = null;
     let deferredDisallowed: string[] | null = null;
     if (policy) {
       addBooleanFlagOnce(args, "--no-session-persistence");
@@ -825,6 +852,34 @@ export class ClaudeCliStreamHost implements AgentHost {
       upsertCliFlag(args, "--permission-mode", "bypassPermissions");
     }
 
+    const mcpUrl = str(this.target.env?.["ANCILLA_ASSISTANT_MCP_URL"]);
+    const mcpToken = str(this.target.env?.["ANCILLA_ASSISTANT_MCP_TOKEN"]);
+    const allowAssistantMcp =
+      Boolean(mcpUrl && mcpToken) &&
+      (!policy || (policy.mode === "workspace-write" && !policy.disableNetwork)) &&
+      !args.includes("--mcp-config") &&
+      !args.some((a) => a.startsWith("--mcp-config="));
+    if (allowAssistantMcp && !this.unsupportedFlags.has("--mcp-config")) {
+      if (isWsl) {
+        upsertCliFlag(
+          args,
+          "--mcp-config",
+          JSON.stringify({
+            mcpServers: {
+              "ancilla-assistant": {
+                type: "http",
+                url: mcpUrl,
+                headers: { Authorization: `Bearer ${mcpToken}` },
+              },
+            },
+          }),
+        );
+      } else {
+        mcpConfigFilePath = writeClaudeMcpConfigTempFile(session.sessionId, mcpUrl!, mcpToken!);
+        upsertCliFlag(args, "--mcp-config", mcpConfigFilePath);
+      }
+    }
+
     stripUnsupportedCliFlags(args, this.unsupportedFlags);
     if (deferredDisallowed && deferredDisallowed.length > 0) {
       args.push("--disallowedTools", ...deferredDisallowed);
@@ -845,6 +900,7 @@ export class ClaudeCliStreamHost implements AgentHost {
       sawProtocolEvent: false,
       spawnedEffort: effortState.spawnedEffort,
       settingsFilePath,
+      mcpConfigFilePath,
       activeTurn: null,
     };
     this.processes.set(session.sessionId, proc);
@@ -880,6 +936,8 @@ export class ClaudeCliStreamHost implements AgentHost {
       this.processes.delete(session.sessionId);
       safeUnlinkFile(proc.settingsFilePath);
       proc.settingsFilePath = null;
+      safeUnlinkFile(proc.mcpConfigFilePath);
+      proc.mcpConfigFilePath = null;
       if (proc.activeTurn) {
         const active = proc.activeTurn;
         proc.activeTurn = null;
@@ -895,6 +953,8 @@ export class ClaudeCliStreamHost implements AgentHost {
       this.processes.delete(session.sessionId);
       safeUnlinkFile(proc.settingsFilePath);
       proc.settingsFilePath = null;
+      safeUnlinkFile(proc.mcpConfigFilePath);
+      proc.mcpConfigFilePath = null;
       if (proc.activeTurn) {
         const active = proc.activeTurn;
         proc.activeTurn = null;

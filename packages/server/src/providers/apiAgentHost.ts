@@ -46,6 +46,28 @@ import {
 } from "../voice/brain.js";
 import { CapabilityGuard, sanitizeQuarantinedOutput } from "../security/capabilityGuard.js";
 import {
+  BATCH_ACTION_KINDS,
+  MACHINE_TOOL_NAMES,
+  OPEN_TARGET_KEYS,
+  buildMachineSafetyCheckInput,
+  computeSafetyHash,
+  createThreadMachineContext,
+  executeMachineTool,
+  getMachineToolDefinitions,
+  mapMachineTierToSink,
+  mapSessionPolicyToMachinePolicy,
+  resolveAxAction,
+  resolveMachineToolAlias,
+  toBrainToolSpecs,
+  validateOpenTargetArgs,
+  type AxSnapshot,
+  type MachineCallerContext,
+  type MachineControlService,
+  type MachineControlTier,
+  type MachinePolicy,
+  type MachineToolResult,
+} from "../machine/index.js";
+import {
   clampRoundMaxTokens,
   computeHarnessBudget,
   computeTokenCertainty,
@@ -123,6 +145,147 @@ interface LoadedWorkspaceImage {
 interface ExecutedToolOutcome {
   output: string;
   loadedImages?: LoadedWorkspaceImage[];
+  isError?: boolean;
+}
+
+const READ_ONLY_MACHINE_FS_ACTIONS = new Set(["list", "stat", "read", "grep", "find"]);
+
+function resolveAxActionForThread(args: Record<string, unknown>): string {
+  const raw = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
+  if (raw) {
+    if (raw === "ax_query" || raw === "query" || raw === "inspect" || raw === "list") return "ax_query";
+    if (raw === "ax_type" || raw === "type" || raw === "set_value" || raw === "input") return "ax_type";
+    if (raw === "ax_focus" || raw === "focus") return "ax_focus";
+    if (raw === "ax_press" || raw === "press" || raw === "click" || raw === "activate") return "ax_press";
+    return raw;
+  }
+  const hasTarget =
+    args["ref"] !== undefined ||
+    args["elementRef"] !== undefined ||
+    args["targetRef"] !== undefined ||
+    args["id"] !== undefined ||
+    args["elementId"] !== undefined ||
+    args["label"] !== undefined ||
+    args["targetName"] !== undefined ||
+    args["elementName"] !== undefined ||
+    args["target"] !== undefined;
+  if (args["text"] !== undefined || hasTarget) {
+    return args["text"] !== undefined ? "ax_type" : "ax_press";
+  }
+  return "ax_query";
+}
+
+function isMutatingMachineToolCall(name: string, args: Record<string, unknown>): boolean {
+  const actRaw = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
+  switch (name) {
+    case "machine_observe":
+    case "machine_inspect":
+    case "machine_list_displays":
+    case "machine_system_info":
+    case "machine_wait_for":
+      return false;
+    case "machine_ax":
+      return resolveAxActionForThread(args) !== "ax_query";
+    case "machine_windows":
+      return actRaw !== "list_windows" && actRaw !== "list" && actRaw !== "";
+    case "machine_clipboard":
+      return actRaw === "write" || actRaw === "clipboard_write" || actRaw === "set";
+    case "machine_process":
+      return actRaw === "signal" || actRaw === "process_signal" || actRaw === "kill";
+    case "machine_terminal_session":
+      return actRaw !== "list" && actRaw !== "read";
+    case "machine_fs_ops": {
+      const fsAct = (
+        actRaw ||
+        (typeof args["op"] === "string" ? args["op"] : typeof args["operation"] === "string" ? args["operation"] : "")
+      )
+        .trim()
+        .toLowerCase();
+      return !READ_ONLY_MACHINE_FS_ACTIONS.has(fsAct);
+    }
+    case "machine_emergency_stop":
+      return actRaw === "reset" || actRaw === "clear";
+    case "machine_mouse":
+    case "machine_keyboard":
+      return actRaw !== "release_all";
+    case "machine_terminal_exec":
+    case "machine_batch":
+      return true;
+    default:
+      return true;
+  }
+}
+
+function isReadOnlyToolCall(call: ToolCall, parsed?: ParsedToolArgsResult): boolean {
+  if (isReadOnlyAgentTool(call.name)) return true;
+  if (!MACHINE_TOOL_NAMES.has(call.name)) return false;
+  if (!parsed || !parsed.ok) return false;
+  if (call.name === "machine_emergency_stop") {
+    const actRaw = typeof parsed.args["action"] === "string" ? parsed.args["action"].trim().toLowerCase() : "";
+    return actRaw === "status" || actRaw === "";
+  }
+  return !isMutatingMachineToolCall(call.name, parsed.args);
+}
+
+function inferMachineTierForTool(name: string, args: Record<string, unknown>): MachineControlTier {
+  switch (name) {
+    case "machine_observe":
+    case "machine_inspect":
+    case "machine_list_displays":
+    case "machine_mouse":
+    case "machine_keyboard":
+      return "hid";
+    case "machine_ax":
+    case "machine_windows":
+    case "machine_wait_for":
+      return "ax";
+    default:
+      return name === "machine_batch" && Array.isArray(args["steps"]) ? "hid" : "os";
+  }
+}
+
+function serializeMachineToolResult(
+  callName: string,
+  res: MachineToolResult,
+): { output: string; isError: boolean; loadedImages?: LoadedWorkspaceImage[] } {
+  const payload: Record<string, unknown> = {
+    ok: res.ok,
+    data: res.data,
+    ...(res.text !== undefined ? { text: res.text } : {}),
+    ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
+    ...(res.error !== undefined ? { error: res.error } : {}),
+    ...(res.images?.length
+      ? {
+          imagesCount: res.images.length,
+          images: res.images.map((i) => ({
+            mimeType: i.mimeType,
+            width: i.width,
+            height: i.height,
+            ...(i.displayId ? { displayId: i.displayId } : {}),
+            base64Bytes: i.base64.length,
+          })),
+        }
+      : {}),
+  };
+  const loadedImages: LoadedWorkspaceImage[] | undefined =
+    res.images && res.images.length > 0
+      ? res.images.map((img, idx) => ({
+          path: img.displayId ? `${callName}:${img.displayId}#${idx + 1}` : `${callName}#${idx + 1}`,
+          mediaType: img.mimeType,
+          width: img.width > 0 ? img.width : null,
+          height: img.height > 0 ? img.height : null,
+          sizeBytes: Buffer.byteLength(img.base64, "base64"),
+          image: {
+            base64Data: img.base64,
+            mediaType: img.mimeType,
+          },
+        }))
+      : undefined;
+  return {
+    output: JSON.stringify(payload),
+    isError: !res.ok,
+    ...(loadedImages ? { loadedImages } : {}),
+  };
 }
 
 const VISUAL_MODEL_CAPABILITY_DEFAULTS: Record<string, readonly string[]> = {
@@ -1381,6 +1544,8 @@ export interface ApiAgentHostConfig {
   /** Optional portable WorkingMemoryPacket compactor invoked on explicit or 75% auto-compaction. */
   workingMemoryCompactor?: (session: CanonicalSessionState, history: readonly ChatMessage[], project: string) => string | null;
   projectForSession?: (sessionId: string) => string;
+  /** Optional shared MachineControlService (or lazy resolver) exposing built-in machine_* tools to threads. */
+  machineControl?: MachineControlService | (() => MachineControlService | null) | null;
 }
 
 /**
@@ -1404,6 +1569,7 @@ export class ApiAgentHost implements AgentHost {
   private readonly lastRoundCertainty = new Map<string, TokenCertaintyMetrics>();
   private readonly lastCertaintyGate = new Map<string, CertaintyGateDecision>();
   private readonly sessionBootstrapCache = new Map<string, string>();
+  private readonly approvedMachineHashes = new Map<string, Set<string>>();
   private readonly turnVisualContext = new Map<
     string,
     { chatImages: ChatImage[]; defaults: { generate?: string; edit?: string; upscale?: string }; hasWorkspace: boolean }
@@ -1612,7 +1778,15 @@ export class ApiAgentHost implements AgentHost {
     this.lastRoundCertainty.delete(sessionId);
     this.lastCertaintyGate.delete(sessionId);
     this.sessionBootstrapCache.delete(sessionId);
+    this.approvedMachineHashes.delete(sessionId);
     this.runtime.forgetSession(sessionId);
+  }
+
+  private resolveMachineControl(): MachineControlService | null {
+    if (this.closed) return null;
+    const mc = this.config.machineControl;
+    if (!mc) return null;
+    return typeof mc === "function" ? (mc() ?? null) : mc;
   }
 
   async forgetSessionAsync(sessionId: string): Promise<void> {
@@ -3168,11 +3342,34 @@ export class ApiAgentHost implements AgentHost {
           return true;
         })
       : baseWorkspaceTools;
-    const activeTools = toolsDisabled ? [] : [...filteredWorkspaceTools, ...visualSelection.tools];
+    const isReadOnlyPolicy = sessionPolicy?.mode === "read-only";
+    const machineService = toolsDisabled ? null : this.resolveMachineControl();
+    const machineTools: ToolSpec[] = machineService
+      ? toBrainToolSpecs(
+          getMachineToolDefinitions({
+            surface: "thread",
+            readOnly: isReadOnlyPolicy,
+            allowGui: true,
+            allowShell: !isReadOnlyPolicy,
+            allowProcessSignal: !isReadOnlyPolicy,
+          }),
+        ).map((spec) => ({
+          name: spec.name,
+          description: spec.description,
+          parameters: { ...spec.parameters },
+        }))
+      : [];
+    const activeTools = toolsDisabled ? [] : [...filteredWorkspaceTools, ...visualSelection.tools, ...machineTools];
     const knownTools = new Set(activeTools.map((t) => t.name));
     const visualInstruction =
       visualSelection.tools.length > 0
         ? " You also have visual tools (generate_image, edit_image, upscale_image); when any returns a Markdown image link like ![...](/api/mesh/media/...), include that exact Markdown image link verbatim in your final response so the user sees the image inline."
+        : "";
+    const machineInstruction =
+      machineTools.length > 0
+        ? isReadOnlyPolicy
+          ? " You also have read-only machine inspection tools (machine_observe, machine_inspect, machine_list_displays, machine_ax [ax_query], machine_windows [list_windows], machine_clipboard [read], machine_process [list/inspect], machine_system_info, machine_fs_ops [read-only], machine_wait_for) — mutating machine actions are blocked in read-only mode."
+          : " You also have built-in 4-tier machine-control tools: prefer Tier 1 OS tools (machine_terminal_exec, machine_terminal_session, machine_fs_ops, machine_process, machine_system_info, machine_clipboard) before GUI automation; use Tier 3 semantic accessibility & window tools (machine_windows, machine_ax ax_query -> #ref ax_press/ax_type/ax_focus) before Tier 4 pixel HID (machine_observe/inspect, machine_mouse, machine_keyboard, machine_wait_for, machine_batch, machine_emergency_stop). Mutating machine actions obey session approval and safety gates."
         : "";
     const repoBootstrap =
       hasWorkspace && !toolsDisabled ? await this.getRepoBootstrapContext(session.sessionId, resolvedWorkspace) : "";
@@ -3200,6 +3397,7 @@ export class ApiAgentHost implements AgentHost {
               .filter(Boolean)
               .join(" ") +
             visualInstruction +
+            machineInstruction +
             (repoBootstrap ? `\n\nRepository context:\n${repoBootstrap}` : "")
           : [
               "You are a helpful, autonomous AI assistant.",
@@ -3209,7 +3407,8 @@ export class ApiAgentHost implements AgentHost {
                 : "Never fabricate facts or outputs.",
             ].join(" ") +
             nonToolNote +
-            visualInstruction;
+            visualInstruction +
+            machineInstruction;
 
     this.turnVisualContext.set(turnId, {
       chatImages,
@@ -3810,6 +4009,7 @@ export class ApiAgentHost implements AgentHost {
         const appendToolResult = (call: ToolCall, outcome: ExecutedToolOutcome): void => {
           const rawOutput = outcome.output;
           const isErr =
+            outcome.isError === true ||
             rawOutput.startsWith("Error:") ||
             /^\[exit -?[1-9]\d*\]/.test(rawOutput) ||
             rawOutput.startsWith("[timed out]");
@@ -3836,9 +4036,12 @@ export class ApiAgentHost implements AgentHost {
         while (idx < normalizedCalls.length) {
           if (signal.aborted) return;
           const current = normalizedCalls[idx]!;
-          if (isReadOnlyAgentTool(current.name)) {
+          if (isReadOnlyToolCall(current, parsedByCallId.get(current.id))) {
             const batch: ToolCall[] = [];
-            while (idx < normalizedCalls.length && isReadOnlyAgentTool(normalizedCalls[idx]!.name)) {
+            while (
+              idx < normalizedCalls.length &&
+              isReadOnlyToolCall(normalizedCalls[idx]!, parsedByCallId.get(normalizedCalls[idx]!.id))
+            ) {
               batch.push(normalizedCalls[idx]!);
               idx += 1;
             }
@@ -4056,7 +4259,12 @@ export class ApiAgentHost implements AgentHost {
       return { output: `Error: ${errMsg}` };
     }
     const args = parsedArgs.args;
-    const cmdText = call.name === "shell" && typeof args["command"] === "string" ? args["command"] : undefined;
+    const cmdText =
+      (call.name === "shell" || call.name === "machine_terminal_exec") && typeof args["command"] === "string"
+        ? args["command"]
+        : call.name === "machine_terminal_exec" && typeof args["cmd"] === "string"
+          ? args["cmd"]
+          : undefined;
     const isTaintedReader = call.name === "web_fetch" || call.name === "web_search";
     const itemId = this.runtime.startToolCall(session, turnId, {
       tool: call.name,
@@ -4064,6 +4272,33 @@ export class ApiAgentHost implements AgentHost {
       commandText: cmdText,
       tainted: isTaintedReader,
     });
+
+    if (MACHINE_TOOL_NAMES.has(call.name)) {
+      const isControl =
+        this.config.isControlSession?.(session.sessionId) === true || session.sessionPolicy?.mode === "pure-inference";
+      if (isControl) {
+        const res: MachineToolResult = {
+          ok: false,
+          data: {},
+          error: {
+            code: "policy_denied",
+            message: `Tool ${call.name} is blocked under pure-inference / control session policy.`,
+            retryable: false,
+          },
+        };
+        const out = serializeMachineToolResult(call.name, res);
+        this.runtime.completeToolCall(session, turnId, itemId, {
+          status: "failed",
+          output: out.output,
+          failureReason: res.error!.message,
+        });
+        return out;
+      }
+      const machineService = this.resolveMachineControl();
+      if (machineService) {
+        return this.executeMachineToolWithApproval(machineService, session, turnId, itemId, call, args, signal);
+      }
+    }
 
     const outputPath = typeof args["output_path"] === "string" ? args["output_path"].trim() : "";
     const isVisualWrite =
@@ -4129,6 +4364,658 @@ export class ApiAgentHost implements AgentHost {
         failureReason: msg,
       });
       return { output: `Error: ${msg}` };
+    }
+  }
+
+  private async executeMachineToolWithApproval(
+    machineService: MachineControlService,
+    session: CanonicalSessionState,
+    turnId: string,
+    itemId: string,
+    call: ToolCall,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<ExecutedToolOutcome> {
+    const finishMachineResult = (res: MachineToolResult): ExecutedToolOutcome => {
+      const serialized = serializeMachineToolResult(call.name, res);
+      this.runtime.completeToolCall(session, turnId, itemId, {
+        status: res.ok ? "completed" : "failed",
+        output: serialized.output,
+        ...(res.ok ? {} : { failureReason: res.error?.message || res.text || "Machine tool failed" }),
+      });
+      return serialized;
+    };
+
+    try {
+      const sessionPolicy = session.sessionPolicy;
+      const projectScope = this.config.projectForSession?.(session.sessionId);
+      const resolvedWorkspace =
+        sessionPolicy?.explicitWorkspaceRoot !== undefined
+          ? sessionPolicy.explicitWorkspaceRoot
+          : projectScope !== undefined
+            ? projectScope
+            : session.workspaceRoot;
+      const cwd = (resolvedWorkspace && resolvedWorkspace.trim()) || session.workspaceRoot || undefined;
+      const basePolicy = mapSessionPolicyToMachinePolicy(sessionPolicy, resolvedWorkspace || undefined);
+      const machinePolicy: MachinePolicy =
+        basePolicy.mode === "read-only" ? { ...basePolicy, allowGui: true } : basePolicy;
+
+      const leaseTimeoutMs =
+        typeof args["leaseTimeoutMs"] === "number" && Number.isFinite(args["leaseTimeoutMs"]) && args["leaseTimeoutMs"] >= 0
+          ? args["leaseTimeoutMs"]
+          : undefined;
+      const noWait = typeof args["noWait"] === "boolean" ? args["noWait"] : undefined;
+
+      const actRaw = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
+      const isReleaseAll =
+        (call.name === "machine_mouse" || call.name === "machine_keyboard") && actRaw === "release_all";
+      const isEmergencyStop = call.name === "machine_emergency_stop";
+      const isMutating = isMutatingMachineToolCall(call.name, args);
+
+      // Non-prompting context for deterministic policy/estop/validation pre-checks
+      const denyProbeCtx = createThreadMachineContext({
+        sessionId: session.sessionId,
+        turnId,
+        callerId: `thread:${session.sessionId}`,
+        ...(cwd ? { cwd } : {}),
+        ...(resolvedWorkspace ? { workspaceRoot: resolvedWorkspace } : {}),
+        approvalMode: "denyUnmatched",
+        ...(sessionPolicy ? { sessionPolicy } : {}),
+        policyOverride: machinePolicy,
+        ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+        ...(noWait !== undefined ? { noWait } : {}),
+        signal,
+      });
+
+      // 1. Policy pre-gate (read-only, allowShell=false, allowProcessSignal=false, allowGui=false)
+      if (
+        (machinePolicy.readOnly || machinePolicy.mode === "read-only") &&
+        isMutating &&
+        !isReleaseAll
+      ) {
+        return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+      }
+      if (
+        machinePolicy.allowShell === false &&
+        (call.name === "machine_terminal_exec" || call.name === "machine_terminal_session")
+      ) {
+        return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+      }
+      if (machinePolicy.allowProcessSignal === false && call.name === "machine_process" && isMutating) {
+        return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+      }
+      if (
+        machinePolicy.allowGui === false &&
+        !isReleaseAll &&
+        call.name !== "machine_process" &&
+        call.name !== "machine_system_info" &&
+        call.name !== "machine_terminal_exec" &&
+        call.name !== "machine_terminal_session" &&
+        call.name !== "machine_fs_ops" &&
+        call.name !== "machine_emergency_stop"
+      ) {
+        return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+      }
+
+      if (
+        (machinePolicy.disableWeb || machinePolicy.disableNetwork) &&
+        call.name === "machine_windows" &&
+        (actRaw === "open_app" || actRaw === "open" || actRaw === "launch" || actRaw === "open_target" || actRaw === "open_url")
+      ) {
+        const hasUrlTarget = OPEN_TARGET_KEYS.some((k) => {
+          const v = args[k];
+          return typeof v === "string" && /^(?:https?|ftp|file):\/\/|^mailto:/i.test(v.trim());
+        });
+        if (actRaw === "open_url" || args["kind"] === "url" || hasUrlTarget) {
+          return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+        }
+      }
+
+      // 2. Emergency stop pre-gate (do not prompt when halted)
+      if (machineService.getEmergencyStopController().isHalted() && !isEmergencyStop && !isReleaseAll) {
+        return finishMachineResult(await executeMachineTool(machineService, call.name, args, denyProbeCtx));
+      }
+
+      const hasSessionTaint = this.runtime.hasTaintedToolCalls(session);
+      const approvedSet = this.approvedMachineHashes.get(session.sessionId);
+      let userExplicitlyApprovedThisCall = false;
+      let approvedScope: "once" | "session" = "once";
+
+      const preApprovedForcePrompts: Array<{
+        key: string;
+        digestKey: string;
+        action: string;
+        axLabel?: string;
+        axTextLength?: number;
+      }> = [];
+      const recordPreApprovedForcePrompt = (
+        action: string,
+        approvalHash: string | undefined,
+        checkArgs?: Record<string, unknown>,
+        axLabel?: string,
+      ): void => {
+        const digestKey = computeSafetyHash(action, checkArgs);
+        const key = approvalHash || digestKey;
+        const axLabelNorm = typeof axLabel === "string" && axLabel.trim() ? axLabel.trim().toLowerCase() : undefined;
+        const axTextLen =
+          axLabelNorm !== undefined && action === "ax_type" && typeof checkArgs?.["text"] === "string"
+            ? checkArgs["text"].length
+            : undefined;
+        preApprovedForcePrompts.push({
+          key,
+          digestKey,
+          action,
+          ...(axLabelNorm !== undefined ? { axLabel: axLabelNorm } : {}),
+          ...(axTextLen !== undefined ? { axTextLength: axTextLen } : {}),
+        });
+      };
+      const consumePreApprovedForcePrompt = (spec: {
+        action: string;
+        approvalHash?: string;
+        args?: Record<string, unknown>;
+        targetElementName?: string;
+      }): boolean => {
+        const digestKey = computeSafetyHash(spec.action, spec.args);
+        const key = spec.approvalHash || digestKey;
+        let idx = preApprovedForcePrompts.findIndex((e) => e.key === key || (spec.approvalHash ? e.digestKey === digestKey : false));
+        if (idx < 0 && typeof spec.targetElementName === "string") {
+          const targetLow = spec.targetElementName.toLowerCase();
+          idx = preApprovedForcePrompts.findIndex(
+            (e) =>
+              e.axLabel !== undefined &&
+              e.action === spec.action &&
+              targetLow.includes(e.axLabel) &&
+              (e.action !== "ax_type" || e.axTextLength === undefined || spec.args?.["textLength"] === e.axTextLength),
+          );
+        }
+        if (idx >= 0) {
+          preApprovedForcePrompts.splice(idx, 1);
+          return true;
+        }
+        return false;
+      };
+
+      // 3. Mutating gate: validation + Layer 1-4 safety pre-check -> denyUnmatched -> CapabilityGuard + requestApproval
+      if (isMutating) {
+        let safetyForcePrompt = false;
+
+        if (
+          call.name === "machine_windows" &&
+          (actRaw === "open_app" || actRaw === "open" || actRaw === "launch" || actRaw === "open_target" || actRaw === "open_url")
+        ) {
+          const openCheck = validateOpenTargetArgs(args, actRaw === "open_url");
+          if (!openCheck.ok) {
+            return finishMachineResult({
+              ok: false,
+              data: {},
+              error: { code: openCheck.code, message: openCheck.message, retryable: false },
+            });
+          }
+        }
+
+        if (call.name === "machine_batch") {
+          const rawSteps = args["steps"];
+          const maxSteps = machinePolicy.maxBatchSteps ?? 25;
+          if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+            return finishMachineResult({
+              ok: false,
+              data: {},
+              error: {
+                code: "invalid_arguments",
+                message: "machine_batch requires a non-empty steps array",
+                retryable: false,
+              },
+            });
+          }
+          if (rawSteps.length > maxSteps) {
+            return finishMachineResult({
+              ok: false,
+              data: { stepCount: rawSteps.length, maxBatchSteps: maxSteps },
+              error: {
+                code: "batch_limit_exceeded",
+                message: `Batch step count ${rawSteps.length} exceeds limit ${maxSteps}`,
+                retryable: false,
+              },
+            });
+          }
+          let axSnap: AxSnapshot | null | undefined = undefined;
+          for (let i = 0; i < rawSteps.length; i += 1) {
+            const rawStep = rawSteps[i];
+            const rawProto = typeof rawStep === "object" && rawStep !== null ? Object.getPrototypeOf(rawStep) : null;
+            if (
+              typeof rawStep !== "object" ||
+              rawStep === null ||
+              Array.isArray(rawStep) ||
+              (rawProto !== Object.prototype && rawProto !== null)
+            ) {
+              return finishMachineResult({
+                ok: false,
+                data: {},
+                error: {
+                  code: "invalid_arguments",
+                  message: `Batch step ${i} must be an object`,
+                  retryable: false,
+                },
+              });
+            }
+            const stepObj = rawStep as Record<string, unknown>;
+            let stepCanonical = "";
+            let stepArgs: Record<string, unknown> = {};
+            if (typeof stepObj["action"] === "object" && stepObj["action"] !== null && !Array.isArray(stepObj["action"])) {
+              const actObj = stepObj["action"] as Record<string, unknown>;
+              const kind = typeof actObj["kind"] === "string" ? actObj["kind"].trim().toLowerCase() : "";
+              if (!kind || kind === "batch" || kind === "machine_batch") {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "invalid_arguments",
+                    message: !kind
+                      ? `Batch step ${i} is missing action.kind`
+                      : `Nested "${kind}" is not allowed inside machine_batch`,
+                    retryable: false,
+                  },
+                });
+              }
+              if (!BATCH_ACTION_KINDS.has(kind)) {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "invalid_arguments",
+                    message: `Invalid action kind "${kind}" in batch step ${i}`,
+                    retryable: false,
+                  },
+                });
+              }
+              stepCanonical = kind.startsWith("ax_")
+                ? "machine_ax"
+                : kind === "type_text" || kind === "press_key" || kind === "hold_key" || kind === "release_key" || kind === "release_all"
+                  ? "machine_keyboard"
+                  : "machine_mouse";
+              stepArgs = { ...actObj, action: kind };
+            } else {
+              const stepTool = typeof stepObj["tool"] === "string" ? stepObj["tool"].trim().toLowerCase() : "";
+              if (!stepTool) {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "invalid_arguments",
+                    message: `Batch step ${i} missing tool name`,
+                    retryable: false,
+                  },
+                });
+              }
+              const inner =
+                typeof stepObj["args"] === "object" && stepObj["args"] !== null && !Array.isArray(stepObj["args"])
+                  ? (stepObj["args"] as Record<string, unknown>)
+                  : typeof stepObj["arguments"] === "object" && stepObj["arguments"] !== null && !Array.isArray(stepObj["arguments"])
+                    ? (stepObj["arguments"] as Record<string, unknown>)
+                    : {};
+              stepArgs =
+                typeof stepObj["action"] === "string" && inner["action"] === undefined
+                  ? { ...inner, action: stepObj["action"] }
+                  : inner;
+              const stripped = stepTool.startsWith("machine_") ? stepTool.slice("machine_".length) : stepTool;
+              if (stripped === "batch") {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "invalid_arguments",
+                    message: `Nested "${stepTool}" is not allowed inside machine_batch`,
+                    retryable: false,
+                  },
+                });
+              }
+              if (stripped === "act") {
+                const actField = typeof stepArgs["action"] === "string" ? stepArgs["action"].trim().toLowerCase() : "";
+                const kindField = typeof stepArgs["kind"] === "string" ? stepArgs["kind"].trim().toLowerCase() : "";
+                if (actField === "batch" || actField === "machine_batch" || kindField === "batch" || kindField === "machine_batch") {
+                  return finishMachineResult({
+                    ok: false,
+                    data: {},
+                    error: {
+                      code: "invalid_arguments",
+                      message: `Nested "${stepTool}" is not allowed inside machine_batch`,
+                      retryable: false,
+                    },
+                  });
+                }
+              }
+              const resolvedStep = resolveMachineToolAlias(stepTool, stepArgs);
+              if (!resolvedStep) {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "unknown_tool",
+                    message: `Unknown machine tool: ${stepTool}`,
+                    retryable: false,
+                  },
+                });
+              }
+              if (resolvedStep.canonicalTool === "machine_batch") {
+                return finishMachineResult({
+                  ok: false,
+                  data: {},
+                  error: {
+                    code: "invalid_arguments",
+                    message: `Nested "${stepTool}" is not allowed inside machine_batch`,
+                    retryable: false,
+                  },
+                });
+              }
+              stepCanonical = resolvedStep.canonicalTool;
+              stepArgs = resolvedStep.args;
+            }
+
+            if (
+              machinePolicy.allowShell === false &&
+              (stepCanonical === "machine_terminal_exec" || stepCanonical === "machine_terminal_session")
+            ) {
+              return finishMachineResult({
+                ok: false,
+                data: {},
+                error: {
+                  code: "policy_denied",
+                  message: `Shell tool ${stepCanonical} is disabled by policy.allowShell=false`,
+                  retryable: false,
+                },
+              });
+            }
+            if (
+              machinePolicy.allowProcessSignal === false &&
+              stepCanonical === "machine_process" &&
+              isMutatingMachineToolCall(stepCanonical, stepArgs)
+            ) {
+              return finishMachineResult({
+                ok: false,
+                data: {},
+                error: {
+                  code: "policy_denied",
+                  message: "Process signaling is disabled by policy.allowProcessSignal=false",
+                  retryable: false,
+                },
+              });
+            }
+
+            if (stepCanonical === "machine_windows") {
+              const stepWinAct = typeof stepArgs["action"] === "string" ? stepArgs["action"].trim().toLowerCase() : "";
+              if (stepWinAct === "open_app" || stepWinAct === "open" || stepWinAct === "launch" || stepWinAct === "open_target" || stepWinAct === "open_url") {
+                if (machinePolicy.disableWeb || machinePolicy.disableNetwork) {
+                  const hasUrlTarget = OPEN_TARGET_KEYS.some((k) => {
+                    const v = stepArgs[k];
+                    return typeof v === "string" && /^(?:https?|ftp|file):\/\/|^mailto:/i.test(v.trim());
+                  });
+                  if (stepWinAct === "open_url" || stepArgs["kind"] === "url" || hasUrlTarget) {
+                    return finishMachineResult({
+                      ok: false,
+                      data: {},
+                      error: {
+                        code: "policy_denied",
+                        message: "Opening URLs is disabled by policy (disableWeb/disableNetwork)",
+                        retryable: false,
+                      },
+                    });
+                  }
+                }
+                const openCheck = validateOpenTargetArgs(stepArgs, stepWinAct === "open_url");
+                if (!openCheck.ok) {
+                  return finishMachineResult({
+                    ok: false,
+                    data: {},
+                    error: { code: openCheck.code, message: openCheck.message, retryable: false },
+                  });
+                }
+              }
+            }
+            if (stepCanonical === "machine_ax") {
+              const axAct = resolveAxAction(stepArgs);
+              const hasRef =
+                (stepArgs["ref"] ?? stepArgs["elementRef"] ?? stepArgs["targetRef"] ?? stepArgs["id"] ?? stepArgs["elementId"]) !== undefined;
+              if ((axAct === "ax_press" || axAct === "ax_type" || axAct === "ax_focus") && hasRef && axSnap === undefined) {
+                axSnap = await machineService
+                  .getBackend()
+                  .queryAccessibility({})
+                  .catch(() => null);
+              }
+            }
+            const stepCheck = buildMachineSafetyCheckInput(stepCanonical, stepArgs, denyProbeCtx, axSnap ?? null);
+            if (!stepCheck) continue;
+            const evalRes = await machineService.evaluateSafety(stepCheck);
+            if (evalRes.verdict === "deny" || evalRes.blocked) {
+              return finishMachineResult({
+                ok: false,
+                data: {},
+                error: { code: "safety_denied", message: evalRes.reason || "Batch step denied by safety gate", retryable: false },
+              });
+            }
+            if (evalRes.verdict === "confirm" && evalRes.forcePrompt) {
+              safetyForcePrompt = true;
+              const axLabel =
+                stepCanonical === "machine_ax" &&
+                stepCheck.args?.["ref"] === undefined &&
+                typeof stepCheck.label === "string" &&
+                stepCheck.label.trim()
+                  ? stepCheck.label.trim()
+                  : undefined;
+              recordPreApprovedForcePrompt(stepCheck.action, evalRes.approvalHash, stepCheck.args, axLabel);
+            }
+          }
+        } else {
+          let axSnap: AxSnapshot | null = null;
+          if (call.name === "machine_ax") {
+            const axAct = resolveAxAction(args);
+            const hasRef =
+              (args["ref"] ?? args["elementRef"] ?? args["targetRef"] ?? args["id"] ?? args["elementId"]) !== undefined;
+            if ((axAct === "ax_press" || axAct === "ax_type" || axAct === "ax_focus") && hasRef) {
+              axSnap = await machineService
+                .getBackend()
+                .queryAccessibility({})
+                .catch(() => null);
+            }
+          }
+          const checkInput = buildMachineSafetyCheckInput(call.name, args, denyProbeCtx, axSnap);
+          if (checkInput) {
+            const evalRes = await machineService.evaluateSafety(checkInput);
+            if (evalRes.verdict === "deny" || evalRes.blocked) {
+              return finishMachineResult({
+                ok: false,
+                data: {},
+                error: { code: "safety_denied", message: evalRes.reason || "Action denied by safety gate", retryable: false },
+              });
+            }
+            if (evalRes.verdict === "confirm" && evalRes.forcePrompt) {
+              safetyForcePrompt = true;
+              const axLabel =
+                call.name === "machine_ax" &&
+                checkInput.args?.["ref"] === undefined &&
+                typeof checkInput.label === "string" &&
+                checkInput.label.trim()
+                  ? checkInput.label.trim()
+                  : undefined;
+              recordPreApprovedForcePrompt(checkInput.action, evalRes.approvalHash, checkInput.args, axLabel);
+            }
+          }
+        }
+
+        if (session.approvalMode === "denyUnmatched") {
+          return finishMachineResult({
+            ok: false,
+            data: {},
+            error: {
+              code: "policy_denied",
+              message: "Denied by session approval mode (denyUnmatched).",
+              retryable: false,
+            },
+          });
+        }
+
+        const tier = inferMachineTierForTool(call.name, args);
+        const actionName =
+          call.name === "machine_ax"
+            ? resolveAxActionForThread(args)
+            : actRaw || call.name;
+        const sinkToolName =
+          call.name === "machine_fs_ops"
+            ? "fs_ops"
+            : call.name === "machine_terminal_exec"
+              ? "terminal_exec"
+              : call.name;
+        const sink = mapMachineTierToSink(tier, sinkToolName, actionName);
+        const taintTags = hasSessionTaint ? ["external:session_context"] : [];
+        const guard = new CapabilityGuard();
+        const preliminary = guard.evaluateSink({
+          sink,
+          target: call.name,
+          args,
+          taintTags,
+          yoloEnabled: session.approvalMode === "allowAll" && !safetyForcePrompt,
+        });
+        const matchedHash = approvedSet?.has(preliminary.approvalHash) ? preliminary.approvalHash : null;
+        const secDecision = matchedHash
+          ? guard.evaluateSink({
+              sink,
+              target: call.name,
+              args,
+              taintTags,
+              yoloEnabled: session.approvalMode === "allowAll" && !safetyForcePrompt,
+              approvedHash: matchedHash,
+            })
+          : preliminary;
+
+        if (secDecision.blocked) {
+          return finishMachineResult({
+            ok: false,
+            data: {},
+            error: { code: "policy_denied", message: secDecision.reason, retryable: false },
+          });
+        }
+
+        const forcePrompt = Boolean(
+          safetyForcePrompt ||
+            hasSessionTaint ||
+            (secDecision.requiresHumanApproval && session.approvalMode === "allowAll"),
+        );
+        const needsPrompt =
+          forcePrompt ||
+          (session.approvalMode !== "allowAll" && !matchedHash);
+
+        if (needsPrompt) {
+          const cmdLabel =
+            typeof args["command"] === "string"
+              ? args["command"]
+              : typeof args["cmd"] === "string"
+                ? args["cmd"]
+                : typeof args["script"] === "string"
+                  ? args["script"]
+                  : undefined;
+          const pathLabel =
+            typeof args["path"] === "string"
+              ? args["path"]
+              : typeof args["filePath"] === "string"
+                ? args["filePath"]
+                : typeof args["targetPath"] === "string"
+                  ? args["targetPath"]
+                  : typeof args["from"] === "string"
+                    ? args["from"]
+                    : undefined;
+          const decision = await this.runtime.requestApproval(session, turnId, {
+            itemId,
+            toolName: call.name,
+            rawArgs: call.arguments,
+            forcePrompt,
+            subject:
+              cmdLabel !== undefined
+                ? { kind: "command", command: cmdLabel, toolName: call.name }
+                : pathLabel !== undefined
+                  ? { kind: "fileWrite", path: pathLabel, toolName: call.name }
+                  : { kind: "tool", toolName: call.name },
+          });
+          if (!decision.allow) {
+            const reason = decision.feedback ? `Denied by user: ${decision.feedback}` : "Denied by user.";
+            return finishMachineResult({
+              ok: false,
+              data: {},
+              error: { code: "approval_denied", message: reason, retryable: false },
+            });
+          }
+          userExplicitlyApprovedThisCall = true;
+          approvedScope = decision.scope;
+          if (decision.scope === "session" && !forcePrompt) {
+            let set = this.approvedMachineHashes.get(session.sessionId);
+            if (!set) {
+              set = new Set<string>();
+              this.approvedMachineHashes.set(session.sessionId, set);
+            }
+            set.add(secDecision.approvalHash);
+          }
+        }
+      }
+
+      let allowSingleApproved = userExplicitlyApprovedThisCall;
+      const threadCtx = createThreadMachineContext({
+        sessionId: session.sessionId,
+        turnId,
+        callerId: `thread:${session.sessionId}`,
+        ...(cwd ? { cwd } : {}),
+        ...(resolvedWorkspace ? { workspaceRoot: resolvedWorkspace } : {}),
+        approvalMode: userExplicitlyApprovedThisCall ? "allowAll" : session.approvalMode,
+        ...(sessionPolicy ? { sessionPolicy } : {}),
+        policyOverride: machinePolicy,
+        hasTaintedToolCalls: hasSessionTaint,
+        approvedHashes: this.approvedMachineHashes.get(session.sessionId),
+        onHashApproved: (hash, scope) => {
+          if (scope === "session") {
+            let set = this.approvedMachineHashes.get(session.sessionId);
+            if (!set) {
+              set = new Set<string>();
+              this.approvedMachineHashes.set(session.sessionId, set);
+            }
+            set.add(hash);
+          }
+        },
+        requestApproval: async (spec) => {
+          if (allowSingleApproved && (!spec.forcePrompt || consumePreApprovedForcePrompt(spec))) {
+            if (call.name !== "machine_batch") {
+              allowSingleApproved = false;
+            }
+            return { allow: true, scope: approvedScope };
+          }
+          const subDecision = await this.runtime.requestApproval(session, turnId, {
+            itemId,
+            toolName: spec.toolName,
+            rawArgs: spec.args ? JSON.stringify(spec.args) : call.arguments,
+            forcePrompt: spec.forcePrompt,
+            subject: spec.command
+              ? { kind: "command", command: spec.command, toolName: spec.toolName }
+              : spec.targetPath
+                ? { kind: "fileWrite", path: spec.targetPath, toolName: spec.toolName }
+                : { kind: "tool", toolName: spec.toolName },
+          });
+          return {
+            allow: subDecision.allow,
+            scope: subDecision.scope,
+            feedback: subDecision.feedback,
+          };
+        },
+        ...(leaseTimeoutMs !== undefined ? { leaseTimeoutMs } : {}),
+        ...(noWait !== undefined ? { noWait } : {}),
+        signal,
+      });
+
+      const res = await executeMachineTool(machineService, call.name, args, threadCtx);
+      return finishMachineResult(res);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.runtime.completeToolCall(session, turnId, itemId, {
+        status: "failed",
+        output: msg,
+        failureReason: msg,
+      });
+      return { output: `Error: ${msg}`, isError: true };
     }
   }
 

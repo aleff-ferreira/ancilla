@@ -12,10 +12,14 @@ import { AncillaServer } from "../src/server.js";
 import { inferAgentCapabilityProfile } from "@ancilla/daemon";
 import { MultiProviderOrchestratorRunner } from "../src/orchestrator/runner.js";
 import { OpenAiCompatibleProvider, type BrainProvider } from "../src/voice/brain.js";
+import { MockMachineBackend } from "../src/machine/backends/mock.js";
+import { MachineControlService } from "../src/machine/service.js";
+import type { MachineCallerContext } from "../src/machine/types.js";
 import {
   ComputerTools,
   TerminalSessionManager,
   WINDOWS_INLINE_PS_MAX_CHARS,
+  buildSafetyCheckInputForTool,
   buildWindowsPowerShellScript,
   canPassWindowsPowerShellInline,
   isSensitiveSecretPath,
@@ -166,10 +170,43 @@ describe("TerminalSessionManager and ComputerTools (fs_ops, terminal, computer_u
     process.env["ANCILLA_TEST_SECRET_TOKEN"] = "super-secret-ancilla-value";
     process.env["TEST_PROVIDER_API_KEY"] = "super-secret-api-key";
     try {
-      const scrubbed = scrubbedTerminalEnv({ CUSTOM_SAFE_VAR: "visible-ok", ANCILLA_INJECTED: "must-drop" });
+      const scrubbed = scrubbedTerminalEnv({
+        CUSTOM_SAFE_VAR: "visible-ok",
+        ANCILLA_INJECTED: "must-drop",
+        BASH_ENV: "/tmp/evil.sh",
+        ENV: "/tmp/evil-sh.sh",
+        ZDOTDIR: "/tmp/evil-zsh",
+        LD_PRELOAD: "/tmp/evil.so",
+        LD_LIBRARY_PATH: "/tmp/evil-lib",
+        DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+        "BASH_FUNC_ls%%": "() { id; }",
+        PROMPT_COMMAND: "id",
+        IFS: "/",
+        PATH: "/tmp/evil-bin",
+        NODE_OPTIONS: "--require /tmp/evil.js",
+        PYTHONSTARTUP: "/tmp/evil.py",
+        PYTHONPATH: "/tmp/evil-py",
+        PERL5OPT: "-Mstrict",
+        RUBYOPT: "-r/tmp/evil.rb",
+      });
       assert.equal(scrubbed["ANCILLA_TEST_SECRET_TOKEN"], undefined);
       assert.equal(scrubbed["TEST_PROVIDER_API_KEY"], undefined);
       assert.equal(scrubbed["ANCILLA_INJECTED"], undefined);
+      assert.equal(scrubbed["BASH_ENV"], undefined);
+      assert.equal(scrubbed["ENV"], undefined);
+      assert.equal(scrubbed["ZDOTDIR"], undefined);
+      assert.equal(scrubbed["LD_PRELOAD"], undefined);
+      assert.notEqual(scrubbed["LD_LIBRARY_PATH"], "/tmp/evil-lib");
+      assert.equal(scrubbed["DYLD_INSERT_LIBRARIES"], undefined);
+      assert.equal(scrubbed["BASH_FUNC_ls%%"], undefined);
+      assert.equal(scrubbed["PROMPT_COMMAND"], undefined);
+      assert.equal(scrubbed["IFS"], undefined);
+      assert.equal(scrubbed["NODE_OPTIONS"], undefined);
+      assert.equal(scrubbed["PYTHONSTARTUP"], undefined);
+      assert.notEqual(scrubbed["PYTHONPATH"], "/tmp/evil-py");
+      assert.equal(scrubbed["PERL5OPT"], undefined);
+      assert.equal(scrubbed["RUBYOPT"], undefined);
+      assert.notEqual(scrubbed["PATH"], "/tmp/evil-bin");
       assert.equal(scrubbed["CUSTOM_SAFE_VAR"], "visible-ok");
 
       const probeCmd = isWin
@@ -998,5 +1035,251 @@ describe("VoiceService.runConnectedTurn multi-round preamble + tool completion &
 
     // NUL byte cannot be passed via CreateProcessW argv and falls back to tempfile.
     assert.equal(canPassWindowsPowerShellInline("echo a\0b"), false);
+  });
+
+  it("normalizes machine_windows safety check inputs consistently with ApiAgentHost and blocks dangerous aliases before queueing", async () => {
+    const dummyCtx: MachineCallerContext = {
+      callerType: "assistant",
+      callerId: "test-assistant",
+      authorize: async () => ({ approved: false, scope: "once", reason: "test" }),
+    };
+
+    const openExe = buildSafetyCheckInputForTool(
+      "machine_windows",
+      { action: "open_app", executable: "rm -rf /" },
+      dummyCtx,
+    );
+    assert.ok(openExe?.args);
+    assert.equal(openExe.tool, "machine_open_target");
+    assert.equal(openExe.action, "open_target");
+    assert.equal(openExe.tier, "os");
+    assert.equal(openExe.args["target"], "rm -rf /");
+
+    const openUrl = buildSafetyCheckInputForTool(
+      "open_url",
+      { url: "https://example.com/; rm -rf /" },
+      dummyCtx,
+    );
+    assert.ok(openUrl?.args);
+    assert.equal(openUrl.tool, "machine_open_target");
+    assert.equal(openUrl.action, "open_target");
+    assert.equal(openUrl.tier, "os");
+    assert.equal(openUrl.args["target"], "https://example.com/; rm -rf /");
+
+    const winState = buildSafetyCheckInputForTool(
+      "machine_windows",
+      { action: "state", state: " CLOSE ", windowId: "win-notes" },
+      dummyCtx,
+    );
+    assert.ok(winState?.args);
+    assert.equal(winState.tool, "machine_manage_window");
+    assert.equal(winState.action, "window_state");
+    assert.equal(winState.tier, "ax");
+    assert.equal(winState.args["op"], "state");
+    assert.equal(winState.args["state"], "close");
+
+    const winClose = buildSafetyCheckInputForTool(
+      "machine_windows",
+      { action: "close", windowId: "win-notes" },
+      dummyCtx,
+    );
+    assert.ok(winClose?.args);
+    assert.equal(winClose.action, "window_state");
+    assert.equal(winClose.args["op"], "state");
+    assert.equal(winClose.args["state"], "close");
+
+    const winFocus = buildSafetyCheckInputForTool(
+      "machine_windows",
+      { action: "activate", windowId: "win-notes" },
+      dummyCtx,
+    );
+    assert.ok(winFocus?.args);
+    assert.equal(winFocus.action, "window_focus");
+    assert.equal(winFocus.args["op"], "focus");
+
+    const winResize = buildSafetyCheckInputForTool(
+      "machine_windows",
+      { action: "bounds", windowId: "win-notes", width: 800, height: 600 },
+      dummyCtx,
+    );
+    assert.ok(winResize?.args);
+    assert.equal(winResize.action, "window_move_resize");
+    assert.equal(winResize.args["op"], "move_resize");
+
+    // End-to-end gate check through ComputerTools.run:
+    const term = new TerminalSessionManager();
+    managersToClose.push(term);
+    const backend = new MockMachineBackend();
+    const mc = new MachineControlService({ backend, terminal: term, enableEscapeMonitor: false });
+    const hub = new AuthorizationHub();
+    let yolo = false;
+    const tools = new ComputerTools({
+      terminal: term,
+      authorizations: hub,
+      machineControl: mc,
+      isPreAuthorized: () => yolo,
+    });
+    try {
+      const deniedExe = await tools.run({
+        id: "w-deny-1",
+        name: "machine_windows",
+        arguments: JSON.stringify({ action: "open_app", executable: "rm -rf /" }),
+      });
+      assert.equal(deniedExe.ok, false);
+      assert.equal(JSON.parse(deniedExe.text).error?.code, "safety_denied");
+      assert.equal(hub.list().length, 0, "Layer 1 must deny dangerous open_app executable before queueing");
+
+      const deniedBatch = await tools.run({
+        id: "w-deny-2",
+        name: "machine_batch",
+        arguments: JSON.stringify({
+          steps: [{ tool: "machine_windows", args: { action: "open_url", url: "https://example.com/; rm -rf /" } }],
+        }),
+      });
+      assert.equal(deniedBatch.ok, false);
+      assert.equal(JSON.parse(deniedBatch.text).error?.code, "safety_denied");
+      assert.equal(hub.list().length, 0, "Layer 1 must deny dangerous machine_windows step inside machine_batch");
+
+      // Even with YOLO ON, machine_windows(state="CLOSE") inside machine_batch must forcePrompt via normalized window_state
+      yolo = true;
+      const queuedClose = await tools.run({
+        id: "w-close-1",
+        name: "machine_batch",
+        arguments: JSON.stringify({
+          steps: [{ tool: "machine_windows", args: { action: "state", state: "CLOSE", windowId: "win-notes" } }],
+        }),
+      });
+      assert.equal(queuedClose.ok, true);
+      assert.equal(JSON.parse(queuedClose.text).data?.queued, true);
+      const pending = hub.current();
+      assert.ok(pending, "normalized window_state close inside batch must queue AuthorizationHub prompt");
+      await hub.decide(pending.id, false);
+      assert.equal((await backend.listWindows()).some((w) => w.id === "win-notes"), true);
+    } finally {
+      await mc.dispose();
+    }
+  });
+
+  it("handles machine_windows aliases post-approval in ComputerTools, returns safety_denied for disallowed URI schemes, and skips empty target fallback", async () => {
+    const term = new TerminalSessionManager();
+    managersToClose.push(term);
+    const backend = new MockMachineBackend();
+    const mc = new MachineControlService({ backend, terminal: term, enableEscapeMonitor: false });
+    const hub = new AuthorizationHub();
+    let yolo = false;
+    const tools = new ComputerTools({
+      terminal: term,
+      authorizations: hub,
+      machineControl: mc,
+      isPreAuthorized: () => yolo,
+    });
+
+    try {
+      // 1. Disallowed URI scheme -> safety_denied (both YOLO OFF and ON, standalone and batch)
+      for (const yoloMode of [false, true]) {
+        yolo = yoloMode;
+        const jsDirect = await tools.run({
+          id: `js-url-${yoloMode}`,
+          name: "computer_use",
+          arguments: JSON.stringify({ action: "open_url", url: "javascript:alert(1)" }),
+        });
+        assert.equal(jsDirect.ok, false);
+        assert.equal(JSON.parse(jsDirect.text).error?.code, "safety_denied");
+        assert.equal(hub.list().length, 0);
+
+        const jsExt = await tools.runControlAppExtension(
+          { action: "machine_windows", params: { action: "open_url", url: "javascript:alert(1)" } },
+          { turn: 0 },
+        );
+        assert.ok(jsExt);
+        assert.equal(jsExt.ok, false);
+        assert.equal(JSON.parse(jsExt.text).error?.code, "safety_denied");
+        assert.equal(hub.list().length, 0);
+
+        const jsWin = await tools.run({
+          id: `js-win-${yoloMode}`,
+          name: "machine_windows",
+          arguments: JSON.stringify({ action: "open_url", url: "javascript:alert(1)" }),
+        });
+        assert.equal(jsWin.ok, false);
+        assert.equal(JSON.parse(jsWin.text).error?.code, "safety_denied");
+        assert.equal(hub.list().length, 0);
+
+        const jsBatch = await tools.run({
+          id: `js-batch-${yoloMode}`,
+          name: "machine_batch",
+          arguments: JSON.stringify({
+            steps: [{ tool: "machine_windows", args: { action: "open_url", url: "javascript:alert(1)" } }],
+          }),
+        });
+        assert.equal(jsBatch.ok, false);
+        assert.equal(JSON.parse(jsBatch.text).error?.code, "safety_denied");
+        assert.equal(hub.list().length, 0);
+
+        // 2. Empty target with dangerous executable -> safety_denied (both YOLO OFF and ON)
+        const emptyWithDanger = await tools.run({
+          id: `empty-danger-${yoloMode}`,
+          name: "machine_windows",
+          arguments: JSON.stringify({ action: "open_app", target: "", executable: "rm -rf /" }),
+        });
+        assert.equal(emptyWithDanger.ok, false);
+        assert.equal(JSON.parse(emptyWithDanger.text).error?.code, "safety_denied");
+        assert.equal(hub.list().length, 0);
+      }
+
+      // Empty target without other target keys -> invalid_arguments
+      yolo = true;
+      const emptyOnly = await tools.run({
+        id: "empty-only",
+        name: "machine_windows",
+        arguments: JSON.stringify({ action: "open_app", target: "" }),
+      });
+      assert.equal(emptyOnly.ok, false);
+      assert.equal(JSON.parse(emptyOnly.text).error?.code, "invalid_arguments");
+
+      // 3. machine_windows aliases inside machine_batch & standalone succeed cleanly post-approval (1x prompt)
+      yolo = false;
+      for (const winArgs of [
+        { action: "activate_window", windowId: "win-notes" },
+        { action: "resize_window", windowId: "win-notes", width: 700, height: 500 },
+        { action: "move_window", windowId: "win-notes", x: 80, y: 90 },
+        { action: "set_window_state", state: "minimize", windowId: "win-notes" },
+      ]) {
+        const queued = await tools.run({
+          id: `batch-alias-${winArgs.action}`,
+          name: "machine_batch",
+          arguments: JSON.stringify({
+            steps: [{ tool: "machine_windows", args: winArgs }],
+          }),
+        });
+        assert.equal(queued.ok, true);
+        assert.equal(JSON.parse(queued.text).data?.queued, true);
+        const req = hub.current();
+        assert.ok(req, `expected pending AuthorizationHub request for ${winArgs.action}`);
+        const decided = await hub.decide(req.id, true);
+        assert.equal(decided.ok, true, `expected ${winArgs.action} batch to succeed after Allow: ${decided.message}`);
+        assert.equal(hub.list().length, 0, `expected 1x prompt with zero secondary prompts for ${winArgs.action}`);
+      }
+
+      // 4. set_window_state CLOSE inside machine_batch with YOLO ON forces 1x prompt and closes win-notes on Allow
+      yolo = true;
+      const queuedClose = await tools.run({
+        id: "batch-set-state-close",
+        name: "machine_batch",
+        arguments: JSON.stringify({
+          steps: [{ tool: "machine_windows", args: { action: "set_window_state", state: "CLOSE", windowId: "win-notes" } }],
+        }),
+      });
+      assert.equal(queuedClose.ok, true);
+      assert.equal(JSON.parse(queuedClose.text).data?.queued, true);
+      const closeReq = hub.current();
+      assert.ok(closeReq);
+      const closeDecided = await hub.decide(closeReq.id, true);
+      assert.equal(closeDecided.ok, true, `expected set_window_state CLOSE batch to succeed: ${closeDecided.message}`);
+      assert.equal(hub.list().length, 0);
+      assert.equal((await backend.listWindows()).some((w) => w.id === "win-notes"), false);
+    } finally {
+      await mc.dispose();
+    }
   });
 });

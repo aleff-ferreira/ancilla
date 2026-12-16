@@ -1,9 +1,9 @@
-import { ArrowLineDownIcon, ArrowsInIcon, CaretRightIcon, ChatCircleDotsIcon, FileMagnifyingGlassIcon, FilePlusIcon, FileTextIcon, GlobeIcon, ListChecksIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleLineIcon, RobotIcon, StopCircleIcon, TargetIcon, TerminalWindowIcon, TreeStructureIcon, WarningCircleIcon, WrenchIcon } from "../ui/icons.js";
+import { ArrowLineDownIcon, ArrowsInIcon, CaretRightIcon, ChatCircleDotsIcon, CpuIcon, FileImageIcon, FileMagnifyingGlassIcon, FilePlusIcon, FileTextIcon, GlobeIcon, ListChecksIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleLineIcon, RobotIcon, StopCircleIcon, TargetIcon, TerminalWindowIcon, TreeStructureIcon, WarningCircleIcon, WrenchIcon } from "../ui/icons.js";
 import { Popover } from "radix-ui";
 import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { fileTarget } from "../../model/files.js";
-import { basename, describeTool, diffLines, diffStats, extractDiff, formatDuration, formatTokens, humanize, lastLine, mergeDiffLines, parseArgs, withoutDiffEcho, withoutEmbeddedUnifiedDiff, type DiffLine, type DiffView, type ToolKind } from "../../model/format.js";
+import { basename, describeTool, diffLines, diffStats, extractDiff, formatDuration, formatTokens, humanize, lastLine, mergeDiffLines, parseArgs, parseMachineToolOutput, resolveMachineImageSrc, sanitizeMachineImageSrc, withoutDiffEcho, withoutEmbeddedUnifiedDiff, type DiffLine, type DiffView, type ParsedMachineToolOutput, type ToolKind } from "../../model/format.js";
 import { sessionProviderDisplayName } from "../../model/models.js";
 import type { MspItem, OutputRef, SubagentAction, UserInputAnswer } from "../../types.js";
 import { CodeBlock, Markdown, highlightCode, languageFromPath } from "../ui/Markdown.js";
@@ -32,6 +32,7 @@ function getToolGlyph(kind: ToolKind, size = 14): ReactNode {
     case "plan": return <ListChecksIcon size={size} />;
     case "agent": return <RobotIcon size={size} />;
     case "goal": return <TargetIcon size={size} />;
+    case "machine": return <CpuIcon size={size} />;
     default: return <WrenchIcon size={size} />;
   }
 }
@@ -65,7 +66,8 @@ function ItemDisclosureRow({ icon, label, chip, mono, detail, trailing, body, pr
 }
 
 function prettyBytes(val: number): string {
-  if (val < 1024) return `${val} B`;
+  if (!Number.isFinite(val) || val < 0) return "";
+  if (val < 1024) return `${Math.round(val)} B`;
   if (val < 1048576) return `${Math.round(val / 1024)} KB`;
   return `${(val / 1048576).toFixed(1)} MB`;
 }
@@ -225,9 +227,244 @@ function QuestionPromptAnswers({ item, answers }: { item: MspItem; answers: User
   return <div className="flex flex-col gap-2 text-sm">{qList.map((entry, idx) => { const questionKey = typeof entry["id"] === "string" ? entry["id"] : String(idx); const matchAnswer = answers?.find((ans) => ans.questionId === questionKey); const resolvedText = matchAnswer?.selectedLabel ?? matchAnswer?.selectedLabels?.join(", ") ?? matchAnswer?.freeText ?? null; return (<div key={questionKey}><p className="text-muted">{typeof entry["question"] === "string" ? entry["question"] : "Question"}</p><p className="mt-0.5 font-medium text-fg">{resolvedText ?? (answers ? "Skipped" : "Waiting for your answer")}</p></div>); })}</div>;
 }
 
+export function MachineToolBody({
+  item,
+  parsed,
+  rawArgs,
+  sessionId,
+}: {
+  item: MspItem;
+  parsed: ParsedMachineToolOutput;
+  rawArgs: Record<string, unknown> | null;
+  sessionId?: string;
+}) {
+  const receipt = parsed.receipt && typeof parsed.receipt === "object" && !Array.isArray(parsed.receipt)
+    ? parsed.receipt
+    : undefined;
+  const receiptTier = receipt && typeof receipt.tier === "string" && ["os", "cdp", "ax", "hid"].includes(receipt.tier)
+    ? receipt.tier
+    : null;
+  const receiptElapsedMs = receipt && typeof receipt.elapsedMs === "number" && Number.isFinite(receipt.elapsedMs) && receipt.elapsedMs >= 0
+    ? receipt.elapsedMs
+    : null;
+  const activeWindow = receipt?.activeWindow &&
+    typeof receipt.activeWindow === "object" &&
+    !Array.isArray(receipt.activeWindow) &&
+    typeof receipt.activeWindow.appName === "string" &&
+    typeof receipt.activeWindow.title === "string"
+    ? receipt.activeWindow
+    : null;
+  const activeWindowPid = activeWindow && typeof activeWindow.pid === "number" && Number.isFinite(activeWindow.pid)
+    ? activeWindow.pid
+    : null;
+  const focusedElement = receipt?.focusedElement &&
+    typeof receipt.focusedElement === "object" &&
+    !Array.isArray(receipt.focusedElement) &&
+    typeof receipt.focusedElement.ref === "number" &&
+    Number.isFinite(receipt.focusedElement.ref) &&
+    typeof receipt.focusedElement.role === "string" &&
+    typeof receipt.focusedElement.name === "string"
+    ? receipt.focusedElement
+    : null;
+  const changedRect = receipt?.changedRect &&
+    typeof receipt.changedRect === "object" &&
+    !Array.isArray(receipt.changedRect) &&
+    typeof receipt.changedRect.x === "number" && Number.isFinite(receipt.changedRect.x) &&
+    typeof receipt.changedRect.y === "number" && Number.isFinite(receipt.changedRect.y) &&
+    typeof receipt.changedRect.width === "number" && Number.isFinite(receipt.changedRect.width) &&
+    typeof receipt.changedRect.height === "number" && Number.isFinite(receipt.changedRect.height)
+    ? receipt.changedRect
+    : null;
+  const targetBound = receipt?.targetBound &&
+    typeof receipt.targetBound === "object" &&
+    !Array.isArray(receipt.targetBound) &&
+    typeof receipt.targetBound.pid === "number" && Number.isFinite(receipt.targetBound.pid) &&
+    typeof receipt.targetBound.startTime === "number" && Number.isFinite(receipt.targetBound.startTime)
+    ? receipt.targetBound
+    : null;
+
+  const timingsEntries = receipt?.timings && typeof receipt.timings === "object" && !Array.isArray(receipt.timings)
+    ? Object.entries(receipt.timings).filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    : [];
+  const dataUrisFromText = useMemo(() => {
+    if (!parsed.text) return [];
+    const matches = parsed.text.match(/data:image\/(?:png|jpeg|jpg|webp|gif);base64,[^\s"'<>),;]+/gi);
+    if (!matches) return [];
+    const safeUris = matches
+      .map((uri) => sanitizeMachineImageSrc(uri))
+      .filter((uri): uri is string => uri !== null);
+    return Array.from(new Set(safeUris));
+  }, [parsed.text]);
+
+  const images = Array.isArray(parsed.images)
+    ? parsed.images.filter((img): img is NonNullable<typeof parsed.images>[number] => Boolean(img && typeof img === "object"))
+    : [];
+  const imagesCount = typeof parsed.imagesCount === "number" && Number.isFinite(parsed.imagesCount) && parsed.imagesCount > 0
+    ? Math.round(parsed.imagesCount)
+    : 0;
+  const summaryText = parsed.narration ?? parsed.text ?? null;
+  const hasReceiptChips = Boolean(receiptTier || receiptElapsedMs !== null || activeWindow || focusedElement || changedRect || targetBound);
+
+  return (
+    <div className="flex flex-col gap-2">
+      {hasReceiptChips ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-2xs">
+          {receiptTier ? (
+            <span className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono font-semibold text-accent-text uppercase">
+              {receiptTier}
+            </span>
+          ) : null}
+          {receiptElapsedMs !== null ? (
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+              {formatDuration(receiptElapsedMs) || `${Math.round(receiptElapsedMs)}ms`}
+            </span>
+          ) : null}
+          {activeWindow ? (
+            <span
+              className="max-w-[260px] truncate rounded-md bg-sunken px-1.5 py-0.5 text-muted"
+              title={`${activeWindow.appName} — ${activeWindow.title}${activeWindowPid !== null ? ` (pid ${activeWindowPid})` : ""}`}
+            >
+              {activeWindow.appName}
+              {activeWindow.title ? ` · ${activeWindow.title}` : ""}
+            </span>
+          ) : null}
+          {focusedElement ? (
+            <span className="max-w-[220px] truncate rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+              #{focusedElement.ref} {focusedElement.role}
+              {focusedElement.name ? ` "${focusedElement.name}"` : ""}
+            </span>
+          ) : null}
+          {changedRect ? (
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+              Δ {Math.round(changedRect.width)}×{Math.round(changedRect.height)} @{" "}
+              {Math.round(changedRect.x)},{Math.round(changedRect.y)}
+            </span>
+          ) : null}
+          {targetBound ? (
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+              pid {targetBound.pid}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {timingsEntries.length > 0 ? (
+        <details className="rounded-lg border border-line/70 bg-sunken/70 px-2.5 py-1.5 text-2xs">
+          <summary className="cursor-pointer font-medium text-muted select-none">
+            Timings ({timingsEntries.length} clocks)
+          </summary>
+          <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
+            {timingsEntries.map(([clockKey, ms]) => (
+              <div key={clockKey} className="flex items-center justify-between gap-2 font-mono">
+                <span className="text-subtle">{clockKey}</span>
+                <span className="text-fg">{typeof ms === "number" && Number.isFinite(ms) ? `${Math.round(ms)}ms` : ""}</span>
+              </div>
+            ))}
+          </div>
+        </details>
+      ) : null}
+
+      {parsed.error && typeof parsed.error.message === "string" ? (
+        <p className="flex items-start gap-1.5 rounded-lg bg-danger-soft px-2.5 py-1.5 text-xs text-danger-text">
+          <WarningCircleIcon size={13} className="mt-0.5 shrink-0" />
+          <span>
+            <span className="font-mono font-semibold">{typeof parsed.error.code === "string" ? parsed.error.code : "error"}</span>: {parsed.error.message}
+          </span>
+        </p>
+      ) : null}
+
+      {summaryText ? (
+        <pre className="max-h-52 overflow-x-hidden overflow-y-auto rounded-xl border border-line/80 bg-sunken/90 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg/90 [overflow-wrap:anywhere]">
+          {summaryText}
+        </pre>
+      ) : null}
+
+      {(images.length > 0 || dataUrisFromText.length > 0 || imagesCount > 0) ? (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {images.map((img, idx) => {
+              const hasDims =
+                typeof img.width === "number" && Number.isFinite(img.width) && img.width > 0 &&
+                typeof img.height === "number" && Number.isFinite(img.height) && img.height > 0;
+              const dims = hasDims ? `${Math.round(img.width!)}×${Math.round(img.height!)}` : "image";
+              const bytes = typeof img.base64Bytes === "number" ? prettyBytes(img.base64Bytes) : "";
+              const displayId = typeof img.displayId === "string" && img.displayId.length > 0 ? img.displayId : null;
+              const mimeType = typeof img.mimeType === "string" && img.mimeType.length > 0 ? img.mimeType : null;
+              return (
+                <span
+                  key={idx}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted"
+                >
+                  <FileImageIcon size={11} />
+                  <span>{dims}</span>
+                  {displayId ? <span>· {displayId}</span> : null}
+                  {mimeType ? <span>· {mimeType}</span> : null}
+                  {bytes ? <span>· {bytes}</span> : null}
+                </span>
+              );
+            })}
+            {images.length === 0 && imagesCount > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted">
+                <FileImageIcon size={11} />
+                {imagesCount} capture{imagesCount === 1 ? "" : "s"}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {images.map((img, idx) => {
+              const src = resolveMachineImageSrc(img);
+              if (!src) return null;
+              return (
+                <img
+                  key={`img-${idx}`}
+                  src={src}
+                  alt={`Machine screen capture ${idx + 1}`}
+                  className="max-h-64 rounded-lg border border-line object-contain"
+                />
+              );
+            })}
+            {dataUrisFromText.map((uri, idx) => (
+              <img
+                key={`uri-${idx}`}
+                src={uri}
+                alt={`Machine inline capture ${idx + 1}`}
+                className="max-h-64 rounded-lg border border-line object-contain"
+              />
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <details className="rounded-lg border border-line/60 bg-sunken/50 px-2.5 py-1.5 text-2xs">
+        <summary className="cursor-pointer font-medium text-subtle select-none">
+          Raw payload
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          {rawArgs ? (
+            <CodeBlock code={JSON.stringify(rawArgs, null, 2)} language="json" className="my-0" />
+          ) : null}
+          {item.visibleOutput ? (
+            <OutputBlock
+              text={item.visibleOutput}
+              truncated={item.truncated}
+              label="Raw output"
+              stored={resolveStoredOutput(item, sessionId)}
+            />
+          ) : null}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }: { item: MspItem; gate?: Gate; answers?: UserInputAnswer[] | null; sessionId?: string }) {
   const descriptor = useMemo(() => describeTool(item), [item]);
   const activeDiff = useMemo(() => (descriptor.kind === "edit" || descriptor.kind === "write" ? extractDiff(item) : null), [descriptor.kind, item]);
+  const machineParsed = useMemo(
+    () => (item.tool?.startsWith("machine_") ? parseMachineToolOutput(item.visibleOutput) : null),
+    [item.tool, item.visibleOutput],
+  );
   const isInFlight = item.status === "inProgress";
   const isTerminatedWithFault = FAILURE_STATUS_KEYS.has(item.status);
   const diffMetrics = activeDiff ? diffStats(activeDiff) : null;
@@ -246,6 +483,13 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
     statusOrnament = <span className="shrink-0 text-xs text-danger-text">{humanize(item.status)}</span>;
   } else if (diffMetrics) {
     statusOrnament = <DiffCount added={diffMetrics.added} removed={diffMetrics.removed} />;
+  } else if (machineParsed?.receipt) {
+    statusOrnament = (
+      <span className="flex shrink-0 items-center gap-1.5 font-mono text-2xs text-subtle">
+        <span className="rounded bg-sunken px-1 py-0.5 uppercase text-muted">{machineParsed.receipt.tier}</span>
+        <span>{formatDuration(machineParsed.receipt.elapsedMs) || `${machineParsed.receipt.elapsedMs}ms`}</span>
+      </span>
+    );
   }
 
   const payloadElements: ReactNode[] = [];
@@ -255,6 +499,16 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
 
   if (descriptor.kind === "question") {
     payloadElements.push(<QuestionPromptAnswers key="prompt-q" item={item} answers={answers ?? null} />);
+  } else if (machineParsed) {
+    payloadElements.push(
+      <MachineToolBody
+        key="machine-body"
+        item={item}
+        parsed={machineParsed}
+        rawArgs={rawArgs}
+        sessionId={sessionId}
+      />,
+    );
   } else {
     if (descriptor.kind === "shell" && descriptor.subject && descriptor.subject.includes("\n")) {
       payloadElements.push(<CodeBlock key="cmd-block" code={descriptor.subject} language="bash" className="my-0" />);
@@ -280,7 +534,7 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
         );
       }
     }
-    if (descriptor.kind === "generic" && rawArgs) {
+    if ((descriptor.kind === "generic" || descriptor.kind === "machine") && rawArgs) {
       payloadElements.push(<CodeBlock key="args-json" code={JSON.stringify(rawArgs, null, 2)} language="json" className="my-0" />);
     }
   }
@@ -294,6 +548,9 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
   }
 
   const livePreview = isInFlight && descriptor.kind === "shell" ? lastLine(item.visibleOutput) : null;
+  const machineDefaultOpen = Boolean(
+    machineParsed && (machineParsed.error || machineParsed.images?.some((img) => Boolean(img.base64 || img.url))),
+  );
 
   return (
     <ItemDisclosureRow
@@ -304,6 +561,7 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
       mono={descriptor.mono}
       trailing={statusOrnament}
       body={payloadElements.length > 0 ? payloadElements : undefined}
+      defaultOpen={machineDefaultOpen}
       preview={livePreview ? <p className="truncate font-mono text-2xs text-subtle">{livePreview}</p> : undefined}
       actions={
         sessionId && isInFlight && !gate ? (

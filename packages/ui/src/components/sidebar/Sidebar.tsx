@@ -33,6 +33,7 @@ import type { SidebarCrewSummary } from "../../model/crew.js";
 import { ActivityButton } from "../crew/ActivityBadge.js";
 import { SidebarCrewRow, useSidebarCrew } from "../crew/SidebarCrewRow.js";
 import { CompanionChip } from "../assistant/companion/CompanionChip.js";
+import { SidebarMachineRow } from "../machine/MachineStopControl.js";
 
 const DropdownMenu = Menu;
 const MenuFlyout = MenuContent;
@@ -1712,6 +1713,7 @@ function SidebarBottomBar() {
 
   return (
     <div className="flex shrink-0 flex-col gap-2 border-t border-line/80 bg-sunken/40 px-3 pt-2.5 pb-2.5">
+      <SidebarMachineRow />
       <div className="flex items-center justify-between gap-2 px-0.5">
         <Tip label={footerHoverText} side="top" align="start">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted" tabIndex={0}>

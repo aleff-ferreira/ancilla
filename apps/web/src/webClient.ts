@@ -18,7 +18,10 @@ import type {
   AttachmentView,
   CloudRootEntry,
   CompactResult,
+  CompanionApprovalDecideResult,
   CompanionFleetSnapshot,
+  ConnectedTurnRequest,
+  ConnectedTurnResult,
   DirectoryListing,
   EnvironmentStatus,
   EventHandler,
@@ -31,6 +34,11 @@ import type {
   GoogleDriveSyncResult,
   LinuxSetupView,
   LocalProviderDiscoveryResult,
+  MachineEmergencyStopResetResult,
+  MachineEmergencyStopResult,
+  MachineSafetyCheckInput,
+  MachineSafetyCheckResult,
+  MachineStatusView,
   ModelCatalog,
   ModelOption,
   OrchestratorAgentSelection,
@@ -46,6 +54,7 @@ import type {
   OrchestratorVerificationPolicy,
   OrchestratorWorkspaceAccess,
   OutputRange,
+  PendingAuthorizationView,
   PlanUsageReport,
   ProjectView,
   ProviderAccountView,
@@ -626,6 +635,50 @@ export class WebAncillaClient implements AncillaClient {
 
   public async companion<T>(verb: "GET" | "POST", subRoute: string, requestPayload?: unknown): Promise<T> {
     return callDaemon<T>(verb, "/api/companion" + subRoute, requestPayload);
+  }
+
+  public async getMachineStatus(): Promise<MachineStatusView> {
+    return callDaemon<MachineStatusView>("GET", "/api/machine/status");
+  }
+
+  public async triggerMachineEmergencyStop(reason?: string): Promise<MachineEmergencyStopResult> {
+    return callDaemon<MachineEmergencyStopResult>(
+      "POST",
+      "/api/machine/emergency-stop",
+      reason ? { reason } : {},
+    );
+  }
+
+  public async resetMachineEmergencyStop(): Promise<MachineEmergencyStopResetResult> {
+    return callDaemon<MachineEmergencyStopResetResult>("POST", "/api/machine/emergency-stop/reset", {});
+  }
+
+  public async checkMachineSafety(input: MachineSafetyCheckInput): Promise<MachineSafetyCheckResult> {
+    return callDaemon<MachineSafetyCheckResult>("POST", "/api/machine/safety/check", input);
+  }
+
+  public async sendCompanionTurn(conversationId: string, body: ConnectedTurnRequest): Promise<ConnectedTurnResult> {
+    return callDaemon<ConnectedTurnResult>(
+      "POST",
+      `/api/companion/conversations/${uriEncode(conversationId)}/turns`,
+      body,
+    );
+  }
+
+  public async decideCompanionApproval(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult> {
+    return callDaemon<CompanionApprovalDecideResult>(
+      "POST",
+      `/api/companion/approvals/${uriEncode(approvalId)}/decide`,
+      { allow },
+    );
+  }
+
+  public async listCompanionApprovals(): Promise<PendingAuthorizationView[]> {
+    const syncRes = await callDaemon<{ pendingApprovals?: PendingAuthorizationView[] }>(
+      "GET",
+      "/api/companion/sync?sinceSeq=9007199254740991&sessionCursor=9007199254740991&limit=1",
+    );
+    return syncRes.pendingApprovals ?? [];
   }
 
   public async localRuntime<T>(verb: "GET" | "POST" | "PATCH", subRoute: string, requestPayload?: unknown): Promise<T> {

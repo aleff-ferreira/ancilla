@@ -43,6 +43,7 @@ import { Menu, MenuContent, MenuItem, MenuLabel, MenuOption, MenuRadioGroup, Men
 import { IconButton, MOD } from "../ui/primitives.js";
 import { FilesPanel } from "../files/FilesPanel.js";
 import { BrowserPanel } from "../browser/BrowserPanel.js";
+import { MachineHaltedBanner, MachineStatusPill } from "../machine/MachineStopControl.js";
 import { Transcript } from "./Transcript.js";
 
 /** Clock tick interval for crew freshness telemetry. */
@@ -532,6 +533,7 @@ function ThreadHeader(props: {
         busy={props.busy}
         onRename={() => setIsRenamingTitle(true)}
         isReadOnly={Boolean(thread?.readOnly)} />
+      <MachineStatusPill compact />
       <CaptionSpacer />
     </header>
   );
@@ -645,6 +647,7 @@ function Dock(props: {
 
   return ( <div className="shrink-0">
       <div className="mx-auto flex w-full max-w-[776px] flex-col gap-3.5 px-4 pb-3 @min-[520px]:px-6">
+        <MachineHaltedBanner />
         <ThreadStatusNotices thread={thread} sessionId={session.sessionId} running={props.running} />
 
         {props.crew ? (

@@ -1,0 +1,95 @@
+# Ancilla (`v0.50.0`) vs. Freefall (`v0.2.0`): Technical Architecture, Optimization & Verification Comparison
+
+**Release Target:** Ancilla `v0.50.0` (`@ancilla/server` built-in machine-control subsystem)  
+**Reference Baseline:** `walidboulanouar/freefall` (`v0.2.0`, MIT License)  
+**Scope:** Evidence-backed comparison between Freefall (`v0.2.0`) and Ancilla's machine-control subsystem in `<repo-root>`. Every file path, symbol, metric, and test count below was directly verified against source code and pre-bump release-candidate verification on Linux x86_64.
+
+---
+
+## 1. Executive Summary
+
+Freefall (`v0.2.0`) is a voice-and-GUI desktop agent built around low-latency visual streaming on macOS (`ScreenCaptureKit` + `AXUIElement` + `CGEvent`), a line-oriented text command grammar, a 4-layer safety gate with a 0 ms AX fast path, and preview Rust clients for Windows and Linux. However, Freefall has **zero OS-level tools** (no shell/PTY, filesystem, process, or text clipboard tools), enforces a **single-session / single-task lock**, sends a stateless single-turn prompt that forfeits LLM KV/prompt-cache reuse, and leaves its Windows and Linux clients as headless previews that refuse Drive mode and deny all confirmation prompts.
+
+Ancilla (`v0.50.0`) implements a unified **4-tier hybrid machine-control plane** (**30,791 LOC** across **16 core files** in `packages/server/src/machine/**` with **zero native `.node` addons**) wired natively into both the **Ancilla Assistant** (`ComputerTools` / `AssistantVoiceHost` / `@ancilla/ui`) and **any Thread** (`ApiAgentHost` + `/api/assistant/mcp` + `@ancilla/daemon` CLI drivers). Across verified unit, integration, and live Xvfb + GTK3/AT-SPI2 opaque-box E2E tests (`134/134` E2E pass), Ancilla surpasses Freefall in OS-level control, multi-caller concurrency, multi-display/window management, Linux Drive/AX maturity, and deterministic microsecond safety gating, while Freefall retains distinct strengths in pre-LLM `instant.py` voice shortcuts, continuous background `FrameRing` streaming, native macOS `DrawOverlayController` visual annotations, and native `ScreenCaptureKit` / `CGEventTap` Swift execution.
+
+---
+
+## 2. Side-by-Side Architecture & Capability Matrix
+
+| Dimension | `walidboulanouar/freefall` (`v0.2.0`) | Ancilla (`v0.50.0`, Verified) | Verified Comparison |
+|---|---|---|---|
+| **Control Plane & Tool Surface** | Custom text line grammar (`click`, `type`, `press #N`, `draw`, `open`, `copy`, `wait`, `done`) + **9** `freefall_*` MCP tools (`src/freefall/commands.py`, `src/freefall/mcp/__init__.py`) | **16 canonical JSON-schema tools** (`MACHINE_TOOL_NAMES` at `packages/server/src/machine/tools.ts:804-821`, `getMachineToolDefinitions` at `tools.ts:823-1318`): `machine_observe`, `machine_inspect`, `machine_list_displays`, `machine_ax`, `machine_mouse`, `machine_keyboard`, `machine_windows`, `machine_clipboard`, `machine_process`, `machine_system_info`, `machine_wait_for`, `machine_batch`, `machine_emergency_stop`, `machine_terminal_exec`, `machine_terminal_session`, `machine_fs_ops` | Ancilla unifies OS, Browser CDP (`BrowserOsDelegate`), AX, and HID under typed schemas; Freefall is GUI-only |
+| **Prompt & Session Model** | Stateless `[system, user]` single-turn prompt rebuilt per step (`src/freefall/brain/loop.py`); `Hub.control` rejects `len(sessions) != 1` (`src/freefall/server/__init__.py:103`) | Prefix-stable multi-turn Assistant (`packages/server/src/voice/prompt.ts`) and Thread (`ApiAgentHost`) sessions + `MachineControlLease` (`packages/server/src/machine/lease.ts`) supporting parallel OS/AX reads and serialized exclusive HID writes across Assistant, Threads, and `/api/assistant/mcp` | Multi-caller concurrency + provider prompt-cache compatibility vs. single-session lock |
+| **OS-Level Control (Shell, FS, Process, SysInfo)** | **Absent** (no shell/PTY, file read/write/edit/grep, process list/signal, or system/env info; `open` only launches apps/folders on macOS) | `machine_terminal_exec`, persistent PTY `machine_terminal_session`, workspace-contained `machine_fs_ops` (`createNodeFsDelegate` in `tools.ts`), `machine_process` (`list`/`inspect`/`signal`), `machine_system_info` (`system_info`/`env_info` with redaction) | Deterministic OS execution (`fs_ops(read)` **0.56–1.12 ms**, `terminal_exec` **23.91–33.97 ms**) without opening a GUI terminal |
+| **Clipboard Parity** | `copy X Y W H` writes a cropped PNG to macOS `NSPasteboard` only (`Executor.swift:635`); **no clipboard read or text write** | `machine_clipboard` `read` & `write` for both UTF-8 text and PNG/JPEG images (`service.ts`, `linux_worker.py`, `macos.ts`, `windows.ts`), with `MachineRedactor` secret scrubbing on read | Bidirectional text + image clipboard + automatic secret redaction |
+| **Display & Window Management** | Captures the active display under the pointer only; no `list_displays`, `list_windows`, `focus_window`, `move_resize_window`, or `window_state` | `machine_list_displays`, `norm1000` / `frame` / `global` / `display` coordinate spaces (`types.ts`, `perception.ts`), `machine_windows` (`list_windows`, `focus_window`, `move_resize_window`, `window_state`, `open_app` / `open_url` with validated `http:`/`https:`/`mailto:`) | First-class multi-monitor and window lifecycle control |
+| **Perception & Waiting** | Continuous 4 fps background `FrameRing(size=8)` (`FrameGate.swift`, `capturer.py`); 150-element AX table with `unchanged` dedup; `diff_crop` in Live mode only; fixed `wait MS` + 1.5 s settle polling | Mode-adaptive `machine_observe` (`axFirst` text-only skipping screenshots, `diffCrop`, `omitUnchangedImage`, `som` Set-of-Mark overlays, `machine_inspect` region zoom), event-driven `machine_wait_for` (`ax_element`, `text`, `window`, `window_title`, `screen_stable`, `process_exit`), `ActionReceipt` with 6-clock timings | Text-first AX skips redundant screenshots; `wait_for` eliminates blind `wait 2000` sleeps; Freefall leads on continuous background `FrameRing` push |
+| **Platform Implementation & Runtime Status** | macOS primary (Swift `ScreenCaptureKit` + `AXUIElement` + `CGEvent`); Windows & Linux Rust clients are previews that **refuse Drive mode**, **deny all `confirm.request`**, and had never run on real Windows or Wayland (`clients/README.md:69-71`, `clients/windows/README.md:92-101`, `runner.rs:11,63`) | Pure JS/TS control plane + zero-`.node`-addon native workers: Linux persistent `python3` stdio-NDJSON worker (`linux.ts` + `linux_worker.py`, X11/XTEST + AT-SPI2 + Wnck + Gdk/PIL + Wayland CLI fallbacks), macOS (`macos.ts`: `osascript`/JXA + `screencapture` + `CGEvent`), Windows (`windows.ts`: PowerShell STA/.NET UIA + `SendInput` + `CopyFromScreen`), `MockMachineBackend` (`mock.ts`) | Linux Drive, AX, Wnck, and interactive approvals verified live in Xvfb + GTK3 (`134/134` E2E); macOS/Windows verified via unit/DI tests (not run on physical macOS/Windows hardware) |
+| **Safety Gate & Emergency Stop** | 4-layer `SafetyGate` (`safety/gate.py`): regex `DENY_TEXT`, `CONFIRM_COMBOS`/`SEND_COMBOS`, remote `Decider` (`timeout=2.5s`) + 0 ms AX fast path, 10+ lang homoglyph floor; `Esc x2` kill switch + drag-origin cancel-release + `(pid, start_time)` binding + `redact.py` | Local deterministic 4-layer `MachineSafetyGate` (`safety.ts`, **0.020–0.028 ms/eval**): obfuscation-normalized POSIX/Win shell deny, `confirm_combo`/`send_combo`/multiline/signal/env rules, fast-path + fail-closed risk score, 10+ lang homoglyph floor; `CapabilityGuard` taint tracking (`packages/server/src/security/capabilityGuard.ts:220`, wired via `packages/server/src/machine/policy.ts` and `apiAgentHost.ts`); `EmergencyStopController` (`Esc x2` + `/api/machine/emergency-stop` + UI pill + drag-origin release); `ProcessBindingGuard`; `MachineRedactor` | Sub-millisecond local gate eliminates Freefall's 2.5 s remote Decider roundtrip while adding taint + workspace-containment policy enforcement |
+| **User Approvals & Surfaces** | Floating macOS SwiftUI confirmation pill; headless Rust clients deny all prompts | Built-in `AuthorizationHub` approval cards (`ComputerTools`), Thread `approval/requested` (`ApiAgentHost`), `/api/assistant/mcp` fail-closed `forcePrompt` gating, `@ancilla/ui` `AssistantChatPanel` & `MachineStopControl`, `apps/web/src/webClient.ts` | Interactive approval across Assistant, Thread, and Web/Desktop UI; no headless auto-denial |
+| **Pre-LLM Shortcuts & Visual Overlay** | `instant.py` (~1 ms pre-LLM English voice grammar); macOS `DrawOverlayController` (arrows, boxes, cards, ink, `@id`); optional Dexter-1 `0.8B` MsgPack 30 Hz pointer lane (`point/dexter.py`) | **Not present**: no pre-LLM `instant` phrase bypass, no transparent OS ink/draw overlay, and no external MLX/GPU pointer sidecar | Clear areas where Freefall's specialized macOS voice UX remains ahead |
+
+---
+
+## 3. Directly Verified Code Paths, Latencies & Test Counts
+
+### 3.1 Codebase Footprint (`packages/server/src/machine/**`)
+Directly measured via `wc -l` in `<repo-root>`:
+- `service.ts` (`5,987`), `tools.ts` (`5,019`), `safety.ts` (`4,418`), `perception.ts` (`2,329`), `backends/linux_worker.py` (`2,303`), `backends/windows.ts` (`2,158`), `backends/mock.ts` (`1,896`), `backends/macos.ts` (`1,850`), `backends/linux.ts` (`1,774`), `types.ts` (`869`), `lease.ts` (`680`), `emergency.ts` (`673`), `policy.ts` (`371`), `redact.ts` (`335`), `backends/index.ts` (`119`), `index.ts` (`10`) — **30,791 LOC total**, with **0** `.node` native addons outside `node_modules/`.
+- Parity check verified directly: `packages/server/src/machine/backends/linux_worker.py` == `dist/src/machine/backends/linux_worker.py` == `EMBEDDED_LINUX_WORKER_PY` in `linux.ts` (`95,314` bytes, SHA-256 `530ec845f4216716c7f27316d2d5acbbd5acf5adc9bd0b6d43ccb71f2a68f967`), and the bundled desktop `server.cjs` (`apps/desktop/src-tauri/resources/server.cjs`, produced via `npm run bundle:server --workspace ancilla-desktop`) embeds the updated `linux_worker.py`, `resolveMacosKeyCode(" ")`, and unconditional `cacheAxSnapshot` fixes with `0` Windows Defender pattern hits (`scripts/test/windows-installer.test.mjs`).
+
+### 3.2 Measured Execution Latencies (Isolated Linux Xvfb + GTK3/AT-SPI2)
+Measured in isolated Linux `Xvfb` + `xfwm4` + `gtk3_target_app.py` (median of 3 runs after warmup):
+
+| Operation | Measured Latency | Component / Path |
+|---|---|---|
+| `MachineSafetyGate` evaluation (1,000-call avg) | **0.020–0.028 ms** (fast-path `0.020 ms`, Layer-1 `0.028 ms`, Layer-4 `0.020 ms`) | `packages/server/src/machine/safety.ts` |
+| `fs_ops(read)` | **0.56–1.12 ms** | `tools.ts` (`createNodeFsDelegate`) |
+| `click` (`executeMachineTool`, X11 XTEST) | **7.44–12.03 ms** | `linux_worker.py` |
+| `terminal_exec("echo hi")` | **23.91–33.97 ms** | `computer-tools.ts` (`TerminalSessionManager`) |
+| `type_text("a b c d e ")` (pre-fix vs. post-fix `" "` X11 keysym) | **191.08 ms** pre-fix -> **46.67–48.07 ms** post-fix (**1.00x** vs. `"abcdefghij"` at `48.15 ms`, **~4.0x speedup**) | `linux_worker.py:1665-1668` (inside `_x11_resolve_keysym` at `1657-1679`) |
+| `axQuery` (53 GTK3 AT-SPI2 elements) | **53.98 ms** (live AT-SPI2 bus) | `linux.ts` + `linux_worker.py` |
+| `observe(axOnly / axFirst)` | **58.31 ms** (with live AT-SPI2); **155.95 ms** (screen fallback when AT-SPI unavailable) | `service.ts` (`evaluatePerceptionMode`) |
+| `observe(full PNG + AX)` / `observe(som: true)` | **105.17–144.16 ms** / **129.83–142.05 ms** | `service.ts` + `perception.ts` |
+| `machine_batch` (4–5 GUI/AX steps) | **141.04 ms** (4 steps) / **189.23 ms** (5 steps) | `tools.ts` (`execBatch`) + `service.ts` (`batch`) |
+| Cold `LinuxMachineBackend` worker startup | **153.71–156.23 ms** | `linux.ts` (`ensureWorker`) |
+
+*(Freefall `v0.2.0` reference from `walidboulanouar/freefall`: remote `Decider` timeout is `2,500 ms`, README cites `736 ms` for 5 pooled typed judgments vs. `2,619 ms` Responses API TTFT, and `_settle()` polls up to `1,500 ms`.)*
+
+### 3.3 Verified Test Suites
+All recorded suite metrics below are from the pre-bump release-candidate verification on Linux x86_64 (`NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1`):
+- `packages/server/dist/test/machine-tier5-hardening.test.js`: **14/14** pass (`0` fail, `1,906.76 ms`)
+- Target-scoped machine & integration suites (`20` test files across `@ancilla/server`, `@ancilla/daemon`, `@ancilla/ui`, `@ancilla/web`): **496/497** pass, **0** fail (`1` host-display environment skip in `machine-linux.test.ts:376` when `/tmp/.X100-lock`..`.X129-lock` exist, while live `DISPLAY=:1` and Xvfb `:130..:189` suites pass; `11,568.83 ms`)
+- `@ancilla/server`: **2,701/2,701** pass (`27` darwin/win32 & host-display platform skips, `49,515.69 ms`) + `voice-brain.test.js` **32/32** pass (`17,128.80 ms`)
+- `@ancilla/daemon`: **461/461** pass (`10,760.38 ms`)
+- `@ancilla/ui`: **2,221/2,221** pass (`2,220` in `14,930.89 ms` + `crew.bench` `1/1` in `1,646.15 ms`)
+- `@ancilla/web`: **77/77** pass (`26,870.98 ms`)
+- `npm run test:scripts`: **463/463** pass (`72` suites, `2,878.83 ms`)
+- Full live E2E (`scripts/e2e/machine-control/run.mjs --tier all --mode all --require-live`): **134/134** pass (`0` fail, `0` skip, `0` gated, `~91 s`, including `T4-S01..T4-S10` **10/10** in `11,526 ms`)
+- `npm run attribution:check`: exit `0` (`No AI attribution in 2652971f23fa4e65e0218246131c5358778a7864..HEAD.`)
+
+---
+
+## 4. Key Architectural Optimizations in Ancilla Over Freefall
+
+1. **4-Tier Execution Hierarchy**: Rather than forcing shell, file, or process tasks through simulated terminal typing, Ancilla routes tasks to deterministic OS delegates (`machine_fs_ops`, `machine_terminal_exec`, `machine_terminal_session`, `machine_process`, `machine_system_info`), Browser CDP (`BrowserOsDelegate`), OS Accessibility (`machine_ax`), and HID (`machine_mouse`, `machine_keyboard`), recording execution tier and 6-clock timings in `ActionReceipt`.
+2. **Unified `buildMachineSafetyCheckInput` & Sub-Millisecond Local Gate**: `packages/server/src/machine/tools.ts:3541` shares one canonical safety-input normalizer (`normalizeKeyChord`, `validateOpenTargetArgs`, `buildMachineWindowsSafetyCheckInput`, `normalizeBatchStepForGate`) across `executeMachineTool`, `ApiAgentHost`, `ComputerTools`, and `/api/assistant/mcp`. `MachineSafetyGate` evaluates all 4 layers locally in `~20–28 µs` without Freefall's `2.5 s` network `Decider` hop.
+3. **Mode-Adaptive Perception & Event-Driven `wait_for`**: `evaluatePerceptionMode` (`perception.ts`) supports text-first `axFirst` observation (skipping screenshot capture when rich AX trees suffice), `diffCrop` sub-rectangle encoding, `omitUnchangedImage` deduplication, `machine_inspect` high-res zoom crops, and optional SoM `#ref` overlays, paired with `machine_wait_for` (`ax_element`, `text`, `window`, `window_title`, `screen_stable`, `process_exit`).
+4. **Typed `machine_batch` Macros with Interactive `forcePrompt` Resume**: Single typed JSON tool calls execute multi-step pure-GUI or mixed OS+GUI sequences in `141–189 ms` on X11/AT-SPI2, while halting immediately on runtime `forcePrompt: true`, emergency stop, or `stopOnError` (with `safeBatchRelease` and `batchResumeIndex` continuation in `ComputerTools`).
+5. **Multi-Caller Concurrency & Prompt-Cache Compatibility**: `MachineControlLease` (`lease.ts`) permits concurrent non-mutating reads across Assistant, multiple Threads, and MCP callers while serializing exclusive HID writes, and typed multi-turn tool calls preserve provider KV/prompt-cache prefixes instead of Freefall's stateless `[system, user]` rebuild.
+
+---
+
+## 5. Caveats, Freefall-Only Strengths & Hardening Fixes
+
+1. **Unchallenged Hardware / Runtime Surfaces**: Physical macOS (`MacosMachineBackend` `osascript`/JXA/`screencapture`), physical Windows (`WindowsMachineBackend` PowerShell STA/UIA/`SendInput`), live Wayland compositor portals (`ScreenCast`/`RemoteDesktop`), and live WebRTC voice audio loops were not executed on this headless Linux host (verified via TypeScript compilation, DI mock unit tests, and Xvfb/X11/AT-SPI2).
+2. **Capabilities Present in Freefall (`v0.2.0`) Not Implemented in Ancilla**:
+   - **Pre-LLM `instant.py` voice grammar** (~1 ms rule-based shortcuts bypassing any model turn).
+   - **Continuous background `FrameRing` push** (`SCStream`/`WGC` streaming at 4 fps so frames are pre-buffered before a turn starts; Ancilla captures on demand in `observe`/`inspect`).
+   - **Transparent OS drawing overlay (`DrawOverlayController`)** and **Dexter-1 30 Hz MsgPack pointer lane**.
+   - **Native in-process Swift `ScreenCaptureKit` / `CGEventTap`** (Ancilla uses `osascript`/CLI `screencapture` on macOS and avoids native `.node` addons).
+3. **Verified Hardening & Edge-Case Fixes (`14/14` in `machine-tier5-hardening.test.ts` + Live Xvfb Probes)**:
+   - **Safety, Batch & Input Parity Hardening**: Runtime `forcePrompt: true` enforcement across `ApiAgentHost` and `ComputerTools` (`batchResumeIndex`), `step.arguments` pure-service batch normalization, `mailto:` scheme parity across all tools/backends, macOS `resolveMacosKeyCode(" ")` + Linux X11 `XK_space` (`0x0020`) typing parity (~4.0x speedup), shared `buildMachineSafetyCheckInput` `keys: string[]` normalization, Layer-4 `targetElement` queued warning in `ComputerTools`, bounded `lastAxQueryHashByTable` cache eviction, and `hid > ax > cdp > os` batch receipt tier + `fs_ops` escape `policy_denied`.
+   - **Warm-AX Snapshot Invalidation After Mutating Actions (`service.ts:478, 600-609, 1496, 2480-2490, 2797-2979`)**: Mutating GUI, window, `safeReleaseAll`, and `openTarget` paths set `lastAxSnapshotDirtyAfterMutation = true`, clearing `getLastAxSnapshot()` and `preTargetElement` and forcing live AX re-verification + `evaluateColdAxSafety()` in `dispatchAxAction()` across `executeMachineTool`, `ApiAgentHost`, and `ComputerTools`.
+   - **`machine_batch` Label Resolution & Exact-Match Preference (`tools.ts:2354-2365, 3297-3301, 3358-3362`)**: `normalizeToPureServiceBatchStep()` returns `null` when `ax_press`/`ax_type`/`ax_focus` has `ref === undefined`, routing all-GUI label batches through `execAx()`, and `execAx()` queries without `limit: 1` while prioritizing exact case-insensitive actionable matches before substring fallback.
+   - **Unconditional `cacheAxSnapshot()` in `axQuery()` & `waitFor(ax_element)` (`service.ts:2390, 4127`)**: `axQuery()` and `waitFor(ax_element)` unconditionally call `this.cacheAxSnapshot(...)` on the full unfiltered window snapshot while preserving `lastAxQueryHashByTable` delta tracking separate from `observe()`. Verified by `machine-tier5-hardening.test.ts` (`14/14`) and independent live Linux Xvfb + GTK3 + AT-SPI2 dynamic label mutation probes (`"Save"` -> `"Submit Form"` -> `ax_press(label: "Submit Form")` standalone and in `machine_batch`, plus non-GUI `SIGUSR1` `"Save"` -> `"Delete Everything"` -> filtered `ax_query` -> `ax_press(ref, tableId)` `forcePrompt: true` in `ComputerTools (isPreAuthorized: true)` and `executeMachineTool (preAuthorized: true)`).

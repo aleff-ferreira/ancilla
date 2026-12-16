@@ -1,3 +1,4 @@
+import { MACHINE_TOOL_NAMES } from "../machine/tools.js";
 import type { ToolSpec } from "./brain.js";
 
 /**
@@ -68,14 +69,29 @@ export function talkerTools(allTools: readonly ToolSpec[]): ToolSpec[] {
   return kept.length > 0 ? kept : [...allTools];
 }
 
+const MACHINE_TOOL_ORDER: readonly string[] = [...MACHINE_TOOL_NAMES];
+
+function machineToolRank(name: string): number {
+  const idx = MACHINE_TOOL_ORDER.indexOf(name);
+  return idx >= 0 ? idx : MACHINE_TOOL_ORDER.length;
+}
+
 export function selectToolsForTurn(
   text: string,
   allTools: readonly ToolSpec[],
   recentTools: readonly string[] = [],
-  options: { talker?: boolean; prefixCache?: boolean; hasHistory?: boolean } = {},
+  options: { talker?: boolean; prefixCache?: boolean; hasHistory?: boolean; includeMachineTools?: boolean } = {},
 ): ToolSpec[] {
   if (allTools.length === 0) return [];
-  if (options.talker) return talkerTools(allTools);
+  if (options.talker) {
+    const base = talkerTools(allTools);
+    if (!options.includeMachineTools) return base;
+    const baseNames = new Set(base.map((t) => t.name));
+    const machine = allTools
+      .filter((t) => MACHINE_TOOL_NAMES.has(t.name) && !baseNames.has(t.name))
+      .sort((a, b) => machineToolRank(a.name) - machineToolRank(b.name));
+    return machine.length > 0 ? [...base, ...machine] : base;
+  }
   if (options.prefixCache || options.hasHistory) return [...allTools];
   if (recentTools.length > 0) return [...allTools];
   const trimmed = text.trim();

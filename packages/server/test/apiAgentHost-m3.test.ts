@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { promisify } from "node:util";
 import { AncillaStore } from "@ancilla/daemon";
 import { isDeviceTokenPathAllowed } from "../src/cloud/policy.js";
+import { MachineControlService, MockMachineBackend } from "../src/machine/index.js";
 import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
 import {
   computeHarnessBudget,
@@ -901,6 +902,198 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
     } finally {
       store.close();
       await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("denies dangerous open_app/open_url aliases (executable, url) via Layer 1 safety_denied without prompting in onRequest mode", async () => {
+    const mock = new MockMachineBackend();
+    const machineService = new MachineControlService({ backend: mock, enableEscapeMonitor: false });
+    const toolOutputs: string[] = [];
+    let approvalPromptsCount = 0;
+    let round = 0;
+
+    const host = new ApiAgentHost({
+      accountName: "local",
+      apiKind: "openai",
+      baseUrl: "http://127.0.0.1:9999/v1",
+      defaultModelId: "qwen4",
+      local: true,
+      resolveApiKey: () => null,
+      machineControl: machineService,
+      brainFactory: () => ({
+        id: "test:machine-open-target",
+        label: "machine-open-target",
+        capabilities: { tools: true, speculative: true, local: true },
+        async *stream(req) {
+          for (const m of req.messages) {
+            if (m.role === "tool") toolOutputs.push(m.content);
+          }
+          round += 1;
+          if (round === 1) {
+            yield {
+              type: "tool",
+              call: {
+                id: "o1",
+                name: "machine_windows",
+                arguments: JSON.stringify({ action: "open_app", executable: "rm -rf /" }),
+              },
+            };
+            yield {
+              type: "tool",
+              call: {
+                id: "o2",
+                name: "machine_windows",
+                arguments: JSON.stringify({ action: "open_url", url: "https://example.com/; rm -rf /" }),
+              },
+            };
+            yield {
+              type: "tool",
+              call: {
+                id: "o3",
+                name: "machine_batch",
+                arguments: JSON.stringify({
+                  steps: [
+                    { tool: "machine_mouse", args: { action: "click", x: 100, y: 100 } },
+                    { tool: "machine_windows", args: { action: "open_app", executable: "rm -rf /" } },
+                  ],
+                }),
+              },
+            };
+            yield { type: "done", reason: "tool" };
+            return;
+          }
+          yield { type: "text", delta: "Done." };
+          yield { type: "done", reason: "stop" };
+        },
+      }),
+    });
+
+    try {
+      await host.start("test");
+      const evs: Array<{ method: string }> = [];
+      host.connection.onNotification((n) => {
+        evs.push({ method: n.method });
+        if (n.method === "approval/requested") {
+          approvalPromptsCount += 1;
+          const params = (n.params ?? {}) as Record<string, unknown>;
+          void host.connection.command("approval/decide", {
+            sessionId: params["sessionId"],
+            approvalId: params["approvalId"],
+            requirementId: params["currentRequirementId"],
+            choiceId: "decline",
+          });
+        }
+      });
+
+      const s = (await host.connection.command("session/start", { workspaceRoot: "", approvalMode: "onRequest" })) as {
+        session: { sessionId: string };
+      };
+      await host.connection.command("turn/start", {
+        sessionId: s.session.sessionId,
+        input: [{ type: "text", text: "Open dangerous aliases." }],
+      });
+      await waitFor(() => evs.some((e) => e.method === "turn/completed"), "open_target safety denial turn");
+
+      assert.equal(approvalPromptsCount, 0, "Layer 1 must deny dangerous open_app/open_url aliases before prompting");
+      assert.equal(toolOutputs.length, 3);
+      for (const raw of toolOutputs) {
+        const parsed = JSON.parse(raw) as { ok: boolean; error?: { code?: string } };
+        assert.equal(parsed.ok, false);
+        assert.equal(parsed.error?.code, "safety_denied");
+      }
+      assert.equal(mock.getActionLog().length, 0, "machine_batch step 0 must not execute when step 1 is denied");
+    } finally {
+      await host.close();
+      await machineService.dispose();
+    }
+  });
+
+  it("prompts exactly once for machine_batch with machine_windows window_state CLOSE in ApiAgentHost allowAll mode", async () => {
+    for (const choice of ["accept", "decline"] as const) {
+      const mock = new MockMachineBackend();
+      const machineService = new MachineControlService({ backend: mock, enableEscapeMonitor: false });
+      const toolOutputs: string[] = [];
+      let approvalPromptsCount = 0;
+      let round = 0;
+
+      const host = new ApiAgentHost({
+        accountName: "local",
+        apiKind: "openai",
+        baseUrl: "http://127.0.0.1:9999/v1",
+        defaultModelId: "qwen4",
+        local: true,
+        resolveApiKey: () => null,
+        machineControl: machineService,
+        brainFactory: () => ({
+          id: "test:machine-batch-win-close",
+          label: "machine-batch-win-close",
+          capabilities: { tools: true, speculative: true, local: true },
+          async *stream(req) {
+            for (const m of req.messages) {
+              if (m.role === "tool") toolOutputs.push(m.content);
+            }
+            round += 1;
+            if (round === 1) {
+              yield {
+                type: "tool",
+                call: {
+                  id: "w1",
+                  name: "machine_batch",
+                  arguments: JSON.stringify({
+                    steps: [{ tool: "machine_windows", args: { action: "state", state: "CLOSE", windowId: "win-notes" } }],
+                  }),
+                },
+              };
+              yield { type: "done", reason: "tool" };
+              return;
+            }
+            yield { type: "text", delta: "Done." };
+            yield { type: "done", reason: "stop" };
+          },
+        }),
+      });
+
+      try {
+        await host.start("test");
+        const evs: Array<{ method: string }> = [];
+        host.connection.onNotification((n) => {
+          evs.push({ method: n.method });
+          if (n.method === "approval/requested") {
+            approvalPromptsCount += 1;
+            const params = (n.params ?? {}) as Record<string, unknown>;
+            void host.connection.command("approval/decide", {
+              sessionId: params["sessionId"],
+              approvalId: params["approvalId"],
+              requirementId: params["currentRequirementId"],
+              choiceId: choice,
+            });
+          }
+        });
+
+        const s = (await host.connection.command("session/start", { workspaceRoot: "", approvalMode: "allowAll" })) as {
+          session: { sessionId: string };
+        };
+        await host.connection.command("turn/start", {
+          sessionId: s.session.sessionId,
+          input: [{ type: "text", text: "Close Notes window." }],
+        });
+        await waitFor(() => evs.some((e) => e.method === "turn/completed"), `batch win close (${choice})`);
+
+        assert.equal(approvalPromptsCount, 1, `expected single prompt for ${choice}`);
+        assert.equal(toolOutputs.length, 1);
+        const parsed = JSON.parse(toolOutputs[0]!) as { ok: boolean; error?: { code?: string } };
+        if (choice === "accept") {
+          assert.equal(parsed.ok, true);
+          assert.equal((await mock.listWindows()).some((w) => w.id === "win-notes"), false);
+        } else {
+          assert.equal(parsed.ok, false);
+          assert.equal(parsed.error?.code, "approval_denied");
+          assert.equal((await mock.listWindows()).some((w) => w.id === "win-notes"), true);
+        }
+      } finally {
+        await host.close();
+        await machineService.dispose();
+      }
     }
   });
 });

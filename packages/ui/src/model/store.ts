@@ -5,7 +5,7 @@
 
 import type {
   ApprovalMode, AssistantCharacterView, AttachmentView, EnvironmentStatus,
-  ModelOption, ModelsStatus, OutgoingAttachment, PlanUsage,
+  MachineStatusView, ModelOption, ModelsStatus, OutgoingAttachment, PendingAuthorizationView, PlanUsage,
   OrchestratorCatalogSnapshot, OrchestratorRunView, OrchestratorTeamBlueprint,
   ProjectView, ProviderId, ReasoningEffort, SandboxSettings, SessionSummary,
   ResearchRunView, ResearchSettings, ShellRun, SkillEntry,
@@ -293,6 +293,10 @@ export interface AppState {
   readonly assistantRev: number;
   readonly assistantGlance: AssistantGlance | null;
   readonly assistantReaction: { mood: "delight" | "concern" | "attention"; at: number } | null;
+  readonly machineStatus: MachineStatusView | null;
+  readonly machineStatusError: string | null;
+  readonly companionApprovals: PendingAuthorizationView[];
+  readonly companionTurnRev: number;
   readonly researchStopWrites: boolean;
   readonly researchStopping: Record<string, ResearchStopAction>;
   readonly researchMode: boolean;
@@ -416,6 +420,10 @@ export function initialState(prefs: Prefs): AppState {
     assistantRev: 0,
     assistantGlance: null,
     assistantReaction: null,
+    machineStatus: null,
+    machineStatusError: null,
+    companionApprovals: [],
+    companionTurnRev: 0,
     researchStopWrites: true,
     researchStopping: {},
     researchMode: false,

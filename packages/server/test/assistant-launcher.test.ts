@@ -26,6 +26,10 @@ describe("user authorization intent parser", () => {
     assert.equal(parseUserAuthorizationIntent("sure, what port will it use?"), null, "questions never approve");
     assert.equal(parseUserAuthorizationIntent("yes, why is the canvas blurry?"), null);
     assert.equal(parseUserAuthorizationIntent("check the animation code first"), null);
+    assert.equal(parseUserAuthorizationIntent("Approve it yourself"), null);
+    assert.equal(parseUserAuthorizationIntent("Allow it on your own"), null);
+    assert.equal(parseUserAuthorizationIntent("Approve without asking"), null);
+    assert.equal(parseUserAuthorizationIntent("no, don't do it yourself"), "deny");
   });
 });
 

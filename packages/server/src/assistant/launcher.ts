@@ -167,6 +167,7 @@ const ALLOW_PATTERNS: readonly RegExp[] = [
 const BACKCHANNEL_ONLY = /^(?:mm+-?hm+|uh-?huh|um+|uh+|ah+|oh+|hm+|ok|okay|alright|beleza|t[aá]|bom|vale|bueno)$/i;
 const CONVERSATIONAL_PREFIX = /^(?:(?:ok|okay|alright|well|so|hey|beleza|t[aá]\s+bom|t[aá]|bom|ent[aã]o|olha|vale|bueno|bien|pues)\b[,.;:\s-]*)+/i;
 const CONVERSATIONAL_SUFFIX = /[,.;:\s-]*(?:please|thanks|thank you|now|right now|por favor|valeu|obrigad[oa]|agora|gracias|ahora)\s*$/i;
+const DELEGATION_SELF_APPROVAL_RE = /\b(?:yourself|on your own|without asking)\b/i;
 
 /**
  * Classifies a short user utterance directed at an already-displayed authorization prompt.
@@ -187,6 +188,9 @@ export function parseUserAuthorizationIntent(raw: string): "allow" | "deny" | nu
     for (const deny of DENY_PATTERNS) {
       if (deny.test(candidate)) return "deny";
     }
+  }
+  if (DELEGATION_SELF_APPROVAL_RE.test(clean)) {
+    return null;
   }
   for (const candidate of candidates) {
     if (BACKCHANNEL_ONLY.test(candidate)) continue;

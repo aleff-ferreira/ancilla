@@ -2351,6 +2351,299 @@ export interface ServerSettingsChangedEvent {
   type: "settings-changed";
 }
 
+export type MachineControlTier = "os" | "cdp" | "ax" | "hid";
+export type MachineCoordSpace = "norm1000" | "frame" | "global" | "display";
+
+export interface MachineRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MachinePoint {
+  x: number;
+  y: number;
+}
+
+export interface MachineWindowSummary {
+  id: string;
+  title: string;
+  appName: string;
+  pid?: number;
+  startTime?: number;
+  bounds?: MachineRect;
+}
+
+export interface MachineAxElementSummary {
+  ref: number;
+  role: string;
+  name: string;
+  bounds?: MachineRect;
+}
+
+export interface MachineProcessBind {
+  pid: number;
+  startTime: number;
+  windowId?: string;
+  appName?: string;
+}
+
+export interface HeldInputEntry {
+  kind: "mouse" | "key";
+  input: string;
+  dragOrigin?: MachinePoint;
+}
+
+export interface MachineHeldState {
+  buttons: Array<"left" | "right" | "middle">;
+  keys: string[];
+  dragOrigin: MachinePoint | null;
+  lastPointerGlobal: MachinePoint | null;
+}
+
+export interface EmergencyStopState {
+  halted: boolean;
+  haltedAt: number | null;
+  reason: string | null;
+  triggeredBy: string | null;
+  triggerCount: number;
+  lastResetAt: number | null;
+  lastReleasedInputs: HeldInputEntry[];
+}
+
+export type SafetyEventType =
+  | "emergency_triggered"
+  | "emergency_reset"
+  | "esc_first"
+  | "esc_double"
+  | "release_all"
+  | "monitor_degraded"
+  | "lease_acquired"
+  | "lease_rejected"
+  | "binding_broken"
+  | "loop_warn"
+  | "loop_stuck"
+  | "safety_blocked"
+  | "safety_confirm";
+
+export interface SafetyEventRecord {
+  id: number;
+  type: SafetyEventType;
+  timestampMs: number;
+  reason?: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface ActiveLeaseInfo {
+  leaseId: string;
+  mode: "write";
+  callerType: "assistant" | "thread" | "mcp";
+  callerId: string;
+  sessionId?: string;
+  action?: string;
+  acquiredAtMs: number;
+  targetBind?: MachineProcessBind;
+}
+
+export interface MachineBackendCapabilities {
+  ax: boolean;
+  hid: boolean;
+  screenCapture: boolean;
+  clipboard: boolean;
+  windowManage: boolean;
+  multiDisplay: boolean;
+  displayServer?: "x11" | "wayland" | "quartz" | "win32" | "mock";
+  degradedReasons?: string[];
+}
+
+export interface MachineActionTimings {
+  gateMs?: number;
+  leaseMs?: number;
+  dispatchMs?: number;
+  settleMs?: number;
+  captureMs?: number;
+  totalMs?: number;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  [key: string]: number | undefined;
+}
+
+export interface MachineActionReceipt {
+  action: string;
+  tier: MachineControlTier;
+  elapsedMs: number;
+  activeWindow?: MachineWindowSummary;
+  focusedElement?: MachineAxElementSummary;
+  changedRect?: MachineRect;
+  targetBound?: MachineProcessBind;
+  timings?: MachineActionTimings | Record<string, number>;
+}
+
+export interface MachineStatusView {
+  ok: boolean;
+  backend: string;
+  capabilities: MachineBackendCapabilities;
+  emergencyStopped: boolean;
+  emergencyState: EmergencyStopState;
+  heldInputs: HeldInputEntry[];
+  heldState?: MachineHeldState;
+  activeLease: ActiveLeaseInfo | null;
+  boundTarget?: MachineProcessBind | null;
+  recentSafetyEvents: SafetyEventRecord[];
+  cachedDisplayFrames?: number;
+  cachedAxTables?: number;
+  disposed?: boolean;
+  receipt?: MachineActionReceipt;
+}
+
+export interface MachineEmergencyStopResult {
+  ok: true;
+  haltedAt: number;
+  reason: string;
+  releasedInputs: HeldInputEntry[];
+  emergencyStopped: true;
+}
+
+export interface MachineEmergencyStopResetResult {
+  ok: true;
+  resetAt: number;
+  emergencyStopped: false;
+}
+
+export interface MachineSafetyCheckInput {
+  tool?: string;
+  action: string;
+  tier?: MachineControlTier;
+  args?: Record<string, unknown>;
+  label?: string;
+  dialogText?: string;
+  focusedKnown?: boolean;
+  heldKeys?: readonly string[];
+}
+
+export interface MachineSafetyCheckResult {
+  ok: boolean;
+  verdict: "allow" | "confirm" | "deny";
+  decision: "allow" | "confirm" | "block";
+  blocked: boolean;
+  requiresConfirmation: boolean;
+  flagged: boolean;
+  homoglyphDetected: boolean;
+  fastPath: boolean;
+  forcePrompt: boolean;
+  layer: 0 | 1 | 2 | 3 | 4;
+  riskLevel: "low" | "medium" | "high" | "critical";
+  riskScore: number;
+  reason: string;
+  approvalHash?: string;
+  matchedRule?: string;
+}
+
+export interface PendingAuthorizationView {
+  id: string;
+  kind: "launch" | "muse-approval" | "task-proposal" | "browser-site" | "browser-action";
+  title: string;
+  detail: string;
+  allowLabel: string;
+  denyLabel: string;
+  createdAt: number;
+  createdTurn: number;
+  inFlightMuse?: boolean;
+}
+
+export interface MachineTurnImage {
+  mimeType: "image/png" | "image/jpeg" | string;
+  base64?: string;
+  url?: string;
+  width?: number;
+  height?: number;
+  displayId?: string;
+  base64Bytes?: number;
+}
+
+export interface MachineTurnToolResult {
+  tool: string;
+  ok: boolean;
+  text?: string;
+  data?: Record<string, unknown>;
+  receipt?: MachineActionReceipt;
+  error?: { code: string; message: string; retryable?: boolean };
+  images?: MachineTurnImage[];
+}
+
+export interface ConnectedTurnRequest {
+  text: string;
+  source?: "text" | "voice";
+  project?: string | null;
+  activeSessionId?: string | null;
+  createIfMissing?: boolean;
+  clientTurnId?: string;
+  deviceId?: string;
+  title?: string;
+}
+
+export interface ConnectedTurnResult {
+  ok: true;
+  conversationId: string;
+  turn: number;
+  userUtterance: { id: number; turn: number; text: string; serverSeq: number } | null;
+  assistantUtterance: { id: number; turn: number; text: string; serverSeq: number } | null;
+  serverSeq: number;
+  toolsRan: string[];
+  pendingApprovals: PendingAuthorizationView[];
+  deduplicated: boolean;
+  toolResults?: MachineTurnToolResult[];
+  images?: MachineTurnImage[];
+}
+
+export interface CompanionApprovalDecideResult {
+  ok: boolean;
+  message: string;
+  pending: PendingAuthorizationView[];
+}
+
+export interface VoiceUtteranceView {
+  id: number;
+  turn: number;
+  role: "user" | "assistant";
+  source: "voice" | "text" | "event" | string;
+  text: string;
+  heard: string | null;
+  interrupted: boolean;
+  at: number;
+}
+
+export interface ServerMachineEmergencyStopEvent {
+  type: "machine-emergency-stop";
+  halted: boolean;
+  emergencyStopped: boolean;
+  state: EmergencyStopState;
+  event: SafetyEventRecord;
+  at: number;
+}
+
+export interface ServerMachineSafetyEvent {
+  type: "machine-safety-event";
+  event: SafetyEventRecord;
+  at: number;
+}
+
+export interface ServerCompanionApprovalEvent {
+  type: "companion-approval";
+  current: PendingAuthorizationView | null;
+  pending: PendingAuthorizationView[];
+}
+
+export interface ServerCompanionTurnEvent {
+  type: "companion-turn";
+  conversationId: string;
+  turn: number;
+  role: "user" | "assistant";
+  serverSeq: number;
+  source: "voice" | "text" | string;
+}
+
 export type AncillaEvent =
   | AssistantEventView
   | DesktopEventView
@@ -2368,4 +2661,8 @@ export type AncillaEvent =
   | ServerLoginCompletedEvent
   | ServerHostEvent
   | ServerProvidersChangedEvent
-  | ServerConnectionEvent;
+  | ServerConnectionEvent
+  | ServerMachineEmergencyStopEvent
+  | ServerMachineSafetyEvent
+  | ServerCompanionApprovalEvent
+  | ServerCompanionTurnEvent;

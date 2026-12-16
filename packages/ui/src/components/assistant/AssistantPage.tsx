@@ -12,7 +12,9 @@ import { Button, Toggle } from "../ui/primitives.js";
 import { onWantedTab, takeWantedTab } from "../voice/nav.js";
 import { useTalk } from "../voice/talk.js";
 import { VoicePanel } from "../voice/VoicePanel.js";
+import { MachineHaltedBanner, MachineStatusPill } from "../machine/MachineStopControl.js";
 import { useAssistantCall, useAssistantData } from "./api.js";
+import { AssistantChatPanel } from "./AssistantChatPanel.js";
 import { CompanionHero, History, IdentityBar, Rules } from "./companion/Companion.js";
 import { ConnectorsPanel } from "./ConnectorsPanel.js";
 import { DesktopPanel } from "./DesktopPanel.js";
@@ -89,6 +91,7 @@ export function AssistantPage() {
             </div>
             {profile && configured && !meeting ? (
               <div className="order-2 ml-auto flex items-center gap-3 @min-[520px]:order-3 @min-[520px]:ml-0">
+                <MachineStatusPill compact />
                 {profile.enabled && controller.hasVoice ? (
                   <Button size="sm" variant={voice.live ? "danger" : "accent"} onClick={voice.talk} onPointerEnter={voice.warm} onFocus={voice.warm} aria-label={voice.live ? "End the call" : `Talk to ${profile.name}`}>
                     {voice.live ? <PhoneDisconnectIcon size={14} /> : <MicrophoneIcon size={14} />}
@@ -97,11 +100,16 @@ export function AssistantPage() {
                 ) : null}
                 <Toggle checked={profile.enabled} label="Switch the assistant on" onChange={(on) => (on ? setConfirmOn(true) : void setEnabled(false))} />
               </div>
-            ) : null}
+            ) : (
+              <div className="order-2 ml-auto flex items-center gap-2 @min-[520px]:order-3 @min-[520px]:ml-0">
+                <MachineStatusPill compact />
+              </div>
+            )}
           </header>
         </div>
 
         <div className="mx-auto w-full min-w-0 max-w-[820px] px-4 pb-16 @min-[520px]:px-6">
+          <MachineHaltedBanner className="mt-4" />
           {status.error && !data ? <div className="mt-6"><Notice tone="error">{status.error}</Notice></div> : null}
           {!data && !status.error ? <p className="mt-6 text-sm text-subtle">Opening the assistant...</p> : null}
           {error ? <div className="mt-6"><Notice tone="error">{error}</Notice></div> : null}
@@ -125,6 +133,7 @@ export function AssistantPage() {
                   value={tab}
                   options={[
                     { value: "home", label: "Home" },
+                    { value: "chat", label: "Chat" },
                     { value: "memory", label: `Memory (${data.stats.items.active + data.stats.items.contested})` },
                     { value: "tasks", label: `Tasks${data.tasks && data.tasks.needsYou > 0 ? ` (${data.tasks.needsYou} need you)` : data.tasks && data.tasks.open > 0 ? ` (${data.tasks.open})` : ""}` },
                     { value: "connectors", label: "Connectors" },
@@ -139,6 +148,7 @@ export function AssistantPage() {
               </div>
 
               {tab === "home" ? <Home status={data} bump={bump} changed={changed} onMake={() => setMaking(true)} onWake={() => setConfirmOn(true)} onTab={setTab} /> : null}
+              {tab === "chat" ? <><IdentityBar status={data} />{profile.enabled ? <AssistantChatPanel profile={profile} bump={bump} changed={changed} /> : <Asleep onWake={() => setConfirmOn(true)} />}</> : null}
               {tab === "memory" ? <><IdentityBar status={data} />{profile.enabled ? <MemoryPanel profile={profile} changed={changed} bump={bump} /> : <Asleep onWake={() => setConfirmOn(true)} />}</> : null}
               {tab === "tasks" ? (
                 <>
@@ -253,7 +263,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
 
   return (
     <div className="mt-6">
-      <CompanionHero status={status} onMake={props.onMake} onWake={props.onWake} onPersona={() => props.onTab("persona")} />
+      <CompanionHero status={status} onMake={props.onMake} onWake={props.onWake} onPersona={() => props.onTab("persona")} onChat={status.profile.enabled ? () => props.onTab("chat") : undefined} />
       {status.profile.enabled && hasAttention ? (
         <Section title="Attention Inbox">
           {pendingThreadApprovals.length > 0 ? (

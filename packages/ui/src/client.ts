@@ -5,11 +5,13 @@
 
 import type {
   AccountLoginProgress, AccountLoginResult, AccountView, AccountsHealth,
-  AncillaEvent, ApprovalMode, AttachmentView, CloudRootEntry, CompactResult, DirectoryListing,
-  EnvironmentStatus, FileContent, FileEntry, FileListing,
+  AncillaEvent, ApprovalMode, AttachmentView, CloudRootEntry, CompactResult,
+  CompanionApprovalDecideResult, ConnectedTurnRequest, ConnectedTurnResult,
+  DirectoryListing, EnvironmentStatus, FileContent, FileEntry, FileListing,
   GitHubRepoList, GoalAction, GoogleDriveFolderList, GoogleDriveSyncResult,
-  IfBusy, LinuxSetupView, ModelCatalog,
-  ModelOption, OutgoingAttachment, OutputRange, PlanUsageReport,
+  IfBusy, LinuxSetupView, MachineEmergencyStopResetResult, MachineEmergencyStopResult,
+  MachineSafetyCheckInput, MachineSafetyCheckResult, MachineStatusView, ModelCatalog,
+  ModelOption, OutgoingAttachment, OutputRange, PendingAuthorizationView, PlanUsageReport,
   OrchestratorAgentSelection, OrchestratorCatalogSnapshot, OrchestratorChangeEventInput, OrchestratorConfigView,
   OrchestratorExecutionRegime, OrchestratorHedgePolicy, OrchestratorRecoveryPolicy,
   OrchestratorRunView, OrchestratorStrategy, OrchestratorTeamBlueprint,
@@ -403,6 +405,13 @@ export interface AncillaClient {
   assistant<T>(httpVerb: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voice?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   companion?<T>(httpVerb: "GET" | "POST", apiRoute: string, requestPayload?: unknown): Promise<T>;
+  getMachineStatus?(): Promise<MachineStatusView>;
+  triggerMachineEmergencyStop?(reason?: string): Promise<MachineEmergencyStopResult>;
+  resetMachineEmergencyStop?(): Promise<MachineEmergencyStopResetResult>;
+  checkMachineSafety?(input: MachineSafetyCheckInput): Promise<MachineSafetyCheckResult>;
+  sendCompanionTurn?(conversationId: string, body: ConnectedTurnRequest): Promise<ConnectedTurnResult>;
+  decideCompanionApproval?(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult>;
+  listCompanionApprovals?(): Promise<PendingAuthorizationView[]>;
   localRuntime?<T>(httpVerb: "GET" | "POST" | "PATCH", apiRoute: string, requestPayload?: unknown): Promise<T>;
   browser?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voiceSocketUrl?(): string | null;

@@ -13,7 +13,7 @@ import type { CallApproval } from "./protocol.js";
 import type { VoiceSettings } from "./settings.js";
 import { guessLanguage, type Lang } from "./text.js";
 import { ambientDigest, HARNESS_TOOL_NAMES, HarnessTools, resolveThreadReference, type HarnessReader } from "./harness.js";
-import { COMPUTER_TOOL_NAMES, ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
+import { ComputerTools, type ComputerToolsDeps } from "./computer-tools.js";
 import { VoiceTools, type VoiceConnectors } from "./tools.js";
 import { WORKSPACE_TOOL_NAMES, WorkspaceVoiceTools, type WorkspaceVoiceDeps } from "./workspace-tools.js";
 
@@ -100,7 +100,13 @@ export interface AssistantVoiceHostDeps {
   /** Known model identifiers available to the user for phonetic grounding. */
   knownModels?: () => readonly string[];
   /** Optional notification emitted after an utterance is committed to `utterances` + `utterance_sync`. */
-  onUtteranceRecorded?: (ev: { conversationId: string; turn: number; role: "user" | "assistant"; serverSeq: number }) => void;
+  onUtteranceRecorded?: (ev: {
+    conversationId: string;
+    turn: number;
+    role: "user" | "assistant";
+    serverSeq: number;
+    source?: "voice" | "text" | "event";
+  }) => void;
   log: (line: string) => void;
 }
 
@@ -507,6 +513,7 @@ export class AssistantVoiceHost implements VoiceHost {
           turn: entry.turn,
           role: entry.role,
           serverSeq: appended.serverSeq,
+          source: entry.source,
         });
       }
     } catch (error) {
@@ -610,7 +617,7 @@ export class AssistantVoiceHost implements VoiceHost {
       }
     }
     if (this.deps.liveControls && call.name === this.deps.liveControls.spec.name) return this.deps.liveControls.run(call, context);
-    if (this.computerTools && COMPUTER_TOOL_NAMES.has(call.name)) return this.computerTools.run(call, context);
+    if (this.computerTools && this.computerTools.handles(call.name)) return this.computerTools.run(call, context);
     if (this.harnessTools && HARNESS_TOOL_NAMES.has(call.name)) return this.harnessTools.run(call);
     if (this.workspaceTools && WORKSPACE_TOOL_NAMES.has(call.name)) return this.workspaceTools.run(call, context.turn);
     if (call.name === "list_tasks" && this.deps.harness) {

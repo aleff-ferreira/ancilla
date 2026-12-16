@@ -53,7 +53,7 @@ export function openingLine(glance: AssistantGlance, now: number): string {
  * The assistant, front and centre: its face on a stage, its name, what kind of voice it has, the line it opens with and
  * what you have shared. Before it is set up it asks to be, and it is plain that this is the first thing to do.
  */
-export function CompanionHero(props: { status: AssistantStatusView; onMake: () => void; onWake: () => void; onPersona: () => void }) {
+export function CompanionHero(props: { status: AssistantStatusView; onMake: () => void; onWake: () => void; onPersona: () => void; onChat?: () => void }) {
   const { status } = props;
   const reaction = useApp((s) => s.assistantReaction);
   const now = useNow(60_000);
@@ -105,6 +105,11 @@ export function CompanionHero(props: { status: AssistantStatusView; onMake: () =
           {state === "off" ? (
             <Button variant="accent" onClick={props.onWake}>
               Switch it on
+            </Button>
+          ) : null}
+          {state !== "invite" && state !== "off" && props.onChat ? (
+            <Button variant="accent" size="md" onClick={props.onChat}>
+              Open chat
             </Button>
           ) : null}
           {state !== "invite" ? (
