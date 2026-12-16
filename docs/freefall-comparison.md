@@ -2,7 +2,7 @@
 
 **Release Target:** Ancilla `v0.50.0` (`@ancilla/server` built-in machine-control subsystem)  
 **Reference Baseline:** `walidboulanouar/freefall` (`v0.2.0`, MIT License)  
-**Scope:** Evidence-backed comparison between Freefall (`v0.2.0`) and Ancilla's machine-control subsystem in `<repo-root>`. Every file path, symbol, metric, and test count below was directly verified against source code and pre-bump release-candidate verification on Linux x86_64.
+**Scope:** Evidence-backed comparison between Freefall (`v0.2.0`) and Ancilla's machine-control subsystem in `<repo-root>`. Every file path, symbol, metric, and test count below was directly verified against source code and post-bump `v0.50.0` verification on Linux x86_64.
 
 ---
 
@@ -57,15 +57,15 @@ Measured in isolated Linux `Xvfb` + `xfwm4` + `gtk3_target_app.py` (median of 3 
 *(Freefall `v0.2.0` reference from `walidboulanouar/freefall`: remote `Decider` timeout is `2,500 ms`, README cites `736 ms` for 5 pooled typed judgments vs. `2,619 ms` Responses API TTFT, and `_settle()` polls up to `1,500 ms`.)*
 
 ### 3.3 Verified Test Suites
-All recorded suite metrics below are from the pre-bump release-candidate verification on Linux x86_64 (`NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1`):
-- `packages/server/dist/test/machine-tier5-hardening.test.js`: **14/14** pass (`0` fail, `1,906.76 ms`)
-- Target-scoped machine & integration suites (`20` test files across `@ancilla/server`, `@ancilla/daemon`, `@ancilla/ui`, `@ancilla/web`): **496/497** pass, **0** fail (`1` host-display environment skip in `machine-linux.test.ts:376` when `/tmp/.X100-lock`..`.X129-lock` exist, while live `DISPLAY=:1` and Xvfb `:130..:189` suites pass; `11,568.83 ms`)
-- `@ancilla/server`: **2,701/2,701** pass (`27` darwin/win32 & host-display platform skips, `49,515.69 ms`) + `voice-brain.test.js` **32/32** pass (`17,128.80 ms`)
-- `@ancilla/daemon`: **461/461** pass (`10,760.38 ms`)
-- `@ancilla/ui`: **2,221/2,221** pass (`2,220` in `14,930.89 ms` + `crew.bench` `1/1` in `1,646.15 ms`)
-- `@ancilla/web`: **77/77** pass (`26,870.98 ms`)
-- `npm run test:scripts`: **463/463** pass (`72` suites, `2,878.83 ms`)
-- Full live E2E (`scripts/e2e/machine-control/run.mjs --tier all --mode all --require-live`): **134/134** pass (`0` fail, `0` skip, `0` gated, `~91 s`, including `T4-S01..T4-S10` **10/10** in `11,526 ms`)
+All recorded suite metrics below are from the post-bump `v0.50.0` verification on Linux x86_64 (`NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1`):
+- `packages/server/dist/test/machine-tier5-hardening.test.js`: **14/14** pass (`0` fail, `2,301.17 ms`)
+- Target-scoped machine & integration suites (`20` test files across `@ancilla/server`, `@ancilla/daemon`, `@ancilla/ui`, `@ancilla/web`): **496/497** pass, **0** fail (`1` host-display environment skip in `machine-linux.test.ts:376` when `/tmp/.X100-lock`..`.X129-lock` exist, while live `DISPLAY=:1` and Xvfb `:130..:189` suites pass; `11,469.22 ms`)
+- `@ancilla/server`: **2,701/2,701** pass (`27` Chromium/platform/host-display skips, `69,746.59 ms`) + `voice-brain.test.js` **32/32** pass (`17,140.78 ms` in `npm test`; `17,227.24 ms` standalone)
+- `@ancilla/daemon`: **461/461** pass (`11,830.22 ms`)
+- `@ancilla/ui`: **2,221/2,221** pass (`2,220` in `16,152.39 ms` + `crew.bench` `1/1` in `1,850.25 ms`)
+- `@ancilla/web`: **77/77** pass (`27,178.78 ms`)
+- `npm run test:scripts`: **463/463** pass (`72` suites, `3,026.81 ms`)
+- Full live E2E (`scripts/e2e/machine-control/run.mjs --tier all --mode all --require-live`): **134/134** pass (`0` fail, `0` skip, `0` gated, `92,117 ms`, including `T4-S01..T4-S10` **10/10** in `11,419 ms`)
 - `npm run attribution:check`: exit `0` (`No AI attribution in 2652971f23fa4e65e0218246131c5358778a7864..HEAD.`)
 
 ---
@@ -75,7 +75,7 @@ All recorded suite metrics below are from the pre-bump release-candidate verific
 1. **4-Tier Execution Hierarchy**: Rather than forcing shell, file, or process tasks through simulated terminal typing, Ancilla routes tasks to deterministic OS delegates (`machine_fs_ops`, `machine_terminal_exec`, `machine_terminal_session`, `machine_process`, `machine_system_info`), Browser CDP (`BrowserOsDelegate`), OS Accessibility (`machine_ax`), and HID (`machine_mouse`, `machine_keyboard`), recording execution tier and 6-clock timings in `ActionReceipt`.
 2. **Unified `buildMachineSafetyCheckInput` & Sub-Millisecond Local Gate**: `packages/server/src/machine/tools.ts:3541` shares one canonical safety-input normalizer (`normalizeKeyChord`, `validateOpenTargetArgs`, `buildMachineWindowsSafetyCheckInput`, `normalizeBatchStepForGate`) across `executeMachineTool`, `ApiAgentHost`, `ComputerTools`, and `/api/assistant/mcp`. `MachineSafetyGate` evaluates all 4 layers locally in `~20–28 µs` without Freefall's `2.5 s` network `Decider` hop.
 3. **Mode-Adaptive Perception & Event-Driven `wait_for`**: `evaluatePerceptionMode` (`perception.ts`) supports text-first `axFirst` observation (skipping screenshot capture when rich AX trees suffice), `diffCrop` sub-rectangle encoding, `omitUnchangedImage` deduplication, `machine_inspect` high-res zoom crops, and optional SoM `#ref` overlays, paired with `machine_wait_for` (`ax_element`, `text`, `window`, `window_title`, `screen_stable`, `process_exit`).
-4. **Typed `machine_batch` Macros with Interactive `forcePrompt` Resume**: Single typed JSON tool calls execute multi-step pure-GUI or mixed OS+GUI sequences in `141–189 ms` on X11/AT-SPI2, while halting immediately on runtime `forcePrompt: true`, emergency stop, or `stopOnError` (with `safeBatchRelease` and `batchResumeIndex` continuation in `ComputerTools`).
+4. **Typed `machine_batch` Macros with Interactive `forcePrompt` Resume**: Single typed JSON tool calls execute multi-step pure-GUI or mixed OS+GUI sequences in `141–189 ms` on X11/AT-SPI2, while halting immediately on runtime `forcePrompt: true`, emergency stop, or `stopOnError` (with `safeBatchRelease` in `tools.ts` and `batchResumeIndex` continuation in `ComputerTools`).
 5. **Multi-Caller Concurrency & Prompt-Cache Compatibility**: `MachineControlLease` (`lease.ts`) permits concurrent non-mutating reads across Assistant, multiple Threads, and MCP callers while serializing exclusive HID writes, and typed multi-turn tool calls preserve provider KV/prompt-cache prefixes instead of Freefall's stateless `[system, user]` rebuild.
 
 ---
