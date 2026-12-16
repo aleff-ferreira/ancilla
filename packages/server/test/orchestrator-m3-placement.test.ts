@@ -935,6 +935,12 @@ process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => proce
 
     try {
       const bound = await server.listen();
+      // Cancel the 1500ms startup meshSyncTimer so it cannot call companionFleet(true) / allowHalfOpenRecovery mid-test on slow CI runners.
+      const srvTimers = server as unknown as { meshSyncTimer: NodeJS.Timeout | null };
+      if (srvTimers.meshSyncTimer) {
+        clearTimeout(srvTimers.meshSyncTimer);
+        srvTimers.meshSyncTimer = null;
+      }
       const base = `http://127.0.0.1:${bound.port}`;
 
       // Register accounts (Lead on 127.0.0.2 so cloud locality, Calderon local, Laptop tailnet)

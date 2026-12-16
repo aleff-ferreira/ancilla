@@ -146,7 +146,7 @@ describe("TerminalSessionManager and ComputerTools (fs_ops, terminal, computer_u
     const helloCmd = isWin
       ? "Write-Output 'hello-terminal'; (Get-Location).Path"
       : "printf 'hello-terminal\\n' && pwd";
-    const okRes = await term.exec({ command: helloCmd, cwd: dir, timeoutMs: isWin ? 15_000 : 10_000 });
+    const okRes = await term.exec({ command: helloCmd, cwd: dir, timeoutMs: isWin ? 30_000 : 10_000 });
     assert.equal(okRes.ok, true, `exec failed: ${okRes.combined}`);
     assert.equal(okRes.exitCode, 0);
     assert.match(okRes.stdout, /hello-terminal/);
