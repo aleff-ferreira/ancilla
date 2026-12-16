@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.50.0
+
+### New
+
+- **Freefall+ 4-tier full-machine control subsystem (`packages/server/src/machine/**`, `packages/server/package.json`).** Added a zero-`.node`-addon 4-tier machine-control plane (`MACHINE_TOOL_NAMES` / `getMachineToolDefinitions`: 16 typed JSON-schema tools spanning OS delegates, Browser CDP `BrowserOsDelegate`, OS Accessibility `machine_ax`, and HID `machine_mouse` / `machine_keyboard`), `ActionReceipt` 6-clock timings, local 4-layer `MachineSafetyGate`, `CapabilityGuard` taint tracking and workspace-containment policy, `MachineControlLease` multi-caller concurrency, `EmergencyStopController` (`Esc x2` + API/UI stop + drag-origin release), `MachineRedactor` secret scrubbing, mode-adaptive `machine_observe` (`axFirst`, `diffCrop`, `omitUnchangedImage`, `som`), `machine_wait_for`, `machine_batch`, and platform backends (`linux.ts` + persistent stdio-NDJSON `linux_worker.py` copied into `dist/` on build, `macos.ts`, `windows.ts`, `mock.ts`).
+- **HTTP machine control & Assistant MCP bridge (`packages/server/src/server.ts`, `packages/server/src/machine/service.ts`).** Added `GET /api/machine/status`, `POST /api/machine/emergency-stop`, `POST /api/machine/emergency-stop/reset`, `POST /api/machine/safety/check`, WebSocket `machine-emergency-stop` / `machine-safety-event` broadcasts, and the `/api/assistant/mcp` HTTP MCP endpoint with fail-closed `forcePrompt` gating.
+- **Assistant chat panel & Machine Stop Control UI (`packages/ui/src/components/assistant/AssistantChatPanel.tsx`, `packages/ui/src/components/machine/MachineStopControl.tsx`, `packages/ui/src/types.ts`, `packages/ui/src/model/controller.ts`, `format.ts`, `store.ts`, `apps/web/src/webClient.ts`, `demo/client.ts`).** Added `AssistantChatPanel` with authorization cards and turn tool/image rendering (`sendCompanionTurn`), `MachineStopControl` emergency-stop popover with live capability tags and safety event feed, and full web and demo client support.
+- **134-test live E2E machine-control suite, unit/hardening suites & architecture comparison (`scripts/e2e/machine-control/`, `scripts/test/e2e-machine-manifest.test.mjs`, `packages/server/test/machine-*.test.ts`, `packages/daemon/test/machine-mcp-drivers.test.ts`, `packages/ui/test/machine-ui.test.ts`, `apps/web/test/webClient-machine.test.ts`, `docs/freefall-comparison.md`).** Added a 4-tier 134-test E2E suite (live Xvfb + GTK3/AT-SPI2, mock, and live CLI), manifest parity validation, 16 new machine-control unit/integration/hardening test suites, and `docs/freefall-comparison.md`.
+
+### Changed
+
+- **Unified Assistant, Thread & Daemon CLI driver integration (`packages/server/src/voice/computer-tools.ts`, `tool-router.ts`, `prompt.ts`, `service.ts`, `assistant-host.ts`, `packages/server/src/providers/apiAgentHost.ts`, `packages/server/src/assistant/launcher.ts`, `packages/daemon/src/providers/{acpDriver,claudeDriver}.ts`, `packages/ui/src/components/**`).** Wired `MachineControlService` and shared `buildMachineSafetyCheckInput` across `ComputerTools` (including `AuthorizationHub` approval cards and `batchResumeIndex` resume), `ApiAgentHost` (`approval/requested` and taint tracking), `AssistantVoiceHost`, and daemon ACP/CLI drivers (`ANCILLA_ASSISTANT_MCP_URL` HTTP MCP injection under `workspace-write` sessions with network enabled).
+
+### Fixed
+
+- **Warm-AX snapshot invalidation, batch label resolution & cross-platform input parity (`packages/server/src/machine/service.ts`, `tools.ts`, `backends/{linux_worker.py,macos.ts}`, `packages/server/src/voice/computer-tools.ts`).** Invalidated cached warm-AX snapshots (`lastAxSnapshotDirtyAfterMutation`) across mutating GUI, window, `safeReleaseAll`, and `openTarget` paths to force live AX re-verification and `evaluateColdAxSafety()`; unconditionally updated `cacheAxSnapshot()` in `axQuery()` and `waitFor(ax_element)` while keeping `lastAxQueryHashByTable` delta tracking separate; routed label-targeted `machine_batch` AX steps through `execAx()` with exact case-insensitive actionable match priority; fixed `resolveMacosKeyCode(" ")` and Linux X11 `XK_space` (`0x0020`) typing parity; and enforced runtime `forcePrompt: true`, `step.arguments` batch normalization, `mailto:` scheme parity, and `fs_ops` workspace-escape denial across all callers.
+
 ## 0.49.0
 
 ### New
