@@ -60,6 +60,23 @@ async function hasBinary(name: string): Promise<boolean> {
   }
 }
 
+async function hasPythonGtkAtspi(): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  try {
+    await execFileAsync(
+      "python3",
+      [
+        "-c",
+        "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('Atspi', '2.0'); from gi.repository import Gtk, GLib, Atspi; from PIL import Image",
+      ],
+      { timeout: 3000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function pickUnusedDisplayRange130To189(): string | null {
   for (let n = 130; n <= 189; n += 1) {
     if (!existsSync(`/tmp/.X11-unix/X${n}`) && !existsSync(`/tmp/.X${n}-lock`)) {
@@ -2048,10 +2065,11 @@ describe("MachineControlService — Suite 2 (Live LinuxMachineBackend in isolate
   it("runs ax_only observe, password exclusion, ax_press #N, multiline paste with PNG clipboard restore, waitFor, batch, and aborted drag in Xvfb", async (t) => {
     const xvfbBin = findXvfbBinary();
     const hasDbus = await hasBinary("dbus-run-session");
+    const hasGtkAtspi = await hasPythonGtkAtspi();
     const hasXfwm4 = await hasBinary("xfwm4");
     const display = pickUnusedDisplayRange130To189();
-    if (!xvfbBin || !hasDbus || !display) {
-      t.skip("Xvfb, dbus-run-session, or unused display (:130..:189) unavailable");
+    if (!xvfbBin || !hasDbus || !hasGtkAtspi || !display) {
+      t.skip("Xvfb, dbus-run-session, Python GTK3/AT-SPI runtime, or unused display (:130..:189) unavailable");
       return;
     }
 

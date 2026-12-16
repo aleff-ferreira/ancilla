@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,6 +186,11 @@ describe("M3.3 F15.1: ApiAgentHost built-in machine-control integration", () => 
   it("exposes all 16 machine_* tools in workspace and general threads, runs multi-step GUI+OS pipeline, batches reads, and bounds images", async () => {
     const ws = makeTempWorkspace();
     const { service, backend } = makeTestService(ws);
+    const nodeCmd =
+      process.platform === "win32"
+        ? `& '${process.execPath.replace(/'/g, "''")}'`
+        : JSON.stringify(process.execPath);
+    writeFileSync(join(ws, "thread-worker.mjs"), "process.stdout.write('THREAD_EXEC_OK');\n");
 
     const seenToolNames: string[][] = [];
     const seenMessages: ChatMessage[][] = [];
@@ -235,7 +240,7 @@ describe("M3.3 F15.1: ApiAgentHost built-in machine-control integration", () => 
                       },
                       {
                         tool: "machine_terminal_exec",
-                        args: { command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('THREAD_EXEC_OK')"`, cwd: ws },
+                        args: { command: `${nodeCmd} thread-worker.mjs`, cwd: ws },
                       },
                       {
                         tool: "machine_mouse",

@@ -53,6 +53,23 @@ async function hasBinary(name: string): Promise<boolean> {
   }
 }
 
+async function hasPythonGtkAtspi(): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  try {
+    await execFileAsync(
+      "python3",
+      [
+        "-c",
+        "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('Atspi', '2.0'); from gi.repository import Gtk, GLib, Atspi; from PIL import Image",
+      ],
+      { timeout: 3000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function pickUnusedDisplay(): string | null {
   for (let n = 100; n <= 129; n += 1) {
     if (!existsSync(`/tmp/.X11-unix/X${n}`) && !existsSync(`/tmp/.X${n}-lock`)) {
@@ -105,7 +122,8 @@ describe("Linux worker packaging, fallback staging & crash recovery", () => {
   it("keeps EMBEDDED_LINUX_WORKER_PY byte-for-byte identical to linux_worker.py", () => {
     const srcPath = findRepoWorkerPath();
     const diskContent = readFileSync(srcPath, "utf8");
-    assert.equal(EMBEDDED_LINUX_WORKER_PY, diskContent);
+    const normalizedDisk = process.platform === "win32" ? diskContent.replace(/\r\n/g, "\n") : diskContent;
+    assert.equal(EMBEDDED_LINUX_WORKER_PY, normalizedDisk);
     assert.ok(!diskContent.includes('"/tmp/ancilla-scrot-'), "scrot must use tempfile.NamedTemporaryFile instead of hardcoded /tmp path");
     assert.ok(diskContent.includes("tempfile.NamedTemporaryFile"));
     assert.ok(!diskContent.includes('"startTime": self._proc_start_time_ms(pid)'), "list_windows must omit startTime when unavailable instead of emitting null");
@@ -373,9 +391,10 @@ Gtk.main()
   it("exercises full GUI, AT-SPI password exclusion, XTEST, dragOrigin releaseAll, window manage, and clipboard in isolated Xvfb", async (t) => {
     const xvfbBin = findXvfbBinary();
     const hasDbus = await hasBinary("dbus-run-session");
+    const hasGtkAtspi = await hasPythonGtkAtspi();
     const hasXfwm4 = await hasBinary("xfwm4");
-    if (!xvfbBin || !hasDbus) {
-      t.skip("Xvfb or dbus-run-session not available");
+    if (!xvfbBin || !hasDbus || !hasGtkAtspi) {
+      t.skip("Xvfb, dbus-run-session, or Python GTK3/AT-SPI runtime not available");
       return;
     }
 

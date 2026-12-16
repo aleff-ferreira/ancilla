@@ -180,6 +180,10 @@ describe("M3.3 F15.2: /api/assistant/mcp machine tools, auth, safety, lease, and
     assert.ok((recallRes.json?.["result"] as { content?: Array<{ text?: string }> })?.content?.[0]?.text);
 
     // 5. machine_terminal_exec executes a benign script in ws with YOLO=false and returns ActionReceipt
+    const nodeCmd =
+      process.platform === "win32"
+        ? `& '${process.execPath.replace(/'/g, "''")}'`
+        : JSON.stringify(process.execPath);
     const workerScript = join(ws, "worker.mjs");
     const outFile = join(ws, "mcp-out.txt");
     writeFileSync(workerScript, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(outFile)}, "MCP_OK");\n`);
@@ -190,7 +194,7 @@ describe("M3.3 F15.2: /api/assistant/mcp machine tools, auth, safety, lease, and
       params: {
         name: "machine_terminal_exec",
         arguments: {
-          command: `${JSON.stringify(process.execPath)} worker.mjs`,
+          command: `${nodeCmd} worker.mjs`,
           cwd: ws,
         },
       },
@@ -222,7 +226,7 @@ describe("M3.3 F15.2: /api/assistant/mcp machine tools, auth, safety, lease, and
       method: "tools/call",
       params: {
         name: "machine_terminal_session",
-        arguments: { action: "start", command: `${JSON.stringify(process.execPath)} -i`, cwd: ws },
+        arguments: { action: "start", command: `${nodeCmd} -i`, cwd: ws },
       },
     });
     const termStartPayload = parseMcpToolText(termStartRes.json);
