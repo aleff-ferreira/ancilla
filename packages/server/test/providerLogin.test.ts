@@ -16,6 +16,7 @@ import {
 } from "@ancilla/daemon";
 import { ProviderCliInstaller } from "../src/providers/cliInstaller.js";
 import { extractLoginFailureMessage, parseProviderLoginOutput } from "../src/providers/loginParser.js";
+import { isLegacyGeminiBinaryPath, ProfileIsolator } from "../src/providers/profiles.js";
 import type { LoginChild } from "../src/server.js";
 import { FakeConnection, get, send, start } from "./harness.js";
 
@@ -132,6 +133,36 @@ describe("parseProviderLoginOutput & WSL CLI binary discovery", () => {
     const parsed2 = parseProviderLoginOutput(retryOut);
     assert.equal(parsed2.url, url2);
     assert.equal(parsed2.needsCodeInput, true);
+  });
+
+  it("parses Google Antigravity acp --login URL, ignores benign prompts/keyring warnings, and extracts cancellation errors", () => {
+    const agyUrl =
+      "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=Ck1sZf2c";
+    const agyOut = [
+      "Open this link in a browser to log in with Google:",
+      "",
+      `  ${agyUrl}`,
+      "",
+      "Then paste the authorization code, or the full URL of the page you land on, and press Enter:",
+      "",
+    ].join("\n");
+
+    const parsed = parseProviderLoginOutput(agyOut);
+    assert.equal(parsed.url, agyUrl);
+    assert.equal(parsed.code, null);
+    assert.equal(parsed.needsCodeInput, true);
+    assert.equal(parsed.urlComplete, true);
+
+    assert.equal(
+      extractLoginFailureMessage(
+        "W1217 10:14:20.019667 1 composite_token_storage.go:703] Keyring LoadStoredToken timed out after 5s, falling back to file storage\nOpen this link in a browser to log in with Google:\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n",
+      ),
+      null,
+    );
+    assert.equal(
+      extractLoginFailureMessage(`${agyOut}\nlogin cancelled: no authorization code was entered\n`),
+      "login cancelled: no authorization code was entered",
+    );
   });
 
   it("prepends ~/.local/bin and ~/.nvm node bin directories when probing WSL binaries", async () => {
@@ -336,19 +367,17 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
     }
   });
 
-  it("auto-provisions missing Gemini CLI seamlessly on login, completes Google ACP OAuth with code retry, and refreshes models", async () => {
+  it("auto-provisions missing Antigravity CLI (agy) seamlessly on login, completes OAuth code flow with --gemini-dir isolation, and refreshes models", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-autoprovision-"));
     const managedRoot = join(dataDir, "provider-clis");
     const connection = new FakeConnection();
     let authed = false;
     const spawnedCalls: { cmd: string; args: string[]; env: Record<string, string> }[] = [];
 
-    const googleUrl1 =
-      "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=g_state_1&response_type=code";
-    const googleUrl2 =
-      "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=g_state_2&response_type=code";
+    const googleUrl =
+      "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=g_state_1&response_type=code";
 
-    // Build a tiny valid .tgz containing @google/gemini-cli for the fake registry.
+    // Build a tiny valid .tar.gz containing `antigravity` for the fake manifest server.
     const makeSingleFileTar = (files: Array<{ name: string; content: string }>) => {
       const blocks: Buffer[] = [];
       for (const f of files) {
@@ -377,27 +406,25 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
 
     const tgz = gzipSync(
       makeSingleFileTar([
-        {
-          name: "package/package.json",
-          content: JSON.stringify({ name: "@google/gemini-cli", version: "0.73.0", bin: { gemini: "bundle/gemini.js" } }),
-        },
-        { name: "package/bundle/gemini.js", content: "#!/usr/bin/env node\n" },
+        { name: "antigravity", content: "#!/bin/sh\necho 1.5.32\n" },
       ]),
     );
-    const integrity = `sha512-${createHash("sha512").update(tgz).digest("base64")}`;
+    const sha512Hex = createHash("sha512").update(tgz).digest("hex");
 
     const installer = new ProviderCliInstaller({
       managedCliRoot: managedRoot,
-      npmRunner: null,
+      platform: "linux",
+      arch: "x64",
+      isMusl: false,
+      enforceRegistryHost: true,
       fetch: async (input) => {
         const u = String(input);
-        if (u.endsWith("/latest")) {
+        if (u.endsWith(".json")) {
           return new Response(
             JSON.stringify({
-              name: "@google/gemini-cli",
-              version: "0.73.0",
-              bin: { gemini: "bundle/gemini.js" },
-              dist: { tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz", integrity },
+              version: "1.5.32",
+              url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+              sha512: sha512Hex,
             }),
             { status: 200 },
           );
@@ -416,8 +443,12 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
         loginSpawn: (cmd, args, opts) => {
           spawnedCalls.push({ cmd, args, env: opts.env });
           const child = makeInteractiveLoginChild();
+          setImmediate(() => {
+            child.stdout.write(
+              `Open this link in a browser to log in with Google:\n\n  ${googleUrl}\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n`,
+            );
+          });
           let buf = "";
-          let awaitingCode = false;
           child.stdin.on("data", (chunk: Buffer) => {
             buf += chunk.toString("utf8");
             const lines = buf.split("\n");
@@ -425,46 +456,19 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
             for (const line of lines) {
               const trimmed = line.trim();
               if (!trimmed) continue;
-              if (awaitingCode) {
-                if (trimmed === "good_google_code") {
-                  authed = true;
-                  const gHome = opts.env["GEMINI_CLI_HOME"];
-                  if (gHome) {
-                    mkdirSync(join(gHome, ".gemini"), { recursive: true });
-                    writeFileSync(
-                      join(gHome, ".gemini", "settings.json"),
-                      JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
-                    );
-                  }
-                  child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, result: null }) + "\n");
-                } else {
-                  child.stderr.write("Failed to authenticate with authorization code:invalid_grant\n");
-                  setTimeout(() => {
-                    child.stdout.write(
-                      `Please visit the following URL to authorize the application:\n\n${googleUrl2}\n\nEnter the authorization code: `,
-                    );
-                  }, 15);
+              if (trimmed.includes("good_google_code")) {
+                authed = true;
+                const gDir = opts.env["ANTIGRAVITY_GEMINI_DIR"];
+                if (gDir) {
+                  mkdirSync(join(gDir, "antigravity-cli"), { recursive: true });
+                  writeFileSync(
+                    join(gDir, "antigravity-cli", "acp-auth-state.json"),
+                    JSON.stringify({ authenticated: true, authMethod: "oauth-personal", email: "ultra@example.com" }),
+                  );
                 }
-                continue;
-              }
-              const parsed = JSON.parse(trimmed) as { id?: number; method?: string; params?: Record<string, unknown> };
-              if (parsed.method === "initialize") {
-                child.stdout.write(
-                  JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: parsed.id,
-                    result: {
-                      protocolVersion: 1,
-                      authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
-                    },
-                  }) + "\n",
-                );
-              } else if (parsed.method === "authenticate") {
-                assert.equal(parsed.params?.["methodId"], "oauth-personal");
-                awaitingCode = true;
-                child.stdout.write(
-                  `Please visit the following URL to authorize the application:\n\n${googleUrl1}\n\nEnter the authorization code: `,
-                );
+                child.finish(0);
+              } else {
+                child.stderr.write("Invalid authorization code: invalid_grant\n");
               }
             }
           });
@@ -492,7 +496,7 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
             recentStderr: "",
             onExit() {},
             start: async () => ({
-              initializeResult: { serverInfo: { name: "gemini-cli", version: "0.73.0" } },
+              initializeResult: { serverInfo: { name: "Antigravity ACP Server", version: "1.5.32" } },
               fingerprintWarning: null,
             }),
             close: async () => ({ code: 0, signal: null }),
@@ -508,7 +512,7 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       assert.equal(gemBefore["autoProvision"], true);
       assert.equal(gemBefore["supportsInAppLogin"], true);
 
-      // Create an isolated named profile so settings.json writes stay inside dataDir (never touching ~/.gemini).
+      // Create an isolated named profile so state stays inside dataDir (never touching ~/.gemini).
       const createdAcct = await send(base, "/api/providers/accounts", {
         id: "gemini-ultra",
         providerId: "gemini",
@@ -533,12 +537,17 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
         await new Promise((r) => setTimeout(r, 40));
       }
       assert.equal(progress["status"], "waiting");
-      assert.equal(progress["url"], googleUrl1);
+      assert.equal(progress["url"], googleUrl);
       assert.equal(progress["needsCodeInput"], true);
       assert.equal(spawnedCalls[0]?.env["NO_BROWSER"], "true");
-      assert.equal(spawnedCalls[0]?.args[1], "--acp");
+      assert.ok(spawnedCalls[0]?.env["ANTIGRAVITY_GEMINI_DIR"]?.includes("gemini-ultra"));
+      assert.ok(spawnedCalls[0]?.env["XDG_CONFIG_HOME"]?.includes("gemini-ultra"));
+      assert.equal(spawnedCalls[0]?.args[0], "acp");
+      assert.equal(spawnedCalls[0]?.args[1], "--login");
+      assert.equal(spawnedCalls[0]?.args[2], "--gemini-dir");
+      assert.ok(spawnedCalls[0]?.args[3]?.includes("gemini-ultra"));
 
-      // Invalid code returns BOTH the diagnostic error and the brand-new retry OAuth URL!
+      // Invalid code returns the diagnostic error while keeping the session open for retry.
       const badCodeRes = await send(base, "/api/providers/gemini/login/code", {
         loginId: startRes.json.loginId,
         accountId: "gemini-ultra",
@@ -547,13 +556,12 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       assert.equal(badCodeRes.status, 200);
       assert.equal(badCodeRes.json.status, "waiting");
       assert.match(String(badCodeRes.json.message), /invalid_grant/i);
-      assert.equal(badCodeRes.json.url, googleUrl2);
 
-      // Valid code completes ACP authenticate and triggers live model refresh!
+      // Pasting full callback URL completes `agy acp --login` and triggers live model refresh!
       const goodCodeRes = await send(base, "/api/providers/gemini/login/code", {
         loginId: startRes.json.loginId,
         accountId: "gemini-ultra",
-        code: "good_google_code",
+        code: "https://antigravity.google/oauth-callback?code=good_google_code&state=g_state_1",
       });
       assert.equal(goodCodeRes.status, 200);
       assert.equal(goodCodeRes.json.status, "done");
@@ -564,6 +572,7 @@ describe("CLI provider sign-in routes (/api/providers/:id/login and /login/code)
       assert.equal((gemAfter["binary"] as Record<string, unknown>)["managed"], true);
       const ultraAcct = (gemAfter["accounts"] as Array<Record<string, unknown>>).find((a) => a["id"] === "gemini-ultra")!;
       assert.equal((ultraAcct["auth"] as Record<string, unknown>)["state"], "authenticated");
+      assert.equal((ultraAcct["auth"] as Record<string, unknown>)["email"], "ultra@example.com");
 
       const modelsRes = await get(base, "/api/models?providerId=gemini&accountId=gemini-ultra&refresh=1");
       const catalog = modelsRes.models as { source?: string; models?: { modelId: string }[] };
@@ -601,28 +610,29 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
   }
 }
 
-  it("auto-falls back from local browser OAuth to code flow when Gemini CLI cannot open a browser", async () => {
+  it("auto-falls back from local agy acp browser OAuth to agy acp --login code flow when no browser is available", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-fallback-"));
     const managedRoot = join(dataDir, "provider-clis");
-    const gemDir = join(managedRoot, "gemini");
-    mkdirSync(join(gemDir, "bundle"), { recursive: true });
-    writeFileSync(join(gemDir, "bundle", "gemini.js"), "#!/usr/bin/env node\n");
+    const agyDir = join(managedRoot, "gemini");
+    mkdirSync(join(agyDir, "bin"), { recursive: true });
+    writeFileSync(join(agyDir, "bin", "agy"), "#!/bin/sh\n");
     writeFileSync(
-      join(gemDir, MANAGED_CLI_MANIFEST_FILE),
+      join(agyDir, MANAGED_CLI_MANIFEST_FILE),
       JSON.stringify({
         providerId: "gemini",
-        packageName: "@google/gemini-cli",
-        version: "0.73.0",
-        entryKind: "node-script",
-        entryPath: "bundle/gemini.js",
-        binPath: "bundle/gemini.js",
+        packageName: "antigravity-cli",
+        version: "1.5.32",
+        binaryName: "agy",
+        entryKind: "native-binary",
+        entryPath: "bin/agy",
+        binPath: "bin/agy",
       }),
     );
 
     const connection = new FakeConnection();
-    const envHistory: Array<Record<string, string>> = [];
+    const spawnHistory: Array<{ args: string[]; env: Record<string, string> }> = [];
     const fallbackUrl =
-      "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=fb_1&response_type=code";
+      "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=fb_1&response_type=code";
 
     await withSimulatedDesktopDisplay(async () => {
       let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
@@ -631,9 +641,17 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
         dataDir,
         platform: "linux",
         exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
-        loginSpawn: (_cmd, _args, opts) => {
-          envHistory.push(opts.env);
+        loginSpawn: (_cmd, args, opts) => {
+          spawnHistory.push({ args, env: opts.env });
           const child = makeInteractiveLoginChild();
+          if (args.includes("--login")) {
+            setImmediate(() => {
+              child.stdout.write(
+                `Open this link in a browser to log in with Google:\n\n  ${fallbackUrl}\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n`,
+              );
+            });
+            return child;
+          }
           let buf = "";
           child.stdin.on("data", (chunk: Buffer) => {
             buf += chunk.toString("utf8");
@@ -652,19 +670,17 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
                   }) + "\n",
                 );
               } else if (parsed.method === "authenticate") {
-                if (opts.env["NO_BROWSER"] !== "true") {
-                  child.stdout.write(
-                    JSON.stringify({
-                      jsonrpc: "2.0",
-                      id: parsed.id,
-                      error: { code: -32000, message: "Failed to open browser: spawn xdg-open ENOENT" },
-                    }) + "\n",
-                  );
-                } else {
-                  child.stdout.write(
-                    `Please visit the following URL to authorize the application:\n\n${fallbackUrl}\n\nEnter the authorization code: `,
-                  );
-                }
+                child.stdout.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    error: {
+                      code: -32603,
+                      message:
+                        "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine.",
+                    },
+                  }) + "\n",
+                );
               }
             }
           });
@@ -678,9 +694,11 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
       assert.equal(loginRes.json.status, "waiting");
       assert.equal(loginRes.json.url, fallbackUrl);
       assert.equal(loginRes.json.needsCodeInput, true);
-      assert.equal(envHistory.length, 2, "must try local browser first, then fall back to NO_BROWSER=true");
-      assert.equal(envHistory[0]?.["NO_BROWSER"], undefined);
-      assert.equal(envHistory[1]?.["NO_BROWSER"], "true");
+      assert.equal(spawnHistory.length, 2, "must try local agy acp browser first, then fall back to agy acp --login");
+      assert.deepEqual(spawnHistory[0]?.args, ["acp"]);
+      assert.equal(spawnHistory[0]?.env["NO_BROWSER"], undefined);
+      assert.deepEqual(spawnHistory[1]?.args, ["acp", "--login"]);
+      assert.equal(spawnHistory[1]?.env["NO_BROWSER"], "true");
       } finally {
         await srvRef?.close();
         await rm(dataDir, { recursive: true, force: true });
@@ -748,28 +766,29 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
     }
   });
 
-  it("forces code-flow OAuth for remote/tunneled HTTP clients on a desktop loopback server and reads Gemini email/logout state", async () => {
+  it("forces agy acp --login code-flow OAuth for remote/tunneled clients and reads non-secret acp-auth-state.json state", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-remote-"));
     const managedRoot = join(dataDir, "provider-clis");
-    const gemDir = join(managedRoot, "gemini");
-    mkdirSync(join(gemDir, "bundle"), { recursive: true });
-    writeFileSync(join(gemDir, "bundle", "gemini.js"), "#!/usr/bin/env node\n");
+    const agyDir = join(managedRoot, "gemini");
+    mkdirSync(join(agyDir, "bin"), { recursive: true });
+    writeFileSync(join(agyDir, "bin", "agy"), "#!/bin/sh\n");
     writeFileSync(
-      join(gemDir, MANAGED_CLI_MANIFEST_FILE),
+      join(agyDir, MANAGED_CLI_MANIFEST_FILE),
       JSON.stringify({
         providerId: "gemini",
-        packageName: "@google/gemini-cli",
-        version: "0.73.0",
-        entryKind: "node-script",
-        entryPath: "bundle/gemini.js",
-        binPath: "bundle/gemini.js",
+        packageName: "antigravity-cli",
+        version: "1.5.32",
+        binaryName: "agy",
+        entryKind: "native-binary",
+        entryPath: "bin/agy",
+        binPath: "bin/agy",
       }),
     );
 
     const connection = new FakeConnection();
-    const envHistory: Array<Record<string, string>> = [];
+    const spawnHistory: Array<{ args: string[]; env: Record<string, string> }> = [];
     const remoteUrl =
-      "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=rem_1&response_type=code";
+      "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=rem_1&response_type=code";
 
     await withSimulatedDesktopDisplay(async () => {
       let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
@@ -780,32 +799,13 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
         token: "test-remote-tok",
         allowHosts: ["workstation.tail123.ts.net"],
         exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
-        loginSpawn: (_cmd, _args, opts) => {
-          envHistory.push(opts.env);
+        loginSpawn: (_cmd, args, opts) => {
+          spawnHistory.push({ args, env: opts.env });
           const child = makeInteractiveLoginChild();
-          let buf = "";
-          child.stdin.on("data", (chunk: Buffer) => {
-            buf += chunk.toString("utf8");
-            const lines = buf.split("\n");
-            buf = lines.pop() ?? "";
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-              const parsed = JSON.parse(trimmed) as { id?: number; method?: string };
-              if (parsed.method === "initialize") {
-                child.stdout.write(
-                  JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: parsed.id,
-                    result: { protocolVersion: 1, authMethods: [{ id: "oauth-personal" }] },
-                  }) + "\n",
-                );
-              } else if (parsed.method === "authenticate") {
-                child.stdout.write(
-                  `Please visit the following URL to authorize the application:\n\n${remoteUrl}\n\nEnter the authorization code: `,
-                );
-              }
-            }
+          setImmediate(() => {
+            child.stdout.write(
+              `Open this link in a browser to log in with Google:\n\n  ${remoteUrl}\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n`,
+            );
           });
           return child;
         },
@@ -827,24 +827,21 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
       assert.equal(body["status"], "waiting");
       assert.equal(body["url"], remoteUrl);
       assert.equal(body["needsCodeInput"], true);
-      assert.equal(envHistory[0]?.["NO_BROWSER"], "true", "remote tunneled client must trigger NO_BROWSER=true even with DISPLAY set");
+      assert.deepEqual(spawnHistory[0]?.args, ["acp", "--login"]);
+      assert.equal(spawnHistory[0]?.env["NO_BROWSER"], "true", "remote tunneled client must trigger code flow even with DISPLAY set");
 
-      // Verify Gemini profile email detection & explicit logout detection via plain google_accounts.json.
+      // Verify Antigravity profile email detection & explicit logout detection via non-secret acp-auth-state.json.
       const acctRes = await fetch(`${base}/api/providers/accounts`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer test-remote-tok" },
         body: JSON.stringify({ id: "gemini-ultra-email", providerId: "gemini", name: "Ultra Email" }),
       });
       assert.equal(acctRes.status, 200);
-      const profileGemDir = join(dataDir, "profiles", "gemini", "gemini-ultra-email", ".gemini");
-      mkdirSync(profileGemDir, { recursive: true });
+      const profileAgyDir = join(dataDir, "profiles", "gemini", "gemini-ultra-email", "antigravity-cli");
+      mkdirSync(profileAgyDir, { recursive: true });
       writeFileSync(
-        join(profileGemDir, "settings.json"),
-        JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
-      );
-      writeFileSync(
-        join(profileGemDir, "google_accounts.json"),
-        JSON.stringify({ active: "ultra@example.com", old: [] }),
+        join(profileAgyDir, "acp-auth-state.json"),
+        JSON.stringify({ authenticated: true, authMethod: "oauth-personal", email: "ultra@example.com" }),
       );
       const prov1Res = await fetch(`${base}/api/providers?refresh=1`, {
         headers: { authorization: "Bearer test-remote-tok" },
@@ -855,10 +852,10 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
       assert.equal((acct1["auth"] as Record<string, unknown>)["state"], "authenticated");
       assert.equal((acct1["auth"] as Record<string, unknown>)["email"], "ultra@example.com");
 
-      // Explicit logout writes active: null to google_accounts.json; badge must revert to unauthenticated.
+      // Explicit logout sets loggedOut: true in acp-auth-state.json; badge must revert to unauthenticated.
       writeFileSync(
-        join(profileGemDir, "google_accounts.json"),
-        JSON.stringify({ active: null, old: ["ultra@example.com"] }),
+        join(profileAgyDir, "acp-auth-state.json"),
+        JSON.stringify({ authenticated: false, loggedOut: true }),
       );
       const prov2Res = await fetch(`${base}/api/providers?refresh=1`, {
         headers: { authorization: "Bearer test-remote-tok" },
@@ -872,5 +869,216 @@ async function withSimulatedDesktopDisplay<T>(fn: () => Promise<T>): Promise<T> 
         await rm(dataDir, { recursive: true, force: true });
       }
     });
+  });
+
+  it("preserves legacy custom gemini binary flags and surfaces actionable Antigravity / GOOGLE_CLOUD_PROJECT guidance on Code Assist deprecation", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-legacy-guidance-"));
+    const connection = new FakeConnection();
+    const spawnCalls: Array<{ cmd: string; args: string[]; env: Record<string, string> }> = [];
+
+    let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    try {
+      const { base, server } = await start(connection, {
+        dataDir,
+        platform: "linux",
+        exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+        loginSpawn: (cmd, args, opts) => {
+          spawnCalls.push({ cmd, args, env: opts.env });
+          const child = makeInteractiveLoginChild();
+          let buf = "";
+          child.stdin.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const parsed = JSON.parse(line) as { id?: number; method?: string };
+              if (parsed.method === "initialize") {
+                child.stdout.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: { protocolVersion: 1, authMethods: [{ id: "oauth-personal" }] },
+                  }) + "\n",
+                );
+              } else if (parsed.method === "authenticate") {
+                child.stdout.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    error: {
+                      code: -32603,
+                      message:
+                        "This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products: https://antigravity.google",
+                    },
+                  }) + "\n",
+                );
+              }
+            }
+          });
+          return child;
+        },
+      });
+      srvRef = server;
+
+      const acctRes = await send(base, "/api/providers/accounts", {
+        id: "legacy-enterprise",
+        providerId: "gemini",
+        name: "Legacy Enterprise",
+        binaryPath: "/usr/local/bin/gemini",
+      });
+      assert.equal(acctRes.status, 200);
+
+      const loginRes = await send(base, "/api/providers/gemini/login", {
+        accountId: "legacy-enterprise",
+        codeFlow: true,
+      });
+      assert.equal(loginRes.status, 200);
+      assert.equal(loginRes.json.status, "error");
+      assert.match(String(loginRes.json.message), /Google Antigravity/i);
+      assert.match(String(loginRes.json.message), /GOOGLE_CLOUD_PROJECT/);
+      assert.equal(spawnCalls[0]?.cmd, "/usr/local/bin/gemini");
+      assert.deepEqual(spawnCalls[0]?.args, ["--acp"], "legacy gemini binary must keep --acp and omit agy-only flags");
+      assert.ok(spawnCalls[0]?.env["GEMINI_CLI_HOME"]?.includes("legacy-enterprise"));
+    } finally {
+      await srvRef?.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not report stale ~/.gemini legacy auth as authenticated for agy, handles Windows basenames, and probes gemini viaWsl cleanly", async () => {
+    // 1. Cross-platform Windows & POSIX legacy gemini binary basename detection
+    assert.equal(isLegacyGeminiBinaryPath("C:\\npm\\gemini.cmd"), true);
+    assert.equal(isLegacyGeminiBinaryPath("C:\\npm\\GEMINI.EXE"), true);
+    assert.equal(isLegacyGeminiBinaryPath("/usr/local/bin/gemini"), true);
+    assert.equal(isLegacyGeminiBinaryPath("C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe"), false);
+    assert.equal(isLegacyGeminiBinaryPath("/home/dev/.local/bin/agy"), false);
+    assert.equal(isLegacyGeminiBinaryPath(""), false);
+    assert.equal(isLegacyGeminiBinaryPath(null), false);
+
+    const tempDir = await mkdtemp(join(tmpdir(), "ancilla-gemini-profile-probe-"));
+    const prevHome = process.env["HOME"];
+    const prevUserProfile = process.env["USERPROFILE"];
+    try {
+      const fakeHome = join(tempDir, "home");
+      const legacyGeminiDir = join(fakeHome, ".gemini");
+      mkdirSync(legacyGeminiDir, { recursive: true });
+      writeFileSync(
+        join(legacyGeminiDir, "settings.json"),
+        JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+      );
+      writeFileSync(
+        join(legacyGeminiDir, "google_accounts.json"),
+        JSON.stringify({ active: "legacy@example.com" }),
+      );
+      process.env["HOME"] = fakeHome;
+      process.env["USERPROFILE"] = fakeHome;
+
+      const isolator = new ProfileIsolator(join(tempDir, "data"), null);
+
+      // Stale ~/.gemini/settings.json + google_accounts.json without antigravity-cli/ must probe as unauthenticated for agy.
+      const agyDefaultStatus = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: null,
+        binaryAvailable: true,
+        binaryPath: "/usr/local/bin/agy",
+        runtime: "native",
+        platform: "linux",
+        refresh: true,
+        exec: async () => ({ stdout: "", stderr: "Please sign in", exitCode: 1 }),
+      });
+      assert.equal(agyDefaultStatus.state, "unauthenticated");
+
+      // Named agy profile with stale .gemini/settings.json or root settings.json (no antigravity-cli/) must also probe unauthenticated.
+      const namedDir = isolator.profileDir("gemini", "named-stale")!;
+      mkdirSync(join(namedDir, ".gemini"), { recursive: true });
+      writeFileSync(
+        join(namedDir, ".gemini", "settings.json"),
+        JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+      );
+      writeFileSync(
+        join(namedDir, "settings.json"),
+        JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+      );
+      writeFileSync(
+        join(namedDir, "google_accounts.json"),
+        JSON.stringify({ active: "legacy@example.com" }),
+      );
+      const agyNamedStatus = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: "named-stale",
+        binaryAvailable: true,
+        binaryPath: "/usr/local/bin/agy",
+        runtime: "native",
+        platform: "linux",
+        refresh: true,
+      });
+      assert.equal(agyNamedStatus.state, "unauthenticated");
+
+      // Legacy gemini binary MUST still read legacy ~/.gemini/settings.json & google_accounts.json.
+      const legacyDefaultStatus = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: null,
+        binaryAvailable: true,
+        binaryPath: "C:\\npm\\gemini.cmd",
+        runtime: "native",
+        platform: "linux",
+        refresh: true,
+      });
+      assert.equal(legacyDefaultStatus.state, "authenticated");
+      assert.equal(legacyDefaultStatus.email, "legacy@example.com");
+
+      // 2. WSL (`viaWsl: true`) probing for gemini named profile and default account
+      isolator.recordProfileLoginConfirmed("gemini", "wsl-pro", "oauth-personal");
+      const wslNamedStatus = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: "wsl-pro",
+        binaryAvailable: true,
+        binaryPath: "/home/dev/.local/bin/agy",
+        runtime: "wsl",
+        distro: "ubuntu",
+        platform: "win32",
+        refresh: true,
+      });
+      assert.equal(wslNamedStatus.state, "authenticated");
+
+      const wslCommands: Array<{ cmd: string; args: string[] }> = [];
+      const wslDefaultAuthed = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: null,
+        binaryAvailable: true,
+        binaryPath: "/home/dev/.local/bin/agy",
+        runtime: "wsl",
+        distro: "ubuntu",
+        platform: "win32",
+        refresh: true,
+        exec: async (cmd, args) => {
+          wslCommands.push({ cmd, args });
+          return { stdout: "gemini-2.5-pro\n", stderr: "", exitCode: 0 };
+        },
+      });
+      assert.equal(wslDefaultAuthed.state, "authenticated");
+      assert.equal(wslCommands[0]?.cmd, "wsl");
+      assert.deepEqual(wslCommands[0]?.args, ["-d", "ubuntu", "-e", "/home/dev/.local/bin/agy", "models"]);
+
+      const wslDefaultUnauthed = await isolator.probeAuthStatus({
+        providerId: "gemini",
+        accountId: null,
+        binaryAvailable: true,
+        binaryPath: "/home/dev/.local/bin/agy",
+        runtime: "wsl",
+        distro: "ubuntu",
+        platform: "win32",
+        refresh: true,
+        exec: async () => ({ stdout: "", stderr: "Error: Please sign in to view available models.", exitCode: 1 }),
+      });
+      assert.equal(wslDefaultUnauthed.state, "unauthenticated");
+    } finally {
+      if (prevHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = prevHome;
+      if (prevUserProfile === undefined) delete process.env["USERPROFILE"];
+      else process.env["USERPROFILE"] = prevUserProfile;
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

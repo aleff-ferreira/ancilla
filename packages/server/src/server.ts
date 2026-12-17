@@ -117,7 +117,7 @@ import {
   readCachedMuseCatalog,
   readCachedMuseCatalogSync,
 } from "./providers/museCatalog.js";
-import { ProfileIsolator, detectAmbientKeyOverrides } from "./providers/profiles.js";
+import { ProfileIsolator, detectAmbientKeyOverrides, isLegacyGeminiBinaryPath } from "./providers/profiles.js";
 import { OpenAiCompatibleProvider, AnthropicProvider, GoogleGenAiProvider } from "./voice/brain.js";
 import { crossSiteApiRequest, isLoopbackBind, normalizeHost, parseAllowHosts, safeDecode, safeEqual, trustedHost, trustedHostSet } from "./admission.js";
 import { HotspotStartupPreference, managePrivateWifi } from "./companion/privateWifi.js";
@@ -357,6 +357,39 @@ export interface LoginChild {
 }
 
 export type LoginSpawn = (cmd: string, args: string[], options: { env: Record<string, string> }) => LoginChild;
+
+function formatGoogleAuthError(errMsg: string, hasCustomBinaryPath: boolean): string {
+  if (/no longer supported for Gemini Code Assist/i.test(errMsg)) {
+    return hasCustomBinaryPath
+      ? "This legacy Gemini CLI binary is no longer supported for individual Google accounts. Clear the custom binary path in Settings -> Providers to switch to Google Antigravity (agy), or set GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_PROJECT_ID for Google Cloud Enterprise accounts."
+      : "Legacy Gemini CLI is no longer supported for individual Google accounts. Ancilla now uses Google Antigravity (agy) for personal, AI Pro, and AI Ultra accounts, or set GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_PROJECT_ID for Google Cloud Enterprise accounts.";
+  }
+  return errMsg;
+}
+
+function appendAntigravityGeminiDirArg(args: string[], geminiDir: string | null): string[] {
+  if (!geminiDir) return args;
+  if (
+    args.some(
+      (a) =>
+        a === "--gemini-dir" ||
+        a === "--gemini_dir" ||
+        a.startsWith("--gemini-dir=") ||
+        a.startsWith("--gemini_dir="),
+    )
+  ) {
+    return args;
+  }
+  return [...args, "--gemini-dir", geminiDir];
+}
+
+function safeWslPath(hostPath: string): string {
+  try {
+    return toWslPath(hostPath);
+  } catch {
+    return hostPath;
+  }
+}
 
 const defaultLoginSpawn: LoginSpawn = (cmd, args, opts) => {
   const effectiveEnv = Object.keys(opts.env).length > 0 ? opts.env : process.env;
@@ -15928,6 +15961,7 @@ export class AncillaServer {
                 distro: probe.distro,
                 platform: this.options.platform,
                 exec: this.options.exec,
+                refresh,
               });
 
         const accountViews = await Promise.all(
@@ -15943,6 +15977,7 @@ export class AncillaServer {
               distro: probe.distro,
               platform: this.options.platform,
               exec: this.options.exec,
+              refresh,
             });
             return {
               ...this.providerAccountView(acc),
@@ -16102,6 +16137,14 @@ export class AncillaServer {
       return;
     }
     this.providerProbeCache = null;
+    if (providerId === "gemini") {
+      const account = accountId ? this.store.getProviderAccount(accountId) : null;
+      if (!isLegacyGeminiBinaryPath(account?.binaryPath)) {
+        this.profilesFor().recordProfileLoginConfirmed(providerId, accountId, "oauth-personal");
+      } else {
+        this.profilesFor().invalidateAuthCache();
+      }
+    }
     if (providerId === "muse") {
       this.quotaScopes.delete(accountId);
       this.museCliAuthCache.delete(accountId ?? "__default__");
@@ -16263,6 +16306,7 @@ export class AncillaServer {
       distro: probe.distro,
       platform: this.options.platform,
       exec: this.options.exec,
+      refresh: force,
     });
     if (providerId !== "claude" && (auth.state === "unauthenticated" || auth.state === "missing-key")) {
       return { models: this.staticModelCatalog(providerId, accountId), hostVersion: probe.version };
@@ -16472,18 +16516,33 @@ export class AncillaServer {
         (account?.runtimeOverride as MuseRuntime | null) ??
         (probe && probe.runtime !== "builtin" ? probe.runtime : (this.options.platform === "win32" ? "native" : "posix"));
       const isOrchestratorPosture = hostPosture === "orchestrator-ro" || hostPosture === "orchestrator-rw";
+      const effectiveBinary = account?.binaryPath ?? probe?.binaryPath ?? null;
+      const legacyGemini = providerId === "gemini" && isLegacyGeminiBinaryPath(effectiveBinary);
+      const customServeArgs =
+        account && account.customArgs.length > 0
+          ? account.customArgs
+          : legacyGemini
+            ? ["--acp"]
+            : null;
       const plan = planProviderServe({
         providerId,
         platform: this.options.platform,
         runtime,
         distro: probe?.distro ?? this.wslDistro(),
-        binaryPath: account?.binaryPath ?? probe?.binaryPath ?? null,
+        binaryPath: effectiveBinary,
         nodeEntryPath: account?.binaryPath ? null : (probe?.nodeEntryPath ?? null),
-        customArgs: account && account.customArgs.length > 0 ? account.customArgs : null,
+        customArgs: customServeArgs,
         cwd: this.spawnCwdFor(cwd),
         sandboxDisabled: isOrchestratorPosture ? false : this.store.getSandboxSettings().disabled,
         yoloEnabled: isOrchestratorPosture ? false : this.store.getYoloSettings().enabled,
       });
+      if (providerId === "gemini" && !legacyGemini && accountId !== null) {
+        const profileDir = isolator.profileDir(providerId, accountId);
+        if (profileDir) {
+          const targetDir = plan.viaWsl ? safeWslPath(profileDir) : profileDir;
+          plan.args = appendAntigravityGeminiDirArg(plan.args, targetDir);
+        }
+      }
       if (providerId === "copilot" && hostPosture === "orchestrator-ro") {
         plan.args.push("--deny-tool", "write", "--deny-tool", "shell", "--deny-tool", "url");
       }
@@ -16821,14 +16880,24 @@ export class AncillaServer {
       loginEnv["WSLENV"] = entries.join(":");
     };
 
+    const effectiveBinaryPath = account?.binaryPath ?? probe.binaryPath ?? null;
+    const legacyGemini = providerId === "gemini" && isLegacyGeminiBinaryPath(effectiveBinaryPath);
+    const isAntigravityGemini = providerId === "gemini" && !legacyGemini;
     const acpAuthMethodId = descriptor.acpAuthMethodId ?? null;
-    const isAcpOAuth = Boolean(acpAuthMethodId);
-    const useCodeFlow = isAcpOAuth && (ctx.codeFlow || viaWsl || headlessPosix || remoteDeployment || envDisablesBrowser);
+    const hasAcpAuthMethod = Boolean(acpAuthMethodId);
+    const useCodeFlow = hasAcpAuthMethod && (ctx.codeFlow || viaWsl || headlessPosix || remoteDeployment || envDisablesBrowser);
+    // Antigravity (`agy`) uses `agy acp` JSON-RPC for browser OAuth, and `agy acp --login` for code-flow/headless OAuth.
+    // Legacy `gemini` uses `gemini --acp` JSON-RPC with NO_BROWSER=true for both modes.
+    const isAcpOAuth = hasAcpAuthMethod && (!isAntigravityGemini || !useCodeFlow);
 
-    if (isAcpOAuth) {
+    if (hasAcpAuthMethod) {
       if (useCodeFlow) {
         loginEnv["NO_BROWSER"] = "true";
         if (viaWsl) appendWslVar("NO_BROWSER");
+        if (isAntigravityGemini) {
+          loginEnv["BROWSER"] = "/bin/true";
+          if (viaWsl) appendWslVar("BROWSER");
+        }
       } else {
         delete loginEnv["NO_BROWSER"];
       }
@@ -16839,12 +16908,13 @@ export class AncillaServer {
 
     const binaryDisplay = account?.binaryPath ?? probe.binaryPath ?? descriptor.binaryName ?? providerId;
     const profileDir = accountId ? isolator.profileDir(providerId, accountId) : null;
+    const targetProfileDir = profileDir ? (viaWsl ? safeWslPath(profileDir) : profileDir) : null;
     const envPrefix =
       profileDir && providerId === "codex"
         ? `CODEX_HOME="${profileDir}" `
         : profileDir && providerId === "claude"
           ? `CLAUDE_CONFIG_DIR="${profileDir}" `
-          : profileDir && providerId === "gemini"
+          : profileDir && legacyGemini
             ? `GEMINI_CLI_HOME="${profileDir}" `
             : profileDir && providerId === "copilot"
               ? `COPILOT_HOME="${profileDir}" `
@@ -16857,7 +16927,9 @@ export class AncillaServer {
       baseLoginArgs.length === 1 &&
       baseLoginArgs[0] === "login"
         ? ["login", "--device-auth"]
-        : baseLoginArgs;
+        : isAntigravityGemini
+          ? appendAntigravityGeminiDirArg([...(baseLoginArgs ?? ["acp", "--login"])], targetProfileDir)
+          : baseLoginArgs;
     const terminalCommand = loginArgs && loginArgs.length > 0
       ? `${envPrefix}${binaryDisplay} ${loginArgs.join(" ")}`
       : `${envPrefix}${binaryDisplay}`;
@@ -16882,7 +16954,12 @@ export class AncillaServer {
       };
     }
 
-    const effectiveArgs = isAcpOAuth ? [...descriptor.serveArgs] : [...(loginArgs ?? [])];
+    const baseServeArgs = legacyGemini ? ["--acp"] : [...descriptor.serveArgs];
+    const effectiveArgs = isAcpOAuth
+      ? (isAntigravityGemini
+          ? appendAntigravityGeminiDirArg(baseServeArgs, targetProfileDir)
+          : baseServeArgs)
+      : [...(loginArgs ?? [])];
     const plan = planProviderCli({
       providerId,
       platform: this.options.platform,
@@ -17105,7 +17182,10 @@ export class AncillaServer {
             }
             if (this.loginChildren.get(key) === child) this.loginChildren.delete(key);
             attempt.status = "error";
-            attempt.message = errMsg;
+            attempt.message =
+              providerId === "gemini"
+                ? formatGoogleAuthError(errMsg, Boolean(account?.binaryPath))
+                : errMsg;
             notifyWaiters();
             try {
               child.kill();
@@ -17233,15 +17313,19 @@ export class AncillaServer {
         if (attempt.status === "waiting" || attempt.status === "preparing") {
           attempt.status = "error";
           const detail = extractLoginFailureMessage(accumulated);
-          attempt.message = detail
-            ? `${detail} Choose Try again to retry sign-in.`
+          const formattedDetail =
+            detail && providerId === "gemini"
+              ? formatGoogleAuthError(detail, Boolean(account?.binaryPath))
+              : detail;
+          attempt.message = formattedDetail
+            ? `${formattedDetail} Choose Try again to retry sign-in.`
             : `${descriptor.displayName} sign-in closed before completing. Choose Try again.`;
         }
         notifyWaiters();
         if (!settled) {
           settled = true;
           resolvePromise({
-            status: isAcpOAuth ? "error" : "interactive",
+            status: isAcpOAuth || providerId === "gemini" ? "error" : "interactive",
             url: attempt.url ?? null,
             code: attempt.code ?? null,
             needsCodeInput: attempt.needsCodeInput ?? false,

@@ -79,6 +79,22 @@ export function resolveManagedProviderCli(
       return null;
     }
     const entryKind = raw["entryKind"] === "node-script" ? "node-script" : "native-binary";
+    const descriptor = descriptorForProvider(providerId);
+    const manifestBinaryName = typeof raw["binaryName"] === "string" && raw["binaryName"].trim()
+      ? raw["binaryName"].trim()
+      : null;
+    if (descriptor.binaryName && manifestBinaryName && manifestBinaryName !== descriptor.binaryName) {
+      return null;
+    }
+    if (descriptor.binaryInstaller && manifestBinaryName !== descriptor.binaryName) {
+      return null;
+    }
+    const manifestPackageName = typeof raw["packageName"] === "string" && raw["packageName"].trim()
+      ? raw["packageName"].trim()
+      : null;
+    if (descriptor.npmPackage && manifestPackageName && manifestPackageName !== descriptor.npmPackage) {
+      return null;
+    }
     const relBin = typeof raw["binPath"] === "string" ? raw["binPath"].trim() : "";
     let binPath = entryPath;
     if (relBin && !isAbsolute(relBin)) {
@@ -87,9 +103,8 @@ export function resolveManagedProviderCli(
         binPath = candidateBin;
       }
     }
-    const packageName = typeof raw["packageName"] === "string" && raw["packageName"].trim()
-      ? raw["packageName"].trim()
-      : (descriptorForProvider(providerId).npmPackage ?? providerId);
+    const packageName = manifestPackageName ??
+      (descriptor.npmPackage ?? (descriptor.binaryInstaller?.kind === "antigravity-manifest" ? "antigravity-cli" : providerId));
     const version = typeof raw["version"] === "string" && raw["version"].trim()
       ? raw["version"].trim()
       : null;
@@ -107,7 +122,7 @@ export function resolveManagedProviderCli(
   }
 }
 
-function findWindowsCliOnPath(
+export function findWindowsCliOnPath(
   binaryName: string,
   env: NodeJS.ProcessEnv = process.env,
   exists: (p: string) => boolean = existsSync,
@@ -122,6 +137,7 @@ function findWindowsCliOnPath(
   }
   const localAppData = env["LOCALAPPDATA"]?.trim();
   if (localAppData) {
+    dirs.push(win32.join(localAppData, binaryName, "bin"));
     dirs.push(win32.join(localAppData, "Programs", binaryName));
     dirs.push(win32.join(localAppData, "Microsoft", "WinGet", "Links"));
   }

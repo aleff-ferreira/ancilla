@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFile, chmod, mkdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { gunzip } from "node:zlib";
 import { promisify } from "node:util";
@@ -10,14 +10,19 @@ import {
   MANAGED_CLI_MANIFEST_FILE,
   resolveManagedProviderCli,
   type ManagedProviderCliInfo,
+  type ProviderBinaryInstaller,
   type ProviderId,
 } from "@ancilla/daemon";
 
 const gunzipAsync = promisify(gunzip);
 
 const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org";
-const MAX_TARBALL_BYTES = 250 * 1024 * 1024;
-const MAX_UNPACKED_BYTES = 512 * 1024 * 1024;
+const ANTIGRAVITY_ALLOWED_HOSTS = new Set([
+  "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+  "storage.googleapis.com",
+]);
+export const MAX_TARBALL_BYTES = 250 * 1024 * 1024;
+export const MAX_UNPACKED_BYTES = 512 * 1024 * 1024;
 const MAX_TAR_ENTRIES = 50_000;
 const DEFAULT_INSTALL_TIMEOUT_MS = 5 * 60_000;
 const METADATA_TIMEOUT_MS = 30_000;
@@ -485,6 +490,35 @@ function isNodeScriptFile(filePath: string): boolean {
   }
 }
 
+export function antigravityPlatformKey(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  isMusl = false,
+): string {
+  if (platform === "win32") {
+    if (arch === "arm64") return "windows_arm64";
+    if (arch === "x64") return "windows_amd64";
+  } else if (platform === "darwin") {
+    if (arch === "arm64") return "darwin_arm64";
+    if (arch === "x64") return "darwin_amd64";
+  } else if (platform === "linux") {
+    if (arch === "arm64") return isMusl ? "linux_arm64_musl" : "linux_arm64";
+    if (arch === "x64") return isMusl ? "linux_amd64_musl" : "linux_amd64";
+  }
+  throw new Error(`Unsupported platform for automatic Antigravity CLI setup: ${platform}/${arch}`);
+}
+
+export function validateAntigravityInstallerUrl(urlStr: string, enforceHost = true): void {
+  const parsed = new URL(urlStr);
+  if (enforceHost) {
+    if (parsed.protocol !== "https:" || !ANTIGRAVITY_ALLOWED_HOSTS.has(parsed.hostname)) {
+      throw new Error(`Refusing untrusted Antigravity installer URL: ${urlStr}`);
+    }
+  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  }
+}
+
 export interface ProviderCliInstallerOptions {
   managedCliRoot: string | null;
   platform?: NodeJS.Platform;
@@ -493,6 +527,10 @@ export interface ProviderCliInstallerOptions {
   nodeExecPath?: string;
   registryUrl?: string;
   fetch?: typeof fetch;
+  enforceRegistryHost?: boolean;
+  enforceAntigravityHost?: boolean;
+  maxTarballBytes?: number;
+  maxUnpackedBytes?: number;
   timeoutMs?: number;
   /** Optional npm execution override (primarily for tests). Set `null` to force pure-Node registry installation. */
   npmRunner?: ((args: { npmPath: string; stagingDir: string; packageName: string; env: NodeJS.ProcessEnv; signal: AbortSignal }) => Promise<void>) | null;
@@ -521,6 +559,9 @@ export class ProviderCliInstaller {
   private readonly registryUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly enforceRegistryHost: boolean;
+  private readonly enforceAntigravityHost: boolean;
+  private readonly maxTarballBytes: number;
+  private readonly maxUnpackedBytes: number;
   private readonly timeoutMs: number;
   private readonly active = new Map<ProviderId, ActiveInstall>();
   private disposed = false;
@@ -534,7 +575,10 @@ export class ProviderCliInstaller {
     this.nodeExecPath = options.nodeExecPath ?? process.execPath;
     this.registryUrl = (options.registryUrl ?? DEFAULT_REGISTRY_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetch ?? fetch;
-    this.enforceRegistryHost = !options.fetch && !options.registryUrl;
+    this.enforceRegistryHost = options.enforceRegistryHost ?? (!options.fetch && !options.registryUrl);
+    this.enforceAntigravityHost = options.enforceAntigravityHost ?? options.enforceRegistryHost ?? true;
+    this.maxTarballBytes = options.maxTarballBytes ?? MAX_TARBALL_BYTES;
+    this.maxUnpackedBytes = options.maxUnpackedBytes ?? MAX_UNPACKED_BYTES;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS;
   }
 
@@ -547,7 +591,10 @@ export class ProviderCliInstaller {
       return false;
     }
     const descriptor = descriptorForProvider(providerId);
-    return typeof descriptor.npmPackage === "string" && descriptor.npmPackage.trim().length > 0;
+    return Boolean(
+      (typeof descriptor.npmPackage === "string" && descriptor.npmPackage.trim().length > 0) ||
+      descriptor.binaryInstaller,
+    );
   }
 
   resolveInstalled(providerId: ProviderId): ManagedProviderCliInfo | null {
@@ -565,7 +612,7 @@ export class ProviderCliInstaller {
       throw new Error("Automatic provider setup requires persistent Ancilla storage.");
     }
     const descriptor = descriptorForProvider(providerId);
-    if (!descriptor.npmPackage) {
+    if (!descriptor.npmPackage && !descriptor.binaryInstaller) {
       throw new Error(`${descriptor.displayName} does not support automatic setup.`);
     }
 
@@ -596,7 +643,14 @@ export class ProviderCliInstaller {
           }
         }
       };
-      entry.promise = this.runInstall(providerId, descriptor.npmPackage, descriptor.binaryName ?? providerId, abort.signal, emitProgress)
+      entry.promise = this.runInstall(
+        providerId,
+        descriptor.npmPackage,
+        descriptor.binaryInstaller ?? null,
+        descriptor.binaryName ?? providerId,
+        abort.signal,
+        emitProgress,
+      )
         .finally(() => {
           if (this.active.get(providerId) === entry) {
             this.active.delete(providerId);
@@ -663,7 +717,8 @@ export class ProviderCliInstaller {
 
   private async runInstall(
     providerId: ProviderId,
-    packageName: string,
+    npmPackage: string | null,
+    binaryInstaller: ProviderBinaryInstaller | null,
     binaryName: string,
     signal: AbortSignal,
     onProgress?: (message: string) => void,
@@ -684,89 +739,111 @@ export class ProviderCliInstaller {
       await mkdir(stagingDir, { recursive: true });
       onProgress?.(`Downloading official ${descriptor.displayName}…`);
 
-      const useDirectPureNode = PURE_NODE_DIRECT_PACKAGES.has(packageName) || this.options.npmRunner === null || Boolean(this.options.fetch);
-      let installedViaNpm = false;
+      let manifest: Record<string, unknown>;
+      if (binaryInstaller?.kind === "antigravity-manifest") {
+        const installed = await this.installAntigravityBinary(
+          stagingDir,
+          binaryInstaller,
+          binaryName,
+          combinedSignal,
+          onProgress,
+        );
+        manifest = {
+          providerId,
+          packageName: "antigravity-cli",
+          version: installed.version,
+          binaryName,
+          entryKind: "native-binary",
+          entryPath: installed.relBinPath,
+          binPath: installed.relBinPath,
+          installedAt: new Date().toISOString(),
+        };
+      } else {
+        const packageName = npmPackage!;
+        const useDirectPureNode = PURE_NODE_DIRECT_PACKAGES.has(packageName) || this.options.npmRunner === null || Boolean(this.options.fetch);
+        let installedViaNpm = false;
 
-      if (!useDirectPureNode) {
-        const npmPath = findHostNpm(this.nodeExecPath, this.platform, process.env);
-        if (npmPath) {
-          try {
-            await this.installWithNpm(npmPath, stagingDir, packageName, combinedSignal);
-            installedViaNpm = true;
-          } catch (err) {
-            if (combinedSignal.aborted) throw err;
-            // Clean partial staging dir and seamlessly fall back to pure-Node registry installation.
-            await rm(stagingDir, { recursive: true, force: true });
-            await mkdir(stagingDir, { recursive: true });
+        if (!useDirectPureNode) {
+          const npmPath = findHostNpm(this.nodeExecPath, this.platform, process.env);
+          if (npmPath) {
+            try {
+              await this.installWithNpm(npmPath, stagingDir, packageName, combinedSignal);
+              installedViaNpm = true;
+            } catch (err) {
+              if (combinedSignal.aborted) throw err;
+              // Clean partial staging dir and seamlessly fall back to pure-Node registry installation.
+              await rm(stagingDir, { recursive: true, force: true });
+              await mkdir(stagingDir, { recursive: true });
+            }
           }
         }
+
+        if (!installedViaNpm) {
+          await this.installPureNodePackage(stagingDir, packageName, combinedSignal, onProgress);
+        }
+
+        combinedSignal.throwIfAborted();
+        onProgress?.(`Finalizing ${descriptor.displayName}…`);
+
+        const pkgDir = join(stagingDir, "node_modules", ...packageName.split("/"));
+        const pkgJsonPath = join(pkgDir, "package.json");
+        const pkgJson = JSON.parse(await readFile(pkgJsonPath, "utf8")) as NpmRegistryVersionDoc;
+        const version = typeof pkgJson.version === "string" && pkgJson.version.trim() ? pkgJson.version.trim() : null;
+
+        const binRel = this.resolveBinRelativePath(pkgJson, binaryName);
+        if (!binRel) {
+          throw new Error(`Official package "${packageName}" did not declare a "${binaryName}" executable.`);
+        }
+        const absEntry = resolve(pkgDir, binRel);
+        const entryRelFromRoot = relative(stagingDir, absEntry);
+        if (
+          entryRelFromRoot.startsWith("..") ||
+          isAbsolute(entryRelFromRoot) ||
+          !(await stat(absEntry).then((s) => s.isFile()).catch(() => false))
+        ) {
+          throw new Error(`Installed executable for "${packageName}" was not found after extraction.`);
+        }
+
+        const entryIsNodeScript = isNodeScriptFile(absEntry);
+        if (this.platform !== "win32") {
+          await chmod(absEntry, 0o755).catch(() => undefined);
+        }
+
+        // Write a portable launcher in `<installDir>/bin/` alongside direct Node execution metadata.
+        const binDir = join(stagingDir, "bin");
+        await mkdir(binDir, { recursive: true });
+        const binFileName = this.platform === "win32" ? `${binaryName}.cmd` : binaryName;
+        const absBinPath = join(binDir, binFileName);
+        const binRelFromRoot = relative(stagingDir, absBinPath);
+
+        if (this.platform === "win32") {
+          const winEntryRel = entryRelFromRoot.replace(/\//g, "\\");
+          const cmdBody = entryIsNodeScript
+            ? `@echo off\r\nsetlocal\r\nset "ANCILLA_ROOT=%~dp0.."\r\nif defined ANCILLA_NODE (\r\n  "%ANCILLA_NODE%" "%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n) else (\r\n  node "%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n)\r\n`
+            : `@echo off\r\nsetlocal\r\nset "ANCILLA_ROOT=%~dp0.."\r\n"%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n`;
+          await writeFile(absBinPath, cmdBody, "utf8");
+        } else {
+          const posixEntryRel = entryRelFromRoot.replace(/\\/g, "/");
+          const dirPreamble =
+            'SCRIPT_DIR="${0%/*}"\n[ "$SCRIPT_DIR" = "$0" ] && SCRIPT_DIR="."\nDIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"\n';
+          const shBody = entryIsNodeScript
+            ? `#!/bin/sh\n${dirPreamble}exec "\${ANCILLA_NODE:-node}" "$DIR/${posixEntryRel}" "$@"\n`
+            : `#!/bin/sh\n${dirPreamble}exec "$DIR/${posixEntryRel}" "$@"\n`;
+          await writeFile(absBinPath, shBody, { mode: 0o755 });
+          await chmod(absBinPath, 0o755).catch(() => undefined);
+        }
+
+        manifest = {
+          providerId,
+          packageName,
+          version,
+          binaryName,
+          entryKind: entryIsNodeScript ? "node-script" : "native-binary",
+          entryPath: entryRelFromRoot.replace(/\\/g, "/"),
+          binPath: binRelFromRoot.replace(/\\/g, "/"),
+          installedAt: new Date().toISOString(),
+        };
       }
-
-      if (!installedViaNpm) {
-        await this.installPureNodePackage(stagingDir, packageName, combinedSignal, onProgress);
-      }
-
-      combinedSignal.throwIfAborted();
-      onProgress?.(`Finalizing ${descriptor.displayName}…`);
-
-      const pkgDir = join(stagingDir, "node_modules", ...packageName.split("/"));
-      const pkgJsonPath = join(pkgDir, "package.json");
-      const pkgJson = JSON.parse(await readFile(pkgJsonPath, "utf8")) as NpmRegistryVersionDoc;
-      const version = typeof pkgJson.version === "string" && pkgJson.version.trim() ? pkgJson.version.trim() : null;
-
-      const binRel = this.resolveBinRelativePath(pkgJson, binaryName);
-      if (!binRel) {
-        throw new Error(`Official package "${packageName}" did not declare a "${binaryName}" executable.`);
-      }
-      const absEntry = resolve(pkgDir, binRel);
-      const entryRelFromRoot = relative(stagingDir, absEntry);
-      if (
-        entryRelFromRoot.startsWith("..") ||
-        isAbsolute(entryRelFromRoot) ||
-        !(await stat(absEntry).then((s) => s.isFile()).catch(() => false))
-      ) {
-        throw new Error(`Installed executable for "${packageName}" was not found after extraction.`);
-      }
-
-      const entryIsNodeScript = isNodeScriptFile(absEntry);
-      if (this.platform !== "win32") {
-        await chmod(absEntry, 0o755).catch(() => undefined);
-      }
-
-      // Write a portable launcher in `<installDir>/bin/` alongside direct Node execution metadata.
-      const binDir = join(stagingDir, "bin");
-      await mkdir(binDir, { recursive: true });
-      const binFileName = this.platform === "win32" ? `${binaryName}.cmd` : binaryName;
-      const absBinPath = join(binDir, binFileName);
-      const binRelFromRoot = relative(stagingDir, absBinPath);
-
-      if (this.platform === "win32") {
-        const winEntryRel = entryRelFromRoot.replace(/\//g, "\\");
-        const cmdBody = entryIsNodeScript
-          ? `@echo off\r\nsetlocal\r\nset "ANCILLA_ROOT=%~dp0.."\r\nif defined ANCILLA_NODE (\r\n  "%ANCILLA_NODE%" "%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n) else (\r\n  node "%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n)\r\n`
-          : `@echo off\r\nsetlocal\r\nset "ANCILLA_ROOT=%~dp0.."\r\n"%ANCILLA_ROOT%\\${winEntryRel}" %*\r\n`;
-        await writeFile(absBinPath, cmdBody, "utf8");
-      } else {
-        const posixEntryRel = entryRelFromRoot.replace(/\\/g, "/");
-        const dirPreamble =
-          'SCRIPT_DIR="${0%/*}"\n[ "$SCRIPT_DIR" = "$0" ] && SCRIPT_DIR="."\nDIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"\n';
-        const shBody = entryIsNodeScript
-          ? `#!/bin/sh\n${dirPreamble}exec "\${ANCILLA_NODE:-node}" "$DIR/${posixEntryRel}" "$@"\n`
-          : `#!/bin/sh\n${dirPreamble}exec "$DIR/${posixEntryRel}" "$@"\n`;
-        await writeFile(absBinPath, shBody, { mode: 0o755 });
-        await chmod(absBinPath, 0o755).catch(() => undefined);
-      }
-
-      const manifest = {
-        providerId,
-        packageName,
-        version,
-        binaryName,
-        entryKind: entryIsNodeScript ? "node-script" : "native-binary",
-        entryPath: entryRelFromRoot.replace(/\\/g, "/"),
-        binPath: binRelFromRoot.replace(/\\/g, "/"),
-        installedAt: new Date().toISOString(),
-      };
       await writeFile(join(stagingDir, MANAGED_CLI_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
       combinedSignal.throwIfAborted();
@@ -903,6 +980,124 @@ export class ProviderCliInstaller {
     });
   }
 
+  private async installAntigravityBinary(
+    stagingDir: string,
+    installer: ProviderBinaryInstaller,
+    binaryName: string,
+    signal: AbortSignal,
+    onProgress?: (message: string) => void,
+  ): Promise<{ version: string | null; relBinPath: string }> {
+    const platformKey = antigravityPlatformKey(this.platform, this.arch, this.isMusl);
+    const manifestUrl = `${installer.manifestBaseUrl.replace(/\/+$/, "")}/${platformKey}.json`;
+    validateAntigravityInstallerUrl(manifestUrl, this.enforceAntigravityHost);
+
+    const manifestRes = await this.fetchImpl(manifestUrl, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]),
+    });
+    if (manifestRes.url) {
+      try {
+        validateAntigravityInstallerUrl(manifestRes.url, this.enforceAntigravityHost);
+      } catch (err) {
+        await manifestRes.body?.cancel().catch(() => undefined);
+        throw err;
+      }
+    }
+    if (!manifestRes.ok) {
+      throw new Error(`Antigravity manifest returned HTTP ${manifestRes.status} for ${manifestUrl}`);
+    }
+    const manifest = (await manifestRes.json()) as { version?: unknown; url?: unknown; sha512?: unknown };
+    const version = typeof manifest.version === "string" && manifest.version.trim() ? manifest.version.trim() : null;
+    const downloadUrl = typeof manifest.url === "string" && manifest.url.trim() ? manifest.url.trim() : "";
+    const expectedSha512 = typeof manifest.sha512 === "string" && manifest.sha512.trim() ? manifest.sha512.trim().toLowerCase() : "";
+    if (!downloadUrl) {
+      throw new Error(`Antigravity manifest for "${platformKey}" did not include a download URL.`);
+    }
+    if (!/^[0-9a-f]{128}$/.test(expectedSha512)) {
+      throw new Error(`Antigravity manifest for "${platformKey}" is missing a valid SHA-512 checksum.`);
+    }
+
+    const isExeDownload =
+      this.platform === "win32" ||
+      (/\.exe(?:[?#].*)?$/i.test(downloadUrl) && !/\.tar\.gz(?:[?#].*)?$|\.tgz(?:[?#].*)?$/i.test(downloadUrl));
+    validateAntigravityInstallerUrl(downloadUrl, this.enforceAntigravityHost);
+    const payloadBytes = await this.fetchBytesWithValidator(
+      downloadUrl,
+      signal,
+      (u) => validateAntigravityInstallerUrl(u, this.enforceAntigravityHost),
+      isExeDownload ? this.maxUnpackedBytes : this.maxTarballBytes,
+    );
+    signal.throwIfAborted();
+
+    const actualSha512 = createHash("sha512").update(payloadBytes).digest("hex");
+    if (actualSha512 !== expectedSha512) {
+      throw new Error("Downloaded package failed sha512 integrity verification.");
+    }
+
+    onProgress?.("Finalizing Google Antigravity CLI…");
+    const binDir = join(stagingDir, "bin");
+    await mkdir(binDir, { recursive: true });
+    const binFileName = this.platform === "win32" ? `${binaryName}.exe` : binaryName;
+    const absBinPath = join(binDir, binFileName);
+
+    if (isExeDownload) {
+      await writeFile(absBinPath, payloadBytes);
+      if (this.platform !== "win32") {
+        await chmod(absBinPath, 0o755).catch(() => undefined);
+      }
+    } else {
+      const tarBytes = await gunzipAsync(payloadBytes, { maxOutputLength: this.maxUnpackedBytes });
+      signal.throwIfAborted();
+      const unpackDir = join(stagingDir, ".unpack");
+      await extractTarBuffer(tarBytes, unpackDir, { stripComponents: 0, maxTotalBytes: this.maxUnpackedBytes });
+      const isRegularFile = (p: string): boolean => {
+        try {
+          return statSync(p).isFile();
+        } catch {
+          return false;
+        }
+      };
+      const candidates = [
+        join(unpackDir, "antigravity"),
+        join(unpackDir, binaryName),
+        join(unpackDir, "bin", "antigravity"),
+        join(unpackDir, "bin", binaryName),
+        join(unpackDir, "antigravity", "antigravity"),
+        join(unpackDir, "antigravity", binaryName),
+        join(unpackDir, "antigravity", "bin", "antigravity"),
+        join(unpackDir, "antigravity", "bin", binaryName),
+      ];
+      let extracted = candidates.find((p) => isRegularFile(p));
+      if (!extracted) {
+        for (const entry of readdirSync(unpackDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const sub = join(unpackDir, entry.name);
+          const nested = [
+            join(sub, "antigravity"),
+            join(sub, binaryName),
+            join(sub, "bin", "antigravity"),
+            join(sub, "bin", binaryName),
+          ].find((p) => isRegularFile(p));
+          if (nested) {
+            extracted = nested;
+            break;
+          }
+        }
+      }
+      if (!extracted) {
+        throw new Error(`Antigravity archive for "${platformKey}" did not contain an executable binary.`);
+      }
+      await copyFile(extracted, absBinPath);
+      await chmod(absBinPath, 0o755).catch(() => undefined);
+      await rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    return {
+      version,
+      relBinPath: relative(stagingDir, absBinPath).replace(/\\/g, "/"),
+    };
+  }
+
   private async fetchJson<T>(urlStr: string, signal: AbortSignal): Promise<T> {
     signal.throwIfAborted();
     this.validateRegistryUrl(urlStr);
@@ -917,11 +1112,36 @@ export class ProviderCliInstaller {
   }
 
   private async fetchBytes(urlStr: string, signal: AbortSignal): Promise<Uint8Array> {
+    return this.fetchBytesWithValidator(urlStr, signal, (u) => this.validateRegistryUrl(u));
+  }
+
+  private async fetchBytesWithValidator(
+    urlStr: string,
+    signal: AbortSignal,
+    validateUrl: (urlStr: string) => void,
+    maxBytes: number = this.maxTarballBytes,
+  ): Promise<Uint8Array> {
     signal.throwIfAborted();
-    this.validateRegistryUrl(urlStr);
+    validateUrl(urlStr);
     const res = await this.fetchImpl(urlStr, { signal });
+    if (res.url) {
+      try {
+        validateUrl(res.url);
+      } catch (err) {
+        await res.body?.cancel().catch(() => undefined);
+        throw err;
+      }
+    }
     if (!res.ok || !res.body) {
       throw new Error(`Could not download official package archive (HTTP ${res.status}).`);
+    }
+    const contentLengthHeader = res.headers?.get?.("content-length");
+    if (contentLengthHeader) {
+      const declaredBytes = Number(contentLengthHeader);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        await res.body.cancel().catch(() => undefined);
+        throw new Error("Official package archive exceeded maximum allowed download size.");
+      }
     }
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -931,7 +1151,7 @@ export class ProviderCliInstaller {
         const next = await reader.read();
         if (next.done) break;
         total += next.value.byteLength;
-        if (total > MAX_TARBALL_BYTES) {
+        if (total > maxBytes) {
           throw new Error("Official package archive exceeded maximum allowed download size.");
         }
         chunks.push(next.value);
@@ -1000,10 +1220,10 @@ export class ProviderCliInstaller {
       signal.throwIfAborted();
       verifyIntegrity(compressed, meta.dist?.integrity, meta.dist?.shasum);
 
-      const tarBytes = await gunzipAsync(compressed, { maxOutputLength: MAX_UNPACKED_BYTES });
+      const tarBytes = await gunzipAsync(compressed, { maxOutputLength: this.maxUnpackedBytes });
       signal.throwIfAborted();
       const targetDir = join(nodeModulesDir, ...installName.split("/"));
-      await extractTarBuffer(tarBytes, targetDir, { stripComponents: 1 });
+      await extractTarBuffer(tarBytes, targetDir, { stripComponents: 1, maxTotalBytes: this.maxUnpackedBytes });
 
       // Install required runtime dependencies.
       for (const [depName, depSpec] of Object.entries(meta.dependencies ?? {})) {

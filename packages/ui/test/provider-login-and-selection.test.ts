@@ -326,10 +326,10 @@ function makeGeminiProviderView(opts: { available: boolean; authenticated?: bool
     displayName: "Gemini CLI",
     vendorName: "Google",
     subscriptionSummary: "Google AI Pro, AI Ultra & Gemini Code Assist",
-    binaryName: "gemini",
-    serveArgs: ["--acp"],
-    loginArgs: null,
-    installDocsUrl: "https://github.com/google-gemini/gemini-cli",
+    binaryName: "agy",
+    serveArgs: ["acp"],
+    loginArgs: ["acp", "--login"],
+    installDocsUrl: "https://antigravity.google",
     usageDashboardUrl: "https://one.google.com/ai",
     autoProvision: opts.autoProvision ?? true,
     supportsInAppLogin: true,
@@ -355,9 +355,9 @@ function makeGeminiProviderView(opts: { available: boolean; authenticated?: bool
       providerId: "gemini",
       available: opts.available,
       runtime: "posix",
-      binaryPath: opts.available ? "/home/user/.ancilla/provider-clis/gemini/bin/gemini" : null,
+      binaryPath: opts.available ? "/home/user/.ancilla/provider-clis/gemini/bin/agy" : null,
       distro: null,
-      version: opts.available ? "0.73.0" : null,
+      version: opts.available ? "1.5.32" : null,
       managed: opts.available,
     },
     ambientKeyOverrides: [],
@@ -417,7 +417,7 @@ describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
     assert.ok(!browserOpenHtml.includes("Terminal sign-in command"));
   });
 
-  it("renders one-click Sign in to Gemini CLI in ModelPick even when loginArgs is null", () => {
+  it("renders one-click Sign in to Gemini CLI in ModelPick", () => {
     const html = renderWithState(
       ModelPick,
       {
@@ -434,7 +434,7 @@ describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
             status: "ready",
             error: null,
             loadedAt: 1000,
-            catalog: { source: "bundledCatalog", providerId: "gemini", profileId: "default", hostVersion: "0.73.0" },
+            catalog: { source: "bundledCatalog", providerId: "gemini", profileId: "default", hostVersion: "1.5.32" },
           },
         },
       },
@@ -445,8 +445,8 @@ describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
   it("polls preparing -> waiting -> retry URL update -> done seamlessly in AncillaController", async () => {
     let pollStep = 0;
     let authed = false;
-    const url1 = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=s1";
-    const url2 = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=s2";
+    const url1 = "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s1";
+    const url2 = "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s2";
 
     const platform: Platform = {
       loadPrefs: () => null,
@@ -595,7 +595,7 @@ describe("Zero-friction Google AI Ultra / auto-provision provider UX", () => {
         pollCount += 1;
         return {
           status: "waiting",
-          url: "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=fb",
+          url: "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=fb",
           code: null,
           needsCodeInput: true,
           canSwitchToCodeFlow: false,

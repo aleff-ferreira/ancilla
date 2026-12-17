@@ -1731,4 +1731,99 @@ describe("Multi-provider quota parsing, live refresh, ACP token accounting, and 
       store.close();
     }
   });
+
+  it("plans Google Antigravity CLI (agy acp) for gemini provider and maps Antigravity/legacy auth errors clearly", async () => {
+    const servePlan = planProviderServe({
+      providerId: "gemini",
+      platform: "linux",
+      runtime: "posix",
+      cwd: "/tmp",
+    });
+    assert.equal(servePlan.command, "agy");
+    assert.deepEqual(servePlan.args, ["acp"]);
+
+    const cliPlan = planProviderCli({
+      providerId: "gemini",
+      platform: "linux",
+      runtime: "posix",
+      args: ["acp", "--login"],
+    });
+    assert.equal(cliPlan.command, "sh");
+    assert.ok(cliPlan.args.join(" ").includes("exec agy"));
+
+    const mkErrHost = (errMsg: string) =>
+      new AcpAgentHost(
+        { command: "agy", args: ["acp"], cwd: "/tmp" },
+        {
+          providerId: "gemini",
+          spawnFn: () => {
+            let onData!: (chunk: Buffer) => void;
+            const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+            const emit = (ev: string, ...args: unknown[]) => {
+              for (const h of handlers.get(ev) ?? []) h(...args);
+            };
+            const send = (msg: unknown) => onData(Buffer.from(`${JSON.stringify(msg)}\n`, "utf8"));
+            return {
+              stdin: {
+                write(chunk: string) {
+                  for (const line of chunk.split("\n")) {
+                    if (!line.trim()) continue;
+                    const msg = JSON.parse(line) as { id?: number; method?: string };
+                    if (msg.method === "initialize") {
+                      send({
+                        jsonrpc: "2.0",
+                        id: msg.id,
+                        result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.32" }, agentCapabilities: {} },
+                      });
+                    } else if (msg.method === "session/new") {
+                      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: errMsg } });
+                    }
+                  }
+                  return true;
+                },
+                end() {},
+              },
+              stdout: {
+                on(ev: string, cb: (chunk: Buffer) => void) {
+                  if (ev === "data") onData = cb;
+                },
+              },
+              stderr: { on() {} },
+              on(ev: string, cb: (...args: unknown[]) => void) {
+                const list = handlers.get(ev) ?? [];
+                list.push(cb);
+                handlers.set(ev, list);
+              },
+              kill() {
+                emit("exit", 0, null);
+              },
+            } as unknown as ReturnType<ReturnType<typeof createFakeAcpSpawn>>;
+          },
+        },
+      );
+
+    const unauthHost = mkErrHost("You are not logged into Antigravity");
+    await unauthHost.start("0.50.0");
+    try {
+      const mgr = new SessionManager(unauthHost.connection, {
+        providerId: unauthHost.providerId,
+        capabilities: unauthHost.capabilities,
+      });
+      await assert.rejects(() => mgr.startSession({ workspaceRoot: "/tmp" }), /Sign in with your Google account/);
+    } finally {
+      await unauthHost.close();
+    }
+
+    const legacyErrHost = mkErrHost("This client is no longer supported for Gemini Code Assist for individuals.");
+    await legacyErrHost.start("0.50.0");
+    try {
+      const mgr = new SessionManager(legacyErrHost.connection, {
+        providerId: legacyErrHost.providerId,
+        capabilities: legacyErrHost.capabilities,
+      });
+      await assert.rejects(() => mgr.startSession({ workspaceRoot: "/tmp" }), /Google Antigravity.*GOOGLE_CLOUD_PROJECT/);
+    } finally {
+      await legacyErrHost.close();
+    }
+  });
 });

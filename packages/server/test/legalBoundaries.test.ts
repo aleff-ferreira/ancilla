@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { AncillaStore } from "@ancilla/daemon";
+import { AncillaStore, type ProviderAccountRecord } from "@ancilla/daemon";
 import { FileSecretStore } from "../src/connectors/secrets.js";
 import { ProfileIsolator, detectAmbientKeyOverrides } from "../src/providers/profiles.js";
 
@@ -43,6 +43,8 @@ describe("legal and ToS boundaries across multi-provider drivers", () => {
     const forbiddenPatterns: { label: string; regex: RegExp }[] = [
       { label: "Claude private OAuth store (.credentials.json)", regex: /\.credentials\.json/i },
       { label: "Gemini private OAuth store (oauth_creds.json)", regex: /oauth_creds\.json/i },
+      { label: "Antigravity private OAuth store (jetski-standalone-oauth-token)", regex: /jetski-standalone-oauth-token/i },
+      { label: "Antigravity private secret store (plugin-secrets.json)", regex: /plugin-secrets\.json/i },
       { label: "CLI auth token file (auth.json)", regex: /\bauth\.json\b/i },
       { label: "Copilot private host token files (hosts.json / apps.json)", regex: /\b(?:hosts|apps)\.json\b/i },
       { label: "macOS Keychain scraping", regex: /find-generic-password/i },
@@ -116,7 +118,33 @@ describe("legal and ToS boundaries across multi-provider drivers", () => {
       });
       assert.equal(geminiEnv["GEMINI_API_KEY"], undefined);
       assert.equal(geminiEnv["GOOGLE_API_KEY"], undefined);
-      assert.ok(geminiEnv["GEMINI_CLI_HOME"]?.includes("ai-pro"));
+      assert.ok(geminiEnv["ANTIGRAVITY_GEMINI_DIR"]?.includes("ai-pro"));
+      assert.ok(geminiEnv["XDG_CONFIG_HOME"]?.includes("ai-pro"));
+      assert.equal(geminiEnv["GEMINI_CLI_HOME"], undefined);
+
+      const legacyGeminiEnv = isolator.buildCliEnv({
+        providerId: "gemini",
+        accountId: "ai-enterprise",
+        account: {
+          id: "ai-enterprise",
+          providerId: "gemini",
+          name: "Enterprise",
+          runtimeOverride: null,
+          binaryPath: "/usr/local/bin/gemini",
+          customArgs: [],
+          apiKind: null,
+          apiBaseUrl: null,
+          secretKeyId: null,
+          stripAmbientKeys: true,
+          defaultModelId: null,
+          customModels: [],
+          createdAt: new Date().toISOString(),
+          lastUsedAt: null,
+        } satisfies ProviderAccountRecord,
+        baseEnv: dirtyEnv,
+      });
+      assert.ok(legacyGeminiEnv["GEMINI_CLI_HOME"]?.includes("ai-enterprise"));
+      assert.equal(legacyGeminiEnv["ANTIGRAVITY_GEMINI_DIR"], undefined);
 
       const copilotEnv = isolator.buildCliEnv({
         providerId: "copilot",
@@ -227,6 +255,66 @@ describe("legal and ToS boundaries across multi-provider drivers", () => {
         cmd: "/usr/local/bin/codex",
         args: ["login", "status"],
       });
+
+      const fakeHome = join(tempDir, "fake-home");
+      const agyDefaultDir = join(fakeHome, ".gemini");
+      mkdirSync(join(agyDefaultDir, "antigravity-cli"), { recursive: true });
+      const prevHome = process.env["HOME"];
+      const prevUserProfile = process.env["USERPROFILE"];
+      const prevAntigravityDir = process.env["ANTIGRAVITY_GEMINI_DIR"];
+      process.env["HOME"] = fakeHome;
+      process.env["USERPROFILE"] = fakeHome;
+      delete process.env["ANTIGRAVITY_GEMINI_DIR"];
+      try {
+        const agyStatus = await isolator.probeAuthStatus({
+          providerId: "gemini",
+          accountId: null,
+          binaryAvailable: true,
+          binaryPath: "/usr/local/bin/agy",
+          runtime: "native",
+          platform: "linux",
+          refresh: true,
+          exec: async (cmd, args) => {
+            seenCommands.push({ cmd, args });
+            return { exitCode: 0, stdout: "gemini-2.5-pro\n", stderr: "" };
+          },
+        });
+        assert.equal(agyStatus.state, "authenticated");
+        assert.deepEqual(seenCommands[2], {
+          cmd: "/usr/local/bin/agy",
+          args: ["models"],
+        });
+
+        // Empty $HOME/.gemini must gate off `agy models` even if ANTIGRAVITY_GEMINI_DIR points elsewhere.
+        const emptyHome = join(tempDir, "empty-home");
+        mkdirSync(emptyHome, { recursive: true });
+        process.env["HOME"] = emptyHome;
+        process.env["USERPROFILE"] = emptyHome;
+        process.env["ANTIGRAVITY_GEMINI_DIR"] = agyDefaultDir;
+        let modelsCalled = false;
+        const gatedStatus = await isolator.probeAuthStatus({
+          providerId: "gemini",
+          accountId: null,
+          binaryAvailable: true,
+          binaryPath: "/usr/local/bin/agy",
+          runtime: "native",
+          platform: "linux",
+          refresh: true,
+          exec: async () => {
+            modelsCalled = true;
+            return { exitCode: 0, stdout: "gemini-2.5-pro\n", stderr: "" };
+          },
+        });
+        assert.equal(modelsCalled, false, "default-account agy models must gate on homedir(), not ANTIGRAVITY_GEMINI_DIR");
+        assert.equal(gatedStatus.state, "unauthenticated");
+      } finally {
+        if (prevHome === undefined) delete process.env["HOME"];
+        else process.env["HOME"] = prevHome;
+        if (prevUserProfile === undefined) delete process.env["USERPROFILE"];
+        else process.env["USERPROFILE"] = prevUserProfile;
+        if (prevAntigravityDir === undefined) delete process.env["ANTIGRAVITY_GEMINI_DIR"];
+        else process.env["ANTIGRAVITY_GEMINI_DIR"] = prevAntigravityDir;
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

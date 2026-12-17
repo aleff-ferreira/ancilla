@@ -181,7 +181,7 @@ export interface AcpAgentHostOptions extends StdioJsonRpcPeerOptions {
 
 /**
  * Generic Agent Client Protocol (ACP) host over stdio JSON-RPC 2.0.
- * Drives `gemini --acp`, `copilot --acp --stdio`, `kimi acp`, `qwen --acp`, `opencode acp`,
+ * Drives `agy acp` (and legacy `gemini --acp`), `copilot --acp --stdio`, `kimi acp`, `qwen --acp`, `opencode acp`,
  * and user-registered custom ACP agents.
  */
 export class AcpAgentHost implements AgentHost {
@@ -367,8 +367,13 @@ export class AcpAgentHost implements AgentHost {
       const msg = error instanceof Error ? error.message : String(error);
       if (
         this.providerId === "gemini" &&
-        /Gemini API key is missing|Authentication required|Please set an Auth method|invalid_grant|token.*expired|re-?authenticate|credentials.*expired/i.test(msg)
+        /Gemini API key is missing|Authentication required|Please set an Auth method|You are not logged into Antigravity|invalid_grant|token.*expired|re-?authenticate|credentials.*expired|no longer supported for Gemini Code Assist/i.test(msg)
       ) {
+        if (/no longer supported for Gemini Code Assist/i.test(msg)) {
+          throw new Error(
+            "Legacy Gemini CLI is no longer supported for individual Gemini Code Assist accounts. Clear any custom Gemini binary path in Settings -> Providers to use Google Antigravity, or set GOOGLE_CLOUD_PROJECT for Enterprise accounts.",
+          );
+        }
         throw new Error(
           "Sign in with your Google account in Settings -> Providers (Gemini CLI) to use Google AI Pro, AI Ultra, or Gemini Code Assist.",
         );

@@ -87,7 +87,7 @@ export interface StdioJsonRpcPeerOptions {
 
 /**
  * Bidirectional JSON-RPC 2.0 peer over newline-delimited JSON stdio.
- * Used by both ACP (`gemini --acp`, `copilot --acp`, `kimi acp`, etc.) and `codex app-server`.
+ * Used by both ACP (`agy acp`, `copilot --acp`, `kimi acp`, etc.) and `codex app-server`.
  */
 export class StdioJsonRpcPeer {
   private child: SpawnedStdioProcess | null = null;

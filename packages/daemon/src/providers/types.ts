@@ -105,6 +105,11 @@ export interface ModelOption {
   [key: string]: unknown;
 }
 
+export interface ProviderBinaryInstaller {
+  readonly kind: "antigravity-manifest";
+  readonly manifestBaseUrl: string;
+}
+
 export interface ProviderDescriptor {
   readonly id: BuiltinProviderId;
   readonly displayName: string;
@@ -113,6 +118,8 @@ export interface ProviderDescriptor {
   readonly binaryName: string | null;
   /** Official npm package that Ancilla can provision automatically in the background when missing. */
   readonly npmPackage: string | null;
+  /** Optional direct-binary manifest installer when the official CLI is distributed outside npm. */
+  readonly binaryInstaller?: ProviderBinaryInstaller | null;
   readonly serveArgs: readonly string[];
   readonly loginArgs: readonly string[] | null;
   /** ACP `authenticate` method ID for CLIs that complete OAuth via ACP JSON-RPC instead of a separate login subcommand. */
@@ -340,14 +347,18 @@ export const PROVIDER_CATALOG: Readonly<Record<BuiltinProviderId, ProviderDescri
     displayName: "Gemini CLI",
     vendorName: "Google",
     subscriptionSummary: "Google AI Pro, AI Ultra & Gemini Code Assist",
-    binaryName: "gemini",
-    npmPackage: "@google/gemini-cli",
-    serveArgs: ["--acp"],
-    loginArgs: null,
+    binaryName: "agy",
+    npmPackage: null,
+    binaryInstaller: {
+      kind: "antigravity-manifest",
+      manifestBaseUrl: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests",
+    },
+    serveArgs: ["acp"],
+    loginArgs: ["acp", "--login"],
     acpAuthMethodId: "oauth-personal",
     versionArgs: ["--version"],
     ambientApiKeyEnvVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    installDocsUrl: "https://github.com/google-gemini/gemini-cli",
+    installDocsUrl: "https://antigravity.google",
     usageDashboardUrl: "https://one.google.com/ai",
     capabilities: ACP_CAPABILITIES,
     fallbackModels: [

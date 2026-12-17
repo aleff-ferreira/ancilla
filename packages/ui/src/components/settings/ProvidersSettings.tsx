@@ -789,7 +789,7 @@ export function ProviderLoginBody() {
                 Authorization code from browser
               </label>
               <p className="text-xs leading-relaxed text-muted">
-                Open the sign-in page, approve access in your browser, then copy the authorization code shown there and paste it here:
+                Open the sign-in page, approve access in your browser, then paste the authorization code or callback URL shown there:
               </p>
               <div className="flex items-center gap-2">
                 <input
@@ -797,7 +797,7 @@ export function ProviderLoginBody() {
                   type="text"
                   value={authCode}
                   onChange={(event) => setAuthCode(event.currentTarget.value)}
-                  placeholder="Paste authorization code…"
+                  placeholder="Paste authorization code or callback URL…"
                   spellCheck={false}
                   autoComplete="off"
                   disabled={login.submittingCode}

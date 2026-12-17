@@ -32,7 +32,7 @@ const AUTH_URL_HINT_RE =
   /(?:oauth|authorize|\/login\b|\/auth\b|\/device\b|accounts\.google\.com|codeassist\.google\.com|claude\.com|auth\.openai\.com|github\.com\/login)/i;
 
 /**
- * Parses stdout/stderr from CLI sign-in commands (`claude auth login`, `codex login`, `copilot login`, `gemini --acp`, etc.).
+ * Parses stdout/stderr from CLI sign-in commands (`claude auth login`, `codex login`, `copilot login`, `agy acp --login`, etc.).
  * Preserves full OAuth query strings (`&client_id=...&state=...`), ignores `?code=true` / `response_type=code`,
  * extracts genuine device codes (`ABCD-1234`), prefers the newest OAuth URL on retries, and detects interactive paste-code prompts.
  */
@@ -94,7 +94,8 @@ export function parseProviderLoginOutput(raw: string): ParsedProviderLoginOutput
     callbackNeedsCode =
       lowerUrl.includes("platform.claude.com/oauth/code/callback") ||
       lowerUrl.includes("console.anthropic.com/oauth/code/callback") ||
-      lowerUrl.includes("codeassist.google.com/authcode");
+      lowerUrl.includes("codeassist.google.com/authcode") ||
+      lowerUrl.includes("antigravity.google/oauth-callback");
   }
 
   const promptNeedsCode =
@@ -119,7 +120,7 @@ function decodeURIComponentSafe(value: string): string {
 }
 
 const IGNORED_LOGIN_STDERR_RE =
-  /^(?:at\s+|paste\s+code\s+here|if\s+(?:the\s+|your\s+)?browser|error\s+accessing\s+installation\s+id\s+file|ripgrep\s+is\s+not\s+available|skipping\s+project\s+agents|project\s+hooks\s+disabled)/i;
+  /^(?:at\s+|paste\s+code\s+here|if\s+(?:the\s+|your\s+)?browser|open\s+this\s+(?:link|url)\s+in\s+(?:a\s+)?browser|then\s+paste\s+the\s+authorization\s+code|paste\s+the\s+authorization\s+code|w\d{4}\s+.*keyring\s+loadstoredtoken\s+timed\s+out|error\s+accessing\s+installation\s+id\s+file|ripgrep\s+is\s+not\s+available|skipping\s+project\s+agents|project\s+hooks\s+disabled)/i;
 
 export function extractLoginFailureMessage(raw: string): string | null {
   const cleaned = stripTerminalAnsi(raw).replace(/\r/g, "");
@@ -129,7 +130,7 @@ export function extractLoginFailureMessage(raw: string): string | null {
     .filter((line) => line.length > 0 && !IGNORED_LOGIN_STDERR_RE.test(line));
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
-    if (/(?:error|failed|invalid|expired|denied|unauthorized|unable\s+to)/i.test(line)) {
+    if (/(?:error|failed|invalid|expired|denied|unauthorized|unable\s+to|cancelled|canceled|no\s+authorization\s+code|eligibility)/i.test(line)) {
       return line.slice(0, 240);
     }
   }

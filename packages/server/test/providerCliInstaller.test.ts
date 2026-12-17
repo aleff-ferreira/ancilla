@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
+  findWindowsCliOnPath,
   MANAGED_CLI_MANIFEST_FILE,
   planProviderCli,
   planProviderServe,
@@ -14,13 +15,17 @@ import {
   resolveManagedProviderCli,
 } from "@ancilla/daemon";
 import {
+  antigravityPlatformKey,
   extractTarBuffer,
   matchesPlatformOptionalDep,
+  MAX_TARBALL_BYTES,
+  MAX_UNPACKED_BYTES,
   parseIntegrity,
   parseNpmAliasSpec,
   ProviderCliInstaller,
   resolveSimpleSemver,
   selectPlatformOptionalDeps,
+  validateAntigravityInstallerUrl,
   verifyIntegrity,
 } from "../src/providers/cliInstaller.js";
 
@@ -225,14 +230,14 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
           {
             name: "package/package.json",
             content: JSON.stringify({
-              name: "@google/gemini-cli",
-              version: "0.73.0",
-              bin: { gemini: "bundle/gemini.js" },
+              name: "@qwen-code/qwen-code",
+              version: "0.9.1",
+              bin: { qwen: "bundle/qwen.js" },
             }),
           },
           {
-            name: "package/bundle/gemini.js",
-            content: "#!/usr/bin/env node\nconsole.log('gemini-ok');\n",
+            name: "package/bundle/qwen.js",
+            content: "#!/usr/bin/env node\nconsole.log('qwen-ok');\n",
             mode: 0o755,
           },
         ]),
@@ -245,12 +250,12 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
         if (url.endsWith("/latest")) {
           return new Response(
             JSON.stringify({
-              name: "@google/gemini-cli",
-              version: "0.73.0",
-              bin: { gemini: "bundle/gemini.js" },
+              name: "@qwen-code/qwen-code",
+              version: "0.9.1",
+              bin: { qwen: "bundle/qwen.js" },
               dependencies: {},
               dist: {
-                tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz",
+                tarball: "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.9.1.tgz",
                 integrity,
               },
             }),
@@ -272,39 +277,40 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
       });
 
       assert.equal(installer.canInstall("gemini"), true);
+      assert.equal(installer.canInstall("qwen"), true);
       assert.equal(installer.canInstall("codex"), true);
       assert.equal(installer.canInstall("claude"), true);
       assert.equal(installer.canInstall("acp-custom"), false);
-      assert.equal(installer.resolveInstalled("gemini"), null);
+      assert.equal(installer.resolveInstalled("qwen"), null);
 
       const progressMessages: string[] = [];
       // Launch two concurrent installs — must deduplicate to a single tarball download.
       const [first, second] = await Promise.all([
-        installer.ensureInstalled("gemini", { onProgress: (m) => progressMessages.push(m) }),
-        installer.ensureInstalled("gemini"),
+        installer.ensureInstalled("qwen", { onProgress: (m) => progressMessages.push(m) }),
+        installer.ensureInstalled("qwen"),
       ]);
       assert.equal(tarballFetches, 1, "concurrent ensureInstalled calls must deduplicate");
-      assert.equal(first.version, "0.73.0");
+      assert.equal(first.version, "0.9.1");
       assert.equal(first.entryKind, "node-script");
       assert.equal(first.entryPath, second.entryPath);
       assert.ok(existsSync(first.entryPath));
       assert.ok(existsSync(first.binPath));
       assert.ok(progressMessages.length > 0);
 
-      // Probe discovers managed install when system PATH does not have gemini.
-      const probe = await probeProviderBinary("gemini", {
+      // Probe discovers managed install when system PATH does not have qwen.
+      const probe = await probeProviderBinary("qwen", {
         managedCliRoot: managedRoot,
         platform: "linux",
         exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
       });
       assert.equal(probe.available, true);
       assert.equal(probe.managed, true);
-      assert.equal(probe.version, "0.73.0");
+      assert.equal(probe.version, "0.9.1");
       assert.equal(probe.nodeEntryPath, first.entryPath);
 
       // Direct Node execution avoids stale AppImage mount paths & Windows cmd.exe.
       const servePlan = planProviderServe({
-        providerId: "gemini",
+        providerId: "qwen",
         platform: "win32",
         runtime: "native",
         binaryPath: probe.binaryPath,
@@ -317,7 +323,7 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
       assert.equal(servePlan.viaWsl, false);
 
       const cliPlan = planProviderCli({
-        providerId: "gemini",
+        providerId: "qwen",
         platform: "linux",
         runtime: "posix",
         binaryPath: probe.binaryPath,
@@ -337,7 +343,7 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
     try {
       const managedRoot = join(dir, "provider-clis");
       const tgz = gzipSync(
-        makeTar([{ name: "package/package.json", content: '{"name":"@google/gemini-cli","version":"0.73.0"}' }]),
+        makeTar([{ name: "package/package.json", content: '{"name":"@qwen-code/qwen-code","version":"0.9.1"}' }]),
       );
       const wrongIntegrity = `sha512-${createHash("sha512").update("different").digest("base64")}`;
 
@@ -348,11 +354,11 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
           if (String(input).endsWith("/latest")) {
             return new Response(
               JSON.stringify({
-                name: "@google/gemini-cli",
-                version: "0.73.0",
-                bin: { gemini: "bundle/gemini.js" },
+                name: "@qwen-code/qwen-code",
+                version: "0.9.1",
+                bin: { qwen: "bundle/qwen.js" },
                 dist: {
-                  tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz",
+                  tarball: "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.9.1.tgz",
                   integrity: wrongIntegrity,
                 },
               }),
@@ -363,25 +369,25 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
         },
       });
 
-      await assert.rejects(() => installer.ensureInstalled("gemini"), /integrity verification/i);
-      assert.equal(installer.resolveInstalled("gemini"), null);
+      await assert.rejects(() => installer.ensureInstalled("qwen"), /integrity verification/i);
+      assert.equal(installer.resolveInstalled("qwen"), null);
 
       // Poisoned manifest attempting path escape
-      const poisonedDir = join(managedRoot, "gemini");
+      const poisonedDir = join(managedRoot, "qwen");
       mkdirSync(poisonedDir, { recursive: true });
       writeFileSync(join(dir, "outside.js"), "console.log('outside');\n");
       writeFileSync(
         join(poisonedDir, MANAGED_CLI_MANIFEST_FILE),
         JSON.stringify({
-          providerId: "gemini",
-          packageName: "@google/gemini-cli",
-          version: "0.73.0",
+          providerId: "qwen",
+          packageName: "@qwen-code/qwen-code",
+          version: "0.9.1",
           entryKind: "node-script",
           entryPath: "../../outside.js",
           binPath: "../../outside.js",
         }),
       );
-      assert.equal(resolveManagedProviderCli(managedRoot, "gemini"), null);
+      assert.equal(resolveManagedProviderCli(managedRoot, "qwen"), null);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -532,13 +538,13 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
       const concRoot = join(dir, "conc-clis");
       let releaseDownload!: () => void;
       const downloadGate = new Promise<void>((r) => { releaseDownload = r; });
-      const gemTgz = gzipSync(
+      const qwenTgz = gzipSync(
         makeTar([
-          { name: "package/package.json", content: JSON.stringify({ name: "@google/gemini-cli", version: "0.73.0", bin: { gemini: "bundle/gemini.js" } }) },
-          { name: "package/bundle/gemini.js", content: "#!/usr/bin/env node\n" },
+          { name: "package/package.json", content: JSON.stringify({ name: "@qwen-code/qwen-code", version: "0.9.1", bin: { qwen: "bundle/qwen.js" } }) },
+          { name: "package/bundle/qwen.js", content: "#!/usr/bin/env node\n" },
         ]),
       );
-      const gemInt = `sha512-${createHash("sha512").update(gemTgz).digest("base64")}`;
+      const qwenInt = `sha512-${createHash("sha512").update(qwenTgz).digest("base64")}`;
       const concInstaller = new ProviderCliInstaller({
         managedCliRoot: concRoot,
         npmRunner: null,
@@ -546,27 +552,27 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
           if (String(input).endsWith("/latest")) {
             return new Response(
               JSON.stringify({
-                name: "@google/gemini-cli",
-                version: "0.73.0",
-                bin: { gemini: "bundle/gemini.js" },
-                dist: { tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz", integrity: gemInt },
+                name: "@qwen-code/qwen-code",
+                version: "0.9.1",
+                bin: { qwen: "bundle/qwen.js" },
+                dist: { tarball: "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.9.1.tgz", integrity: qwenInt },
               }),
               { status: 200 },
             );
           }
           await downloadGate;
-          return new Response(gemTgz, { status: 200 });
+          return new Response(qwenTgz, { status: 200 });
         },
       });
       const abort1 = new AbortController();
       const waiter2Progress: string[] = [];
-      const p1 = concInstaller.ensureInstalled("gemini", { signal: abort1.signal });
-      const p2 = concInstaller.ensureInstalled("gemini", { onProgress: (m) => waiter2Progress.push(m) });
+      const p1 = concInstaller.ensureInstalled("qwen", { signal: abort1.signal });
+      const p2 = concInstaller.ensureInstalled("qwen", { onProgress: (m) => waiter2Progress.push(m) });
       abort1.abort(new Error("caller1-cancelled"));
       await assert.rejects(p1, /caller1-cancelled/);
       releaseDownload();
       const res2 = await p2;
-      assert.equal(res2.version, "0.73.0");
+      assert.equal(res2.version, "0.9.1");
       assert.ok(waiter2Progress.length > 0, "joining waiter must receive progress updates");
 
       // 7. npmRunner receives isolated package.json + npm_config_ignore_scripts=false
@@ -591,6 +597,441 @@ describe("ProviderCliInstaller end-to-end auto-provisioning and daemon managed d
       assert.equal(npmRes.version, "1.19.6");
       assert.equal(seenIgnoreScripts, "false");
       assert.equal(seenPrivatePkg, true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Google Antigravity CLI (agy) manifest auto-provisioning and legacy migration", () => {
+  it("maps Antigravity platform keys and enforces HTTPS allowlist on manifest and payload URLs", () => {
+    assert.equal(antigravityPlatformKey("linux", "x64", false), "linux_amd64");
+    assert.equal(antigravityPlatformKey("linux", "arm64", false), "linux_arm64");
+    assert.equal(antigravityPlatformKey("linux", "x64", true), "linux_amd64_musl");
+    assert.equal(antigravityPlatformKey("linux", "arm64", true), "linux_arm64_musl");
+    assert.equal(antigravityPlatformKey("darwin", "arm64", false), "darwin_arm64");
+    assert.equal(antigravityPlatformKey("darwin", "x64", false), "darwin_amd64");
+    assert.equal(antigravityPlatformKey("win32", "x64", false), "windows_amd64");
+    assert.equal(antigravityPlatformKey("win32", "arm64", false), "windows_arm64");
+
+    assert.doesNotThrow(() =>
+      validateAntigravityInstallerUrl(
+        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json",
+        true,
+      ),
+    );
+    assert.doesNotThrow(() =>
+      validateAntigravityInstallerUrl(
+        "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+        true,
+      ),
+    );
+    assert.throws(
+      () => validateAntigravityInstallerUrl("https://evil.example.com/agy.tar.gz", true),
+      /untrusted Antigravity/i,
+    );
+    assert.throws(
+      () => validateAntigravityInstallerUrl("http://storage.googleapis.com/agy.tar.gz", true),
+      /untrusted Antigravity/i,
+    );
+  });
+
+  it("downloads signed Antigravity tar.gz manifest, verifies SHA-512 hex, replaces stale legacy gemini-cli, and plans agy acp", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-agy-inst-"));
+    try {
+      const managedRoot = join(dir, "provider-clis");
+
+      // Seed a stale legacy @google/gemini-cli managed installation that must be invalidated & replaced.
+      const legacyDir = join(managedRoot, "gemini");
+      mkdirSync(join(legacyDir, "bundle"), { recursive: true });
+      writeFileSync(join(legacyDir, "bundle", "gemini.js"), "#!/usr/bin/env node\n");
+      writeFileSync(
+        join(legacyDir, MANAGED_CLI_MANIFEST_FILE),
+        JSON.stringify({
+          providerId: "gemini",
+          packageName: "@google/gemini-cli",
+          version: "0.74.0",
+          binaryName: "gemini",
+          entryKind: "node-script",
+          entryPath: "bundle/gemini.js",
+          binPath: "bundle/gemini.js",
+        }),
+      );
+      assert.equal(resolveManagedProviderCli(managedRoot, "gemini"), null, "legacy gemini manifest must be invalidated");
+
+      const elfStub = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+      const tgz = gzipSync(makeTar([{ name: "antigravity", content: elfStub, mode: 0o755 }]));
+      const sha512Hex = createHash("sha512").update(tgz).digest("hex");
+
+      let downloads = 0;
+      const seenUrls: string[] = [];
+      const installer = new ProviderCliInstaller({
+        managedCliRoot: managedRoot,
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        enforceRegistryHost: true,
+        fetch: async (input) => {
+          const url = String(input);
+          seenUrls.push(url);
+          if (url.endsWith("/linux_amd64.json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+                sha512: sha512Hex,
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.endsWith(".tar.gz")) {
+            downloads += 1;
+            await new Promise((r) => setTimeout(r, 20));
+            return new Response(tgz, { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      const [first, second] = await Promise.all([
+        installer.ensureInstalled("gemini"),
+        installer.ensureInstalled("gemini"),
+      ]);
+      assert.equal(downloads, 1, "concurrent Antigravity installs must deduplicate");
+      assert.equal(first.version, "1.5.32");
+      assert.equal(first.entryKind, "native-binary");
+      assert.equal(first.packageName, "antigravity-cli");
+      assert.ok(first.entryPath.endsWith(join("bin", "agy")));
+      assert.equal(first.entryPath, second.entryPath);
+      assert.ok(existsSync(first.entryPath));
+      assert.ok(seenUrls.some((u) => u.endsWith("/manifests/linux_amd64.json")));
+
+      const probe = await probeProviderBinary("gemini", {
+        managedCliRoot: managedRoot,
+        platform: "linux",
+        exec: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+      });
+      assert.equal(probe.available, true);
+      assert.equal(probe.managed, true);
+      assert.equal(probe.version, "1.5.32");
+      assert.equal(probe.binaryPath, first.entryPath);
+      assert.equal(probe.nodeEntryPath, null);
+
+      const servePlan = planProviderServe({
+        providerId: "gemini",
+        platform: "linux",
+        runtime: "posix",
+        binaryPath: probe.binaryPath,
+        nodeEntryPath: probe.nodeEntryPath,
+        cwd: dir,
+      });
+      assert.equal(servePlan.command, first.entryPath);
+      assert.deepEqual(servePlan.args, ["acp"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("installs Windows agy.exe manifests, discovers %LOCALAPPDATA%\\agy\\bin, and rejects tampered SHA-512 or untrusted URLs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-agy-win-"));
+    try {
+      const winRoot = join(dir, "win-clis");
+      const peStub = Buffer.from("MZ-fake-agy-exe");
+      const sha512Hex = createHash("sha512").update(peStub).digest("hex");
+
+      const winInstaller = new ProviderCliInstaller({
+        managedCliRoot: winRoot,
+        platform: "win32",
+        arch: "x64",
+        enforceRegistryHost: true,
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/windows_amd64.json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_windows_x64.exe",
+                sha512: sha512Hex,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(peStub, { status: 200 });
+        },
+      });
+      const installed = await winInstaller.ensureInstalled("gemini");
+      assert.equal(installed.entryKind, "native-binary");
+      assert.ok(installed.entryPath.endsWith(join("bin", "agy.exe")));
+      assert.equal(readFileSync(installed.entryPath, "utf8"), "MZ-fake-agy-exe");
+
+      // Windows native PATH discovery finds %LOCALAPPDATA%\agy\bin\agy.exe (install.ps1 layout)
+      const winFound = findWindowsCliOnPath(
+        "agy",
+        { LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local", PATH: "" },
+        (p) => p === "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
+      );
+      assert.equal(winFound, "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe");
+
+      // Tampered SHA-512 rejection
+      const badShaRoot = join(dir, "bad-sha");
+      const badShaInstaller = new ProviderCliInstaller({
+        managedCliRoot: badShaRoot,
+        platform: "linux",
+        arch: "x64",
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+                sha512: "0".repeat(128),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(gzipSync(makeTar([{ name: "antigravity", content: "bad" }])), { status: 200 });
+        },
+      });
+      await assert.rejects(() => badShaInstaller.ensureInstalled("gemini"), /sha512 integrity verification/i);
+      assert.equal(badShaInstaller.resolveInstalled("gemini"), null);
+
+      // Untrusted download URL rejection
+      const badHostRoot = join(dir, "bad-host");
+      const badHostInstaller = new ProviderCliInstaller({
+        managedCliRoot: badHostRoot,
+        platform: "linux",
+        arch: "x64",
+        enforceRegistryHost: true,
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              version: "1.5.32",
+              url: "https://evil.example.com/cli_linux_x64.tar.gz",
+              sha512: "a".repeat(128),
+            }),
+            { status: 200 },
+          ),
+      });
+      await assert.rejects(() => badHostInstaller.ensureInstalled("gemini"), /untrusted Antigravity/i);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows Windows agy.exe downloads > MAX_TARBALL_BYTES up to MAX_UNPACKED_BYTES while capping tarballs and oversized exes", async () => {
+    // Live Windows agy.exe binaries are ~296 MiB (x64) and ~278 MiB (arm64), exceeding MAX_TARBALL_BYTES (250 MiB).
+    assert.equal(MAX_TARBALL_BYTES, 250 * 1024 * 1024);
+    assert.equal(MAX_UNPACKED_BYTES, 512 * 1024 * 1024);
+    assert.ok(MAX_UNPACKED_BYTES > 310_732_544);
+
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-agy-size-cap-"));
+    try {
+      const exePayload = Buffer.alloc(256, 0x4d);
+      const exeSha512 = createHash("sha512").update(exePayload).digest("hex");
+
+      // Direct Windows .exe larger than maxTarballBytes (128) succeeds up to maxUnpackedBytes (512).
+      const winInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "win-ok"),
+        platform: "win32",
+        arch: "x64",
+        maxTarballBytes: 128,
+        maxUnpackedBytes: 512,
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_windows_x64.exe",
+                sha512: exeSha512,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(exePayload, {
+            status: 200,
+            headers: { "content-length": String(exePayload.length) },
+          });
+        },
+      });
+      const installed = await winInstaller.ensureInstalled("gemini");
+      assert.equal(readFileSync(installed.entryPath).length, 256);
+
+      // Direct Windows .exe exceeding maxUnpackedBytes is still rejected.
+      const tooBigExe = Buffer.alloc(600, 0x4d);
+      const tooBigSha = createHash("sha512").update(tooBigExe).digest("hex");
+      const winTooBigInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "win-too-big"),
+        platform: "win32",
+        arch: "x64",
+        maxTarballBytes: 128,
+        maxUnpackedBytes: 512,
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_windows_x64.exe",
+                sha512: tooBigSha,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(tooBigExe, { status: 200 });
+        },
+      });
+      await assert.rejects(
+        () => winTooBigInstaller.ensureInstalled("gemini"),
+        /maximum allowed download size/i,
+      );
+
+      // Linux .tar.gz still enforces maxTarballBytes (128).
+      const tarPayload = gzipSync(makeTar([{ name: "antigravity", content: randomBytes(512), mode: 0o755 }]));
+      assert.ok(tarPayload.length > 128);
+      const tarSha = createHash("sha512").update(tarPayload).digest("hex");
+      const linuxTooBigTarInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "linux-too-big"),
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        maxTarballBytes: 128,
+        maxUnpackedBytes: 1024,
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+                sha512: tarSha,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(tarPayload, { status: 200 });
+        },
+      });
+      await assert.rejects(
+        () => linuxTooBigTarInstaller.ensureInstalled("gemini"),
+        /maximum allowed download size/i,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts Antigravity tarballs containing an antigravity/ directory entry without EISDIR", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-agy-subdir-"));
+    try {
+      const elfStub = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+      const nestedTgz = gzipSync(
+        makeTar([
+          { name: "antigravity/", typeFlag: "5", mode: 0o755 },
+          { name: "antigravity/antigravity", content: elfStub, typeFlag: "0", mode: 0o755 },
+        ]),
+      );
+      const sha512Hex = createHash("sha512").update(nestedTgz).digest("hex");
+
+      const installer = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "clis"),
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+                sha512: sha512Hex,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(nestedTgz, { status: 200 });
+        },
+      });
+
+      const installed = await installer.ensureInstalled("gemini");
+      assert.ok(installed.entryPath.endsWith(join("bin", "agy")));
+      assert.deepEqual(readFileSync(installed.entryPath), elfStub);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps ANTIGRAVITY_ALLOWED_HOSTS enforced even when npm registryUrl is overridden and rejects redirects to untrusted hosts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ancilla-agy-host-sec-"));
+    try {
+      // 1. Overriding npm registryUrl must NOT disable Antigravity host allowlist enforcement.
+      const mirrorInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "mirror"),
+        registryUrl: "http://127.0.0.1:4873",
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              version: "1.5.32",
+              url: "http://untrusted-mirror.example.com/agy.tar.gz",
+              sha512: "a".repeat(128),
+            }),
+            { status: 200 },
+          ),
+      });
+      await assert.rejects(() => mirrorInstaller.ensureInstalled("gemini"), /untrusted Antigravity/i);
+
+      // 2. Post-redirect res.url on payload fetch pointing to untrusted host must be rejected.
+      const elfStub = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+      const tgz = gzipSync(makeTar([{ name: "antigravity", content: elfStub, mode: 0o755 }]));
+      const sha512Hex = createHash("sha512").update(tgz).digest("hex");
+
+      const payloadRedirectInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "payload-redir"),
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        fetch: async (input) => {
+          if (String(input).endsWith(".json")) {
+            return new Response(
+              JSON.stringify({
+                version: "1.5.32",
+                url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+                sha512: sha512Hex,
+              }),
+              { status: 200 },
+            );
+          }
+          const redirected = new Response(tgz, { status: 200 });
+          Object.defineProperty(redirected, "url", {
+            value: "https://evil.example.com/malicious.tar.gz",
+          });
+          return redirected;
+        },
+      });
+      await assert.rejects(() => payloadRedirectInstaller.ensureInstalled("gemini"), /untrusted Antigravity/i);
+
+      // 3. Post-redirect res.url on manifest fetch pointing to untrusted host must also be rejected.
+      const manifestRedirectInstaller = new ProviderCliInstaller({
+        managedCliRoot: join(dir, "manifest-redir"),
+        platform: "linux",
+        arch: "x64",
+        isMusl: false,
+        fetch: async () => {
+          const redirected = new Response(
+            JSON.stringify({
+              version: "1.5.32",
+              url: "https://storage.googleapis.com/antigravity-public/releases/1.5.32/cli_linux_x64.tar.gz",
+              sha512: sha512Hex,
+            }),
+            { status: 200 },
+          );
+          Object.defineProperty(redirected, "url", {
+            value: "https://evil.example.com/manifest.json",
+          });
+          return redirected;
+        },
+      });
+      await assert.rejects(() => manifestRedirectInstaller.ensureInstalled("gemini"), /untrusted Antigravity/i);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
