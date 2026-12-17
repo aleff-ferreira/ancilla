@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.50.0:** Adds the Freefall+ 4-tier full-machine control subsystem across `packages/server/src/machine/**` (16 typed tools spanning OS delegates, Browser CDP, OS Accessibility, and HID, local 4-layer `MachineSafetyGate`, `MachineControlLease`, `EmergencyStopController`, and zero-`.node`-addon platform backends), `/api/machine/*` and `/api/assistant/mcp` endpoints wired into Assistant, Threads, and daemon drivers, `AssistantChatPanel` and `MachineStopControl` UI controls, and the 134-test live Xvfb/GTK3 E2E suite. [Release notes](docs/CHANGELOG.md#0500).
+> **New in 0.50.1:** Migrates the built-in Google Gemini provider to Google Antigravity CLI (`agy acp` / `agy acp --login`) with host-allowlisted direct manifest auto-provisioning and SHA-512 verification, isolated `--gemini-dir` Antigravity auth state, automatic headless code-flow OAuth fallback and callback-URL paste support, and preserved compatibility for custom legacy `gemini` binaries. [Release notes](docs/CHANGELOG.md#0501).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

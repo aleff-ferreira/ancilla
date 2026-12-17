@@ -35,10 +35,9 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 0.50.0**
-    - **Freefall+ 4-Tier Full-Machine Control Subsystem (`packages/server/src/machine/**`):** Added 16 typed JSON-schema machine tools spanning OS delegates, Browser CDP, OS Accessibility, and HID with `MachineSafetyGate` local 4-layer safety gating, `CapabilityGuard` taint policy, `MachineControlLease`, `EmergencyStopController` (`Esc x2`), `MachineRedactor`, mode-adaptive perception, and zero-`.node`-addon Linux/macOS/Windows backends.
-    - **Assistant, Thread, MCP & Desktop UI Integration:** Added `/api/machine/*` and `/api/assistant/mcp` routes wired across `ComputerTools`, `ApiAgentHost`, `AssistantVoiceHost`, and daemon ACP/CLI drivers alongside `AssistantChatPanel` and `MachineStopControl` UI controls.
-    - **134-Test Live E2E Suite & Hardening:** Added the 4-tier 134-test machine-control E2E suite (`scripts/e2e/machine-control/`), 16 unit/integration/hardening suites, warm-AX snapshot invalidation and X11/macOS space-typing fixes, and `docs/freefall-comparison.md`.
+    **New in 0.50.1**
+    - **Google Antigravity (`agy`) Provider Migration & Direct Manifest Installer:** Switched the built-in Google Gemini provider to Google Antigravity CLI (`agy acp` / `agy acp --login`), added host-allowlisted manifest/binary auto-provisioning with SHA-512 verification and Windows `%LOCALAPPDATA%\agy\bin` discovery, and preserved custom legacy `gemini` binary compatibility with clear Code Assist migration guidance.
+    - **Isolated OAuth Flow, Headless Code Fallback & Callback UX:** Added `antigravity.google/oauth-callback` parsing, `--gemini-dir` profile isolation with non-secret `antigravity-cli` auth-state inspection (ignoring stale legacy `~/.gemini` state), automatic headless browser-to-code OAuth fallback, and authorization code / callback-URL paste support in provider settings.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

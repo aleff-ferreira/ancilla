@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.50.1
+
+### Fixed
+
+- **Google Antigravity (`agy`) provider migration & direct manifest auto-provisioning (`packages/daemon/src/providers/{types,runtime,acpDriver,jsonRpcStdio}.ts`, `packages/server/src/providers/cliInstaller.ts`).** Switched the built-in Google Gemini provider (`gemini`) from legacy `@google/gemini-cli` (`gemini --acp`) to Google Antigravity CLI (`agy acp` / `agy acp --login`), added `ProviderBinaryInstaller` (`antigravity-manifest`) with host-allowlisted manifest/binary download and SHA-512 verification in `ProviderCliInstaller` (replacing stale managed legacy installs and discovering `%LOCALAPPDATA%\agy\bin` on Windows), validated managed CLI manifests against `binaryName`/`packageName`, and surfaced clear Antigravity and `GOOGLE_CLOUD_PROJECT` guidance on legacy Code Assist deprecation errors while preserving user-configured legacy `gemini` binaries.
+- **Google OAuth sign-in flow, isolated Antigravity profile state & callback UX (`packages/server/src/providers/{loginParser,profiles}.ts`, `packages/server/src/server.ts`, `packages/ui/src/components/settings/ProvidersSettings.tsx`, `packages/{daemon,server,ui}/test/`).** Added `agy acp --login` OAuth callback URL parsing (`antigravity.google/oauth-callback`), cancellation/eligibility failure extraction, `--gemini-dir` profile isolation (`appendAntigravityGeminiDirArg`) with non-secret `antigravity-cli` auth-state checks (`readAntigravityNonSecretAuthState`) that ignore stale legacy `~/.gemini` credentials, automatic headless browser-to-code-flow fallback (`NO_BROWSER=true`, `BROWSER=/bin/true`), updated callback-URL paste prompt in `ProvidersSettings`, and expanded conformance, installer, login, and UI tests.
+
 ## 0.50.0
 
 ### New
