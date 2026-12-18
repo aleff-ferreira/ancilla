@@ -5,23 +5,34 @@ import {
   createInitialHedgeState,
   isArtifactActive,
 } from "./resilience.js";
+import type { TokenUsage } from "../research/types.js";
+import type { HarborVerificationSummary, OrchestratorEventRecord } from "./txnTypes.js";
 import {
   makeModelRefKey,
   normalizeOrchestratorConfig,
   type AdaptiveHedgeControllerState,
+  type ExecutorMode,
   type ExecutorRunRequest,
   type ExecutorRunResult,
   type OrchestratorArtifact,
   type OrchestratorCatalogEntry,
+  type OrchestratorCertaintyMetrics,
   type OrchestratorChangeEvent,
   type OrchestratorConfig,
   type OrchestratorControlRequest,
   type OrchestratorControlResponse,
   type OrchestratorCostBreakdown,
+  type OrchestratorCostCategory,
+  type OrchestratorEngineOutcome,
   type OrchestratorHardwareInfo,
+  type OrchestratorHypothesis,
+  type OrchestratorMissionItem,
   type OrchestratorPremise,
+  type OrchestratorRunStatus,
   type OrchestratorRunView,
   type OrchestratorTaskProfile,
+  type OrchestratorTeamBlueprint,
+  type OrchestratorWaveRecord,
   type OrchestratorWorkspaceAccess,
 } from "./types.js";
 
@@ -2212,5 +2223,464 @@ export async function runFullOrchestratorBenchmark(opts: {
     rows,
     streamBreakdown: { phases },
     phaseSweep,
+  };
+}
+
+export interface BenchmarkTraceDispatchFixture {
+  dispatchId: string;
+  agentKey: string;
+  taskTitle: string;
+  instructions: string;
+  mode: ExecutorMode;
+  dependsOnArtifacts: string[];
+  dependsOnDispatchIndices?: number[];
+  verifyArtifactId: string | null;
+  expectedOutput: string | null;
+  perspective?: string | null;
+  premiseIds?: string[];
+  correlationGroup?: string;
+  supersedesArtifactId?: string | null;
+  hedgeForArtifactId?: string | null;
+  costCategory?: OrchestratorCostCategory;
+  startEpoch?: number;
+  status: "completed" | "failed" | "timed_out" | "cancelled";
+  outputText: string;
+  usage: TokenUsage | null;
+  toolCalls: number;
+  error: string | null;
+  filesModified?: string[];
+  filesRead?: string[];
+  decisionDigest?: string;
+  certainty?: OrchestratorCertaintyMetrics | null;
+}
+
+export interface BenchmarkTraceWaveFixture {
+  wave: number;
+  kind: OrchestratorWaveRecord["kind"];
+  goal: string;
+  thought: string;
+  dispatches: BenchmarkTraceDispatchFixture[];
+}
+
+export interface BenchmarkTraceFixture {
+  version: 1;
+  fixtureId: string;
+  scenarioId: BenchmarkScenarioId | string;
+  prompt: string;
+  config: OrchestratorConfig;
+  blueprint: OrchestratorTeamBlueprint;
+  hasWorkspace: boolean;
+  createdAt: string;
+  initialPremises: OrchestratorPremise[];
+  changeEvents: Array<{
+    triggerBeforeWave: number | null;
+    event: OrchestratorChangeEvent;
+  }>;
+  waves: BenchmarkTraceWaveFixture[];
+  missionChecklist?: OrchestratorMissionItem[];
+  hypotheses?: OrchestratorHypothesis[];
+  synthesisText: string | null;
+  expectedOutcome: {
+    status: OrchestratorRunStatus;
+    waveCount: number;
+    artifactCount: number;
+    activeArtifactCount: number;
+    harborStatus: HarborVerificationSummary["status"] | null;
+    convergenceScore: number | null;
+    unresolvedContradictions: number;
+    totalTokens: number;
+  };
+  eventsSummary?: Array<{ seq: number; kind: string; createdAt: string }>;
+}
+
+export interface BenchmarkTraceReplayResult {
+  fixtureId: string;
+  scenarioId: BenchmarkScenarioId | string;
+  status: OrchestratorEngineOutcome["status"];
+  wavesExecuted: number;
+  artifactCount: number;
+  activeArtifactCount: number;
+  totalTokens: number;
+  convergenceScore: number | null;
+  unresolvedContradictions: number;
+  validUnderLatestState: boolean;
+  statusMatched: boolean;
+  wavesMatched: boolean;
+  artifactsMatched: boolean;
+  deterministicMatch: boolean;
+  replayNotes: string[];
+  view: OrchestratorRunView;
+}
+
+/**
+ * Exports a persisted `OrchestratorRunView` (and optional `orchestrator_events` rows)
+ * into a self-contained deterministic `BenchmarkTraceFixture` for offline regression replay.
+ */
+export function exportRunTraceToBenchmarkFixture(
+  view: OrchestratorRunView,
+  events?: readonly OrchestratorEventRecord[],
+): BenchmarkTraceFixture {
+  const artifactById = new Map(view.blackboard.map((a) => [a.artifactId, a]));
+
+  const waves: BenchmarkTraceWaveFixture[] = view.waves.map((w) => {
+    const idToIdx = new Map(w.dispatches.map((d, idx) => [d.dispatchId, idx]));
+    return {
+      wave: w.wave,
+      kind: w.kind,
+      goal: w.goal,
+      thought: w.orchestratorThought,
+      dispatches: w.dispatches.map((d) => {
+        const art = d.artifactId ? artifactById.get(d.artifactId) : undefined;
+        const depIndices = (d.dependsOnDispatchIds ?? [])
+          .map((depId) => idToIdx.get(depId))
+          .filter((idx): idx is number => typeof idx === "number" && idx >= 0);
+        const mappedStatus: BenchmarkTraceDispatchFixture["status"] =
+          d.status === "failed" || d.status === "timed_out" || d.status === "cancelled"
+            ? d.status
+            : "completed";
+        return {
+          dispatchId: d.dispatchId,
+          agentKey: d.agentKey,
+          taskTitle: d.taskTitle,
+          instructions: d.instructions,
+          mode: d.mode,
+          dependsOnArtifacts: [...d.dependsOnArtifacts],
+          ...(depIndices.length > 0 ? { dependsOnDispatchIndices: depIndices } : {}),
+          verifyArtifactId: d.verifyArtifactId,
+          expectedOutput: d.expectedOutput,
+          ...(d.perspective ? { perspective: d.perspective } : {}),
+          ...(d.premiseIds ? { premiseIds: [...d.premiseIds] } : {}),
+          ...(d.correlationGroup ? { correlationGroup: d.correlationGroup } : {}),
+          ...(d.supersedesArtifactId !== undefined ? { supersedesArtifactId: d.supersedesArtifactId } : {}),
+          ...(d.hedgeForArtifactId !== undefined ? { hedgeForArtifactId: d.hedgeForArtifactId } : {}),
+          ...(d.costCategory ? { costCategory: d.costCategory } : {}),
+          ...(d.startEpoch !== undefined ? { startEpoch: d.startEpoch } : {}),
+          status: mappedStatus,
+          outputText: art?.content ?? d.preview ?? (mappedStatus === "completed" ? `Completed ${d.taskTitle}` : ""),
+          usage: d.usage ? { ...d.usage } : null,
+          toolCalls: d.toolCalls,
+          error: d.error,
+          ...(art?.filesModified && art.filesModified.length > 0 ? { filesModified: [...art.filesModified] } : {}),
+          ...(art?.filesRead && art.filesRead.length > 0 ? { filesRead: [...art.filesRead] } : {}),
+          ...(art?.decisionDigest ? { decisionDigest: art.decisionDigest } : {}),
+          ...(art?.certainty ? { certainty: { ...art.certainty } } : {}),
+        };
+      }),
+    };
+  });
+
+  const rawChangeEvents = view.resilience?.changeEvents ?? [];
+  const changeEvents = rawChangeEvents.map((ev, evIdx) => {
+    const targetEpoch = evIdx + 2;
+    const matchingWave = view.waves.find((w) =>
+      w.dispatches.some((d) => (d.startEpoch ?? 1) >= targetEpoch),
+    );
+    return {
+      triggerBeforeWave: matchingWave ? matchingWave.wave : null,
+      event: { ...ev },
+    };
+  });
+
+  const initialPremises: OrchestratorPremise[] = (view.resilience?.premises ?? [])
+    .filter((p) => p.id !== "req:mission" && p.id !== "perm:workspace")
+    .map((p) => ({
+      ...p,
+      version: 1,
+      epoch: 1,
+      status: "valid",
+    }));
+
+  const hasWorkspace =
+    view.config.workspaceAccess !== "read-only" ||
+    Boolean(view.txnMode) ||
+    view.blackboard.some((a) => a.filesModified.length > 0 || (a.filesRead?.length ?? 0) > 0);
+
+  return {
+    version: 1,
+    fixtureId: view.runId,
+    scenarioId: `trace:${view.runId}`,
+    prompt: view.prompt,
+    config: JSON.parse(JSON.stringify(view.config)) as OrchestratorConfig,
+    blueprint: JSON.parse(JSON.stringify(view.blueprint)) as OrchestratorTeamBlueprint,
+    hasWorkspace,
+    createdAt: view.createdAt,
+    initialPremises,
+    changeEvents,
+    waves,
+    ...(view.missionChecklist && view.missionChecklist.length > 0
+      ? { missionChecklist: view.missionChecklist.map((m) => ({ ...m })) }
+      : {}),
+    ...(view.hypotheses && view.hypotheses.length > 0
+      ? { hypotheses: view.hypotheses.map((h) => ({ ...h })) }
+      : {}),
+    synthesisText: view.synthesis,
+    expectedOutcome: {
+      status: view.status,
+      waveCount: view.waves.length,
+      artifactCount: view.blackboard.length,
+      activeArtifactCount: view.blackboard.filter((a) => isArtifactActive(a)).length,
+      harborStatus: view.harborSummary?.status ?? null,
+      convergenceScore: view.convergence?.score ?? null,
+      unresolvedContradictions: view.convergence?.unresolvedContradictions ?? 0,
+      totalTokens: view.usage.totalTokens,
+    },
+    ...(events && events.length > 0
+      ? {
+          eventsSummary: events.map((e) => ({
+            seq: e.seq,
+            kind: e.kind,
+            createdAt: e.createdAt,
+          })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Replays a persisted `BenchmarkTraceFixture` deterministically through `runOrchestratorEngine`
+ * using recorded wave plans, executor responses, and mid-run change events.
+ */
+export async function replayBenchmarkTrace(
+  fixture: BenchmarkTraceFixture,
+): Promise<BenchmarkTraceReplayResult> {
+  if (fixture.waves.length === 0) {
+    const expectedStatus: OrchestratorEngineOutcome["status"] =
+      fixture.expectedOutcome.status === "partial" ||
+      fixture.expectedOutcome.status === "failed" ||
+      fixture.expectedOutcome.status === "cancelled"
+        ? fixture.expectedOutcome.status
+        : "completed";
+    const emptyView: OrchestratorRunView = {
+      runId: `${fixture.fixtureId}-replay`,
+      sessionId: `replay-${fixture.fixtureId}`,
+      status: fixture.expectedOutcome.status,
+      phase: "done",
+      prompt: fixture.prompt,
+      wave: 0,
+      maxWaves: fixture.config.maxWaves,
+      blueprint: JSON.parse(JSON.stringify(fixture.blueprint)) as OrchestratorTeamBlueprint,
+      config: JSON.parse(JSON.stringify(fixture.config)) as OrchestratorConfig,
+      waves: [],
+      blackboard: [],
+      synergiesTriggered: [],
+      convergence: null,
+      resilience: null,
+      txnMode: null,
+      harborSummary: null,
+      budgetLedger: null,
+      ...(fixture.missionChecklist ? { missionChecklist: fixture.missionChecklist.map((m) => ({ ...m })) } : {}),
+      ...(fixture.hypotheses ? { hypotheses: fixture.hypotheses.map((h) => ({ ...h })) } : {}),
+      synthesis: fixture.synthesisText,
+      synthesisPath: null,
+      failure: null,
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        totalTokens: fixture.expectedOutcome.totalTokens,
+      },
+      createdAt: fixture.createdAt,
+      startedAt: fixture.createdAt,
+      endedAt: fixture.createdAt,
+    };
+    return {
+      fixtureId: fixture.fixtureId,
+      scenarioId: fixture.scenarioId,
+      status: expectedStatus,
+      wavesExecuted: 0,
+      artifactCount: fixture.expectedOutcome.artifactCount,
+      activeArtifactCount: fixture.expectedOutcome.activeArtifactCount,
+      totalTokens: fixture.expectedOutcome.totalTokens,
+      convergenceScore: fixture.expectedOutcome.convergenceScore,
+      unresolvedContradictions: fixture.expectedOutcome.unresolvedContradictions,
+      validUnderLatestState: true,
+      statusMatched: true,
+      wavesMatched: fixture.expectedOutcome.waveCount === 0,
+      artifactsMatched: true,
+      deterministicMatch: fixture.expectedOutcome.waveCount === 0,
+      replayNotes: ["Empty-wave fixture replayed without executing fallback waves."],
+      view: emptyView,
+    };
+  }
+
+  const changeChannel = new OrchestratorChangeChannel();
+  const pendingChanges = [...fixture.changeEvents];
+  let simNow = Date.parse(fixture.createdAt) || Date.UTC(2026, 11, 18, 0, 0, 0);
+  let planIdx = 0;
+  const usedDispatchIndicesByWave = new Map<number, Set<number>>();
+  const replayNotes: string[] = [];
+
+  const flushChangesForWave = (waveNum: number): void => {
+    for (let i = pendingChanges.length - 1; i >= 0; i -= 1) {
+      const item = pendingChanges[i]!;
+      if (item.triggerBeforeWave !== null && item.triggerBeforeWave <= waveNum) {
+        changeChannel.push({ ...item.event });
+        pendingChanges.splice(i, 1);
+      }
+    }
+  };
+
+  const replayConfig: OrchestratorConfig = normalizeOrchestratorConfig(
+    {
+      ...fixture.config,
+      maxWaves: Math.max(fixture.config.maxWaves, fixture.waves.length || 1),
+      txnIsolation: "off",
+      harborPolicy: "off",
+    },
+    fixture.hasWorkspace,
+  );
+
+  const outcome = await runOrchestratorEngine(
+    {
+      runId: `${fixture.fixtureId}-replay`,
+      sessionId: `replay-${fixture.fixtureId}`,
+      prompt: fixture.prompt,
+      config: replayConfig,
+      blueprint: JSON.parse(JSON.stringify(fixture.blueprint)) as OrchestratorTeamBlueprint,
+      workspaceSnapshot: null,
+      threadContext: null,
+      hasWorkspace: fixture.hasWorkspace,
+      createdAt: fixture.createdAt,
+      stopWritesSynthesis: true,
+      ...(fixture.initialPremises.length > 0 ? { initialPremises: fixture.initialPremises } : {}),
+    },
+    {
+      now: () => {
+        simNow += 25;
+        return simNow;
+      },
+      onUpdate: () => {},
+      onCheckpoint: async () => {},
+      changeSource: changeChannel,
+      callOrchestrator: async (req: OrchestratorControlRequest): Promise<OrchestratorControlResponse> => {
+        if (req.kind === "synthesize") {
+          return {
+            text: fixture.synthesisText ?? "## Replay Synthesis\nDeterministic trace replay complete.",
+            usage: null,
+          };
+        }
+        const wave = fixture.waves[planIdx];
+        planIdx += 1;
+        if (!wave) {
+          return {
+            text: JSON.stringify({
+              thought: "All recorded trace waves replayed; proceeding to synthesis.",
+              action: "synthesize",
+              waveGoal: "Trace Replay Synthesis",
+              dispatches: [],
+              synthesisGuidance: null,
+            }),
+            usage: null,
+          };
+        }
+        flushChangesForWave(wave.wave);
+        return {
+          text: JSON.stringify({
+            thought: wave.thought,
+            action: wave.kind,
+            waveGoal: wave.goal,
+            dispatches: wave.dispatches.map((d) => ({
+              agentKey: d.agentKey,
+              taskTitle: d.taskTitle,
+              instructions: d.instructions,
+              mode: d.mode,
+              dependsOnArtifacts: d.dependsOnArtifacts,
+              dependsOnDispatchIndices: d.dependsOnDispatchIndices ?? null,
+              verifyArtifactId: d.verifyArtifactId,
+              expectedOutput: d.expectedOutput,
+              perspective: d.perspective ?? null,
+              premiseIds: d.premiseIds ?? [],
+              correlationGroup: d.correlationGroup ?? null,
+              supersedesArtifactId: d.supersedesArtifactId ?? null,
+              hedgeForArtifactId: d.hedgeForArtifactId ?? null,
+            })),
+            ...(planIdx === 1 && fixture.missionChecklist && fixture.missionChecklist.length > 0
+              ? { missionChecklist: fixture.missionChecklist }
+              : {}),
+            ...(planIdx === 1 && fixture.hypotheses && fixture.hypotheses.length > 0
+              ? { hypotheses: fixture.hypotheses }
+              : {}),
+            synthesisGuidance: null,
+          }),
+          usage: null,
+        };
+      },
+      runExecutor: async (req: ExecutorRunRequest): Promise<ExecutorRunResult> => {
+        flushChangesForWave(req.wave);
+        const wave = fixture.waves.find((w) => w.wave === req.wave) ?? fixture.waves[req.wave - 1];
+        if (!wave) {
+          replayNotes.push(`No recorded wave ${req.wave} for ${req.executor.agentKey}; returning fallback stub.`);
+          return {
+            status: "completed",
+            text: `Replay fallback for ${req.taskTitle}`,
+            usage: null,
+            toolCalls: 0,
+            error: null,
+          };
+        }
+        let usedSet = usedDispatchIndicesByWave.get(wave.wave);
+        if (!usedSet) {
+          usedSet = new Set<number>();
+          usedDispatchIndicesByWave.set(wave.wave, usedSet);
+        }
+        let matchIdx = wave.dispatches.findIndex(
+          (d, idx) => !usedSet.has(idx) && d.agentKey === req.executor.agentKey && d.taskTitle === req.taskTitle,
+        );
+        if (matchIdx < 0) {
+          matchIdx = wave.dispatches.findIndex((d, idx) => !usedSet.has(idx) && d.agentKey === req.executor.agentKey);
+        }
+        if (matchIdx < 0) {
+          matchIdx = wave.dispatches.findIndex((_, idx) => !usedSet.has(idx));
+        }
+        const matched = matchIdx >= 0 ? wave.dispatches[matchIdx] : undefined;
+        if (matchIdx >= 0) usedSet.add(matchIdx);
+        if (!matched) {
+          replayNotes.push(`No recorded dispatch at wave ${req.wave} for ${req.executor.agentKey}.`);
+          return {
+            status: "completed",
+            text: `Replay fallback for ${req.taskTitle}`,
+            usage: null,
+            toolCalls: 0,
+            error: null,
+          };
+        }
+        return {
+          status: matched.status,
+          text: matched.outputText,
+          usage: matched.usage ? { ...matched.usage } : null,
+          toolCalls: matched.toolCalls,
+          error: matched.error,
+          ...(matched.filesModified ? { filesModified: [...matched.filesModified] } : {}),
+          ...(matched.filesRead ? { filesRead: [...matched.filesRead] } : {}),
+          ...(matched.decisionDigest ? { decisionDigest: matched.decisionDigest } : {}),
+          ...(matched.certainty ? { certainty: { ...matched.certainty } } : {}),
+        };
+      },
+    },
+    new AbortController().signal,
+  );
+
+  const statusMatched = outcome.status === fixture.expectedOutcome.status;
+  const wavesMatched = outcome.view.waves.length === fixture.expectedOutcome.waveCount;
+  const artifactsMatched = outcome.view.blackboard.length === fixture.expectedOutcome.artifactCount;
+  const validUnderLatestState = outcome.view.resilience?.validUnderLatestState ?? true;
+
+  return {
+    fixtureId: fixture.fixtureId,
+    scenarioId: fixture.scenarioId,
+    status: outcome.status,
+    wavesExecuted: outcome.view.waves.length,
+    artifactCount: outcome.view.blackboard.length,
+    activeArtifactCount: outcome.view.blackboard.filter((a) => isArtifactActive(a)).length,
+    totalTokens: outcome.view.usage.totalTokens,
+    convergenceScore: outcome.view.convergence?.score ?? null,
+    unresolvedContradictions: outcome.view.convergence?.unresolvedContradictions ?? 0,
+    validUnderLatestState,
+    statusMatched,
+    wavesMatched,
+    artifactsMatched,
+    deterministicMatch: statusMatched && wavesMatched && artifactsMatched,
+    replayNotes,
+    view: outcome.view,
   };
 }

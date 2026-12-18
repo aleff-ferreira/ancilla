@@ -552,11 +552,21 @@ export interface OrchestratorChangeSource {
   drainPending(): OrchestratorChangeEvent[];
 }
 
+export interface CriterionEvaluationRecord {
+  criterionId: string;
+  satisfied: boolean;
+  rationale: string;
+  evidenceSource?: string | null;
+}
+
 export interface OrchestratorMissionItem {
   id: string;
   label: string;
+  checkableCriterion?: string;
+  kind?: "constraint" | "evidence" | "method" | "analysis";
   status: "pending" | "in-progress" | "verified" | "blocked";
   evidenceArtifactIds?: string[];
+  criterionResults?: CriterionEvaluationRecord[];
 }
 
 export interface OrchestratorHypothesis {
@@ -741,6 +751,8 @@ export interface OrchestratorArtifact {
   hostEscapeDetected?: boolean;
   verdictParseFallback?: boolean;
   verdictParseAmbiguous?: boolean;
+  rubricScore?: number | null;
+  criterionResults?: CriterionEvaluationRecord[];
   createdAt: string;
 }
 
@@ -827,6 +839,7 @@ export interface OrchestratorRunView {
   hypotheses?: OrchestratorHypothesis[];
   claimPool?: ClaimPoolSummary | null;
   synthesisCoherence?: SynthesisCoherenceReport | null;
+  rubricRefinementCount?: number;
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;

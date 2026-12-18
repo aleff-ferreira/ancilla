@@ -23,6 +23,8 @@ export interface HarborVerificationSummary {
   durationMs: number;
   command: string[];
   outputExcerpt?: string;
+  objectiveScore?: number | null;
+  metricDelta?: number | null;
   digest: string;
 }
 

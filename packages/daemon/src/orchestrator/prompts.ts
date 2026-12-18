@@ -658,8 +658,10 @@ function formatConvergenceDashboard(
   if (checklist && checklist.length > 0) {
     parts.push(``, `### Mission Checklist`);
     for (const item of checklist) {
+      const kindTag = item.kind ? `[${item.kind}] ` : "";
+      const criterion = item.checkableCriterion ? ` — Criterion: ${item.checkableCriterion}` : "";
       const ev = item.evidenceArtifactIds && item.evidenceArtifactIds.length > 0 ? ` [${item.evidenceArtifactIds.join(", ")}]` : "";
-      parts.push(`- [${item.status.toUpperCase()}] ${item.id}: ${item.label}${ev}`);
+      parts.push(`- [${item.status.toUpperCase()}] ${kindTag}${item.id}: ${item.label}${criterion}${ev}`);
     }
   }
   if (hypotheses && hypotheses.length > 0) {
@@ -878,6 +880,12 @@ export function buildOrchestratorWavePrompt(params: {
   const imageGenerators = blueprint.executors.filter((e) => e.profile.visualCapabilities.includes("image-generation"));
   const pureUpscalers = blueprint.executors.filter((e) => isPureVisualUpscaler(e));
   const hasVisualMediaYet = blackboard.some((a) => isArtifactActive(a) && a.mediaMarkdown.length > 0);
+  const nonVisualExecCount = blueprint.executors.filter((e) => e.executionMode !== "visual").length;
+  const isCoordinatedNonTrivialWave1 =
+    isWave1Empty &&
+    config.executionRegime !== "direct-single" &&
+    config.strategy !== "fast-delegate" &&
+    nonVisualExecCount >= 2;
   const convergenceBlock = formatConvergenceDashboard(convergence, missionChecklist, hypotheses);
   const resilienceBlock = formatResilienceDashboard(resilience);
   const participationBlock = formatExecutorParticipationLedger({
@@ -907,7 +915,7 @@ export function buildOrchestratorWavePrompt(params: {
     ``,
     `## YOUR DECISION`,
     isWave1Empty
-      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate independent parallel tasks across ALL eligible non-upscaler executors (${validKeys}, up to ${maxWaveDispatches}) upfront in Wave 1 using \`dependsOnArtifacts: []\` and distinct orthogonal \`perspective\` lenses (unless a visual pipeline requires Wave-2 upscaling or explicit sequential handoff). Do NOT select \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
+      ? `The Blackboard is currently empty (no artifacts exist yet). Your action MUST be \`"dispatch"\` — delegate independent parallel tasks across ALL eligible non-upscaler executors (${validKeys}, up to ${maxWaveDispatches}) upfront in Wave 1 using \`dependsOnArtifacts: []\` and distinct orthogonal \`perspective\` lenses across mechanism axes (\`data-invariant/schema\`, \`concurrency/state-machine\`, \`algorithmic/objective\`, \`boundary/resource-guard\`) (unless a visual pipeline requires Wave-2 upscaling or explicit sequential handoff). Do NOT select \`"verify"\`, \`"refine"\`, \`"debate"\`, or \`"synthesize"\` until at least one executor artifact exists on the Blackboard.`
       : `Choose the single highest-leverage next step:`,
     ...(isWave1Empty
       ? []
@@ -934,10 +942,11 @@ export function buildOrchestratorWavePrompt(params: {
     `    {`,
     `      "agentKey": "exec_1",`,
     `      "taskTitle": "Short crisp task title",`,
-    `      "perspective": "Orthogonal analytical lens (e.g. Empirical Inventory, Adversarial Falsifier, Structural Architect)",`,
+    `      "perspective": "Orthogonal mechanism lens (e.g. data-invariant/schema, concurrency/state-machine, algorithmic/objective, boundary/resource-guard)",`,
     `      "instructions": "Exact instructions tailored to this agent's strengths and constraints",`,
     `      "mode": "read-only" | "workspace-write" | "pure-inference" | "visual",`,
     isWave1Empty ? `      "dependsOnArtifacts": [],` : `      "dependsOnArtifacts": ["A1"],`,
+    `      "dependsOnDispatchIndices": null,`,
     `      "verifyArtifactId": null,`,
     `      "expectedOutput": "Exact deliverable format expected",`,
     `      "premiseIds": ["req:mission", "perm:workspace"],`,
@@ -946,7 +955,7 @@ export function buildOrchestratorWavePrompt(params: {
     `      "hedgeForArtifactId": null`,
     `    }`,
     `  ],`,
-    `  "missionChecklist": [{ "id": "M1", "label": "Concrete requirement", "status": "pending", "evidenceArtifactIds": [] }],`,
+    `  "missionChecklist": [{ "id": "M1", "label": "Concrete requirement", "checkableCriterion": null, "kind": null, "status": "pending", "evidenceArtifactIds": [] }],`,
     `  "hypotheses": [{ "id": "H1", "statement": "Falsifiable working hypothesis", "status": "proposed" }],`,
     `  "convergenceAssessment": "Brief status of evidence completeness and remaining uncertainty",`,
     `  "synthesisGuidance": null`,
@@ -962,6 +971,13 @@ export function buildOrchestratorWavePrompt(params: {
           `- Visual pipeline order: dispatch image-generation executor(s) first (${imageGenerators.map((e) => `"${e.agentKey}"`).join(", ")}); pure image-upscaling executor(s) (${pureUpscalers.map((e) => `"${e.agentKey}"`).join(", ")}) require an existing visual Blackboard artifact via \`dependsOnArtifacts\` in a subsequent wave.`,
         ]
       : []),
+    ...(isCoordinatedNonTrivialWave1
+      ? [
+          `- Wave-1 \`missionChecklist\`: populate 4–8 concrete, independently checkable binary criteria (\`id\`, \`label\`, \`checkableCriterion\`, \`kind\`: \`"constraint" | "evidence" | "method" | "analysis"\`, \`status\`: \`"pending"\`, \`evidenceArtifactIds\`: \`[]\`) so independent verifiers can score each criterion explicitly.`,
+          `- Wave-1 \`perspective\` diversity: partition parallel peers along orthogonal mechanism axes (\`data-invariant/schema\`, \`concurrency/state-machine\`, \`algorithmic/objective\`, \`boundary/resource-guard\`) rather than generic overlapping roles.`,
+        ]
+      : []),
+    `- \`dependsOnDispatchIndices\`: optional 0-based array of earlier dispatch indices in this same wave (or \`null\`) for intra-wave DAG chaining so dependent steps execute sequentially inside one wave without extra planning round-trips.`,
     `- For \`tools=NO\` executors, always use \`mode: "pure-inference"\` and embed all necessary facts/data directly in \`instructions\` or \`dependsOnArtifacts\`.`,
     `- For \`vision=YES | tools=YES\` executors on any task involving workspace images, scans, screenshots, or visual inspection, ALWAYS assign \`mode: "read-only"\` (or \`"workspace-write"\` if editing), NEVER \`"pure-inference"\`, so they can invoke \`read_image\` directly.`,
     `- Do NOT invoke any tools yourself during this planning turn; output ONLY the JSON object.`,
@@ -988,6 +1004,7 @@ export function buildExecutorTaskPrompt(params: {
   isVisual: boolean;
   waveKind?: "dispatch" | "verify" | "refine" | "debate" | "hedge" | "canary" | "repair" | "restart";
   perspective?: string | null;
+  missionChecklist?: readonly OrchestratorMissionItem[];
 }): string {
   const {
     executor,
@@ -1003,6 +1020,7 @@ export function buildExecutorTaskPrompt(params: {
     isVisual,
     waveKind,
     perspective,
+    missionChecklist,
   } = params;
 
   if (isVisual) {
@@ -1036,7 +1054,7 @@ export function buildExecutorTaskPrompt(params: {
     `Execution Mode: \`${mode}\`${perspective ? ` | Epistemic Lens: **${perspective}**` : ""}${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
     ...(executor.profile.hasVision && executor.profile.supportsTools && mode !== "pure-inference"
       ? [
-          `Visual Tool Guidance: You have multimodal vision + workspace tools (\`list_folder\`, \`read_image\`). Always inspect the relevant workspace images directly via \`list_folder\` and \`read_image\` (using bounded batches) before issuing any visual verdict.`,
+          `Visual Tool Guidance: You have multimodal vision + workspace tools (\`list_folder\`, \`read_image\`). Always inspect the relevant workspace images directly via \`list_folder\` and \`read_image\` (using bounded batches) before issuing any visual verdict. Anchor every anatomical, spatial, lesion, or code finding to an exact inspected file/slice/line/coordinate (\`file:slice\` or \`path:line\`). Never assert a nodule, malignancy, or defect location unless directly observed in tool output; otherwise explicitly report it under \`Uncertainties\` as unlocalized/unverified.`,
         ]
       : []),
     ``,
@@ -1179,13 +1197,32 @@ export function buildExecutorTaskPrompt(params: {
           : verifyArtifact.evidenceSources.slice(0, 12).map((s) => `${s.locator}${s.verifiedByTool ? "[tool]" : ""}`))
       : [];
 
+    const checkableCriteria = (missionChecklist ?? []).filter(
+      (item) => typeof item.checkableCriterion === "string" && item.checkableCriterion.trim().length > 0,
+    );
+    const boundedCriteria = isTightContext
+      ? checkableCriteria.slice(0, 4).map((item) => ({
+          id: item.id,
+          kind: item.kind ?? null,
+          criterion: truncateBlock(item.checkableCriterion!.trim(), 120),
+        }))
+      : checkableCriteria.slice(0, 8).map((item) => ({
+          id: item.id,
+          kind: item.kind ?? null,
+          criterion: item.checkableCriterion!.trim(),
+        }));
+    const criteriaExample =
+      boundedCriteria.length > 0
+        ? `"criterionResults":[{"criterionId":"${boundedCriteria[0]!.id}","satisfied":true,"rationale":"...","evidenceSource":"path:line"}]`
+        : `"criterionResults":null`;
+
     const verifyHeaderLines = [
       ``,
       `## BLINDED ADVERSARIAL VERIFICATION TARGET — Candidate Artifact ${verifyArtifact.artifactId}`,
       `Author identity is intentionally blinded to prevent sycophancy. Your mandate is INDEPENDENT, SKEPTICAL VERIFICATION — do NOT rubber-stamp:`,
       `1. Check every material claim, assumption, edge case, calculation, or code change in Candidate Artifact ${verifyArtifact.artifactId}.`,
       `2. Actively search for counterexamples, silent failures, factual inaccuracies, security/logic bugs, or untested paths${mode !== "pure-inference" ? " (use read tools if workspace-relevant)" : ""}.`,
-      `3. Emit either a fenced JSON verdict block \`{"verdict":"verified"|"issues-found"|"contradicted","rationale":"...","keyFindings":[...],"counterexamples":[...],"confidence":"high"|"medium"|"low"}\` or an explicit \`Verdict: verified\` / \`Verdict: issues-found\` / \`Verdict: contradicted\` line backed by exact evidence.`,
+      `3. Emit either a fenced JSON verdict block \`{"verdict":"verified"|"issues-found"|"contradicted","rationale":"...","keyFindings":[...],"counterexamples":[...],"confidence":"high"|"medium"|"low",${criteriaExample}}\` or an explicit \`Verdict: verified\` / \`Verdict: issues-found\` / \`Verdict: contradicted\` line backed by exact evidence.`,
       ...certaintyWarning,
       ...harborEvidence,
       ...(verifyModifiedFiles.length > 0 ? [``, `Modified Files: ${verifyModifiedFiles.join(", ")}`] : []),
@@ -1194,6 +1231,14 @@ export function buildExecutorTaskPrompt(params: {
         : []),
       ...(verifyClaimsList.length > 0
         ? [``, `### Atomic Claims to Audit`, ...verifyClaimsList.map((c, idx) => `${idx + 1}. ${verifyExternalTainted ? neutralizeEmbeddedDirectives(c) : c}`)]
+        : []),
+      ...(boundedCriteria.length > 0
+        ? [
+            ``,
+            `### Binary Checkable Criteria to Audit`,
+            `Score each criterion independently inside \`criterionResults\` (\`criterionId\`, \`satisfied\`, \`rationale\`, \`evidenceSource\`):`,
+            ...boundedCriteria.map((c) => `- **${c.id}**${c.kind ? ` [${c.kind}]` : ""}: ${c.criterion}`),
+          ]
         : []),
       ``,
       `### Content of Candidate ${verifyArtifact.artifactId} (${verifyArtifact.taskTitle})`,
@@ -1239,18 +1284,32 @@ export function buildExecutorTaskPrompt(params: {
             lines[instrIdx] = truncateBlock(lines[instrIdx]!, maxInstr);
           }
         }
-        if (
+        const needsHeaderShedding = () =>
           lines.join("\n").length +
             verifyHeaderLines.join("\n").length +
             handoffBlock.length +
             reservedForRefs +
             Math.min(verifyRawContent.length + verifyTagOverhead, 320) +
             64 >
-          hardCeiling
-        ) {
+          hardCeiling;
+        if (needsHeaderShedding()) {
           const idxClaims = verifyHeaderLines.indexOf("### Atomic Claims to Audit");
           if (idxClaims >= 0) {
-            verifyHeaderLines.splice(idxClaims);
+            const idxCriteria = verifyHeaderLines.indexOf("### Binary Checkable Criteria to Audit");
+            const endIdx =
+              idxCriteria > idxClaims
+                ? idxCriteria
+                : verifyHeaderLines.findIndex((l) => l.startsWith("### Content of Candidate "));
+            verifyHeaderLines.splice(idxClaims, (endIdx > idxClaims ? endIdx : verifyHeaderLines.length) - idxClaims);
+          }
+          if (needsHeaderShedding()) {
+            const idxCriteria = verifyHeaderLines.indexOf("### Binary Checkable Criteria to Audit");
+            if (idxCriteria >= 0) {
+              const endIdx = verifyHeaderLines.findIndex((l) => l.startsWith("### Content of Candidate "));
+              verifyHeaderLines.splice(idxCriteria, (endIdx > idxCriteria ? endIdx : verifyHeaderLines.length) - idxCriteria);
+            }
+          }
+          if (!verifyHeaderLines.some((l) => l.startsWith("### Content of Candidate "))) {
             verifyHeaderLines.push("", `### Content of Candidate ${verifyArtifact.artifactId} (${verifyArtifact.taskTitle})`);
           }
         }

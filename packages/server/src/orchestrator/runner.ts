@@ -34,6 +34,21 @@ const DEFAULT_FAILOVER_BUSY_RETRY_DELAYS_MS: readonly number[] = [150, 400];
 const DEFAULT_REMOTE_HEADER_TIMEOUT_MS = 45_000;
 const DEFAULT_STREAM_STALL_TIMEOUT_MS = 15_000;
 const MAX_RETRY_AFTER_MS = 5_000;
+const MAX_TOKENS_REFUSED = /max_completion_tokens|['"`]?max_tokens['"`]?\s+is\s+not\s+supported/i;
+
+function isOpenAiReasoningOrGptModel(baseUrl: string, modelId: string, isLocal: boolean): boolean {
+  if (isLocal) return false;
+  let hostname = "";
+  try {
+    hostname = new URL(baseUrl).hostname;
+  } catch {
+    return false;
+  }
+  const isOpenAiHost = /(?:^|\.)api\.openai\.com$/i.test(hostname);
+  if (!isOpenAiHost) return false;
+  const bareModel = modelId.replace(/^[^/]+\//, "");
+  return /^(?:gpt-[56]|o[134]|codex)/i.test(bareModel);
+}
 
 function mergeDirectTokenUsage(a: TokenUsage | null, b: TokenUsage | null): TokenUsage | null {
   if (!a) return b;
@@ -989,29 +1004,39 @@ function parseUpscaleFactor(instructions: string): 1 | 2 | 4 {
   return 2;
 }
 
-function summarizeToolActivity(item: Record<string, unknown>): string {
-  const tool = typeof item["tool"] === "string" ? item["tool"] : "tool";
+function describeToolActivity(item: Record<string, unknown>): { tool: string; subject: string; activity: string } {
+  const tool = typeof item["tool"] === "string" && item["tool"].trim() ? item["tool"].trim() : "tool";
   let subject = "";
-  if (typeof item["args"] === "string") {
+  const rawArgs = item["args"];
+  let parsed: Record<string, unknown> | null = null;
+  if (typeof rawArgs === "string") {
     try {
-      const parsed = recordOf(JSON.parse(item["args"]));
-      const val =
-        parsed?.["path"] ??
-        parsed?.["directory"] ??
-        parsed?.["folder"] ??
-        (Array.isArray(parsed?.["paths"]) && typeof parsed["paths"][0] === "string"
-          ? `${parsed["paths"][0]}${parsed["paths"].length > 1 ? ` (+${parsed["paths"].length - 1})` : ""}`
-          : undefined) ??
-        parsed?.["pattern"] ??
-        parsed?.["query"] ??
-        parsed?.["command"] ??
-        parsed?.["url"];
-      if (typeof val === "string") subject = val.trim().slice(0, 60);
+      parsed = recordOf(JSON.parse(rawArgs));
     } catch {
-      // ignore
+      parsed = null;
     }
+  } else {
+    parsed = recordOf(rawArgs);
   }
-  return subject ? `${tool}: ${subject}` : `Running ${tool}`;
+  if (parsed) {
+    const val =
+      parsed["path"] ??
+      parsed["directory"] ??
+      parsed["folder"] ??
+      (Array.isArray(parsed["paths"]) && typeof parsed["paths"][0] === "string"
+        ? `${parsed["paths"][0]}${parsed["paths"].length > 1 ? ` (+${parsed["paths"].length - 1})` : ""}`
+        : undefined) ??
+      parsed["pattern"] ??
+      parsed["query"] ??
+      parsed["command"] ??
+      parsed["url"];
+    if (typeof val === "string") subject = val.trim().slice(0, 60);
+  }
+  return {
+    tool,
+    subject,
+    activity: subject ? `${tool}: ${subject}` : `Running ${tool}`,
+  };
 }
 
 function planReasoningEffortFor(spec: CompiledOrchestratorSpec): ReasoningEffort | null | undefined {
@@ -1037,6 +1062,7 @@ export class MultiProviderOrchestratorRunner {
     string,
     { session: TurnSession; completedTurnIds: Set<string>; control: boolean }
   >();
+  private readonly maxTokensUnsupportedModels = new Set<string>();
 
   constructor(private readonly host: OrchestratorRunnerHost) {}
 
@@ -1176,6 +1202,7 @@ export class MultiProviderOrchestratorRunner {
 
     type PostOpts = {
       maxTokens: number;
+      useMaxCompletionTokens: boolean;
       useSchema: boolean;
       useTemplateKwargs: boolean;
       useReasoningBudget: boolean;
@@ -1188,6 +1215,11 @@ export class MultiProviderOrchestratorRunner {
       messagesOverride?: Array<Record<string, unknown>>;
       timeoutMs: number;
     };
+
+    const modelKey = `${params.endpoint.baseUrl}::${params.modelId}`;
+    const wantMaxCompletionTokens =
+      isOpenAiReasoningOrGptModel(params.endpoint.baseUrl, params.modelId, params.endpoint.local === true) ||
+      this.maxTokensUnsupportedModels.has(modelKey);
 
     const postCompletion = async (opts: PostOpts): Promise<Response> => {
       const effectiveSuppress = opts.suppressThinkingOverride ?? Boolean(params.suppressThinking);
@@ -1202,7 +1234,7 @@ export class MultiProviderOrchestratorRunner {
       const body: Record<string, unknown> = {
         model: params.modelId,
         messages: opts.messagesOverride ?? [{ role: "user", content: params.prompt }],
-        max_tokens: opts.maxTokens,
+        [opts.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"]: opts.maxTokens,
         ...(opts.useSchema && params.jsonSchema
           ? {
               response_format: {
@@ -1324,8 +1356,8 @@ export class MultiProviderOrchestratorRunner {
     const sendWithFallback = async (opts: PostOpts): Promise<CompletionFetchResult> => {
       let cur: PostOpts = { ...opts };
       let result = await postWithBusyRetry(cur);
-      for (let stripStep = 0; stripStep < 3; stripStep += 1) {
-        const hasExtensions =
+      for (let stripStep = 0; stripStep < 5; stripStep += 1) {
+        const hasStrippableExtension =
           cur.useSchema ||
           cur.useTemplateKwargs ||
           cur.useReasoningBudget ||
@@ -1333,13 +1365,20 @@ export class MultiProviderOrchestratorRunner {
           cur.useReasoningEffort ||
           cur.useCachePrompt ||
           cur.useContinueFinal;
+        const hasExtensions = hasStrippableExtension || !cur.useMaxCompletionTokens;
         if ((result.resp.status !== 400 && result.resp.status !== 422) || !hasExtensions) {
           break;
         }
         const errBody = result.drainedText ?? (await readBodyWithStallTimeout(result.resp).catch(() => ""));
+        result = { resp: result.resp, drainedText: errBody };
         let changed = false;
         const next: PostOpts = { ...cur };
 
+        if (!cur.useMaxCompletionTokens && MAX_TOKENS_REFUSED.test(errBody)) {
+          next.useMaxCompletionTokens = true;
+          this.maxTokensUnsupportedModels.add(modelKey);
+          changed = true;
+        }
         if (cur.useContinueFinal && /continue_final_message|add_generation_prompt/i.test(errBody)) {
           next.useContinueFinal = false;
           changed = true;
@@ -1370,6 +1409,9 @@ export class MultiProviderOrchestratorRunner {
         }
 
         if (!changed) {
+          if (!hasStrippableExtension) {
+            break;
+          }
           // Opaque 400/422: preserve `chat_template_kwargs` on the first strip pass unless it's the only extension left.
           const hasNonTemplateExt =
             cur.useSchema ||
@@ -1407,6 +1449,7 @@ export class MultiProviderOrchestratorRunner {
 
     const { resp, drainedText } = await sendWithFallback({
       maxTokens: params.maxTokens,
+      useMaxCompletionTokens: wantMaxCompletionTokens,
       useSchema: wantSchema,
       useTemplateKwargs: wantTemplateKwargs,
       useReasoningBudget: wantReasoningBudget,
@@ -1511,6 +1554,7 @@ export class MultiProviderOrchestratorRunner {
           ];
           const { resp: contResp, drainedText: contDrained } = await sendWithFallback({
             maxTokens: retryMaxTokens,
+            useMaxCompletionTokens: wantMaxCompletionTokens || this.maxTokensUnsupportedModels.has(modelKey),
             useSchema: false,
             useTemplateKwargs: true,
             useReasoningBudget: true,
@@ -1551,6 +1595,7 @@ export class MultiProviderOrchestratorRunner {
         if (!recovered && !params.signal.aborted && deadlineMs - Date.now() > 50) {
           const { resp: retryResp, drainedText: retryDrained } = await sendWithFallback({
             maxTokens: retryMaxTokens,
+            useMaxCompletionTokens: wantMaxCompletionTokens || this.maxTokensUnsupportedModels.has(modelKey),
             useSchema: truncatedSchemaJson ? wantSchema : false,
             useTemplateKwargs: params.endpoint.local,
             useReasoningBudget: params.endpoint.local,
@@ -1852,13 +1897,26 @@ export class MultiProviderOrchestratorRunner {
                 pendingEditedByItemId.set(itemId, extractedEdits);
               }
               for (const rp of extractReadPathsFromToolItem(item)) readFiles.add(rp);
-              const activity = summarizeToolActivity(item);
-              if (method === "item/completed" && toolTraceById.size < 20) {
+              const { tool, subject, activity } = describeToolActivity(item);
+              const hasCleanSubject = Boolean(subject) && !subject.startsWith("Running ");
+              if (method === "item/completed") {
                 const rawOut = typeof item["output"] === "string" ? item["output"].replace(/\s+/g, " ").trim() : "";
                 const outSnippet = rawOut ? ` => ${rawOut.slice(0, 180)}` : "";
-                toolTraceById.set(itemId, `${activity}${outSnippet}`);
-              } else if (!toolTraceById.has(itemId) && toolTraceById.size < 20) {
-                toolTraceById.set(itemId, activity);
+                if (subject) {
+                  if (toolTraceById.has(itemId) || toolTraceById.size < 20) {
+                    toolTraceById.set(itemId, `${activity}${outSnippet}`);
+                  }
+                } else if (outSnippet) {
+                  if (toolTraceById.has(itemId) || toolTraceById.size < 20) {
+                    toolTraceById.set(itemId, `${tool}${outSnippet}`);
+                  }
+                } else {
+                  toolTraceById.delete(itemId);
+                }
+              } else if (hasCleanSubject) {
+                if (toolTraceById.has(itemId) || toolTraceById.size < 20) {
+                  toolTraceById.set(itemId, activity);
+                }
               }
               params.onProgress?.({
                 toolCalls: seenToolIds.size,
@@ -1878,7 +1936,7 @@ export class MultiProviderOrchestratorRunner {
               } else if (changed.length > 0) {
                 pendingEditedByItemId.set(itemId, changed);
               }
-              if (changed.length > 0 && toolTraceById.size < 20) {
+              if (changed.length > 0 && (toolTraceById.has(itemId) || toolTraceById.size < 20)) {
                 toolTraceById.set(itemId, `fileChange: ${changed.join(", ")}`);
               }
               params.onProgress?.({
@@ -2308,6 +2366,9 @@ export class MultiProviderOrchestratorRunner {
         headers: {
           "content-type": "application/json",
           ...(direct.apiKey ? { authorization: `Bearer ${direct.apiKey}` } : {}),
+          ...(direct.local && req.placement?.gpuIds && req.placement.gpuIds.length > 0
+            ? { "x-ancilla-gpu-ids": req.placement.gpuIds.join(",") }
+            : {}),
         },
         body: JSON.stringify(payload),
         redirect: "manual",

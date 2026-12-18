@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../research/types.js";
-import { isActionableVerificationIssue } from "./parse.js";
+import { clipAtWordBoundary, isActionableVerificationIssue } from "./parse.js";
 import { resolveModelLineage } from "./profile.js";
 import { isArtifactActive } from "./resilience.js";
 import type {
@@ -8,10 +8,12 @@ import type {
   ClaimClusterSummary,
   ClaimPoolSummary,
   CompiledExecutorSpec,
+  CriterionEvaluationRecord,
   FaultLineRecord,
   ModelLocality,
   OrchestratorArtifact,
   OrchestratorCertaintyMetrics,
+  OrchestratorMissionItem,
   OrchestratorTeamBlueprint,
   OrchestratorWaveRecord,
   UnsharedEvidenceItem,
@@ -35,14 +37,27 @@ export function makeCalibrationKey(providerId: string, modelId: string, domain: 
   return `${cleanProvider}::${cleanModel}::${cleanDomain}`;
 }
 
-export function inferCalibrationDomain(mode: string, hasWorkspace: boolean, domains: readonly string[]): string {
-  if (mode === "workspace-write") return "coding";
-  if (domains.includes("medical") || domains.includes("biology") || domains.includes("biomedical")) {
-    return "biomedical";
-  }
-  if (domains.includes("visual") || mode === "visual") return "visual";
-  if (hasWorkspace) return "analysis";
-  return "general";
+export type CalibrationDecisionStage =
+  | "gap-diagnosis"
+  | "method-design"
+  | "test-design"
+  | "critique-verify"
+  | "synthesis-analysis";
+
+export function inferCalibrationDomain(
+  mode: string,
+  hasWorkspace: boolean,
+  domains: readonly string[],
+  decisionStage?: CalibrationDecisionStage,
+): string {
+  let base: string;
+  if (mode === "workspace-write") base = "coding";
+  else if (domains.includes("medical") || domains.includes("biology") || domains.includes("biomedical")) {
+    base = "biomedical";
+  } else if (domains.includes("visual") || mode === "visual") base = "visual";
+  else if (hasWorkspace) base = "analysis";
+  else base = "general";
+  return decisionStage ? `${base}:${decisionStage}` : base;
 }
 
 export interface CompetencePosterior {
@@ -282,6 +297,8 @@ export interface LyapunovState {
   exitCodeNonZero: number;
   unresolvedContradictions: number;
   diffHash: string;
+  objectiveScore?: number | null;
+  metricDelta?: number | null;
 }
 
 export interface LyapunovCheckResult {
@@ -333,7 +350,13 @@ export class LyapunovProgressGuard {
     this.history.push({ ...state, score });
 
     if (prev) {
-      if (score < prev.score) {
+      const objectiveImproved =
+        typeof state.objectiveScore === "number" &&
+        Number.isFinite(state.objectiveScore) &&
+        typeof prev.objectiveScore === "number" &&
+        Number.isFinite(prev.objectiveScore) &&
+        state.objectiveScore > prev.objectiveScore;
+      if (score < prev.score || objectiveImproved) {
         this.nonDecreasingStreak = 0;
       } else {
         this.nonDecreasingStreak += 1;
@@ -370,6 +393,7 @@ export interface CrossInhibitoryWaveState {
   newEvidenceSourcesCount: number;
   polarityFlips: number;
   hasPendingVerification?: boolean;
+  unresolvedCriteriaCount?: number;
   diffHash?: string;
 }
 
@@ -396,14 +420,17 @@ export class CrossInhibitoryStoppingGuard extends LyapunovProgressGuard {
       diffHash: state.diffHash ?? `wave-${state.wave}`,
     });
 
-    if (state.openFaultLines > 0 || state.hasPendingVerification) {
+    const unresolvedCriteria = state.unresolvedCriteriaCount ?? 0;
+    if (state.openFaultLines > 0 || state.hasPendingVerification || unresolvedCriteria > 0) {
       this.zeroDeltaStreak = 0;
       return {
         shouldStop: false,
         reason:
           state.openFaultLines > 0
             ? `Continue: ${state.openFaultLines} open fault line(s) require resolution.`
-            : "Continue: pending cross-family verification.",
+            : state.hasPendingVerification
+              ? "Continue: pending cross-family verification."
+              : `Continue: ${unresolvedCriteria} unresolved binary rubric criterion/criteria remain.`,
         zeroDeltaStreak: this.zeroDeltaStreak,
       };
     }
@@ -436,6 +463,234 @@ export class CrossInhibitoryStoppingGuard extends LyapunovProgressGuard {
       zeroDeltaStreak: this.zeroDeltaStreak,
     };
   }
+}
+
+export interface RubricRefinementAdjustment {
+  criterionId: string;
+  reason: "all-pass-sharpen" | "all-fail-evidence-mismatch";
+  previousCriterion: string;
+  refinedCriterion: string;
+  anonymizedCandidates: string[];
+}
+
+export interface RubricRefinementResult {
+  applied: boolean;
+  missionChecklist: OrchestratorMissionItem[];
+  adjustments: RubricRefinementAdjustment[];
+  anonymizedSummaries: Array<{
+    candidateLabel: string;
+    artifactId: string;
+    rubricScore: number | null;
+    criterionResults: CriterionEvaluationRecord[];
+  }>;
+  rationale: string;
+}
+
+/**
+ * Post-Wave-1 VoC-gated binary rubric refinement across anonymized `Candidate 1..N` artifacts.
+ * - Flags uninformative `all-pass` criteria for sharpening (requiring explicit locator & edge-case falsification).
+ * - Flags `all-fail` criteria that contradict grounded `evidenceSources` for phrasing repair.
+ * - Strictly strips author `callsign` / `modelId` / `agentKey` (blinding to `Candidate 1..N`).
+ */
+export function refineBinaryRubricCriteria(params: {
+  missionChecklist: readonly OrchestratorMissionItem[];
+  artifacts: readonly OrchestratorArtifact[];
+  hasBudgetHeadroom?: boolean;
+  vocDecision?: VerificationVoCDecision | null;
+  vocShouldRefine?: boolean;
+  highStakes?: boolean;
+}): RubricRefinementResult {
+  const baseChecklist = params.missionChecklist.map((item) => ({
+    ...item,
+    ...(item.evidenceArtifactIds ? { evidenceArtifactIds: [...item.evidenceArtifactIds] } : {}),
+    ...(item.criterionResults ? { criterionResults: item.criterionResults.map((r) => ({ ...r })) } : {}),
+  }));
+
+  if (baseChecklist.length === 0 || !baseChecklist.some((m) => m.checkableCriterion?.trim())) {
+    return {
+      applied: false,
+      missionChecklist: baseChecklist,
+      adjustments: [],
+      anonymizedSummaries: [],
+      rationale: "No checkable rubric criteria present.",
+    };
+  }
+
+  if (params.hasBudgetHeadroom === false) {
+    return {
+      applied: false,
+      missionChecklist: baseChecklist,
+      adjustments: [],
+      anonymizedSummaries: [],
+      rationale: "Skipped rubric refinement: insufficient synthesis budget headroom.",
+    };
+  }
+
+  const effectiveVoC =
+    params.vocDecision ??
+    evaluateVerificationVoC({
+      posterior: computeCompetencePosterior({}),
+      highStakes: Boolean(params.highStakes),
+      isCodingWrite: params.artifacts.some((a) => a.mode === "workspace-write"),
+      unobservedCertainty: true,
+    });
+  const vocAllowed =
+    params.vocShouldRefine !== undefined
+      ? params.vocShouldRefine
+      : effectiveVoC.shouldVerify;
+  if (!vocAllowed) {
+    return {
+      applied: false,
+      missionChecklist: baseChecklist,
+      adjustments: [],
+      anonymizedSummaries: [],
+      rationale: `Skipped rubric refinement: VoC gate did not trigger (${effectiveVoC.rationale}).`,
+    };
+  }
+
+  const activeNonVisual = params.artifacts.filter((a) => isArtifactActive(a) && a.mode !== "visual");
+  const wave1WithResults = activeNonVisual.filter((a) => a.wave === 1 && (a.criterionResults?.length ?? 0) > 0);
+  const candidatePool =
+    wave1WithResults.length > 0
+      ? wave1WithResults
+      : activeNonVisual.filter((a) => (a.criterionResults?.length ?? 0) > 0);
+
+  if (candidatePool.length === 0) {
+    return {
+      applied: false,
+      missionChecklist: baseChecklist,
+      adjustments: [],
+      anonymizedSummaries: [],
+      rationale: "No candidate criterionResults available for rubric refinement.",
+    };
+  }
+
+  const anonymizedSummaries = candidatePool.map((art, idx) => ({
+    candidateLabel: `Candidate ${idx + 1}`,
+    artifactId: art.artifactId,
+    rubricScore: art.rubricScore ?? null,
+    criterionResults: (art.criterionResults ?? []).map((r) => ({ ...r })),
+  }));
+
+  const groundedSources = activeNonVisual.flatMap((a) =>
+    (a.evidenceSources ?? []).filter(
+      (s) => s.locator.trim().length > 0 && !s.locator.trim().toLowerCase().startsWith("harbor:"),
+    ),
+  );
+  const toolLocators = [
+    ...new Set([
+      ...groundedSources.filter((s) => s.verifiedByTool).map((s) => s.locator.trim()),
+      ...groundedSources.map((s) => s.locator.trim()),
+    ]),
+  ];
+
+  const adjustments: RubricRefinementAdjustment[] = [];
+  const updatedChecklist = baseChecklist.map((item) => {
+    const criterion = item.checkableCriterion?.trim();
+    if (!criterion) return item;
+
+    const matchingEvals: Array<{ candidateLabel: string; record: CriterionEvaluationRecord }> = [];
+    for (const cand of anonymizedSummaries) {
+      for (const rec of cand.criterionResults) {
+        if (rec.criterionId === item.id) {
+          matchingEvals.push({ candidateLabel: cand.candidateLabel, record: rec });
+        }
+      }
+    }
+
+    const mergedResults = [...(item.criterionResults ?? [])];
+    const seenRes = new Set(
+      mergedResults.map((r) => `${r.criterionId}|${r.satisfied}|${r.rationale}|${r.evidenceSource ?? ""}`),
+    );
+    for (const ev of matchingEvals) {
+      const k = `${ev.record.criterionId}|${ev.record.satisfied}|${ev.record.rationale}|${ev.record.evidenceSource ?? ""}`;
+      if (!seenRes.has(k)) {
+        seenRes.add(k);
+        mergedResults.push({ ...ev.record });
+      }
+    }
+
+    if (matchingEvals.length === 0) {
+      return {
+        ...item,
+        ...(mergedResults.length > 0 ? { criterionResults: mergedResults } : {}),
+      };
+    }
+
+    const candidateNames = [...new Set(matchingEvals.map((e) => e.candidateLabel))];
+    const allPass = matchingEvals.length >= 2 && matchingEvals.every((e) => e.record.satisfied);
+    const allFail = matchingEvals.every((e) => !e.record.satisfied);
+
+    if (allPass && !/\(Sharpened\b/i.test(criterion)) {
+      const refined = clipAtWordBoundary(
+        `${criterion} (Sharpened across ${candidateNames.join(", ")}: require exact file/data locator and falsifying edge-case check)`,
+        240,
+      );
+      adjustments.push({
+        criterionId: item.id,
+        reason: "all-pass-sharpen",
+        previousCriterion: criterion,
+        refinedCriterion: refined,
+        anonymizedCandidates: candidateNames,
+      });
+      return {
+        ...item,
+        checkableCriterion: refined,
+        status: item.status === "verified" ? "in-progress" : item.status,
+        criterionResults: mergedResults,
+      };
+    }
+
+    if (allFail && !/\(Rephrased\b/i.test(criterion)) {
+      const criterionTokens = normalizeClaimTopicTokens(`${item.label} ${criterion}`);
+      const relevantLocators = groundedSources
+        .filter((s) => {
+          if (s.verifiedByTool) return true;
+          const srcTokens = normalizeClaimTopicTokens(`${s.locator} ${s.snippet}`);
+          for (const t of criterionTokens) {
+            if (srcTokens.has(t)) return true;
+          }
+          return false;
+        })
+        .map((s) => s.locator.trim());
+      const supportLocators = [...new Set(relevantLocators.length > 0 ? relevantLocators : toolLocators)].slice(0, 3);
+      if (supportLocators.length > 0) {
+        const refined = clipAtWordBoundary(
+          `${criterion} (Rephrased for grounded evidence across ${candidateNames.join(", ")}: check directly against ${supportLocators.join(", ")})`,
+          240,
+        );
+        adjustments.push({
+          criterionId: item.id,
+          reason: "all-fail-evidence-mismatch",
+          previousCriterion: criterion,
+          refinedCriterion: refined,
+          anonymizedCandidates: candidateNames,
+        });
+        return {
+          ...item,
+          checkableCriterion: refined,
+          status: item.status === "verified" ? "in-progress" : item.status,
+          criterionResults: mergedResults,
+        };
+      }
+    }
+
+    return {
+      ...item,
+      ...(mergedResults.length > 0 ? { criterionResults: mergedResults } : {}),
+    };
+  });
+
+  return {
+    applied: adjustments.length > 0,
+    missionChecklist: updatedChecklist,
+    adjustments,
+    anonymizedSummaries,
+    rationale:
+      adjustments.length > 0
+        ? `Refined ${adjustments.length} binary rubric criteri${adjustments.length === 1 ? "on" : "a"} across ${anonymizedSummaries.length} anonymized candidate(s).`
+        : `Evaluated ${anonymizedSummaries.length} anonymized candidate(s); existing binary criteria remain well-calibrated.`,
+  };
 }
 
 const POOL_STOPWORDS = new Set([
@@ -785,7 +1040,7 @@ export function poolBlackboardClaims(params: {
             agentKey: art.agentKey,
             canonicalModelId,
             correlationGroup,
-            statement: stmt.slice(0, 360),
+            statement: clipAtWordBoundary(stmt, 480),
             polarity: effectiveClaimPolarity({ polarity: "assert", statement: stmt }),
             confidence: art.confidence,
             evidenceSourceIds: [],
@@ -1011,7 +1266,7 @@ export function poolBlackboardClaims(params: {
         artifactId: art.artifactId,
         agentKey: art.agentKey,
         callsign: art.callsign,
-        summary: ue.slice(0, 320),
+        summary: clipAtWordBoundary(ue, 400),
         sourceLocators: [...(artifactLocators.get(art.artifactId) ?? [])].slice(0, 6),
         corroborationStatus:
           targetVer && !targetVer.resolved && targetVer.verdict === "contradicted"
