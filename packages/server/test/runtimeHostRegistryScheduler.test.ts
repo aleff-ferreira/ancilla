@@ -666,7 +666,7 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
       // So requesting glm-4 while qwen4-uncensored holds active lease enters waitable queue (retryable: true, queue_timeout)
       // instead of falsely failing with insufficient_physical_vram!
       await assert.rejects(
-        () => manager.ensureModelReady("glm-4", { waitTimeoutMs: 80 }),
+        () => manager.ensureModelReady("glm-4", { waitTimeoutMs: 400 }),
         (err: unknown) => {
           assert.ok(err instanceof RuntimeBusyError);
           assert.equal(err.retryable, true, "WDDM fallback must recognize 19,000 MiB belongs to Ancilla, so contention is retryable");

@@ -3612,7 +3612,9 @@ export class LocalRuntimeManager {
                           ? "queue_timeout"
                           : blockedByStartingFlag
                             ? "starting_timeout"
-                            : "active_streams_busy",
+                            : waitTimeoutMs > 0
+                              ? "queue_timeout"
+                              : "active_streams_busy",
                         usableFreeMiB: metrics.usableFreeMiB,
                         requiredFreeMiB: metrics.requiredFreeMiB,
                         evictableIdleMiB: metrics.evictableIdleMiB,
