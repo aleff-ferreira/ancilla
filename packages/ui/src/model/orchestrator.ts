@@ -1228,3 +1228,42 @@ export function orchestratorParticipationBadgeText(summary: RunParticipationSumm
   if (summary.standbyExecutors.length === 0) return `${summary.participatedCount}/${summary.totalSelected} agents`;
   return `${summary.participatedCount}/${summary.totalSelected} active · ${summary.standbyExecutors.length} standby`;
 }
+
+export interface OrchestratorLocalityPill {
+  label: string;
+  tone: "brand" | "cyber" | "warn" | "neutral";
+}
+
+function extractPeerNodeLabel(accountLabel: string | null | undefined): string {
+  const trimmed = (accountLabel ?? "").trim();
+  if (!trimmed) return "Tailnet peer";
+  const meshMatch = /^Ancilla Mesh \((.+)\)$/i.exec(trimmed);
+  return meshMatch?.[1]?.trim() || trimmed;
+}
+
+export function formatOrchestratorLocalityPill(
+  entry: Pick<OrchestratorCatalogEntry, "locality" | "accountLabel" | "profile">,
+): OrchestratorLocalityPill | null {
+  const gpus = entry.profile.residentGpus ?? [];
+  const state = entry.profile.residentState;
+  if (entry.locality === "local") {
+    if (state === "starting") {
+      return { label: "Local GPU · Loading...", tone: "warn" };
+    }
+    if (gpus.length > 0) {
+      return { label: `GPU ${gpus.join(",")} · Live`, tone: "brand" };
+    }
+    return { label: "Local GPU", tone: "cyber" };
+  }
+  if (entry.locality === "tailnet") {
+    const peerLabel = extractPeerNodeLabel(entry.accountLabel);
+    if (state === "starting") {
+      return { label: `Peer: ${peerLabel} · Loading...`, tone: "warn" };
+    }
+    if (gpus.length > 0) {
+      return { label: `Peer: ${peerLabel} GPU ${gpus.join(",")} · Live`, tone: "brand" };
+    }
+    return { label: `Peer: ${peerLabel}`, tone: "cyber" };
+  }
+  return null;
+}

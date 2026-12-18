@@ -7,7 +7,7 @@ import type {
   LocalRuntimeStatusView,
   LocalRuntimeUpdateCheckView,
 } from "../../client.js";
-import { classifyEndpointLocality, providerBadgeName } from "../../model/models.js";
+import { classifyEndpointLocality, modelReadinessPills, providerBadgeName } from "../../model/models.js";
 import { projectForCwd } from "../../model/status.js";
 import type { AccountView, ApiProviderKind, ProviderAccountView, ProviderAuthStatus, ProviderId, ProviderView } from "../../types.js";
 import { ArrowSquareOutIcon, ArrowsClockwiseIcon, CheckCircleIcon, PencilSimpleIcon, PlusIcon, SignInIcon, TrashIcon, WarningIcon } from "../ui/icons.js";
@@ -977,6 +977,9 @@ export function LocalRuntimeSection({
         ].join(" · ")}
       >
         <div className="flex flex-wrap items-center gap-2">
+          {(localRt.queueDepth ?? 0) > 0 ? (
+            <StatusPill tone="warn">{`${localRt.queueDepth} queued`}</StatusPill>
+          ) : null}
           <Button size="sm" variant="secondary" loading={busy === "scan"} disabled={Boolean(busy)} onClick={onScan}>
             <ArrowsClockwiseIcon size={13} /> Rescan cache
           </Button>
@@ -1048,34 +1051,65 @@ export function LocalRuntimeSection({
         <div className="border-t border-line bg-sunken/40 px-6 py-2.5">
           <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">Resident GPU instances</p>
           <div className="flex flex-col gap-1.5">
-            {localRt.instances.map((inst) => (
-              <div key={inst.instanceId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium text-fg">{inst.modelId}</span>
-                  <StatusPill tone="ok">
-                    {inst.gpuIds.length > 0 ? `GPU ${inst.gpuIds.join("+")}` : "CPU/Metal"}
-                  </StatusPill>
-                  <StatusPill tone="neutral">{inst.backend}</StatusPill>
-                  <span className="text-2xs text-muted">
-                    {`${Math.round(inst.contextLength / 1024)}K ctx · ${inst.parallelSlots} slot${inst.parallelSlots === 1 ? "" : "s"} · :${inst.port}`}
+            {localRt.instances.map((inst) => {
+              const effCtx = inst.effectiveContextLength ?? inst.contextLength;
+              const vramLabel =
+                inst.estimatedVramMiB >= 1024
+                  ? `${(inst.estimatedVramMiB / 1024).toFixed(1)} GB`
+                  : `${Math.round(inst.estimatedVramMiB)} MiB`;
+              const ctxLabel =
+                inst.fitAdjusted && inst.requestedContextLength && inst.requestedContextLength !== effCtx
+                  ? `${Math.round(effCtx / 1024)}K eff ctx (fit from ${Math.round(inst.requestedContextLength / 1024)}K)`
+                  : `${Math.round(effCtx / 1024)}K eff ctx`;
+              return (
+                <div key={inst.instanceId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-fg">{inst.modelId}</span>
+                    {inst.status === "starting" ? (
+                      <StatusPill tone="warn">Loading...</StatusPill>
+                    ) : inst.activeRequests > 0 ? (
+                      <StatusPill tone="ok">{`Busy (${inst.activeRequests} active)`}</StatusPill>
+                    ) : (
+                      <StatusPill tone="ok">
+                        {inst.gpuIds.length > 0 ? `Loaded · GPU ${inst.gpuIds.join("+")}` : "Loaded · CPU/Metal"}
+                      </StatusPill>
+                    )}
+                    <StatusPill tone="neutral">{inst.backend}</StatusPill>
+                    {inst.sharedSibling ? <StatusPill tone="neutral">Shared</StatusPill> : null}
+                    <span className="text-2xs text-muted">
+                      {`${vramLabel} · ${ctxLabel} · ${inst.parallelSlots} slot${inst.parallelSlots === 1 ? "" : "s"} · :${inst.port}`}
+                    </span>
                   </span>
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  loading={busy === `unload:${inst.modelId}`}
-                  disabled={Boolean(busy)}
-                  onClick={() => onUnloadModel(inst.modelId)}
-                >
-                  Unload
-                </Button>
-              </div>
-            ))}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={busy === `unload:${inst.modelId}`}
+                    disabled={Boolean(busy)}
+                    onClick={() => onUnloadModel(inst.modelId)}
+                  >
+                    Unload
+                  </Button>
+                </div>
+              );
+            })}
           </div>
         </div>
       ) : null}
       {visibleModels.map((m) => {
-        const resident = localRt.instances.find((inst) => inst.modelId === m.id || inst.aliases.includes(m.id));
+        const resident = localRt.instances.find(
+          (inst) => inst.modelId === m.id || inst.canonicalId === m.canonicalId || inst.aliases.includes(m.id),
+        );
+        const isLoading = busy === `load:${m.id}` || resident?.status === "starting";
+        const pills = modelReadinessPills({
+          ready: resident?.status === "ready",
+          resident: Boolean(resident && resident.status === "ready"),
+          loading: isLoading,
+          residentGpus: resident?.gpuIds,
+          activeRequests: resident?.activeRequests,
+          queueDepth: !resident ? localRt.queueDepth : undefined,
+          effectiveContextLength: resident ? (resident.effectiveContextLength ?? resident.contextLength) : undefined,
+          estimatedVramMiB: resident?.estimatedVramMiB,
+        });
         const gpuOptions =
           localRt.hardware.gpus.length > 1
             ? [
@@ -1090,11 +1124,21 @@ export function LocalRuntimeSection({
             label={
               <span className="inline-flex flex-wrap items-center gap-2">
                 <span>{m.displayName}</span>
-                <StatusPill tone={resident ? "ok" : "neutral"}>
-                  {resident
-                    ? `Loaded · ${resident.gpuIds.length > 0 ? `GPU ${resident.gpuIds.join("+")}` : "CPU"}`
-                    : m.backend}
-                </StatusPill>
+                {pills.map((pill) => (
+                  <StatusPill
+                    key={pill.label}
+                    tone={
+                      pill.tone === "ready" || pill.tone === "busy"
+                        ? "ok"
+                        : pill.tone === "loading" || pill.tone === "queued"
+                          ? "warn"
+                          : "neutral"
+                    }
+                  >
+                    {pill.label}
+                  </StatusPill>
+                ))}
+                {!resident ? <StatusPill tone="neutral">{m.backend}</StatusPill> : null}
                 {m.hasVision ? <StatusPill tone="neutral">Vision</StatusPill> : null}
                 {m.hasMtp ? <StatusPill tone="neutral">MTP</StatusPill> : null}
               </span>
@@ -1169,12 +1213,20 @@ export function ProvidersSettings() {
   const [fleet, setFleet] = useState<CompanionFleetSnapshot | null>(null);
   const [syncingFleet, setSyncingFleet] = useState(false);
   const [fleetStatus, setFleetStatus] = useState<string | null>(null);
-  const [localRt, setLocalRt] = useState<LocalRuntimeStatusView | null>(null);
+  const storeLocalRt = useApp((s) => s.localRuntime);
+  const localRtRev = useApp((s) => s.localRuntimeRev);
+  const [localRt, setLocalRt] = useState<LocalRuntimeStatusView | null>(storeLocalRt);
   const [localRtBusy, setLocalRtBusy] = useState<string | null>(null);
   const [localRtNote, setLocalRtNote] = useState<string | null>(null);
   const [localRtUpdate, setLocalRtUpdate] = useState<LocalRuntimeUpdateCheckView | null>(null);
   const [gpuPickByModel, setGpuPickByModel] = useState<Record<string, string>>({});
-  const [customBinDraft, setCustomBinDraft] = useState("");
+  const [customBinDraft, setCustomBinDraft] = useState(storeLocalRt?.config.llamaServerPath ?? "");
+
+  useEffect(() => {
+    if (storeLocalRt) {
+      setLocalRt(storeLocalRt);
+    }
+  }, [storeLocalRt]);
 
   useEffect(() => {
     void controller.loadProviders?.();
@@ -1186,17 +1238,26 @@ export function ProvidersSettings() {
       (snap) => { if (active) setFleet(snap); },
       () => {},
     );
-    controller.client?.localRuntime?.<LocalRuntimeStatusView>("GET", "/status").then(
-      (snap) => {
-        if (active) {
+    if (controller.loadLocalRuntimeStatus) {
+      void controller.loadLocalRuntimeStatus(false).then((snap) => {
+        if (active && snap) {
           setLocalRt(snap);
-          setCustomBinDraft(snap.config.llamaServerPath ?? "");
+          setCustomBinDraft((prev) => prev || (snap.config.llamaServerPath ?? ""));
         }
-      },
-      () => {},
-    );
+      });
+    } else {
+      controller.client?.localRuntime?.<LocalRuntimeStatusView>("GET", "/status").then(
+        (snap) => {
+          if (active) {
+            setLocalRt(snap);
+            setCustomBinDraft((prev) => prev || (snap.config.llamaServerPath ?? ""));
+          }
+        },
+        () => {},
+      );
+    }
     return () => { active = false; };
-  }, [controller]);
+  }, [controller, localRtRev]);
 
   if (providers === null) {
     return null;
@@ -1323,7 +1384,7 @@ export function ProvidersSettings() {
   }
 
   async function loadLocalRuntimeModel(modelId: string) {
-    if (!controller.client?.localRuntime || localRtBusy) return;
+    if ((!controller.loadLocalRuntimeModel && !controller.client?.localRuntime) || localRtBusy) return;
     setLocalRtBusy(`load:${modelId}`);
     setLocalRtNote(null);
     try {
@@ -1332,11 +1393,18 @@ export function ProvidersSettings() {
         pick === "auto"
           ? undefined
           : pick.split(",").map((s) => Number.parseInt(s, 10)).filter((n) => Number.isInteger(n) && n >= 0);
-      const res = await controller.client.localRuntime<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/load", {
-        model: modelId,
-        ...(gpuIds && gpuIds.length > 0 ? { gpuIds } : {}),
-      });
-      setLocalRt(res.status);
+      if (controller.loadLocalRuntimeModel) {
+        await controller.loadLocalRuntimeModel({
+          model: modelId,
+          ...(gpuIds && gpuIds.length > 0 ? { gpuIds } : {}),
+        });
+      } else {
+        const res = await controller.client!.localRuntime!<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/load", {
+          model: modelId,
+          ...(gpuIds && gpuIds.length > 0 ? { gpuIds } : {}),
+        });
+        setLocalRt(res.status);
+      }
       void controller.loadProviders?.(false);
       setLocalRtNote(`Loaded ${modelId} natively${gpuIds && gpuIds.length > 0 ? ` on GPU ${gpuIds.join("+")}` : ""}.`);
     } catch (err) {
@@ -1347,12 +1415,16 @@ export function ProvidersSettings() {
   }
 
   async function unloadLocalRuntimeModel(modelId: string | null) {
-    if (!controller.client?.localRuntime || localRtBusy) return;
+    if ((!controller.unloadLocalRuntimeModel && !controller.client?.localRuntime) || localRtBusy) return;
     setLocalRtBusy(modelId ? `unload:${modelId}` : "unload:all");
     setLocalRtNote(null);
     try {
-      const res = await controller.client.localRuntime<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/unload", modelId ? { model: modelId } : { all: true });
-      setLocalRt(res.status);
+      if (controller.unloadLocalRuntimeModel) {
+        await controller.unloadLocalRuntimeModel(modelId ? { model: modelId } : { all: true });
+      } else {
+        const res = await controller.client!.localRuntime!<{ ok: boolean; status: LocalRuntimeStatusView }>("POST", "/unload", modelId ? { model: modelId } : { all: true });
+        setLocalRt(res.status);
+      }
       void controller.loadProviders?.(false);
       setLocalRtNote(modelId ? `Unloaded ${modelId}.` : "Unloaded idle local models.");
     } catch (err) {
@@ -1630,6 +1702,8 @@ export function ProvidersSettings() {
               machine.modelServers.find((s) => s.reachable && (!s.requiresAuth || machine.isSelf));
             const authOnlyServer = !openServer ? machine.modelServers.find((s) => s.reachable && s.requiresAuth) : undefined;
             const gpus = machine.hardware?.gpus ?? [];
+            const residentInstances = machine.residentInstances ?? openServer?.residentInstances ?? [];
+            const peerQueueDepth = machine.queueDepth ?? openServer?.queueDepth ?? 0;
             return (
               <Row
                 key={machine.id}
@@ -1647,12 +1721,31 @@ export function ProvidersSettings() {
                     {meshServer || (machine.isSelf && openServer && openServer.models.length > 0) ? (
                       <StatusPill tone="ok">Auto-connected · No key needed</StatusPill>
                     ) : null}
+                    {residentInstances.map((inst) => (
+                      <StatusPill
+                        key={`${machine.id}:${inst.modelId}`}
+                        tone={inst.status === "starting" || inst.status === "unloading" ? "warn" : "ok"}
+                      >
+                        {`${inst.status === "starting" ? "Loading" : inst.activeRequests > 0 ? "Busy" : "Loaded"}: ${inst.modelId}${inst.gpuIds.length > 0 ? ` · GPU ${inst.gpuIds.join(",")}` : ""}`}
+                      </StatusPill>
+                    ))}
+                    {peerQueueDepth > 0 ? <StatusPill tone="warn">{`${peerQueueDepth} queued`}</StatusPill> : null}
                   </span>
                 }
                 description={[
                   [machine.os, machine.tailscaleIp].filter(Boolean).join(" · "),
                   gpus.length > 0
                     ? gpus.map((g) => `${g.name} (${(g.memoryTotalMiB / 1024).toFixed(0)} GiB)`).join(" + ")
+                    : null,
+                  residentInstances.length > 0
+                    ? `Resident: ${residentInstances
+                        .map((inst) => {
+                          const vram = inst.estimatedVramMiB >= 1024
+                            ? `${(inst.estimatedVramMiB / 1024).toFixed(1)} GB`
+                            : `${Math.round(inst.estimatedVramMiB)} MiB`;
+                          return `${inst.modelId} (${vram})`;
+                        })
+                        .join(", ")}`
                     : null,
                   openServer && openServer.models.length > 0
                     ? `Models: ${openServer.models.slice(0, 8).join(", ")}${openServer.models.length > 8 ? "…" : ""}`

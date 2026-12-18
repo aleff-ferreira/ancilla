@@ -34,6 +34,8 @@ import type {
   GoogleDriveSyncResult,
   LinuxSetupView,
   LocalProviderDiscoveryResult,
+  LocalRuntimeInstanceInfo,
+  LocalRuntimeStatusView,
   MachineEmergencyStopResetResult,
   MachineEmergencyStopResult,
   MachineSafetyCheckInput,
@@ -682,8 +684,31 @@ export class WebAncillaClient implements AncillaClient {
   }
 
   public async localRuntime<T>(verb: "GET" | "POST" | "PATCH", subRoute: string, requestPayload?: unknown): Promise<T> {
-    const timeoutMs = subRoute === "/load" || subRoute === "/updates/install" ? 240_000 : REQUEST_TIMEOUT_MS;
+    const timeoutMs = subRoute.startsWith("/load") || subRoute.startsWith("/updates/install") ? 240_000 : REQUEST_TIMEOUT_MS;
     return callDaemon<T>(verb, "/api/local-runtime" + subRoute, requestPayload, timeoutMs);
+  }
+
+  public async getLocalRuntimeStatus(options?: { refresh?: boolean }): Promise<LocalRuntimeStatusView> {
+    return this.localRuntime<LocalRuntimeStatusView>("GET", options?.refresh ? "/status?refresh=1" : "/status");
+  }
+
+  public async loadLocalModel(input: {
+    model: string;
+    gpuIds?: number[];
+    contextLength?: number;
+    parallelSlots?: number;
+    kvCacheType?: string;
+    keepExisting?: boolean;
+  }): Promise<{ ok: boolean; instance?: LocalRuntimeInstanceInfo; status?: LocalRuntimeStatusView }> {
+    return this.localRuntime("POST", "/load", input);
+  }
+
+  public async unloadLocalModel(input: {
+    model?: string;
+    instanceKey?: string;
+    all?: boolean;
+  }): Promise<{ ok: boolean; unloaded?: number; status?: LocalRuntimeStatusView }> {
+    return this.localRuntime("POST", "/unload", input);
   }
 
   public async browser<T>(verb: "GET" | "POST" | "PATCH" | "DELETE", subRoute: string, requestPayload?: unknown): Promise<T> {

@@ -1,4 +1,4 @@
-import { errorKind, errorMessage, noAnswer, type AncillaClient } from "../client.js";
+import { errorKind, errorMessage, noAnswer, type AncillaClient, type LocalRuntimeInstanceInfo, type LocalRuntimeStatusView } from "../client.js";
 import type {
   ApprovalMode, ApprovalRequest, AssistantEventView, AssistantStatusView, AssistantWaitingView,
   CloudRootEntry, CompanionApprovalDecideResult, ConnectedTurnResult, DesktopDigestView, DesktopEventView, DesktopFindingView, DesktopSettingsReply, DesktopSeverity, DesktopStatusView,
@@ -424,6 +424,7 @@ export class AncillaController {
   private loginPollHandle: unknown | null = null;
   private loginPollAttempts: number = 0;
   private providersRev: number = 0;
+  private localRuntimeRev: number = 0;
   private providerLoginRev: number = 0;
   private providerLoginPollHandle: unknown | null = null;
   private providerLoginPollAttempts: number = 0;
@@ -2316,6 +2317,52 @@ if (rev === this.yoloSettingsRev) {
             }
           }
         });
+        break;
+      }
+      case "local-runtime-changed": {
+        const inlineStatus =
+          event.status &&
+          typeof event.status === "object" &&
+          Array.isArray((event.status as LocalRuntimeStatusView).instances) &&
+          Array.isArray((event.status as LocalRuntimeStatusView).models) &&
+          typeof (event.status as LocalRuntimeStatusView).hardware === "object" &&
+          (event.status as LocalRuntimeStatusView).hardware !== null
+            ? (event.status as LocalRuntimeStatusView)
+            : null;
+        this.update((st) => {
+          const modelsStatus = { ...st.modelsStatus };
+          let statusChanged = false;
+          for (const [key, entry] of Object.entries(modelsStatus)) {
+            if (
+              entry.status === "ready" &&
+              (key.startsWith("prov:api:") ||
+                (key === "default" && st.env?.museFound === false) ||
+                key.startsWith("thread:"))
+            ) {
+              modelsStatus[key] = { ...entry, status: "idle" };
+              statusChanged = true;
+            }
+          }
+          return {
+            ...st,
+            ...(inlineStatus ? { localRuntime: inlineStatus } : {}),
+            localRuntimeRev: st.localRuntimeRev + 1,
+            ...(statusChanged ? { modelsStatus } : {}),
+          };
+        });
+        if (!inlineStatus) {
+          void this.loadLocalRuntimeStatus(false);
+        }
+        const scope = this.modelsScope();
+        if (scope.providerId === "api" || this.state.env?.museFound === false) {
+          void this.refreshModels({ ...scope, force: true });
+        } else {
+          this.refreshModelsInUse(false);
+        }
+        const st = this.state;
+        if (st.orchestratorMode || st.orchestratorStudioOpen || st.orchestratorCatalog !== null) {
+          void this.loadOrchestratorCatalog(true);
+        }
         break;
       }
       case "host": {
@@ -4835,6 +4882,82 @@ if (rev !== this.loginRev || !this.isWaitingLogin(id)) return;
     } catch {
       /* older servers without /api/providers leave providers null */
     }
+  }
+
+  async loadLocalRuntimeStatus(refresh = false): Promise<LocalRuntimeStatusView | null> {
+    if (!this.client.getLocalRuntimeStatus && !this.client.localRuntime) {
+      return null;
+    }
+    const rev = ++this.localRuntimeRev;
+    try {
+      const status = this.client.getLocalRuntimeStatus
+        ? await this.client.getLocalRuntimeStatus({ refresh })
+        : await this.client.localRuntime!<LocalRuntimeStatusView>("GET", refresh ? "/status?refresh=1" : "/status");
+      if (this.disposed || rev !== this.localRuntimeRev) {
+        return status;
+      }
+      this.update((s) => ({ ...s, localRuntime: status }));
+      return status;
+    } catch {
+      return null;
+    }
+  }
+
+  async loadLocalRuntimeModel(input: {
+    model: string;
+    gpuIds?: number[];
+    contextLength?: number;
+    parallelSlots?: number;
+    kvCacheType?: string;
+    keepExisting?: boolean;
+  }): Promise<LocalRuntimeInstanceInfo | null> {
+    if (!this.client.loadLocalModel && !this.client.localRuntime) {
+      return null;
+    }
+    const res = this.client.loadLocalModel
+      ? await this.client.loadLocalModel(input)
+      : await this.client.localRuntime!<{ ok: boolean; instance?: LocalRuntimeInstanceInfo; status?: LocalRuntimeStatusView }>(
+          "POST",
+          "/load",
+          input,
+        );
+    if (!this.disposed && res.status) {
+      this.update((s) => ({ ...s, localRuntime: res.status ?? s.localRuntime, localRuntimeRev: s.localRuntimeRev + 1 }));
+    } else if (!this.disposed) {
+      await this.loadLocalRuntimeStatus(true);
+    }
+    const scope = this.modelsScope();
+    if (scope.providerId === "api" || this.state.env?.museFound === false) {
+      void this.refreshModels({ ...scope, force: true });
+    }
+    return res.instance ?? null;
+  }
+
+  async unloadLocalRuntimeModel(input: {
+    model?: string;
+    instanceKey?: string;
+    all?: boolean;
+  }): Promise<boolean> {
+    if (!this.client.unloadLocalModel && !this.client.localRuntime) {
+      return false;
+    }
+    const res = this.client.unloadLocalModel
+      ? await this.client.unloadLocalModel(input)
+      : await this.client.localRuntime!<{ ok: boolean; unloaded?: number; status?: LocalRuntimeStatusView }>(
+          "POST",
+          "/unload",
+          input,
+        );
+    if (!this.disposed && res.status) {
+      this.update((s) => ({ ...s, localRuntime: res.status ?? s.localRuntime, localRuntimeRev: s.localRuntimeRev + 1 }));
+    } else if (!this.disposed) {
+      await this.loadLocalRuntimeStatus(true);
+    }
+    const scope = this.modelsScope();
+    if (scope.providerId === "api" || this.state.env?.museFound === false) {
+      void this.refreshModels({ ...scope, force: true });
+    }
+    return res.ok;
   }
 
   async saveProviderAccount(id: string | null, input: Record<string, unknown>): Promise<ProviderAccountView | null> {

@@ -544,9 +544,11 @@ async function fetchSseWithTransientRetry(opts: {
       }
       continue;
     }
+    const nonRetryable409 = response.status === 409 && isNonRetryable409Body(rawErrorDetail);
     if (
       response.status === 409 &&
       !isOverflowDetail &&
+      !nonRetryable409 &&
       (opts.local === true || TRANSIENT_STREAM_ERROR_RE.test(rawErrorDetail)) &&
       transientAttempt < opts.retryDelaysMs.length
     ) {
@@ -571,6 +573,7 @@ async function fetchSseWithTransientRetry(opts: {
   const isBusy409 =
     response.status === 409 &&
     !isOverflow &&
+    !isNonRetryable409Body(detailForMatch) &&
     (opts.local === true || TRANSIENT_STREAM_ERROR_RE.test(detailForMatch));
   const displayDetail = formatHttpErrorDetail(errorDetail, detailForMatch, isOverflow);
   return {
@@ -587,6 +590,40 @@ async function fetchSseWithTransientRetry(opts: {
           : {}),
     },
   };
+}
+
+export function isNonRetryable409Body(rawDetail: string): boolean {
+  if (!rawDetail) return false;
+  try {
+    const parsed = JSON.parse(rawDetail) as Record<string, unknown>;
+    const errObj =
+      parsed && typeof parsed["error"] === "object" && parsed["error"] !== null
+        ? (parsed["error"] as Record<string, unknown>)
+        : null;
+    const detailsObj =
+      parsed && typeof parsed["details"] === "object" && parsed["details"] !== null
+        ? (parsed["details"] as Record<string, unknown>)
+        : errObj && typeof errObj["details"] === "object" && errObj["details"] !== null
+          ? (errObj["details"] as Record<string, unknown>)
+          : null;
+    if (
+      parsed["retryable"] === false ||
+      errObj?.["retryable"] === false ||
+      detailsObj?.["retryable"] === false
+    ) {
+      return true;
+    }
+    if (
+      parsed["reason"] === "insufficient_physical_vram" ||
+      errObj?.["reason"] === "insufficient_physical_vram" ||
+      detailsObj?.["reason"] === "insufficient_physical_vram"
+    ) {
+      return true;
+    }
+  } catch {
+    // Fallback regex check for truncated JSON bodies
+  }
+  return /insufficient_physical_vram|"retryable"\s*:\s*false/i.test(rawDetail);
 }
 
 function formatHttpErrorDetail(detail: string, overflowSource: string, isOverflow: boolean): string {
@@ -4703,9 +4740,11 @@ export class OpenAiCompatibleProvider implements BrainProvider {
           continue;
         }
 
+        const nonRetryable409 = response.status === 409 && isNonRetryable409Body(rawDetail);
         if (
           response.status === 409 &&
           !isOverflowDetail &&
+          !nonRetryable409 &&
           (o.local === true || TRANSIENT_STREAM_ERROR_RE.test(rawDetail)) &&
           transientAttempt < retryDelays.length
         ) {
@@ -4824,6 +4863,7 @@ export class OpenAiCompatibleProvider implements BrainProvider {
         const isBusy409 =
           response.status === 409 &&
           !isOverflow &&
+          !isNonRetryable409Body(overflowSource) &&
           (o.local === true || TRANSIENT_STREAM_ERROR_RE.test(overflowSource));
         const displayDetail = formatHttpErrorDetail(detail, overflowSource, isOverflow);
         yield {

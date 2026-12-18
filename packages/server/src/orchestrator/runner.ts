@@ -25,7 +25,7 @@ import { clampRoundMaxTokens, computeTokenCertainty, evaluateCertaintyGate } fro
 import { describeMs, raceStartup } from "../research/startup.js";
 import { approvalSubjectOf, planApproval, recordOf, runTurn, type SessionNotificationHandler, type TurnClock, type TurnSession } from "../research/turn.js";
 import { workerApprovalAllowed } from "../research/sessionWorkerRunner.js";
-import { CONTEXT_OVERFLOW_RE, type BrainTokenLogprob } from "../voice/brain.js";
+import { CONTEXT_OVERFLOW_RE, isNonRetryable409Body, type BrainTokenLogprob } from "../voice/brain.js";
 
 const DEFAULT_STARTUP_MS = 90_000;
 const VISUAL_ENDPOINT_TIMEOUT_MS = 600_000;
@@ -79,6 +79,7 @@ function parseRetryAfterMs(headerVal: string | null): number | null {
 
 function isRetryableBusyResponse(status: number, body: string): boolean {
   if (CONTEXT_OVERFLOW_RE.test(body)) return false;
+  if (status === 409 && isNonRetryable409Body(body)) return false;
   return status === 503 || status === 409;
 }
 
@@ -618,6 +619,7 @@ export interface OrchestratorRunnerHost {
     control: boolean;
     mode?: ExecutorMode;
     worktreePath?: string | null;
+    gpuIds?: readonly number[];
     sessionPolicy?: SessionExecutionPolicy;
     giveUp?: AbortSignal;
   }): Promise<TurnSession>;
@@ -1625,6 +1627,7 @@ export class MultiProviderOrchestratorRunner {
     jsonSchema?: Record<string, unknown> | null;
     expectJsonObject?: boolean;
     disableWeb?: boolean;
+    gpuIds?: readonly number[];
     prompt: string;
     reasoningEffort?: CompiledOrchestratorSpec["reasoningEffort"];
     timeoutMs: number;
@@ -1684,6 +1687,7 @@ export class MultiProviderOrchestratorRunner {
             control: params.control,
             mode: params.mode,
             ...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+            ...(params.gpuIds && params.gpuIds.length > 0 ? { gpuIds: params.gpuIds } : {}),
             sessionPolicy,
             giveUp,
           }),
@@ -2506,6 +2510,7 @@ export class MultiProviderOrchestratorRunner {
       ...(req.warmLeaseKey ? { warmLeaseKey: req.warmLeaseKey } : {}),
       ...(req.expectJsonSchema ? { jsonSchema: req.expectJsonSchema } : {}),
       ...(req.disableWeb !== undefined ? { disableWeb: req.disableWeb } : {}),
+      ...(req.placement?.gpuIds && req.placement.gpuIds.length > 0 ? { gpuIds: req.placement.gpuIds } : {}),
       prompt: req.prompt,
       reasoningEffort: req.executor.reasoningEffort,
       timeoutMs: req.timeoutMs,

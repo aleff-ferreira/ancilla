@@ -6,6 +6,7 @@ import { ControllerProvider } from "../src/app/context.js";
 import { EffortPicker, LEVELS, ModelPicker, slashMenuFor } from "../src/components/composer/Composer.js";
 import { SettingsPage } from "../src/components/settings/SettingsPage.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
+import { parseModelList } from "../src/client.js";
 import type { AncillaController } from "../src/model/controller.js";
 import { emptyFold } from "../src/model/fold.js";
 import { formatTokens } from "../src/model/format.js";
@@ -23,6 +24,7 @@ import {
   effortView,
   modelCompletions,
   modelIdError,
+  modelReadinessPills,
   modelMenu,
   modelChoices,
   restartAction,
@@ -591,5 +593,49 @@ describe("the model setting in Settings", () => {
     assert.doesNotMatch(built, /is not available/);
     const plan = effortRow(render(SettingsPage, {}, lists([row], catalog("providerCatalog")), { defaultModelId: "muse-spark-1.3", effort: "max" }));
     assert.doesNotMatch(plan, />Max<\/button>/, "the same row from the plan's own list is believed");
+  });
+
+  it("parses and preserves local/mesh model readiness fields and renders readiness pills", () => {
+    const parsed = parseModelList([
+      {
+        modelId: "qwen4",
+        displayLabel: "Qwen 4",
+        ready: true,
+        resident: true,
+        residentGpus: [0, 1],
+        activeRequests: 0,
+        loading: false,
+        queueDepth: 0,
+        effectiveContextLength: 65536,
+        estimatedVramMiB: 20480,
+        peerHostname: "workstation-1",
+      },
+      {
+        modelId: "cellgemma",
+        displayLabel: "CellGemma",
+        ready: false,
+        resident: false,
+      },
+    ]);
+    assert.equal(parsed[0]?.ready, true);
+    assert.equal(parsed[0]?.resident, true);
+    assert.deepEqual(parsed[0]?.residentGpus, [0, 1]);
+    assert.equal(parsed[0]?.effectiveContextLength, 65536);
+    assert.equal(parsed[0]?.estimatedVramMiB, 20480);
+    assert.equal(parsed[0]?.peerHostname, "workstation-1");
+    assert.equal(parsed[1]?.ready, false);
+    assert.equal(parsed[1]?.resident, false);
+
+    const warmPills = modelReadinessPills(parsed[0]!).map((p) => p.label);
+    assert.deepEqual(warmPills, ["Peer: workstation-1", "Loaded · GPU 0,1", "20.0 GB", "64k eff ctx"]);
+
+    const coldPills = modelReadinessPills(parsed[1]!).map((p) => p.label);
+    assert.deepEqual(coldPills, ["Cold (auto-loads)"]);
+
+    const busyPills = modelReadinessPills({ ...parsed[0]!, activeRequests: 3 }).map((p) => p.label);
+    assert.ok(busyPills.includes("Busy (3 active)"));
+
+    const loadingPills = modelReadinessPills({ ...parsed[1]!, loading: true }).map((p) => p.label);
+    assert.ok(loadingPills.includes("Loading..."));
   });
 });

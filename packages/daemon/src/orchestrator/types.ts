@@ -91,6 +91,9 @@ export interface AgentCapabilityProfile {
   orchestratorWarning: string | null;
   estimatedVramMiB: number | null;
   residentGpus: number[];
+  residentState?: "ready" | "starting" | "stopping" | null;
+  effectiveContextLength?: number | null;
+  idleEvictableVramMiB?: number | null;
   isLocalWeight: boolean;
   isMoe: boolean;
   /** Parallel inference slots exposed by the local runtime (`1` for single-slot/transformers, `2+` for multi-slot llama-server). */
@@ -130,6 +133,20 @@ export interface OrchestratorHardwareGpu {
   powerDrawW?: number;
 }
 
+export interface OrchestratorResidentInstance {
+  modelId: string;
+  canonicalId?: string | null;
+  aliases?: string[];
+  gpuIds: number[];
+  requestedContextLength: number;
+  effectiveContextLength: number;
+  parallelSlots: number;
+  estimatedVramMiB: number;
+  activeRequests: number;
+  status: "starting" | "ready" | "stopping";
+  backend: "ancilla-local" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai-compatible";
+}
+
 export interface OrchestratorHardwareHost {
   hostId: string;
   hostname: string;
@@ -138,6 +155,8 @@ export interface OrchestratorHardwareHost {
   gpuCount: number;
   totalGpuVramMiB: number;
   gpus: OrchestratorHardwareGpu[];
+  residentInstances?: OrchestratorResidentInstance[];
+  queueDepth?: number;
   sampledAt?: number;
   telemetryAgeMs?: number;
   circuitState?: "closed" | "open" | "half-open";

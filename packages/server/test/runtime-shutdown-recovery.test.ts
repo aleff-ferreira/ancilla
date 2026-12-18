@@ -176,13 +176,14 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
       const reqAPromise = manager.ensureModelReady("model-a", { acquireLease: true });
       // Give A enough time to enter starting state before B arrives.
       await new Promise((r) => setTimeout(r, 80));
-      // Request B concurrently demands model-b on the same exclusive GPU.
-      const reqBPromise = manager.ensureModelReady("model-b", { acquireLease: true });
+      // Request B concurrently demands model-b on the same exclusive GPU with a short wait budget.
+      const reqBPromise = manager.ensureModelReady("model-b", { acquireLease: true, waitTimeoutMs: 350 });
 
       const [resA, resB] = await Promise.allSettled([reqAPromise, reqBPromise]);
       assert.equal(resA.status, "fulfilled", "Model A must finish loading without being evicted by competing Model B");
-      assert.equal(resB.status, "rejected", "Model B must reject with RuntimeBusyError while Model A holds its lease");
+      assert.equal(resB.status, "rejected", "Model B must reject with RuntimeBusyError while Model A holds its lease past waitTimeoutMs");
       assert.ok(resB.reason instanceof RuntimeBusyError, `Expected RuntimeBusyError, got ${String(resB.reason)}`);
+      assert.equal(resB.reason.retryable, true);
 
       const handleA = resA.value;
       assert.ok(handleA.releaseLease, "ensureModelReady({ acquireLease: true }) must return pre-acquired releaseLease");
@@ -190,9 +191,11 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
       assert.ok(liveA && liveA.status === "ready" && liveA.activeRequests === 1, "Model A must stay resident and leased");
       assert.equal(spawned.find((s) => s.alias === "model-a")?.killed, false, "Model A worker must not have been terminated");
 
-      // Release A's lease -> now B can cleanly evict A and load.
+      // Queued B waits while A is active, then wakes on A's release, evicts A, and loads B.
+      const queuedB = manager.ensureModelReady("model-b", { acquireLease: true, waitTimeoutMs: 5_000 });
+      await new Promise((r) => setTimeout(r, 60));
       handleA.releaseLease();
-      const handleB = await manager.ensureModelReady("model-b", { acquireLease: true });
+      const handleB = await queuedB;
       assert.equal(handleB.resolvedModelId, "model-b");
       assert.equal(manager.listInstances().some((i) => i.modelId === "model-b" && i.status === "ready"), true);
       handleB.releaseLease?.();

@@ -37,6 +37,7 @@ export interface LocalRuntimeConfig {
   cohostPolicy: CohostPolicy;
   defaultParallelSlots: number;
   defaultKvCacheType: "f16" | "q8_0" | "q4_0";
+  waitTimeoutMs?: number;
   aliases: LocalRuntimeAliasConfig[];
   modelOverrides: Record<string, LocalModelLoadSettings>;
 }
@@ -138,6 +139,12 @@ export function readLocalRuntimeConfig(dataDir: string): LocalRuntimeConfig {
           : base.defaultParallelSlots,
       defaultKvCacheType:
         raw.defaultKvCacheType === "f16" || raw.defaultKvCacheType === "q4_0" ? raw.defaultKvCacheType : "q8_0",
+      ...(typeof raw.waitTimeoutMs === "number" &&
+      Number.isFinite(raw.waitTimeoutMs) &&
+      raw.waitTimeoutMs >= 0 &&
+      raw.waitTimeoutMs <= 600_000
+        ? { waitTimeoutMs: Math.trunc(raw.waitTimeoutMs) }
+        : {}),
       aliases: Array.isArray(raw.aliases)
         ? raw.aliases.filter(
             (a): a is LocalRuntimeAliasConfig =>
@@ -799,14 +806,17 @@ export function scanLocalModelCatalog(
   return [...aliasModels, ...canonicals];
 }
 
-export function discoveredModelToFleetDetails(m: DiscoveredLocalModel): FleetModelDetails {
+export function discoveredModelToFleetDetails(
+  m: DiscoveredLocalModel,
+  opts?: { ready?: boolean },
+): FleetModelDetails {
   return {
     displayName: m.displayName,
     description: m.description,
     contextLength: m.contextLength,
     ...(m.canonicalId ? { canonicalId: m.canonicalId } : {}),
     ...(m.aliasFor ? { aliasFor: m.aliasFor } : {}),
-    ready: true,
+    ready: opts?.ready === true,
     supportsTools: m.supportsTools,
     isConversational: m.isConversational,
     supportedReasoningEfforts: [...m.supportedReasoningEfforts],

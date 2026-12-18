@@ -513,6 +513,15 @@ export interface ModelOption {
   isConversational?: boolean;
   modelFamily?: string;
   supportsReasoning?: boolean;
+  ready?: boolean;
+  resident?: boolean;
+  residentGpus?: number[];
+  activeRequests?: number;
+  loading?: boolean;
+  queueDepth?: number;
+  effectiveContextLength?: number | null;
+  estimatedVramMiB?: number | null;
+  peerHostname?: string | null;
 }
 
 export interface ModelCatalogInfo {
@@ -1708,6 +1717,11 @@ export interface OrchestratorAgentProfileView {
   orchestratorWarning: string | null;
   estimatedVramMiB: number | null;
   residentGpus: number[];
+  residentState?: "ready" | "starting" | "unloading" | "cold" | null;
+  effectiveContextLength?: number | null;
+  activeRequests?: number | null;
+  queueDepth?: number | null;
+  idleEvictableVramMiB?: number | null;
   isLocalWeight: boolean;
   isMoe: boolean;
   parallelSlots?: number | null;
@@ -2317,6 +2331,12 @@ export interface ServerProvidersChangedEvent {
   readonly type: "providers-changed";
 }
 
+export interface ServerLocalRuntimeChangedEvent {
+  readonly type: "local-runtime-changed";
+  readonly status?: unknown;
+  readonly fleetInvalidated?: boolean;
+}
+
 export interface ServerConnectionEvent {
   type: "connection";
   state: "open" | "lost";
@@ -2661,6 +2681,7 @@ export type AncillaEvent =
   | ServerLoginCompletedEvent
   | ServerHostEvent
   | ServerProvidersChangedEvent
+  | ServerLocalRuntimeChangedEvent
   | ServerConnectionEvent
   | ServerMachineEmergencyStopEvent
   | ServerMachineSafetyEvent

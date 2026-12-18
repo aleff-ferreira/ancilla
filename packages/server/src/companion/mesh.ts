@@ -16,7 +16,10 @@ import {
   type FleetModelDetails,
   type FleetModelServer,
   type FleetModelServerKind,
+  type MeshResidentInstance,
 } from "./fleet.js";
+
+export type { MeshResidentInstance };
 import {
   RuntimeBusyError,
   RuntimeModelNotFoundError,
@@ -415,10 +418,19 @@ export interface MeshModelRoute {
   displayName?: string;
   description?: string;
   contextLength?: number;
+  effectiveContextLength?: number;
   canonicalId?: string;
   aliasFor?: string;
   capabilities?: string[];
   ready?: boolean;
+  loadable?: boolean;
+  onDemand?: boolean;
+  resident?: boolean;
+  residentGpus?: number[];
+  activeRequests?: number;
+  loading?: boolean;
+  queueDepth?: number;
+  estimatedVramMiB?: number;
   supportedReasoningEfforts?: ReasoningEffort[];
   defaultReasoningEffort?: ReasoningEffort | null;
   supportsTools?: boolean;
@@ -440,6 +452,8 @@ export interface MeshInfoSnapshot {
   hardware: FleetHardwareSummary;
   models: string[];
   modelDetails?: Record<string, FleetModelDetails>;
+  residentInstances?: MeshResidentInstance[];
+  queueDepth?: number;
   backends: { kind: FleetModelServerKind; label: string; models: string[] }[];
   openaiBaseUrl?: string;
   updatedAt: number;
@@ -466,6 +480,62 @@ function backendPriority(kind: FleetModelServerKind): number {
   }
 }
 
+function isServerModelWarm(srv: FleetModelServer, modelId: string): boolean {
+  const detail = srv.modelDetails?.[modelId];
+  if (detail?.ready === true || detail?.resident === true) return true;
+  if (srv.residentModelIds && srv.residentModelIds.some((id) => id.toLowerCase() === modelId.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+function buildRouteFromServer(srv: FleetModelServer, modelId: string): MeshModelRoute {
+  const detail = srv.modelDetails?.[modelId];
+  const warm = isServerModelWarm(srv, modelId);
+  return {
+    id: modelId,
+    backendKind: srv.kind,
+    backendLabel: srv.label,
+    backendBaseUrl: srv.baseUrl.replace(/\/+$/, ""),
+    ...(detail?.displayName ? { displayName: detail.displayName } : {}),
+    ...(detail?.description ? { description: detail.description } : {}),
+    ...(detail?.contextLength !== undefined ? { contextLength: detail.contextLength } : {}),
+    ...(detail?.effectiveContextLength !== undefined ? { effectiveContextLength: detail.effectiveContextLength } : {}),
+    ...(detail?.canonicalId ? { canonicalId: detail.canonicalId } : {}),
+    ...(detail?.aliasFor ? { aliasFor: detail.aliasFor } : {}),
+    ...(detail?.capabilities ? { capabilities: detail.capabilities } : {}),
+    ...(detail?.ready !== undefined ? { ready: detail.ready } : warm ? { ready: true } : {}),
+    ...(detail?.loadable !== undefined
+      ? { loadable: detail.loadable }
+      : srv.kind === "ancilla-local"
+        ? { loadable: true }
+        : {}),
+    ...(detail?.onDemand !== undefined
+      ? { onDemand: detail.onDemand }
+      : srv.kind === "ancilla-local"
+        ? { onDemand: true }
+        : {}),
+    ...(detail?.resident !== undefined ? { resident: detail.resident } : warm ? { resident: true } : {}),
+    ...(detail?.residentGpus ? { residentGpus: detail.residentGpus } : {}),
+    ...(detail?.activeRequests !== undefined ? { activeRequests: detail.activeRequests } : {}),
+    ...(detail?.loading !== undefined ? { loading: detail.loading } : {}),
+    ...(detail?.queueDepth !== undefined ? { queueDepth: detail.queueDepth } : {}),
+    ...(detail?.estimatedVramMiB !== undefined ? { estimatedVramMiB: detail.estimatedVramMiB } : {}),
+    ...(detail?.supportedReasoningEfforts !== undefined
+      ? { supportedReasoningEfforts: detail.supportedReasoningEfforts }
+      : {}),
+    ...(detail?.defaultReasoningEffort !== undefined
+      ? { defaultReasoningEffort: detail.defaultReasoningEffort }
+      : {}),
+    ...(detail?.supportsTools !== undefined ? { supportsTools: detail.supportsTools } : {}),
+    ...(detail?.isConversational !== undefined ? { isConversational: detail.isConversational } : {}),
+    ...(detail?.modelFamily !== undefined ? { modelFamily: detail.modelFamily } : {}),
+    ...(detail?.hasVision !== undefined ? { hasVision: detail.hasVision } : {}),
+    ...(detail?.isMoe !== undefined ? { isMoe: detail.isMoe } : {}),
+    ...(detail?.parallelSlots !== undefined ? { parallelSlots: detail.parallelSlots } : {}),
+  };
+}
+
 export function buildMeshModelCatalog(servers: FleetModelServer[]): {
   models: string[];
   routesByModel: Map<string, MeshModelRoute>;
@@ -477,36 +547,19 @@ export function buildMeshModelCatalog(servers: FleetModelServer[]): {
 
   const models: string[] = [];
   const routesByModel = new Map<string, MeshModelRoute>();
+  const warmSelected = new Set<string>();
   for (const srv of orderedServers) {
     for (const modelId of srv.models) {
+      const warm = isServerModelWarm(srv, modelId);
       if (!routesByModel.has(modelId)) {
-        const detail = srv.modelDetails?.[modelId];
         models.push(modelId);
-        routesByModel.set(modelId, {
-          id: modelId,
-          backendKind: srv.kind,
-          backendLabel: srv.label,
-          backendBaseUrl: srv.baseUrl.replace(/\/+$/, ""),
-          ...(detail?.displayName ? { displayName: detail.displayName } : {}),
-          ...(detail?.description ? { description: detail.description } : {}),
-          ...(detail?.contextLength !== undefined ? { contextLength: detail.contextLength } : {}),
-          ...(detail?.canonicalId ? { canonicalId: detail.canonicalId } : {}),
-          ...(detail?.aliasFor ? { aliasFor: detail.aliasFor } : {}),
-          ...(detail?.capabilities ? { capabilities: detail.capabilities } : {}),
-          ...(detail?.ready !== undefined ? { ready: detail.ready } : {}),
-          ...(detail?.supportedReasoningEfforts !== undefined
-            ? { supportedReasoningEfforts: detail.supportedReasoningEfforts }
-            : {}),
-          ...(detail?.defaultReasoningEffort !== undefined
-            ? { defaultReasoningEffort: detail.defaultReasoningEffort }
-            : {}),
-          ...(detail?.supportsTools !== undefined ? { supportsTools: detail.supportsTools } : {}),
-          ...(detail?.isConversational !== undefined ? { isConversational: detail.isConversational } : {}),
-          ...(detail?.modelFamily !== undefined ? { modelFamily: detail.modelFamily } : {}),
-          ...(detail?.hasVision !== undefined ? { hasVision: detail.hasVision } : {}),
-          ...(detail?.isMoe !== undefined ? { isMoe: detail.isMoe } : {}),
-          ...(detail?.parallelSlots !== undefined ? { parallelSlots: detail.parallelSlots } : {}),
-        });
+        routesByModel.set(modelId, buildRouteFromServer(srv, modelId));
+        if (warm) warmSelected.add(modelId);
+      } else if (warm && !warmSelected.has(modelId)) {
+        // Prefer whichever local backend already holds this model warm (e.g. Unsloth :8888)
+        // over a cold on-disk entry in a higher-priority backend.
+        routesByModel.set(modelId, buildRouteFromServer(srv, modelId));
+        warmSelected.add(modelId);
       }
     }
   }
@@ -560,10 +613,81 @@ export async function buildMeshInfo(opts: {
   }
 
   const modelDetails: Record<string, FleetModelDetails> = {};
+  for (const [id, route] of routesByModel.entries()) {
+    const selectedServer = orderedServers.find(
+      (srv) => srv.kind === route.backendKind && srv.baseUrl.replace(/\/+$/, "") === route.backendBaseUrl,
+    );
+    const detail = selectedServer?.modelDetails?.[id];
+    if (detail) {
+      modelDetails[id] = detail;
+    }
+  }
   for (const srv of orderedServers) {
     if (!srv.modelDetails) continue;
     for (const [id, detail] of Object.entries(srv.modelDetails)) {
       if (!modelDetails[id]) modelDetails[id] = detail;
+    }
+  }
+
+  const residentInstances: MeshResidentInstance[] = [];
+  let queueDepth = 0;
+  if (opts.localRuntime) {
+    const runtimeStatus =
+      typeof opts.localRuntime.status === "function"
+        ? await opts.localRuntime.status({ refresh: false }).catch(() => null)
+        : null;
+    const rawInstances =
+      runtimeStatus?.instances ??
+      (typeof opts.localRuntime.listInstances === "function" ? opts.localRuntime.listInstances() : []);
+    if (typeof runtimeStatus?.queueDepth === "number" && Number.isFinite(runtimeStatus.queueDepth)) {
+      queueDepth += Math.max(0, Math.trunc(runtimeStatus.queueDepth));
+    }
+    for (const inst of rawInstances) {
+      residentInstances.push({
+        modelId: inst.modelId,
+        canonicalId: inst.canonicalId ?? null,
+        aliases: [...(inst.aliases ?? [])],
+        gpuIds: [...inst.gpuIds],
+        requestedContextLength: inst.requestedContextLength ?? inst.contextLength,
+        effectiveContextLength: inst.effectiveContextLength ?? inst.contextLength,
+        parallelSlots: inst.parallelSlots,
+        estimatedVramMiB: inst.estimatedVramMiB,
+        activeRequests: inst.activeRequests,
+        status: inst.status,
+        backend: "ancilla-local",
+      });
+    }
+  }
+  for (const srv of orderedServers) {
+    if (srv.kind === "ancilla-local") continue;
+    const warmIds = new Set<string>(srv.residentModelIds ?? []);
+    for (const [id, detail] of Object.entries(srv.modelDetails ?? {})) {
+      if (detail.resident === true || detail.ready === true) warmIds.add(id);
+    }
+    const backend: MeshResidentInstance["backend"] =
+      srv.kind === "unsloth" || srv.kind === "ollama" || srv.kind === "lmstudio" || srv.kind === "vllm"
+        ? srv.kind
+        : "openai-compatible";
+    for (const id of warmIds) {
+      const detail = srv.modelDetails?.[id];
+      const alreadyTracked = residentInstances.some(
+        (r) =>
+          r.modelId.toLowerCase() === id.toLowerCase() ||
+          (detail?.canonicalId && r.canonicalId?.toLowerCase() === detail.canonicalId.toLowerCase()),
+      );
+      if (alreadyTracked) continue;
+      residentInstances.push({
+        modelId: id,
+        ...(detail?.canonicalId ? { canonicalId: detail.canonicalId } : {}),
+        gpuIds: detail?.residentGpus ? [...detail.residentGpus] : [],
+        requestedContextLength: detail?.contextLength ?? 0,
+        effectiveContextLength: detail?.effectiveContextLength ?? detail?.contextLength ?? 0,
+        parallelSlots: detail?.parallelSlots ?? 1,
+        estimatedVramMiB: detail?.estimatedVramMiB ?? 0,
+        activeRequests: detail?.activeRequests ?? 0,
+        status: detail?.loading ? "starting" : "ready",
+        backend,
+      });
     }
   }
 
@@ -580,6 +704,8 @@ export async function buildMeshInfo(opts: {
       hardware,
       models,
       ...(Object.keys(modelDetails).length > 0 ? { modelDetails } : {}),
+      residentInstances,
+      queueDepth,
       backends: orderedServers.map((srv) => ({
         kind: srv.kind,
         label: srv.label,
@@ -854,8 +980,10 @@ export async function handleMeshRequest(
     exec?: FleetExecFn;
     probe?: FleetHttpProbeFn;
     timeoutMs?: number;
+    waitTimeoutMs?: number;
     cache?: MeshCache;
     maxBodyBytes?: number;
+    onLocalRuntimeChanged?: () => void;
   },
 ): Promise<boolean> {
   if (!isMeshPath(path)) return false;
@@ -975,6 +1103,17 @@ export async function handleMeshRequest(
           ...(route?.aliasFor ? { alias_for: route.aliasFor } : {}),
           ...(route?.capabilities ? { capabilities: route.capabilities } : {}),
           ...(route?.ready !== undefined ? { ready: route.ready } : {}),
+          ...(route?.loadable !== undefined ? { loadable: route.loadable } : {}),
+          ...(route?.onDemand !== undefined ? { on_demand: route.onDemand } : {}),
+          ...(route?.resident !== undefined ? { resident: route.resident } : {}),
+          ...(route?.residentGpus ? { resident_gpus: route.residentGpus } : {}),
+          ...(route?.activeRequests !== undefined ? { active_requests: route.activeRequests } : {}),
+          ...(route?.loading !== undefined ? { loading: route.loading } : {}),
+          ...(route?.queueDepth !== undefined ? { queue_depth: route.queueDepth } : {}),
+          ...(route?.effectiveContextLength !== undefined
+            ? { effective_context_length: route.effectiveContextLength }
+            : {}),
+          ...(route?.estimatedVramMiB !== undefined ? { estimated_vram_mib: route.estimatedVramMiB } : {}),
           ...(route?.supportedReasoningEfforts !== undefined
             ? { supported_reasoning_efforts: route.supportedReasoningEfforts }
             : {}),
@@ -1224,7 +1363,13 @@ export async function handleMeshRequest(
 
     // Coordinate VRAM with external visual media workers before starting image generation/editing.
     if (targetKind === "media" && sub.startsWith("/v1/images/") && opts.localRuntime?.enabled) {
+      const beforeCount = opts.localRuntime.listInstances?.().length ?? 0;
       await opts.localRuntime.unloadIdleForExternalVram().catch(() => undefined);
+      const afterCount = opts.localRuntime.listInstances?.().length ?? 0;
+      if (afterCount !== beforeCount) {
+        cache.invalidate();
+        opts.onLocalRuntimeChanged?.();
+      }
       if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
         res.removeListener("close", onResClose);
         return true;
@@ -1266,18 +1411,42 @@ export async function handleMeshRequest(
           .filter((n) => Number.isInteger(n) && n >= 0)
       : [];
 
+    const rawWaitTimeout =
+      typeof req.headers["x-ancilla-wait-timeout-ms"] === "string"
+        ? req.headers["x-ancilla-wait-timeout-ms"].trim()
+        : "";
+    const headerWaitTimeoutMs =
+      /^\d+$/.test(rawWaitTimeout) && Number.isFinite(Number(rawWaitTimeout))
+        ? Number.parseInt(rawWaitTimeout, 10)
+        : undefined;
+    const waitTimeoutMs = headerWaitTimeoutMs ?? opts.waitTimeoutMs;
+
     const acquireLocalBackend = async (): Promise<boolean> => {
       if (!isAncillaLocal || !opts.localRuntime || !localTargetModelId) return true;
       if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
         res.removeListener("close", onResClose);
         return false;
       }
+      const beforeInstanceKey = (opts.localRuntime.listInstances?.() ?? [])
+        .map((i) => `${i.instanceId}:${i.status}:${i.effectiveContextLength}`)
+        .sort()
+        .join("|");
       try {
         const handle = await opts.localRuntime.ensureModelReady(localTargetModelId, {
           acquireLease: true,
           ...(requestedGpuIds.length > 0 ? { gpuIds: requestedGpuIds } : {}),
+          ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+          signal: abortController.signal,
         });
         releaseLocalLease = handle.releaseLease ?? handle.acquireRequestLease();
+        const afterInstanceKey = (opts.localRuntime.listInstances?.() ?? [])
+          .map((i) => `${i.instanceId}:${i.status}:${i.effectiveContextLength}`)
+          .sort()
+          .join("|");
+        if (afterInstanceKey !== beforeInstanceKey) {
+          cache.invalidate();
+          opts.onLocalRuntimeChanged?.();
+        }
         if (clientAborted || abortController.signal.aborted || res.closed || res.destroyed || res.writableEnded) {
           releaseCurrentLease();
           res.removeListener("close", onResClose);
@@ -1293,6 +1462,14 @@ export async function handleMeshRequest(
         return true;
       } catch (err) {
         releaseCurrentLease();
+        const afterInstanceKey = (opts.localRuntime.listInstances?.() ?? [])
+          .map((i) => `${i.instanceId}:${i.status}:${i.effectiveContextLength}`)
+          .sort()
+          .join("|");
+        if (afterInstanceKey !== beforeInstanceKey) {
+          cache.invalidate();
+          opts.onLocalRuntimeChanged?.();
+        }
         res.removeListener("close", onResClose);
         if (clientAborted || res.closed || res.destroyed || res.writableEnded) return false;
         const status =
@@ -1301,10 +1478,15 @@ export async function handleMeshRequest(
             : err instanceof RuntimeModelNotFoundError
               ? 404
               : 502;
+        const busyDetails = err instanceof RuntimeBusyError ? err.details : undefined;
+        const retryable = err instanceof RuntimeBusyError ? err.retryable : undefined;
         writeJsonResponse(res, status, {
           error: {
             message: err instanceof Error ? err.message : String(err),
             type: status === 409 ? "runtime_busy" : "local_runtime_error",
+            ...(retryable !== undefined ? { retryable } : {}),
+            ...(busyDetails?.reason ? { reason: busyDetails.reason } : {}),
+            ...(busyDetails ? { details: busyDetails } : {}),
           },
         });
         return false;

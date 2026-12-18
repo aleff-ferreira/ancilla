@@ -69,6 +69,8 @@ import com.ancilla.companion.core.model.FleetHardwareSummaryView
 import com.ancilla.companion.core.model.FleetMachineView
 import com.ancilla.companion.core.model.FleetModelDetailsView
 import com.ancilla.companion.core.model.FleetModelServerView
+import com.ancilla.companion.core.model.LocalRuntimeStatusView
+import com.ancilla.companion.core.model.ResidentInstanceView
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.RollingDigits
 import com.ancilla.companion.ui.components.ancillaCardSurface
@@ -947,6 +949,12 @@ private fun DetailRowItem(
     }
 }
 
+private fun formatResidentVram(mib: Int): String =
+    if (mib >= 1024) String.format(Locale.US, "%.1f GB", mib / 1024.0) else "${mib} MiB"
+
+private fun formatCompactContext(tokens: Int): String =
+    if (tokens >= 1024) "${tokens / 1024}K" else "$tokens"
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun TailnetFleetCard(
@@ -954,6 +962,10 @@ internal fun TailnetFleetCard(
     busy: Boolean,
     online: Boolean,
     onRefresh: () -> Unit,
+    localRuntime: LocalRuntimeStatusView? = null,
+    localRuntimeBusy: Boolean = false,
+    onLoadModel: ((String) -> Unit)? = null,
+    onUnloadModel: ((String?) -> Unit)? = null,
 ) {
     val colors = LocalAncillaColors.current
     val haptics = LocalHapticFeedback.current
@@ -1067,6 +1079,16 @@ internal fun TailnetFleetCard(
                             }
                         }
                     }
+                    val maxQueue = maxOf(fleet?.queueDepth ?: 0, localRuntime?.queueDepth ?: 0)
+                    if (maxQueue > 0) {
+                        SettingsAccentPill(
+                            label = "$maxQueue queued",
+                            fillColor = colors.warnSoft,
+                            textColor = colors.warnText,
+                            borderColor = colors.warn.copy(alpha = 0.38f),
+                            parentSurface = colors.bgRaised,
+                        )
+                    }
                     if (updatedAt > 0L) {
                         val rel = AncillaFormatters.formatRelativeTime(updatedAt)
                         if (rel.isNotBlank()) {
@@ -1087,6 +1109,124 @@ internal fun TailnetFleetCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fgMuted,
             )
+
+            if (localRuntime != null && (localRuntime.instances.isNotEmpty() || localRuntime.models.isNotEmpty())) {
+                Surface(
+                    color = colors.bgSunken,
+                    shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Host Local Runtime",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.fg,
+                            )
+                            if (localRuntime.instances.isNotEmpty() && onUnloadModel != null) {
+                                OutlinedButton(
+                                    onClick = { onUnloadModel(null) },
+                                    enabled = online && !localRuntimeBusy,
+                                    border = BorderStroke(1.dp, colors.borderStrong),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    Text("Unload all", style = MaterialTheme.typography.labelSmall, color = colors.fg)
+                                }
+                            }
+                        }
+                        if (localRuntime.instances.isNotEmpty()) {
+                            for (inst in localRuntime.instances) {
+                                val statusText = when {
+                                    inst.status == "starting" -> "Loading..."
+                                    inst.activeRequests > 0 -> "Busy (${inst.activeRequests} active)"
+                                    inst.gpuIds.isNotEmpty() -> "Loaded · GPU ${inst.gpuIds.joinToString(",")}"
+                                    else -> "Loaded · CPU"
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Text(
+                                            text = inst.modelId,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.fg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = listOfNotNull(
+                                                statusText,
+                                                inst.estimatedVramMiB.takeIf { it > 0 }?.let { formatResidentVram(it) },
+                                                inst.effectiveContext().takeIf { it > 0 }?.let { "${formatCompactContext(it)} eff ctx" },
+                                            ).joinToString(" · "),
+                                            style = AncillaTextStyles.numericMono,
+                                            color = if (inst.status == "starting") colors.warnText else colors.okText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (onUnloadModel != null) {
+                                        OutlinedButton(
+                                            onClick = { onUnloadModel(inst.modelId) },
+                                            enabled = online && !localRuntimeBusy,
+                                            border = BorderStroke(1.dp, colors.borderStrong),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 36.dp),
+                                        ) {
+                                            Text("Unload", style = MaterialTheme.typography.labelSmall, color = colors.fg)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val coldModels = localRuntime.models.filter { model ->
+                            localRuntime.instances.none {
+                                it.modelId == model.id || it.canonicalId == model.canonicalId || model.id in it.aliases
+                            }
+                        }
+                        if (coldModels.isNotEmpty() && onLoadModel != null) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                for (m in coldModels.take(6)) {
+                                    OutlinedButton(
+                                        onClick = { onLoadModel(m.id) },
+                                        enabled = online && !localRuntimeBusy,
+                                        border = BorderStroke(1.dp, colors.border),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.heightIn(min = 36.dp),
+                                    ) {
+                                        Text(
+                                            text = "Load ${m.displayName.ifBlank { m.id }}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.brandText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if (fleet == null) {
                 Text(
@@ -1334,6 +1474,50 @@ private fun FleetMachineRow(
                 }
             }
 
+            val residentInstances = remember(machine) {
+                (machine.residentInstances + machine.modelServers.flatMap { it.residentInstances })
+                    .distinctBy { "${it.modelId}:${it.gpuIds.joinToString(",")}" }
+            }
+            val machineQueueDepth = maxOf(
+                machine.queueDepth,
+                machine.modelServers.maxOfOrNull { it.queueDepth } ?: 0,
+            )
+
+            // Resident GPU models & active VRAM allocations
+            if (residentInstances.isNotEmpty() || machineQueueDepth > 0) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    for (inst in residentInstances.take(6)) {
+                        val stateTag = when {
+                            inst.status == "starting" || inst.status == "unloading" -> "Loading"
+                            inst.activeRequests > 0 -> "Busy (${inst.activeRequests})"
+                            else -> "Loaded"
+                        }
+                        val gpuTag = if (inst.gpuIds.isNotEmpty()) "GPU ${inst.gpuIds.joinToString(",")}" else "CPU"
+                        val vramTag = inst.estimatedVramMiB.takeIf { it > 0 }?.let { " · ${formatResidentVram(it)}" }.orEmpty()
+                        val ctxTag = inst.effectiveContext().takeIf { it > 0 }?.let { " · ${formatCompactContext(it)}" }.orEmpty()
+                        SettingsAccentPill(
+                            label = "$stateTag: ${inst.modelId} · $gpuTag$vramTag$ctxTag",
+                            fillColor = if (inst.status == "starting") colors.warnSoft else colors.okSoft,
+                            textColor = if (inst.status == "starting") colors.warnText else colors.okText,
+                            borderColor = (if (inst.status == "starting") colors.warn else colors.ok).copy(alpha = 0.35f),
+                            parentSurface = colors.bgSunken,
+                        )
+                    }
+                    if (machineQueueDepth > 0) {
+                        SettingsAccentPill(
+                            label = "$machineQueueDepth queued",
+                            fillColor = colors.warnSoft,
+                            textColor = colors.warnText,
+                            borderColor = colors.warn.copy(alpha = 0.35f),
+                            parentSurface = colors.bgSunken,
+                        )
+                    }
+                }
+            }
+
             // Reachable model servers & wrapped model chips
             val reachableServers = machine.modelServers.filter { it.reachable }
             if (reachableServers.isNotEmpty()) {
@@ -1355,10 +1539,14 @@ private fun FleetMachineRow(
                                     parentSurface = colors.bgSunken,
                                 )
                                 for (modelId in models.take(8)) {
+                                    val modelResident = residentInstances.firstOrNull {
+                                        it.modelId == modelId || it.canonicalId == modelId || modelId in it.aliases
+                                    }
                                     FleetModelChip(
                                         modelId = modelId,
                                         details = srv.modelDetails[modelId],
-                                        isActive = srv.activeModel == modelId,
+                                        isActive = srv.activeModel == modelId || modelResident != null,
+                                        residentInstance = modelResident,
                                         parentSurface = colors.bgSunken,
                                         colors = colors,
                                     )
@@ -1402,17 +1590,29 @@ private fun FleetModelChip(
     modelId: String,
     details: FleetModelDetailsView?,
     isActive: Boolean,
+    residentInstance: ResidentInstanceView? = null,
     parentSurface: Color,
     colors: AncillaExtendedColors,
 ) {
     val label = details?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: modelId
-    val fill = if (isActive) {
-        colors.okSoft.compositeOver(parentSurface)
-    } else {
-        colors.bgRaised
+    val isLoaded = isActive || details?.resident == true || details?.residentGpus?.isNotEmpty() == true || residentInstance != null
+    val isBusy = (residentInstance?.activeRequests ?: details?.activeRequests ?: 0) > 0
+    val isStarting = residentInstance?.status == "starting"
+    val fill = when {
+        isStarting -> colors.warnSoft.compositeOver(parentSurface)
+        isLoaded -> colors.okSoft.compositeOver(parentSurface)
+        else -> colors.bgRaised
     }
-    val border = if (isActive) colors.ok.copy(alpha = 0.38f) else colors.border
-    val textColor = if (isActive) colors.okText else colors.fg
+    val border = when {
+        isStarting -> colors.warn.copy(alpha = 0.38f)
+        isLoaded -> colors.ok.copy(alpha = 0.38f)
+        else -> colors.border
+    }
+    val textColor = when {
+        isStarting -> colors.warnText
+        isLoaded -> colors.okText
+        else -> colors.fg
+    }
 
     Surface(
         color = fill,
@@ -1432,6 +1632,22 @@ private fun FleetModelChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            val vramMiB = residentInstance?.estimatedVramMiB?.takeIf { it > 0 } ?: details?.estimatedVramMiB?.takeIf { it > 0 }
+            if (isLoaded && vramMiB != null) {
+                Text(
+                    text = formatResidentVram(vramMiB),
+                    style = AncillaTextStyles.microLabel,
+                    color = textColor,
+                    maxLines = 1,
+                )
+            } else if (isBusy) {
+                Text(
+                    text = "Busy",
+                    style = AncillaTextStyles.microLabel,
+                    color = colors.warnText,
+                    maxLines = 1,
+                )
+            }
             if (details?.hasVision == true) {
                 Surface(
                     color = colors.ionSoft.compositeOver(fill),
@@ -1625,6 +1841,56 @@ internal fun FleetMachineDetailSheetContent(
             }
         }
 
+        val sheetResidents = remember(machine) {
+            (machine.residentInstances + machine.modelServers.flatMap { it.residentInstances })
+                .distinctBy { "${it.modelId}:${it.gpuIds.joinToString(",")}" }
+        }
+        if (sheetResidents.isNotEmpty()) {
+            Text(
+                text = "Resident GPU Instances",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.fg,
+            )
+            for (inst in sheetResidents) {
+                Surface(
+                    color = colors.bgSunken,
+                    shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = inst.modelId,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.fg,
+                        )
+                        val gpuLabel = if (inst.gpuIds.isNotEmpty()) "GPU ${inst.gpuIds.joinToString(",")}" else "CPU"
+                        val vramLabel = inst.estimatedVramMiB.takeIf { it > 0 }?.let { formatResidentVram(it) }
+                        val effCtxLabel = inst.effectiveContext().takeIf { it > 0 }?.let {
+                            if (inst.fitAdjusted && inst.requestedContextLength != null && inst.requestedContextLength != it) {
+                                "${formatCompactContext(it)} eff ctx (fit from ${formatCompactContext(inst.requestedContextLength)})"
+                            } else {
+                                "${formatCompactContext(it)} eff ctx"
+                            }
+                        }
+                        val statusLabel = when {
+                            inst.status == "starting" -> "Loading..."
+                            inst.activeRequests > 0 -> "Busy (${inst.activeRequests} active)"
+                            else -> "Loaded"
+                        }
+                        Text(
+                            text = listOfNotNull(statusLabel, gpuLabel, vramLabel, effCtxLabel, inst.backend).joinToString(" · "),
+                            style = AncillaTextStyles.numericMono,
+                            color = if (inst.status == "starting") colors.warnText else colors.okText,
+                        )
+                    }
+                }
+            }
+        }
+
         if (machine.modelServers.isNotEmpty()) {
             Text(
                 text = "Model Servers",
@@ -1683,10 +1949,14 @@ internal fun FleetMachineDetailSheetContent(
                                 verticalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 for (modelId in models) {
+                                    val modelResident = sheetResidents.firstOrNull {
+                                        it.modelId == modelId || it.canonicalId == modelId || modelId in it.aliases
+                                    }
                                     FleetModelChip(
                                         modelId = modelId,
                                         details = srv.modelDetails[modelId],
-                                        isActive = srv.activeModel == modelId,
+                                        isActive = srv.activeModel == modelId || modelResident != null,
+                                        residentInstance = modelResident,
                                         parentSurface = colors.bgSunken,
                                         colors = colors,
                                     )

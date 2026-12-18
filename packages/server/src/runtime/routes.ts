@@ -17,11 +17,39 @@ export interface LocalRuntimeRouteRequest {
   path: string;
   query: URLSearchParams;
   body: () => Promise<Record<string, unknown>>;
+  headers?: Record<string, string | string[] | undefined>;
+  remoteAddress?: string | null;
 }
 
 export interface LocalRuntimeRouteReply {
   status: number;
   body: unknown;
+}
+
+function readHeaderValue(
+  headers: Record<string, string | string[] | undefined> | undefined,
+  name: string,
+): string | null {
+  if (!headers) return null;
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== lower) continue;
+    if (typeof v === "string") {
+      const trimmed = v.trim();
+      return trimmed || null;
+    }
+    if (Array.isArray(v) && typeof v[0] === "string") {
+      const trimmed = v[0].trim();
+      return trimmed || null;
+    }
+  }
+  return null;
+}
+
+function isLoopbackRemoteAddress(addr: string | null | undefined): boolean {
+  if (!addr) return false;
+  const norm = addr.trim().replace(/^::ffff:/i, "").toLowerCase();
+  return norm === "127.0.0.1" || norm === "::1";
 }
 
 export async function handleLocalRuntimeRoute(
@@ -33,15 +61,58 @@ export async function handleLocalRuntimeRoute(
   },
 ): Promise<LocalRuntimeRouteReply | null> {
   if (!isLocalRuntimePath(req.path)) return null;
+  const sub = req.path.slice(LOCAL_RUNTIME_PREFIX.length);
+  const method = req.method.toUpperCase();
+
   if (!opts.isServerAuthorized) {
+    const controlToken = readHeaderValue(req.headers, "x-ancilla-runtime-control");
+    const hasForwardedHeader =
+      Boolean(readHeaderValue(req.headers, "x-forwarded-for")) ||
+      Boolean(readHeaderValue(req.headers, "forwarded"));
+    if (
+      method === "POST" &&
+      sub === "/unload" &&
+      controlToken &&
+      isLoopbackRemoteAddress(req.remoteAddress) &&
+      !hasForwardedHeader
+    ) {
+      try {
+        const body = await req.body();
+        const instanceKey = typeof body["instanceKey"] === "string" ? body["instanceKey"].trim() : undefined;
+        const modelId = typeof body["model"] === "string" ? body["model"].trim() : undefined;
+        const res = await manager.unloadByControlToken({
+          controlToken,
+          ...(instanceKey ? { instanceKey } : {}),
+          ...(modelId ? { modelId } : {}),
+        });
+        if (!res.authorized) {
+          return {
+            status: 403,
+            body: { error: "Invalid or unauthorized runtime control token.", kind: "forbidden" },
+          };
+        }
+        await opts.onCatalogChanged?.();
+        return { status: 200, body: { ok: true, unloaded: res.unloaded } };
+      } catch (err) {
+        if (err instanceof RuntimeBusyError) {
+          return {
+            status: err.status,
+            body: {
+              error: err.message,
+              type: "runtime_busy",
+              retryable: err.retryable,
+              ...(err.details ? { details: err.details } : {}),
+            },
+          };
+        }
+        return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+      }
+    }
     return {
       status: 403,
       body: { error: "Only an authenticated desktop/admin session may manage the local inference runtime.", kind: "forbidden" },
     };
   }
-
-  const sub = req.path.slice(LOCAL_RUNTIME_PREFIX.length);
-  const method = req.method.toUpperCase();
 
   try {
     if (method === "GET" && (sub === "" || sub === "/status")) {
@@ -114,13 +185,17 @@ export async function handleLocalRuntimeRoute(
       const body = await req.body();
       const force = body["force"] === true;
       const all = body["all"] === true;
+      const instanceKey = typeof body["instanceKey"] === "string" ? body["instanceKey"].trim() : "";
       const model = typeof body["model"] === "string" ? body["model"].trim() : "";
-      if (all || !model) {
+      if (all || (!model && !instanceKey)) {
         const res = await manager.unloadAll({ force });
         await opts.onCatalogChanged?.();
         return { status: 200, body: { ok: true, ...res, status: await manager.status({ refresh: false }) } };
       }
-      const res = await manager.unloadModel(model, { force });
+      const res = await manager.unloadModel(model || instanceKey, {
+        force,
+        ...(instanceKey ? { instanceKey } : {}),
+      });
       await opts.onCatalogChanged?.();
       return { status: 200, body: { ok: true, ...res, status: await manager.status({ refresh: false }) } };
     }
@@ -171,7 +246,18 @@ export async function handleLocalRuntimeRoute(
 
     return { status: 404, body: { error: "Unknown local runtime endpoint.", kind: "not_found" } };
   } catch (err) {
-    if (err instanceof RuntimeBusyError || err instanceof RuntimeModelNotFoundError || err instanceof RuntimeValidationError) {
+    if (err instanceof RuntimeBusyError) {
+      return {
+        status: err.status,
+        body: {
+          error: err.message,
+          type: "runtime_busy",
+          retryable: err.retryable,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      };
+    }
+    if (err instanceof RuntimeModelNotFoundError || err instanceof RuntimeValidationError) {
       return { status: err.status, body: { error: err.message } };
     }
     return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };

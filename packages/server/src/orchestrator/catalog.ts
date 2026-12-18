@@ -141,6 +141,20 @@ function hardwareFromLocalStatus(status: LocalRuntimeStatusSnapshot | null): Orc
   const sampledAt = status?.sampledAt ?? status?.hardware.sampledAt ?? status?.updatedAt ?? now;
   const telemetryAgeMs = status?.hardware.telemetryAgeMs ?? Math.max(0, now - sampledAt);
   const hostname = status?.hardware.hostname?.trim() || "local";
+  const residentInstances =
+    status?.instances.map((inst) => ({
+      modelId: inst.modelId,
+      canonicalId: inst.canonicalId,
+      aliases: [...inst.aliases],
+      gpuIds: [...inst.gpuIds],
+      requestedContextLength: inst.requestedContextLength ?? inst.contextLength,
+      effectiveContextLength: inst.effectiveContextLength ?? inst.contextLength,
+      parallelSlots: inst.backend === "transformers" ? 1 : Math.max(1, Math.trunc(inst.parallelSlots || 1)),
+      estimatedVramMiB: inst.estimatedVramMiB,
+      activeRequests: inst.activeRequests,
+      status: inst.status,
+      backend: "ancilla-local" as const,
+    })) ?? [];
   const hosts: OrchestratorHardwareHost[] = [
     {
       hostId: normalizeHostSlug(hostname),
@@ -150,6 +164,8 @@ function hardwareFromLocalStatus(status: LocalRuntimeStatusSnapshot | null): Orc
       gpuCount: gpus.length,
       totalGpuVramMiB,
       gpus,
+      ...(status ? { residentInstances } : {}),
+      ...(status?.queueDepth !== undefined ? { queueDepth: status.queueDepth } : {}),
       sampledAt,
       telemetryAgeMs,
       circuitState: "closed",
@@ -266,21 +282,28 @@ export async function buildOrchestratorCatalog(
   const localModelsById = new Map<string, NonNullable<LocalRuntimeStatusSnapshot["models"]>[number]>();
   const residentGpusByModel = new Map<string, number[]>();
   const parallelSlotsByModel = new Map<string, number>();
+  const residentStatusByModel = new Map<string, "starting" | "ready" | "stopping">();
+  const effectiveCtxByModel = new Map<string, number>();
+  let localIdleEvictableVramMiB = 0;
   if (localStatus) {
     for (const m of localStatus.models) {
       localModelsById.set(m.id.toLowerCase(), m);
     }
     for (const inst of localStatus.instances) {
       if (inst.status === "stopping") continue;
+      if (inst.activeRequests === 0) {
+        localIdleEvictableVramMiB += Math.max(0, inst.estimatedVramMiB);
+      }
       const gpus = [...inst.gpuIds];
       const liveSlots = inst.backend === "transformers" ? 1 : Math.max(1, Math.trunc(inst.parallelSlots || 1));
-      residentGpusByModel.set(inst.modelId.toLowerCase(), gpus);
-      residentGpusByModel.set(inst.canonicalId.toLowerCase(), gpus);
-      parallelSlotsByModel.set(inst.modelId.toLowerCase(), liveSlots);
-      parallelSlotsByModel.set(inst.canonicalId.toLowerCase(), liveSlots);
-      for (const alias of inst.aliases) {
-        residentGpusByModel.set(alias.toLowerCase(), gpus);
-        parallelSlotsByModel.set(alias.toLowerCase(), liveSlots);
+      const setKeys = [inst.modelId, inst.canonicalId, ...inst.aliases];
+      for (const k of setKeys) {
+        if (!k) continue;
+        const lk = k.toLowerCase();
+        residentGpusByModel.set(lk, gpus);
+        parallelSlotsByModel.set(lk, liveSlots);
+        residentStatusByModel.set(lk, inst.status);
+        effectiveCtxByModel.set(lk, inst.effectiveContextLength ?? inst.contextLength);
       }
     }
   }
@@ -396,12 +419,47 @@ export async function buildOrchestratorCatalog(
             ? Math.round(raw["estimated_vram_mib"])
             : null;
       const estimatedVramMiB = localMeta ? estimateModelVramMiB(localMeta) : rawEstimatedVram;
+      const clusterHosts = clusterHardware?.hosts ?? [];
+      const targetClusterHost =
+        target.locality === "local"
+          ? clusterHosts.find((h) => h.locality === "local" || h.accountId === "api-mesh-local")
+          : target.locality === "tailnet" && target.accountId
+            ? clusterHosts.find(
+                (h) =>
+                  h.accountId === target.accountId ||
+                  `api-mesh-${h.hostId.toLowerCase()}` === target.accountId!.toLowerCase(),
+              )
+            : undefined;
+      const matchKeys = new Set(
+        [modelId, canonicalId, typeof raw["aliasFor"] === "string" ? raw["aliasFor"] : null, typeof raw["alias_for"] === "string" ? raw["alias_for"] : null]
+          .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+          .map((v) => v.trim().toLowerCase()),
+      );
+      const matchedPeerInstance = targetClusterHost?.residentInstances?.find((inst) => {
+        if (inst.status === "stopping") return false;
+        if (matchKeys.has(inst.modelId.toLowerCase())) return true;
+        if (inst.canonicalId && matchKeys.has(inst.canonicalId.toLowerCase())) return true;
+        return (inst.aliases ?? []).some((a) => matchKeys.has(a.toLowerCase()));
+      });
+      const rawResidentGpus = Array.isArray(raw["residentGpus"])
+        ? raw["residentGpus"]
+        : Array.isArray(raw["resident_gpus"])
+          ? raw["resident_gpus"]
+          : null;
+      const parsedRawResidentGpus = rawResidentGpus
+        ? rawResidentGpus
+            .filter((g): g is number => typeof g === "number" && Number.isFinite(g) && g >= 0)
+            .map((g) => Math.trunc(g))
+        : [];
       const residentGpus =
         target.locality === "local"
           ? (residentGpusByModel.get(modelId.toLowerCase()) ??
               (canonicalId ? residentGpusByModel.get(canonicalId.toLowerCase()) : undefined) ??
-              [])
-          : [];
+              matchedPeerInstance?.gpuIds ??
+              parsedRawResidentGpus)
+          : target.locality === "tailnet"
+            ? (matchedPeerInstance?.gpuIds ?? parsedRawResidentGpus)
+            : [];
       const rawParallelSlots =
         typeof raw["parallelSlots"] === "number" && Number.isFinite(raw["parallelSlots"]) && raw["parallelSlots"] >= 1
           ? Math.trunc(raw["parallelSlots"])
@@ -412,9 +470,51 @@ export async function buildOrchestratorCatalog(
         target.locality === "local"
           ? (parallelSlotsByModel.get(modelId.toLowerCase()) ??
               (canonicalId ? parallelSlotsByModel.get(canonicalId.toLowerCase()) : undefined) ??
+              matchedPeerInstance?.parallelSlots ??
               (localMeta ? (localMeta.backend === "transformers" ? 1 : (localMeta.loadSettings.parallelSlots ?? null)) : null) ??
               rawParallelSlots)
-          : rawParallelSlots;
+          : target.locality === "tailnet"
+            ? (matchedPeerInstance?.parallelSlots ?? rawParallelSlots)
+            : rawParallelSlots;
+      const residentState: "ready" | "starting" | "stopping" | null =
+        target.locality === "local"
+          ? (residentStatusByModel.get(modelId.toLowerCase()) ??
+              (canonicalId ? residentStatusByModel.get(canonicalId.toLowerCase()) : undefined) ??
+              matchedPeerInstance?.status ??
+              (raw["loading"] === true ? "starting" : raw["resident"] === true ? "ready" : null))
+          : target.locality === "tailnet"
+            ? (matchedPeerInstance?.status ??
+                (raw["loading"] === true ? "starting" : raw["resident"] === true ? "ready" : null))
+            : null;
+      const rawEffectiveCtx =
+        typeof raw["effectiveContextLength"] === "number" && Number.isFinite(raw["effectiveContextLength"])
+          ? Math.trunc(raw["effectiveContextLength"])
+          : typeof raw["effective_context_length"] === "number" && Number.isFinite(raw["effective_context_length"])
+            ? Math.trunc(raw["effective_context_length"])
+            : null;
+      const effectiveContextLength =
+        target.locality === "local"
+          ? (effectiveCtxByModel.get(modelId.toLowerCase()) ??
+              (canonicalId ? effectiveCtxByModel.get(canonicalId.toLowerCase()) : undefined) ??
+              matchedPeerInstance?.effectiveContextLength ??
+              rawEffectiveCtx)
+          : target.locality === "tailnet"
+            ? (matchedPeerInstance?.effectiveContextLength ?? rawEffectiveCtx)
+            : null;
+      const hostIdleEvictable =
+        targetClusterHost?.residentInstances !== undefined
+          ? targetClusterHost.residentInstances.reduce(
+              (sum, inst) =>
+                inst.status !== "stopping" && inst.activeRequests === 0 ? sum + Math.max(0, inst.estimatedVramMiB) : sum,
+              0,
+            )
+          : null;
+      const idleEvictableVramMiB =
+        target.locality === "local"
+          ? (localStatus ? localIdleEvictableVramMiB : hostIdleEvictable)
+          : target.locality === "tailnet"
+            ? hostIdleEvictable
+            : null;
 
       const profile = inferAgentCapabilityProfile({
         providerId: target.providerId,
@@ -447,6 +547,18 @@ export async function buildOrchestratorCatalog(
         parallelSlots,
         locality: target.locality,
       });
+      if (target.locality === "local" || target.locality === "tailnet") {
+        profile.residentState = residentState;
+        profile.effectiveContextLength = effectiveContextLength;
+        profile.idleEvictableVramMiB = idleEvictableVramMiB;
+      }
+
+      const isOnDemandLoadable =
+        raw["loadable"] === true ||
+        raw["onDemand"] === true ||
+        raw["on_demand"] === true ||
+        Boolean(localMeta);
+      const unavailableNotReady = raw["ready"] === false && !isOnDemandLoadable;
 
       entries.push({
         refKey,
@@ -459,8 +571,8 @@ export async function buildOrchestratorCatalog(
         displayLabel,
         description,
         locality: target.locality,
-        available: target.available && raw["ready"] !== false,
-        unavailableReason: target.unavailableReason ?? (raw["ready"] === false ? "Model weights not ready" : null),
+        available: target.available && !unavailableNotReady,
+        unavailableReason: target.unavailableReason ?? (unavailableNotReady ? "Model weights not ready" : null),
         isCanonicalDuplicate,
         aliasFor,
         profile,

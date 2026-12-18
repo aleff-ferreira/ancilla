@@ -594,7 +594,10 @@ process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => proce
       const meshPort = typeof addr === "object" && addr ? addr.port : 0;
       const resp = await fetch(`http://127.0.0.1:${meshPort}/api/mesh/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-ancilla-wait-timeout-ms": "0",
+        },
         body: JSON.stringify({ model: "model-b", messages: [{ role: "user", content: "hi" }] }),
       });
       assert.equal(resp.status, 409, "Preserved: handleMeshRequest returns HTTP 409 immediately while model-a is active");

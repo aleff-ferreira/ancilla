@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.50.1:** Migrates the built-in Google Gemini provider to Google Antigravity CLI (`agy acp` / `agy acp --login`) with host-allowlisted direct manifest auto-provisioning and SHA-512 verification, isolated `--gemini-dir` Antigravity auth state, automatic headless code-flow OAuth fallback and callback-URL paste support, and preserved compatibility for custom legacy `gemini` binaries. [Release notes](docs/CHANGELOG.md#0501).
+> **New in 0.51.0:** Adds a file-locked cross-process host runtime registry with borrower leases and VRAM-aware waiter scheduling, resident-aware multi-GPU and Tailscale fleet/mesh orchestration across Orchestrator and Deep Research workers, and live local-hardware model load/unload controls and readiness indicators across Desktop, Web, and the Android companion app. [Release notes](docs/CHANGELOG.md#0510).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

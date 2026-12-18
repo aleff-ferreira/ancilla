@@ -244,7 +244,7 @@ export function classifyPlacementOutcome(
   }
   const errMsg = result?.error ?? (err instanceof Error ? err.message : String(err ?? ""));
   if (
-    /\b409\b|runtime_busy|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|currently loading|stopped before request lease/i.test(
+    /\b409\b|runtime_busy|insufficient_physical_vram|does not physically fit|all gpus are busy|gpus remained busy|cannot evict active model|actively serving|currently loading|stopped before request lease/i.test(
       errMsg,
     ) &&
     !CONTEXT_OVERFLOW_RE.test(errMsg)

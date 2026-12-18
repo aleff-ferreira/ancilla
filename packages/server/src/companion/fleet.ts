@@ -121,14 +121,36 @@ export type FleetModelServerKind =
   | "vllm"
   | "openai";
 
+export interface MeshResidentInstance {
+  modelId: string;
+  canonicalId?: string | null;
+  aliases?: string[];
+  gpuIds: number[];
+  requestedContextLength: number;
+  effectiveContextLength: number;
+  parallelSlots: number;
+  estimatedVramMiB: number;
+  activeRequests: number;
+  status: "starting" | "ready" | "stopping";
+  backend: "ancilla-local" | "unsloth" | "ollama" | "lmstudio" | "vllm" | "openai-compatible";
+}
+
 export interface FleetModelDetails {
   displayName?: string;
   description?: string;
   contextLength?: number;
+  effectiveContextLength?: number;
   canonicalId?: string;
   aliasFor?: string;
   capabilities?: string[];
   ready?: boolean;
+  loadable?: boolean;
+  onDemand?: boolean;
+  resident?: boolean;
+  residentGpus?: number[];
+  activeRequests?: number;
+  loading?: boolean;
+  queueDepth?: number;
   supportedReasoningEfforts?: ReasoningEffort[];
   defaultReasoningEffort?: ReasoningEffort | null;
   supportsTools?: boolean;
@@ -148,6 +170,7 @@ export interface FleetModelServer {
   reachable: boolean;
   models: string[];
   modelDetails?: Record<string, FleetModelDetails>;
+  residentModelIds?: string[];
   activeModel?: string;
   requiresAuth?: boolean;
 }
@@ -164,6 +187,8 @@ export interface FleetMachine {
   ancillaUrl?: string;
   studioUrl?: string;
   modelServers: FleetModelServer[];
+  residentInstances?: MeshResidentInstance[];
+  queueDepth?: number;
   hardware?: FleetHardwareSummary;
   sampledAt?: number;
   telemetryAgeMs?: number;
@@ -565,7 +590,65 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
           .filter((cap): cap is string => typeof cap === "string" && cap.trim().length > 0)
           .map((cap) => cap.trim())
       : [];
-    const ready = typeof rec["ready"] === "boolean" ? rec["ready"] : undefined;
+    const statusStr = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "";
+    const loadedBool = typeof rec["loaded"] === "boolean" ? rec["loaded"] : undefined;
+    const ready =
+      typeof rec["ready"] === "boolean"
+        ? rec["ready"]
+        : loadedBool === true || statusStr === "loaded"
+          ? true
+          : loadedBool === false || statusStr === "unloaded"
+            ? false
+            : undefined;
+    const loadable =
+      typeof rec["loadable"] === "boolean"
+        ? rec["loadable"]
+        : typeof rec["onDemand"] === "boolean"
+          ? rec["onDemand"]
+          : typeof rec["on_demand"] === "boolean"
+            ? rec["on_demand"]
+            : undefined;
+    const onDemand =
+      typeof rec["onDemand"] === "boolean"
+        ? rec["onDemand"]
+        : typeof rec["on_demand"] === "boolean"
+          ? rec["on_demand"]
+          : loadable;
+    const resident =
+      typeof rec["resident"] === "boolean"
+        ? rec["resident"]
+        : loadedBool === true || statusStr === "loaded"
+          ? true
+          : loadedBool === false || statusStr === "unloaded"
+            ? false
+            : undefined;
+    const rawResidentGpus = Array.isArray(rec["residentGpus"])
+      ? rec["residentGpus"]
+      : Array.isArray(rec["resident_gpus"])
+        ? rec["resident_gpus"]
+        : undefined;
+    const residentGpus = rawResidentGpus
+      ? rawResidentGpus
+          .filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0)
+          .map((n) => Math.trunc(n))
+      : undefined;
+    const activeRequests =
+      typeof rec["activeRequests"] === "number" && Number.isFinite(rec["activeRequests"]) && rec["activeRequests"] >= 0
+        ? Math.trunc(rec["activeRequests"])
+        : typeof rec["active_requests"] === "number" &&
+            Number.isFinite(rec["active_requests"]) &&
+            rec["active_requests"] >= 0
+          ? Math.trunc(rec["active_requests"])
+          : undefined;
+    const loading = typeof rec["loading"] === "boolean" ? rec["loading"] : undefined;
+    const queueDepth =
+      typeof rec["queueDepth"] === "number" && Number.isFinite(rec["queueDepth"]) && rec["queueDepth"] >= 0
+        ? Math.trunc(rec["queueDepth"])
+        : typeof rec["queue_depth"] === "number" && Number.isFinite(rec["queue_depth"]) && rec["queue_depth"] >= 0
+          ? Math.trunc(rec["queue_depth"])
+          : undefined;
+    const effectiveContextLength =
+      positiveInt(rec["effectiveContextLength"]) ?? positiveInt(rec["effective_context_length"]);
     const supportedReasoningEfforts = parseReasoningEffortsField(rec);
     const defaultReasoningEffort = parseDefaultReasoningEffortField(rec);
     const supportsTools =
@@ -618,10 +701,18 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     if (displayName) details.displayName = displayName;
     if (descriptionParts.length > 0) details.description = descriptionParts.join(" · ");
     if (contextLength !== undefined) details.contextLength = contextLength;
+    if (effectiveContextLength !== undefined) details.effectiveContextLength = effectiveContextLength;
     if (canonicalId) details.canonicalId = canonicalId;
     if (aliasFor) details.aliasFor = aliasFor;
     if (rawCapabilities.length > 0) details.capabilities = rawCapabilities;
     if (ready !== undefined) details.ready = ready;
+    if (loadable !== undefined) details.loadable = loadable;
+    if (onDemand !== undefined) details.onDemand = onDemand;
+    if (resident !== undefined) details.resident = resident;
+    if (residentGpus !== undefined && residentGpus.length > 0) details.residentGpus = residentGpus;
+    if (activeRequests !== undefined) details.activeRequests = activeRequests;
+    if (loading !== undefined) details.loading = loading;
+    if (queueDepth !== undefined) details.queueDepth = queueDepth;
     if (supportedReasoningEfforts !== undefined) details.supportedReasoningEfforts = supportedReasoningEfforts;
     if (defaultReasoningEffort !== undefined) details.defaultReasoningEffort = defaultReasoningEffort;
     if (supportsTools !== undefined) details.supportsTools = supportsTools;
@@ -690,6 +781,46 @@ export function extractModelMetadataFromOpenAiPayload(rawBody: string): {
     }
     if (target.parallelSlots === undefined && source.parallelSlots !== undefined) {
       target.parallelSlots = source.parallelSlots;
+      changed = true;
+    }
+    if (target.estimatedVramMiB === undefined && source.estimatedVramMiB !== undefined) {
+      target.estimatedVramMiB = source.estimatedVramMiB;
+      changed = true;
+    }
+    if (target.loadable === undefined && source.loadable !== undefined) {
+      target.loadable = source.loadable;
+      changed = true;
+    }
+    if (target.onDemand === undefined && source.onDemand !== undefined) {
+      target.onDemand = source.onDemand;
+      changed = true;
+    }
+    if (target.ready === undefined && source.ready !== undefined) {
+      target.ready = source.ready;
+      changed = true;
+    }
+    if (target.resident === undefined && source.resident !== undefined) {
+      target.resident = source.resident;
+      changed = true;
+    }
+    if (target.residentGpus === undefined && source.residentGpus !== undefined) {
+      target.residentGpus = [...source.residentGpus];
+      changed = true;
+    }
+    if (target.activeRequests === undefined && source.activeRequests !== undefined) {
+      target.activeRequests = source.activeRequests;
+      changed = true;
+    }
+    if (target.loading === undefined && source.loading !== undefined) {
+      target.loading = source.loading;
+      changed = true;
+    }
+    if (target.queueDepth === undefined && source.queueDepth !== undefined) {
+      target.queueDepth = source.queueDepth;
+      changed = true;
+    }
+    if (target.effectiveContextLength === undefined && source.effectiveContextLength !== undefined) {
+      target.effectiveContextLength = source.effectiveContextLength;
       changed = true;
     }
     return changed;
@@ -824,6 +955,96 @@ function extractModelIdsFromOllamaTags(rawBody: string): string[] {
   return ids;
 }
 
+function extractExplicitResidentIdsFromUnslothPayloads(
+  modelsBody: string | null,
+  healthPayloads: Array<Record<string, unknown> | null>,
+  knownModelIds: readonly string[],
+): string[] {
+  const resident = new Set<string>();
+  const addMatch = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    const matched = knownModelIds.find((m) => m.toLowerCase() === lower);
+    resident.add(matched ?? trimmed);
+  };
+
+  if (modelsBody) {
+    const parsed = parseJsonSafe(modelsBody);
+    const data = parsed && Array.isArray(parsed["data"]) ? parsed["data"] : [];
+    for (const item of data) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+      if (!id) continue;
+      const status = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "";
+      const loadedExplicitlyFalse =
+        rec["loaded"] === false || rec["resident"] === false || rec["ready"] === false || status === "unloaded";
+      if (loadedExplicitlyFalse) continue;
+      const hasConfirmedVram =
+        (typeof rec["vramUsedMiB"] === "number" && Number.isFinite(rec["vramUsedMiB"]) && rec["vramUsedMiB"] > 0) ||
+        (typeof rec["vram_used_mib"] === "number" && Number.isFinite(rec["vram_used_mib"]) && rec["vram_used_mib"] > 0) ||
+        (typeof rec["memoryUsedMiB"] === "number" && Number.isFinite(rec["memoryUsedMiB"]) && rec["memoryUsedMiB"] > 0) ||
+        (typeof rec["resident_vram_mib"] === "number" &&
+          Number.isFinite(rec["resident_vram_mib"]) &&
+          rec["resident_vram_mib"] > 0);
+      if (
+        rec["loaded"] === true ||
+        rec["resident"] === true ||
+        rec["ready"] === true ||
+        status === "loaded" ||
+        status === "ready" ||
+        hasConfirmedVram
+      ) {
+        addMatch(id);
+      }
+    }
+  }
+
+  for (const health of healthPayloads) {
+    if (!health) continue;
+    for (const key of ["active_model", "activeModel", "current_model", "currentModel", "model", "loaded_model", "loadedModel"]) {
+      const val = health[key];
+      if (typeof val === "string" && val.trim()) {
+        addMatch(val);
+      } else if (val && typeof val === "object" && !Array.isArray(val)) {
+        const obj = val as Record<string, unknown>;
+        const id =
+          typeof obj["id"] === "string"
+            ? obj["id"]
+            : typeof obj["model"] === "string"
+              ? obj["model"]
+              : typeof obj["name"] === "string"
+                ? obj["name"]
+                : "";
+        if (id.trim() && obj["loaded"] !== false) addMatch(id);
+      }
+    }
+    for (const listKey of ["loaded_models", "loadedModels", "resident_models", "residentModels", "active_models", "activeModels"]) {
+      const arr = health[listKey];
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (typeof item === "string" && item.trim()) {
+          addMatch(item);
+        } else if (item && typeof item === "object" && !Array.isArray(item)) {
+          const obj = item as Record<string, unknown>;
+          const id =
+            typeof obj["id"] === "string"
+              ? obj["id"]
+              : typeof obj["model"] === "string"
+                ? obj["model"]
+                : typeof obj["name"] === "string"
+                  ? obj["name"]
+                  : "";
+          if (id.trim() && obj["loaded"] !== false) addMatch(id);
+        }
+      }
+    }
+  }
+
+  return [...resident];
+}
+
 async function probeUnslothEndpoint(
   rootUrl: string,
   probe: FleetHttpProbeFn,
@@ -833,13 +1054,17 @@ async function probeUnslothEndpoint(
 ): Promise<FleetModelServer | null> {
   const cleanRoot = rootUrl.replace(/\/+$/, "");
   const headers = apiKey ? { authorization: `Bearer ${apiKey}` } : undefined;
-  const [modelsRes, healthRes] = await Promise.all([
-    probe(`${cleanRoot}/v1/models`, timeoutMs, headers),
-    probe(`${cleanRoot}/api/health`, timeoutMs),
+  const probeTimeout = Math.min(timeoutMs, 1_500);
+  const [modelsRes, apiHealthRes, plainHealthRes] = await Promise.all([
+    probe(`${cleanRoot}/v1/models`, probeTimeout, headers),
+    probe(`${cleanRoot}/api/health`, probeTimeout),
+    probe(`${cleanRoot}/health`, probeTimeout),
   ]);
-  const healthJson = healthRes ? parseJsonSafe(healthRes.body) : null;
-  const serviceName = typeof healthJson?.["service"] === "string" ? healthJson["service"] : "";
-  const isUnslothHealth = healthRes?.status === 200 && /unsloth/i.test(serviceName);
+  const apiHealthJson = apiHealthRes?.status === 200 ? parseJsonSafe(apiHealthRes.body) : null;
+  const plainHealthJson = plainHealthRes?.status === 200 ? parseJsonSafe(plainHealthRes.body) : null;
+  const serviceName = typeof apiHealthJson?.["service"] === "string" ? apiHealthJson["service"] : "";
+  const isUnslothHealth =
+    (apiHealthRes?.status === 200 && /unsloth/i.test(serviceName)) || plainHealthRes?.status === 200;
   const modelsAuth = modelsRes?.status === 401 || modelsRes?.status === 403;
   const modelsOk = modelsRes?.status === 200;
 
@@ -848,6 +1073,29 @@ async function probeUnslothEndpoint(
   }
   const parsedMeta = modelsOk && modelsRes ? extractModelMetadataFromOpenAiPayload(modelsRes.body) : { models: [], modelDetails: {} };
   const models = parsedMeta.models;
+  const residentModelIds = extractExplicitResidentIdsFromUnslothPayloads(
+    modelsOk && modelsRes ? modelsRes.body : null,
+    [apiHealthJson, plainHealthJson],
+    models,
+  );
+  const residentSet = new Set(residentModelIds.map((m) => m.toLowerCase()));
+  for (const id of models) {
+    if (residentSet.has(id.toLowerCase())) {
+      const existing = parsedMeta.modelDetails[id] ?? {};
+      parsedMeta.modelDetails[id] = {
+        ...existing,
+        ready: true,
+        resident: true,
+      };
+    } else if (parsedMeta.modelDetails[id]?.resident === undefined) {
+      // Unsloth lists all downloaded models on /v1/models without marking them resident;
+      // only models explicitly reported as loaded/active are considered warm/resident.
+      parsedMeta.modelDetails[id] = {
+        ...parsedMeta.modelDetails[id],
+        resident: false,
+      };
+    }
+  }
   const hasDetails = Object.keys(parsedMeta.modelDetails).length > 0;
   return {
     id: `unsloth:${cleanRoot}`,
@@ -857,7 +1105,8 @@ async function probeUnslothEndpoint(
     reachable: true,
     models,
     ...(hasDetails ? { modelDetails: parsedMeta.modelDetails } : {}),
-    ...(models[0] ? { activeModel: models[0] } : {}),
+    residentModelIds,
+    ...(residentModelIds[0] ? { activeModel: residentModelIds[0] } : {}),
     ...(modelsAuth && !apiKey ? { requiresAuth: true } : {}),
   };
 }
@@ -1033,6 +1282,91 @@ export function parseTelemetryAgeMsFromProbe(
   return 0;
 }
 
+const VALID_RESIDENT_STATUSES = new Set(["starting", "ready", "stopping"]);
+const VALID_RESIDENT_BACKENDS = new Set([
+  "ancilla-local",
+  "unsloth",
+  "ollama",
+  "lmstudio",
+  "vllm",
+  "openai-compatible",
+]);
+
+export function parseMeshResidentInstances(raw: unknown): MeshResidentInstance[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MeshResidentInstance[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const modelId = typeof rec["modelId"] === "string" ? rec["modelId"].trim() : "";
+    if (!modelId) continue;
+    const canonicalId =
+      typeof rec["canonicalId"] === "string" && rec["canonicalId"].trim()
+        ? rec["canonicalId"].trim()
+        : rec["canonicalId"] === null
+          ? null
+          : undefined;
+    const aliases = Array.isArray(rec["aliases"])
+      ? rec["aliases"]
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : undefined;
+    const gpuIds = Array.isArray(rec["gpuIds"])
+      ? rec["gpuIds"]
+          .filter((g): g is number => typeof g === "number" && Number.isFinite(g) && g >= 0)
+          .map((g) => Math.trunc(g))
+      : [];
+    const requestedContextLength =
+      typeof rec["requestedContextLength"] === "number" &&
+      Number.isFinite(rec["requestedContextLength"]) &&
+      rec["requestedContextLength"] >= 0
+        ? Math.trunc(rec["requestedContextLength"])
+        : 0;
+    const effectiveContextLength =
+      typeof rec["effectiveContextLength"] === "number" &&
+      Number.isFinite(rec["effectiveContextLength"]) &&
+      rec["effectiveContextLength"] >= 0
+        ? Math.trunc(rec["effectiveContextLength"])
+        : requestedContextLength;
+    const parallelSlots =
+      typeof rec["parallelSlots"] === "number" && Number.isFinite(rec["parallelSlots"]) && rec["parallelSlots"] >= 1
+        ? Math.trunc(rec["parallelSlots"])
+        : 1;
+    const estimatedVramMiB =
+      typeof rec["estimatedVramMiB"] === "number" &&
+      Number.isFinite(rec["estimatedVramMiB"]) &&
+      rec["estimatedVramMiB"] >= 0
+        ? Math.trunc(rec["estimatedVramMiB"])
+        : 0;
+    const activeRequests =
+      typeof rec["activeRequests"] === "number" &&
+      Number.isFinite(rec["activeRequests"]) &&
+      rec["activeRequests"] >= 0
+        ? Math.trunc(rec["activeRequests"])
+        : 0;
+    const rawStatus = typeof rec["status"] === "string" ? rec["status"].trim() : "";
+    const status = (VALID_RESIDENT_STATUSES.has(rawStatus) ? rawStatus : "ready") as MeshResidentInstance["status"];
+    const rawBackend = typeof rec["backend"] === "string" ? rec["backend"].trim() : "";
+    const backend = (VALID_RESIDENT_BACKENDS.has(rawBackend)
+      ? rawBackend
+      : "ancilla-local") as MeshResidentInstance["backend"];
+    out.push({
+      modelId,
+      ...(canonicalId !== undefined ? { canonicalId } : {}),
+      ...(aliases && aliases.length > 0 ? { aliases } : {}),
+      gpuIds,
+      requestedContextLength,
+      effectiveContextLength,
+      parallelSlots,
+      estimatedVramMiB,
+      activeRequests,
+      status,
+      backend,
+    });
+  }
+  return out;
+}
+
 export interface RegisteredMeshPeerProbeResult {
   origin: string;
   reachable: boolean;
@@ -1044,6 +1378,8 @@ export interface RegisteredMeshPeerProbeResult {
   hardware?: FleetHardwareSummary;
   models: string[];
   modelDetails?: Record<string, FleetModelDetails>;
+  residentInstances?: MeshResidentInstance[];
+  queueDepth?: number;
   openaiBaseUrl?: string;
 }
 
@@ -1103,6 +1439,15 @@ export async function probeRegisteredMeshPeer(
     rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
       ? (rawDetails as Record<string, FleetModelDetails>)
       : undefined;
+  const residentInstances = Array.isArray(meshData["residentInstances"])
+    ? parseMeshResidentInstances(meshData["residentInstances"])
+    : undefined;
+  const queueDepth =
+    typeof meshData["queueDepth"] === "number" &&
+    Number.isFinite(meshData["queueDepth"]) &&
+    meshData["queueDepth"] >= 0
+      ? Math.trunc(meshData["queueDepth"])
+      : undefined;
   const rawOpenAiUrl = typeof meshData["openaiBaseUrl"] === "string" ? meshData["openaiBaseUrl"].trim() : "";
   const openaiBaseUrl = rawOpenAiUrl ? rawOpenAiUrl.replace(/\/+$/, "") : `${cleanOrigin}/api/mesh/v1`;
   const hostname = typeof meshData["hostname"] === "string" && meshData["hostname"].trim() ? meshData["hostname"].trim() : undefined;
@@ -1117,6 +1462,8 @@ export async function probeRegisteredMeshPeer(
     ...(hardware ? { hardware } : {}),
     models,
     ...(modelDetails ? { modelDetails } : {}),
+    ...(residentInstances ? { residentInstances } : {}),
+    ...(queueDepth !== undefined ? { queueDepth } : {}),
     openaiBaseUrl,
   };
 }
@@ -1224,6 +1571,15 @@ export async function probeRemotePeer(
       rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
         ? (rawDetails as Record<string, FleetModelDetails>)
         : undefined;
+    const residentInstances = Array.isArray(meshData["residentInstances"])
+      ? parseMeshResidentInstances(meshData["residentInstances"])
+      : undefined;
+    const queueDepth =
+      typeof meshData["queueDepth"] === "number" &&
+      Number.isFinite(meshData["queueDepth"]) &&
+      meshData["queueDepth"] >= 0
+        ? Math.trunc(meshData["queueDepth"])
+        : undefined;
     const rawOpenAiUrl = typeof meshData["openaiBaseUrl"] === "string" ? meshData["openaiBaseUrl"].trim() : "";
     const meshBaseUrl = rawOpenAiUrl ? rawOpenAiUrl.replace(/\/+$/, "") : `${meshOrigin}/api/mesh/v1`;
     if (models.length > 0) {
@@ -1241,6 +1597,8 @@ export async function probeRemotePeer(
       return {
         ancillaUrl: meshOrigin,
         ...(hardware ? { hardware } : {}),
+        ...(residentInstances ? { residentInstances } : {}),
+        ...(queueDepth !== undefined ? { queueDepth } : {}),
         ...(sampledAt !== undefined ? { sampledAt } : {}),
         ...(telemetryAgeMs !== undefined ? { telemetryAgeMs } : {}),
         rttMs,
@@ -1338,6 +1696,8 @@ export async function discoverTailnetFleet(opts: {
   skipPeerHostIds?: Set<string> | readonly string[];
   preloadedServers?: FleetModelServer[] | Promise<FleetModelServer[]>;
   localRuntimeServer?: FleetModelServer | null;
+  localResidentInstances?: MeshResidentInstance[];
+  localQueueDepth?: number;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<FleetSnapshot> {
   const exec = opts.exec ?? defaultExec;
@@ -1366,18 +1726,23 @@ export async function discoverTailnetFleet(opts: {
       : Promise.resolve(null),
   ]);
 
-  const buildFallbackSelf = async (): Promise<FleetMachine> => ({
-    id: "self",
-    hostname: localHardware.hostname,
-    os: localHardware.platform,
-    online: true,
-    isSelf: true,
-    modelServers: await localServersPromise,
-    hardware: localHardware,
-    sampledAt: localHardware.sampledAt ?? Date.now(),
-    telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
-    rttMs: 0,
-  });
+  const buildFallbackSelf = async (): Promise<FleetMachine> => {
+    const servers = await localServersPromise;
+    return {
+      id: "self",
+      hostname: localHardware.hostname,
+      os: localHardware.platform,
+      online: true,
+      isSelf: true,
+      modelServers: servers,
+      ...(opts.localResidentInstances ? { residentInstances: opts.localResidentInstances } : {}),
+      ...(opts.localQueueDepth !== undefined ? { queueDepth: opts.localQueueDepth } : {}),
+      hardware: localHardware,
+      sampledAt: localHardware.sampledAt ?? Date.now(),
+      telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
+      rttMs: 0,
+    };
+  };
 
   if (!statusResult) {
     const now = Date.now();
@@ -1440,6 +1805,8 @@ export async function discoverTailnetFleet(opts: {
       ancillaUrl?: string;
       studioUrl?: string;
       hardware?: FleetHardwareSummary;
+      residentInstances?: MeshResidentInstance[];
+      queueDepth?: number;
       sampledAt?: number;
       telemetryAgeMs?: number;
       rttMs?: number;
@@ -1495,6 +1862,8 @@ export async function discoverTailnetFleet(opts: {
     ...(ancillaUrl ? { ancillaUrl } : {}),
     ...(studioUrl ? { studioUrl } : {}),
     modelServers: selfModelServers,
+    ...(opts.localResidentInstances ? { residentInstances: opts.localResidentInstances } : {}),
+    ...(opts.localQueueDepth !== undefined ? { queueDepth: opts.localQueueDepth } : {}),
     hardware: localHardware,
     sampledAt: localHardware.sampledAt ?? Date.now(),
     telemetryAgeMs: localHardware.telemetryAgeMs ?? 0,
@@ -1519,6 +1888,8 @@ export async function discoverTailnetFleet(opts: {
       ...(probed?.ancillaUrl ? { ancillaUrl: probed.ancillaUrl } : {}),
       ...(probed?.studioUrl ? { studioUrl: probed.studioUrl } : {}),
       ...(probed?.hardware ? { hardware: probed.hardware } : {}),
+      ...(probed?.residentInstances ? { residentInstances: probed.residentInstances } : {}),
+      ...(probed?.queueDepth !== undefined ? { queueDepth: probed.queueDepth } : {}),
       ...(probed?.sampledAt !== undefined ? { sampledAt: probed.sampledAt } : {}),
       ...(probed?.telemetryAgeMs !== undefined ? { telemetryAgeMs: probed.telemetryAgeMs } : {}),
       ...(probed?.rttMs !== undefined ? { rttMs: probed.rttMs } : {}),
@@ -1557,6 +1928,8 @@ export async function discoverProvidersSnapshot(opts: {
   skipFallbackOnMeshTimeout?: boolean;
   skipPeerHostIds?: Set<string> | readonly string[];
   localRuntimeServer?: FleetModelServer | null;
+  localResidentInstances?: MeshResidentInstance[];
+  localQueueDepth?: number;
   backendApiKeys?: Partial<Record<FleetModelServerKind, string>>;
 } = {}): Promise<LocalProviderDiscoverySnapshot> {
   const localServersPromise = discoverLocalModelServers({

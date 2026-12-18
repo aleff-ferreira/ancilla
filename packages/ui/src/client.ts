@@ -83,6 +83,21 @@ export interface DiscoveredHardwareSummary {
   gpus: DiscoveredGpuInfo[];
 }
 
+export interface MeshResidentInstanceInfo {
+  modelId: string;
+  canonicalId: string;
+  aliases: string[];
+  gpuIds: number[];
+  requestedContextLength?: number;
+  effectiveContextLength?: number;
+  contextLength?: number;
+  parallelSlots: number;
+  estimatedVramMiB: number;
+  activeRequests: number;
+  status: "starting" | "ready" | "stopping" | "unloading";
+  backend?: string;
+}
+
 export interface DiscoveredModelServer {
   id: string;
   kind: "ancilla-local" | "ancilla-mesh" | "unsloth" | "media" | "ollama" | "lmstudio" | "vllm" | "openai";
@@ -92,6 +107,8 @@ export interface DiscoveredModelServer {
   models: string[];
   activeModel?: string;
   requiresAuth?: boolean;
+  residentInstances?: MeshResidentInstanceInfo[];
+  queueDepth?: number;
 }
 
 export interface LocalRuntimeModelInfo {
@@ -121,6 +138,9 @@ export interface LocalRuntimeInstanceInfo {
   pid: number | null;
   gpuIds: number[];
   contextLength: number;
+  requestedContextLength?: number;
+  effectiveContextLength?: number;
+  fitAdjusted?: boolean;
   parallelSlots: number;
   kvCacheType?: string;
   estimatedVramMiB: number;
@@ -128,6 +148,8 @@ export interface LocalRuntimeInstanceInfo {
   startedAt: number;
   lastUsedAt: number;
   activeRequests: number;
+  ownerPid?: number | null;
+  sharedSibling?: boolean;
 }
 
 export interface LocalRuntimeStatusView {
@@ -167,6 +189,8 @@ export interface LocalRuntimeStatusView {
   };
   models: LocalRuntimeModelInfo[];
   instances: LocalRuntimeInstanceInfo[];
+  queueDepth?: number;
+  sampledAt?: number;
   updatedAt: number;
 }
 
@@ -200,6 +224,8 @@ export interface DiscoveredFleetMachine {
   studioUrl?: string;
   modelServers: DiscoveredModelServer[];
   hardware?: DiscoveredHardwareSummary;
+  residentInstances?: MeshResidentInstanceInfo[];
+  queueDepth?: number;
 }
 
 export interface CompanionFleetSnapshot {
@@ -211,6 +237,8 @@ export interface CompanionFleetSnapshot {
   selfMachineId?: string;
   localHardware: DiscoveredHardwareSummary;
   machines: DiscoveredFleetMachine[];
+  residentInstances?: MeshResidentInstanceInfo[];
+  queueDepth?: number;
   updatedAt: number;
   error?: string;
 }
@@ -413,6 +441,20 @@ export interface AncillaClient {
   decideCompanionApproval?(approvalId: string, allow: boolean): Promise<CompanionApprovalDecideResult>;
   listCompanionApprovals?(): Promise<PendingAuthorizationView[]>;
   localRuntime?<T>(httpVerb: "GET" | "POST" | "PATCH", apiRoute: string, requestPayload?: unknown): Promise<T>;
+  getLocalRuntimeStatus?(options?: { refresh?: boolean }): Promise<LocalRuntimeStatusView>;
+  loadLocalModel?(input: {
+    model: string;
+    gpuIds?: number[];
+    contextLength?: number;
+    parallelSlots?: number;
+    kvCacheType?: string;
+    keepExisting?: boolean;
+  }): Promise<{ ok: boolean; instance?: LocalRuntimeInstanceInfo; status?: LocalRuntimeStatusView }>;
+  unloadLocalModel?(input: {
+    model?: string;
+    instanceKey?: string;
+    all?: boolean;
+  }): Promise<{ ok: boolean; unloaded?: number; status?: LocalRuntimeStatusView }>;
   browser?<T>(httpVerb: "GET" | "POST" | "PATCH" | "DELETE", apiRoute: string, requestPayload?: unknown): Promise<T>;
   voiceSocketUrl?(): string | null;
   prepareVoiceSocket?(): Promise<void> | void;
@@ -541,6 +583,33 @@ export function parseModelList(rawPayload: unknown): ModelOption[] {
         : hasEmptySupportedEfforts && (isConversational === false || supportsTools === false || modelFamily === "cellgemma" || /cellgemma/i.test(id))
           ? false
           : undefined;
+    const ready = typeof r.ready === "boolean" ? r.ready : undefined;
+    const resident = typeof r.resident === "boolean" ? r.resident : undefined;
+    const residentGpus = Array.isArray(r.residentGpus)
+      ? r.residentGpus.filter((g): g is number => typeof g === "number" && Number.isFinite(g))
+      : undefined;
+    const activeRequests = typeof r.activeRequests === "number" && Number.isFinite(r.activeRequests)
+      ? Math.max(0, Math.floor(r.activeRequests))
+      : undefined;
+    const loading = typeof r.loading === "boolean" ? r.loading : undefined;
+    const queueDepth = typeof r.queueDepth === "number" && Number.isFinite(r.queueDepth)
+      ? Math.max(0, Math.floor(r.queueDepth))
+      : undefined;
+    const effectiveContextLength = typeof r.effectiveContextLength === "number" && Number.isFinite(r.effectiveContextLength)
+      ? Math.max(0, Math.floor(r.effectiveContextLength))
+      : r.effectiveContextLength === null
+        ? null
+        : undefined;
+    const estimatedVramMiB = typeof r.estimatedVramMiB === "number" && Number.isFinite(r.estimatedVramMiB)
+      ? Math.max(0, Math.floor(r.estimatedVramMiB))
+      : r.estimatedVramMiB === null
+        ? null
+        : undefined;
+    const peerHostname = typeof r.peerHostname === "string" && r.peerHostname.trim().length > 0
+      ? r.peerHostname.trim()
+      : r.peerHostname === null
+        ? null
+        : undefined;
 
     catalogOptions.push({
       modelId: id,
@@ -559,6 +628,15 @@ export function parseModelList(rawPayload: unknown): ModelOption[] {
       ...(isConversational !== undefined ? { isConversational } : {}),
       ...(modelFamily !== undefined ? { modelFamily } : {}),
       ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
+      ...(ready !== undefined ? { ready } : {}),
+      ...(resident !== undefined ? { resident } : {}),
+      ...(residentGpus !== undefined ? { residentGpus } : {}),
+      ...(activeRequests !== undefined ? { activeRequests } : {}),
+      ...(loading !== undefined ? { loading } : {}),
+      ...(queueDepth !== undefined ? { queueDepth } : {}),
+      ...(effectiveContextLength !== undefined ? { effectiveContextLength } : {}),
+      ...(estimatedVramMiB !== undefined ? { estimatedVramMiB } : {}),
+      ...(peerHostname !== undefined ? { peerHostname } : {}),
     });
   }
   return catalogOptions;

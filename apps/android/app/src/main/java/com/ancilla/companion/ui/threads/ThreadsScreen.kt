@@ -42,6 +42,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,7 +61,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewFontScale
 import androidx.compose.ui.unit.dp
+import com.ancilla.companion.core.model.LocalRuntimeStatusView
 import com.ancilla.companion.core.model.OrchestratorRunSummary
+import com.ancilla.companion.core.model.ResidentInstanceView
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.AncillaHaloMark
@@ -165,6 +168,8 @@ fun ThreadsScreen(
     onNewConversation: () -> Unit,
     onSelectSession: (String) -> Unit,
     onOpenRunMonitor: () -> Unit = {},
+    onLoadModel: ((String) -> Unit)? = null,
+    onUnloadModel: ((String?) -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
     val colors = LocalAncillaColors.current
@@ -225,6 +230,24 @@ fun ThreadsScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
+            }
+        }
+
+        val localRuntime = state.localRuntime
+        val peerMachinesWithResidents = state.fleet?.machines.orEmpty().filter { m ->
+            !m.isSelf && (m.residentInstances.isNotEmpty() || m.modelServers.any { it.residentInstances.isNotEmpty() })
+        }
+        if (localRuntime != null || peerMachinesWithResidents.isNotEmpty() || !state.activeDesktopModel.isNullOrBlank()) {
+            item(key = "threads_runtime_readiness") {
+                ThreadsRuntimeReadinessCard(
+                    localRuntime = localRuntime,
+                    localRuntimeBusy = state.localRuntimeBusy,
+                    activeDesktopModel = state.activeDesktopModel,
+                    peerMachines = peerMachinesWithResidents,
+                    colors = colors,
+                    onLoadModel = onLoadModel,
+                    onUnloadModel = onUnloadModel,
+                )
             }
         }
 
@@ -645,6 +668,158 @@ private fun ThreadPill(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ThreadsRuntimeReadinessCard(
+    localRuntime: LocalRuntimeStatusView?,
+    localRuntimeBusy: Boolean,
+    activeDesktopModel: String?,
+    peerMachines: List<com.ancilla.companion.core.model.FleetMachineView>,
+    colors: AncillaExtendedColors,
+    onLoadModel: ((String) -> Unit)?,
+    onUnloadModel: ((String?) -> Unit)?,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaCardSurface(
+                cornerRadius = AncillaRadii.runCard,
+                containerColor = colors.bgRaised,
+                borderColor = colors.border,
+                colors = colors,
+            ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Model Readiness",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.fg,
+                )
+                activeDesktopModel?.takeIf { it.isNotBlank() }?.let { active ->
+                    ThreadPill(
+                        text = active,
+                        containerColor = colors.brandSoft.compositeOver(colors.bgRaised),
+                        contentColor = colors.brandText,
+                        borderColor = colors.brandLine,
+                    )
+                }
+            }
+            val instances = localRuntime?.instances.orEmpty()
+            if (instances.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (inst in instances) {
+                        val vram = if (inst.estimatedVramMiB >= 1024) {
+                            String.format(java.util.Locale.US, "%.1f GB", inst.estimatedVramMiB / 1024.0)
+                        } else if (inst.estimatedVramMiB > 0) {
+                            "${inst.estimatedVramMiB} MiB"
+                        } else {
+                            ""
+                        }
+                        val stateWord = when {
+                            inst.status == "starting" -> "Loading"
+                            inst.activeRequests > 0 -> "Busy (${inst.activeRequests})"
+                            else -> "Loaded"
+                        }
+                        val gpuLabel = if (inst.gpuIds.isNotEmpty()) " · GPU ${inst.gpuIds.joinToString(",")}" else ""
+                        val vramLabel = if (vram.isNotEmpty()) " · $vram" else ""
+                        ThreadPill(
+                            text = "$stateWord: ${inst.modelId}$gpuLabel$vramLabel",
+                            containerColor = if (inst.status == "starting") {
+                                colors.warnSoft.compositeOver(colors.bgRaised)
+                            } else {
+                                colors.okSoft.compositeOver(colors.bgRaised)
+                            },
+                            contentColor = if (inst.status == "starting") colors.warnText else colors.okText,
+                            borderColor = (if (inst.status == "starting") colors.warn else colors.ok).copy(alpha = 0.35f),
+                        )
+                        if (onUnloadModel != null) {
+                            OutlinedButton(
+                                onClick = { onUnloadModel(inst.modelId) },
+                                enabled = !localRuntimeBusy,
+                                border = BorderStroke(1.dp, colors.border),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 32.dp),
+                            ) {
+                                Text("Unload", style = MaterialTheme.typography.labelSmall, color = colors.fg)
+                            }
+                        }
+                    }
+                }
+            } else if (localRuntime != null) {
+                Text(
+                    text = "No local models resident (cold models auto-load on demand).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
+            if ((localRuntime?.queueDepth ?: 0) > 0) {
+                ThreadPill(
+                    text = "${localRuntime?.queueDepth} queued",
+                    containerColor = colors.warnSoft.compositeOver(colors.bgRaised),
+                    contentColor = colors.warnText,
+                    borderColor = colors.warn.copy(alpha = 0.35f),
+                )
+            }
+            val coldModels = localRuntime?.models.orEmpty().filter { m ->
+                instances.none { it.modelId == m.id || it.canonicalId == m.canonicalId || m.id in it.aliases }
+            }
+            if (coldModels.isNotEmpty() && onLoadModel != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (m in coldModels.take(4)) {
+                        OutlinedButton(
+                            onClick = { onLoadModel(m.id) },
+                            enabled = !localRuntimeBusy,
+                            border = BorderStroke(1.dp, colors.border),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) {
+                            Text(
+                                text = "Load ${m.displayName.ifBlank { m.id }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.brandText,
+                            )
+                        }
+                    }
+                }
+            }
+            for (peer in peerMachines) {
+                val peerInstances = (peer.residentInstances + peer.modelServers.flatMap { it.residentInstances })
+                    .distinctBy { "${it.modelId}:${it.gpuIds.joinToString(",")}" }
+                if (peerInstances.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (inst in peerInstances.take(4)) {
+                            val gpu = if (inst.gpuIds.isNotEmpty()) " GPU ${inst.gpuIds.joinToString(",")}" else ""
+                            ThreadPill(
+                                text = "Peer ${peer.hostname}: ${inst.modelId}$gpu",
+                                containerColor = colors.cyberSoft.compositeOver(colors.bgRaised),
+                                contentColor = colors.cyberText,
+                                borderColor = colors.cyberLine,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

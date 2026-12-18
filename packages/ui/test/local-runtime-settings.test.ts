@@ -150,8 +150,9 @@ describe("LocalRuntimeSection settings UI", () => {
     assert.match(html, /GPU 0: RTX 4090/);
     assert.match(html, /GPU 1: RTX 4090/);
     assert.match(html, /Resident GPU instances/);
-    assert.match(html, /64K ctx · 2 slots · :41234/);
+    assert.match(html, /22\.0 GB · 64K eff ctx · 2 slots · :41234/);
     assert.match(html, /Loaded · GPU 0/);
+    assert.match(html, /Cold \(auto-loads\)/);
     assert.match(html, /cellgemma/);
     assert.match(html, /Stable \(pinned\)/);
     assert.match(html, /Auto co-host \(preserve KV\)/);
@@ -196,5 +197,59 @@ describe("LocalRuntimeSection settings UI", () => {
     assert.match(html, /llama-b13097-bin-ubuntu-cuda-13\.5-x64\.tar\.gz/);
     assert.match(html, /Install b13097/);
     assert.match(html, /Update available: b13097/);
+  });
+
+  it("renders loading, busy, queued, and fit-adjusted context readiness pills", () => {
+    const html = renderSection({
+      localRt: sampleStatus({
+        queueDepth: 2,
+        instances: [
+          {
+            instanceId: "inst-1",
+            modelId: "qwen4",
+            canonicalId: "unsloth/Qwen3.5-35B-A3B-GGUF",
+            aliases: [],
+            backend: "llama.cpp",
+            port: 41234,
+            pid: 9999,
+            gpuIds: [0],
+            contextLength: 32768,
+            requestedContextLength: 65536,
+            effectiveContextLength: 32768,
+            fitAdjusted: true,
+            parallelSlots: 2,
+            estimatedVramMiB: 16384,
+            status: "ready",
+            startedAt: 1000,
+            lastUsedAt: 2000,
+            activeRequests: 2,
+            sharedSibling: true,
+          },
+          {
+            instanceId: "inst-2",
+            modelId: "cellgemma",
+            canonicalId: "unsloth/CellGemma-27B",
+            aliases: [],
+            backend: "transformers",
+            port: 41235,
+            pid: 9998,
+            gpuIds: [1],
+            contextLength: 8192,
+            effectiveContextLength: 8192,
+            parallelSlots: 1,
+            estimatedVramMiB: 18432,
+            status: "starting",
+            startedAt: 1500,
+            lastUsedAt: 1500,
+            activeRequests: 0,
+          },
+        ],
+      }),
+    });
+    assert.match(html, /2 queued/);
+    assert.match(html, /Busy \(2 active\)/);
+    assert.match(html, /Loading\.\.\./);
+    assert.match(html, /Shared/);
+    assert.match(html, /32K eff ctx \(fit from 64K\)/);
   });
 });

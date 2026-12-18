@@ -165,6 +165,15 @@ function fillRow(winner: ModelOption, other: ModelOption): ModelOption {
   const modelFamily = winner.modelFamily ?? other.modelFamily;
   const defaultReasoningEffort = winner.defaultReasoningEffort ?? other.defaultReasoningEffort;
   const supportsReasoning = winner.supportsReasoning ?? other.supportsReasoning;
+  const ready = winner.ready ?? other.ready;
+  const resident = winner.resident ?? other.resident;
+  const residentGpus = winner.residentGpus ?? other.residentGpus;
+  const activeRequests = winner.activeRequests ?? other.activeRequests;
+  const loading = winner.loading ?? other.loading;
+  const queueDepth = winner.queueDepth ?? other.queueDepth;
+  const effectiveContextLength = winner.effectiveContextLength ?? other.effectiveContextLength;
+  const estimatedVramMiB = winner.estimatedVramMiB ?? other.estimatedVramMiB;
+  const peerHostname = winner.peerHostname ?? other.peerHostname;
   if (
     efforts === winner.efforts &&
     contextLimit === winner.contextLimit &&
@@ -175,7 +184,16 @@ function fillRow(winner: ModelOption, other: ModelOption): ModelOption {
     isConversational === winner.isConversational &&
     modelFamily === winner.modelFamily &&
     defaultReasoningEffort === winner.defaultReasoningEffort &&
-    supportsReasoning === winner.supportsReasoning
+    supportsReasoning === winner.supportsReasoning &&
+    ready === winner.ready &&
+    resident === winner.resident &&
+    residentGpus === winner.residentGpus &&
+    activeRequests === winner.activeRequests &&
+    loading === winner.loading &&
+    queueDepth === winner.queueDepth &&
+    effectiveContextLength === winner.effectiveContextLength &&
+    estimatedVramMiB === winner.estimatedVramMiB &&
+    peerHostname === winner.peerHostname
   ) {
     return winner;
   }
@@ -191,6 +209,15 @@ function fillRow(winner: ModelOption, other: ModelOption): ModelOption {
     ...(modelFamily === undefined ? {} : { modelFamily }),
     ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
     ...(supportsReasoning === undefined ? {} : { supportsReasoning }),
+    ...(ready === undefined ? {} : { ready }),
+    ...(resident === undefined ? {} : { resident }),
+    ...(residentGpus === undefined ? {} : { residentGpus }),
+    ...(activeRequests === undefined ? {} : { activeRequests }),
+    ...(loading === undefined ? {} : { loading }),
+    ...(queueDepth === undefined ? {} : { queueDepth }),
+    ...(effectiveContextLength === undefined ? {} : { effectiveContextLength }),
+    ...(estimatedVramMiB === undefined ? {} : { estimatedVramMiB }),
+    ...(peerHostname === undefined ? {} : { peerHostname }),
   };
 }
 
@@ -430,6 +457,15 @@ export interface ModelChoice {
   supportsTools?: boolean;
   isConversational?: boolean;
   supportsReasoning?: boolean;
+  ready?: boolean;
+  resident?: boolean;
+  residentGpus?: number[];
+  activeRequests?: number;
+  loading?: boolean;
+  queueDepth?: number;
+  effectiveContextLength?: number | null;
+  estimatedVramMiB?: number | null;
+  peerHostname?: string | null;
 }
 
 function contributorNote(description: string | null): boolean {
@@ -460,7 +496,76 @@ function modelChoice(model: ModelOption, selected: boolean): ModelChoice {
     ...(model.supportsTools !== undefined ? { supportsTools: model.supportsTools } : {}),
     ...(model.isConversational !== undefined ? { isConversational: model.isConversational } : {}),
     ...(model.supportsReasoning !== undefined ? { supportsReasoning: model.supportsReasoning } : {}),
+    ...(model.ready !== undefined ? { ready: model.ready } : {}),
+    ...(model.resident !== undefined ? { resident: model.resident } : {}),
+    ...(model.residentGpus !== undefined ? { residentGpus: model.residentGpus } : {}),
+    ...(model.activeRequests !== undefined ? { activeRequests: model.activeRequests } : {}),
+    ...(model.loading !== undefined ? { loading: model.loading } : {}),
+    ...(model.queueDepth !== undefined ? { queueDepth: model.queueDepth } : {}),
+    ...(model.effectiveContextLength !== undefined ? { effectiveContextLength: model.effectiveContextLength } : {}),
+    ...(model.estimatedVramMiB !== undefined ? { estimatedVramMiB: model.estimatedVramMiB } : {}),
+    ...(model.peerHostname !== undefined ? { peerHostname: model.peerHostname } : {}),
   };
+}
+
+export interface ModelReadinessPill {
+  label: string;
+  tone: "ready" | "loading" | "busy" | "queued" | "peer" | "cold" | "meta";
+}
+
+function formatReadinessVram(mib: number): string {
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MiB`;
+}
+
+function formatReadinessCtx(tokens: number): string {
+  if (tokens >= 1024) {
+    const k = tokens / 1024;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+  return `${tokens}`;
+}
+
+export function modelReadinessPills(input: {
+  ready?: boolean;
+  resident?: boolean;
+  residentGpus?: readonly number[];
+  activeRequests?: number;
+  loading?: boolean;
+  queueDepth?: number;
+  effectiveContextLength?: number | null;
+  estimatedVramMiB?: number | null;
+  peerHostname?: string | null;
+}): ModelReadinessPill[] {
+  const pills: ModelReadinessPill[] = [];
+  const active = input.activeRequests ?? 0;
+  const queued = input.queueDepth ?? 0;
+  const gpus = input.residentGpus ?? [];
+  const isResident = input.resident === true || input.ready === true;
+
+  if (input.peerHostname) {
+    pills.push({ label: `Peer: ${input.peerHostname}`, tone: "peer" });
+  }
+
+  if (input.loading === true) {
+    pills.push({ label: "Loading...", tone: "loading" });
+  } else if (active > 0) {
+    pills.push({ label: `Busy (${active} active)`, tone: "busy" });
+  } else if (queued > 0) {
+    pills.push({ label: queued === 1 ? "Queued" : `Queued (${queued})`, tone: "queued" });
+  } else if (isResident) {
+    const gpuTag = gpus.length > 0 ? ` · GPU ${gpus.join(",")}` : "";
+    pills.push({ label: `Loaded${gpuTag}`, tone: "ready" });
+  } else if (input.resident === false || input.ready === false) {
+    pills.push({ label: "Cold (auto-loads)", tone: "cold" });
+  }
+
+  if (isResident && typeof input.estimatedVramMiB === "number" && input.estimatedVramMiB > 0) {
+    pills.push({ label: formatReadinessVram(input.estimatedVramMiB), tone: "meta" });
+  }
+  if (isResident && typeof input.effectiveContextLength === "number" && input.effectiveContextLength > 0) {
+    pills.push({ label: `${formatReadinessCtx(input.effectiveContextLength)} eff ctx`, tone: "meta" });
+  }
+  return pills;
 }
 
 /** What a pinned model's absence from the list means: another account's list offers it, the user tried it, or the list says so or says nothing. */

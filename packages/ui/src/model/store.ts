@@ -11,6 +11,7 @@ import type {
   ResearchRunView, ResearchSettings, ShellRun, SkillEntry,
   TitleSettings, YoloSettings,
 } from "../types.js";
+import type { LocalRuntimeStatusView } from "../client.js";
 import type { EchoAttachment, ThreadFold } from "./fold.js";
 import { loadPersistedOrchestratorDraft, type OrchestratorDraftState } from "./orchestrator.js";
 import type { ResearchStopAction, ResearchTyped } from "./research.js";
@@ -344,6 +345,8 @@ export interface AppState {
   readonly ambientKeyOverrides: Record<string, string[]>;
   readonly remoteDeployment: boolean;
   readonly sourceOfferUrl: string | null;
+  readonly localRuntime: LocalRuntimeStatusView | null;
+  readonly localRuntimeRev: number;
   readonly providerQuotas: import("../types.js").ProviderQuotaView[];
   readonly providerLogin: ProviderAccountLoginState | null;
   readonly skipMuseOnboarding: boolean;
@@ -467,6 +470,8 @@ export function initialState(prefs: Prefs): AppState {
     ambientKeyOverrides: {},
     remoteDeployment: false,
     sourceOfferUrl: null,
+    localRuntime: null,
+    localRuntimeRev: 0,
     providerQuotas: [],
     providerLogin: null,
     skipMuseOnboarding: false,

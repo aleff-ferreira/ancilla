@@ -1,4 +1,18 @@
-import { ResearchFailure, type ModelClient, type ModelRequest, type ModelResponse, type ModelRole, type ResearchModelIds, type TokenUsage } from "@ancilla/daemon";
+import {
+  ResearchFailure,
+  type ModelClient,
+  type ModelRequest,
+  type ModelResponse,
+  type ModelRole,
+  type OrchestratorAgentSelection,
+  type PlacementCoordinator,
+  type PlacementLeaseGrant,
+  type PlacementLeaseOutcome,
+  type ProviderId,
+  type ResearchModelIds,
+  type TokenUsage,
+} from "@ancilla/daemon";
+import { isNonRetryable409Body } from "../voice/brain.js";
 import { maxExecPromptChars, modelIdForRole } from "./execModelClient.js";
 import { DEFAULT_RESEARCH_STARTUP_MS, describeMs, raceStartup } from "./startup.js";
 import { failureKindOf, kindOfTurnError, planApproval, runTurn, type SessionNotificationHandler, type TurnClock, type TurnSession } from "./turn.js";
@@ -24,7 +38,12 @@ export interface ControlSessionHost {
    * sidebar. `giveUp` is aborted when the caller stopped waiting for the start (a stop, or the startup allowance),
    * so the host side knows the session it is still opening has no one behind it.
    */
-  startControlSession(modelId: string | null, giveUp?: AbortSignal): Promise<TurnSession>;
+  startControlSession(
+    modelId: string | null,
+    giveUp?: AbortSignal,
+    override?: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] },
+  ): Promise<TurnSession>;
+  resolveEndpointForAccount?(providerId: ProviderId, accountId: string | null): DirectControlEndpoint | null;
   /** Delivers that session's host notifications until the returned function is called. */
   subscribe(sessionId: string, handler: SessionNotificationHandler): () => void;
   log?(message: string): void;
@@ -84,6 +103,17 @@ export interface MuseSessionModelClientOptions {
   startupMs?: number | (() => number);
   /** Optional tool-less OpenAI-compatible endpoint for control completions (`brief`/`supervisor` GBNF JSON schema + `enable_thinking: false`). */
   directEndpoint?: DirectControlEndpoint | null;
+  /** Optional placement coordinator wiring for GPU residency/VRAM/Tailnet peer overflow. */
+  placement?: {
+    coordinator: PlacementCoordinator;
+    runId?: string;
+    providerId: ProviderId;
+    preferredAccountId: string | null;
+    resolveCandidates: (modelId: string | null) => OrchestratorAgentSelection[];
+    leaseTimeoutMs?: number;
+  } | null;
+  /** Optional retry delays for direct control completions on 503 / retryable 409. */
+  directRetryDelaysMs?: readonly number[];
 }
 
 /** Rejects with `cancelled` when `signal` fires while `started()` is still false; settles with `call` otherwise. */
@@ -177,31 +207,61 @@ export class MuseSessionModelClient implements ModelClient {
         : {}),
       ...(endpoint.local !== false ? { chat_template_kwargs: { enable_thinking: false } } : {}),
     };
-    let response: Response;
-    try {
-      response = await doFetch(`${endpoint.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
-          ...(endpoint.headers ?? {}),
-        },
-        body: JSON.stringify(body),
-        redirect: "manual",
-        signal,
-      });
-    } catch (error) {
-      if (request.signal.aborted) {
-        throw new ResearchFailure("cancelled", "The run was stopped during the control call.");
+    const retryDelays = this.options.directRetryDelaysMs ?? [250, 750];
+    let response!: Response;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        response = await doFetch(`${endpoint.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
+            ...(endpoint.headers ?? {}),
+          },
+          body: JSON.stringify(body),
+          redirect: "manual",
+          signal,
+        });
+      } catch (error) {
+        if (request.signal.aborted) {
+          throw new ResearchFailure("cancelled", "The run was stopped during the control call.");
+        }
+        if (timeout.aborted) {
+          throw new ResearchFailure("timeout", "The direct control endpoint did not answer in time.");
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        throw new ResearchFailure(failureKindOf(message) === "other" ? "unavailable" : failureKindOf(message), message);
       }
-      if (timeout.aborted) {
-        throw new ResearchFailure("timeout", "The direct control endpoint did not answer in time.");
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      throw new ResearchFailure(failureKindOf(message) === "other" ? "unavailable" : failureKindOf(message), message);
-    }
-    if (!response.ok) {
+      if (response.ok) break;
       const detail = await response.text().catch(() => "");
+      const retryableBusy =
+        response.status === 503 ||
+        (response.status === 409 && !isNonRetryable409Body(detail));
+      if (retryableBusy && attempt < retryDelays.length && !signal.aborted) {
+        const waitMs = retryDelays[attempt] ?? 250;
+        await new Promise<void>((resolve) => {
+          if (waitMs <= 0) {
+            resolve();
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, waitMs);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        if (request.signal.aborted) {
+          throw new ResearchFailure("cancelled", "The run was stopped during the control call.");
+        }
+        if (timeout.aborted) {
+          throw new ResearchFailure("timeout", "The direct control endpoint did not answer in time.");
+        }
+        continue;
+      }
       if (response.status === 401 || response.status === 403) {
         throw new ResearchFailure("auth", `control endpoint refused (${response.status}): ${detail.slice(0, 200)}`);
       }
@@ -241,17 +301,137 @@ export class MuseSessionModelClient implements ModelClient {
     if (request.signal.aborted) {
       throw new ResearchFailure("cancelled", "The run was stopped before the model call started.");
     }
-    if (this.options.directEndpoint) {
-      return this.directComplete(this.options.directEndpoint, request, modelId);
+    const placement = this.options.placement;
+    if (!placement || placement.providerId !== "api") {
+      return this.executePlacedTurn(request, modelId, undefined);
+    }
+
+    const excludeHostIds: string[] = [];
+    const excludeAccountIds: (string | null)[] = [];
+    const maxAttempts = 2;
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (request.signal.aborted) {
+        throw new ResearchFailure("cancelled", "The run was stopped before the model call started.");
+      }
+      const candidates = placement.resolveCandidates(modelId);
+      const effectiveCandidates: OrchestratorAgentSelection[] =
+        candidates.length > 0
+          ? candidates
+          : [{ providerId: placement.providerId, accountId: placement.preferredAccountId, modelId: modelId ?? "" }];
+      let grant: PlacementLeaseGrant;
+      try {
+        grant = await placement.coordinator.acquireLease({
+          runId: placement.runId ?? "research",
+          dispatchId: `research:${request.role}:${Date.now()}:${attempt}`,
+          epoch: 0,
+          hint: {
+            canonicalModelId: modelId,
+            requiresVisionInputs: false,
+            requiresTools: false,
+            estimatedVramMiB: null,
+            preferredAccountId: placement.preferredAccountId,
+            allowCrossHostOverflow: true,
+          },
+          candidates: effectiveCandidates,
+          timeoutMs: placement.leaseTimeoutMs ?? Math.min(request.timeoutMs, 30_000),
+          excludeHostIds,
+          excludeAccountIds,
+          signal: request.signal,
+        });
+      } catch (leaseErr) {
+        if (lastError) throw lastError;
+        if (request.signal.aborted) {
+          throw new ResearchFailure("cancelled", "The run was stopped while waiting for placement.");
+        }
+        const msg = leaseErr instanceof Error ? leaseErr.message : String(leaseErr);
+        throw new ResearchFailure("unavailable", msg);
+      }
+
+      if (
+        attempt > 0 &&
+        excludeHostIds.includes(grant.hostId) &&
+        excludeAccountIds.includes(grant.selected.accountId)
+      ) {
+        await grant.release("cancelled").catch(() => undefined);
+        break;
+      }
+
+      let outcome: PlacementLeaseOutcome = "ok";
+      try {
+        const res = await this.executePlacedTurn(request, grant.selected.modelId || modelId, {
+          providerId: grant.selected.providerId,
+          accountId: grant.selected.accountId,
+          gpuIds: grant.gpuIds,
+        });
+        return res;
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (request.signal.aborted || (err instanceof ResearchFailure && err.kind === "cancelled")) {
+          outcome = "cancelled";
+          throw err;
+        }
+        const isBusy = /\b409\b|runtime_busy|insufficient_physical_vram|all gpus are busy|actively serving/i.test(msg);
+        const isHostDown =
+          err instanceof ResearchFailure && err.kind === "unavailable"
+            ? !isBusy
+            : /econnrefused|econnreset|etimedout|fetch failed|\b50[234]\b/i.test(msg);
+        outcome = isBusy ? "busy" : isHostDown ? "host-down" : "ok";
+        const canFailover = (outcome === "busy" || outcome === "host-down") && attempt + 1 < maxAttempts;
+        if (!canFailover) {
+          throw err;
+        }
+        if (!excludeHostIds.includes(grant.hostId)) excludeHostIds.push(grant.hostId);
+        if (!excludeAccountIds.includes(grant.selected.accountId)) excludeAccountIds.push(grant.selected.accountId);
+      } finally {
+        await grant.release(outcome).catch(() => undefined);
+      }
+    }
+    throw lastError ?? new ResearchFailure("unavailable", "Research placement failed.");
+  }
+
+  private async executePlacedTurn(
+    request: ModelRequest,
+    modelId: string | null,
+    override: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] } | undefined,
+  ): Promise<ModelResponse> {
+    if (request.signal.aborted) {
+      throw new ResearchFailure("cancelled", "The run was stopped before the model call started.");
+    }
+    const sameAsInitialAccount =
+      override === undefined ||
+      ((override.providerId ?? "api") === "api" &&
+        override.accountId === (this.options.placement?.preferredAccountId ?? override.accountId));
+    const baseDirect =
+      override?.accountId !== undefined && this.options.host.resolveEndpointForAccount
+        ? (this.options.host.resolveEndpointForAccount(
+            override.providerId ?? "api",
+            override.accountId,
+          ) ?? (sameAsInitialAccount ? (this.options.directEndpoint ?? null) : null))
+        : (sameAsInitialAccount ? (this.options.directEndpoint ?? null) : null);
+    if (baseDirect) {
+      const gpuHeaders =
+        override?.gpuIds && override.gpuIds.length > 0
+          ? { "x-ancilla-gpu-ids": override.gpuIds.join(",") }
+          : undefined;
+      const endpoint: DirectControlEndpoint = gpuHeaders
+        ? { ...baseDirect, headers: { ...(baseDirect.headers ?? {}), ...gpuHeaders } }
+        : baseDirect;
+      return this.directComplete(endpoint, request, modelId);
     }
     const log = (message: string): void => this.options.host.log?.(message);
     const allowance = this.startupMs();
-    const opened = await raceStartup((giveUp) => this.options.host.startControlSession(modelId, giveUp), {
-      signal: request.signal,
-      ...(this.options.clock ? { clock: this.options.clock } : {}),
-      timeoutMs: allowance,
-      onLate: (late) => log(`research: control (${request.role}) session ${late.sessionId} opened after the call gave up on it; it stays idle.`),
-    });
+    const opened = await raceStartup(
+      (giveUp) => this.options.host.startControlSession(modelId, giveUp, override),
+      {
+        signal: request.signal,
+        ...(this.options.clock ? { clock: this.options.clock } : {}),
+        timeoutMs: allowance,
+        onLate: (late) => log(`research: control (${request.role}) session ${late.sessionId} opened after the call gave up on it; it stays idle.`),
+      },
+    );
     if (opened.kind === "aborted") {
       throw new ResearchFailure("cancelled", "The run was stopped while the control session was starting.");
     }

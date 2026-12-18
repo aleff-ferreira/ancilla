@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -41,9 +41,25 @@ import {
   type LocalRuntimeConfig,
 } from "./catalog.js";
 import { ensureHfWorkerScript } from "./hfWorker.js";
+import {
+  DEFAULT_MAX_LEASE_AGE_MS,
+  HostRuntimeRegistry,
+  defaultLoopbackProbe,
+  isProcessAlive,
+  type HostRegistryBorrowerLease,
+  type HostRegistryInstanceEntry,
+} from "./hostRegistry.js";
+
+export {
+  HostRuntimeRegistry,
+  type HostRegistryBorrowerLease,
+  type HostRegistryInstanceEntry,
+};
 
 const SLOT_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 const DEFAULT_LOAD_TIMEOUT_MS = 180_000;
+export const DEFAULT_WAIT_TIMEOUT_MS = 45_000;
+export const DEFAULT_MAX_WAITERS = 32;
 export const VRAM_SAFETY_MARGIN_MIB = 1536;
 export const MIN_LLAMA_FIT_FREE_VRAM_MIB = 6_144;
 const MIN_SINGLE_GPU_MOE_FREE_MIB = 16_384;
@@ -55,8 +71,38 @@ const defaultRuntimeFleetExec: FleetExecFn = (file, args, options) => execFileAs
 
 function parseFiniteMetric(raw: string | undefined): number | null {
   if (!raw) return null;
-  const n = Number(raw.trim());
+  const trimmed = raw.trim();
+  if (!trimmed || /^\[?N\/A\]?$/i.test(trimmed) || /^\[?Not Supported\]?$/i.test(trimmed)) {
+    return null;
+  }
+  const n = Number(trimmed);
   return Number.isFinite(n) ? n : null;
+}
+
+export interface NvidiaComputeAppEntry {
+  pid: number;
+  gpuUuid: string;
+  usedMemoryMiB: number | null;
+}
+
+export function parseNvidiaSmiComputeAppsCsv(csvText: string): NvidiaComputeAppEntry[] {
+  const entries: NvidiaComputeAppEntry[] = [];
+  for (const rawLine of csvText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",").map((p) => p.trim());
+    if (parts.length < 3) continue;
+    const pid = parseFiniteMetric(parts[0]);
+    const gpuUuid = parts[1] ?? "";
+    if (pid === null || pid <= 0 || !gpuUuid) continue;
+    const usedMemoryMiB = parseFiniteMetric(parts[2]);
+    entries.push({
+      pid: Math.trunc(pid),
+      gpuUuid,
+      usedMemoryMiB: usedMemoryMiB !== null ? Math.max(0, Math.round(usedMemoryMiB)) : null,
+    });
+  }
+  return entries;
 }
 
 function parseNvidiaSmiCsvWithUuids(csvText: string): {
@@ -137,6 +183,9 @@ export interface ResidentInstanceSnapshot {
   pid: number | null;
   gpuIds: number[];
   contextLength: number;
+  requestedContextLength?: number;
+  effectiveContextLength?: number;
+  fitAdjusted?: boolean;
   parallelSlots: number;
   kvCacheType?: string;
   estimatedVramMiB: number;
@@ -146,6 +195,8 @@ export interface ResidentInstanceSnapshot {
   activeRequests: number;
   slotSavePath?: string;
   logTail: string[];
+  ownerPid?: number;
+  sharedSibling?: boolean;
 }
 
 export interface LocalRuntimeStatusSnapshot {
@@ -157,6 +208,7 @@ export interface LocalRuntimeStatusSnapshot {
   config: LocalRuntimeConfig;
   models: DiscoveredLocalModel[];
   instances: ResidentInstanceSnapshot[];
+  queueDepth?: number;
   updatedAt: number;
   sampledAt?: number;
 }
@@ -178,6 +230,24 @@ export interface LoadModelOptions {
   keepExisting?: boolean;
   /** Atomically acquires an active request lease before returning so the instance cannot be evicted or reaped in the gap. */
   acquireLease?: boolean;
+  strictContextLength?: boolean;
+  waitTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface RuntimeBusyDetails {
+  retryable: boolean;
+  reason:
+    | "insufficient_physical_vram"
+    | "active_streams_busy"
+    | "queue_timeout"
+    | "queue_full"
+    | "starting_timeout";
+  usableFreeMiB: number;
+  requiredFreeMiB: number;
+  evictableIdleMiB: number;
+  activeModels: Array<{ modelId: string; activeRequests: number; gpuIds: number[] }>;
+  estimatedWaitMs?: number;
 }
 
 interface ResidentInstanceInternal {
@@ -189,9 +259,14 @@ interface ResidentInstanceInternal {
   port: number;
   apiKey: string;
   apiKeyFile?: string;
-  child: ChildProcess;
+  child: ChildProcess | null;
+  pid: number | null;
+  modelPath: string;
   gpuIds: number[];
   contextLength: number;
+  requestedContextLength: number;
+  effectiveContextLength: number;
+  fitAdjusted: boolean;
   parallelSlots: number;
   kvCacheType?: string;
   estimatedVramMiB: number;
@@ -199,6 +274,11 @@ interface ResidentInstanceInternal {
   startedAt: number;
   lastUsedAt: number;
   activeRequests: number;
+  leases: Map<string, number>;
+  controlToken: string;
+  usedKvUnified?: boolean;
+  usedKvUnifiedPerSlot?: boolean;
+  fitMode?: "on" | "off";
   slotSavePath?: string;
   logLines: string[];
 }
@@ -225,6 +305,14 @@ export interface LocalRuntimeManagerOptions {
   spawner?: LocalRuntimeSpawnerFn;
   loadTimeoutMs?: number;
   log?: (line: string) => void;
+  onStateChange?: () => void;
+  hostRegistryPath?: string;
+  disableHostRegistry?: boolean;
+  maxWaiters?: number;
+  defaultWaitTimeoutMs?: number;
+  maxLeaseAgeMs?: number;
+  ownerPort?: number | null;
+  verifyProcessIdentity?: (entry: HostRegistryInstanceEntry) => Promise<boolean>;
 }
 
 export function estimateModelVramMiB(model: Pick<DiscoveredLocalModel, "sizeBytes" | "backend" | "contextLength" | "hasVision" | "hasMtp" | "loadSettings">): number {
@@ -765,6 +853,7 @@ function httpLoopbackRequest(opts: {
   method: string;
   path: string;
   apiKey?: string;
+  headers?: Record<string, string>;
   body?: unknown;
   timeoutMs?: number;
 }): Promise<{ status: number; body: string; contentType: string }> {
@@ -780,6 +869,7 @@ function httpLoopbackRequest(opts: {
         headers: {
           accept: "application/json",
           ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}),
+          ...(opts.headers ?? {}),
           ...(rawBody
             ? {
                 "content-type": "application/json",
@@ -836,9 +926,15 @@ function defaultSpawner(spec: {
 
 export class RuntimeBusyError extends Error {
   readonly status = 409;
-  constructor(message: string) {
+  readonly details?: RuntimeBusyDetails;
+  readonly retryable: boolean;
+  constructor(message: string, details?: RuntimeBusyDetails) {
     super(message);
     this.name = "RuntimeBusyError";
+    if (details) {
+      this.details = details;
+    }
+    this.retryable = details ? details.retryable : true;
   }
 }
 
@@ -1054,6 +1150,10 @@ export class LocalRuntimeManager {
       contextLength: number;
       requestedGpuIds: number[] | null;
       gpuIds: number[] | null;
+      subscribers: number;
+      maxDeadline: number;
+      spawnedStarted: boolean;
+      wakeWaiter: (() => void) | null;
     }
   >();
   private readonly pendingLeases = new Map<
@@ -1065,12 +1165,557 @@ export class LocalRuntimeManager {
       minContextLength: number;
       requestedGpuIds: number[] | null;
       allowLargerContextReuse: boolean;
+      hasExplicitContextLength: boolean;
+      strictContextLength: boolean;
+      requestedParallelSlots?: number;
       count: number;
     }
   >();
+  private readonly waitQueue: Array<{
+    id: number;
+    woken: boolean;
+    wokenByCapacity: boolean;
+    resolveWake: () => void;
+    promise: Promise<void>;
+  }> = [];
+  private nextWaiterId = 1;
+  private readonly borrowedLeases = new Map<string, { instanceKey: string; leaseId: string }>();
+  private readonly pendingRegistryOps = new Set<Promise<unknown>>();
+  private readonly hostRegistry: HostRuntimeRegistry | null;
+  private readonly onStateChange?: () => void;
+  private readonly maxWaiters: number;
+  private readonly defaultWaitTimeoutMs: number;
+  private readonly maxLeaseAgeMs: number;
+  private ownerPort: number | null;
   private placementChain: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
+
+  setOwnerPort(port: number | null): void {
+    this.ownerPort = typeof port === "number" && Number.isInteger(port) && port > 0 ? port : null;
+    if (this.hostRegistry && this.instances.size > 0) {
+      const keys = [...this.instances.values()].map((i) => i.instanceId);
+      this.trackRegistryOp(this.hostRegistry.touchHeartbeats(keys, this.ownerPort));
+    }
+  }
+
+  private emitStateChange(): void {
+    try {
+      this.onStateChange?.();
+    } catch {
+      /* ignore listener failure */
+    }
+  }
+
+  private trackRegistryOp<T>(p: Promise<T>): Promise<T> {
+    this.pendingRegistryOps.add(p);
+    void p.finally(() => {
+      this.pendingRegistryOps.delete(p);
+    });
+    return p;
+  }
+
+  private wakeWaiters(all = false): void {
+    if (this.waitQueue.length === 0) return;
+    if (all) {
+      for (const w of this.waitQueue) {
+        if (!w.woken) {
+          w.woken = true;
+          w.wokenByCapacity = true;
+          w.resolveWake();
+        }
+      }
+      return;
+    }
+    const head = this.waitQueue.find((w) => !w.woken);
+    if (head) {
+      head.woken = true;
+      head.wokenByCapacity = true;
+      head.resolveWake();
+    }
+  }
+
+  private enqueueWaiterLocked(): {
+    id: number;
+    woken: boolean;
+    wokenByCapacity: boolean;
+    resolveWake: () => void;
+    promise: Promise<void>;
+  } {
+    let resolveWake!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolveWake = r;
+    });
+    const waiter = {
+      id: this.nextWaiterId++,
+      woken: false,
+      wokenByCapacity: false,
+      resolveWake,
+      promise,
+    };
+    this.waitQueue.push(waiter);
+    this.emitStateChange();
+    return waiter;
+  }
+
+  private removeWaiter(
+    waiter: { id: number; woken: boolean; wokenByCapacity: boolean },
+    opts?: { handoffLost?: boolean },
+  ): void {
+    const idx = this.waitQueue.findIndex((w) => w.id === waiter.id);
+    if (idx >= 0) {
+      this.waitQueue.splice(idx, 1);
+      this.emitStateChange();
+      // Only forward the wakeup if a capacity-woken waiter aborted/timed out before claiming the placement lock.
+      // Normal handoffs proceed directly into withPlacementLock, and unwoken aborts never consumed a wakeup.
+      if (opts?.handoffLost && waiter.wokenByCapacity) {
+        this.wakeWaiters();
+      }
+    }
+  }
+
+  private buildRegistryEntry(inst: ResidentInstanceInternal): HostRegistryInstanceEntry {
+    return {
+      instanceKey: inst.instanceId,
+      pid: inst.child?.pid ?? inst.pid ?? 0,
+      ownerPid: process.pid,
+      ownerPort: this.ownerPort,
+      ownerDataDir: this.dataDir,
+      port: inst.port,
+      backend: inst.backend,
+      apiKey: inst.apiKey,
+      modelId: inst.modelId,
+      canonicalId: inst.canonicalId,
+      aliases: [...inst.aliases],
+      modelPath: inst.modelPath,
+      gpuIds: [...inst.gpuIds],
+      requestedContextLength: inst.requestedContextLength,
+      effectiveContextLength: inst.effectiveContextLength,
+      ...(inst.fitAdjusted ? { fitAdjusted: true } : {}),
+      ...(inst.usedKvUnified !== undefined ? { usedKvUnified: inst.usedKvUnified } : {}),
+      ...(inst.usedKvUnifiedPerSlot !== undefined ? { usedKvUnifiedPerSlot: inst.usedKvUnifiedPerSlot } : {}),
+      parallelSlots: inst.parallelSlots,
+      kvCacheType:
+        inst.kvCacheType === "f16" || inst.kvCacheType === "q4_0" || inst.kvCacheType === "q8_0"
+          ? inst.kvCacheType
+          : "q8_0",
+      estimatedVramMiB: inst.estimatedVramMiB,
+      borrowers: [],
+      status: inst.status === "stopping" ? "unloading" : inst.status,
+      startedAt: inst.startedAt,
+      lastUsedAt: inst.lastUsedAt,
+      lastHeartbeatAt: Date.now(),
+      controlToken: inst.controlToken,
+    };
+  }
+
+  private async syncOwnedEntryToRegistry(inst: ResidentInstanceInternal): Promise<void> {
+    if (!this.hostRegistry) return;
+    const pid = inst.child?.pid ?? inst.pid;
+    if (!pid || pid <= 0) return;
+    const entry = this.buildRegistryEntry(inst);
+    await this.trackRegistryOp(
+      this.hostRegistry.mutate((entries) => {
+        const existing = entries.find((e) => e.instanceKey === entry.instanceKey && e.pid === entry.pid);
+        const mergedBorrowers = existing ? existing.borrowers : [];
+        const filtered = entries.filter(
+          (e) => !(e.instanceKey === entry.instanceKey || (e.pid === entry.pid && e.port === entry.port)),
+        );
+        filtered.push({ ...entry, borrowers: mergedBorrowers });
+        return { entries: filtered, changed: true, result: undefined };
+      }),
+    );
+  }
+
+  private listLiveSiblingEntries(): HostRegistryInstanceEntry[] {
+    if (!this.hostRegistry) return [];
+    const live = this.hostRegistry.readLiveEntriesSync();
+    return live.filter((e) => !this.instances.has(e.instanceKey) && e.ownerPid !== process.pid);
+  }
+
+  private siblingBorrowerCountSync(instanceKey: string): number {
+    if (!this.hostRegistry) return 0;
+    const live = this.hostRegistry.readLiveEntriesSync();
+    const match = live.find((e) => e.instanceKey === instanceKey);
+    if (!match) return 0;
+    return match.borrowers.length;
+  }
+
+  private matchesModelRef(
+    entry: { modelId: string; canonicalId: string; aliases: readonly string[] | Set<string> },
+    modelId: string,
+  ): boolean {
+    const norm = modelId.trim().toLowerCase();
+    if (!norm) return true;
+    if (entry.modelId.toLowerCase() === norm || entry.canonicalId.toLowerCase() === norm) return true;
+    for (const a of entry.aliases) {
+      if (a.toLowerCase() === norm) return true;
+    }
+    const resolved = this.resolveCatalogModel(modelId);
+    if (resolved && entry.canonicalId.toLowerCase() === resolved.canonicalId.toLowerCase()) return true;
+    return false;
+  }
+
+  private matchesContextRequirement(
+    inst: { effectiveContextLength: number; requestedContextLength: number; fitAdjusted?: boolean },
+    minContextLength?: number,
+    strictContextLength?: boolean,
+  ): boolean {
+    if (!minContextLength) return true;
+    if (inst.effectiveContextLength >= minContextLength) return true;
+    if (strictContextLength === true) return false;
+    return inst.fitAdjusted === true && inst.requestedContextLength >= minContextLength;
+  }
+
+  private siblingToSnapshot(entry: HostRegistryInstanceEntry): ResidentInstanceSnapshot {
+    return {
+      instanceId: entry.instanceKey,
+      modelId: entry.modelId,
+      canonicalId: entry.canonicalId,
+      aliases: [...entry.aliases],
+      backend: entry.backend,
+      port: entry.port,
+      pid: entry.pid,
+      gpuIds: [...entry.gpuIds],
+      contextLength: entry.effectiveContextLength,
+      requestedContextLength: entry.requestedContextLength,
+      effectiveContextLength: entry.effectiveContextLength,
+      ...(entry.fitAdjusted ? { fitAdjusted: true } : {}),
+      parallelSlots: entry.parallelSlots,
+      kvCacheType: entry.kvCacheType,
+      estimatedVramMiB: entry.estimatedVramMiB,
+      status: entry.status === "unloading" ? "stopping" : entry.status,
+      startedAt: entry.startedAt,
+      lastUsedAt: entry.lastUsedAt,
+      activeRequests: entry.borrowers.length,
+      logTail: [],
+      ownerPid: entry.ownerPid,
+      sharedSibling: true,
+    };
+  }
+
+  private async queryComputeAppVramAttribution(
+    gpus: readonly FleetGpuInfo[],
+    siblingEntries: readonly HostRegistryInstanceEntry[],
+  ): Promise<{
+    nonAncillaExternalByGpu: Map<number, number>;
+    attributedVramByPid: Map<number, number>;
+  }> {
+    const nonAncillaExternalByGpu = new Map<number, number>();
+    const attributedVramByPid = new Map<number, number>();
+    for (const g of gpus) {
+      nonAncillaExternalByGpu.set(g.index, g.memoryUsedMiB);
+    }
+    if (gpus.length === 0) {
+      return { nonAncillaExternalByGpu, attributedVramByPid };
+    }
+
+    const ancillaByPid = new Map<number, { gpuIds: number[]; estimatedVramMiB: number }>();
+    for (const inst of this.instances.values()) {
+      const pid = inst.child?.pid ?? inst.pid;
+      if (pid && pid > 0) {
+        ancillaByPid.set(pid, { gpuIds: [...inst.gpuIds], estimatedVramMiB: inst.estimatedVramMiB });
+      }
+    }
+    for (const entry of siblingEntries) {
+      if (entry.pid > 0 && !ancillaByPid.has(entry.pid)) {
+        ancillaByPid.set(entry.pid, { gpuIds: [...entry.gpuIds], estimatedVramMiB: entry.estimatedVramMiB });
+      }
+    }
+
+    const execFn = this.exec ?? defaultRuntimeFleetExec;
+    let computeApps: NvidiaComputeAppEntry[] = [];
+    try {
+      const { stdout } = await execFn(
+        "nvidia-smi",
+        ["--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits"],
+        { timeout: 2000, windowsHide: true },
+      );
+      computeApps = parseNvidiaSmiComputeAppsCsv(stdout);
+    } catch {
+      computeApps = [];
+    }
+
+    if (computeApps.length > 0 && this.gpuUuidByIndex.size < gpus.length && gpus.length > 1) {
+      try {
+        const { stdout } = await execFn(
+          "nvidia-smi",
+          ["--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+          { timeout: 2000, windowsHide: true },
+        );
+        const parsed = parseNvidiaSmiCsvWithUuids(stdout);
+        for (const [idx, uuid] of parsed.uuidByIndex.entries()) {
+          this.gpuUuidByIndex.set(idx, uuid);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const indexByUuid = new Map<string, number>();
+    for (const [idx, uuid] of this.gpuUuidByIndex.entries()) {
+      indexByUuid.set(uuid.toLowerCase(), idx);
+    }
+
+    const resolveGpuIndexForApp = (gpuUuid: string): number | null => {
+      const direct = indexByUuid.get(gpuUuid.trim().toLowerCase());
+      if (direct !== undefined) return direct;
+      if (gpus.length === 1) return gpus[0]!.index;
+      return null;
+    };
+
+    const ancillaOnGpu = new Map<number, number>();
+    const externalReportedOnGpu = new Map<number, number>();
+    const seenAncillaOnGpu = new Map<number, Set<number>>();
+
+    for (const app of computeApps) {
+      const gpuIdx = resolveGpuIndexForApp(app.gpuUuid);
+      if (gpuIdx === null) continue;
+      const tracked = ancillaByPid.get(app.pid);
+      if (tracked) {
+        let seen = seenAncillaOnGpu.get(gpuIdx);
+        if (!seen) {
+          seen = new Set<number>();
+          seenAncillaOnGpu.set(gpuIdx, seen);
+        }
+        seen.add(app.pid);
+        const fallbackPerGpu = Math.ceil(tracked.estimatedVramMiB / Math.max(1, tracked.gpuIds.length));
+        const usedOnGpu =
+          app.usedMemoryMiB !== null && app.usedMemoryMiB > 0 ? app.usedMemoryMiB : fallbackPerGpu;
+        ancillaOnGpu.set(gpuIdx, (ancillaOnGpu.get(gpuIdx) ?? 0) + usedOnGpu);
+        attributedVramByPid.set(app.pid, (attributedVramByPid.get(app.pid) ?? 0) + usedOnGpu);
+      } else if (app.usedMemoryMiB !== null && app.usedMemoryMiB > 0) {
+        externalReportedOnGpu.set(gpuIdx, (externalReportedOnGpu.get(gpuIdx) ?? 0) + app.usedMemoryMiB);
+      }
+    }
+
+    // Fallback for tracked Ancilla PIDs missing from compute-apps (e.g. Windows WDDM or mocked exec)
+    for (const [pid, info] of ancillaByPid.entries()) {
+      const perGpu = Math.ceil(info.estimatedVramMiB / Math.max(1, info.gpuIds.length));
+      for (const gid of info.gpuIds) {
+        if (seenAncillaOnGpu.get(gid)?.has(pid)) continue;
+        ancillaOnGpu.set(gid, (ancillaOnGpu.get(gid) ?? 0) + perGpu);
+        attributedVramByPid.set(pid, (attributedVramByPid.get(pid) ?? 0) + perGpu);
+      }
+    }
+
+    for (const g of gpus) {
+      const ancillaUsed = Math.min(g.memoryUsedMiB, ancillaOnGpu.get(g.index) ?? 0);
+      const remainder = Math.max(0, g.memoryUsedMiB - ancillaUsed);
+      const reportedExt = externalReportedOnGpu.get(g.index) ?? 0;
+      nonAncillaExternalByGpu.set(g.index, reportedExt > 0 ? Math.max(reportedExt, remainder) : remainder);
+    }
+
+    return { nonAncillaExternalByGpu, attributedVramByPid };
+  }
+
+  private async adoptOrphanedRegistryEntriesLocked(): Promise<number> {
+    if (!this.hostRegistry || this.closed) return 0;
+    const entries = await this.hostRegistry.readLiveEntries({ persistPruned: true });
+    let adoptedCount = 0;
+
+    for (const entry of entries) {
+      if (entry.ownerPid === process.pid) continue;
+      if (isProcessAlive(entry.ownerPid)) continue;
+      if (this.instances.has(entry.instanceKey)) continue;
+      if (entry.status === "unloading") continue;
+
+      const verified = await this.hostRegistry.verifyIdentity(entry);
+      if (!verified) continue;
+
+      const health = await defaultLoopbackProbe(entry.port, "/health", entry.apiKey, 1500);
+      if (!health || health.status !== 200) continue;
+
+      let effectiveCtx = entry.effectiveContextLength;
+      let parallelSlots = entry.parallelSlots;
+      let fitAdjusted = entry.fitAdjusted === true;
+      let usedKvUnified = entry.usedKvUnified;
+      const usedKvUnifiedPerSlot = entry.usedKvUnifiedPerSlot === true;
+      try {
+        const props = await defaultLoopbackProbe(entry.port, "/props", entry.apiKey, 1500);
+        if (props && props.status === 200) {
+          const parsed = JSON.parse(props.body) as {
+            total_slots?: unknown;
+            default_generation_settings?: { n_ctx?: unknown };
+          };
+          if (typeof parsed.total_slots === "number" && Number.isFinite(parsed.total_slots) && parsed.total_slots > 0) {
+            parallelSlots = Math.trunc(parsed.total_slots);
+          }
+          if (
+            typeof parsed.default_generation_settings?.n_ctx === "number" &&
+            Number.isFinite(parsed.default_generation_settings.n_ctx) &&
+            parsed.default_generation_settings.n_ctx > 0
+          ) {
+            const rawLiveCtx = Math.trunc(parsed.default_generation_settings.n_ctx);
+            if (usedKvUnified === undefined) {
+              usedKvUnified =
+                (entry.effectiveContextLength > 0 && entry.effectiveContextLength < rawLiveCtx) ||
+                entry.fitAdjusted === true ||
+                rawLiveCtx > entry.requestedContextLength;
+            }
+            if (entry.backend === "llama.cpp" && usedKvUnified && !usedKvUnifiedPerSlot && parallelSlots > 1) {
+              effectiveCtx = Math.max(1024, Math.floor(rawLiveCtx / parallelSlots));
+            } else {
+              effectiveCtx = rawLiveCtx;
+            }
+            fitAdjusted = effectiveCtx < entry.requestedContextLength;
+          }
+        }
+      } catch {
+        /* keep registry metrics */
+      }
+
+      const newControlToken = randomBytes(24).toString("hex");
+      const adoptedEntry = await this.hostRegistry.adoptInstance(entry.instanceKey, entry.ownerPid, {
+        ownerPid: process.pid,
+        ownerPort: this.ownerPort,
+        ownerDataDir: this.dataDir,
+        controlToken: newControlToken,
+      });
+      if (!adoptedEntry) continue;
+
+      const adoptedInst: ResidentInstanceInternal = {
+        instanceId: adoptedEntry.instanceKey,
+        modelId: adoptedEntry.modelId,
+        canonicalId: adoptedEntry.canonicalId,
+        aliases: new Set([adoptedEntry.modelId, adoptedEntry.canonicalId, ...adoptedEntry.aliases]),
+        backend: adoptedEntry.backend,
+        port: adoptedEntry.port,
+        apiKey: adoptedEntry.apiKey,
+        child: null,
+        pid: adoptedEntry.pid,
+        modelPath: adoptedEntry.modelPath,
+        gpuIds: [...adoptedEntry.gpuIds],
+        contextLength: effectiveCtx,
+        requestedContextLength: adoptedEntry.requestedContextLength,
+        effectiveContextLength: effectiveCtx,
+        fitAdjusted,
+        parallelSlots,
+        kvCacheType: adoptedEntry.kvCacheType,
+        estimatedVramMiB: adoptedEntry.estimatedVramMiB,
+        status: "ready",
+        startedAt: adoptedEntry.startedAt,
+        lastUsedAt: adoptedEntry.lastUsedAt,
+        activeRequests: 0,
+        leases: new Map(),
+        controlToken: newControlToken,
+        ...(usedKvUnified !== undefined ? { usedKvUnified } : {}),
+        usedKvUnifiedPerSlot,
+        logLines: [],
+      };
+      this.instances.set(adoptedInst.instanceId, adoptedInst);
+      await this.syncOwnedEntryToRegistry(adoptedInst);
+      this.invalidateHardwareCache();
+      this.log(
+        `[local-runtime] adopted orphaned ${adoptedInst.backend} model=${adoptedInst.modelId} pid=${adoptedInst.pid} port=${adoptedInst.port}`,
+      );
+      adoptedCount += 1;
+    }
+
+    if (adoptedCount > 0) {
+      this.emitStateChange();
+      this.wakeWaiters();
+    }
+    return adoptedCount;
+  }
+
+  private async killVerifiedPid(pid: number, reason: string): Promise<void> {
+    if (!isProcessAlive(pid)) return;
+    this.log(`[local-runtime] stopping orphaned backend pid=${pid} (${reason})`);
+    const sendSig = (sig: NodeJS.Signals) => {
+      if (process.platform !== "win32") {
+        try {
+          process.kill(-pid, sig);
+          return;
+        } catch {
+          /* fall through to direct pid signal */
+        }
+      }
+      try {
+        process.kill(pid, sig);
+      } catch {
+        /* already dead */
+      }
+    };
+    sendSig("SIGTERM");
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      if (!isProcessAlive(pid)) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (isProcessAlive(pid)) {
+      sendSig("SIGKILL");
+      const killDeadline = Date.now() + 1_000;
+      while (Date.now() < killDeadline) {
+        if (!isProcessAlive(pid)) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+
+  private async evictSiblingEntryLocked(
+    entry: HostRegistryInstanceEntry,
+    reason: string,
+  ): Promise<{ ok: boolean; busy: boolean }> {
+    if (!this.hostRegistry) return { ok: false, busy: false };
+    const live = await this.hostRegistry.readLiveEntries({ persistPruned: true });
+    const current = live.find((e) => e.instanceKey === entry.instanceKey && e.pid === entry.pid);
+    if (!current || !isProcessAlive(current.pid)) {
+      await this.hostRegistry.removeInstance(entry.instanceKey, entry.pid);
+      this.invalidateHardwareCache();
+      return { ok: true, busy: false };
+    }
+    if (current.borrowers.length > 0) {
+      return { ok: false, busy: true };
+    }
+
+    if (isProcessAlive(current.ownerPid) && current.ownerPort !== null) {
+      try {
+        const res = await httpLoopbackRequest({
+          port: current.ownerPort,
+          method: "POST",
+          path: "/api/local-runtime/unload",
+          headers: { "x-ancilla-runtime-control": current.controlToken },
+          body: { instanceKey: current.instanceKey, model: current.modelId },
+          timeoutMs: 10_000,
+        });
+        if (res.status === 200) {
+          const exitDeadline = Date.now() + 5_000;
+          while (Date.now() < exitDeadline && isProcessAlive(current.pid)) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          if (!isProcessAlive(current.pid)) {
+            await this.hostRegistry.removeInstance(current.instanceKey, current.pid);
+          }
+          this.invalidateHardwareCache();
+          this.emitStateChange();
+          return { ok: !isProcessAlive(current.pid), busy: false };
+        }
+        if (res.status === 409) {
+          return { ok: false, busy: true };
+        }
+      } catch {
+        /* sibling owner may have exited mid-flight; check below before falling back to verified signal */
+      }
+    }
+
+    if (!isProcessAlive(current.ownerPid)) {
+      const verified = await this.hostRegistry.verifyIdentity(current);
+      if (!verified) {
+        this.log(
+          `[local-runtime] refusing to signal unverified orphaned pid=${current.pid} (${current.modelId})`,
+        );
+        return { ok: false, busy: false };
+      }
+      await this.killVerifiedPid(current.pid, reason);
+      await this.hostRegistry.removeInstance(current.instanceKey, current.pid);
+      this.invalidateHardwareCache();
+      this.emitStateChange();
+      return { ok: !isProcessAlive(current.pid), busy: false };
+    }
+
+    return { ok: false, busy: false };
+  }
 
   private stripGpuTagFromKey(key: string): string {
     const idx = key.indexOf("@gpu:");
@@ -1083,13 +1728,16 @@ export class LocalRuntimeManager {
     minContextLength: number;
     requestedGpuIds?: readonly number[] | null;
     allowLargerContextReuse: boolean;
+    hasExplicitContextLength: boolean;
+    strictContextLength: boolean;
+    requestedParallelSlots?: number;
   }): () => void {
     const requestedGpuIds =
       params.requestedGpuIds && params.requestedGpuIds.length > 0
         ? [...params.requestedGpuIds].sort((a, b) => a - b)
         : null;
     const baseKey = this.stripGpuTagFromKey(params.instanceKey);
-    const mapKey = `${params.instanceKey}|${params.allowLargerContextReuse ? "reuse" : "exact"}`;
+    const mapKey = `${params.instanceKey}|${params.allowLargerContextReuse ? "reuse" : "exact"}|${params.strictContextLength ? "strict" : "flex"}|${params.hasExplicitContextLength ? "expctx" : "defctx"}|slots:${params.requestedParallelSlots ?? "any"}`;
     const cur = this.pendingLeases.get(mapKey);
     if (cur) {
       cur.count += 1;
@@ -1101,6 +1749,11 @@ export class LocalRuntimeManager {
         minContextLength: params.minContextLength,
         requestedGpuIds,
         allowLargerContextReuse: params.allowLargerContextReuse,
+        hasExplicitContextLength: params.hasExplicitContextLength,
+        strictContextLength: params.strictContextLength,
+        ...(params.requestedParallelSlots !== undefined
+          ? { requestedParallelSlots: params.requestedParallelSlots }
+          : {}),
         count: 1,
       });
     }
@@ -1116,18 +1769,41 @@ export class LocalRuntimeManager {
   }
 
   private pendingLeaseCountFor(
-    inst: Pick<ResidentInstanceInternal, "instanceId" | "canonicalId" | "contextLength" | "gpuIds">,
+    inst: Pick<
+      ResidentInstanceInternal,
+      | "instanceId"
+      | "canonicalId"
+      | "contextLength"
+      | "requestedContextLength"
+      | "effectiveContextLength"
+      | "fitAdjusted"
+      | "parallelSlots"
+      | "gpuIds"
+    >,
   ): number {
     const instBaseKey = this.stripGpuTagFromKey(inst.instanceId);
     const instGpusSorted = [...inst.gpuIds].sort((a, b) => a - b).join(",");
     let total = 0;
     for (const entry of this.pendingLeases.values()) {
       if (entry.count <= 0) continue;
+      // Never mark an incompatible instance busy due to a caller's pending lease for a
+      // strict-context or mismatched-parallelSlots replacement on the same instanceKey.
+      const contextCompatible =
+        this.matchesContextRequirement(inst, entry.minContextLength, entry.strictContextLength) &&
+        !(
+          entry.hasExplicitContextLength &&
+          entry.strictContextLength &&
+          inst.effectiveContextLength !== entry.minContextLength
+        );
+      if (!contextCompatible) continue;
+      if (!this.matchesParallelSlotsForReuse(inst, entry.minContextLength, entry.requestedParallelSlots)) {
+        continue;
+      }
       const gpusCompatible =
         !entry.requestedGpuIds ||
         entry.requestedGpuIds.join(",") === instGpusSorted;
       if (
-        entry.instanceKey === inst.instanceId ||
+        (entry.instanceKey === inst.instanceId && gpusCompatible) ||
         (entry.baseKey === instBaseKey && gpusCompatible) ||
         (entry.allowLargerContextReuse &&
           entry.canonicalId === inst.canonicalId &&
@@ -1162,16 +1838,62 @@ export class LocalRuntimeManager {
     });
   }
 
-  private isInstanceBusy(inst: ResidentInstanceInternal): boolean {
-    return inst.activeRequests > 0 || inst.status === "starting" || this.pendingLeaseCountFor(inst) > 0;
+  private pruneExpiredLeasesForInstance(inst: ResidentInstanceInternal, nowMs = Date.now()): boolean {
+    let reapedAny = false;
+    for (const [leaseId, acquiredAt] of inst.leases.entries()) {
+      if (nowMs - acquiredAt > this.maxLeaseAgeMs) {
+        inst.leases.delete(leaseId);
+        reapedAny = true;
+        this.log(
+          `[local-runtime] reaped stale leaked lease ${leaseId} on model=${inst.modelId} (age=${Math.round((nowMs - acquiredAt) / 1000)}s)`,
+        );
+      }
+    }
+    if (reapedAny) {
+      inst.activeRequests = inst.leases.size;
+    }
+    return reapedAny;
   }
 
-  private listInstancesForPlacement(): ResidentInstanceSnapshot[] {
-    return [...this.instances.values()].map((inst) => {
+  private pruneExpiredLeasesAll(nowMs = Date.now()): boolean {
+    let reapedAny = false;
+    for (const inst of this.instances.values()) {
+      if (this.pruneExpiredLeasesForInstance(inst, nowMs)) {
+        reapedAny = true;
+      }
+    }
+    if (reapedAny) {
+      this.emitStateChange();
+      this.wakeWaiters();
+    }
+    return reapedAny;
+  }
+
+  private isInstanceBusy(inst: ResidentInstanceInternal): boolean {
+    if (this.pruneExpiredLeasesForInstance(inst)) {
+      this.emitStateChange();
+      this.wakeWaiters();
+    }
+    return (
+      inst.activeRequests > 0 ||
+      inst.leases.size > 0 ||
+      inst.status === "starting" ||
+      this.pendingLeaseCountFor(inst) > 0 ||
+      this.siblingBorrowerCountSync(inst.instanceId) > 0
+    );
+  }
+
+  private listInstancesForPlacement(siblingEntries?: readonly HostRegistryInstanceEntry[]): ResidentInstanceSnapshot[] {
+    this.pruneExpiredLeasesAll();
+    const owned = [...this.instances.values()].map((inst) => {
       const snap = this.toSnapshot(inst);
       const pending = this.pendingLeaseCountFor(inst);
-      return pending > 0 ? { ...snap, activeRequests: snap.activeRequests + pending } : snap;
+      const siblingBorrowers = this.siblingBorrowerCountSync(inst.instanceId);
+      const extra = pending + siblingBorrowers;
+      return extra > 0 ? { ...snap, activeRequests: snap.activeRequests + extra } : snap;
     });
+    const siblings = (siblingEntries ?? this.listLiveSiblingEntries()).map((e) => this.siblingToSnapshot(e));
+    return [...owned, ...siblings];
   }
 
   private acquireLeaseForInstance(inst: ResidentInstanceInternal): () => void {
@@ -1181,14 +1903,19 @@ export class LocalRuntimeManager {
     if (inst.status !== "ready" || this.instances.get(inst.instanceId) !== inst) {
       throw new RuntimeBusyError(`Model "${inst.modelId}" is no longer ready (${inst.status}); retry request.`);
     }
-    inst.activeRequests += 1;
-    inst.lastUsedAt = Date.now();
+    const leaseId = randomBytes(8).toString("hex");
+    const now = Date.now();
+    inst.leases.set(leaseId, now);
+    inst.activeRequests = inst.leases.size;
+    inst.lastUsedAt = now;
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      inst.activeRequests = Math.max(0, inst.activeRequests - 1);
+      inst.leases.delete(leaseId);
+      inst.activeRequests = inst.leases.size;
       inst.lastUsedAt = Date.now();
+      this.wakeWaiters();
     };
   }
 
@@ -1196,14 +1923,19 @@ export class LocalRuntimeManager {
     if (this.closed || inst.status !== "ready" || this.instances.get(inst.instanceId) !== inst) {
       return null;
     }
-    inst.activeRequests += 1;
-    inst.lastUsedAt = Date.now();
+    const leaseId = randomBytes(8).toString("hex");
+    const now = Date.now();
+    inst.leases.set(leaseId, now);
+    inst.activeRequests = inst.leases.size;
+    inst.lastUsedAt = now;
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      inst.activeRequests = Math.max(0, inst.activeRequests - 1);
+      inst.leases.delete(leaseId);
+      inst.activeRequests = inst.leases.size;
       inst.lastUsedAt = Date.now();
+      this.wakeWaiters();
     };
   }
 
@@ -1213,8 +1945,19 @@ export class LocalRuntimeManager {
     opts: { saveSlotFilename?: string; idleCutoffMs?: number } = {},
   ): Promise<boolean> {
     if (this.instances.get(inst.instanceId) !== inst) return false;
-    if (inst.status !== "ready" || inst.activeRequests > 0 || this.pendingLeaseCountFor(inst) > 0) {
+    if (this.pruneExpiredLeasesForInstance(inst)) {
+      this.emitStateChange();
+      this.wakeWaiters();
+    }
+    if (inst.status !== "ready" || inst.activeRequests > 0 || inst.leases.size > 0 || this.pendingLeaseCountFor(inst) > 0) {
       return false;
+    }
+    if (this.hostRegistry) {
+      const liveEntries = await this.hostRegistry.readLiveEntries({ persistPruned: false });
+      const regEntry = liveEntries.find((e) => e.instanceKey === inst.instanceId);
+      if (regEntry && regEntry.borrowers.length > 0) {
+        return false;
+      }
     }
     if (opts.idleCutoffMs !== undefined && inst.lastUsedAt >= opts.idleCutoffMs) {
       return false;
@@ -1251,6 +1994,46 @@ export class LocalRuntimeManager {
     this.spawner = opts.spawner ?? defaultSpawner;
     this.loadTimeoutMs = opts.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
     this.log = opts.log ?? (() => undefined);
+    this.onStateChange = opts.onStateChange;
+    this.maxWaiters =
+      typeof opts.maxWaiters === "number" && Number.isFinite(opts.maxWaiters) && opts.maxWaiters >= 1
+        ? Math.trunc(opts.maxWaiters)
+        : DEFAULT_MAX_WAITERS;
+    this.defaultWaitTimeoutMs =
+      typeof opts.defaultWaitTimeoutMs === "number" && Number.isFinite(opts.defaultWaitTimeoutMs) && opts.defaultWaitTimeoutMs >= 0
+        ? Math.trunc(opts.defaultWaitTimeoutMs)
+        : DEFAULT_WAIT_TIMEOUT_MS;
+    this.maxLeaseAgeMs =
+      typeof opts.maxLeaseAgeMs === "number" && Number.isFinite(opts.maxLeaseAgeMs) && opts.maxLeaseAgeMs > 0
+        ? Math.trunc(opts.maxLeaseAgeMs)
+        : DEFAULT_MAX_LEASE_AGE_MS;
+    this.ownerPort =
+      typeof opts.ownerPort === "number" && Number.isInteger(opts.ownerPort) && opts.ownerPort > 0
+        ? opts.ownerPort
+        : null;
+
+    const explicitEnvPath = process.env["ANCILLA_RUNTIME_REGISTRY_PATH"]?.trim();
+    const explicitOptPath = opts.hostRegistryPath?.trim();
+    const isIsolatedDefault =
+      opts.dataDir === ":memory:" ||
+      Boolean(opts.spawner) ||
+      Boolean(opts.exec) ||
+      Boolean(opts.runtimeExec);
+    const shouldEnableHostRegistry =
+      opts.disableHostRegistry === true
+        ? false
+        : opts.disableHostRegistry === false
+          ? true
+          : Boolean(explicitOptPath || explicitEnvPath) || !isIsolatedDefault;
+
+    this.hostRegistry = shouldEnableHostRegistry
+      ? new HostRuntimeRegistry({
+          ...(explicitOptPath ? { registryPath: explicitOptPath } : {}),
+          maxLeaseAgeMs: this.maxLeaseAgeMs,
+          ...(opts.verifyProcessIdentity ? { verifyProcessIdentity: opts.verifyProcessIdentity } : {}),
+        })
+      : null;
+
     this.config = readLocalRuntimeConfig(this.dataDir);
     if (opts.enabled === false) {
       this.config.enabled = false;
@@ -1319,6 +2102,17 @@ export class LocalRuntimeManager {
   private async reapIdleInstances(): Promise<void> {
     if (this.closed) return;
     this.pruneStaleForkCheckpoints();
+    this.pruneExpiredLeasesAll();
+
+    if (this.hostRegistry && this.instances.size > 0) {
+      await this.hostRegistry
+        .touchHeartbeats(
+          [...this.instances.values()].map((i) => i.instanceId),
+          this.ownerPort,
+        )
+        .catch(() => undefined);
+    }
+
     if (this.config.idleUnloadSeconds <= 0) return;
     const cutoff = Date.now() - this.config.idleUnloadSeconds * 1000;
     const candidates: ResidentInstanceInternal[] = [];
@@ -1425,17 +2219,75 @@ export class LocalRuntimeManager {
     if (!this.enabled) return null;
     const models = await this.ensureInitialized(false);
     if (models.length === 0) return null;
+    this.pruneExpiredLeasesAll();
+    const siblingEntries = this.listLiveSiblingEntries();
+    const queueDepth = this.waitQueue.length;
+    const residentModelIds: string[] = [];
     const ids: string[] = [];
     const details: Record<string, FleetModelDetails> = {};
     for (const m of models) {
       ids.push(m.id);
-      const baseDetails = discoveredModelToFleetDetails(m);
-      const liveInst = this.getResidentInstance(m.id);
-      details[m.id] = liveInst
-        ? { ...baseDetails, contextLength: liveInst.contextLength, parallelSlots: liveInst.parallelSlots }
-        : baseDetails;
+      const liveInst =
+        this.getResidentInstance(m.id) ??
+        this.getResidentInstance(m.id, { includeStarting: true });
+      const liveSibling = !liveInst
+        ? siblingEntries.find(
+            (e) => (e.status === "ready" || e.status === "starting") && this.matchesModelRef(e, m.id),
+          )
+        : undefined;
+      const isReady = liveInst?.status === "ready" || liveSibling?.status === "ready";
+      const isLoading = liveInst?.status === "starting" || liveSibling?.status === "starting";
+      const isResident = isReady || isLoading;
+      if (isReady) {
+        residentModelIds.push(m.id);
+      }
+      const baseDetails = discoveredModelToFleetDetails(m, { ready: isReady });
+      if (liveInst) {
+        const snap = this.toSnapshot(liveInst);
+        const activeRequests = snap.activeRequests + this.pendingLeaseCountFor(liveInst);
+        details[m.id] = {
+          ...baseDetails,
+          ready: isReady,
+          resident: isResident,
+          loading: isLoading,
+          residentGpus: [...liveInst.gpuIds],
+          activeRequests,
+          queueDepth,
+          contextLength: liveInst.effectiveContextLength,
+          effectiveContextLength: liveInst.effectiveContextLength,
+          parallelSlots: liveInst.parallelSlots,
+          estimatedVramMiB: liveInst.estimatedVramMiB,
+        };
+      } else if (liveSibling) {
+        const sibSnap = this.siblingToSnapshot(liveSibling);
+        details[m.id] = {
+          ...baseDetails,
+          ready: isReady,
+          resident: isResident,
+          loading: isLoading,
+          residentGpus: [...liveSibling.gpuIds],
+          activeRequests: sibSnap.activeRequests,
+          queueDepth,
+          contextLength: liveSibling.effectiveContextLength,
+          effectiveContextLength: liveSibling.effectiveContextLength,
+          parallelSlots: liveSibling.parallelSlots,
+          estimatedVramMiB: liveSibling.estimatedVramMiB,
+        };
+      } else {
+        details[m.id] = {
+          ...baseDetails,
+          ready: false,
+          resident: false,
+          loading: false,
+          residentGpus: [],
+          activeRequests: 0,
+          queueDepth,
+          estimatedVramMiB: estimateModelVramMiB(m),
+        };
+      }
     }
     const activeResident = [...this.instances.values()].find((i) => i.status === "ready");
+    const activeSibling = !activeResident ? siblingEntries.find((e) => e.status === "ready") : undefined;
     return {
       id: "ancilla-local:runtime",
       kind: "ancilla-local",
@@ -1444,12 +2296,18 @@ export class LocalRuntimeManager {
       reachable: true,
       models: ids,
       modelDetails: details,
-      activeModel: activeResident?.modelId ?? ids[0],
+      residentModelIds,
+      activeModel: activeResident?.modelId ?? activeSibling?.modelId ?? ids[0],
       requiresAuth: false,
     };
   }
 
   private toSnapshot(inst: ResidentInstanceInternal): ResidentInstanceSnapshot {
+    if (this.pruneExpiredLeasesForInstance(inst)) {
+      this.emitStateChange();
+      this.wakeWaiters();
+    }
+    const siblingBorrowers = this.siblingBorrowerCountSync(inst.instanceId);
     return {
       instanceId: inst.instanceId,
       modelId: inst.modelId,
@@ -1457,61 +2315,93 @@ export class LocalRuntimeManager {
       aliases: [...inst.aliases],
       backend: inst.backend,
       port: inst.port,
-      pid: inst.child.pid ?? null,
+      pid: inst.child?.pid ?? inst.pid ?? null,
       gpuIds: [...inst.gpuIds],
-      contextLength: inst.contextLength,
+      contextLength: inst.effectiveContextLength,
+      requestedContextLength: inst.requestedContextLength,
+      effectiveContextLength: inst.effectiveContextLength,
+      ...(inst.fitAdjusted ? { fitAdjusted: true } : {}),
       parallelSlots: inst.parallelSlots,
       ...(inst.kvCacheType ? { kvCacheType: inst.kvCacheType } : {}),
       estimatedVramMiB: inst.estimatedVramMiB,
       status: inst.status,
       startedAt: inst.startedAt,
       lastUsedAt: inst.lastUsedAt,
-      activeRequests: inst.activeRequests,
+      activeRequests: inst.activeRequests + siblingBorrowers,
       ...(inst.slotSavePath ? { slotSavePath: inst.slotSavePath } : {}),
       logTail: inst.logLines.slice(-25),
+      ...(this.hostRegistry ? { ownerPid: process.pid } : {}),
     };
   }
 
   listInstances(): ResidentInstanceSnapshot[] {
-    return [...this.instances.values()].map((i) => this.toSnapshot(i));
+    this.pruneExpiredLeasesAll();
+    const owned = [...this.instances.values()].map((i) => this.toSnapshot(i));
+    const siblings = this.listLiveSiblingEntries().map((e) => this.siblingToSnapshot(e));
+    return [...owned, ...siblings];
   }
 
   listMatchingResidentInstances(
     modelId?: string | null,
-    opts?: { minContextLength?: number; includeStarting?: boolean; gpuIds?: readonly number[] | null },
+    opts?: {
+      minContextLength?: number;
+      includeStarting?: boolean;
+      gpuIds?: readonly number[] | null;
+      strictContextLength?: boolean;
+    },
   ): ResidentInstanceSnapshot[] {
+    this.pruneExpiredLeasesAll();
     const allowedStatuses = opts?.includeStarting ? new Set(["ready", "starting"]) : new Set(["ready"]);
-    const matchingList = [...this.instances.values()].filter((i) => allowedStatuses.has(i.status));
-    if (matchingList.length === 0) return [];
     const targetGpuTag =
       opts?.gpuIds && opts.gpuIds.length > 0 ? [...opts.gpuIds].sort((a, b) => a - b).join(",") : null;
-    const gpuMatches = (inst: ResidentInstanceInternal): boolean =>
-      !targetGpuTag || [...inst.gpuIds].sort((a, b) => a - b).join(",") === targetGpuTag;
-    const ctxMatches = (inst: ResidentInstanceInternal): boolean =>
-      !opts?.minContextLength || inst.contextLength >= opts.minContextLength;
+    const gpuMatches = (gpuIds: readonly number[]): boolean =>
+      !targetGpuTag || [...gpuIds].sort((a, b) => a - b).join(",") === targetGpuTag;
 
-    let candidates: ResidentInstanceInternal[];
-    if (!modelId || !modelId.trim()) {
-      candidates = matchingList.filter((i) => ctxMatches(i) && gpuMatches(i));
-    } else {
-      const norm = modelId.trim().toLowerCase();
-      const resolved = this.resolveCatalogModel(modelId);
-      const resolvedCanon = resolved?.canonicalId.toLowerCase() ?? null;
-      candidates = matchingList.filter((inst) => {
-        if (!ctxMatches(inst) || !gpuMatches(inst)) return false;
-        if (inst.modelId.toLowerCase() === norm || inst.canonicalId.toLowerCase() === norm) return true;
-        if (inst.aliases.has(modelId) || [...inst.aliases].some((a) => a.toLowerCase() === norm)) return true;
-        if (resolvedCanon && inst.canonicalId.toLowerCase() === resolvedCanon) return true;
-        return false;
-      });
-    }
+    const results: ResidentInstanceSnapshot[] = [];
 
-    candidates.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
-    return candidates.map((inst) => {
+    for (const inst of this.instances.values()) {
+      if (!allowedStatuses.has(inst.status)) continue;
+      if (!this.matchesContextRequirement(inst, opts?.minContextLength, opts?.strictContextLength)) continue;
+      if (!gpuMatches(inst.gpuIds)) continue;
+      if (modelId && modelId.trim() && !this.matchesModelRef(inst, modelId)) continue;
       const snap = this.toSnapshot(inst);
       const pending = this.pendingLeaseCountFor(inst);
-      return pending > 0 ? { ...snap, activeRequests: snap.activeRequests + pending } : snap;
+      results.push(pending > 0 ? { ...snap, activeRequests: snap.activeRequests + pending } : snap);
+    }
+
+    for (const sib of this.listLiveSiblingEntries()) {
+      const mappedStatus = sib.status === "unloading" ? "stopping" : sib.status;
+      if (!allowedStatuses.has(mappedStatus)) continue;
+      if (!this.matchesContextRequirement(sib, opts?.minContextLength, opts?.strictContextLength)) continue;
+      if (!gpuMatches(sib.gpuIds)) continue;
+      if (modelId && modelId.trim() && !this.matchesModelRef(sib, modelId)) continue;
+      results.push(this.siblingToSnapshot(sib));
+    }
+
+    results.sort((a, b) => {
+      if (!opts?.minContextLength) {
+        const effDiff = (b.effectiveContextLength ?? b.contextLength) - (a.effectiveContextLength ?? a.contextLength);
+        if (effDiff !== 0) return effDiff;
+      }
+      return b.lastUsedAt - a.lastUsedAt;
     });
+    return results;
+  }
+
+  private matchesParallelSlotsForReuse(
+    inst: { parallelSlots: number; effectiveContextLength: number; fitAdjusted?: boolean },
+    minContextLength: number,
+    requestedParallelSlots?: number,
+  ): boolean {
+    if (
+      requestedParallelSlots !== undefined &&
+      inst.fitAdjusted === true &&
+      inst.effectiveContextLength < minContextLength &&
+      inst.parallelSlots !== requestedParallelSlots
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private findReusableResidentInstance(
@@ -1520,35 +2410,47 @@ export class LocalRuntimeManager {
     minContextLength: number,
     requestedGpuIds?: readonly number[] | null,
     hasExplicitContextLength = false,
+    strictContextLength = false,
+    requestedParallelSlots?: number,
   ): ResidentInstanceInternal | null {
     const exact = this.instances.get(instanceKey);
-    if (exact && exact.status === "ready") return exact;
-    if (!hasExplicitContextLength && (!requestedGpuIds || requestedGpuIds.length === 0)) {
-      return this.getResidentInstance(modelId, { minContextLength });
+    if (
+      exact &&
+      exact.status === "ready" &&
+      this.matchesContextRequirement(exact, minContextLength, strictContextLength) &&
+      !(hasExplicitContextLength && strictContextLength && exact.effectiveContextLength !== minContextLength) &&
+      this.matchesParallelSlotsForReuse(exact, minContextLength, requestedParallelSlots)
+    ) {
+      return exact;
     }
-    if (requestedGpuIds && requestedGpuIds.length > 0 && !hasExplicitContextLength) {
-      const targetTag = [...requestedGpuIds].sort((a, b) => a - b).join(",");
-      const resolved = this.resolveCatalogModel(modelId);
-      const targetCanon = resolved?.canonicalId.toLowerCase() ?? modelId.trim().toLowerCase();
-      for (const inst of this.instances.values()) {
-        if (inst.status !== "ready") continue;
-        if (inst.contextLength < minContextLength) continue;
-        const matchesModel =
-          inst.modelId.toLowerCase() === modelId.trim().toLowerCase() ||
-          inst.canonicalId.toLowerCase() === targetCanon ||
-          [...inst.aliases].some((a) => a.toLowerCase() === modelId.trim().toLowerCase());
-        if (!matchesModel) continue;
-        if ([...inst.gpuIds].sort((a, b) => a - b).join(",") === targetTag) {
-          return inst;
-        }
+    if (
+      !hasExplicitContextLength &&
+      (!requestedGpuIds || requestedGpuIds.length === 0) &&
+      requestedParallelSlots === undefined
+    ) {
+      return this.getResidentInstance(modelId, { minContextLength, strictContextLength });
+    }
+    const targetTag =
+      requestedGpuIds && requestedGpuIds.length > 0 ? [...requestedGpuIds].sort((a, b) => a - b).join(",") : null;
+    for (const inst of this.instances.values()) {
+      if (inst.status !== "ready") continue;
+      if (!this.matchesContextRequirement(inst, minContextLength, strictContextLength)) continue;
+      if (!this.matchesModelRef(inst, modelId)) continue;
+      if (targetTag && [...inst.gpuIds].sort((a, b) => a - b).join(",") !== targetTag) continue;
+      if (hasExplicitContextLength && strictContextLength && inst.effectiveContextLength !== minContextLength) {
+        continue;
       }
+      if (!this.matchesParallelSlotsForReuse(inst, minContextLength, requestedParallelSlots)) {
+        continue;
+      }
+      return inst;
     }
     return null;
   }
 
   getResidentInstance(
     modelId?: string | null,
-    opts?: { minContextLength?: number; includeStarting?: boolean },
+    opts?: { minContextLength?: number; includeStarting?: boolean; strictContextLength?: boolean },
   ): ResidentInstanceInternal | null {
     const allowedStatuses = opts?.includeStarting ? new Set(["ready", "starting"]) : new Set(["ready"]);
     const matchingList = [...this.instances.values()].filter((i) => allowedStatuses.has(i.status));
@@ -1557,37 +2459,30 @@ export class LocalRuntimeManager {
       matchingList.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
       return matchingList[0] ?? null;
     }
-    const norm = modelId.trim().toLowerCase();
-    for (const inst of matchingList) {
-      if (inst.modelId.toLowerCase() === norm || inst.canonicalId.toLowerCase() === norm) {
-        if (!opts?.minContextLength || inst.contextLength >= opts.minContextLength) {
-          return inst;
-        }
-      }
-      for (const alias of inst.aliases) {
-        if (alias.toLowerCase() === norm) {
-          if (!opts?.minContextLength || inst.contextLength >= opts.minContextLength) {
-            return inst;
-          }
-        }
-      }
-    }
+
+    const candidates = matchingList.filter(
+      (inst) =>
+        this.matchesModelRef(inst, modelId) &&
+        this.matchesContextRequirement(inst, opts?.minContextLength, opts?.strictContextLength),
+    );
+    if (candidates.length === 0) return null;
+
     const resolved = this.resolveCatalogModel(modelId);
     if (resolved) {
       const targetCtx = opts?.minContextLength ?? resolved.loadSettings.contextLength ?? resolved.contextLength;
-      const key = `${resolved.canonicalId}@${targetCtx}`;
-      const byKey = this.instances.get(key);
-      if (byKey && allowedStatuses.has(byKey.status)) return byKey;
-      // Only reuse a same-canonical instance if its context window satisfies the requested alias/context
-      // (so requesting `qwen4-long` at 131K does not silently reuse a 65K `qwen4` instance).
-      const byCanonical = matchingList.find(
-        (i) =>
-          i.canonicalId.toLowerCase() === resolved.canonicalId.toLowerCase() &&
-          (!opts?.minContextLength || i.contextLength >= opts.minContextLength),
-      );
-      if (byCanonical) return byCanonical;
+      const exactKey = `${resolved.canonicalId}@${targetCtx}`;
+      const byKey = candidates.find((c) => c.instanceId === exactKey);
+      if (byKey) return byKey;
     }
-    return null;
+
+    candidates.sort((a, b) => {
+      if (!opts?.minContextLength) {
+        const effDiff = b.effectiveContextLength - a.effectiveContextLength;
+        if (effDiff !== 0) return effDiff;
+      }
+      return b.lastUsedAt - a.lastUsedAt;
+    });
+    return candidates[0] ?? null;
   }
 
   private resolveAcceleratorDeviceArg(gpuIds: readonly number[]): string | null {
@@ -1884,8 +2779,13 @@ export class LocalRuntimeManager {
       apiKey,
       ...(spawned.apiKeyFile ? { apiKeyFile: spawned.apiKeyFile } : {}),
       child: spawned.child,
+      pid: spawned.child.pid ?? null,
+      modelPath: params.model.modelPath,
       gpuIds: [...params.gpuIds],
       contextLength: params.contextLength,
+      requestedContextLength: params.contextLength,
+      effectiveContextLength: params.contextLength,
+      fitAdjusted: false,
       parallelSlots: params.parallelSlots,
       ...(params.model.backend === "llama.cpp" ? { kvCacheType: params.kvCacheType } : {}),
       estimatedVramMiB: params.estimatedVramMiB,
@@ -1893,6 +2793,11 @@ export class LocalRuntimeManager {
       startedAt: Date.now(),
       lastUsedAt: Date.now(),
       activeRequests: 0,
+      leases: new Map(),
+      controlToken: randomBytes(24).toString("hex"),
+      usedKvUnified,
+      usedKvUnifiedPerSlot,
+      fitMode: params.fitMode,
       slotSavePath: slotsRoot,
       logLines: [],
     };
@@ -1908,28 +2813,35 @@ export class LocalRuntimeManager {
         if (inst.logLines.length > 160) inst.logLines.shift();
       }
     };
-    inst.child.stdout?.on("data", appendLog);
-    inst.child.stderr?.on("data", appendLog);
+    spawned.child.stdout?.on("data", appendLog);
+    spawned.child.stderr?.on("data", appendLog);
 
     let exitedCode: number | null = null;
     let exitedSignal: NodeJS.Signals | null = null;
     let spawnError: Error | null = null;
 
-    inst.child.on("error", (err) => {
+    spawned.child.on("error", (err) => {
       spawnError = err;
     });
-    inst.child.on("exit", (code, signal) => {
+    spawned.child.on("exit", (code, signal) => {
       exitedCode = code;
       exitedSignal = signal;
       this.cleanupKeyFile(inst);
       if (this.instances.get(inst.instanceId) === inst) {
         this.instances.delete(inst.instanceId);
+        if (this.hostRegistry) {
+          this.trackRegistryOp(this.hostRegistry.removeInstance(inst.instanceId, inst.pid).catch(() => false));
+        }
+        this.emitStateChange();
+        this.wakeWaiters();
       }
       this.invalidateHardwareCache();
     });
 
     this.instances.set(inst.instanceId, inst);
+    await this.syncOwnedEntryToRegistry(inst);
     this.invalidateHardwareCache();
+    this.emitStateChange();
     this.log(
       `[local-runtime] starting ${inst.backend} model=${inst.modelId} port=${port} gpus=[${inst.gpuIds.join(",")}] ctx=${inst.contextLength}`,
     );
@@ -1948,9 +2860,11 @@ export class LocalRuntimeManager {
     configuredContextLength: number;
     usedKvUnified: boolean;
     usedKvUnifiedPerSlot: boolean;
+    fitMode?: "on" | "off";
     getExitState: () => { exitedCode: number | null; exitedSignal: NodeJS.Signals | null; spawnError: Error | null };
   }): Promise<ResidentInstanceInternal> {
     const { inst, model, configuredContextLength, usedKvUnified, usedKvUnifiedPerSlot, getExitState } = params;
+    const fitMode = params.fitMode ?? inst.fitMode ?? "on";
     const deadline = Date.now() + this.loadTimeoutMs;
     while (Date.now() < deadline) {
       if (this.closed) {
@@ -1965,7 +2879,12 @@ export class LocalRuntimeManager {
       if (exitedCode !== null || exitedSignal !== null) {
         const tail = inst.logLines.slice(-8).join(" | ");
         this.instances.delete(inst.instanceId);
+        if (this.hostRegistry) {
+          await this.hostRegistry.removeInstance(inst.instanceId, inst.pid).catch(() => false);
+        }
         this.invalidateHardwareCache();
+        this.emitStateChange();
+        this.wakeWaiters();
         throw new Error(
           `${inst.backend} exited during startup for "${inst.modelId}" (code=${exitedCode ?? "null"}, signal=${exitedSignal ?? "null"})${tail ? `: ${tail}` : ""}`,
         );
@@ -2002,19 +2921,20 @@ export class LocalRuntimeManager {
               if (typeof liveCtx === "number" && Number.isFinite(liveCtx) && liveCtx > 0) {
                 const rawLiveCtx = Math.trunc(liveCtx);
                 // Without --kv-unified-per-slot, llama-server reports the total unified pool across
-                // all parallel slots; divide down to guaranteed per-slot context so auto-compaction
-                // fires safely under dual-slot concurrent usage.
+                // all parallel slots; divide down to guaranteed per-slot context even when --fit on
+                // shrinks total n_ctx below configuredContextLength.
                 if (
                   inst.backend === "llama.cpp" &&
                   usedKvUnified &&
                   !usedKvUnifiedPerSlot &&
-                  inst.parallelSlots > 1 &&
-                  rawLiveCtx > configuredContextLength
+                  inst.parallelSlots > 1
                 ) {
-                  inst.contextLength = Math.max(1024, Math.floor(rawLiveCtx / inst.parallelSlots));
+                  inst.effectiveContextLength = Math.max(1024, Math.floor(rawLiveCtx / inst.parallelSlots));
                 } else {
-                  inst.contextLength = rawLiveCtx;
+                  inst.effectiveContextLength = rawLiveCtx;
                 }
+                inst.contextLength = inst.effectiveContextLength;
+                inst.fitAdjusted = fitMode === "on" && inst.effectiveContextLength < configuredContextLength;
               }
             }
           } catch {
@@ -2033,6 +2953,9 @@ export class LocalRuntimeManager {
               inst.aliases.add(entry.id);
             }
           }
+          await this.syncOwnedEntryToRegistry(inst);
+          this.emitStateChange();
+          this.wakeWaiters();
           this.log(
             `[local-runtime] ready model=${inst.modelId} port=${inst.port} ctx=${inst.contextLength} slots=${inst.parallelSlots} in ${Date.now() - inst.startedAt}ms`,
           );
@@ -2067,52 +2990,280 @@ export class LocalRuntimeManager {
   }
 
   private async stopInstance(inst: ResidentInstanceInternal, reason: string): Promise<void> {
-    if (inst.status === "stopping" && inst.child.exitCode !== null) {
+    if (inst.status === "stopping" && inst.child && inst.child.exitCode !== null) {
       this.instances.delete(inst.instanceId);
       this.cleanupKeyFile(inst);
+      if (this.hostRegistry) {
+        await this.hostRegistry.removeInstance(inst.instanceId, inst.pid).catch(() => false);
+      }
       this.invalidateHardwareCache();
+      this.emitStateChange();
+      this.wakeWaiters();
       return;
     }
     inst.status = "stopping";
     this.instances.delete(inst.instanceId);
     this.invalidateHardwareCache();
-    this.log(`[local-runtime] stopping model=${inst.modelId} pid=${inst.child.pid ?? "?"} (${reason})`);
+    this.emitStateChange();
+    const targetPid = inst.child?.pid ?? inst.pid;
+    this.log(`[local-runtime] stopping model=${inst.modelId} pid=${targetPid ?? "?"} (${reason})`);
 
-    const killProc = (sig: NodeJS.Signals) => {
-      if (process.platform !== "win32" && inst.child.pid) {
+    if (inst.child) {
+      const child = inst.child;
+      const killProc = (sig: NodeJS.Signals) => {
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            /* fall through */
+          }
+        }
         try {
-          process.kill(-inst.child.pid, sig);
-          return;
+          child.kill(sig);
         } catch {
-          /* fall through */
+          /* ignore */
+        }
+      };
+
+      if (child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolvePromise) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(forceTimer);
+            resolvePromise();
+          };
+          child.once("exit", finish);
+          killProc("SIGTERM");
+          const forceTimer = setTimeout(() => {
+            killProc("SIGKILL");
+            setTimeout(finish, 400).unref?.();
+          }, 4000);
+          forceTimer.unref?.();
+        });
+      }
+    } else if (inst.pid && isProcessAlive(inst.pid)) {
+      // Adopted process without ChildProcess handle: verify identity strictly before signaling.
+      if (this.hostRegistry) {
+        const verified = await this.hostRegistry.verifyIdentity(this.buildRegistryEntry(inst));
+        if (verified) {
+          await this.killVerifiedPid(inst.pid, reason);
+        } else {
+          this.log(`[local-runtime] refusing to signal unverified adopted pid=${inst.pid}`);
         }
       }
-      try {
-        inst.child.kill(sig);
-      } catch {
-        /* ignore */
-      }
-    };
-
-    if (inst.child.exitCode === null && !inst.child.killed) {
-      await new Promise<void>((resolvePromise) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(forceTimer);
-          resolvePromise();
-        };
-        inst.child.once("exit", finish);
-        killProc("SIGTERM");
-        const forceTimer = setTimeout(() => {
-          killProc("SIGKILL");
-          setTimeout(finish, 400).unref?.();
-        }, 4000);
-        forceTimer.unref?.();
-      });
+    }
+    if (this.hostRegistry) {
+      await this.hostRegistry.removeInstance(inst.instanceId, inst.pid).catch(() => false);
     }
     this.cleanupKeyFile(inst);
+    this.emitStateChange();
+    this.wakeWaiters();
+  }
+
+  private computeBusyMetrics(params: {
+    gpus: readonly FleetGpuInfo[];
+    nonAncillaExternalByGpu: ReadonlyMap<number, number>;
+    attributedVramByPid: ReadonlyMap<number, number>;
+    resident: readonly ResidentInstanceSnapshot[];
+    requestedGpuIds?: readonly number[] | null;
+    backend: LocalModelBackend;
+    estimatedVramMiB: number;
+    keepExisting?: boolean;
+    blockedByStarting?: boolean;
+  }): {
+    usableFreeMiB: number;
+    requiredFreeMiB: number;
+    evictableIdleMiB: number;
+    activeModels: Array<{ modelId: string; activeRequests: number; gpuIds: number[] }>;
+    canFitAfterDrain: boolean;
+  } {
+    const { gpus, nonAncillaExternalByGpu, resident, requestedGpuIds, backend, estimatedVramMiB, keepExisting, blockedByStarting } = params;
+    const requiredFreeMiB =
+      backend === "transformers"
+        ? estimatedVramMiB + VRAM_SAFETY_MARGIN_MIB
+        : Math.min(estimatedVramMiB, MIN_LLAMA_FIT_FREE_VRAM_MIB) + VRAM_SAFETY_MARGIN_MIB;
+
+    const targetGpus =
+      requestedGpuIds && requestedGpuIds.length > 0
+        ? gpus.filter((g) => requestedGpuIds.includes(g.index))
+        : [...gpus];
+
+    const rawFree = (g: FleetGpuInfo) => Math.max(0, g.memoryTotalMiB - g.memoryUsedMiB);
+    const maxRecoverable = (g: FleetGpuInfo) =>
+      Math.max(0, g.memoryTotalMiB - (nonAncillaExternalByGpu.get(g.index) ?? g.memoryUsedMiB));
+
+    const usableFreeMiB = targetGpus
+      .filter((g) => rawFree(g) >= VRAM_SAFETY_MARGIN_MIB)
+      .reduce((sum, g) => sum + rawFree(g), 0);
+
+    const evictableIdleMiB = resident
+      .filter((r) => r.status === "ready" && r.activeRequests === 0)
+      .reduce((sum, r) => sum + Math.max(r.estimatedVramMiB, r.pid ? (params.attributedVramByPid.get(r.pid) ?? 0) : 0), 0);
+
+    const activeResident = resident.filter((r) => r.activeRequests > 0 || r.status === "starting");
+    const activeModels = activeResident.map((r) => ({
+      modelId: r.modelId,
+      activeRequests: Math.max(1, r.activeRequests),
+      gpuIds: [...r.gpuIds],
+    }));
+
+    let canFitAfterDrain = false;
+    if (!keepExisting && targetGpus.length > 0) {
+      if (requestedGpuIds && requestedGpuIds.length > 0) {
+        const allValidExist = targetGpus.length === new Set(requestedGpuIds).size;
+        const allMargin = targetGpus.every((g) => maxRecoverable(g) >= VRAM_SAFETY_MARGIN_MIB);
+        const recSum = targetGpus.reduce((sum, g) => sum + maxRecoverable(g), 0);
+        const activeOnTargets = activeResident.some((r) => r.gpuIds.some((id) => requestedGpuIds.includes(id)));
+        canFitAfterDrain = allValidExist && allMargin && recSum >= requiredFreeMiB && (activeOnTargets || Boolean(blockedByStarting));
+      } else if (backend === "transformers") {
+        const singleFits = gpus.some((g) => maxRecoverable(g) >= requiredFreeMiB);
+        canFitAfterDrain = singleFits && (activeResident.length > 0 || Boolean(blockedByStarting));
+      } else {
+        const recGpus = gpus.filter((g) => maxRecoverable(g) >= VRAM_SAFETY_MARGIN_MIB);
+        const recSum = recGpus.reduce((sum, g) => sum + maxRecoverable(g), 0);
+        canFitAfterDrain = recSum >= requiredFreeMiB && (activeResident.length > 0 || Boolean(blockedByStarting));
+      }
+    }
+
+    return {
+      usableFreeMiB,
+      requiredFreeMiB,
+      evictableIdleMiB,
+      activeModels,
+      canFitAfterDrain,
+    };
+  }
+
+  private async tryBorrowLiveSibling(params: {
+    modelId: string;
+    minContextLength: number;
+    requestedGpuIds?: readonly number[] | null;
+    strictContextLength: boolean;
+    hasExplicitContextLength?: boolean;
+    requestedParallelSlots?: number;
+    acquireLease: boolean;
+  }): Promise<{
+    instance: ResidentInstanceSnapshot;
+    upstreamBaseUrl: string;
+    apiKey: string;
+    port: number;
+    resolvedModelId: string;
+    acquireRequestLease: () => () => void;
+    releaseLease?: () => void;
+  } | null> {
+    if (!this.hostRegistry) return null;
+    const targetGpuTag =
+      params.requestedGpuIds && params.requestedGpuIds.length > 0
+        ? [...params.requestedGpuIds].sort((a, b) => a - b).join(",")
+        : null;
+    const siblings = this.listLiveSiblingEntries().filter((e) => {
+      if (e.status !== "ready") return false;
+      if (!this.matchesModelRef(e, params.modelId)) return false;
+      if (!this.matchesContextRequirement(e, params.minContextLength, params.strictContextLength)) return false;
+      if (
+        params.hasExplicitContextLength &&
+        params.strictContextLength &&
+        e.effectiveContextLength !== params.minContextLength
+      ) {
+        return false;
+      }
+      if (!this.matchesParallelSlotsForReuse(e, params.minContextLength, params.requestedParallelSlots)) {
+        return false;
+      }
+      if (targetGpuTag && [...e.gpuIds].sort((a, b) => a - b).join(",") !== targetGpuTag) return false;
+      return true;
+    });
+    siblings.sort((a, b) => b.effectiveContextLength - a.effectiveContextLength || b.lastUsedAt - a.lastUsedAt);
+
+    for (const cand of siblings) {
+      const verified = await this.hostRegistry.verifyIdentity(cand);
+      if (!verified) continue;
+      const health = await defaultLoopbackProbe(cand.port, "/health", cand.apiKey, 1500);
+      if (!health || health.status !== 200) continue;
+
+      if (params.acquireLease) {
+        const leased = await this.hostRegistry.acquireBorrowerLease(cand.instanceKey, process.pid);
+        if (!leased) continue;
+        const { leaseId, entry } = leased;
+        this.borrowedLeases.set(leaseId, { instanceKey: entry.instanceKey, leaseId });
+        let released = false;
+        const releaseFn = () => {
+          if (released) return;
+          released = true;
+          this.borrowedLeases.delete(leaseId);
+          if (this.hostRegistry) {
+            void this.trackRegistryOp(
+              this.hostRegistry.releaseBorrowerLease(entry.instanceKey, leaseId).catch(() => false),
+            ).then(() => {
+              this.wakeWaiters();
+            });
+          }
+        };
+        return this.wrapSiblingHandle(entry, releaseFn);
+      }
+      return this.wrapSiblingHandle(cand);
+    }
+    return null;
+  }
+
+  private wrapSiblingHandle(entry: HostRegistryInstanceEntry, preAcquiredRelease?: () => void) {
+    const acquireSiblingLease = () => {
+      if (this.closed) {
+        throw new Error("Local runtime is shutting down.");
+      }
+      const registry = this.hostRegistry;
+      const localToken = randomBytes(8).toString("hex");
+      let released = false;
+      let resolvedLeaseId: string | null = null;
+      this.borrowedLeases.set(localToken, { instanceKey: entry.instanceKey, leaseId: localToken });
+      if (registry) {
+        void this.trackRegistryOp(
+          registry.acquireBorrowerLease(entry.instanceKey, process.pid).then((res) => {
+            if (!res) {
+              this.borrowedLeases.delete(localToken);
+              return;
+            }
+            if (released || this.closed) {
+              this.borrowedLeases.delete(localToken);
+              return registry
+                .releaseBorrowerLease(entry.instanceKey, res.leaseId)
+                .catch(() => false)
+                .then(() => {
+                  this.wakeWaiters();
+                  return false;
+                });
+            }
+            resolvedLeaseId = res.leaseId;
+            this.borrowedLeases.set(localToken, { instanceKey: entry.instanceKey, leaseId: res.leaseId });
+            return undefined;
+          }),
+        );
+      }
+      return () => {
+        if (released) return;
+        released = true;
+        this.borrowedLeases.delete(localToken);
+        if (registry && resolvedLeaseId) {
+          const lid = resolvedLeaseId;
+          void this.trackRegistryOp(registry.releaseBorrowerLease(entry.instanceKey, lid).catch(() => false)).then(() => {
+            this.wakeWaiters();
+          });
+        }
+      };
+    };
+
+    return {
+      instance: this.siblingToSnapshot(entry),
+      upstreamBaseUrl: `http://127.0.0.1:${entry.port}/v1`,
+      apiKey: entry.apiKey,
+      port: entry.port,
+      resolvedModelId: entry.modelId,
+      acquireRequestLease: acquireSiblingLease,
+      ...(preAcquiredRelease ? { releaseLease: preAcquiredRelease } : {}),
+    };
   }
 
   /**
@@ -2134,6 +3285,16 @@ export class LocalRuntimeManager {
     if (!this.enabled) {
       throw new Error("Ancilla local runtime is disabled.");
     }
+    if (opts.signal?.aborted) {
+      throw new RuntimeBusyError("Aborted before local runtime model load.", {
+        retryable: true,
+        reason: "active_streams_busy",
+        usableFreeMiB: 0,
+        requiredFreeMiB: 0,
+        evictableIdleMiB: 0,
+        activeModels: [],
+      });
+    }
     await this.ensureInitialized(false);
     const model = this.resolveCatalogModel(modelId);
     if (!model) {
@@ -2148,15 +3309,20 @@ export class LocalRuntimeManager {
     const gpuTag = requestedGpuIds && requestedGpuIds.length > 0 ? `@gpu:${[...requestedGpuIds].sort((a, b) => a - b).join(",")}` : "";
     const instanceKey = `${model.canonicalId}@${contextLength}${gpuTag}`;
     const acquireLease = opts.acquireLease === true;
+    const strictContextLength = opts.strictContextLength === true;
+    const waitTimeoutMs = opts.waitTimeoutMs ?? this.config.waitTimeoutMs ?? this.defaultWaitTimeoutMs;
+    const deadline = Date.now() + Math.max(0, waitTimeoutMs);
 
     for (let attemptIdx = 0; attemptIdx < 2; attemptIdx += 1) {
-      // Fast path: already resident and ready.
+      // Fast path: already resident and ready locally.
       const existing = this.findReusableResidentInstance(
         modelId,
         instanceKey,
         contextLength,
         requestedGpuIds,
         opts.contextLength !== undefined,
+        strictContextLength,
+        opts.parallelSlots,
       );
       if (existing && existing.status === "ready" && this.instances.get(existing.instanceId) === existing) {
         existing.lastUsedAt = Date.now();
@@ -2165,6 +3331,36 @@ export class LocalRuntimeManager {
           return this.wrapInstanceHandle(existing, releaseLease);
         }
         return this.wrapInstanceHandle(existing);
+      }
+
+      // Fast path: reuse a live sibling Ancilla instance from the shared HostRuntimeRegistry.
+      if (this.hostRegistry) {
+        const siblingHandle = await this.tryBorrowLiveSibling({
+          modelId,
+          minContextLength: contextLength,
+          requestedGpuIds,
+          strictContextLength,
+          hasExplicitContextLength: opts.contextLength !== undefined,
+          requestedParallelSlots: opts.parallelSlots,
+          acquireLease,
+        });
+        if (siblingHandle) {
+          if (opts.signal?.aborted || this.closed) {
+            siblingHandle.releaseLease?.();
+            if (this.closed) {
+              throw new Error("Local runtime is shutting down.");
+            }
+            throw new RuntimeBusyError("Aborted before local runtime model load.", {
+              retryable: true,
+              reason: "active_streams_busy",
+              usableFreeMiB: 0,
+              requiredFreeMiB: 0,
+              evictableIdleMiB: 0,
+              activeModels: [],
+            });
+          }
+          return siblingHandle;
+        }
       }
 
       const sortedRequestedGpus =
@@ -2176,15 +3372,25 @@ export class LocalRuntimeManager {
             minContextLength: contextLength,
             requestedGpuIds: sortedRequestedGpus,
             allowLargerContextReuse: !opts.gpuIds && !opts.contextLength,
+            hasExplicitContextLength: opts.contextLength !== undefined,
+            strictContextLength,
+            ...(opts.parallelSlots !== undefined ? { requestedParallelSlots: opts.parallelSlots } : {}),
           })
         : null;
       try {
         // Deduplicate concurrent cold loads for the exact same instance key or compatible `@gpu:X` load.
+        let loadTaskKey = instanceKey;
         let loadTask = this.inflightLoads.get(instanceKey);
+        if (loadTask) {
+          const exactMeta = this.inflightLoadMeta.get(instanceKey);
+          if (!exactMeta || (exactMeta.subscribers <= 0 && !exactMeta.spawnedStarted)) {
+            loadTask = undefined;
+          }
+        }
         if (!loadTask) {
           for (const [k, existingTask] of this.inflightLoads.entries()) {
             const meta = this.inflightLoadMeta.get(k);
-            if (!meta) continue;
+            if (!meta || (meta.subscribers <= 0 && !meta.spawnedStarted)) continue;
             if (meta.canonicalId !== model.canonicalId) continue;
             if (opts.contextLength !== undefined ? meta.contextLength !== contextLength : meta.contextLength < contextLength) {
               continue;
@@ -2193,21 +3399,34 @@ export class LocalRuntimeManager {
             if (sortedRequestedGpus) {
               if (knownGpus && knownGpus.join(",") === sortedRequestedGpus.join(",")) {
                 loadTask = existingTask;
+                loadTaskKey = k;
                 break;
               }
             } else if (!knownGpus || knownGpus.length > 0) {
               loadTask = existingTask;
+              loadTaskKey = k;
               break;
             }
           }
         }
-        if (!loadTask) {
-          this.inflightLoadMeta.set(instanceKey, {
+        if (loadTask) {
+          const joinedMeta = this.inflightLoadMeta.get(loadTaskKey);
+          if (joinedMeta) {
+            joinedMeta.subscribers += 1;
+            joinedMeta.maxDeadline = Math.max(joinedMeta.maxDeadline, deadline);
+          }
+        } else {
+          const createdMeta = {
             canonicalId: model.canonicalId,
             contextLength,
             requestedGpuIds: sortedRequestedGpus,
             gpuIds: sortedRequestedGpus,
-          });
+            subscribers: 1,
+            maxDeadline: deadline,
+            spawnedStarted: false,
+            wakeWaiter: null as (() => void) | null,
+          };
+          this.inflightLoadMeta.set(instanceKey, createdMeta);
           loadTask = (async () => {
             const effectiveModel: DiscoveredLocalModel = {
               ...model,
@@ -2223,59 +3442,329 @@ export class LocalRuntimeManager {
             const tryPlanAndSpawn = async (includeMtp: boolean): Promise<{
               spawned: Awaited<ReturnType<LocalRuntimeManager["spawnInstanceLocked"]>>;
               plan: GpuPlacementPlan;
-            }> => {
-              for (let waitRound = 0; waitRound < 6; waitRound += 1) {
+            } | null> => {
+              let hasWaited = false;
+              let pendingCapacityHandoff = false;
+              while (true) {
                 const outcome = await this.withPlacementLock(async () => {
+                  const consumedCapacityWakeup = pendingCapacityHandoff;
+                  pendingCapacityHandoff = false;
+                  if (this.closed) {
+                    throw new Error("Local runtime is shutting down.");
+                  }
+                  if (createdMeta.subscribers <= 0) {
+                    if (consumedCapacityWakeup) {
+                      this.wakeWaiters();
+                    }
+                    throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+                      retryable: true,
+                      reason: "active_streams_busy",
+                      usableFreeMiB: 0,
+                      requiredFreeMiB: 0,
+                      evictableIdleMiB: 0,
+                      activeModels: [],
+                    });
+                  }
+                  this.pruneExpiredLeasesAll();
+                  if (this.hostRegistry) {
+                    await this.adoptOrphanedRegistryEntriesLocked();
+                  }
+
                   const already = this.findReusableResidentInstance(
                     modelId,
                     instanceKey,
                     contextLength,
                     requestedGpuIds,
                     opts.contextLength !== undefined,
+                    strictContextLength,
+                    opts.parallelSlots,
                   );
                   if (already && already.status === "ready" && this.instances.get(already.instanceId) === already) {
                     return { kind: "ready" as const, inst: already };
                   }
 
+                  if (this.hostRegistry) {
+                    const sibReuse = await this.tryBorrowLiveSibling({
+                      modelId,
+                      minContextLength: contextLength,
+                      requestedGpuIds,
+                      strictContextLength,
+                      hasExplicitContextLength: opts.contextLength !== undefined,
+                      requestedParallelSlots: opts.parallelSlots,
+                      acquireLease: false,
+                    });
+                    if (sibReuse) {
+                      return { kind: "sibling_ready" as const };
+                    }
+                  }
+
+                  const siblingEntries = this.listLiveSiblingEntries();
                   const hardware = await this.getHardwareSummary(false);
-                  const plan = planGpuPlacement({
+
+                  const estLoadVram = estimateModelVramMiB(effectiveModel);
+                  const minHeadroom =
+                    Math.max(estLoadVram, effectiveModel.backend === "llama.cpp" ? MIN_LLAMA_FIT_FREE_VRAM_MIB : 0) +
+                    VRAM_SAFETY_MARGIN_MIB;
+                  const anyGpuPressured = hardware.gpus.some(
+                    (g) => Math.max(0, g.memoryTotalMiB - g.memoryUsedMiB) < minHeadroom,
+                  );
+
+                  let attribution: {
+                    nonAncillaExternalByGpu: Map<number, number>;
+                    attributedVramByPid: Map<number, number>;
+                  } | null = null;
+                  if (siblingEntries.length > 0 || (this.instances.size > 0 && anyGpuPressured)) {
+                    attribution = await this.queryComputeAppVramAttribution(hardware.gpus, siblingEntries);
+                  }
+
+                  const residentBase = this.listInstancesForPlacement(siblingEntries);
+                  let residentForPlan = attribution
+                    ? residentBase.map((r) => {
+                        const measured = r.pid ? attribution!.attributedVramByPid.get(r.pid) : undefined;
+                        return measured && measured > r.estimatedVramMiB
+                          ? { ...r, estimatedVramMiB: measured }
+                          : r;
+                      })
+                    : residentBase;
+
+                  let plan = planGpuPlacement({
                     model: effectiveModel,
                     gpus: hardware.gpus,
-                    resident: this.listInstancesForPlacement(),
+                    resident: residentForPlan,
                     requestedGpuIds,
                     cohostPolicy: this.config.cohostPolicy,
                     keepExisting: opts.keepExisting,
                   });
-                  if (plan.conflictReason) {
-                    if (plan.blockedByStarting) {
-                      const otherStarting = [...this.inflightLoads.entries()]
-                        .filter(([k]) => k !== instanceKey)
-                        .map(([, p]) => p);
-                      if (otherStarting.length > 0 && waitRound < 5) {
-                        return { kind: "wait" as const, waiters: otherStarting };
-                      }
+
+                  if (plan.conflictReason && !attribution && this.instances.size > 0) {
+                    attribution = await this.queryComputeAppVramAttribution(hardware.gpus, siblingEntries);
+                    const updatedResident = residentBase.map((r) => {
+                      const measured = r.pid ? attribution!.attributedVramByPid.get(r.pid) : undefined;
+                      return measured && measured > r.estimatedVramMiB
+                        ? { ...r, estimatedVramMiB: measured }
+                        : r;
+                    });
+                    if (updatedResident.some((r, idx) => r.estimatedVramMiB !== residentBase[idx]!.estimatedVramMiB)) {
+                      residentForPlan = updatedResident;
+                      plan = planGpuPlacement({
+                        model: effectiveModel,
+                        gpus: hardware.gpus,
+                        resident: residentForPlan,
+                        requestedGpuIds,
+                        cohostPolicy: this.config.cohostPolicy,
+                        keepExisting: opts.keepExisting,
+                      });
                     }
-                    throw new RuntimeBusyError(plan.conflictReason);
                   }
+
+                  const enterWaitOrThrow = async (
+                    conflictMsg: string,
+                    blockedByStartingFlag?: boolean,
+                  ): Promise<{
+                    kind: "wait";
+                    waiter: ReturnType<LocalRuntimeManager["enqueueWaiterLocked"]>;
+                    otherStarting: Promise<unknown>[];
+                    hasSiblingActive: boolean;
+                  }> => {
+                    const attr =
+                      attribution ?? (await this.queryComputeAppVramAttribution(hardware.gpus, siblingEntries));
+                    const metrics = this.computeBusyMetrics({
+                      gpus: hardware.gpus,
+                      nonAncillaExternalByGpu: attr.nonAncillaExternalByGpu,
+                      attributedVramByPid: attr.attributedVramByPid,
+                      resident: residentForPlan,
+                      requestedGpuIds,
+                      backend: effectiveModel.backend,
+                      estimatedVramMiB: plan.estimatedVramMiB,
+                      keepExisting: opts.keepExisting,
+                      blockedByStarting: blockedByStartingFlag,
+                    });
+
+                    if (!metrics.canFitAfterDrain) {
+                      throw new RuntimeBusyError(conflictMsg, {
+                        retryable: false,
+                        reason: "insufficient_physical_vram",
+                        usableFreeMiB: metrics.usableFreeMiB,
+                        requiredFreeMiB: metrics.requiredFreeMiB,
+                        evictableIdleMiB: metrics.evictableIdleMiB,
+                        activeModels: metrics.activeModels,
+                      });
+                    }
+
+                    if (createdMeta.subscribers <= 0) {
+                      if (consumedCapacityWakeup) {
+                        this.wakeWaiters();
+                      }
+                      throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+                        retryable: true,
+                        reason: "active_streams_busy",
+                        usableFreeMiB: metrics.usableFreeMiB,
+                        requiredFreeMiB: metrics.requiredFreeMiB,
+                        evictableIdleMiB: metrics.evictableIdleMiB,
+                        activeModels: metrics.activeModels,
+                      });
+                    }
+
+                    if (Date.now() >= createdMeta.maxDeadline) {
+                      throw new RuntimeBusyError(conflictMsg, {
+                        retryable: true,
+                        reason: hasWaited
+                          ? "queue_timeout"
+                          : blockedByStartingFlag
+                            ? "starting_timeout"
+                            : "active_streams_busy",
+                        usableFreeMiB: metrics.usableFreeMiB,
+                        requiredFreeMiB: metrics.requiredFreeMiB,
+                        evictableIdleMiB: metrics.evictableIdleMiB,
+                        activeModels: metrics.activeModels,
+                      });
+                    }
+
+                    if (this.waitQueue.length >= this.maxWaiters) {
+                      throw new RuntimeBusyError(
+                        `Local runtime wait queue is full (${this.waitQueue.length}/${this.maxWaiters}).`,
+                        {
+                          retryable: true,
+                          reason: "queue_full",
+                          usableFreeMiB: metrics.usableFreeMiB,
+                          requiredFreeMiB: metrics.requiredFreeMiB,
+                          evictableIdleMiB: metrics.evictableIdleMiB,
+                          activeModels: metrics.activeModels,
+                        },
+                      );
+                    }
+
+                    const otherStarting = [...this.inflightLoads.entries()]
+                      .filter(([k, p]) => p !== loadTask && this.inflightLoadMeta.get(k)?.spawnedStarted === true)
+                      .map(([, p]) => p);
+                    const hasSiblingActive = siblingEntries.some(
+                      (s) => s.borrowers.length > 0 || s.status === "starting",
+                    );
+                    const waiter = this.enqueueWaiterLocked();
+                    createdMeta.wakeWaiter = () => {
+                      if (!waiter.woken) {
+                        waiter.woken = true;
+                        waiter.resolveWake();
+                      }
+                    };
+                    return { kind: "wait" as const, waiter, otherStarting, hasSiblingActive };
+                  };
+
+                  // Never spawn a second child if the target instanceKey or a compatible instance
+                  // is already booting in this manager (e.g. if inflightLoads previously cleared).
+                  const targetGpuTagForStart =
+                    sortedRequestedGpus && sortedRequestedGpus.length > 0 ? sortedRequestedGpus.join(",") : null;
+                  let startingCollision = this.instances.get(instanceKey);
+                  if (startingCollision && startingCollision.status !== "starting") {
+                    startingCollision = undefined;
+                  }
+                  if (!startingCollision) {
+                    for (const inst of this.instances.values()) {
+                      if (inst.status !== "starting") continue;
+                      if (!this.matchesModelRef(inst, modelId)) continue;
+                      if (
+                        opts.contextLength !== undefined
+                          ? inst.requestedContextLength !== contextLength
+                          : inst.requestedContextLength < contextLength
+                      ) {
+                        continue;
+                      }
+                      if (
+                        targetGpuTagForStart &&
+                        [...inst.gpuIds].sort((a, b) => a - b).join(",") !== targetGpuTagForStart
+                      ) {
+                        continue;
+                      }
+                      startingCollision = inst;
+                      break;
+                    }
+                  }
+                  if (startingCollision) {
+                    return await enterWaitOrThrow(
+                      `Model "${startingCollision.modelId}" is currently starting; waiting for readiness.`,
+                      true,
+                    );
+                  }
+
+                  if (plan.conflictReason) {
+                    return await enterWaitOrThrow(plan.conflictReason, plan.blockedByStarting);
+                  }
+
+                  const siblingByKey = new Map<string, HostRegistryInstanceEntry>();
+                  for (const s of siblingEntries) siblingByKey.set(s.instanceKey, s);
 
                   for (const evictId of plan.evictIds) {
                     const target = this.instances.get(evictId);
-                    if (!target) continue;
-                    if (this.isInstanceBusy(target)) {
-                      throw new RuntimeBusyError(
-                        `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                    if (target) {
+                      if (this.isInstanceBusy(target)) {
+                        return await enterWaitOrThrow(
+                          `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                          target.status === "starting",
+                        );
+                      }
+                      const stopped = await this.stopInstanceIfIdleLocked(target, `evicted for ${model.id}`, {
+                        saveSlotFilename: "evict_autosave.bin",
+                      });
+                      if (!stopped && this.instances.get(evictId) === target) {
+                        return await enterWaitOrThrow(
+                          `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                          target.status === "starting",
+                        );
+                      }
+                      continue;
+                    }
+                    const siblingTarget = siblingByKey.get(evictId);
+                    if (siblingTarget) {
+                      const evictRes = await this.evictSiblingEntryLocked(siblingTarget, `evicted for ${model.id}`);
+                      if (!evictRes.ok) {
+                        return await enterWaitOrThrow(
+                          evictRes.busy
+                            ? `Cannot evict active sibling model "${siblingTarget.modelId}" while a borrower lease is held.`
+                            : `Failed to evict sibling model "${siblingTarget.modelId}".`,
+                          siblingTarget.status === "starting",
+                        );
+                      }
+                    }
+                  }
+
+                  // If an incompatible instance still occupies the exact instanceKey (e.g. failed
+                  // strictContextLength or parallelSlots check), stop or wait for it before spawning.
+                  const existingAtKey = this.instances.get(instanceKey);
+                  if (existingAtKey) {
+                    if (existingAtKey.status === "starting" || existingAtKey.status === "stopping" || this.isInstanceBusy(existingAtKey)) {
+                      return await enterWaitOrThrow(
+                        `Cannot replace active model "${existingAtKey.modelId}" while a request or state transition is in progress.`,
+                        existingAtKey.status === "starting",
                       );
                     }
-                    const stopped = await this.stopInstanceIfIdleLocked(target, `evicted for ${model.id}`, {
-                      saveSlotFilename: "evict_autosave.bin",
-                    });
-                    if (!stopped && this.instances.get(evictId) === target) {
-                      throw new RuntimeBusyError(
-                        `Cannot evict active model "${target.modelId}" while a request or cold load is in progress.`,
+                    const stopped = await this.stopInstanceIfIdleLocked(
+                      existingAtKey,
+                      `replacing incompatible instance for ${model.id}`,
+                    );
+                    if (!stopped && this.instances.get(instanceKey) === existingAtKey) {
+                      return await enterWaitOrThrow(
+                        `Cannot replace active model "${existingAtKey.modelId}" while requests are in progress.`,
+                        false,
+                      );
+                    }
+                  }
+                  const siblingAtKey = siblingByKey.get(instanceKey);
+                  if (siblingAtKey && !plan.evictIds.includes(instanceKey)) {
+                    const evictRes = await this.evictSiblingEntryLocked(
+                      siblingAtKey,
+                      `replacing incompatible sibling for ${model.id}`,
+                    );
+                    if (!evictRes.ok) {
+                      return await enterWaitOrThrow(
+                        evictRes.busy
+                          ? `Cannot replace active sibling model "${siblingAtKey.modelId}" while a borrower lease is held.`
+                          : `Failed to replace sibling model "${siblingAtKey.modelId}".`,
+                        siblingAtKey.status === "starting",
                       );
                     }
                   }
 
+                  createdMeta.spawnedStarted = true;
                   const spawned = await this.spawnInstanceLocked({
                     instanceId: instanceKey,
                     model: effectiveModel,
@@ -2308,17 +3797,54 @@ export class LocalRuntimeManager {
                     },
                   };
                 }
+                if (outcome.kind === "sibling_ready") {
+                  return null;
+                }
                 if (outcome.kind === "wait") {
-                  await Promise.allSettled(outcome.waiters);
+                  hasWaited = true;
+                  const { waiter, otherStarting, hasSiblingActive } = outcome;
+                  let willClaimPlacementLock = false;
+                  try {
+                    const remainingMs = Math.max(1, createdMeta.maxDeadline - Date.now());
+                    const raceList: Promise<void>[] = [waiter.promise];
+                    if (otherStarting.length > 0) {
+                      raceList.push(Promise.allSettled(otherStarting).then(() => undefined));
+                    }
+                    let timer: ReturnType<typeof setTimeout> | null = null;
+                    const timeoutMs = hasSiblingActive ? Math.min(remainingMs, 150) : remainingMs;
+                    raceList.push(
+                      new Promise<void>((r) => {
+                        timer = setTimeout(r, timeoutMs);
+                        timer.unref?.();
+                      }),
+                    );
+                    try {
+                      await Promise.race(raceList);
+                      willClaimPlacementLock =
+                        waiter.wokenByCapacity &&
+                        !this.closed &&
+                        createdMeta.subscribers > 0 &&
+                        Date.now() < createdMeta.maxDeadline;
+                    } finally {
+                      if (timer) clearTimeout(timer);
+                    }
+                  } finally {
+                    createdMeta.wakeWaiter = null;
+                    this.removeWaiter(waiter, { handoffLost: waiter.wokenByCapacity && !willClaimPlacementLock });
+                  }
+                  pendingCapacityHandoff = willClaimPlacementLock;
                   continue;
                 }
                 return { spawned: outcome.spawned, plan: outcome.plan };
               }
-              throw new RuntimeBusyError(`GPUs remained busy while scheduling "${model.id}".`);
             };
 
             const wantMtp = effectiveModel.hasMtp && effectiveModel.loadSettings.useMtp !== false;
             const attempt = await tryPlanAndSpawn(wantMtp);
+            if (!attempt) {
+              // Sibling reuse succeeded inside wait loop; caller acquires its own sibling lease below.
+              return null as unknown as ResidentInstanceInternal;
+            }
             if (attempt.spawned.inst.status === "ready") {
               return attempt.spawned.inst;
             }
@@ -2330,6 +3856,7 @@ export class LocalRuntimeManager {
                 configuredContextLength: contextLength,
                 usedKvUnified: attempt.spawned.usedKvUnified,
                 usedKvUnifiedPerSlot: attempt.spawned.usedKvUnifiedPerSlot,
+                fitMode: attempt.plan.fitMode,
                 getExitState: attempt.spawned.getExitState,
               });
             } catch (firstErr) {
@@ -2339,6 +3866,9 @@ export class LocalRuntimeManager {
                   `[local-runtime] retrying "${model.id}" without MTP draft after error: ${firstErr instanceof Error ? firstErr.message : String(firstErr)}`,
                 );
                 const retryAttempt = await tryPlanAndSpawn(false);
+                if (!retryAttempt) {
+                  return null as unknown as ResidentInstanceInternal;
+                }
                 if (retryAttempt.spawned.inst.status === "ready") {
                   return retryAttempt.spawned.inst;
                 }
@@ -2348,32 +3878,163 @@ export class LocalRuntimeManager {
                   configuredContextLength: contextLength,
                   usedKvUnified: retryAttempt.spawned.usedKvUnified,
                   usedKvUnifiedPerSlot: retryAttempt.spawned.usedKvUnifiedPerSlot,
+                  fitMode: retryAttempt.plan.fitMode,
                   getExitState: retryAttempt.spawned.getExitState,
                 });
               }
               throw firstErr;
             }
           })().finally(() => {
-            this.inflightLoads.delete(instanceKey);
-            this.inflightLoadMeta.delete(instanceKey);
+            if (this.inflightLoads.get(instanceKey) === loadTask) {
+              this.inflightLoads.delete(instanceKey);
+            }
+            if (this.inflightLoadMeta.get(instanceKey) === createdMeta) {
+              this.inflightLoadMeta.delete(instanceKey);
+            }
           });
-
+          loadTask.catch(() => undefined);
           this.inflightLoads.set(instanceKey, loadTask);
         }
 
-        const loaded = await loadTask;
-        if (loaded.status !== "ready" || this.instances.get(loaded.instanceId) !== loaded) {
+        const loaded = await (async () => {
+          const releaseSub = () => {
+            const meta = this.inflightLoadMeta.get(loadTaskKey);
+            if (!meta) return;
+            meta.subscribers = Math.max(0, meta.subscribers - 1);
+            if (meta.subscribers === 0 && !meta.spawnedStarted) {
+              if (this.inflightLoads.get(loadTaskKey) === loadTask) {
+                this.inflightLoads.delete(loadTaskKey);
+              }
+              meta.wakeWaiter?.();
+            }
+          };
+          if (!opts.signal && opts.waitTimeoutMs === undefined) {
+            try {
+              return await loadTask;
+            } finally {
+              releaseSub();
+            }
+          }
+          if (opts.signal?.aborted) {
+            releaseSub();
+            throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+              retryable: true,
+              reason: "active_streams_busy",
+              usableFreeMiB: 0,
+              requiredFreeMiB: 0,
+              evictableIdleMiB: 0,
+              activeModels: [],
+            });
+          }
+          const remaining = Math.max(0, deadline - Date.now());
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          let onAbort: (() => void) | null = null;
+          try {
+            return await Promise.race([
+              loadTask,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                  reject(
+                    new RuntimeBusyError(`Timed out waiting for "${model.id}" after ${waitTimeoutMs}ms.`, {
+                      retryable: true,
+                      reason: "queue_timeout",
+                      usableFreeMiB: 0,
+                      requiredFreeMiB: 0,
+                      evictableIdleMiB: 0,
+                      activeModels: [],
+                    }),
+                  );
+                }, remaining);
+                timer.unref?.();
+                if (opts.signal) {
+                  onAbort = () => {
+                    reject(
+                      new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+                        retryable: true,
+                        reason: "active_streams_busy",
+                        usableFreeMiB: 0,
+                        requiredFreeMiB: 0,
+                        evictableIdleMiB: 0,
+                        activeModels: [],
+                      }),
+                    );
+                  };
+                  opts.signal.addEventListener("abort", onAbort, { once: true });
+                }
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (opts.signal && onAbort) {
+              opts.signal.removeEventListener("abort", onAbort);
+            }
+            releaseSub();
+          }
+        })();
+        if (!loaded && this.hostRegistry) {
+          const siblingHandle = await this.tryBorrowLiveSibling({
+            modelId,
+            minContextLength: contextLength,
+            requestedGpuIds,
+            strictContextLength,
+            hasExplicitContextLength: opts.contextLength !== undefined,
+            requestedParallelSlots: opts.parallelSlots,
+            acquireLease,
+          });
+          if (siblingHandle) {
+            if (opts.signal?.aborted || this.closed) {
+              siblingHandle.releaseLease?.();
+              if (this.closed) {
+                throw new Error("Local runtime is shutting down.");
+              }
+              throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+                retryable: true,
+                reason: "active_streams_busy",
+                usableFreeMiB: 0,
+                requiredFreeMiB: 0,
+                evictableIdleMiB: 0,
+                activeModels: [],
+              });
+            }
+            return siblingHandle;
+          }
+        }
+        if (!loaded || loaded.status !== "ready" || this.instances.get(loaded.instanceId) !== loaded) {
           if (this.closed) {
             throw new Error("Local runtime is shutting down.");
           }
           if (attemptIdx === 0) {
             continue;
           }
-          throw new RuntimeBusyError(`Model "${loaded.modelId}" stopped before request lease could be acquired.`);
+          throw new RuntimeBusyError(`Model "${loaded?.modelId ?? model.id}" stopped before request lease could be acquired.`);
+        }
+        if (opts.signal?.aborted) {
+          throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+            retryable: true,
+            reason: "active_streams_busy",
+            usableFreeMiB: 0,
+            requiredFreeMiB: 0,
+            evictableIdleMiB: 0,
+            activeModels: [],
+          });
         }
         loaded.lastUsedAt = Date.now();
         if (acquireLease) {
           const releaseLease = this.acquireLeaseForInstance(loaded);
+          if (opts.signal?.aborted || this.closed) {
+            releaseLease();
+            if (this.closed) {
+              throw new Error("Local runtime is shutting down.");
+            }
+            throw new RuntimeBusyError("Aborted while waiting for local GPU runtime.", {
+              retryable: true,
+              reason: "active_streams_busy",
+              usableFreeMiB: 0,
+              requiredFreeMiB: 0,
+              evictableIdleMiB: 0,
+              activeModels: [],
+            });
+          }
           return this.wrapInstanceHandle(loaded, releaseLease);
         }
         return this.wrapInstanceHandle(loaded);
@@ -2397,23 +4058,103 @@ export class LocalRuntimeManager {
     };
   }
 
-  async unloadModel(modelId: string, opts: { force?: boolean } = {}): Promise<{ unloaded: string[] }> {
+  private static safeTokenEqual(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    const bufA = Buffer.from(a, "utf8");
+    const bufB = Buffer.from(b, "utf8");
+    return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+  }
+
+  async unloadByControlToken(params: {
+    controlToken: string;
+    instanceKey?: string;
+    modelId?: string;
+  }): Promise<{ authorized: boolean; unloaded: string[] }> {
+    const token = params.controlToken.trim();
+    if (!token) return { authorized: false, unloaded: [] };
+
+    return await this.withPlacementLock(async () => {
+      let target: ResidentInstanceInternal | null = null;
+      for (const inst of this.instances.values()) {
+        if (!LocalRuntimeManager.safeTokenEqual(inst.controlToken, token)) continue;
+        if (params.instanceKey && inst.instanceId !== params.instanceKey) continue;
+        if (params.modelId && !this.matchesModelRef(inst, params.modelId)) continue;
+        target = inst;
+        break;
+      }
+      if (!target) {
+        return { authorized: false, unloaded: [] };
+      }
+      if (this.pruneExpiredLeasesForInstance(target)) {
+        this.emitStateChange();
+        this.wakeWaiters();
+      }
+      const siblingBorrowers = this.siblingBorrowerCountSync(target.instanceId);
+      const busyCount = target.leases.size + this.pendingLeaseCountFor(target) + siblingBorrowers;
+      if (busyCount > 0 || target.status === "starting") {
+        throw new RuntimeBusyError(
+          `Model "${target.modelId}" has ${Math.max(1, busyCount)} active request(s) and cannot be evicted.`,
+          {
+            retryable: true,
+            reason: "active_streams_busy",
+            usableFreeMiB: 0,
+            requiredFreeMiB: 0,
+            evictableIdleMiB: 0,
+            activeModels: [{ modelId: target.modelId, activeRequests: Math.max(1, busyCount), gpuIds: [...target.gpuIds] }],
+          },
+        );
+      }
+      const stopped = await this.stopInstanceIfIdleLocked(target, "sibling control unload");
+      return { authorized: true, unloaded: stopped ? [target.modelId] : [] };
+    });
+  }
+
+  async unloadModel(modelId: string, opts: { force?: boolean; instanceKey?: string } = {}): Promise<{ unloaded: string[] }> {
     if (opts.force) {
       const target =
-        this.getResidentInstance(modelId, { includeStarting: true }) ?? this.instances.get(modelId);
-      if (!target) {
-        return { unloaded: [] };
+        (opts.instanceKey ? this.instances.get(opts.instanceKey) : undefined) ??
+        this.getResidentInstance(modelId, { includeStarting: true }) ??
+        this.instances.get(modelId);
+      if (target) {
+        await this.stopInstance(target, "forced unload");
+        return { unloaded: [target.modelId] };
       }
-      await this.stopInstance(target, "forced unload");
-      return { unloaded: [target.modelId] };
+      const sibling = this.listLiveSiblingEntries().find(
+        (e) => (opts.instanceKey && e.instanceKey === opts.instanceKey) || this.matchesModelRef(e, modelId),
+      );
+      if (sibling) {
+        const res = await this.evictSiblingEntryLocked(sibling, "forced sibling unload");
+        return { unloaded: res.ok ? [sibling.modelId] : [] };
+      }
+      return { unloaded: [] };
     }
     return await this.withPlacementLock(async () => {
       const target =
-        this.getResidentInstance(modelId, { includeStarting: true }) ?? this.instances.get(modelId);
+        (opts.instanceKey ? this.instances.get(opts.instanceKey) : undefined) ??
+        this.getResidentInstance(modelId, { includeStarting: true }) ??
+        this.instances.get(modelId);
       if (!target) {
-        return { unloaded: [] };
+        const sibling = this.listLiveSiblingEntries().find(
+          (e) => (opts.instanceKey && e.instanceKey === opts.instanceKey) || this.matchesModelRef(e, modelId),
+        );
+        if (!sibling) return { unloaded: [] };
+        if (sibling.borrowers.length > 0 || sibling.status === "starting") {
+          throw new RuntimeBusyError(
+            `Model "${sibling.modelId}" has ${Math.max(1, sibling.borrowers.length)} active sibling borrower(s).`,
+          );
+        }
+        const ev = await this.evictSiblingEntryLocked(sibling, "manual sibling unload");
+        if (ev.busy) {
+          throw new RuntimeBusyError(`Model "${sibling.modelId}" has active sibling borrower(s).`);
+        }
+        return { unloaded: ev.ok ? [sibling.modelId] : [] };
       }
-      const busyCount = target.activeRequests + this.pendingLeaseCountFor(target);
+      if (this.pruneExpiredLeasesForInstance(target)) {
+        this.emitStateChange();
+        this.wakeWaiters();
+      }
+      const siblingBorrowers = this.siblingBorrowerCountSync(target.instanceId);
+      const busyCount = target.leases.size + this.pendingLeaseCountFor(target) + siblingBorrowers;
       if (busyCount > 0 || target.status === "starting") {
         throw new RuntimeBusyError(
           `Model "${target.modelId}" has ${Math.max(1, busyCount)} active request(s). Pass force=true to terminate.`,
@@ -2702,6 +4443,9 @@ export class LocalRuntimeManager {
   }
 
   async status(opts: { refresh?: boolean } = {}): Promise<LocalRuntimeStatusSnapshot> {
+    if (this.hostRegistry && !this.closed) {
+      await this.withPlacementLock(() => this.adoptOrphanedRegistryEntriesLocked()).catch(() => 0);
+    }
     const startCudaEnv = process.env["CUDA_VISIBLE_DEVICES"];
     let hardwareEpochAfterFetch = this.hardwareCacheEpoch;
     const [rawHardware, models] = await Promise.all([
@@ -2742,6 +4486,7 @@ export class LocalRuntimeManager {
       config: this.getConfig(),
       models,
       instances: this.listInstances(),
+      queueDepth: this.waitQueue.length,
       updatedAt: Date.now(),
       sampledAt: hardware.sampledAt ?? Date.now(),
     };
@@ -2796,6 +4541,12 @@ export class LocalRuntimeManager {
         : {}),
       ...(patch.defaultKvCacheType === "f16" || patch.defaultKvCacheType === "q8_0" || patch.defaultKvCacheType === "q4_0"
         ? { defaultKvCacheType: patch.defaultKvCacheType }
+        : {}),
+      ...(typeof patch.waitTimeoutMs === "number" &&
+      Number.isFinite(patch.waitTimeoutMs) &&
+      patch.waitTimeoutMs >= 0 &&
+      patch.waitTimeoutMs <= 600_000
+        ? { waitTimeoutMs: Math.trunc(patch.waitTimeoutMs) }
         : {}),
       ...(sanitizedAliases ? { aliases: sanitizedAliases } : {}),
       ...(sanitizedOverrides ? { modelOverrides: sanitizedOverrides } : {}),
@@ -2874,6 +4625,19 @@ export class LocalRuntimeManager {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
-    await this.unloadAll({ force: true });
+    this.wakeWaiters(true);
+    if (this.pendingRegistryOps.size > 0) {
+      await Promise.allSettled([...this.pendingRegistryOps]);
+    }
+    this.borrowedLeases.clear();
+    if (this.hostRegistry) {
+      await this.hostRegistry.releaseAllBorrowersForPid(process.pid).catch(() => 0);
+    }
+    for (const inst of [...this.instances.values()]) {
+      await this.stopInstance(inst, "runtime manager close");
+    }
+    if (this.pendingRegistryOps.size > 0) {
+      await Promise.allSettled([...this.pendingRegistryOps]);
+    }
   }
 }

@@ -116,6 +116,8 @@ fun SettingsScreen(
     onRefreshProviders: () -> Unit = {},
     onRefreshFleet: () -> Unit = {},
     onToggleAutoReconnect: (Boolean) -> Unit = {},
+    onLoadModel: ((String) -> Unit)? = null,
+    onUnloadModel: ((String?) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -1190,6 +1192,10 @@ fun SettingsScreen(
                 haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
                 onRefreshFleet()
             },
+            localRuntime = state.localRuntime,
+            localRuntimeBusy = state.localRuntimeBusy,
+            onLoadModel = onLoadModel,
+            onUnloadModel = onUnloadModel,
         )
 
         // 5. Danger Zone (with confirmation dialog)

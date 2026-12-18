@@ -13,6 +13,7 @@ import {
   filterOrchestratorCatalog,
   formatContextCompact,
   formatHardwareFleetBadges,
+  formatOrchestratorLocalityPill,
   groupCatalogByAccount,
   nextExecutorExecutionMode,
   resolveOrchestratorEnsemble,
@@ -554,16 +555,18 @@ export function NeuralTopologyGraph({
 }
 
 function CapabilityPills({ entry }: { entry: OrchestratorCatalogEntry }) {
-  const ctx = formatContextCompact(entry.profile.contextWindowTokens);
+  const effectiveCtx = entry.profile.effectiveContextLength ?? entry.profile.contextWindowTokens;
+  const ctx = formatContextCompact(effectiveCtx);
   const pills: Array<{ label: string; tone?: "brand" | "cyber" | "warn" | "neutral" }> = [];
   if (ctx) pills.push({ label: `${ctx} ctx`, tone: "neutral" });
-  if (entry.locality === "local") {
-    pills.push({
-      label: entry.profile.residentGpus.length > 0 ? `GPU ${entry.profile.residentGpus.join(",")} · Live` : "Local GPU",
-      tone: entry.profile.residentGpus.length > 0 ? "brand" : "cyber",
-    });
-  } else if (entry.locality === "tailnet") {
-    pills.push({ label: "Tailnet", tone: "cyber" });
+  const localityPill = formatOrchestratorLocalityPill(entry);
+  if (localityPill) {
+    pills.push(localityPill);
+  }
+  if ((entry.profile.activeRequests ?? 0) > 0) {
+    pills.push({ label: `Busy (${entry.profile.activeRequests} active)`, tone: "warn" });
+  } else if ((entry.profile.queueDepth ?? 0) > 0) {
+    pills.push({ label: `Queued (${entry.profile.queueDepth})`, tone: "warn" });
   }
   if (entry.profile.tier === "visual") {
     pills.push({ label: entry.profile.visualCapabilities.join(" · ") || "Visual", tone: "warn" });

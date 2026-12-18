@@ -34,6 +34,7 @@ import {
   extractInlineToolCalls,
   GoogleGenAiProvider,
   OpenAiCompatibleProvider,
+  isNonRetryable409Body,
   parseContextLimitFromError,
   repairToolCallArguments,
   withToolFallback,
@@ -1519,6 +1520,7 @@ function defaultModelForKind(kind: ApiProviderKind, baseUrl: string): string {
 
 export interface ApiAgentHostConfig {
   accountName?: string;
+  peerHostname?: string | null;
   apiKind: ApiProviderKind;
   baseUrl: string;
   resolveApiKey: () => string | null;
@@ -1570,6 +1572,7 @@ export class ApiAgentHost implements AgentHost {
   private readonly lastCertaintyGate = new Map<string, CertaintyGateDecision>();
   private readonly sessionBootstrapCache = new Map<string, string>();
   private readonly approvedMachineHashes = new Map<string, Set<string>>();
+  private readonly sessionGpuIds = new Map<string, number[]>();
   private readonly turnVisualContext = new Map<
     string,
     { chatImages: ChatImage[]; defaults: { generate?: string; edit?: string; upscale?: string }; hasWorkspace: boolean }
@@ -1779,7 +1782,18 @@ export class ApiAgentHost implements AgentHost {
     this.lastCertaintyGate.delete(sessionId);
     this.sessionBootstrapCache.delete(sessionId);
     this.approvedMachineHashes.delete(sessionId);
+    this.sessionGpuIds.delete(sessionId);
     this.runtime.forgetSession(sessionId);
+  }
+
+  setSessionGpuIds(sessionId: string, gpuIds: readonly number[] | null | undefined): void {
+    const clean = (gpuIds ?? [])
+      .filter((n) => typeof n === "number" && Number.isInteger(n) && n >= 0);
+    if (clean.length > 0) {
+      this.sessionGpuIds.set(sessionId, [...clean]);
+    } else {
+      this.sessionGpuIds.delete(sessionId);
+    }
   }
 
   private resolveMachineControl(): MachineControlService | null {
@@ -1801,6 +1815,7 @@ export class ApiAgentHost implements AgentHost {
     modelId: string,
     effort?: ReasoningEffort | null,
     modelMeta?: FleetModelDetails | null,
+    sessionId?: string,
   ): BrainProvider {
     if (this.config.brainFactory) {
       return this.config.brainFactory(modelId);
@@ -1856,6 +1871,10 @@ export class ApiAgentHost implements AgentHost {
     }
 
     const headers: Record<string, string> = {};
+    const gpuIds = sessionId ? this.sessionGpuIds.get(sessionId) : undefined;
+    if (gpuIds && gpuIds.length > 0) {
+      headers["x-ancilla-gpu-ids"] = gpuIds.join(",");
+    }
     if (/openrouter\.ai/i.test(baseUrl)) {
       headers["HTTP-Referer"] = "https://github.com/aleff-ferreira/ancilla";
       headers["X-Title"] = "Ancilla";
@@ -1994,8 +2013,12 @@ export class ApiAgentHost implements AgentHost {
   private enrichModelEntry(entry: Record<string, unknown>): Record<string, unknown> {
     const id = typeof entry["modelId"] === "string" ? entry["modelId"] : "";
     const meta = id ? extractKnownModelMeta(id) : null;
-    if (!meta) return entry;
+    if (!meta && !this.config.peerHostname) return entry;
     const out: Record<string, unknown> = { ...entry };
+    if (out["peerHostname"] === undefined && this.config.peerHostname) {
+      out["peerHostname"] = this.config.peerHostname;
+    }
+    if (!meta) return out;
     if (out["contextLimit"] === undefined && meta.contextLength !== undefined) {
       out["contextLimit"] = meta.contextLength;
       out["contextWindowTokens"] = meta.contextLength;
@@ -2276,6 +2299,16 @@ export class ApiAgentHost implements AgentHost {
             ...(aliasFor ? { aliasFor } : {}),
             ...(metaDetail?.capabilities ? { capabilities: metaDetail.capabilities } : {}),
             ...(metaDetail?.ready !== undefined ? { ready: metaDetail.ready } : {}),
+            ...(metaDetail?.loadable !== undefined ? { loadable: metaDetail.loadable } : {}),
+            ...(metaDetail?.onDemand !== undefined ? { onDemand: metaDetail.onDemand } : {}),
+            ...(metaDetail?.resident !== undefined ? { resident: metaDetail.resident } : {}),
+            ...(metaDetail?.residentGpus ? { residentGpus: metaDetail.residentGpus } : {}),
+            ...(metaDetail?.activeRequests !== undefined ? { activeRequests: metaDetail.activeRequests } : {}),
+            ...(metaDetail?.loading !== undefined ? { loading: metaDetail.loading } : {}),
+            ...(metaDetail?.queueDepth !== undefined ? { queueDepth: metaDetail.queueDepth } : {}),
+            ...(metaDetail?.effectiveContextLength !== undefined
+              ? { effectiveContextLength: metaDetail.effectiveContextLength }
+              : {}),
             ...(metaDetail?.supportedReasoningEfforts !== undefined
               ? { supportedReasoningEfforts: metaDetail.supportedReasoningEfforts }
               : {}),
@@ -3086,7 +3119,7 @@ export class ApiAgentHost implements AgentHost {
               certainty: computeTokenCertainty(answerLogprobs.length > 0 ? answerLogprobs : thoughtLogprobs),
             };
           }
-          if (ev.retryable && ev.code !== "tools-unsupported" && toolCalls.length === 0) {
+          if (ev.retryable && !isNonRetryable409Body(ev.message) && ev.code !== "tools-unsupported" && toolCalls.length === 0) {
             return {
               assistantText: stripResidualThinkTags(assistantText),
               newlyEmittedText,
@@ -3273,7 +3306,7 @@ export class ApiAgentHost implements AgentHost {
       thinkingEnabled,
       effort: ctx.reasoningEffort,
     });
-    const brain = this.makeBrainFor(modelId, ctx.reasoningEffort, modelMeta);
+    const brain = this.makeBrainFor(modelId, ctx.reasoningEffort, modelMeta, session.sessionId);
 
     const existingHistory = this.histories.get(session.sessionId);
     let history: ChatMessage[];
@@ -3648,7 +3681,7 @@ export class ApiAgentHost implements AgentHost {
             ) {
               roundLengthRecovered = true;
               lengthRecoveriesThisTurn += 1;
-              const fastBrain = this.makeBrainFor(modelId, "none", modelMeta);
+              const fastBrain = this.makeBrainFor(modelId, "none", modelMeta, session.sessionId);
               const recoveryMaxTokens = clampRoundMaxTokens(Math.min(4096, budget.maxOutputTokens), windowTokens, effectiveTokens);
               let recovery: Awaited<ReturnType<ApiAgentHost["streamSingleModelRound"]>> | null = null;
               if (isLocalOpenAi && (attemptResult.reasoningContent.length > 0 || attemptResult.assistantText.length > 0)) {

@@ -12,6 +12,10 @@ import com.ancilla.companion.core.model.CompanionSyncResponse
 import com.ancilla.companion.core.model.ConnectorWriteAnswerRequest
 import com.ancilla.companion.core.model.ConversationTurnRequest
 import com.ancilla.companion.core.model.ConversationTurnResponse
+import com.ancilla.companion.core.model.LocalRuntimeActionResponse
+import com.ancilla.companion.core.model.LocalRuntimeLoadRequest
+import com.ancilla.companion.core.model.LocalRuntimeStatusView
+import com.ancilla.companion.core.model.LocalRuntimeUnloadRequest
 import com.ancilla.companion.core.model.PairCompleteRequest
 import com.ancilla.companion.core.model.PairCompleteResponse
 import com.ancilla.companion.core.model.SyncTurnsRequest
@@ -24,6 +28,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 class CompanionApiException(val statusCode: Int, message: String) : IOException(message)
 
@@ -234,6 +239,83 @@ class CompanionApiClient {
             decode = { Unit },
         )
     }
+
+    suspend fun getLocalRuntimeStatus(
+        baseUrl: String,
+        client: OkHttpClient,
+        deviceToken: String,
+        refresh: Boolean = false,
+    ): LocalRuntimeStatusView {
+        val path = if (refresh) {
+            "/api/companion/local-runtime/status?refresh=1"
+        } else {
+            "/api/companion/local-runtime/status"
+        }
+        return getJson(
+            baseUrl = baseUrl,
+            path = path,
+            client = client,
+            token = deviceToken,
+            decode = { CompanionJson.decodeFromString(LocalRuntimeStatusView.serializer(), it) },
+        )
+    }
+
+    suspend fun loadLocalModel(
+        baseUrl: String,
+        client: OkHttpClient,
+        deviceToken: String,
+        model: String,
+        gpuIds: List<Int>? = null,
+        contextLength: Int? = null,
+        parallelSlots: Int? = null,
+        kvCacheType: String? = null,
+        keepExisting: Boolean? = null,
+    ): LocalRuntimeActionResponse {
+        val longReadClient = client.newBuilder()
+            .readTimeout(240, TimeUnit.SECONDS)
+            .build()
+        return postJson(
+            baseUrl = baseUrl,
+            path = "/api/companion/local-runtime/load",
+            client = longReadClient,
+            token = deviceToken,
+            bodyJson = CompanionJson.encodeToString(
+                LocalRuntimeLoadRequest.serializer(),
+                LocalRuntimeLoadRequest(
+                    model = model,
+                    gpuIds = gpuIds,
+                    contextLength = contextLength,
+                    parallelSlots = parallelSlots,
+                    kvCacheType = kvCacheType,
+                    keepExisting = keepExisting,
+                ),
+            ),
+            decode = { CompanionJson.decodeFromString(LocalRuntimeActionResponse.serializer(), it) },
+        )
+    }
+
+    suspend fun unloadLocalModel(
+        baseUrl: String,
+        client: OkHttpClient,
+        deviceToken: String,
+        model: String? = null,
+        instanceKey: String? = null,
+        all: Boolean? = null,
+    ): LocalRuntimeActionResponse = postJson(
+        baseUrl = baseUrl,
+        path = "/api/companion/local-runtime/unload",
+        client = client,
+        token = deviceToken,
+        bodyJson = CompanionJson.encodeToString(
+            LocalRuntimeUnloadRequest.serializer(),
+            LocalRuntimeUnloadRequest(
+                model = model,
+                instanceKey = instanceKey,
+                all = all,
+            ),
+        ),
+        decode = { CompanionJson.decodeFromString(LocalRuntimeActionResponse.serializer(), it) },
+    )
 
     private fun encodeComponent(value: String): String =
         URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")

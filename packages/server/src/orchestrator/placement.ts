@@ -1022,6 +1022,30 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
     }
 
     // Case B: External / OpenAI / Tailnet Peer host
+    const peerResidentInstances = hostTelemetry?.residentInstances ?? [];
+    const matchKeys = new Set(
+      [canonicalKey, cand.selection.modelId, cand.entry?.canonicalId ?? null, cand.entry?.aliasFor ?? null]
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim().toLowerCase()),
+    );
+    const reqCtxTokens = cand.entry?.profile.contextWindowTokens ?? null;
+    const matchesPeerInstance = (inst: NonNullable<OrchestratorHardwareHost["residentInstances"]>[number]): boolean => {
+      if (inst.status === "stopping") return false;
+      const idMatch =
+        matchKeys.has(inst.modelId.toLowerCase()) ||
+        (typeof inst.canonicalId === "string" && matchKeys.has(inst.canonicalId.toLowerCase())) ||
+        (inst.aliases ?? []).some((a) => matchKeys.has(a.toLowerCase()));
+      if (!idMatch) return false;
+      if (reqCtxTokens && reqCtxTokens > 0 && (inst.effectiveContextLength > 0 || inst.requestedContextLength > 0)) {
+        // Honor --fit on shrunk effectiveContextLength when the instance was requested at >= reqCtxTokens.
+        return inst.effectiveContextLength >= reqCtxTokens || inst.requestedContextLength >= reqCtxTokens;
+      }
+      return true;
+    };
+    const gpuKeyOf = (ids: readonly number[]): string =>
+      [...ids].sort((a, b) => a - b).join(",");
+    const matchingPeerInsts = peerResidentInstances.filter(matchesPeerInstance);
+
     const slotCap = req.hint.requiresVisionInputs ? 1 : Math.max(1, cand.parallelSlots);
     const leasesOnModel = leasesOnHost.filter((l) => l.canonicalKey === canonicalKey);
     const activeVisionOnModel = leasesOnModel.filter((l) => l.requiresVisionInputs).length;
@@ -1029,6 +1053,87 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       activeVisionOnModel > 0 ||
       (req.hint.requiresVisionInputs && leasesOnModel.length > 0) ||
       leasesOnModel.length >= slotCap;
+
+    if (matchingPeerInsts.length > 0) {
+      const rankedPeerResident = matchingPeerInsts
+        .map((inst, idx) => {
+          const instGpuKey = gpuKeyOf(inst.gpuIds);
+          const matchingLeases = leasesOnHost.filter(
+            (l) => l.canonicalKey === canonicalKey && (inst.gpuIds.length === 0 || gpuKeyOf(l.gpuIds) === instGpuKey),
+          );
+          const instSlotCap = req.hint.requiresVisionInputs
+            ? 1
+            : Math.max(1, inst.parallelSlots || cand.parallelSlots);
+          const effectiveActive = Math.max(inst.activeRequests, matchingLeases.length);
+          const activeVision = matchingLeases.filter((l) => l.requiresVisionInputs).length;
+          const slotBlocked =
+            activeVision > 0 ||
+            (req.hint.requiresVisionInputs && effectiveActive > 0) ||
+            effectiveActive >= instSlotCap;
+          const maxTempC =
+            inst.gpuIds.length > 0 ? maxTempForGpuIds(fleetGpus, inst.gpuIds) : 0;
+          const cool =
+            !restrictToCoolGpus ||
+            fleetGpus.length === 0 ||
+            inst.gpuIds.length === 0 ||
+            maxTempC < this.thermalThresholdC;
+          return { inst, idx, instSlotCap, effectiveActive, slotBlocked, maxTempC, cool };
+        })
+        .filter((entry) => !entry.slotBlocked && entry.cool)
+        .sort((a, b) => {
+          if (a.inst.status !== b.inst.status) return a.inst.status === "ready" ? -1 : 1;
+          const aLoad = a.effectiveActive / a.instSlotCap;
+          const bLoad = b.effectiveActive / b.instSlotCap;
+          if (aLoad !== bLoad) return aLoad - bLoad;
+          return a.maxTempC - b.maxTempC;
+        });
+
+      const bestPeerInst = rankedPeerResident[0];
+      if (bestPeerInst) {
+        // Warm peer reuse: weights are already loaded in peer VRAM, so extra load VRAM cost is 0 MiB
+        // and we grant a slot lease up to parallelSlots without rejecting on vram-safety-margin.
+        return {
+          candidate: cand,
+          hostTelemetry,
+          fits: true,
+          busy: false,
+          hasCoolGpuHardware,
+          hasVramHeadroom: true,
+          isResident: true,
+          instanceId: `peer:${cand.hostId}:${bestPeerInst.idx}:${bestPeerInst.inst.modelId}`,
+          gpuIds: [...bestPeerInst.inst.gpuIds],
+          slotCap: bestPeerInst.instSlotCap,
+          activeSlots: bestPeerInst.effectiveActive,
+          freeVramMiB: totalFreeVram,
+          maxTempC: bestPeerInst.maxTempC,
+          telemetryAgeMs,
+          isStale,
+          rttMs,
+          reason: "resident-slot",
+        };
+      }
+      if (slotsBusy) {
+        return {
+          candidate: cand,
+          hostTelemetry,
+          fits: false,
+          busy: true,
+          hasCoolGpuHardware,
+          hasVramHeadroom: true,
+          isResident: true,
+          instanceId: null,
+          gpuIds: [],
+          slotCap,
+          activeSlots: leasesOnModel.length,
+          freeVramMiB: totalFreeVram,
+          maxTempC: fleetGpus.length > 0 ? Math.min(...fleetGpus.map((g) => g.temperatureC)) : 0,
+          telemetryAgeMs,
+          isStale,
+          rttMs,
+          reason: "slots-saturated",
+        };
+      }
+    }
 
     if (slotsBusy) {
       return {
@@ -1103,7 +1208,79 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       }
     }
 
-    if (vramSafePool.length === 0) {
+    // Account for peer resident instances (idle evictable vs active busy) alongside coordinator leases.
+    const defaultPeerGpus = fleetGpus.length > 0 ? [fleetGpus[0]!.index] : [];
+    const matchedLeaseIds = new Set<string>();
+    const peerResidentEntries = peerResidentInstances
+      .filter((inst) => inst.status !== "stopping")
+      .map((inst, idx) => {
+        const instGpus = inst.gpuIds.length > 0 ? [...inst.gpuIds] : defaultPeerGpus;
+        const instGpuKey = gpuKeyOf(instGpus);
+        const instKeys = new Set(
+          [inst.modelId, inst.canonicalId ?? null, ...(inst.aliases ?? [])]
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => v.trim().toLowerCase()),
+        );
+        const matchingLeases = leasesOnHost.filter((l) => {
+          if (instKeys.has(l.canonicalKey)) return true;
+          return instGpuKey.length > 0 && gpuKeyOf(l.gpuIds) === instGpuKey;
+        });
+        for (const ml of matchingLeases) matchedLeaseIds.add(ml.leaseId);
+        const effectiveActive = Math.max(inst.activeRequests, matchingLeases.length);
+        return {
+          instanceId: `peer-inst:${idx}:${inst.modelId}`,
+          gpuIds: instGpus,
+          activeRequests: effectiveActive,
+          lastUsedAt: 0,
+          estimatedVramMiB: Math.max(0, inst.estimatedVramMiB),
+          status: inst.status as "starting" | "ready" | "stopping",
+        };
+      });
+
+    // Deduplicate other active coordinator leases not already covered by a reported peer resident instance
+    const residentByModel = new Map<
+      string,
+      {
+        instanceId: string;
+        gpuIds: number[];
+        activeRequests: number;
+        lastUsedAt: number;
+        estimatedVramMiB: number;
+        status: "starting" | "ready" | "stopping";
+      }
+    >();
+    for (const l of leasesOnHost) {
+      if (l.canonicalKey === canonicalKey || matchedLeaseIds.has(l.leaseId)) continue;
+      if (!residentByModel.has(l.canonicalKey)) {
+        residentByModel.set(l.canonicalKey, {
+          instanceId: `model:${l.canonicalKey}`,
+          gpuIds: [...l.gpuIds],
+          activeRequests: 1,
+          lastUsedAt: now,
+          estimatedVramMiB: l.estimatedVramMiB,
+          status: "starting",
+        });
+      }
+    }
+    const residentValues = [...peerResidentEntries, ...residentByModel.values()];
+
+    const idleReclaimableOnGpu = (gpuIdx: number): number =>
+      peerResidentEntries
+        .filter((inst) => inst.status === "ready" && inst.activeRequests === 0 && inst.gpuIds.includes(gpuIdx))
+        .reduce((sum, inst) => {
+          const shareCount = Math.max(1, inst.gpuIds.length);
+          return sum + Math.floor(inst.estimatedVramMiB / shareCount);
+        }, 0);
+
+    const effectiveFreeOfGpu = (g: FleetGpuInfo): number =>
+      Math.min(g.memoryTotalMiB, rawFreeOfGpu(g) + idleReclaimableOnGpu(g.index));
+
+    const evictCapablePool = placementPool.filter(
+      (g) => effectiveFreeOfGpu(g) >= VRAM_SAFETY_MARGIN_MIB,
+    );
+    const recoverablePeerVramMiB = placementPool.reduce((sum, g) => sum + effectiveFreeOfGpu(g), 0);
+
+    if (vramSafePool.length === 0 && evictCapablePool.length === 0) {
       return {
         candidate: cand,
         hostTelemetry,
@@ -1116,29 +1293,13 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
         gpuIds: [],
         slotCap,
         activeSlots: leasesOnModel.length,
-        freeVramMiB: totalFreeVram,
+        freeVramMiB: Math.max(totalFreeVram, recoverablePeerVramMiB),
         maxTempC: Math.max(...fleetGpus.map((g) => g.temperatureC)),
         telemetryAgeMs,
         isStale,
         rttMs,
         reason: "vram-safety-margin",
       };
-    }
-
-    // Deduplicate other active models on this host so concurrent same-model slots don't double-count weights
-    const residentByModel = new Map<string, { instanceId: string; gpuIds: number[]; activeRequests: number; lastUsedAt: number; estimatedVramMiB: number; status: "starting" }>();
-    for (const l of leasesOnHost) {
-      if (l.canonicalKey === canonicalKey) continue;
-      if (!residentByModel.has(l.canonicalKey)) {
-        residentByModel.set(l.canonicalKey, {
-          instanceId: `model:${l.canonicalKey}`,
-          gpuIds: [...l.gpuIds],
-          activeRequests: 1,
-          lastUsedAt: now,
-          estimatedVramMiB: l.estimatedVramMiB,
-          status: "starting",
-        });
-      }
     }
 
     const synthSpec = syntheticModelSpec({
@@ -1148,23 +1309,42 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       isMoe: cand.entry?.profile.isMoe,
       backend: modelBackend,
     });
-    const residentValues = [...residentByModel.values()];
-    const computeChosenAvailableFree = (gpuIds: readonly number[]): number => {
+
+    const computeChosenAvailableFree = (
+      gpuIds: readonly number[],
+      pool: readonly FleetGpuInfo[],
+      evictIds: readonly string[],
+    ): number => {
       const chosenRawFree = gpuIds.reduce((sum, gid) => {
-        const g = vramSafePool.find((item) => item.index === gid);
+        const g = pool.find((item) => item.index === gid);
         return sum + (g ? rawFreeOfGpu(g) : 0);
       }, 0);
-      const reservedChosenStarting = residentValues.reduce((sum, res) => {
+      const physicalSum = gpuIds.reduce((sum, gid) => {
+        const g = pool.find((item) => item.index === gid);
+        return sum + (g ? g.memoryTotalMiB : 0);
+      }, 0);
+      const reclaimedFromEvict = peerResidentEntries
+        .filter((inst) => evictIds.includes(inst.instanceId))
+        .reduce((sum, inst) => {
+          const overlap = inst.gpuIds.filter((gid) => gpuIds.includes(gid)).length;
+          if (overlap === 0 || inst.gpuIds.length === 0) return sum;
+          return sum + Math.floor((inst.estimatedVramMiB * overlap) / inst.gpuIds.length);
+        }, 0);
+      const reservedUnreclaimedActive = residentValues.reduce((sum, res) => {
+        if (evictIds.includes(res.instanceId)) return sum;
+        // Peer instances already occupying physical GPU memory are accounted for in rawFreeOfGpu
+        if (res.instanceId.startsWith("peer-inst:")) return sum;
         const overlap = res.gpuIds.filter((gid) => gpuIds.includes(gid)).length;
         if (overlap === 0 || res.gpuIds.length === 0) return sum;
         return sum + Math.ceil((res.estimatedVramMiB * overlap) / res.gpuIds.length);
       }, 0);
-      return Math.max(0, chosenRawFree - reservedChosenStarting);
+      return Math.min(physicalSum, Math.max(0, chosenRawFree + reclaimedFromEvict - reservedUnreclaimedActive));
     };
 
+    let activePool = vramSafePool.length > 0 ? vramSafePool : evictCapablePool;
     let plan = planGpuPlacement({
       model: synthSpec,
-      gpus: vramSafePool,
+      gpus: activePool,
       resident: residentValues,
       cohostPolicy: "auto",
       keepExisting: true,
@@ -1173,15 +1353,43 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
     });
 
     if (
+      evictCapablePool.length > 0 &&
+      (Boolean(plan.conflictReason) ||
+        plan.gpuIds.length === 0 ||
+        computeChosenAvailableFree(plan.gpuIds, activePool, plan.evictIds) < requiredTargetHeadroom)
+    ) {
+      const evictPlan = planGpuPlacement({
+        model: synthSpec,
+        gpus: evictCapablePool,
+        resident: residentValues,
+        cohostPolicy: "auto",
+        keepExisting: false,
+        maxTemperatureC: this.thermalThresholdC,
+        estimatedVramMiBOverride: cand.estimatedVramMiB,
+      });
+      if (
+        !evictPlan.conflictReason &&
+        evictPlan.gpuIds.length > 0 &&
+        computeChosenAvailableFree(evictPlan.gpuIds, evictCapablePool, evictPlan.evictIds) >= requiredTargetHeadroom
+      ) {
+        activePool = evictCapablePool;
+        plan = evictPlan;
+      } else if (vramSafePool.length === 0) {
+        activePool = evictCapablePool;
+        plan = evictPlan;
+      }
+    }
+
+    if (
       enforceVramHeadroom &&
-      poolHasVramHeadroom &&
-      vramSafePool.length >= 2 &&
+      (poolHasVramHeadroom || recoverablePeerVramMiB >= requiredFullHeadroom) &&
+      activePool.length >= 2 &&
       !plan.conflictReason &&
-      computeChosenAvailableFree(plan.gpuIds) < requiredFullHeadroom
+      computeChosenAvailableFree(plan.gpuIds, activePool, plan.evictIds) < requiredFullHeadroom
     ) {
       const multiSpanPlan = planGpuPlacement({
         model: synthSpec,
-        gpus: vramSafePool,
+        gpus: activePool,
         resident: residentValues,
         cohostPolicy: "prefer-speed",
         keepExisting: true,
@@ -1191,7 +1399,7 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       if (
         !multiSpanPlan.conflictReason &&
         multiSpanPlan.gpuIds.length > 1 &&
-        computeChosenAvailableFree(multiSpanPlan.gpuIds) >= requiredFullHeadroom
+        computeChosenAvailableFree(multiSpanPlan.gpuIds, activePool, multiSpanPlan.evictIds) >= requiredFullHeadroom
       ) {
         plan = multiSpanPlan;
       }
@@ -1208,14 +1416,22 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       restrictToCoolGpus &&
       coolGpus.length < fleetGpus.length &&
       coolTotalPhysical < cand.estimatedVramMiB;
-    const chosenAvailableFree = computeChosenAvailableFree(plan.gpuIds);
+    const chosenAvailableFree = computeChosenAvailableFree(plan.gpuIds, activePool, plan.evictIds);
     const hasVramHeadroom =
       !oversizedUndersizedInPass2 &&
       (!plan.conflictReason && !coolInsufficientForOversized
         ? plan.gpuIds.length > 0 && chosenAvailableFree >= requiredFullHeadroom
-        : poolHasVramHeadroom);
+        : poolHasVramHeadroom || recoverablePeerVramMiB >= requiredFullHeadroom);
     const vramInsufficient = chosenAvailableFree < requiredTargetHeadroom;
     const missingGpuAssignment = plan.gpuIds.length === 0;
+    const hasActivePeerContention =
+      peerResidentEntries.some((e) => e.activeRequests > 0 || e.status === "starting") ||
+      leasesOnHost.length > 0;
+    const peerBusy =
+      Boolean(plan.blockedByStarting) ||
+      (hasActivePeerContention &&
+        (Boolean(plan.conflictReason) || vramInsufficient || missingGpuAssignment) &&
+        coolTotalPhysical >= requiredTargetHeadroom);
 
     if (
       !plan.conflictReason &&
@@ -1236,12 +1452,17 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
         gpuIds: [...plan.gpuIds],
         slotCap,
         activeSlots: leasesOnModel.length,
-        freeVramMiB: totalFreeVram,
+        freeVramMiB: Math.max(totalFreeVram, chosenAvailableFree),
         maxTempC: maxTempForGpuIds(fleetGpus, plan.gpuIds),
         telemetryAgeMs,
         isStale,
         rttMs,
-        reason: plan.gpuIds.length > 1 ? "multi-gpu-span" : "single-gpu-fit",
+        reason:
+          plan.evictIds.length > 0
+            ? "evict-idle"
+            : plan.gpuIds.length > 1
+              ? "multi-gpu-span"
+              : "single-gpu-fit",
       };
     }
 
@@ -1249,7 +1470,7 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       candidate: cand,
       hostTelemetry,
       fits: false,
-      busy: Boolean(plan.conflictReason),
+      busy: peerBusy,
       hasCoolGpuHardware,
       hasVramHeadroom,
       isResident: false,
@@ -1257,7 +1478,7 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
       gpuIds: [],
       slotCap,
       activeSlots: leasesOnModel.length,
-      freeVramMiB: totalFreeVram,
+      freeVramMiB: Math.max(totalFreeVram, recoverablePeerVramMiB),
       maxTempC: Math.max(...fleetGpus.map((g) => g.temperatureC)),
       telemetryAgeMs,
       isStale,
@@ -1266,7 +1487,7 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
         ? "cool-insufficient-oversized"
         : oversizedUndersizedInPass2
           ? "insufficient-free-vram"
-          : (plan.conflictReason ?? (vramInsufficient ? "insufficient-free-vram" : "vram-busy")),
+          : (plan.conflictReason ?? (peerBusy ? "active-peer-busy" : vramInsufficient ? "insufficient-free-vram" : "vram-busy")),
     };
   }
 
@@ -1498,6 +1719,10 @@ export class ServerPlacementCoordinator implements PlacementCoordinator {
               this.options.breakerRegistry.recordFailure(record.breakerHostId, "host-down", "Dispatch failed with host-down");
             } else if (outcome === "busy") {
               this.options.breakerRegistry.recordFailure(record.breakerHostId, "busy", "Dispatch returned 409 busy");
+              if (record.accountId !== "api-mesh-local") {
+                this.options.fleetPoller.invalidatePeer?.(record.breakerHostId);
+                if (record.accountId) this.options.fleetPoller.invalidatePeer?.(record.accountId);
+              }
             } else if (record.wasHalfOpenProbe) {
               this.options.breakerRegistry.releaseHalfOpenProbe(record.breakerHostId);
             }

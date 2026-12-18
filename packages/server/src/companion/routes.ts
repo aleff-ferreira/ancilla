@@ -9,6 +9,11 @@ import { VoiceUnavailableError, type VoiceService } from "../voice/service.js";
 import type { CompanionDeviceStore } from "./store.js";
 import type { FleetSnapshot } from "./fleet.js";
 import type { TunnelMode, TunnelSnapshot } from "./tunnel.js";
+import {
+  RuntimeBusyError,
+  RuntimeModelNotFoundError,
+  RuntimeValidationError,
+} from "../runtime/manager.js";
 
 export const COMPANION_PREFIX = "/api/companion";
 
@@ -180,6 +185,20 @@ export interface CompanionRouteHost {
   }) => Promise<CompanionConnectivityView>;
   fleet?: (force?: boolean) => Promise<FleetSnapshot>;
   syncFleet?: () => Promise<{ fleet: FleetSnapshot; syncedAccounts: string[] }>;
+  localRuntimeStatus?: (refresh?: boolean) => Promise<Record<string, unknown>>;
+  loadLocalModel?: (opts: {
+    model: string;
+    gpuIds?: number[] | null;
+    contextLength?: number;
+    parallelSlots?: number;
+    kvCacheType?: "f16" | "q8_0" | "q4_0";
+    keepExisting?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  unloadLocalModel?: (opts: {
+    model?: string;
+    instanceKey?: string;
+    all?: boolean;
+  }) => Promise<Record<string, unknown>>;
   orchestratorRuns?: (limit?: number) => Promise<CompanionOrchestratorRunSummary[]> | CompanionOrchestratorRunSummary[];
   companionProviders?: () => Promise<CompanionProvidersSummaryResponse>;
   sessionSummary: (session: SessionRecord, cwd: string) => Record<string, unknown>;
@@ -202,6 +221,56 @@ export interface CompanionRequest {
 export interface CompanionReply {
   status: number;
   body: unknown;
+}
+
+export function sanitizeLocalRuntimeInstanceForDevice(item: unknown): Record<string, unknown> | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const inst = item as Record<string, unknown>;
+  const copy: Record<string, unknown> = { ...inst };
+  delete copy["modelPath"];
+  delete copy["slotSavePath"];
+  delete copy["logTail"];
+  delete copy["controlToken"];
+  delete copy["apiKey"];
+  delete copy["apiKeyFile"];
+  delete copy["ownerDataDir"];
+  return copy;
+}
+
+export function sanitizeLocalRuntimeStatusForDevice(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const sanitizeModel = (item: unknown): Record<string, unknown> | null => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const m = item as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...m };
+    delete copy["modelPath"];
+    delete copy["mmprojPath"];
+    delete copy["mtpDraftPath"];
+    delete copy["sourceDir"];
+    delete copy["path"];
+    return copy;
+  };
+  const out: Record<string, unknown> = {
+    ...(typeof rec["enabled"] === "boolean" ? { enabled: rec["enabled"] } : {}),
+    ...(rec["hardware"] !== undefined ? { hardware: rec["hardware"] } : {}),
+    ...(typeof rec["queueDepth"] === "number" ? { queueDepth: rec["queueDepth"] } : {}),
+    ...(typeof rec["updatedAt"] === "number" ? { updatedAt: rec["updatedAt"] } : {}),
+    ...(typeof rec["sampledAt"] === "number" ? { sampledAt: rec["sampledAt"] } : {}),
+  };
+  if (rec["llamaBinary"] && typeof rec["llamaBinary"] === "object" && !Array.isArray(rec["llamaBinary"])) {
+    const lb = { ...(rec["llamaBinary"] as Record<string, unknown>) };
+    delete lb["path"];
+    delete lb["libraryPaths"];
+    out["llamaBinary"] = lb;
+  }
+  if (Array.isArray(rec["instances"])) {
+    out["instances"] = rec["instances"].map(sanitizeLocalRuntimeInstanceForDevice).filter(Boolean);
+  }
+  if (Array.isArray(rec["models"])) {
+    out["models"] = rec["models"].map(sanitizeModel).filter(Boolean);
+  }
+  return out;
 }
 
 function badRequest(message: string, field?: string): CompanionReply {
@@ -390,6 +459,170 @@ export async function handleCompanion(host: CompanionRouteHost, req: CompanionRe
       return { status: 503, body: { error: "Fleet sync is unavailable." } };
     }
     return { status: 200, body: await host.syncFleet() };
+  }
+
+  // 5c-2. GET /api/companion/local-runtime/status (sanitized for desktop or paired device)
+  if (method === "GET" && sub === "/local-runtime/status") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to inspect local runtime status.");
+    }
+    if (!host.localRuntimeStatus) {
+      return { status: 503, body: { error: "Local runtime status is unavailable." } };
+    }
+    const refresh = req.query.get("refresh") === "1" || req.query.get("refresh") === "true";
+    const status = await host.localRuntimeStatus(refresh);
+    return { status: 200, body: sanitizeLocalRuntimeStatusForDevice(status) ?? status };
+  }
+
+  // 5c-3. POST /api/companion/local-runtime/load (desktop or paired device)
+  if (method === "POST" && sub === "/local-runtime/load") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to load a local model.");
+    }
+    if (!host.loadLocalModel) {
+      return { status: 503, body: { error: "Local runtime loading is unavailable." } };
+    }
+    const body = await req.body();
+    const model = strOpt(body["model"]);
+    if (!model) {
+      return badRequest("model is required.", "model");
+    }
+    let gpuIds: number[] | null | undefined;
+    if (body["gpuIds"] !== undefined) {
+      if (body["gpuIds"] === null) {
+        gpuIds = null;
+      } else if (Array.isArray(body["gpuIds"])) {
+        const parsedGpus: number[] = [];
+        for (const item of body["gpuIds"]) {
+          if (typeof item !== "number" || !Number.isInteger(item) || item < 0) {
+            return badRequest("gpuIds must be non-negative integers.", "gpuIds");
+          }
+          parsedGpus.push(item);
+        }
+        gpuIds = parsedGpus;
+      } else {
+        return badRequest("gpuIds must be an array of integers or null.", "gpuIds");
+      }
+    }
+    let contextLength: number | undefined;
+    if (body["contextLength"] !== undefined) {
+      const n = typeof body["contextLength"] === "number" ? body["contextLength"] : Number(body["contextLength"]);
+      if (!Number.isInteger(n) || n < 512) {
+        return badRequest("contextLength must be an integer >= 512.", "contextLength");
+      }
+      contextLength = n;
+    }
+    let parallelSlots: number | undefined;
+    if (body["parallelSlots"] !== undefined) {
+      const n = typeof body["parallelSlots"] === "number" ? body["parallelSlots"] : Number(body["parallelSlots"]);
+      if (!Number.isInteger(n) || n < 1 || n > 16) {
+        return badRequest("parallelSlots must be an integer between 1 and 16.", "parallelSlots");
+      }
+      parallelSlots = n;
+    }
+    let kvCacheType: "f16" | "q8_0" | "q4_0" | undefined;
+    if (body["kvCacheType"] !== undefined) {
+      if (body["kvCacheType"] !== "f16" && body["kvCacheType"] !== "q8_0" && body["kvCacheType"] !== "q4_0") {
+        return badRequest('kvCacheType must be "f16", "q8_0", or "q4_0".', "kvCacheType");
+      }
+      kvCacheType = body["kvCacheType"];
+    }
+    const keepExisting = body["keepExisting"] === true ? true : body["keepExisting"] === false ? false : undefined;
+    try {
+      const result = await host.loadLocalModel({
+        model,
+        ...(gpuIds !== undefined ? { gpuIds } : {}),
+        ...(contextLength !== undefined ? { contextLength } : {}),
+        ...(parallelSlots !== undefined ? { parallelSlots } : {}),
+        ...(kvCacheType !== undefined ? { kvCacheType } : {}),
+        ...(keepExisting !== undefined ? { keepExisting } : {}),
+      });
+      const rawStatus = result["status"] && typeof result["status"] === "object" ? result["status"] : result;
+      const rawInst = result["instance"] ?? result["loadedInstance"];
+      const sanitizedInstance = rawInst !== undefined ? sanitizeLocalRuntimeInstanceForDevice(rawInst) : null;
+      const sanitizedStatus = sanitizeLocalRuntimeStatusForDevice(rawStatus) ?? rawStatus;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          ...(sanitizedInstance ? { instance: sanitizedInstance } : {}),
+          status: sanitizedStatus,
+        },
+      };
+    } catch (err) {
+      if (err instanceof RuntimeBusyError) {
+        return {
+          status: 409,
+          body: {
+            error: err.message,
+            kind: "runtime_busy",
+            retryable: err.retryable,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        };
+      }
+      if (err instanceof RuntimeModelNotFoundError) {
+        return { status: 404, body: { error: err.message, kind: "not_found" } };
+      }
+      if (err instanceof RuntimeValidationError) {
+        return badRequest(err.message);
+      }
+      throw err;
+    }
+  }
+
+  // 5c-4. POST /api/companion/local-runtime/unload (desktop or paired device)
+  if (method === "POST" && sub === "/local-runtime/unload") {
+    if (!host.isServerAuthorized && host.auth?.kind !== "device") {
+      return forbidden("Authentication is required to unload a local model.");
+    }
+    if (!host.unloadLocalModel) {
+      return { status: 503, body: { error: "Local runtime unloading is unavailable." } };
+    }
+    const body = await req.body();
+    const all = body["all"] === true;
+    const model = strOpt(body["model"]) ?? undefined;
+    const instanceKey = strOpt(body["instanceKey"]) ?? undefined;
+    if (!all && !model && !instanceKey) {
+      return badRequest("Provide model, instanceKey, or all: true.", "model");
+    }
+    try {
+      const result = await host.unloadLocalModel({
+        ...(all ? { all: true } : {}),
+        ...(model ? { model } : {}),
+        ...(instanceKey ? { instanceKey } : {}),
+      });
+      const rawStatus = result["status"] && typeof result["status"] === "object" ? result["status"] : result;
+      const unloaded = typeof result["unloaded"] === "number" ? result["unloaded"] : undefined;
+      const sanitizedStatus = sanitizeLocalRuntimeStatusForDevice(rawStatus) ?? rawStatus;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          ...(unloaded !== undefined ? { unloaded } : {}),
+          status: sanitizedStatus,
+        },
+      };
+    } catch (err) {
+      if (err instanceof RuntimeBusyError) {
+        return {
+          status: 409,
+          body: {
+            error: err.message,
+            kind: "runtime_busy",
+            retryable: err.retryable,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        };
+      }
+      if (err instanceof RuntimeModelNotFoundError) {
+        return { status: 404, body: { error: err.message, kind: "not_found" } };
+      }
+      if (err instanceof RuntimeValidationError) {
+        return badRequest(err.message);
+      }
+      throw err;
+    }
   }
 
   // 5d. GET /api/companion/orchestrator/runs (read-only sanitized Run Monitor snapshot for desktop or paired device)

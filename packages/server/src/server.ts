@@ -183,6 +183,7 @@ import {
   isLocalOrPrivateNetworkUrl,
   type FleetExecFn,
   type FleetSnapshot,
+  type MeshResidentInstance,
 } from "./companion/fleet.js";
 import {
   BoundedFleetPoller,
@@ -202,6 +203,7 @@ import {
 import {
   handleCompanion,
   isCompanionPath,
+  sanitizeLocalRuntimeStatusForDevice,
   type CompanionAuthContext,
   type CompanionConnectivityView,
   type CompanionOrchestratorRunSummary,
@@ -305,7 +307,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.50.1";
+export const ANCILLA_VERSION = "0.51.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -470,6 +472,7 @@ export interface ServerOptions {
   workspaceRoots?: string[];
   backupDir?: string;
   localRuntime?: LocalRuntimeManager | null;
+  disableHostRegistry?: boolean;
   readCodexQuota?: (accountId: string | null) => Promise<SubscriptionUsage | null>;
   machineControl?: MachineControlService;
   machineBackend?: MachineBackend | MachineBackendKind;
@@ -1161,7 +1164,7 @@ export class AncillaServer {
   private readonly hotspotStartup: HotspotStartupPreference;
   private mdnsAdvertiser: MdnsAdvertiser | null = null;
   private readonly companionTunnel: CompanionTunnelAdapter;
-  private readonly tailscaleIdentity = new TailscaleIdentityVerifier();
+  private readonly tailscaleIdentity: TailscaleIdentityVerifier;
   private readonly localRuntime: LocalRuntimeManager | null;
   private readonly meshCache = new MeshCache();
   private meshSyncTimer: NodeJS.Timeout | null = null;
@@ -1301,6 +1304,7 @@ export class AncillaServer {
       | "workspaceRoots"
       | "backupDir"
       | "localRuntime"
+      | "disableHostRegistry"
       | "readCodexQuota"
       | "machineControl"
       | "machineBackend"
@@ -1548,6 +1552,9 @@ export class AncillaServer {
 
     this.researchEngine = serverOpts.researchEngine ?? runResearch;
     this.researchMaxWorkers = serverOpts.researchMaxWorkers;
+    this.tailscaleIdentity = new TailscaleIdentityVerifier(
+      this.hasCustomExec ? { exec: this.toFleetExec() } : {},
+    );
 
     this.ownerDeps = {
       ...defaultOwnerLockDeps((line) => this.log(line)),
@@ -1572,13 +1579,21 @@ export class AncillaServer {
       { enabled: serverOpts.dataDirLock !== false },
     );
 
+    const disableHostRegistry =
+      serverOpts.disableHostRegistry !== undefined
+        ? serverOpts.disableHostRegistry
+        : this.hasCustomExec && !process.env["ANCILLA_RUNTIME_REGISTRY_PATH"]?.trim();
     this.localRuntime =
       serverOpts.localRuntime !== undefined
         ? serverOpts.localRuntime
         : !this.options.cloudMode && this.options.dataDir !== ":memory:"
           ? new LocalRuntimeManager({
               dataDir: this.options.dataDir,
+              disableHostRegistry,
               log: (line) => this.log(line),
+              onStateChange: () => {
+                this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
+              },
             })
           : null;
 
@@ -1600,7 +1615,9 @@ export class AncillaServer {
       void this.route(req, res).catch((err) => this.fail(res, 500, String(err)));
     });
 
-    this.server.on("upgrade", (req, socket, head) => this.upgrade(req, socket, head));
+    this.server.on("upgrade", (req, socket, head) => {
+      void this.upgrade(req, socket, head).catch(() => undefined);
+    });
   }
   private browserFor(): BrowserService {
     this.browserService ??= new BrowserService({
@@ -2391,7 +2408,7 @@ export class AncillaServer {
    * a request (the host it names, the origin it comes from, the credential it carries) is done here by hand, before the
    * handshake is completed. A page of another site that has the user's cookie still cannot open a call.
    */
-  private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, opts: { isCompanionTls?: boolean } = {}): void {
+  private async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, opts: { isCompanionTls?: boolean } = {}): Promise<void> {
     const refuse = (status: number, text: string): void => {
       const body = `${text}\n`;
       socket.write(`HTTP/1.1 ${status} ${text.split(".")[0]}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
@@ -2413,7 +2430,12 @@ export class AncillaServer {
         refuse(503, "Ancilla is shutting down.");
         return;
       }
-      if (this.enforceHost && !this.isRequestHostTrusted(req, opts.isCompanionTls === true) && !this.bearerValid(req)) {
+      if (
+        this.enforceHost &&
+        !this.isRequestHostTrusted(req, opts.isCompanionTls === true) &&
+        !this.bearerValid(req) &&
+        !(await this.isVerifiedTailnetServeHost(req, path))
+      ) {
         this.hostRefusals += 1;
         refuse(403, "This daemon does not answer requests for that host.");
         return;
@@ -2491,14 +2513,33 @@ export class AncillaServer {
             : null;
         const sessionClient = new MuseSessionModelClient({
           host: {
-            startControlSession: (modelId, giveUp) => this.startResearchSession(thread, "Research control", modelId, giveUp),
+            startControlSession: (modelId, giveUp, override) =>
+              this.startResearchSession(thread, "Research control", modelId, giveUp, override),
             subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
+            resolveEndpointForAccount: (provId, acctId) => {
+              if (provId !== "api" || !acctId) return null;
+              const acct = this.store.getProviderAccount(acctId);
+              const direct = directEndpointFromAccount(acct, this.resolveAccountApiKey(acct));
+              return direct ? { baseUrl: direct.baseUrl, apiKey: direct.apiKey, local: direct.local } : null;
+            },
             log: (message) => this.log(message),
           },
           models: safeModels,
           fallbackModelId: safeFallbackModel,
           startupMs: () => this.researchStartupMs(),
           ...(directEndpoint ? { directEndpoint } : {}),
+          ...(this.placementCoordinator && threadProviderId === "api"
+            ? {
+                placement: {
+                  coordinator: this.placementCoordinator,
+                  runId: run.id,
+                  providerId: threadProviderId,
+                  preferredAccountId: thread.accountId,
+                  resolveCandidates: (targetModelId) =>
+                    this.resolveResearchPlacementCandidates(targetModelId, threadProviderId, thread.accountId),
+                },
+              }
+            : {}),
         });
         if (threadProviderId !== "muse") {
           return sessionClient;
@@ -2521,7 +2562,8 @@ export class AncillaServer {
         const threadProviderId = this.normalizeProviderId(thread.providerId);
         return new MuseSessionWorkerRunner({
           host: {
-            startWorkerSession: (task, modelId, giveUp) => this.startResearchSession(thread, `Research worker A${task.agentId}`, modelId, giveUp),
+            startWorkerSession: (task, modelId, giveUp, override) =>
+              this.startResearchSession(thread, `Research worker A${task.agentId}`, modelId, giveUp, override),
             subscribe: (sessionId, handler) => this.onSessionNotification(sessionId, handler),
             onWorkerUpdate,
             log: (message) => this.log(message),
@@ -2529,6 +2571,18 @@ export class AncillaServer {
           models: this.sanitizeResearchModels(run.config.models, threadProviderId),
           fallbackModelId: this.sanitizeModelForProvider(thread.modelId, threadProviderId),
           startupMs: () => this.researchStartupMs(),
+          ...(this.placementCoordinator && threadProviderId === "api"
+            ? {
+                placement: {
+                  coordinator: this.placementCoordinator,
+                  runId: run.id,
+                  providerId: threadProviderId,
+                  preferredAccountId: thread.accountId,
+                  resolveCandidates: (targetModelId) =>
+                    this.resolveResearchPlacementCandidates(targetModelId, threadProviderId, thread.accountId),
+                },
+              }
+            : {}),
         });
       },
       broadcast: (run) => this.emit("ancilla", { type: "research-run", sessionId: run.sessionId, run }),
@@ -2589,6 +2643,7 @@ export class AncillaServer {
         }
         return collectLocalHardware(fleetExec);
       },
+      getLocalResidency: () => this.getLocalResidencySnapshot(),
       discoverFleet: async ({ timeoutMs, skipPeerHostIds }) => {
         if (this.closed || this.storeClosed) return null;
         const listenAddr = this.server.address();
@@ -2596,6 +2651,7 @@ export class AncillaServer {
         const tunnel = this.companionTunnel.snapshot();
         const { backendApiKeys } = readMeshBackendConfig(this.options.dataDir);
         const localRuntimeServer = this.localRuntime ? await this.localRuntime.asFleetModelServer() : null;
+        const localResidency = this.getLocalResidencySnapshot();
         const snapshot = await discoverTailnetFleet({
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
@@ -2608,6 +2664,8 @@ export class AncillaServer {
             : {}),
           backendApiKeys,
           localRuntimeServer,
+          ...(localResidency.residentInstances ? { localResidentInstances: localResidency.residentInstances } : {}),
+          ...(localResidency.queueDepth !== undefined ? { localQueueDepth: localResidency.queueDepth } : {}),
           timeoutMs: 800,
           remoteTimeoutMs: Math.min(timeoutMs, 1_400),
           skipFallbackOnMeshTimeout: true,
@@ -2615,6 +2673,9 @@ export class AncillaServer {
         });
         this.fleetCache = { at: Date.now(), value: snapshot };
         return snapshot;
+      },
+      onPeerResidencyChange: () => {
+        this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
       },
       log: (message) => this.log(message),
     });
@@ -5588,6 +5649,7 @@ export class AncillaServer {
     const listenAddr = this.server.address();
     const boundPort = typeof listenAddr === "object" && listenAddr ? listenAddr.port : this.options.port;
     this.ownerLock.setPort(boundPort);
+    this.localRuntime?.setOwnerPort?.(boundPort);
     // Only now, holding the port, is this the server whose data this is: what the last process left in flight is
     // marked interrupted here (a Resume will act on them), and the turns it left running are of unknown fate.
     // Each sweep on its own, and each waits out a database another process has locked: one that cannot be done does not
@@ -5721,7 +5783,9 @@ export class AncillaServer {
         void this.route(req, res, { isCompanionTls: true }).catch((err) => this.fail(res, 500, String(err)));
       },
     );
-    tlsServer.on("upgrade", (req, socket, head) => this.upgrade(req, socket, head, { isCompanionTls: true }));
+    tlsServer.on("upgrade", (req, socket, head) => {
+      void this.upgrade(req, socket, head, { isCompanionTls: true }).catch(() => undefined);
+    });
 
     const requestedPort = this.options.companionTlsPort ?? this.companionTlsStore.rememberedPort() ?? 0;
     const tlsHost = this.options.companionTlsHost ?? "0.0.0.0";
@@ -6026,13 +6090,47 @@ export class AncillaServer {
         temperatureC?: number;
         powerDrawW?: number;
       }[];
+      residentInstances?: MeshResidentInstance[];
+      queueDepth?: number;
       sampledAt: number;
       telemetryAgeMs: number;
     };
+    peerHosts?: Array<{
+      hostId: string;
+      hostname: string;
+      residentInstances?: MeshResidentInstance[];
+      queueDepth?: number;
+    }>;
     fleetSnapshot: FleetSnapshot | null;
   }): FleetSnapshot {
     if (clusterSnap.fleetSnapshot) {
-      return clusterSnap.fleetSnapshot;
+      const base = clusterSnap.fleetSnapshot;
+      const peerByHost = new Map(
+        (clusterSnap.peerHosts ?? []).map((p) => [p.hostId.toLowerCase(), p]),
+      );
+      return {
+        ...base,
+        machines: base.machines.map((m) => {
+          if (m.isSelf) {
+            return {
+              ...m,
+              ...(clusterSnap.localHost.residentInstances
+                ? { residentInstances: clusterSnap.localHost.residentInstances }
+                : {}),
+              ...(clusterSnap.localHost.queueDepth !== undefined
+                ? { queueDepth: clusterSnap.localHost.queueDepth }
+                : {}),
+            };
+          }
+          const matched = peerByHost.get(m.hostname.toLowerCase()) ?? peerByHost.get(m.id.toLowerCase());
+          if (!matched) return m;
+          return {
+            ...m,
+            ...(matched.residentInstances ? { residentInstances: matched.residentInstances } : {}),
+            ...(matched.queueDepth !== undefined ? { queueDepth: matched.queueDepth } : {}),
+          };
+        }),
+      };
     }
     const now = Date.now();
     return {
@@ -6103,8 +6201,9 @@ export class AncillaServer {
     const fleetExec = this.hasCustomExec ? this.toFleetExec() : undefined;
     const isolateInMemoryServers = this.hasCustomExec && this.options.dataDir === ":memory:";
     const task = Promise.resolve(this.localRuntime ? this.localRuntime.asFleetModelServer() : null)
-      .then((localRuntimeServer) =>
-        discoverTailnetFleet({
+      .then((localRuntimeServer) => {
+        const localResidency = this.getLocalResidencySnapshot();
+        return discoverTailnetFleet({
           localPort,
           ...(tunnel.remoteUrl ? { currentRemoteUrl: tunnel.remoteUrl } : {}),
           ...(fleetExec ? { exec: fleetExec } : {}),
@@ -6116,10 +6215,12 @@ export class AncillaServer {
             : {}),
           backendApiKeys,
           localRuntimeServer,
+          ...(localResidency.residentInstances ? { localResidentInstances: localResidency.residentInstances } : {}),
+          ...(localResidency.queueDepth !== undefined ? { localQueueDepth: localResidency.queueDepth } : {}),
           remoteTimeoutMs: 1_800,
           skipFallbackOnMeshTimeout: true,
-        }),
-      )
+        });
+      })
       .then((snapshot) => {
         this.fleetCache = { at: Date.now(), value: snapshot };
         return snapshot;
@@ -6608,6 +6709,18 @@ export class AncillaServer {
             run: sanitized,
           });
           serializedDeviceMessage = `id: ${eventId}\nevent: ${eventType}\ndata: ${deviceBody}\n\n`;
+        } else if (candidate.type === "local-runtime-changed") {
+          const rawObj = candidate as Record<string, unknown>;
+          const sanitizedStatus =
+            rawObj["status"] !== undefined ? sanitizeLocalRuntimeStatusForDevice(rawObj["status"]) : undefined;
+          const deviceBody = JSON.stringify({
+            type: "local-runtime-changed",
+            ...(sanitizedStatus ? { status: sanitizedStatus } : {}),
+            ...(typeof rawObj["fleetInvalidated"] === "boolean"
+              ? { fleetInvalidated: rawObj["fleetInvalidated"] }
+              : {}),
+          });
+          serializedDeviceMessage = `id: ${eventId}\nevent: ${eventType}\ndata: ${deviceBody}\n\n`;
         }
       }
     } catch (serializationErr) {
@@ -6798,6 +6911,96 @@ export class AncillaServer {
     outgoingRes.setHeader("access-control-allow-headers", "authorization, content-type, range, last-event-id");
     outgoingRes.setHeader("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     return (true);
+  }
+
+  private clearActiveMeshHostModelCaches(): void {
+    for (const h of this.hosts.values()) {
+      if (
+        h.providerId === "api" &&
+        (h.accountId === "api-mesh-local" || h.accountId?.startsWith("api-mesh-")) &&
+        h.handle instanceof ApiAgentHost
+      ) {
+        h.handle.clearModelCache();
+      }
+    }
+  }
+
+  private getLocalResidencySnapshot(): { residentInstances?: MeshResidentInstance[]; queueDepth?: number } {
+    if (!this.localRuntime) return {};
+    const instances =
+      typeof this.localRuntime.listInstances === "function" ? this.localRuntime.listInstances() : [];
+    const residentInstances: MeshResidentInstance[] = instances.map((inst) => ({
+      modelId: inst.modelId,
+      canonicalId: inst.canonicalId ?? null,
+      aliases: [...(inst.aliases ?? [])],
+      gpuIds: [...inst.gpuIds],
+      requestedContextLength: inst.requestedContextLength ?? inst.contextLength,
+      effectiveContextLength: inst.effectiveContextLength ?? inst.contextLength,
+      parallelSlots: inst.parallelSlots,
+      estimatedVramMiB: inst.estimatedVramMiB,
+      activeRequests: inst.activeRequests,
+      status: inst.status,
+      backend: "ancilla-local",
+    }));
+    const rawQueueDepth = (this.localRuntime as { queueDepth?: unknown }).queueDepth;
+    const queueDepth = typeof rawQueueDepth === "number" && Number.isFinite(rawQueueDepth) ? Math.max(0, Math.trunc(rawQueueDepth)) : undefined;
+    return {
+      residentInstances,
+      ...(queueDepth !== undefined ? { queueDepth } : {}),
+    };
+  }
+
+  private notifyLocalRuntimeChanged(opts: { fleetInvalidated?: boolean; skipBroadcast?: boolean } = {}): void {
+    this.meshCache.invalidate();
+    this.fleetCache = null;
+    this.orchestratorCatalogCache = null;
+    this.clearActiveMeshHostModelCaches();
+    if (opts.skipBroadcast || this.closed) return;
+    const emitEvent = (status?: unknown) => {
+      if (this.closed) return;
+      this.emit("ancilla", {
+        type: "local-runtime-changed",
+        ...(status !== undefined && status !== null ? { status } : {}),
+        fleetInvalidated: opts.fleetInvalidated !== false,
+      });
+    };
+    if (this.localRuntime && typeof this.localRuntime.status === "function") {
+      const timeout = new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), 150);
+        t.unref?.();
+      });
+      void Promise.race([this.localRuntime.status({ refresh: false }).catch(() => null), timeout]).then((status) => {
+        emitEvent(status ?? undefined);
+      });
+    } else {
+      emitEvent();
+    }
+  }
+
+  private async isVerifiedTailnetServeHost(req: IncomingMessage, routePath: string): Promise<boolean> {
+    if (this.options.cloudMode) return false;
+    const meshRoute = isMeshPath(routePath);
+    if (!meshRoute && isCompanionPath(routePath)) {
+      // Keep enforceHost strict on /api/companion/* (including /api/companion/pair/complete).
+      return false;
+    }
+    const host = normalizeHost(req.headers["host"]);
+    if (!host) return false;
+    const snap = await this.tailscaleIdentity.snapshot(false).catch(() => null);
+    const selfDns = snap?.selfDnsName?.trim().toLowerCase() ?? "";
+    const hostIsSelfOrTrusted =
+      this.isRequestHostTrusted(req, false) ||
+      isLoopbackBind(host) ||
+      (selfDns.length > 0 && host === selfDns) ||
+      Boolean(snap?.allowedIps.has(host));
+    if (!hostIsSelfOrTrusted) {
+      return false;
+    }
+    if (!meshRoute && (!selfDns || host !== selfDns)) {
+      return false;
+    }
+    const verified = await this.tailscaleIdentity.verifyRequest(req).catch(() => ({ ok: false }));
+    return verified.ok;
   }
 
   private isRequestHostTrusted(incomingReq: IncomingMessage, isCompanionTls: boolean): boolean {
@@ -7056,18 +7259,27 @@ export class AncillaServer {
     outgoingRes: ServerResponse,
     opts: { isCompanionTls?: boolean } = {},
   ): Promise<void> {
-    if (this.enforceHost && !this.isRequestHostTrusted(incomingReq, opts.isCompanionTls === true) && !this.bearerValid(incomingReq)) {
-      this.refuseHost(incomingReq, outgoingRes);
-      return;
-    }
     let targetUrl: URL;
     try {
       targetUrl = new URL(incomingReq.url ?? "/", "http://localhost");
     } catch {
+      if (this.enforceHost && !this.isRequestHostTrusted(incomingReq, opts.isCompanionTls === true) && !this.bearerValid(incomingReq)) {
+        this.refuseHost(incomingReq, outgoingRes);
+        return;
+      }
       this.fail(outgoingRes, 400, "That address is not valid.");
       return;
     }
     const routePath = targetUrl.pathname;
+    if (
+      this.enforceHost &&
+      !this.isRequestHostTrusted(incomingReq, opts.isCompanionTls === true) &&
+      !this.bearerValid(incomingReq) &&
+      !(await this.isVerifiedTailnetServeHost(incomingReq, routePath))
+    ) {
+      this.refuseHost(incomingReq, outgoingRes);
+      return;
+    }
     const httpMethod = (incomingReq.method ?? "GET").toUpperCase();
 
     const isRemote = this.isRemoteOrTunneledRequest(incomingReq, opts);
@@ -7113,11 +7325,22 @@ export class AncillaServer {
       isMeshPath(routePath) &&
       !this.options.cloudMode &&
       (await this.tailscaleIdentity.verifyRequest(incomingReq)).ok;
+    const hasRuntimeControlHeader =
+      typeof incomingReq.headers["x-ancilla-runtime-control"] === "string" &&
+      incomingReq.headers["x-ancilla-runtime-control"].trim().length > 0;
+    const loopbackRuntimeUnload =
+      httpMethod === "POST" &&
+      routePath === "/api/local-runtime/unload" &&
+      !this.options.cloudMode &&
+      !isRemote &&
+      hasRuntimeControlHeader &&
+      isLoopbackBind((incomingReq.socket?.remoteAddress ?? "").replace(/^::ffff:/i, ""));
     if (
       !isLoginPost &&
       !isPairComplete &&
       !isPublicHealth &&
       !meshAuthorized &&
+      !loopbackRuntimeUnload &&
       !this.authorized(incomingReq, opts) &&
       !(isMcpPost && this.mcpAuthorized(incomingReq))
     ) {
@@ -9011,6 +9234,47 @@ export class AncillaServer {
           controlTunnel: (tunnelOpts) => this.controlCompanionTunnel(tunnelOpts),
           fleet: (force) => this.companionFleet(force),
           syncFleet: () => this.syncTailnetMeshProviders(),
+          ...(this.localRuntime
+            ? {
+                localRuntimeStatus: async (refresh) =>
+                  (await this.localRuntime!.status({ refresh })) as unknown as Record<string, unknown>,
+                loadLocalModel: async (loadOpts) => {
+                  const handle = await this.localRuntime!.ensureModelReady(loadOpts.model, {
+                    ...(loadOpts.gpuIds !== undefined ? { gpuIds: loadOpts.gpuIds } : {}),
+                    ...(loadOpts.contextLength !== undefined ? { contextLength: loadOpts.contextLength } : {}),
+                    ...(loadOpts.parallelSlots !== undefined ? { parallelSlots: loadOpts.parallelSlots } : {}),
+                    ...(loadOpts.kvCacheType !== undefined ? { kvCacheType: loadOpts.kvCacheType } : {}),
+                    ...(loadOpts.keepExisting !== undefined ? { keepExisting: loadOpts.keepExisting } : {}),
+                  });
+                  this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
+                  void this.syncTailnetMeshProviders().catch(() => undefined);
+                  const status = await this.localRuntime!.status({ refresh: false });
+                  return {
+                    ok: true,
+                    instance: handle.instance,
+                    status,
+                  };
+                },
+                unloadLocalModel: async (unloadOpts) => {
+                  const beforeCount = this.localRuntime!.listInstances().length;
+                  if (unloadOpts.all) {
+                    await this.localRuntime!.unloadAll();
+                  } else {
+                    await this.localRuntime!.unloadModel(unloadOpts.instanceKey ?? unloadOpts.model ?? "");
+                  }
+                  const afterCount = this.localRuntime!.listInstances().length;
+                  const unloaded = Math.max(0, beforeCount - afterCount);
+                  this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
+                  void this.syncTailnetMeshProviders().catch(() => undefined);
+                  const status = await this.localRuntime!.status({ refresh: false });
+                  return {
+                    ok: true,
+                    unloaded,
+                    status,
+                  };
+                },
+              }
+            : {}),
           orchestratorRuns: (limit) => this.companionOrchestratorRuns(limit),
           companionProviders: () => this.companionProvidersSummary(),
           sessionSummary: (session, cwd) => this.summary(session, cwd),
@@ -9035,13 +9299,18 @@ export class AncillaServer {
       }
       const reply = await handleLocalRuntimeRoute(
         this.localRuntime,
-        { method, path, query: url.searchParams, body: () => this.readBody(req) },
+        {
+          method,
+          path,
+          query: url.searchParams,
+          headers: req.headers,
+          remoteAddress: req.socket?.remoteAddress,
+          body: () => this.readBody(req),
+        },
         {
           isServerAuthorized: this.isServerAuthorized(req, opts),
           onCatalogChanged: async () => {
-            this.meshCache.invalidate();
-            this.fleetCache = null;
-            this.orchestratorCatalogCache = null;
+            this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
             await this.syncTailnetMeshProviders().catch(() => undefined);
           },
         },
@@ -9074,6 +9343,9 @@ export class AncillaServer {
         ...(this.localRuntime ? { localRuntime: this.localRuntime } : {}),
         verifier: this.tailscaleIdentity,
         cache: this.meshCache,
+        onLocalRuntimeChanged: () => {
+          this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
+        },
       });
     }
     if (path === "/api/research" || path.startsWith("/api/research/") || path === "/api/research-settings") {
@@ -12568,12 +12840,19 @@ export class AncillaServer {
    * still lands under the project. The approval mode is the host's default: the runner decides every request
    * itself, and `isResearchSession` keeps such requests out of the live state clients see.
    */
-  private async startResearchSession(thread: ResearchThread, title: string, modelId: string | null, giveUp?: AbortSignal): Promise<WorkerSessionHandle & TurnSession> {
+  private async startResearchSession(
+    thread: ResearchThread,
+    title: string,
+    modelId: string | null,
+    giveUp?: AbortSignal,
+    override?: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] },
+  ): Promise<WorkerSessionHandle & TurnSession> {
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
     }
-    const providerId = this.normalizeProviderId(thread.providerId);
-    const key = this.hostKey(thread.cwd, thread.accountId, providerId);
+    const providerId = this.normalizeProviderId(override?.providerId ?? thread.providerId);
+    const effectiveAccountId = override?.accountId !== undefined ? override.accountId : thread.accountId;
+    const key = this.hostKey(thread.cwd, effectiveAccountId, providerId);
     const providerName = this.hostProviderName(providerId);
     // A host that has not answered the starts earlier runs gave up on is sent no more until it does; the wait is
     // bounded by the same allowance as the start itself, which the caller's give-up signal ends.
@@ -12597,7 +12876,7 @@ export class AncillaServer {
     };
     giveUp?.addEventListener("abort", onGiveUp, { once: true });
     try {
-      return await this.openResearchSession(thread, title, modelId, giveUp);
+      return await this.openResearchSession(thread, title, modelId, giveUp, override);
     } finally {
       giveUp?.removeEventListener("abort", onGiveUp);
       if (abandoned) {
@@ -12650,10 +12929,65 @@ export class AncillaServer {
     }
   }
 
-  private async openResearchSession(thread: ResearchThread, title: string, modelId: string | null, giveUp?: AbortSignal): Promise<WorkerSessionHandle & TurnSession> {
-    const providerId = this.normalizeProviderId(thread.providerId);
+  private resolveResearchPlacementCandidates(
+    modelId: string | null,
+    preferredProviderId: ProviderId,
+    preferredAccountId: string | null,
+  ): OrchestratorAgentSelection[] {
+    const out: OrchestratorAgentSelection[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (providerId: ProviderId, accountId: string | null, targetModelId: string) => {
+      if (!targetModelId) return;
+      const key = `${providerId}:${accountId ?? ""}:${targetModelId}`.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ providerId, accountId, modelId: targetModelId });
+    };
+    if (modelId) {
+      addCandidate(preferredProviderId, preferredAccountId, modelId);
+    }
+    const cached = this.orchestratorCatalogCache?.snapshot;
+    if (cached && modelId) {
+      const needle = modelId.trim().toLowerCase();
+      for (const entry of cached.models) {
+        if (!entry.available) continue;
+        if (
+          entry.modelId.toLowerCase() === needle ||
+          entry.canonicalId?.toLowerCase() === needle ||
+          entry.aliasFor?.toLowerCase() === needle
+        ) {
+          addCandidate(entry.providerId, entry.accountId, entry.modelId);
+        }
+      }
+    }
+    if (modelId && (preferredProviderId === "api" || preferredAccountId?.startsWith("api-mesh-"))) {
+      for (const acct of this.store.listProviderAccounts("api")) {
+        if (acct.id === "api-mesh-local" || acct.id.startsWith("api-mesh-")) {
+          const allAcctModels = [
+            ...(acct.defaultModelId ? [acct.defaultModelId] : []),
+            ...acct.customModels,
+          ];
+          const matchedModel = allAcctModels.find((m) => m.toLowerCase() === modelId.toLowerCase());
+          if (matchedModel) {
+            addCandidate("api", acct.id, matchedModel);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private async openResearchSession(
+    thread: ResearchThread,
+    title: string,
+    modelId: string | null,
+    giveUp?: AbortSignal,
+    override?: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] },
+  ): Promise<WorkerSessionHandle & TurnSession> {
+    const providerId = this.normalizeProviderId(override?.providerId ?? thread.providerId);
+    const effectiveAccountId = override?.accountId !== undefined ? override.accountId : thread.accountId;
     const safeModelId = this.sanitizeModelForProvider(modelId, providerId);
-    const host = await this.hostFor(thread.cwd, thread.accountId, providerId);
+    const host = await this.hostFor(thread.cwd, effectiveAccountId, providerId);
     // A start the host answers after the server began closing must not touch a store that is about to be closed.
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
@@ -12672,6 +13006,9 @@ export class AncillaServer {
       workspaceRoot,
       ...(safeModelId ? { modelId: safeModelId } : {}),
     });
+    if (override?.gpuIds && override.gpuIds.length > 0 && host.handle instanceof ApiAgentHost) {
+      host.handle.setSessionGpuIds(started.sessionId, override.gpuIds);
+    }
     if (this.closed) {
       throw new Error("Ancilla is shutting down.");
     }
@@ -12690,7 +13027,7 @@ export class AncillaServer {
       createdAt: normalizeIso(raw?.["createdAt"]),
       sandboxDisabled: providerId === "muse" ? host.target.args.includes("--disable-sandbox") : null,
       providerId,
-      accountId: thread.accountId,
+      accountId: effectiveAccountId,
     });
     this.store.updateSession(started.sessionId, { archived: true });
     if (title === "Research control") {
@@ -13262,6 +13599,7 @@ export class AncillaServer {
       control: boolean;
       mode?: ExecutorMode;
       worktreePath?: string | null;
+      gpuIds?: readonly number[];
       sessionPolicy?: SessionExecutionPolicy;
       giveUp?: AbortSignal;
     },
@@ -13327,6 +13665,9 @@ export class AncillaServer {
         ...(isReadOnly ? { approvalMode: "denyUnmatched" as const } : {}),
         sessionPolicy: effectivePolicy,
       });
+      if (spec.gpuIds && spec.gpuIds.length > 0 && host.handle instanceof ApiAgentHost) {
+        host.handle.setSessionGpuIds(started.sessionId, spec.gpuIds);
+      }
     } finally {
       spec.giveUp?.removeEventListener("abort", onGiveUp);
       if (abandoned) {
@@ -16088,8 +16429,50 @@ export class AncillaServer {
     return ok;
   }
 
+  private resolvePeerHostnameForAccount(account: ProviderAccountRecord | null): string | null {
+    if (!account || account.providerId !== "api") return null;
+    if (!account.id.startsWith("api-mesh-") || account.id === "api-mesh-local") return null;
+    const fleetSnap = this.fleetCache?.value ?? this.fleetPoller?.getLatestSnapshot()?.fleetSnapshot ?? null;
+    if (fleetSnap) {
+      const slugNeedle = account.id.slice("api-mesh-".length).toLowerCase();
+      const matched = fleetSnap.machines.find(
+        (m) =>
+          !m.isSelf &&
+          (m.hostname.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) === slugNeedle ||
+            m.id.toLowerCase() === slugNeedle),
+      );
+      if (matched?.hostname) return matched.hostname;
+    }
+    const pollerHost = this.fleetPoller
+      ?.getLatestSnapshot()
+      ?.peerHosts.find((p) => p.accountId === account.id);
+    if (pollerHost?.hostname) return pollerHost.hostname;
+    const stripped = account.name.replace(/\s*\([^)]*\)\s*$/, "").trim();
+    return stripped || account.id.slice("api-mesh-".length);
+  }
+
+  private enrichApiModelListWithPeerHostname(raw: unknown, accountId: string | null): unknown {
+    if (!accountId || !accountId.startsWith("api-mesh-") || accountId === "api-mesh-local") return raw;
+    const acct = this.store.getProviderAccount(accountId);
+    const peerHostname = this.resolvePeerHostnameForAccount(acct);
+    if (!peerHostname) return raw;
+    const rec = asRecord(raw);
+    if (!rec || !Array.isArray(rec["models"])) return raw;
+    return {
+      ...rec,
+      models: (rec["models"] as unknown[]).map((item) => {
+        const m = asRecord(item);
+        if (!m || typeof m["peerHostname"] === "string") return item;
+        return { ...m, peerHostname };
+      }),
+    };
+  }
+
   private async listHostModels(managed: ManagedHost, sessionId?: string): Promise<unknown> {
     const raw = await managed.manager.listModels(sessionId);
+    if (managed.providerId === "api") {
+      return this.enrichApiModelListWithPeerHostname(raw, managed.accountId);
+    }
     if (managed.providerId !== "muse") return raw;
     const rec = asRecord(raw);
     if (!rec || rec["source"] !== "bundledCatalog" || !Array.isArray(rec["models"]) || rec["models"].length > 0) {
@@ -16238,14 +16621,24 @@ export class AncillaServer {
       } else {
         const candidate = accountId ? await this.runningHostOf(accountId, "api") : null;
         if (candidate && !this.staleAfterLoginHosts.has(candidate)) {
-          return { models: await candidate.manager.listModels(undefined), hostVersion: candidate.serverVersion };
+          return {
+            models: this.enrichApiModelListWithPeerHostname(await candidate.manager.listModels(undefined), accountId),
+            hostVersion: candidate.serverVersion,
+          };
         }
       }
       if ((await recycleStaleListingHost()) === "busy") {
-        return this.oneShotListModels("api", accountId);
+        const oneShot = await this.oneShotListModels("api", accountId);
+        return {
+          ...oneShot,
+          models: this.enrichApiModelListWithPeerHostname(oneShot.models, accountId),
+        };
       }
       const host = await this.hostFor("", accountId, "api");
-      return { models: await host.manager.listModels(undefined), hostVersion: host.serverVersion };
+      return {
+        models: this.enrichApiModelListWithPeerHostname(await host.manager.listModels(undefined), accountId),
+        hostVersion: host.serverVersion,
+      };
     }
 
     const descriptor = descriptorForProvider(providerId);
@@ -16455,8 +16848,10 @@ export class AncillaServer {
         if (!account) {
           throw new HttpError(400, "Add an API or local model endpoint in Settings -> Providers first.");
         }
+        const peerHostname = this.resolvePeerHostnameForAccount(account);
         handle = new ApiAgentHost({
           accountName: account.name,
+          ...(peerHostname ? { peerHostname } : {}),
           apiKind: account.apiKind ?? "openai",
           baseUrl: effectiveUrl,
           local: this.isLocalApiAccount(account),

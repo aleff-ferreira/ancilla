@@ -79,7 +79,7 @@ class EventStreamClient {
                                 if (dataLines.isNotEmpty()) {
                                     val payload = dataLines.joinToString("\n")
                                     if (eventId != null) lastEventId = eventId
-                                    val envelope = if (eventName == "ancilla") {
+                                    val envelope = if (eventName == "ancilla" || eventName == "local-runtime-changed") {
                                         try {
                                             CompanionJson.decodeFromString(SseEnvelope.serializer(), payload)
                                         } catch (_: Throwable) {

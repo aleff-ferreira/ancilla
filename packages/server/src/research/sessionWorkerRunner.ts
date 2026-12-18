@@ -1,6 +1,11 @@
 import { isIP } from "node:net";
 import {
   type ObservedToolCall,
+  type OrchestratorAgentSelection,
+  type PlacementCoordinator,
+  type PlacementLeaseGrant,
+  type PlacementLeaseOutcome,
+  type ProviderId,
   type ResearchFailureKind,
   type ResearchModelIds,
   type SavedSource,
@@ -60,7 +65,12 @@ export interface WorkerRunnerHost {
    * aborted when the runner stopped waiting for the start (the run was stopped, or the startup allowance passed),
    * so the host side knows the session it is still opening has no one behind it.
    */
-  startWorkerSession(task: WorkerTask, modelId: string | null, giveUp?: AbortSignal): Promise<WorkerSessionHandle>;
+  startWorkerSession(
+    task: WorkerTask,
+    modelId: string | null,
+    giveUp?: AbortSignal,
+    override?: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] },
+  ): Promise<WorkerSessionHandle>;
   /** Delivers that session's host notifications until the returned function is called. */
   subscribe(sessionId: string, handler: SessionNotificationHandler): () => void;
   onWorkerUpdate?(update: WorkerUpdate): void;
@@ -88,6 +98,15 @@ export interface MuseSessionWorkerRunnerOptions {
   cancelGraceMs?: number;
   /** How long a session start may take, in milliseconds or as a function read at each start; two minutes unless given. */
   startupMs?: number | (() => number);
+  /** Optional placement coordinator wiring for GPU residency/VRAM/Tailnet peer overflow. */
+  placement?: {
+    coordinator: PlacementCoordinator;
+    runId?: string;
+    providerId: ProviderId;
+    preferredAccountId: string | null;
+    resolveCandidates: (modelId: string | null) => OrchestratorAgentSelection[];
+    leaseTimeoutMs?: number;
+  } | null;
 }
 
 /**
@@ -572,6 +591,130 @@ export class MuseSessionWorkerRunner implements WorkerRunner {
   }
 
   async run(task: WorkerTask, budgets: WorkerBudgets, signal: AbortSignal, sink: WorkerSink): Promise<WorkerResult> {
+    const baseModelId = this.options.models.worker ?? this.options.fallbackModelId;
+    const placement = this.options.placement;
+    if (!placement || placement.providerId !== "api") {
+      return this.runAttempt(task, budgets, signal, sink, baseModelId, undefined);
+    }
+
+    const excludeHostIds: string[] = [];
+    const excludeAccountIds: (string | null)[] = [];
+    const maxAttempts = 2;
+    let lastResult: WorkerResult | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (signal.aborted) {
+        return {
+          status: "cancelled",
+          findings: "",
+          saved: [],
+          observed: [],
+          usage: null,
+          error: "cancelled: The run was stopped before the worker started.",
+        };
+      }
+      const candidates = placement.resolveCandidates(baseModelId);
+      const effectiveCandidates: OrchestratorAgentSelection[] =
+        candidates.length > 0
+          ? candidates
+          : [{ providerId: placement.providerId, accountId: placement.preferredAccountId, modelId: baseModelId ?? "" }];
+      let grant: PlacementLeaseGrant;
+      try {
+        grant = await placement.coordinator.acquireLease({
+          runId: placement.runId ?? task.runId,
+          dispatchId: `research:worker:${task.round}:${task.agentId}:${attempt}`,
+          epoch: 0,
+          hint: {
+            canonicalModelId: baseModelId,
+            requiresVisionInputs: false,
+            requiresTools: true,
+            estimatedVramMiB: null,
+            preferredAccountId: placement.preferredAccountId,
+            allowCrossHostOverflow: true,
+          },
+          candidates: effectiveCandidates,
+          timeoutMs: placement.leaseTimeoutMs ?? Math.min(budgets.wallTimeMs, 30_000),
+          excludeHostIds,
+          excludeAccountIds,
+          signal,
+        });
+      } catch (leaseErr) {
+        if (lastResult) return lastResult;
+        const msg = leaseErr instanceof Error ? leaseErr.message : String(leaseErr);
+        return {
+          status: signal.aborted ? "cancelled" : "failed",
+          findings: "",
+          saved: [],
+          observed: [],
+          usage: null,
+          error: `${signal.aborted ? "cancelled" : "unavailable"}: ${msg}`,
+        };
+      }
+
+      if (
+        attempt > 0 &&
+        excludeHostIds.includes(grant.hostId) &&
+        excludeAccountIds.includes(grant.selected.accountId)
+      ) {
+        await grant.release("cancelled").catch(() => undefined);
+        break;
+      }
+
+      let outcome: PlacementLeaseOutcome = "ok";
+      try {
+        const result = await this.runAttempt(task, budgets, signal, sink, grant.selected.modelId || baseModelId, {
+          providerId: grant.selected.providerId,
+          accountId: grant.selected.accountId,
+          gpuIds: grant.gpuIds,
+        });
+        lastResult = result;
+        if (result.status === "cancelled" || signal.aborted) {
+          outcome = "cancelled";
+          return result;
+        }
+        if (result.status === "completed") {
+          outcome = "ok";
+          return result;
+        }
+        const errMsg = result.error ?? "";
+        const isBusy = /\b409\b|runtime_busy|insufficient_physical_vram|all gpus are busy|actively serving/i.test(errMsg);
+        const isHostDown =
+          !isBusy &&
+          /econnrefused|econnreset|etimedout|fetch failed|unavailable|\b50[234]\b/i.test(errMsg);
+        outcome = isBusy ? "busy" : isHostDown ? "host-down" : "ok";
+        const canFailover = (outcome === "busy" || outcome === "host-down") && attempt + 1 < maxAttempts;
+        if (!canFailover) {
+          return result;
+        }
+        if (!excludeHostIds.includes(grant.hostId)) excludeHostIds.push(grant.hostId);
+        if (!excludeAccountIds.includes(grant.selected.accountId)) excludeAccountIds.push(grant.selected.accountId);
+      } catch (err) {
+        outcome = signal.aborted ? "cancelled" : "host-down";
+        throw err;
+      } finally {
+        await grant.release(outcome).catch(() => undefined);
+      }
+    }
+    return (
+      lastResult ?? {
+        status: "failed",
+        findings: "",
+        saved: [],
+        observed: [],
+        usage: null,
+        error: "unavailable: Worker placement failed.",
+      }
+    );
+  }
+
+  private async runAttempt(
+    task: WorkerTask,
+    budgets: WorkerBudgets,
+    signal: AbortSignal,
+    sink: WorkerSink,
+    modelId: string | null,
+    override: { providerId?: ProviderId; accountId?: string | null; gpuIds?: readonly number[] } | undefined,
+  ): Promise<WorkerResult> {
     const observed: ObservedToolCall[] = [];
     const failed = (kind: ResearchFailureKind, message: string, status: WorkerStatus = "failed"): WorkerResult => ({
       status,
@@ -584,18 +727,20 @@ export class MuseSessionWorkerRunner implements WorkerRunner {
     if (signal.aborted) {
       return failed("cancelled", "The run was stopped before the worker started.", "cancelled");
     }
-    const modelId = this.options.models.worker ?? this.options.fallbackModelId;
     const log = (message: string): void => this.options.host.log?.(`research: worker A${task.agentId} ${message}`);
     const clock = this.options.clock;
     const allowance = this.startupMs();
     // The start is raced against the run's stop and the startup allowance: a Muse that never opens the session
     // must not hold this worker (or a worker slot, or Stop) for as long as it stays silent.
-    const opened = await raceStartup((giveUp) => this.options.host.startWorkerSession(task, modelId, giveUp), {
-      signal,
-      ...(clock ? { clock } : {}),
-      timeoutMs: allowance,
-      onLate: (late) => log(`session ${late.sessionId} opened after the worker gave up on it; it stays idle.`),
-    });
+    const opened = await raceStartup(
+      (giveUp) => this.options.host.startWorkerSession(task, modelId, giveUp, override),
+      {
+        signal,
+        ...(clock ? { clock } : {}),
+        timeoutMs: allowance,
+        onLate: (late) => log(`session ${late.sessionId} opened after the worker gave up on it; it stays idle.`),
+      },
+    );
     if (opened.kind === "aborted") {
       log("was stopped while its session was starting.");
       return failed("cancelled", "The run was stopped while the worker session was starting.", "cancelled");

@@ -80,6 +80,92 @@ data class FleetHardwareSummaryView(
 )
 
 @Serializable
+data class ResidentInstanceView(
+    val instanceId: String = "",
+    val modelId: String = "",
+    val canonicalId: String = "",
+    val aliases: List<String> = emptyList(),
+    val backend: String = "llama.cpp",
+    val port: Int? = null,
+    val gpuIds: List<Int> = emptyList(),
+    val contextLength: Int = 0,
+    val requestedContextLength: Int? = null,
+    val effectiveContextLength: Int? = null,
+    val fitAdjusted: Boolean = false,
+    val parallelSlots: Int = 1,
+    val kvCacheType: String? = null,
+    val estimatedVramMiB: Int = 0,
+    val status: String = "ready",
+    val startedAt: Long = 0L,
+    val lastUsedAt: Long = 0L,
+    val activeRequests: Int = 0,
+    val sharedSibling: Boolean = false,
+) {
+    fun effectiveContext(): Int = effectiveContextLength ?: contextLength
+}
+
+@Serializable
+data class LocalRuntimeModelView(
+    val id: String = "",
+    val canonicalId: String = "",
+    val aliasFor: String? = null,
+    val displayName: String = "",
+    val description: String = "",
+    val backend: String = "llama.cpp",
+    val quantization: String? = null,
+    val sizeBytes: Long = 0L,
+    val contextLength: Int = 0,
+    val isMoe: Boolean = false,
+    val hasVision: Boolean = false,
+    val hasMtp: Boolean = false,
+    val supportsTools: Boolean = false,
+    val isConversational: Boolean = true,
+    val ready: Boolean = false,
+    val resident: Boolean = false,
+    val residentGpus: List<Int> = emptyList(),
+    val activeRequests: Int = 0,
+    val effectiveContextLength: Int? = null,
+    val estimatedVramMiB: Int? = null,
+)
+
+@Serializable
+data class LocalRuntimeStatusView(
+    val ok: Boolean = true,
+    val enabled: Boolean = true,
+    val hardware: FleetHardwareSummaryView? = null,
+    val models: List<LocalRuntimeModelView> = emptyList(),
+    val instances: List<ResidentInstanceView> = emptyList(),
+    val queueDepth: Int = 0,
+    val updatedAt: Long = 0L,
+    val sampledAt: Long? = null,
+)
+
+@Serializable
+data class LocalRuntimeLoadRequest(
+    val model: String,
+    val gpuIds: List<Int>? = null,
+    val contextLength: Int? = null,
+    val parallelSlots: Int? = null,
+    val kvCacheType: String? = null,
+    val keepExisting: Boolean? = null,
+)
+
+@Serializable
+data class LocalRuntimeUnloadRequest(
+    val model: String? = null,
+    val instanceKey: String? = null,
+    val all: Boolean? = null,
+)
+
+@Serializable
+data class LocalRuntimeActionResponse(
+    val ok: Boolean = true,
+    val unloaded: Int? = null,
+    val instance: ResidentInstanceView? = null,
+    val status: LocalRuntimeStatusView? = null,
+)
+
+@Serializable
 data class FleetModelDetailsView(
     val displayName: String? = null,
     val description: String? = null,
@@ -91,6 +177,11 @@ data class FleetModelDetailsView(
     val supportsTools: Boolean = false,
     val modelFamily: String? = null,
     val ready: Boolean = true,
+    val resident: Boolean? = null,
+    val residentGpus: List<Int> = emptyList(),
+    val activeRequests: Int = 0,
+    val effectiveContextLength: Int? = null,
+    val estimatedVramMiB: Int? = null,
 )
 
 @Serializable
@@ -104,6 +195,8 @@ data class FleetModelServerView(
     val modelDetails: Map<String, FleetModelDetailsView> = emptyMap(),
     val activeModel: String? = null,
     val requiresAuth: Boolean = false,
+    val residentInstances: List<ResidentInstanceView> = emptyList(),
+    val queueDepth: Int = 0,
 )
 
 @Serializable
@@ -120,6 +213,8 @@ data class FleetMachineView(
     val studioUrl: String? = null,
     val hardware: FleetHardwareSummaryView? = null,
     val modelServers: List<FleetModelServerView> = emptyList(),
+    val residentInstances: List<ResidentInstanceView> = emptyList(),
+    val queueDepth: Int = 0,
 )
 
 @Serializable
@@ -133,6 +228,8 @@ data class CompanionFleetSnapshot(
     val selfMachineId: String? = null,
     val localHardware: FleetHardwareSummaryView? = null,
     val machines: List<FleetMachineView> = emptyList(),
+    val residentInstances: List<ResidentInstanceView> = emptyList(),
+    val queueDepth: Int = 0,
     val updatedAt: Long = 0L,
     val checkedAt: Long = 0L,
     val error: String? = null,
@@ -819,7 +916,8 @@ data class SseEnvelope(
     val sessionId: String? = null,
     val taskId: String? = null,
     val deviceId: String? = null,
-    val status: String? = null,
+    val status: JsonElement? = null,
+    val fleetInvalidated: Boolean? = null,
     val approval: PendingApprovalItem? = null,
     val current: PendingApprovalItem? = null,
     val pending: List<PendingApprovalItem>? = null,
@@ -835,6 +933,9 @@ data class SseReductionResult(
     val pendingApprovals: List<PendingApprovalItem>,
     val shouldSync: Boolean,
     val shouldRefreshProviders: Boolean = false,
+    val shouldRefreshLocalRuntime: Boolean = false,
+    val shouldRefreshFleet: Boolean = false,
+    val localRuntimeStatusUpdate: LocalRuntimeStatusView? = null,
     val orchestratorRunUpdate: OrchestratorRunSummary? = null,
     val hotspotReady: Boolean = false,
     val revokedDeviceId: String? = null,
@@ -1087,6 +1188,28 @@ object CompanionSseReducer {
                 pendingApprovals = existingApprovals,
                 shouldSync = false,
                 shouldRefreshProviders = true,
+            )
+        }
+
+        "local-runtime-changed" -> {
+            val statusObj = envelope.status as? JsonObject
+            val hasCompleteSnapshot = statusObj != null &&
+                statusObj.containsKey("models") &&
+                statusObj.containsKey("hardware") &&
+                statusObj.containsKey("instances")
+            val parsedRuntime = if (hasCompleteSnapshot) {
+                runCatching {
+                    CompanionJson.decodeFromJsonElement(LocalRuntimeStatusView.serializer(), statusObj)
+                }.getOrNull()
+            } else {
+                null
+            }
+            SseReductionResult(
+                pendingApprovals = existingApprovals,
+                shouldSync = false,
+                shouldRefreshLocalRuntime = parsedRuntime == null,
+                shouldRefreshFleet = envelope.fleetInvalidated != false,
+                localRuntimeStatusUpdate = parsedRuntime,
             )
         }
 

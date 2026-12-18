@@ -225,6 +225,8 @@ fun AncillaCompanionRoot(
             onRefreshProviders = { container.refreshProviders() },
             onRefreshFleet = { container.refreshFleet(force = true) },
             onToggleAutoReconnect = { enabled -> container.setAutoReconnectEnabled(enabled) },
+            onLoadModel = { modelId -> container.loadLocalModel(modelId) },
+            onUnloadModel = { modelId -> container.unloadLocalModel(modelId) },
         )
     }
 }
@@ -261,6 +263,8 @@ fun AncillaCompanionScaffold(
     onRefreshProviders: () -> Unit = {},
     onRefreshFleet: () -> Unit = {},
     onToggleAutoReconnect: (Boolean) -> Unit = {},
+    onLoadModel: ((String) -> Unit)? = null,
+    onUnloadModel: ((String?) -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
     val inspection = LocalInspectionMode.current
@@ -483,6 +487,8 @@ fun AncillaCompanionScaffold(
                                 onNewConversation = onNewConversation,
                                 onSelectSession = onSelectSession,
                                 onOpenRunMonitor = { onSelectTab(CompanionTab.RUNS) },
+                                onLoadModel = onLoadModel,
+                                onUnloadModel = onUnloadModel,
                             )
 
                             CompanionTab.RUNS -> RunsScreen(
@@ -505,6 +511,8 @@ fun AncillaCompanionScaffold(
                                 onRefreshProviders = onRefreshProviders,
                                 onRefreshFleet = onRefreshFleet,
                                 onToggleAutoReconnect = onToggleAutoReconnect,
+                                onLoadModel = onLoadModel,
+                                onUnloadModel = onUnloadModel,
                             )
                         }
                     }

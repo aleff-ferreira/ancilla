@@ -16,6 +16,7 @@ import com.ancilla.companion.core.model.CompanionSseReducer
 import com.ancilla.companion.core.model.ConversationMeta
 import com.ancilla.companion.core.model.ConversationTurnRequest
 import com.ancilla.companion.core.model.Goal
+import com.ancilla.companion.core.model.LocalRuntimeStatusView
 import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.PairCompleteRequest
 import com.ancilla.companion.core.model.PendingApprovalItem
@@ -105,6 +106,8 @@ data class CompanionUiState(
     val providersBusy: Boolean = false,
     val fleet: CompanionFleetSnapshot? = null,
     val fleetBusy: Boolean = false,
+    val localRuntime: LocalRuntimeStatusView? = null,
+    val localRuntimeBusy: Boolean = false,
     val activeDesktopModel: String? = null,
     val autoReconnectEnabled: Boolean = true,
     val wsCallActive: Boolean = false,
@@ -373,6 +376,8 @@ class CompanionContainer(application: Application) {
                 val env = frame.envelope ?: return@collect
                 var shouldSync = false
                 var shouldRefreshProviders = false
+                var shouldRefreshLocalRuntime = false
+                var shouldRefreshFleet = false
                 var runUpdate: OrchestratorRunSummary? = null
                 var persistedRun: OrchestratorRunSummary? = null
                 var hotspotReady = false
@@ -381,6 +386,8 @@ class CompanionContainer(application: Application) {
                     val reduced = CompanionSseReducer.reduce(state.pendingApprovals, env)
                     shouldSync = reduced.shouldSync
                     shouldRefreshProviders = reduced.shouldRefreshProviders
+                    shouldRefreshLocalRuntime = reduced.shouldRefreshLocalRuntime
+                    shouldRefreshFleet = reduced.shouldRefreshFleet
                     runUpdate = reduced.orchestratorRunUpdate
                     hotspotReady = reduced.hotspotReady
                     revokedId = reduced.revokedDeviceId
@@ -401,10 +408,16 @@ class CompanionContainer(application: Application) {
                     } else {
                         state.orchestratorRuns
                     }
-                    if (reduced.pendingApprovals != state.pendingApprovals || nextRuns != state.orchestratorRuns) {
+                    val nextRuntime = reduced.localRuntimeStatusUpdate ?: state.localRuntime
+                    if (
+                        reduced.pendingApprovals != state.pendingApprovals ||
+                        nextRuns != state.orchestratorRuns ||
+                        nextRuntime != state.localRuntime
+                    ) {
                         state.copy(
                             pendingApprovals = reduced.pendingApprovals,
                             orchestratorRuns = nextRuns,
+                            localRuntime = nextRuntime,
                         )
                     } else {
                         state
@@ -430,6 +443,12 @@ class CompanionContainer(application: Application) {
                 } else {
                     if (shouldRefreshProviders) {
                         refreshProviders()
+                    }
+                    if (shouldRefreshLocalRuntime) {
+                        refreshLocalRuntime(force = false)
+                    }
+                    if (shouldRefreshFleet) {
+                        refreshFleet(force = true)
                     }
                     if (shouldSync) {
                         reconnectOrSyncQuietly()
@@ -640,6 +659,14 @@ class CompanionContainer(application: Application) {
         _uiState.update { it.copy(activeTab = tab, errorMessage = null) }
         if (connectionManager.currentEndpoint() != null) {
             when (tab) {
+                CompanionTab.THREADS -> {
+                    if (_uiState.value.localRuntime == null && !_uiState.value.localRuntimeBusy) {
+                        refreshLocalRuntime(force = false)
+                    }
+                    if (_uiState.value.fleet == null && !_uiState.value.fleetBusy) {
+                        refreshFleet(force = false)
+                    }
+                }
                 CompanionTab.RUNS -> refreshOrchestratorRuns()
                 CompanionTab.SETTINGS -> {
                     if (_uiState.value.providers == null && !_uiState.value.providersBusy) {
@@ -647,6 +674,9 @@ class CompanionContainer(application: Application) {
                     }
                     if (_uiState.value.fleet == null && !_uiState.value.fleetBusy) {
                         refreshFleet(force = false)
+                    }
+                    if (_uiState.value.localRuntime == null && !_uiState.value.localRuntimeBusy) {
+                        refreshLocalRuntime(force = false)
                     }
                 }
                 else -> Unit
@@ -898,6 +928,7 @@ class CompanionContainer(application: Application) {
             launch { fetchOrchestratorRunsInternal(epoch) }
             launch { fetchProvidersInternal(epoch) }
             launch { fetchFleetInternal(epoch, force = false) }
+            launch { fetchLocalRuntimeInternal(epoch, force = false) }
         }
     }
 
@@ -919,6 +950,95 @@ class CompanionContainer(application: Application) {
         val epoch = coordinator.pairEpoch.get()
         appScope.launch(Dispatchers.IO) {
             fetchFleetInternal(epoch, force = force)
+        }
+    }
+
+    fun refreshLocalRuntime(force: Boolean = true) {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            fetchLocalRuntimeInternal(epoch, force = force)
+        }
+    }
+
+    fun loadLocalModel(modelId: String, gpuIds: List<Int>? = null) {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            val ep = connectionManager.currentEndpoint() ?: return@launch
+            val creds = _uiState.value.credentials ?: credentialStore.load() ?: return@launch
+            _uiState.update { it.copy(localRuntimeBusy = true, errorMessage = null) }
+            try {
+                val res = apiClient.loadLocalModel(
+                    baseUrl = ep.baseUrl,
+                    client = ep.client,
+                    deviceToken = creds.deviceToken,
+                    model = modelId,
+                    gpuIds = gpuIds,
+                )
+                if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return@launch
+                _uiState.update {
+                    it.copy(
+                        localRuntime = res.status ?: it.localRuntime,
+                        localRuntimeBusy = false,
+                        statusMessage = "Loaded $modelId",
+                    )
+                }
+                if (res.status == null) {
+                    fetchLocalRuntimeInternal(epoch, force = true)
+                }
+                fetchFleetInternal(epoch, force = true)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                if (coordinator.pairEpoch.get() == epoch) {
+                    _uiState.update {
+                        it.copy(
+                            localRuntimeBusy = false,
+                            errorMessage = t.message ?: "Failed to load $modelId",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun unloadLocalModel(modelId: String? = null) {
+        val epoch = coordinator.pairEpoch.get()
+        appScope.launch(Dispatchers.IO) {
+            val ep = connectionManager.currentEndpoint() ?: return@launch
+            val creds = _uiState.value.credentials ?: credentialStore.load() ?: return@launch
+            _uiState.update { it.copy(localRuntimeBusy = true, errorMessage = null) }
+            try {
+                val res = apiClient.unloadLocalModel(
+                    baseUrl = ep.baseUrl,
+                    client = ep.client,
+                    deviceToken = creds.deviceToken,
+                    model = modelId,
+                    all = if (modelId == null) true else null,
+                )
+                if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return@launch
+                _uiState.update {
+                    it.copy(
+                        localRuntime = res.status ?: it.localRuntime,
+                        localRuntimeBusy = false,
+                        statusMessage = if (modelId != null) "Unloaded $modelId" else "Unloaded idle models",
+                    )
+                }
+                if (res.status == null) {
+                    fetchLocalRuntimeInternal(epoch, force = true)
+                }
+                fetchFleetInternal(epoch, force = true)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                if (coordinator.pairEpoch.get() == epoch) {
+                    _uiState.update {
+                        it.copy(
+                            localRuntimeBusy = false,
+                            errorMessage = t.message ?: "Failed to unload model",
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -972,6 +1092,28 @@ class CompanionContainer(application: Application) {
         } catch (_: Throwable) {
             if (coordinator.pairEpoch.get() == epoch) {
                 _uiState.update { it.copy(fleetBusy = false) }
+            }
+        }
+    }
+
+    private suspend fun fetchLocalRuntimeInternal(epoch: Long, force: Boolean) {
+        val ep = connectionManager.currentEndpoint() ?: return
+        val creds = _uiState.value.credentials ?: credentialStore.load() ?: return
+        _uiState.update { it.copy(localRuntimeBusy = true) }
+        try {
+            val resp = apiClient.getLocalRuntimeStatus(
+                baseUrl = ep.baseUrl,
+                client = ep.client,
+                deviceToken = creds.deviceToken,
+                refresh = force,
+            )
+            if (coordinator.pairEpoch.get() != epoch || !credentialStore.isPaired()) return
+            _uiState.update { it.copy(localRuntime = resp, localRuntimeBusy = false) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            if (coordinator.pairEpoch.get() == epoch) {
+                _uiState.update { it.copy(localRuntimeBusy = false) }
             }
         }
     }
@@ -1490,6 +1632,8 @@ class CompanionContainer(application: Application) {
                 providersBusy = false,
                 fleet = null,
                 fleetBusy = false,
+                localRuntime = null,
+                localRuntimeBusy = false,
                 activeDesktopModel = null,
                 contextPreview = null,
                 wsCallActive = false,

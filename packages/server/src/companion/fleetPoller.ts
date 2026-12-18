@@ -10,6 +10,7 @@ import {
   type FleetHardwareSummary,
   type FleetHttpProbeFn,
   type FleetSnapshot,
+  type MeshResidentInstance,
 } from "./fleet.js";
 
 export type HostCircuitState = "closed" | "open" | "half-open";
@@ -192,6 +193,7 @@ export interface ClusterTelemetrySnapshot {
 
 export interface BoundedFleetPollerOptions {
   getLocalHardware(forceRefresh: boolean): Promise<FleetHardwareSummary>;
+  getLocalResidency?(): { residentInstances?: MeshResidentInstance[]; queueDepth?: number };
   discoverFleet?(opts: {
     forceRefresh: boolean;
     timeoutMs: number;
@@ -206,6 +208,18 @@ export interface BoundedFleetPollerOptions {
   now?: () => number;
   log?: (message: string) => void;
   onSnapshot?: (snapshot: ClusterTelemetrySnapshot) => void;
+  onPeerResidencyChange?: (changedHostIds: string[], snapshot: ClusterTelemetrySnapshot) => void;
+}
+
+function peerResidencySignature(peer: Pick<ClusterHostTelemetry, "residentInstances" | "queueDepth">): string {
+  const instances = (peer.residentInstances ?? [])
+    .map(
+      (i) =>
+        `${i.modelId}:${i.status}:${i.gpuIds.join(",")}:${i.effectiveContextLength}:${i.activeRequests > 0 ? 1 : 0}`,
+    )
+    .sort()
+    .join("|");
+  return `${instances}#q=${peer.queueDepth ?? 0}`;
 }
 
 function normalizeHostSlug(raw: string): string {
@@ -261,6 +275,7 @@ export class BoundedFleetPoller {
   private readonly peerProbeEpochs = new Map<string, number>();
   private latestSnapshot: ClusterTelemetrySnapshot | null = null;
   private readonly peerTelemetryCache = new Map<string, ClusterHostTelemetry>();
+  private readonly lastPeerResidencySig = new Map<string, string>();
 
   constructor(private readonly options: BoundedFleetPollerOptions) {
     this.breakerRegistry = options.breakerRegistry;
@@ -377,6 +392,35 @@ export class BoundedFleetPoller {
     return task;
   }
 
+  invalidatePeer(hostIdOrAccountId: string): void {
+    const needle = hostIdOrAccountId.trim().toLowerCase();
+    if (!needle) return;
+    for (const [key, entry] of this.peerTelemetryCache.entries()) {
+      if (
+        key === needle ||
+        entry.hostId.toLowerCase() === needle ||
+        entry.hostname.toLowerCase() === needle ||
+        entry.accountId?.toLowerCase() === needle
+      ) {
+        this.peerTelemetryCache.delete(key);
+      }
+    }
+    if (this.latestSnapshot) {
+      for (const peer of this.latestSnapshot.peerHosts) {
+        if (
+          peer.hostId.toLowerCase() === needle ||
+          peer.hostname.toLowerCase() === needle ||
+          peer.accountId?.toLowerCase() === needle
+        ) {
+          peer.sampledAt = 0;
+          peer.telemetryAgeMs = Math.max(peer.telemetryAgeMs, 120_000);
+          peer.lastProbedAt = 0;
+          delete peer.residentInstances;
+        }
+      }
+    }
+  }
+
   private buildLocalHostTelemetry(hw: FleetHardwareSummary, now: number): ClusterHostTelemetry {
     const gpus = toHardwareGpus(hw);
     const totalGpuVramMiB = gpus.reduce((sum, g) => sum + g.memoryTotalMiB, 0);
@@ -384,6 +428,7 @@ export class BoundedFleetPoller {
     const telemetryAgeMs = hw.telemetryAgeMs ?? Math.max(0, now - sampledAt);
     const hostId = normalizeHostSlug(hw.hostname || "local");
     const breaker = this.breakerRegistry.getStatus(hostId);
+    const residency = this.options.getLocalResidency?.();
     return {
       hostId,
       hostname: hw.hostname || "local",
@@ -392,6 +437,8 @@ export class BoundedFleetPoller {
       gpuCount: gpus.length,
       totalGpuVramMiB,
       gpus,
+      ...(residency?.residentInstances ? { residentInstances: residency.residentInstances } : {}),
+      ...(residency?.queueDepth !== undefined ? { queueDepth: residency.queueDepth } : {}),
       sampledAt,
       telemetryAgeMs,
       circuitState: breaker.state,
@@ -479,6 +526,8 @@ export class BoundedFleetPoller {
         gpuCount: gpus.length,
         totalGpuVramMiB,
         gpus,
+        ...(probed.residentInstances ? { residentInstances: probed.residentInstances } : {}),
+        ...(probed.queueDepth !== undefined ? { queueDepth: probed.queueDepth } : {}),
         sampledAt: probed.sampledAt,
         telemetryAgeMs: probed.telemetryAgeMs,
         circuitState: breaker.state,
@@ -601,6 +650,8 @@ export class BoundedFleetPoller {
             gpuCount: gpus.length,
             totalGpuVramMiB: gpus.reduce((sum, g) => sum + g.memoryTotalMiB, 0),
             gpus,
+            ...(m.residentInstances ? { residentInstances: m.residentInstances } : {}),
+            ...(m.queueDepth !== undefined ? { queueDepth: m.queueDepth } : {}),
             sampledAt,
             telemetryAgeMs,
             circuitState: breaker.state,
@@ -628,8 +679,23 @@ export class BoundedFleetPoller {
         fleetSnapshot: fleetSnap,
       };
       if (isLatestPoll) {
+        const changedHostIds: string[] = [];
+        for (const peer of snapshot.peerHosts) {
+          const key = peer.hostId.toLowerCase();
+          const nextSig = peerResidencySignature(peer);
+          const prevSig = this.lastPeerResidencySig.get(key);
+          this.lastPeerResidencySig.set(key, nextSig);
+          if (prevSig !== undefined && prevSig !== nextSig) {
+            changedHostIds.push(peer.hostId);
+          } else if (prevSig === undefined && (peer.residentInstances?.length ?? 0) > 0) {
+            changedHostIds.push(peer.hostId);
+          }
+        }
         this.latestSnapshot = snapshot;
         this.options.onSnapshot?.(snapshot);
+        if (changedHostIds.length > 0) {
+          this.options.onPeerResidencyChange?.(changedHostIds, snapshot);
+        }
       }
       return snapshot;
     })().finally(() => {

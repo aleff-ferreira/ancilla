@@ -9,7 +9,7 @@ import { shallowEqual, useApp, useController } from "../../app/context.js";
 import { useSampled } from "../../app/sampled.js";
 import { loadDraft, saveDraft } from "../../model/controller.js";
 import { basename, formatDuration, formatSpeed, formatTokens } from "../../model/format.js";
-import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, isLocalOrPrivateEndpointUrl, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelsKey, modelsStanding, providerBadgeName, restartAction, scopeProviderLabel, selectedValue, sessionProviderDisplayName, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
+import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, isLocalOrPrivateEndpointUrl, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelReadinessPills, modelsKey, modelsStanding, providerBadgeName, restartAction, scopeProviderLabel, selectedValue, sessionProviderDisplayName, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
 import { planAccount } from "../../model/plan.js";
 import { publishedModelIds } from "../../model/pricing.js";
 import { matchSlash, parseSlash, resolveSlash, slashCommands, type SlashCommand } from "../../model/slash.js";
@@ -17,6 +17,7 @@ import { RESEARCH_LIMITS, WINDOW_STEP, clampResearchNumber, popoverOverrides, re
 import { draftProvider, projectForCwd } from "../../model/status.js";
 import { defaultModelForScope, type SkillsState } from "../../model/store.js";
 import { lastTurnSpeed, streamingSpeed } from "../../model/usage.js";
+import type { LocalRuntimeStatusView } from "../../client.js";
 import type { ApprovalMode, ModelOption, ProviderAccountView, ProviderCapabilities, ProviderId, ReasoningEffort } from "../../types.js";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuOption, MenuRadioGroup, MenuSeparator, MenuTrigger, Modal, Tip, FLOATING } from "../ui/overlays.js";
 import { Button, IconButton, MOD, Spinner, Toggle, cn } from "../ui/primitives.js";
@@ -812,14 +813,61 @@ function DefaultBadge() {
   return <span className="shrink-0 rounded-[5px] bg-active px-1 py-px text-2xs font-medium text-muted">Default</span>;
 }
 
+export function resolveModelChoiceReadinessPills(
+  choice: Pick<
+    ModelChoice,
+    "id" | "ready" | "resident" | "residentGpus" | "activeRequests" | "loading" | "queueDepth" | "effectiveContextLength" | "estimatedVramMiB" | "peerHostname"
+  >,
+  localRuntime?: LocalRuntimeStatusView | null,
+) {
+  const hasExplicitReadiness =
+    choice.ready !== undefined ||
+    choice.resident !== undefined ||
+    choice.loading !== undefined ||
+    choice.activeRequests !== undefined ||
+    choice.queueDepth !== undefined ||
+    choice.peerHostname !== undefined;
+  const matchedInst =
+    !hasExplicitReadiness && choice.id && localRuntime
+      ? localRuntime.instances.find(
+          (inst) => inst.modelId === choice.id || inst.canonicalId === choice.id || inst.aliases.includes(choice.id!),
+        )
+      : undefined;
+  const matchedLocalModel =
+    !hasExplicitReadiness && !matchedInst && choice.id && localRuntime
+      ? localRuntime.models.find((m) => m.id === choice.id || m.canonicalId === choice.id)
+      : undefined;
+  return hasExplicitReadiness
+    ? modelReadinessPills(choice)
+    : matchedInst
+      ? modelReadinessPills({
+          ready: matchedInst.status === "ready",
+          resident: matchedInst.status === "ready",
+          loading: matchedInst.status === "starting",
+          residentGpus: matchedInst.gpuIds,
+          activeRequests: matchedInst.activeRequests,
+          effectiveContextLength: matchedInst.effectiveContextLength ?? matchedInst.contextLength,
+          estimatedVramMiB: matchedInst.estimatedVramMiB,
+        })
+      : matchedLocalModel
+        ? modelReadinessPills({
+            ready: false,
+            resident: false,
+            queueDepth: localRuntime?.queueDepth,
+          })
+        : [];
+}
+
 /** Single row item inside model selection dropdown. */
-function ModelRow(props: { choice: ModelChoice }) {
-  const { choice } = props;
+function ModelRow(props: { choice: ModelChoice; localRuntime?: LocalRuntimeStatusView | null }) {
+  const { choice, localRuntime } = props;
   const statusNote = choice.note ? (
     <span className="shrink-0 rounded-[5px] bg-warn-soft px-1 py-px text-2xs font-medium text-warn-text">
       {choice.note === "unavailable" ? "Unavailable" : "Not offered"}
     </span>
   ) : null;
+
+  const readinessPills = resolveModelChoiceReadinessPills(choice, localRuntime);
 
   return ( <MenuOption
       value={choiceValue(choice)}
@@ -828,6 +876,25 @@ function ModelRow(props: { choice: ModelChoice }) {
           {choice.displayLabel ? <span className="ml-2 font-normal text-muted">{choice.displayLabel}</span> : null}</>
       }
       badge={<>
+          {readinessPills.map((pill) => (
+            <span
+              key={pill.label}
+              className={cn(
+                "shrink-0 rounded-[5px] px-1 py-px text-2xs font-medium",
+                pill.tone === "ready"
+                  ? "bg-ok-soft text-ok-text"
+                  : pill.tone === "loading" || pill.tone === "queued"
+                    ? "bg-warn-soft text-warn-text"
+                    : pill.tone === "busy"
+                      ? "bg-brand-soft text-brand-text"
+                      : pill.tone === "peer"
+                        ? "bg-cyber-soft text-cyber-text"
+                        : "bg-active text-muted",
+              )}
+            >
+              {pill.label}
+            </span>
+          ))}
           {choice.isDefault ? <DefaultBadge /> : null}
           {choice.kind !== "default" && choice.contributor ? <ContributorBadge /> : null}
           {statusNote}</>
@@ -908,6 +975,7 @@ function ModelMenuBody(props: { menu: ModelMenu; scope: ModelsScope; onOther: ()
   const { menu } = props;
   const isHostActive = useApp(anyWorkRunning);
   const isRestartPending = useApp((st) => Boolean(st.busy["models:restart"]));
+  const localRuntime = useApp((st) => st.localRuntime);
   const restart = restartAction(isHostActive, isRestartPending);
   const activeSelection = selectedValue(menu.rows);
 
@@ -966,7 +1034,7 @@ function ModelMenuBody(props: { menu: ModelMenu; scope: ModelsScope; onOther: ()
         <div className="max-h-[min(320px,45vh)] overflow-y-auto pr-0.5">
           <MenuRadioGroup value={activeSelection} onValueChange={handleSelection}>
             {menu.rows.map((rowItem) => (
-              <ModelRow key={`${rowItem.kind}:${rowItem.id ?? ""}`} choice={rowItem} />
+              <ModelRow key={`${rowItem.kind}:${rowItem.id ?? ""}`} choice={rowItem} localRuntime={localRuntime} />
             ))}
             {menu.published.length > 0 ? <MenuLabel>{MODEL_COPY.published}</MenuLabel> : null}
             {menu.published.map((pub) => (
