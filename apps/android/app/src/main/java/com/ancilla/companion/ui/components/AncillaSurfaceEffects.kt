@@ -66,11 +66,14 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -98,6 +101,7 @@ import com.ancilla.companion.ui.theme.AncillaTheme
 import com.ancilla.companion.ui.theme.LocalAncillaColors
 import java.math.BigDecimal
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -342,8 +346,8 @@ fun Modifier.ancillaCanvasGlow(
 }
 
 /**
- * Applies `--elev-card` surface styling: rounded fill, subtle perimeter border, and
- * top-edge specular hairline highlight (`theme.css:80-83, 174-178`).
+ * Applies `--elev-card` surface styling: rounded fill, subtle perimeter border,
+ * rounded-corner top specular arc highlight, and subtle contact AO shadow.
  *
  * Note: applies `.clip(RoundedCornerShape(cornerRadius))`; place `.ancillaOrbitBorder(...)`
  * before `.ancillaCardSurface(...)` when the dark-mode outer halo should remain unclipped.
@@ -357,13 +361,13 @@ fun Modifier.ancillaCardSurface(
 ): Modifier = composed {
     val resolvedColors = colors ?: LocalAncillaColors.current
     val resolvedContainer = containerColor ?: resolvedColors.bgRaised
-    val resolvedBorder = borderColor ?: resolvedColors.border
+    val resolvedBorder = borderColor ?: resolvedColors.rimBorder
     val shape = RoundedCornerShape(cornerRadius)
 
     val borderBrush = if (resolvedColors.isDark && specularHighlight) {
         Brush.verticalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.11f),
+                resolvedColors.rimTop,
                 resolvedBorder,
             ),
         )
@@ -376,22 +380,228 @@ fun Modifier.ancillaCardSurface(
         .background(resolvedContainer, shape)
         .border(width = 1.dp, brush = borderBrush, shape = shape)
         .drawWithCache {
+            val topArcPath = Path()
             val hairlineColor = if (resolvedColors.isDark) {
-                Color.White.copy(alpha = 0.065f)
+                resolvedColors.rimTop
             } else {
-                Color.White.copy(alpha = 0.65f)
+                resolvedColors.rimTop.copy(alpha = 0.78f)
             }
+            val aoColor = resolvedColors.aoContact
             onDrawWithContent {
                 drawContent()
-                if (specularHighlight && size.width > 0f && size.height > 0f) {
-                    val crPx = cornerRadius.toPx().coerceAtMost(size.width * 0.45f)
-                    val hairlineY = 1.dp.toPx()
-                    val strokePx = 0.75.dp.toPx()
-                    drawLine(
-                        color = hairlineColor,
-                        start = Offset(crPx * 0.65f, hairlineY),
-                        end = Offset(size.width - crPx * 0.65f, hairlineY),
-                        strokeWidth = strokePx,
+                if (size.width <= 0f || size.height <= 0f) return@onDrawWithContent
+
+                val inset = 0.8.dp.toPx()
+                val crPx = cornerRadius.toPx().coerceIn(0f, min(size.width, size.height) * 0.48f)
+                val arcR = (crPx - inset).coerceAtLeast(1f)
+
+                if (specularHighlight) {
+                    topArcPath.rewind()
+                    topArcPath.arcTo(
+                        rect = Rect(inset, inset, inset + 2f * arcR, inset + 2f * arcR),
+                        startAngleDegrees = 192f,
+                        sweepAngleDegrees = 78f,
+                        forceMoveTo = true,
+                    )
+                    topArcPath.lineTo(size.width - inset - arcR, inset)
+                    topArcPath.arcTo(
+                        rect = Rect(
+                            size.width - inset - 2f * arcR,
+                            inset,
+                            size.width - inset,
+                            inset + 2f * arcR,
+                        ),
+                        startAngleDegrees = 270f,
+                        sweepAngleDegrees = 78f,
+                        forceMoveTo = false,
+                    )
+                    val arcBrush = Brush.horizontalGradient(
+                        0f to hairlineColor.copy(alpha = hairlineColor.alpha * 0.30f),
+                        0.16f to hairlineColor,
+                        0.84f to hairlineColor,
+                        1f to hairlineColor.copy(alpha = hairlineColor.alpha * 0.30f),
+                    )
+                    drawPath(
+                        path = topArcPath,
+                        brush = arcBrush,
+                        style = Stroke(width = 0.85.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+
+                // Subtle bottom contact ambient occlusion
+                val aoHeight = 3.dp.toPx().coerceAtMost(size.height * 0.25f)
+                if (aoHeight > 0.5f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, aoColor.copy(alpha = aoColor.alpha * 0.45f)),
+                            startY = size.height - aoHeight,
+                            endY = size.height,
+                        ),
+                        topLeft = Offset(0f, size.height - aoHeight),
+                        size = Size(size.width, aoHeight),
+                    )
+                }
+            }
+        }
+}
+
+/**
+ * Applies `.ancilla-surface-sunken` recessed well styling: `--bg-sunken` fill, calibrated top
+ * inset ambient occlusion shadow, and subtle perimeter border.
+ */
+fun Modifier.ancillaSunkenSurface(
+    cornerRadius: Dp = AncillaRadii.promptWell,
+    containerColor: Color? = null,
+    borderColor: Color? = null,
+    colors: AncillaExtendedColors? = null,
+): Modifier = composed {
+    val resolvedColors = colors ?: LocalAncillaColors.current
+    val resolvedContainer = containerColor ?: resolvedColors.bgSunken
+    val resolvedBorder = borderColor ?: resolvedColors.border
+    val shape = RoundedCornerShape(cornerRadius)
+
+    this
+        .clip(shape)
+        .background(resolvedContainer, shape)
+        .border(width = 1.dp, color = resolvedBorder, shape = shape)
+        .drawWithCache {
+            val insetShadowColor = Color.Black.copy(alpha = if (resolvedColors.isDark) 0.18f else 0.06f)
+            val bottomCatchlight = if (resolvedColors.isDark) {
+                Color.White.copy(alpha = 0.04f)
+            } else {
+                Color.White.copy(alpha = 0.55f)
+            }
+            val bottomArcPath = Path()
+            onDrawWithContent {
+                drawContent()
+                if (size.width <= 0f || size.height <= 0f) return@onDrawWithContent
+
+                val shadowH = 4.dp.toPx().coerceAtMost(size.height * 0.3f)
+                if (shadowH > 0.5f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(insetShadowColor, Color.Transparent),
+                            startY = 0f,
+                            endY = shadowH,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(size.width, shadowH),
+                    )
+                }
+
+                val inset = 0.8.dp.toPx()
+                val crPx = cornerRadius.toPx().coerceIn(0f, min(size.width, size.height) * 0.48f)
+                val arcR = (crPx - inset).coerceAtLeast(1f)
+                bottomArcPath.rewind()
+                bottomArcPath.arcTo(
+                    rect = Rect(
+                        inset,
+                        size.height - inset - 2f * arcR,
+                        inset + 2f * arcR,
+                        size.height - inset,
+                    ),
+                    startAngleDegrees = 165f,
+                    sweepAngleDegrees = -75f,
+                    forceMoveTo = true,
+                )
+                bottomArcPath.lineTo(size.width - inset - arcR, size.height - inset)
+                bottomArcPath.arcTo(
+                    rect = Rect(
+                        size.width - inset - 2f * arcR,
+                        size.height - inset - 2f * arcR,
+                        size.width - inset,
+                        size.height - inset,
+                    ),
+                    startAngleDegrees = 90f,
+                    sweepAngleDegrees = -75f,
+                    forceMoveTo = false,
+                )
+                drawPath(
+                    path = bottomArcPath,
+                    color = bottomCatchlight,
+                    style = Stroke(width = 0.75.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        }
+}
+
+/**
+ * Applies `.ancilla-surface-glass` translucent optical panel styling: calibrated glass fill,
+ * perimeter rim border, rounded-corner top specular arc, and subtle contact AO.
+ */
+fun Modifier.ancillaGlassPanel(
+    cornerRadius: Dp = AncillaRadii.composerOuter,
+    containerColor: Color? = null,
+    borderColor: Color? = null,
+    colors: AncillaExtendedColors? = null,
+): Modifier = composed {
+    val resolvedColors = colors ?: LocalAncillaColors.current
+    val resolvedContainer = containerColor ?: resolvedColors.glassBg
+    val resolvedBorder = borderColor ?: resolvedColors.rimBorder
+    val shape = RoundedCornerShape(cornerRadius)
+
+    val borderBrush = Brush.verticalGradient(
+        colors = listOf(
+            resolvedColors.rimTop,
+            resolvedBorder,
+        ),
+    )
+
+    this
+        .clip(shape)
+        .background(resolvedContainer, shape)
+        .border(width = 1.dp, brush = borderBrush, shape = shape)
+        .drawWithCache {
+            val topArcPath = Path()
+            val hairline = resolvedColors.rimTop
+            val aoColor = resolvedColors.aoContact
+            onDrawWithContent {
+                drawContent()
+                if (size.width <= 0f || size.height <= 0f) return@onDrawWithContent
+
+                val inset = 0.8.dp.toPx()
+                val crPx = cornerRadius.toPx().coerceIn(0f, min(size.width, size.height) * 0.48f)
+                topArcPath.rewind()
+                if (crPx > inset) {
+                    val arcR = (crPx - inset).coerceAtLeast(1f)
+                    topArcPath.arcTo(
+                        rect = Rect(inset, inset, inset + 2f * arcR, inset + 2f * arcR),
+                        startAngleDegrees = 192f,
+                        sweepAngleDegrees = 78f,
+                        forceMoveTo = true,
+                    )
+                    topArcPath.lineTo(size.width - inset - arcR, inset)
+                    topArcPath.arcTo(
+                        rect = Rect(
+                            size.width - inset - 2f * arcR,
+                            inset,
+                            size.width - inset,
+                            inset + 2f * arcR,
+                        ),
+                        startAngleDegrees = 270f,
+                        sweepAngleDegrees = 78f,
+                        forceMoveTo = false,
+                    )
+                } else {
+                    topArcPath.moveTo(inset, inset)
+                    topArcPath.lineTo(size.width - inset, inset)
+                }
+                drawPath(
+                    path = topArcPath,
+                    color = hairline,
+                    style = Stroke(width = 0.85.dp.toPx(), cap = StrokeCap.Round),
+                )
+
+                val aoH = 4.dp.toPx().coerceAtMost(size.height * 0.25f)
+                if (aoH > 0.5f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, aoColor.copy(alpha = aoColor.alpha * 0.35f)),
+                            startY = size.height - aoH,
+                            endY = size.height,
+                        ),
+                        topLeft = Offset(0f, size.height - aoH),
+                        size = Size(size.width, aoH),
                     )
                 }
             }

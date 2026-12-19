@@ -637,7 +637,7 @@ export function OrchestratorStudioContent() {
                       key={preset.id}
                       type="button"
                       onClick={() => controller.applyOrchestratorPreset(preset)}
-                      className="group flex flex-col items-start gap-1 rounded-xl border border-line/75 bg-raised/75 px-3.5 py-2.5 text-left transition-[border-color,background-color,box-shadow] duration-150 hover:border-brand-line hover:bg-raised hover:shadow-[var(--shadow-soft)]"
+                      className="group flex flex-col items-start gap-1 rounded-xl border border-line/75 bg-raised/75 px-3.5 py-2.5 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-brand-line hover:bg-raised hover:shadow-[var(--ao-contact)]"
                     >
                       <div className="flex w-full items-center justify-between gap-2">
                         <span className="truncate text-xs font-semibold text-fg group-hover:text-brand-text">
@@ -820,19 +820,19 @@ export function OrchestratorStudioContent() {
 
               {draft.orchestrator || blueprint ? (
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
+                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
                     <div className="font-mono text-[10px] text-subtle uppercase">Families</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-fg tabular-nums">
                       {ensemble.distinctFamilyCount}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
+                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
                     <div className="font-mono text-[10px] text-subtle uppercase">Synergies</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-brand-text tabular-nums">
                       {syncedBlueprint ? syncedBlueprint.synergies.length : blueprintLoading ? "…" : "0"}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-line/70 bg-raised/70 px-3 py-2">
+                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
                     <div className="font-mono text-[10px] text-subtle uppercase">Max Context</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-cyber-text tabular-nums">
                       {formatContextCompact(ensemble.maxContextTokens) || "Auto"}
@@ -895,7 +895,7 @@ export function OrchestratorStudioContent() {
                     return (
                       <div
                         key={item.key}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-line/75 bg-raised/80 px-3.5 py-2.5"
+                        className="flex items-center justify-between gap-3 rounded-xl border border-line/75 bg-raised/80 px-3.5 py-2.5 shadow-[var(--ao-contact)]"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
@@ -968,7 +968,7 @@ export function OrchestratorStudioContent() {
                   {syncedBlueprint.synergies.map((syn) => (
                     <div
                       key={syn.id}
-                      className="rounded-xl border border-brand-line/35 bg-raised/70 px-3.5 py-2.5"
+                      className="rounded-xl border border-brand-line/35 bg-raised/70 px-3.5 py-2.5 shadow-[var(--rim-top)]"
                     >
                       <div className="flex items-center gap-2 text-xs font-semibold text-fg">
                         <ShieldCheckIcon size={13} className="shrink-0 text-brand-text" />

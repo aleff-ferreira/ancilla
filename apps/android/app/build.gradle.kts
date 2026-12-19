@@ -8,15 +8,15 @@ val resolvedVersionName = (project.findProperty("androidVersionName") as? String
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "0.51.0"
+    ?: "1.0.0"
 
 val resolvedVersionCode = (project.findProperty("androidVersionCode") as? String)
     ?.trim()
     ?.toIntOrNull()
     ?: run {
         val parts = resolvedVersionName.split(".")
-        val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
-        val minor = parts.getOrNull(1)?.toIntOrNull() ?: 51
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: 1
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
         (major * 10_000 + minor * 100 + patch).coerceAtLeast(1)
     }

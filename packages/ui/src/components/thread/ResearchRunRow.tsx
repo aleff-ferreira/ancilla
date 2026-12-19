@@ -117,7 +117,7 @@ function Progress(props: { run: ResearchRunView }) {
         {sources ? (
           <>
             <Tip label={SOURCES_LINE_TITLE} side="top" align="start">
-              <span tabIndex={0} aria-describedby={explainId} className="inline-flex items-center rounded-md border border-line/70 bg-sunken/85 px-2 py-0.5 text-xs text-muted shadow-[var(--rim-top)] tabular-nums">
+              <span tabIndex={0} aria-describedby={explainId} className="ancilla-surface-sunken inline-flex items-center rounded-md px-2 py-0.5 text-xs text-muted tabular-nums">
                 {sources}
               </span>
             </Tip>
@@ -157,7 +157,7 @@ function StopControl(props: { preferred: ResearchStopAction; disabled: boolean; 
         title={chosen.title}
         data-stop-action={props.preferred}
         onClick={() => props.onStop(props.preferred)}
-        className="inline-flex items-center px-2.5 text-sm font-medium text-fg transition-colors duration-150 ease-out hover:bg-hover disabled:pointer-events-none"
+        className="inline-flex items-center px-2.5 text-sm font-medium text-fg transition-colors duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:bg-hover disabled:pointer-events-none"
       >
         Stop
       </button>
@@ -167,7 +167,7 @@ function StopControl(props: { preferred: ResearchStopAction; disabled: boolean; 
             type="button"
             disabled={props.disabled}
             aria-label="Other ways to stop"
-            className="inline-flex w-6 items-center justify-center border-l border-line text-muted transition-colors duration-150 ease-out hover:bg-hover hover:text-fg disabled:pointer-events-none"
+            className="inline-flex w-6 items-center justify-center border-l border-line text-muted transition-colors duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:bg-hover hover:text-fg disabled:pointer-events-none"
           >
             <CaretDownIcon size={11} />
           </button>

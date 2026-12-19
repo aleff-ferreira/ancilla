@@ -63,6 +63,8 @@ import {
   renderScheduler,
   resetVoiceTelemetry,
   useReducedMotionPreference,
+  useVoiceTelemetry,
+  VOICE_SPECTRUM_BANDS,
 } from "../../rendering/index.js";
 import { callIsLive, closeCall, useCallSession, useCallView } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
@@ -131,6 +133,37 @@ const OPTICAL_PILL_STYLE: CSSProperties = {
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
 };
+
+function VoiceSpectrumBars(props: { compact?: boolean }) {
+  const telemetry = useVoiceTelemetry();
+  const maxHeight = props.compact ? 11 : 16;
+  const tone = telemetry.active
+    ? telemetry.speaking
+      ? "bg-accent"
+      : telemetry.listening
+        ? "bg-brand"
+        : "bg-ok-text/75"
+    : "bg-subtle/40";
+  return (
+    <div
+      data-voice-spectrum="8"
+      aria-hidden="true"
+      className={cn("flex shrink-0 items-end gap-[2px]", props.compact ? "h-[12px]" : "h-[18px]")}
+    >
+      {Array.from({ length: VOICE_SPECTRUM_BANDS }, (_, idx) => {
+        const level = telemetry.active ? Math.max(0, Math.min(1, telemetry.bands[idx] ?? 0)) : 0;
+        const px = telemetry.active ? Math.round(2 + level * maxHeight) : 2;
+        return (
+          <span
+            key={idx}
+            className={cn("voice-spectrum-bar w-[2px] rounded-full", tone)}
+            style={{ height: `${px}px`, opacity: telemetry.active ? 0.5 + level * 0.5 : 0.35 }}
+          />
+        );
+      })}
+    </div>
+  );
+}
 
 function useMovableSpot(estimatedWidth: number, estimatedHeight: number): MovableSpot {
   const controller = useController();
@@ -405,7 +438,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
   })();
 
   const bubblePosClass = cn(
-    "pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3 ring-1 ring-line-strong/80 backdrop-blur-md",
+    "ancilla-surface-glass pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3",
     narrowViewport
       ? spot.coords.top > spot.viewport.height * 0.45
         ? "bottom-full mb-2.5"
@@ -534,7 +567,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <div
           data-no-drag
           style={{ ...OPTICAL_GLASS_STYLE, width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
-          className="pointer-events-auto mb-2 rounded-2xl p-3 ring-1 ring-line-strong/80 backdrop-blur-md"
+          className="ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
         >
           <AvatarSizeControls
             size={avatarSize}
@@ -610,7 +643,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <form
           data-no-drag
           style={OPTICAL_PILL_STYLE}
-          className="pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5 ring-1 ring-line-strong/80 backdrop-blur-md"
+          className="ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
           onSubmit={(event) => {
             event.preventDefault();
             sendTyped();
@@ -651,7 +684,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
           <div
             data-no-drag
             style={OPTICAL_PILL_STYLE}
-            className="pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs ring-1 ring-line-strong/80 backdrop-blur-md"
+            className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
           >
             <span className="max-w-[160px] truncate text-muted">
               {view.status === "failed" ? "Call did not start" : (view.endedReason ?? "Call ended")}
@@ -715,7 +748,7 @@ function FloatingCallPill(props: {
     <div
       data-no-drag
       style={OPTICAL_PILL_STYLE}
-      className="pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1 ring-1 ring-line-strong/80 backdrop-blur-md"
+      className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
     >
       <span
         aria-hidden="true"
@@ -727,23 +760,26 @@ function FloatingCallPill(props: {
       <span className="mr-0.5 max-w-[92px] truncate text-[11px] font-medium text-muted" role="status" aria-live="polite">
         {phaseLabel(view)}
       </span>
-      <ProceduralCanvas
-        width={42}
-        height={14}
-        prefer2D
-        active={!props.reducedMotion}
-        className="mx-0.5 hidden shrink-0 sm:block"
-        onDrawCanvas2D={(ctx, frame) => {
-          const snap = getVoiceTelemetry();
-          drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-            width: frame.width,
-            height: frame.height,
-            darkTheme: isDarkThemeActive(),
-            phaseSec: frame.elapsedSec,
-            reducedMotion: frame.reducedMotion,
-          });
-        }}
-      />
+      <span className="hidden items-center gap-1.5 sm:inline-flex">
+        <VoiceSpectrumBars compact />
+        <ProceduralCanvas
+          width={36}
+          height={14}
+          prefer2D
+          active={!props.reducedMotion}
+          className="block shrink-0"
+          onDrawCanvas2D={(ctx, frame) => {
+            const snap = getVoiceTelemetry();
+            drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
+              width: frame.width,
+              height: frame.height,
+              darkTheme: isDarkThemeActive(),
+              phaseSec: frame.elapsedSec,
+              reducedMotion: frame.reducedMotion,
+            });
+          }}
+        />
+      </span>
 
       <Tip label={view.muted ? "Unmute microphone" : "Mute microphone"}>
         <IconButton
@@ -857,7 +893,7 @@ function FloatingIdlePill(props: {
       data-no-drag
       style={OPTICAL_PILL_STYLE}
       className={cn(
-        "pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 ring-1 ring-line-strong/75 backdrop-blur-md transition-opacity",
+        "ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
         props.sizeOpen || needs ? "opacity-100" : "opacity-85 group-hover/float:opacity-100",
       )}
     >
@@ -949,7 +985,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       onClickCapture={spot.onClickCapture}
       style={{ ...OPTICAL_GLASS_STYLE, left: spot.coords.left, top: spot.coords.top }}
       className={cn(
-        "fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl ring-1 ring-line-strong/75 backdrop-blur-md",
+        "ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
         expanded
           ? "h-[min(640px,calc(100dvh-24px))] w-[min(440px,calc(100vw-24px))]"
           : "max-h-[calc(100dvh-24px)] w-[min(368px,calc(100vw-24px))]",
@@ -1056,12 +1092,16 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       </header>
 
       {live ? (
-        <div className="border-b border-line/45 bg-sunken/35 px-3.5 py-1">
+        <div
+          data-live={view.phase === "speaking" || view.phase === "listening" || view.phase === "thinking" ? "true" : undefined}
+          className="voice-hud-frame mx-3.5 mt-1.5 flex items-center gap-2.5 rounded-xl px-2.5 py-1.5"
+        >
+          <VoiceSpectrumBars />
           <ProceduralCanvas
             height={22}
             prefer2D
             active={!reducedMotion}
-            className="block h-[22px] w-full"
+            className="block h-[22px] min-w-0 flex-1"
             onDrawCanvas2D={(ctx, frame) => {
               const snap = getVoiceTelemetry();
               drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {

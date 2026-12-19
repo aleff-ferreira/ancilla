@@ -82,7 +82,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
       </ol>
 
       {step === 0 ? (
-        <section className="companion-hello rounded-2xl border border-line/80 bg-raised p-5 shadow-[var(--elev-card)] @min-[560px]:p-8" aria-label="Hello">
+        <section className="companion-hello ancilla-surface-elevated rounded-2xl p-5 @min-[560px]:p-8" aria-label="Hello">
           <div className="flex flex-col items-center gap-6 text-center @min-[560px]:flex-row @min-[560px]:items-center @min-[560px]:text-left">
             <div className="companion-assemble ch-stage rounded-2xl border border-white/10 shadow-[var(--shadow-float)]" style={{ ["--h" as string]: character.avatar.hue, ["--g" as string]: (character.avatar.glow / 100).toFixed(2) }}>
               <Avatar spec={character.avatar} name={shown} size={168} look />
@@ -109,7 +109,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
           <div className="@min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
             <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, Date.now()) : greeting(character, { name: shown }, Date.now())} />
           </div>
-          <div className="min-w-0 rounded-2xl border border-line/80 bg-raised p-4 shadow-[var(--elev-card)] @min-[560px]:p-5">
+          <div className="min-w-0 ancilla-surface-elevated rounded-2xl p-4 @min-[560px]:p-5">
             {step === 1 ? <LookEditor draft={character} onChange={change} /> : null}
             {step === 2 ? <VoiceEditor draft={character} name={shown} onChange={change} /> : null}
             {step === 3 ? (

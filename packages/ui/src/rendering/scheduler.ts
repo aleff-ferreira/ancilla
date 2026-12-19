@@ -1,6 +1,7 @@
 import { getRenderCapabilities } from "./capabilities.js";
 
 export type QualityTier = "high" | "medium" | "low";
+export type RenderQuality = QualityTier;
 
 export interface RenderBudget {
   readonly dprScale: number;
@@ -15,6 +16,7 @@ export interface RenderSurfaceOptions {
   readonly priority?: number;
   readonly active?: boolean;
   readonly isActive?: boolean;
+  readonly fpsCap?: number;
   readonly onFrame: (dt: number, now: number, budget: RenderBudget) => void;
 }
 
@@ -23,6 +25,7 @@ export interface RenderTaskHandle {
   readonly id: string;
   readonly dispose: () => void;
   readonly setActive: (active: boolean) => void;
+  readonly setFpsCap: (fpsCap: number | undefined) => void;
 }
 
 export interface RenderSchedulerMetrics {
@@ -36,21 +39,31 @@ export interface RenderSchedulerMetrics {
   readonly quality: QualityTier;
   readonly pausedReason: "idle" | "hidden" | "reduced-motion" | null;
   readonly totalFrames: number;
+  readonly droppedFrames: number;
+  readonly idlePausedCount: number;
+  readonly batchedGpuDraws: number;
+  readonly vramBudgetBytes: number;
 }
 
 interface RegisteredSurface {
   id: string;
+  slot: number;
   element: Element | null;
   priority: number;
   active: boolean;
   visible: boolean;
+  fpsCap: number | undefined;
+  lastDrawMs: number;
   onFrame: (dt: number, now: number, budget: RenderBudget) => void;
 }
 
 const SLOW_FRAME_THRESHOLD_MS = 18;
 const SLOW_STREAK_LIMIT = 10;
-const FAST_FRAME_THRESHOLD_MS = 12.5;
-const FAST_STREAK_RECOVERY = 120;
+const FAST_FRAME_THRESHOLD_MS = 17.2;
+const FAST_STREAK_RECOVERY = 60;
+const MULTI_CANVAS_DPR_CLAMP_THRESHOLD = 12;
+const MULTI_CANVAS_LOW_QUALITY_THRESHOLD = 24;
+const MAX_VRAM_BUDGET_BYTES = 32 * 1024 * 1024;
 const DPR_SCALES: readonly number[] = [2, 1.35, 1];
 const QUALITY_BY_LEVEL: readonly QualityTier[] = ["high", "medium", "low"];
 
@@ -66,6 +79,9 @@ class RenderScheduler {
   private fastStreak = 0;
   private qualityLevel = 0; // 0: high (scale 2), 1: medium (scale 1.35), 2: low (scale 1.0)
   private totalFrames = 0;
+  private droppedFrames = 0;
+  private batchedGpuDraws = 0;
+  private vramBudgetBytes = 0;
   private envBound = false;
   private reducedMotion = false;
   private hidden = false;
@@ -86,7 +102,7 @@ class RenderScheduler {
     this.reducedMotion = getRenderCapabilities().reducedMotion;
     this.hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
 
-    if (typeof document !== "undefined") {
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("visibilitychange", this.handleVisibility);
     }
     if (typeof window.matchMedia === "function") {
@@ -126,19 +142,27 @@ class RenderScheduler {
 
   register(options: RenderSurfaceOptions): RenderTaskHandle {
     this.ensureBound();
-    const id = options.id ?? `surf_${this.nextId++}`;
+    const slot = this.nextId++;
+    const id = options.id ?? `surf_${slot}`;
     if (this.surfaces.has(id)) {
       this.unregister(id);
     }
 
     const element = options.element ?? null;
     const active = options.active ?? options.isActive ?? true;
+    const fpsCap =
+      typeof options.fpsCap === "number" && Number.isFinite(options.fpsCap) && options.fpsCap > 0
+        ? options.fpsCap
+        : undefined;
     const surface: RegisteredSurface = {
       id,
+      slot,
       element,
       priority: options.priority ?? 0,
       active,
       visible: true,
+      fpsCap,
+      lastDrawMs: -1,
       onFrame: options.onFrame,
     };
 
@@ -160,6 +184,7 @@ class RenderScheduler {
       id,
       dispose,
       setActive: (next: boolean) => this.setActive(id, next),
+      setFpsCap: (nextCap: number | undefined) => this.setFpsCap(id, nextCap),
     });
   }
 
@@ -169,6 +194,25 @@ class RenderScheduler {
     if (!surface || surface.active === active) return;
     surface.active = active;
     this.syncLoop();
+  }
+
+  setFpsCap(target: string | RenderTaskHandle, fpsCap: number | undefined): void {
+    const id = typeof target === "string" ? target : target.id;
+    const surface = this.surfaces.get(id);
+    if (!surface) return;
+    const normalized =
+      typeof fpsCap === "number" && Number.isFinite(fpsCap) && fpsCap > 0 ? fpsCap : undefined;
+    if (surface.fpsCap === normalized) return;
+    surface.fpsCap = normalized;
+  }
+
+  recordGpuMetrics(batchedDrawsDelta: number, vramBytes?: number): void {
+    if (Number.isFinite(batchedDrawsDelta) && batchedDrawsDelta > 0) {
+      this.batchedGpuDraws += Math.round(batchedDrawsDelta);
+    }
+    if (vramBytes !== undefined && Number.isFinite(vramBytes)) {
+      this.vramBudgetBytes = Math.max(0, Math.min(MAX_VRAM_BUDGET_BYTES, Math.round(vramBytes)));
+    }
   }
 
   private unregister(id: string): void {
@@ -208,13 +252,35 @@ class RenderScheduler {
     return "idle";
   }
 
+  private resolveEffectiveBudget(activeVisibleCount: number): RenderBudget {
+    let effectiveLevel = this.qualityLevel;
+    let dprScale = DPR_SCALES[effectiveLevel] ?? 1;
+
+    if (activeVisibleCount > MULTI_CANVAS_DPR_CLAMP_THRESHOLD) {
+      dprScale = Math.min(dprScale, 1);
+      const minLevel = activeVisibleCount > MULTI_CANVAS_LOW_QUALITY_THRESHOLD ? 2 : 1;
+      if (effectiveLevel < minLevel) {
+        effectiveLevel = minLevel;
+      }
+    }
+
+    return {
+      dprScale,
+      quality: QUALITY_BY_LEVEL[effectiveLevel] ?? "low",
+      frameMsEma: this.frameMsEma,
+      budgetMs: 16.6,
+    };
+  }
+
   private syncLoop(): void {
     if (typeof window === "undefined" || typeof requestAnimationFrame !== "function") return;
     this.reducedMotion = getRenderCapabilities().reducedMotion;
     const reason = this.pausedReason();
     if (reason !== null) {
       if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(this.rafId);
+        }
         this.rafId = null;
       }
       this.lastTickMs = 0;
@@ -240,6 +306,7 @@ class RenderScheduler {
     if (rawDt > 0 && rawDt < 120) {
       this.frameMsEma = this.frameMsEma * 0.85 + rawDt * 0.15;
       if (rawDt > SLOW_FRAME_THRESHOLD_MS) {
+        this.droppedFrames += 1;
         this.slowStreak += 1;
         this.fastStreak = 0;
         if (this.slowStreak >= SLOW_STREAK_LIMIT && this.qualityLevel < DPR_SCALES.length - 1) {
@@ -260,18 +327,38 @@ class RenderScheduler {
       }
     }
 
-    const budget: RenderBudget = {
-      dprScale: DPR_SCALES[this.qualityLevel] ?? 1,
-      quality: QUALITY_BY_LEVEL[this.qualityLevel] ?? "low",
-      frameMsEma: this.frameMsEma,
-      budgetMs: 16.6,
-    };
-
     const runnable = this.runnableSurfaces();
+    const budget = this.resolveEffectiveBudget(runnable.length);
+
+    let throttledCount = 0;
+    for (const s of runnable) {
+      if (s.fpsCap !== undefined && s.fpsCap <= 30) throttledCount += 1;
+    }
+
     this.totalFrames += 1;
     for (const surface of runnable) {
+      let surfaceDt = clampedDt;
+      if (surface.fpsCap !== undefined) {
+        const minIntervalMs = (1000 / surface.fpsCap) * 0.92;
+        if (surface.lastDrawMs >= 0) {
+          const sinceLast = now - surface.lastDrawMs;
+          if (sinceLast < minIntervalMs) continue;
+          surfaceDt = Math.max(0.5, Math.min(100, sinceLast));
+          surface.lastDrawMs = now;
+        } else {
+          if (throttledCount > 1 && surface.fpsCap <= 30) {
+            const stride = Math.max(2, Math.min(4, Math.round(60 / surface.fpsCap)));
+            surface.lastDrawMs = now - (surface.slot % stride) * 16.6;
+          } else {
+            surface.lastDrawMs = now;
+          }
+        }
+      } else {
+        surface.lastDrawMs = now;
+      }
+
       try {
-        surface.onFrame(clampedDt, now, budget);
+        surface.onFrame(surfaceDt, now, budget);
       } catch {
         /* isolate individual surface draw errors so sibling animations stay healthy */
       }
@@ -287,10 +374,18 @@ class RenderScheduler {
   getMetrics(): RenderSchedulerMetrics {
     let activeCount = 0;
     let visibleCount = 0;
+    let activeVisibleCount = 0;
     for (const s of this.surfaces.values()) {
       if (s.active) activeCount += 1;
       if (s.visible) visibleCount += 1;
+      if (s.active && s.visible) activeVisibleCount += 1;
     }
+    const pausedReason = this.pausedReason();
+    const idlePausedCount =
+      pausedReason === "hidden" || pausedReason === "reduced-motion"
+        ? this.surfaces.size
+        : Math.max(0, this.surfaces.size - activeVisibleCount);
+    const budget = this.resolveEffectiveBudget(activeVisibleCount);
     const fps = this.frameMsEma > 0.1 ? Math.min(240, Math.round(1000 / this.frameMsEma)) : 60;
     return {
       running: this.rafId !== null,
@@ -299,10 +394,14 @@ class RenderScheduler {
       visibleCount,
       frameMs: Number(this.frameMsEma.toFixed(2)),
       fps,
-      dprScale: DPR_SCALES[this.qualityLevel] ?? 1,
-      quality: QUALITY_BY_LEVEL[this.qualityLevel] ?? "low",
-      pausedReason: this.pausedReason(),
+      dprScale: budget.dprScale,
+      quality: budget.quality,
+      pausedReason,
       totalFrames: this.totalFrames,
+      droppedFrames: this.droppedFrames,
+      idlePausedCount,
+      batchedGpuDraws: this.batchedGpuDraws,
+      vramBudgetBytes: this.vramBudgetBytes,
     };
   }
 
@@ -315,7 +414,7 @@ class RenderScheduler {
     this.observer = null;
     this.surfaces.clear();
     this.elementToIds.clear();
-    if (typeof document !== "undefined") {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("visibilitychange", this.handleVisibility);
     }
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {

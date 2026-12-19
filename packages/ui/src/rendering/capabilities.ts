@@ -49,6 +49,8 @@ export interface GPUCommandEncoderLike {
 export interface GPURenderPassEncoderLike {
   setPipeline(pipeline: unknown): void;
   setBindGroup(index: number, bindGroup: unknown): void;
+  setViewport?(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
+  setScissorRect?(x: number, y: number, width: number, height: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
   end(): void;
 }
@@ -239,6 +241,10 @@ function verifyWebGPUCompositing(ctx: SharedWebGPUContext): boolean {
  * Concurrent mounts coalesce onto the same in-flight promise, verify non-blank WebGPU swapchain
  * compositing, never throw unhandled rejections, and reset cleanly if `device.lost` resolves.
  */
+export function getSharedWebGPUContextSync(): SharedWebGPUContext | null {
+  return sharedWebGPUContext;
+}
+
 export function acquireSharedWebGPUContext(): Promise<SharedWebGPUContext | null> {
   if (typeof window === "undefined") return Promise.resolve(null);
   if (webgpuCompositingVerified === false) return Promise.resolve(null);

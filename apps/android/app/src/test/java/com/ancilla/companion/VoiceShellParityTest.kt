@@ -9,8 +9,10 @@ import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.core.network.ConnectionMode
 import com.ancilla.companion.core.network.ConnectionSnapshot
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
 import com.ancilla.companion.core.voice.VoiceDiagnosticsSnapshot
 import com.ancilla.companion.ui.CompanionUiState
+import com.ancilla.companion.ui.VoiceLevelSmoother
 import com.ancilla.companion.ui.call.ComposerActionMode
 import com.ancilla.companion.ui.call.clampOutgoingTurnText
 import com.ancilla.companion.ui.call.isShellCommandPrefix
@@ -449,6 +451,21 @@ class VoiceShellParityTest {
                 endCallRatio >= 4.5,
             )
         }
+    }
+
+    @Test
+    fun `smoothBandsStep rises cleanly on active energy and drops to exact zero on sustained silence`() {
+        val prev = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) { 0f }
+        val target = floatArrayOf(0.8f, 0.4f, 0.9f, 0.2f, 0.5f, 0.1f, 0.6f, 0.3f)
+        val attacked = VoiceLevelSmoother.smoothBandsStep(prev, target)
+        for (i in target.indices) {
+            assertTrue("Attack must advance toward target at band $i", attacked[i] > 0f && attacked[i] <= target[i])
+        }
+        var decayed = attacked
+        repeat(40) {
+            decayed = VoiceLevelSmoother.smoothBandsStep(decayed, FloatArray(8))
+        }
+        assertTrue("Sustained silence must decay smoothly to exact 0f", decayed.all { it == 0f })
     }
 
     private fun relativeLuminance(color: Color): Double {

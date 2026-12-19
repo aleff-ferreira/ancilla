@@ -497,7 +497,7 @@ export function Models(props: { view: UsageView }) {
                 </span>
               </div>
               <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
-                <div className="h-full rounded-full transition-[width] duration-300 ease-out" style={{ width: `${barFraction}%`, background: barHue }} />
+                <div className="h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]" style={{ width: `${barFraction}%`, background: barHue }} />
               </div>
               <p className="text-2xs text-subtle tabular-nums">
                 {modelRecord.calls} calls · {formatTokens(modelRecord.promptTokens)} in ({formatTokens(modelRecord.cachedTokens)} cached) ·{" "}
@@ -750,7 +750,7 @@ function QuotaWindowBar(props: { row: PlanRow }) {
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
         <div
           className={cn(
-            "h-full rounded-full transition-[width] duration-300 ease-out",
+            "h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]",
             usedVal >= 90 ? "bg-danger" : usedVal >= 75 ? "bg-warn" : "bg-accent",
             row.expired && "opacity-40",
           )}

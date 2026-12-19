@@ -6,13 +6,18 @@ import { providerBadgeName } from "../../model/models.js";
 import {
   ORCHESTRATOR_PHASE_LABEL,
   ORCHESTRATOR_STATUS_LABEL,
+  TELEMETRY_BURST_DECAY_MS,
+  computeTelemetryBurstEnergy,
+  extractActiveFaultLines,
   formatDispatchPlacementLabel,
+  hasHarborIntegrityAlert,
   orchestratorLive,
   orchestratorParticipationBadgeText,
   orderDispatchesByBlueprint,
   shortExecutionModeLabel,
   summarizeClaimPool,
   summarizeRunParticipation,
+  waveKindToSynapticEdgeKind,
 } from "../../model/orchestrator.js";
 import {
   ProceduralCanvas,
@@ -24,7 +29,9 @@ import {
   type ProceduralCanvasFrame,
   type SynapticConduitItem,
   type SynapticConvergenceSpec,
+  type SynapticFaultLineItem,
   type SynapticNodeItem,
+  type SynapticPoint,
 } from "../../rendering/index.js";
 import type {
   OrchestratorArtifactView,
@@ -317,7 +324,7 @@ export function ArtifactInspector({
   const hasPlacementMeta = Boolean(placementLabel || dispatch.placementReason || overheadMs !== null);
 
   return (
-    <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs">
+    <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs shadow-[var(--ao-contact)]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded bg-cyber-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-cyber-text">
@@ -528,7 +535,7 @@ function WaveSection({
                   : "Execute";
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3">
+    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3 shadow-[var(--rim-top)]">
       <button
         type="button"
         aria-expanded={isOpen}
@@ -585,15 +592,18 @@ function WaveSection({
               type="button"
               onClick={() => onSelectDispatch(d.dispatchId)}
               data-dispatch-status={d.status}
+              data-aborted-stale={d.abortedStale ? "true" : undefined}
               className={cn(
-                "orchestrator-node group flex flex-col gap-2 rounded-xl border p-3 text-left transition-[border-color,background-color,box-shadow] duration-150",
+                "orchestrator-node group flex flex-col gap-2 rounded-xl border p-3 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150",
                 isSelected
                   ? "border-cyber bg-raised shadow-[var(--shadow-soft)]"
-                  : d.status === "running" && !d.abortedStale && runLive
-                    ? "border-cyber/55 bg-raised/90"
-                    : d.status === "failed" || d.status === "timed_out"
-                      ? "border-danger/40 bg-danger-soft/35"
-                      : "border-line/75 bg-raised/70 hover:border-line-strong hover:bg-raised",
+                  : d.abortedStale
+                    ? "border-warn-line/75 bg-raised/85"
+                    : d.status === "running" && runLive
+                      ? "border-cyber/55 bg-raised/90"
+                      : d.status === "failed" || d.status === "timed_out"
+                        ? "border-danger/40 bg-danger-soft/35"
+                        : "border-line/75 bg-raised/70 hover:border-line-strong hover:bg-raised",
               )}
             >
               <div className="flex items-center justify-between gap-2">
@@ -846,10 +856,298 @@ function dispatchDotColor(
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-interface FlowCanvasSpec {
+export interface FlowCanvasSpec {
   readonly conduits: readonly (SynapticConduitItem & { readonly burstId?: string })[];
   readonly nodes: readonly SynapticNodeItem[];
+  readonly faultLines: readonly SynapticFaultLineItem[];
+  readonly harborAlert: boolean;
   readonly convergence: SynapticConvergenceSpec | null;
+}
+
+export interface FlowDispatchGeometry {
+  readonly left: SynapticPoint;
+  readonly right: SynapticPoint;
+  readonly center: SynapticPoint;
+}
+
+export function buildFlowTopologySpec(params: {
+  run: OrchestratorRunView;
+  live: boolean;
+  artifactsById: ReadonlyMap<string, OrchestratorArtifactView>;
+  selectedDispatchId: string | null;
+  shownWaves: readonly OrchestratorWaveView[];
+  leadPort: SynapticPoint;
+  synthPort: SynapticPoint;
+  synthCenter: SynapticPoint;
+  synthSize: { readonly width: number; readonly height: number };
+  dispatchBoxes: ReadonlyMap<string, FlowDispatchGeometry>;
+  planBoxes: ReadonlyMap<string, { readonly left: SynapticPoint }>;
+  leadActive: boolean;
+  synthActive: boolean;
+  synthCompleted: boolean;
+}): FlowCanvasSpec {
+  const {
+    run,
+    live,
+    artifactsById,
+    selectedDispatchId,
+    shownWaves,
+    leadPort,
+    synthPort,
+    synthCenter,
+    synthSize,
+    dispatchBoxes,
+    planBoxes,
+    leadActive,
+    synthActive,
+    synthCompleted,
+  } = params;
+
+  const hasWaves = shownWaves.length > 0;
+  const harborAlert = hasHarborIntegrityAlert(run.harborSummary);
+  const conduits: Array<SynapticConduitItem & { readonly burstId?: string }> = [];
+  const nodes: SynapticNodeItem[] = [
+    { x: leadPort.x, y: leadPort.y, r: 2.7, tone: "brand", active: leadActive, halo: leadActive },
+    {
+      x: synthPort.x,
+      y: synthPort.y,
+      r: 2.7,
+      tone: harborAlert ? "danger" : synthCompleted ? "ok" : synthActive ? "cyber" : "muted",
+      active: synthActive,
+      halo: synthActive || synthCompleted || harborAlert,
+    },
+  ];
+  const faultLines: SynapticFaultLineItem[] = [];
+
+  if (hasWaves) {
+    const placedByArtifact = new Map<
+      string,
+      { waveIdx: number; left: SynapticPoint; right: SynapticPoint; center: SynapticPoint; dispatch: OrchestratorDispatchView }
+    >();
+    const placedCols: Array<
+      Array<{ waveIdx: number; left: SynapticPoint; right: SynapticPoint; center: SynapticPoint; dispatch: OrchestratorDispatchView }>
+    > = [];
+
+    shownWaves.forEach((w, wIdx) => {
+      const col: Array<{
+        waveIdx: number;
+        left: SynapticPoint;
+        right: SynapticPoint;
+        center: SynapticPoint;
+        dispatch: OrchestratorDispatchView;
+      }> = [];
+      for (const d of w.dispatches) {
+        const box = dispatchBoxes.get(d.dispatchId);
+        if (!box) continue;
+        const item = { waveIdx: wIdx, left: box.left, right: box.right, center: box.center, dispatch: d };
+        col.push(item);
+        if (d.artifactId) placedByArtifact.set(d.artifactId, item);
+
+        const isEffectiveRunning = live && d.status === "running" && !d.abortedStale;
+        const nTone: ConduitTone = d.abortedStale
+          ? "warn"
+          : d.status === "failed" || d.status === "timed_out"
+            ? "danger"
+            : d.status === "completed"
+              ? "ok"
+              : isEffectiveRunning
+                ? "cyber"
+                : "muted";
+        nodes.push({ x: box.left.x, y: box.left.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false });
+        nodes.push({ x: box.right.x, y: box.right.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false });
+      }
+      placedCols.push(col);
+    });
+
+    // (a) Lead -> Wave 1 dispatches, plus explicit inter-wave dependencies & Lead-dispatched nodes
+    placedCols.forEach((col, wIdx) => {
+      const waveKind = shownWaves[wIdx]?.kind ?? "dispatch";
+      col.forEach((target, idx) => {
+        const d = target.dispatch;
+        const isAbortedStale = Boolean(d.abortedStale);
+        const isEffectiveRunning = live && d.status === "running" && !isAbortedStale;
+        const isFailed = d.status === "failed" || d.status === "timed_out";
+        const isDone = d.status === "completed";
+        const isSelected = selectedDispatchId === d.dispatchId;
+
+        if (wIdx === 0) {
+          const edgeKind = waveKindToSynapticEdgeKind(waveKind, { fromLead: true });
+          conduits.push({
+            from: leadPort,
+            to: target.left,
+            kind: edgeKind,
+            tone: isAbortedStale ? "warn" : isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
+            active: isEffectiveRunning,
+            abortedStale: isAbortedStale,
+            bidirectional: edgeKind === "debate",
+            weight: isSelected ? 1.4 : 1,
+            phaseOffset: idx * 0.25,
+            gateAt: isEffectiveRunning ? 0.52 : undefined,
+            burstId: d.dispatchId,
+          });
+          return;
+        }
+
+        // (b) Explicit artifact dependencies & verification targets ONLY (zero fake fallback edges!)
+        let linkedFromPriorWave = false;
+        if (d.verifyArtifactId) {
+          const verifySrc = placedByArtifact.get(d.verifyArtifactId);
+          if (verifySrc && verifySrc.waveIdx < wIdx) {
+            linkedFromPriorWave = true;
+            conduits.push({
+              from: verifySrc.right,
+              to: target.left,
+              kind: "verify",
+              tone: isAbortedStale ? "warn" : isFailed ? "danger" : isDone ? "ok" : "ion",
+              active: isEffectiveRunning,
+              abortedStale: isAbortedStale,
+              weight: isSelected || selectedDispatchId === verifySrc.dispatch.dispatchId ? 1.45 : 1,
+              phaseOffset: idx * 0.22,
+              gateAt: 0.5,
+              burstId: d.dispatchId,
+            });
+          }
+        }
+
+        for (const artId of d.dependsOnArtifacts) {
+          if (artId === d.verifyArtifactId) continue;
+          const src = placedByArtifact.get(artId);
+          if (!src || src.waveIdx >= wIdx) continue;
+          linkedFromPriorWave = true;
+          const depKind = waveKindToSynapticEdgeKind(waveKind, { isVerify: false });
+          conduits.push({
+            from: src.right,
+            to: target.left,
+            kind: depKind,
+            tone: isAbortedStale
+              ? "warn"
+              : isFailed
+                ? "danger"
+                : isDone
+                  ? "brand"
+                  : isEffectiveRunning
+                    ? "cyber"
+                    : "muted",
+            active: isEffectiveRunning,
+            abortedStale: isAbortedStale,
+            bidirectional: depKind === "debate",
+            weight: isSelected || selectedDispatchId === src.dispatch.dispatchId ? 1.45 : 1,
+            phaseOffset: idx * 0.22,
+            gateAt: isEffectiveRunning ? 0.5 : undefined,
+            burstId: d.dispatchId,
+          });
+        }
+
+        // If Lead dispatched a later-wave node independently (no prior artifact refs), wire from Lead
+        if (!linkedFromPriorWave) {
+          const leadEdgeKind = waveKindToSynapticEdgeKind(waveKind, { fromLead: true });
+          conduits.push({
+            from: leadPort,
+            to: target.left,
+            kind: leadEdgeKind,
+            tone: isAbortedStale ? "warn" : isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
+            active: isEffectiveRunning,
+            abortedStale: isAbortedStale,
+            bidirectional: leadEdgeKind === "debate",
+            weight: isSelected ? 1.4 : 1,
+            phaseOffset: idx * 0.25,
+            gateAt: isEffectiveRunning ? 0.5 : undefined,
+            burstId: d.dispatchId,
+          });
+        }
+      });
+    });
+
+    // (c) Committed non-stale blackboard artifacts -> Synthesis (energized only during synthesizing)
+    for (const col of placedCols) {
+      for (const item of col) {
+        const d = item.dispatch;
+        const hasCommittedArtifact = Boolean(d.artifactId && artifactsById.has(d.artifactId) && !d.abortedStale);
+        if (!hasCommittedArtifact) continue;
+        const isSelected = selectedDispatchId === d.dispatchId;
+        conduits.push({
+          from: item.right,
+          to: synthPort,
+          kind: "synth",
+          tone: synthCompleted ? "ok" : synthActive ? "cyber" : "ok",
+          active: synthActive,
+          weight: isSelected ? 1.45 : 1,
+          phaseOffset: 0.2,
+          gateAt: synthActive ? 0.55 : undefined,
+          burstId: `synth:${d.dispatchId}`,
+        });
+      }
+    }
+
+    // (d) ClaimPool faultLines & contested/falsified hypotheses (strictly 0 when absent/resolved)
+    const activeFaults = extractActiveFaultLines(run);
+    for (const fl of activeFaults) {
+      const endpoints = fl.artifactIds
+        .map((id) => placedByArtifact.get(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      if (endpoints.length >= 2) {
+        faultLines.push({
+          claim: fl.claim,
+          from: endpoints[0]!.center,
+          to: endpoints[1]!.center,
+          severity: fl.severity,
+        });
+      } else if (endpoints.length === 1) {
+        faultLines.push({
+          claim: fl.claim,
+          from: endpoints[0]!.center,
+          to: synthPort,
+          severity: fl.severity,
+        });
+      } else {
+        faultLines.push({
+          claim: fl.claim,
+          from: leadPort,
+          to: synthPort,
+          severity: fl.severity,
+        });
+      }
+    }
+  } else {
+    // Planning / Initializing stage: Lead -> planned executors (no fake Synthesis streams)
+    run.blueprint.executors.forEach((ex, idx) => {
+      const box = planBoxes.get(ex.agentKey);
+      if (!box) return;
+      const tone = modeConduitTone(ex.executionMode);
+      nodes.push({ x: box.left.x, y: box.left.y, r: 2, tone, active: leadActive, halo: false });
+      conduits.push({
+        from: leadPort,
+        to: box.left,
+        kind: "lead",
+        tone: leadActive ? "cyber" : tone,
+        active: leadActive,
+        phaseOffset: idx * 0.22,
+        gateAt: leadActive ? 0.56 : undefined,
+        burstId: "__run__",
+      });
+    });
+  }
+
+  // Convergence ring strictly omitted when run.convergence == null
+  let convergence: SynapticConvergenceSpec | null = null;
+  if (run.convergence) {
+    const normalizedScore = normalizeConvergenceRatio(run.convergence.score);
+    const conflicts = run.convergence.unresolvedContradictions;
+    convergence = {
+      x: synthCenter.x,
+      y: synthCenter.y,
+      radius: Math.max(synthSize.width, synthSize.height) * 0.44,
+      score: conflicts > 0 ? Math.min(0.99, normalizedScore) : normalizedScore,
+      verificationCoverage: run.convergence.verificationCoverage,
+      unresolvedContradictions: conflicts,
+      passed: run.synthesisCoherence?.passed,
+      fragmentationRiskScore: run.synthesisCoherence?.fragmentationRiskScore,
+      unsharedEvidenceRecall: run.synthesisCoherence?.unsharedEvidenceRecall,
+      repaired: run.synthesisCoherence?.repaired,
+    };
+  }
+
+  return { conduits, nodes, faultLines, harborAlert, convergence };
 }
 
 interface TelemetrySnapshotEntry {
@@ -954,18 +1252,21 @@ function OrchestratorLiveFlow({
                 ? "MERGING"
                 : "EMERGENCE";
 
-  // Track real runtime telemetry deltas to trigger genuine packet bursts (never simulated chatter)
+  // Track real runtime telemetry deltas to trigger genuine 600ms burst packets (never simulated chatter)
   const prevTelemetryRef = useRef<{
     dispatches: Map<string, TelemetrySnapshotEntry>;
+    stateEpoch: number;
     runSig: string;
-  }>({ dispatches: new Map(), runSig: "" });
+  }>({ dispatches: new Map(), stateEpoch: run.resilience?.stateEpoch ?? 1, runSig: "" });
   const burstUntilRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     const prevMap = prevTelemetryRef.current.dispatches;
+    const prevEpoch = prevTelemetryRef.current.stateEpoch;
+    const currentEpoch = run.resilience?.stateEpoch ?? 1;
     const nextMap = new Map<string, TelemetrySnapshotEntry>();
-    const runSig = `${run.phase}|${run.harborSummary?.status ?? ""}|${run.harborSummary?.executedTests ?? ""}|${run.resilience?.stateEpoch ?? 1}|${run.blackboard.length}`;
+    const runSig = `${run.phase}|${run.harborSummary?.status ?? ""}|${run.harborSummary?.executedTests ?? ""}|${currentEpoch}|${run.blackboard.length}`;
     const runChanged = prevTelemetryRef.current.runSig !== "" && prevTelemetryRef.current.runSig !== runSig;
 
     for (const w of shownWaves) {
@@ -982,25 +1283,32 @@ function OrchestratorLiveFlow({
           prev &&
           (d.toolCalls > prev.toolCalls ||
             outTokens > prev.outputTokens ||
+            currentEpoch > prevEpoch ||
             (d.preview !== null && d.preview !== prev.preview) ||
             (d.status !== prev.status && d.status === "completed"))
         ) {
-          burstUntilRef.current.set(d.dispatchId, nowMs + 1400);
-          if (d.artifactId) burstUntilRef.current.set(`synth:${d.dispatchId}`, nowMs + 1400);
+          burstUntilRef.current.set(d.dispatchId, nowMs + TELEMETRY_BURST_DECAY_MS);
+          if (d.artifactId) burstUntilRef.current.set(`synth:${d.dispatchId}`, nowMs + TELEMETRY_BURST_DECAY_MS);
         }
       }
     }
-    if (runChanged) {
-      burstUntilRef.current.set("__run__", nowMs + 1400);
+    if (runChanged || currentEpoch > prevEpoch) {
+      burstUntilRef.current.set("__run__", nowMs + TELEMETRY_BURST_DECAY_MS);
     }
-    prevTelemetryRef.current = { dispatches: nextMap, runSig };
+    prevTelemetryRef.current = { dispatches: nextMap, stateEpoch: currentEpoch, runSig };
   }, [shownWaves, run.phase, run.harborSummary, run.resilience?.stateEpoch, run.blackboard.length]);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const leadRef = useRef<HTMLDivElement>(null);
   const synthRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Map<string, HTMLElement>>(new Map());
-  const flowSpecRef = useRef<FlowCanvasSpec>({ conduits: [], nodes: [], convergence: null });
+  const flowSpecRef = useRef<FlowCanvasSpec>({
+    conduits: [],
+    nodes: [],
+    faultLines: [],
+    harborAlert: false,
+    convergence: null,
+  });
   const [staticRedrawTick, setStaticRedrawTick] = useState(0);
 
   const registerNodeRef = useCallback((key: string, el: HTMLElement | null) => {
@@ -1016,12 +1324,32 @@ function OrchestratorLiveFlow({
         run.phase,
         selectedDispatchId ?? "",
         run.blackboard.length,
+        extractActiveFaultLines(run).length,
+        run.claimPool?.faultLines.length ?? 0,
+        run.hypotheses?.filter((h) => {
+          const st = typeof h.status === "string" ? h.status.trim().toLowerCase() : "";
+          return st === "contested" || st === "falsified";
+        }).length ?? 0,
+        hasHarborIntegrityAlert(run.harborSummary) ? 1 : 0,
+        run.synthesisCoherence ? `${run.synthesisCoherence.passed ? 1 : 0}:${run.synthesisCoherence.repaired ? 1 : 0}` : "none",
         run.convergence ? `${run.convergence.score}:${run.convergence.unresolvedContradictions}` : "none",
         shownWaves
           .map((w) => `${w.wave}:${w.kind}:${w.dispatches.map((d) => `${d.dispatchId}:${d.status}:${d.abortedStale ? 1 : 0}:${d.artifactId ?? ""}`).join(",")}`)
           .join("|"),
       ].join("::"),
-    [run.runId, run.status, run.phase, selectedDispatchId, run.blackboard.length, run.convergence, shownWaves],
+    [
+      run.runId,
+      run.status,
+      run.phase,
+      selectedDispatchId,
+      run.blackboard.length,
+      run.claimPool,
+      run.hypotheses,
+      run.harborSummary,
+      run.synthesisCoherence,
+      run.convergence,
+      shownWaves,
+    ],
   );
 
   const measureFlowGeometry = useCallback(() => {
@@ -1035,190 +1363,60 @@ function OrchestratorLiveFlow({
 
     const leadBox = leadEl.getBoundingClientRect();
     const synthBox = synthEl.getBoundingClientRect();
-    const leadPort = {
+    const leadPort: SynapticPoint = {
       x: leadBox.right - stageBox.left,
       y: leadBox.top + leadBox.height * 0.5 - stageBox.top,
     };
-    const synthPort = {
+    const synthPort: SynapticPoint = {
       x: synthBox.left - stageBox.left,
       y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
     };
+    const synthCenter: SynapticPoint = {
+      x: synthBox.left + synthBox.width * 0.5 - stageBox.left,
+      y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
+    };
 
-    const conduits: Array<SynapticConduitItem & { readonly burstId?: string }> = [];
-    const nodes: SynapticNodeItem[] = [
-      { x: leadPort.x, y: leadPort.y, r: 2.7, tone: "brand", active: leadActive, halo: leadActive },
-      {
-        x: synthPort.x,
-        y: synthPort.y,
-        r: 2.7,
-        tone: synthCompleted ? "ok" : synthActive ? "cyber" : "muted",
-        active: synthActive,
-        halo: synthActive || synthCompleted,
-      },
-    ];
-
-    if (hasWaves) {
-      const placedByArtifact = new Map<
-        string,
-        { waveIdx: number; left: { x: number; y: number }; right: { x: number; y: number }; dispatch: OrchestratorDispatchView }
-      >();
-      const placedCols: Array<
-        Array<{ waveIdx: number; left: { x: number; y: number }; right: { x: number; y: number }; dispatch: OrchestratorDispatchView }>
-      > = [];
-
-      shownWaves.forEach((w, wIdx) => {
-        const col: Array<{ waveIdx: number; left: { x: number; y: number }; right: { x: number; y: number }; dispatch: OrchestratorDispatchView }> = [];
-        for (const d of w.dispatches) {
-          const el = nodeRefs.current.get(d.dispatchId);
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
-          const left = { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top };
-          const right = { x: r.right - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top };
-          const item = { waveIdx: wIdx, left, right, dispatch: d };
-          col.push(item);
-          if (d.artifactId) placedByArtifact.set(d.artifactId, item);
-
-          const isEffectiveRunning = live && d.status === "running" && !d.abortedStale;
-          const nTone: ConduitTone = d.abortedStale
-            ? "warn"
-            : d.status === "failed" || d.status === "timed_out"
-              ? "danger"
-              : d.status === "completed"
-                ? "ok"
-                : isEffectiveRunning
-                  ? "cyber"
-                  : "muted";
-          nodes.push({ x: left.x, y: left.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false });
-          nodes.push({
-            x: right.x,
-            y: right.y,
-            r: 2,
-            tone: nTone,
-            active: isEffectiveRunning,
-            halo: false,
-          });
-        }
-        placedCols.push(col);
-      });
-
-      // (a) Lead -> Wave 1 dispatches, plus any later-wave dispatch with zero artifact dependencies
-      placedCols.forEach((col, wIdx) => {
-        col.forEach((target, idx) => {
-          const d = target.dispatch;
-          const isEffectiveRunning = live && d.status === "running" && !d.abortedStale;
-          const isFailed = d.status === "failed" || d.status === "timed_out";
-          const isDone = d.status === "completed";
-          const isSelected = selectedDispatchId === d.dispatchId;
-
-          if (wIdx === 0) {
-            conduits.push({
-              from: leadPort,
-              to: target.left,
-              tone: isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
-              active: isEffectiveRunning,
-              weight: isSelected ? 1.4 : 1,
-              phaseOffset: idx * 0.25,
-              gateAt: isEffectiveRunning ? 0.52 : undefined,
-              burstId: d.dispatchId,
-            });
-            return;
-          }
-
-          // (b) Explicit artifact dependencies & verification targets ONLY (zero fake fallback edges!)
-          const depIds = new Set<string>(d.dependsOnArtifacts);
-          if (d.verifyArtifactId) depIds.add(d.verifyArtifactId);
-
-          let linkedFromPriorWave = false;
-          for (const artId of depIds) {
-            const src = placedByArtifact.get(artId);
-            if (!src || src.waveIdx >= wIdx) continue;
-            linkedFromPriorWave = true;
-            const isVerify = artId === d.verifyArtifactId || shownWaves[wIdx]?.kind === "verify";
-            conduits.push({
-              from: src.right,
-              to: target.left,
-              tone: isFailed ? "danger" : isVerify ? "ok" : isEffectiveRunning ? "cyber" : "muted",
-              active: isEffectiveRunning,
-              weight: isSelected || selectedDispatchId === src.dispatch.dispatchId ? 1.45 : 1,
-              phaseOffset: idx * 0.22,
-              gateAt: isVerify || isEffectiveRunning ? 0.5 : undefined,
-              burstId: d.dispatchId,
-            });
-          }
-
-          // If Lead dispatched a later-wave node independently (no prior artifact refs), wire from Lead
-          if (!linkedFromPriorWave) {
-            conduits.push({
-              from: leadPort,
-              to: target.left,
-              tone: isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
-              active: isEffectiveRunning,
-              weight: isSelected ? 1.4 : 1,
-              phaseOffset: idx * 0.25,
-              gateAt: isEffectiveRunning ? 0.5 : undefined,
-              burstId: d.dispatchId,
-            });
-          }
-        });
-      });
-
-      // (c) Committed blackboard artifacts -> Synthesis (energized only during synthesizing)
-      for (const col of placedCols) {
-        for (const item of col) {
-          const d = item.dispatch;
-          const hasCommittedArtifact = Boolean(d.artifactId && artifactsById.has(d.artifactId));
-          if (!hasCommittedArtifact) continue;
-          const isSelected = selectedDispatchId === d.dispatchId;
-          conduits.push({
-            from: item.right,
-            to: synthPort,
-            tone: synthCompleted ? "ok" : synthActive ? "cyber" : "ok",
-            active: synthActive,
-            weight: isSelected ? 1.45 : 1,
-            phaseOffset: 0.2,
-            gateAt: synthActive ? 0.55 : undefined,
-            burstId: `synth:${d.dispatchId}`,
-          });
-        }
-      }
-    } else {
-      // Planning / Initializing stage: Lead -> planned executors (no fake Synthesis streams)
-      run.blueprint.executors.forEach((ex, idx) => {
-        const el = nodeRefs.current.get(`plan:${ex.agentKey}`);
-        if (!el) return;
+    const dispatchBoxes = new Map<string, FlowDispatchGeometry>();
+    for (const w of shownWaves) {
+      for (const d of w.dispatches) {
+        const el = nodeRefs.current.get(d.dispatchId);
+        if (!el) continue;
         const r = el.getBoundingClientRect();
-        const left = { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top };
-        const tone = modeConduitTone(ex.executionMode);
-        nodes.push({ x: left.x, y: left.y, r: 2, tone, active: leadActive, halo: false });
-        conduits.push({
-          from: leadPort,
-          to: left,
-          tone: leadActive ? "cyber" : tone,
-          active: leadActive,
-          phaseOffset: idx * 0.22,
-          gateAt: leadActive ? 0.56 : undefined,
-          burstId: "__run__",
+        dispatchBoxes.set(d.dispatchId, {
+          left: { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
+          right: { x: r.right - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
+          center: { x: r.left + r.width * 0.5 - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
         });
+      }
+    }
+
+    const planBoxes = new Map<string, { readonly left: SynapticPoint }>();
+    for (const ex of run.blueprint.executors) {
+      const el = nodeRefs.current.get(`plan:${ex.agentKey}`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      planBoxes.set(ex.agentKey, {
+        left: { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
       });
     }
 
-    // Convergence ring strictly omitted when run.convergence == null
-    let convergence: SynapticConvergenceSpec | null = null;
-    if (run.convergence) {
-      const normalizedScore = normalizeConvergenceRatio(run.convergence.score);
-      const conflicts = run.convergence.unresolvedContradictions;
-      convergence = {
-        x: synthBox.left + synthBox.width * 0.5 - stageBox.left,
-        y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
-        radius: Math.max(synthBox.width, synthBox.height) * 0.44,
-        score: conflicts > 0 ? Math.min(0.99, normalizedScore) : normalizedScore,
-        verificationCoverage: run.convergence.verificationCoverage,
-        unresolvedContradictions: conflicts,
-      };
-    }
-
-    flowSpecRef.current = { conduits, nodes, convergence };
-  }, [artifactsById, hasWaves, leadActive, live, run.blueprint.executors, run.convergence, selectedDispatchId, shownWaves, synthActive, synthCompleted]);
+    flowSpecRef.current = buildFlowTopologySpec({
+      run,
+      live,
+      artifactsById,
+      selectedDispatchId,
+      shownWaves,
+      leadPort,
+      synthPort,
+      synthCenter,
+      synthSize: { width: synthBox.width, height: synthBox.height },
+      dispatchBoxes,
+      planBoxes,
+      leadActive,
+      synthActive,
+      synthCompleted,
+    });
+  }, [artifactsById, leadActive, live, run, selectedDispatchId, shownWaves, synthActive, synthCompleted]);
 
   useIsomorphicLayoutEffect(() => {
     measureFlowGeometry();
@@ -1238,14 +1436,14 @@ function OrchestratorLiveFlow({
   }, [measureFlowGeometry, flowSignature, live, reducedMotion]);
 
   const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
-    const { conduits, nodes, convergence } = flowSpecRef.current;
+    const { conduits, nodes, faultLines, harborAlert, convergence } = flowSpecRef.current;
     const nowMs = frame.now;
     const resolvedConduits: SynapticConduitItem[] = conduits.map((c) => {
       if (!c.active || !c.burstId) return c;
       const until = burstUntilRef.current.get(c.burstId) ?? burstUntilRef.current.get("__run__") ?? 0;
-      const remaining = until - nowMs;
-      if (remaining <= 0) return c;
-      return { ...c, pulseTrigger: Math.max(0, Math.min(1, remaining / 1400)) };
+      const burstEnergy = computeTelemetryBurstEnergy(nowMs, until, TELEMETRY_BURST_DECAY_MS);
+      if (burstEnergy <= 0) return c;
+      return { ...c, burstEnergy, pulseTrigger: burstEnergy };
     });
 
     drawSynapticField2D(ctx, {
@@ -1254,6 +1452,8 @@ function OrchestratorLiveFlow({
       timeSec: frame.elapsedSec,
       conduits: resolvedConduits,
       nodes,
+      faultLines: faultLines.length > 0 ? faultLines : undefined,
+      harborAlert,
       convergence,
       darkTheme: isDarkThemeActive(),
       reducedMotion: frame.reducedMotion,
@@ -1263,12 +1463,16 @@ function OrchestratorLiveFlow({
   }, []);
 
   const isAnimating = live && !reducedMotion;
+  const harborAlert = hasHarborIntegrityAlert(run.harborSummary);
+  const activeFaultLines = useMemo(() => extractActiveFaultLines(run), [run]);
+  const tamperedCount = run.harborSummary?.tamperedPaths?.length ?? 0;
 
   return (
     <div
       className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/65 px-3 py-2.5 shadow-[var(--ao-contact)]"
       data-orchestrator-flow="true"
       data-flow-executor-total={participation.totalSelected}
+      data-harbor-alert={harborAlert ? "true" : undefined}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex flex-wrap items-center gap-2">
@@ -1290,6 +1494,31 @@ function OrchestratorLiveFlow({
             />
             Intelligence Emergence Flow
           </span>
+          {harborAlert ? (
+            <span
+              data-harbor-alert="true"
+              className="inline-flex items-center gap-1 rounded-full border border-danger/50 bg-danger-soft px-1.5 py-px font-mono text-[9px] font-semibold text-danger-text"
+              title={
+                run.harborSummary?.tamperedPaths?.length
+                  ? `Tampered paths: ${run.harborSummary.tamperedPaths.slice(0, 6).join(", ")}`
+                  : "Host escape or harbor tamper detected"
+              }
+            >
+              <WarningCircleIcon size={10} />
+              {run.harborSummary?.hostEscapeDetected
+                ? "Host escape"
+                : `${tamperedCount} tampered`}
+            </span>
+          ) : null}
+          {activeFaultLines.length > 0 ? (
+            <span
+              data-fault-lines-count={activeFaultLines.length}
+              className="inline-flex items-center gap-1 rounded-full border border-warn-line/55 bg-warn-soft/80 px-1.5 py-px font-mono text-[9px] font-semibold text-warn-text tabular-nums"
+              title={activeFaultLines.map((f) => f.claim).slice(0, 3).join(" · ")}
+            >
+              {activeFaultLines.length} fault line{activeFaultLines.length === 1 ? "" : "s"}
+            </span>
+          ) : null}
           {participation.totalSelected > 0 ? (
             <span
               data-participation-badge="true"
@@ -1379,9 +1608,18 @@ function OrchestratorLiveFlow({
           {/* Center Columns: 1..3 Wave Columns or Planning Standby Column */}
           {hasWaves ? (
             shownWaves.map((wave) => (
-              <div key={`wave-col-${wave.wave}`} className="flex min-w-0 flex-col">
-                <div className="mb-1.5 text-center font-mono text-[8.5px] font-semibold tracking-[0.06em] text-subtle uppercase tabular-nums">
-                  {`WAVE ${wave.wave} · ${wave.kind.toUpperCase()}`}
+              <div key={`wave-col-${wave.wave}`} data-wave-kind={wave.kind} className="flex min-w-0 flex-col">
+                <div className="mb-1.5 flex items-center justify-center gap-1 text-center font-mono text-[8.5px] font-semibold tracking-[0.06em] text-subtle uppercase tabular-nums">
+                  <span>{`WAVE ${wave.wave} · ${wave.kind.toUpperCase()}`}</span>
+                  {wave.kind === "restart" ? (
+                    <span
+                      data-wave-restart="true"
+                      className="rounded bg-warn-soft px-1 py-px text-[7.5px] font-bold text-warn-text"
+                      title="Clean restart epoch discontinuity"
+                    >
+                      RESET
+                    </span>
+                  ) : null}
                 </div>
                 <div className={cn("flex flex-col", dense ? "gap-1.5" : "gap-2")}>
                   {wave.dispatches.map((dispatch) => {
@@ -1428,10 +1666,11 @@ function OrchestratorLiveFlow({
                         onClick={() => onSelectDispatch(dispatch.dispatchId)}
                         data-flow-dispatch-id={dispatch.dispatchId}
                         data-flow-callsign={dispatch.callsign}
-                        aria-label={`Inspect ${dispatch.callsign} (${dispatch.status})`}
+                        data-aborted-stale={isAbortedStale ? "true" : undefined}
+                        aria-label={`Inspect ${dispatch.callsign} (${isAbortedStale ? "aborted-stale" : dispatch.status})`}
                         title={nodeTooltip}
                         className={cn(
-                          "relative flex min-w-0 cursor-pointer flex-col justify-center rounded-[9px] border px-2.5 text-left transition-[border-color,background-color,box-shadow] duration-150",
+                          "relative flex min-w-0 cursor-pointer flex-col justify-center rounded-[9px] border px-2.5 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150",
                           dense ? "py-1" : "py-1.5",
                           dispatchBorderStyle(dispatch.status, isAbortedStale, isSelected, live),
                         )}
@@ -1447,18 +1686,31 @@ function OrchestratorLiveFlow({
                           style={{ backgroundColor: dotColor }}
                         />
                         <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            aria-hidden="true"
-                            className="size-2 shrink-0 rounded-full"
-                            style={{ backgroundColor: dotColor }}
-                          />
+                          {isAbortedStale ? (
+                            <span
+                              aria-hidden="true"
+                              className="inline-flex size-2.5 shrink-0 items-center justify-center font-mono text-[9px] leading-none font-bold text-warn-text"
+                            >
+                              ⊘
+                            </span>
+                          ) : (
+                            <span
+                              aria-hidden="true"
+                              className="size-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: dotColor }}
+                            />
+                          )}
                           <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] font-semibold text-fg">
                             {dispatch.callsign}
                           </span>
                           <span
                             className={cn(
                               "shrink-0 rounded px-1 py-px font-mono text-[8px]",
-                              artifactTag ? "bg-brand-soft/75 font-bold text-brand-text" : "bg-sunken font-semibold text-muted",
+                              isAbortedStale
+                                ? "bg-warn-soft/80 font-bold text-warn-text"
+                                : artifactTag
+                                  ? "bg-brand-soft/75 font-bold text-brand-text"
+                                  : "bg-sunken font-semibold text-muted",
                             )}
                           >
                             {rightBadge}
@@ -1582,6 +1834,33 @@ function OrchestratorLiveFlow({
             >
               {synthLabel}
             </div>
+            {run.convergence ? (
+              <div
+                data-synthesis-convergence="true"
+                className="mt-0.5 font-mono text-[9px] font-semibold text-cyber-text tabular-nums"
+              >
+                {formatTruthfulPct(normalizeConvergenceRatio(run.convergence.score), true)}
+              </div>
+            ) : null}
+            {run.synthesisCoherence ? (
+              <div
+                data-synthesis-coherence="true"
+                className={cn(
+                  "mt-0.5 truncate font-mono text-[8px] font-medium",
+                  !run.synthesisCoherence.passed
+                    ? "text-warn-text"
+                    : run.synthesisCoherence.repaired
+                      ? "text-cyber-text"
+                      : "text-ok-text",
+                )}
+              >
+                {!run.synthesisCoherence.passed
+                  ? "Fragmentation"
+                  : run.synthesisCoherence.repaired
+                    ? "Repaired"
+                    : "Coherent"}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>
@@ -1729,25 +2008,43 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
         {run.harborSummary ? (
           <span
+            data-harbor-alert={hasHarborIntegrityAlert(run.harborSummary) ? "true" : undefined}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-medium",
-              run.harborSummary.status === "passed"
-                ? "bg-ok-soft text-ok-text"
-                : run.harborSummary.status === "tampered" || run.harborSummary.hostEscapeDetected
-                  ? "bg-danger-soft text-danger-text"
+              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-medium shadow-[var(--rim-top)]",
+              hasHarborIntegrityAlert(run.harborSummary)
+                ? "border border-danger/50 bg-danger-soft text-danger-text"
+                : run.harborSummary.status === "passed"
+                  ? "bg-ok-soft text-ok-text"
                   : run.harborSummary.status === "failed"
                     ? "bg-warn-soft text-warn-text"
                     : "bg-sunken text-subtle",
             )}
-            title={run.harborSummary.outputExcerpt?.slice(0, 240) ?? `Harbor ${run.harborSummary.stage}: ${run.harborSummary.status}`}
+            title={
+              hasHarborIntegrityAlert(run.harborSummary)
+                ? [
+                    run.harborSummary.hostEscapeDetected ? "Host escape detected" : null,
+                    run.harborSummary.tamperedPaths?.length
+                      ? `Tampered: ${run.harborSummary.tamperedPaths.slice(0, 6).join(", ")}`
+                      : null,
+                    run.harborSummary.outputExcerpt?.slice(0, 180) ?? null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : (run.harborSummary.outputExcerpt?.slice(0, 240) ?? `Harbor ${run.harborSummary.stage}: ${run.harborSummary.status}`)
+            }
           >
-            <ShieldCheckIcon size={10} />
+            {hasHarborIntegrityAlert(run.harborSummary) ? <WarningCircleIcon size={10} /> : <ShieldCheckIcon size={10} />}
             {run.harborSummary.stage}
             {run.harborSummary.status === "passed"
               ? run.harborSummary.executedTests !== null
                 ? ` ${run.harborSummary.passedTests ?? 0}/${run.harborSummary.executedTests}`
                 : " pass"
               : ` ${run.harborSummary.status}`}
+            {(run.harborSummary.tamperedPaths?.length ?? 0) > 0
+              ? ` · ${run.harborSummary.tamperedPaths.length} tampered`
+              : run.harborSummary.hostEscapeDetected
+                ? " · escape"
+                : ""}
           </span>
         ) : null}
 
@@ -1882,7 +2179,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
         run.resilience.changeEvents.length > 0 ||
         run.resilience.hedgeDriftSuspended) ? (
         <div
-          className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-sunken/45 px-3 py-2 font-mono text-[10.5px]"
+          className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-sunken/45 px-3 py-2 font-mono text-[10.5px] shadow-[var(--ao-contact)]"
           title={run.resilience.regimeRationale}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -1896,6 +2193,18 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
             </span>
             <span className="text-muted">Regime: {run.resilience.activeRegime}</span>
             <span className="text-subtle">Access: {run.resilience.effectiveWorkspaceAccess}</span>
+            {run.resilience.recoveryDecisions.length > 0 ? (
+              <span
+                data-recovery-count={run.resilience.recoveryDecisions.length}
+                className="rounded bg-cyber-soft/75 px-1.5 py-px font-semibold text-cyber-text tabular-nums"
+                title={run.resilience.recoveryDecisions
+                  .slice(-4)
+                  .map((dec) => `E${dec.epoch}: ${dec.action} — ${dec.rationale}`)
+                  .join(" | ")}
+              >
+                Recoveries {run.resilience.recoveryDecisions.length}
+              </span>
+            ) : null}
             {run.resilience.hedgeDriftSuspended ? (
               <span className="rounded bg-warn-soft/80 px-1.5 py-px font-semibold text-warn-text">Drift-Paused</span>
             ) : null}
@@ -2217,7 +2526,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
             {run.synthesisCoherence ? (
               <span
                 className={cn(
-                  "rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                  "rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums shadow-[var(--rim-top)]",
                   !run.synthesisCoherence.passed
                     ? "bg-warn-soft text-warn-text"
                     : run.synthesisCoherence.repaired
@@ -2236,6 +2545,12 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
                     ? "Repaired"
                     : "Coherent"}{" "}
                 · Unshared Recall {Math.round(run.synthesisCoherence.unsharedEvidenceRecall * 100)}%
+                {run.synthesisCoherence.fragmentationRiskScore > 0
+                  ? ` · Frag ${Math.round(run.synthesisCoherence.fragmentationRiskScore * 100)}%`
+                  : ""}
+                {run.synthesisCoherence.unresolvedFaultLinesCount > 0
+                  ? ` · ${run.synthesisCoherence.unresolvedFaultLinesCount} open fault${run.synthesisCoherence.unresolvedFaultLinesCount === 1 ? "" : "s"}`
+                  : ""}
               </span>
             ) : null}
             <div className="flex items-center gap-1.5">

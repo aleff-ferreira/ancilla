@@ -101,7 +101,7 @@ export function PhaseRail(props: PhaseRailProps) {
               data-phase={entry.name}
               data-has-fail={entry.counts.failed > 0 ? "true" : undefined}
               onClick={onTabClick}
-              className={cn("crew-seg", segmentStatus, isCurrentOpen && "open")}
+              className={cn("crew-seg", segmentStatus, "shadow-[var(--rim-top)]", isCurrentOpen && "open")}
             >
               <span className="lbl">
                 <PhaseIndicatorSymbol phase={entry} stale={stale} />
@@ -113,6 +113,7 @@ export function PhaseRail(props: PhaseRailProps) {
             {nextEntry && !wrapGrid ? (
               <span
                 aria-hidden="true"
+                data-bridge-state={bridgeLive ? "live" : bridgeDone ? "done" : "idle"}
                 className={cn(
                   "crew-rail-bridge",
                   bridgeLive && "live",

@@ -40,7 +40,7 @@ import {
   type RunNeedVM,
   type RunVM,
 } from "../../model/crew.js";
-import { orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
+import { hasHarborIntegrityAlert, orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
 import { isTyping } from "../requests/Requests.js";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Modal, Tip } from "../ui/overlays.js";
 import { Button, IconButton, Kbd, Spinner, cn } from "../ui/primitives.js";
@@ -567,6 +567,8 @@ function OrchestratorEnsembleStrip({
   if (meta.roster.length === 0) {
     return null;
   }
+  const harborAlert = hasHarborIntegrityAlert(meta.harbor);
+  const tamperedCount = meta.harbor?.tamperedPaths?.length ?? 0;
   const badgeText = orchestratorParticipationBadgeText({
     totalSelected: meta.executorCount,
     hasDispatches: meta.hasDispatches,
@@ -577,27 +579,44 @@ function OrchestratorEnsembleStrip({
 
   return (
     <div
-      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2 shadow-[var(--rim-top)]"
+      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2 shadow-[var(--ao-contact)]"
       data-monitor-ensemble="true"
       data-monitor-executor-total={meta.executorCount}
+      data-harbor-alert={harborAlert ? "true" : undefined}
     >
       <div className="flex min-w-0 items-center justify-between gap-2 font-mono text-[10px]">
         <span className="min-w-0 truncate text-muted" title={`Orchestrator Lead: ${meta.leadLabel}`}>
           Lead: <strong className="font-semibold text-fg">{meta.leadLabel}</strong>
         </span>
-        <span
-          data-monitor-participation="true"
-          className={cn(
-            "shrink-0 rounded-full px-1.5 py-px text-[9.5px] font-medium tabular-nums",
-            !meta.hasDispatches
-              ? "bg-brand-soft/60 text-brand-text"
-              : meta.standbyCount === 0
-                ? "bg-ok-soft/65 text-ok-text"
-                : "bg-cyber-soft/70 text-cyber-text",
-          )}
-        >
-          {badgeText}
-        </span>
+        <div className="flex shrink-0 items-center gap-1">
+          {harborAlert ? (
+            <span
+              data-harbor-alert="true"
+              className="inline-flex items-center gap-1 rounded-full border border-danger/50 bg-danger-soft px-1.5 py-px text-[9px] font-semibold text-danger-text"
+              title={
+                meta.harbor?.tamperedPaths?.length
+                  ? `Tampered: ${meta.harbor.tamperedPaths.slice(0, 6).join(", ")}`
+                  : "Host escape or harbor tamper detected"
+              }
+            >
+              <WarningCircleIcon size={10} />
+              {meta.harbor?.hostEscapeDetected ? "Host escape" : `${tamperedCount} tampered`}
+            </span>
+          ) : null}
+          <span
+            data-monitor-participation="true"
+            className={cn(
+              "shrink-0 rounded-full px-1.5 py-px text-[9.5px] font-medium tabular-nums",
+              !meta.hasDispatches
+                ? "bg-brand-soft/60 text-brand-text"
+                : meta.standbyCount === 0
+                  ? "bg-ok-soft/65 text-ok-text"
+                  : "bg-cyber-soft/70 text-cyber-text",
+            )}
+          >
+            {badgeText}
+          </span>
+        </div>
       </div>
       <div className="flex flex-wrap items-center gap-1">
         {meta.roster.map((member) => {

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.0
+
+### New
+
+- **GPU-accelerated SDF+PBR rendering core (`packages/ui/src/rendering/`).** Added a shared offscreen WebGPU and WebGL2 viewport blitter (`renderCompanionStage`), a pooled 8 MiB frame-hash tile cache (`MAX_TILE_CACHE_BYTES`) bounded under a 32 MiB VRAM budget, analytical SDF anti-aliasing, ambient occlusion, soft shadows, and Fresnel chromatic rim dispersion, alongside adaptive `RenderScheduler` quality/DPR hysteresis (`fpsCap`, idle/hidden/reduced-motion pausing) for sustained 60 FPS multi-canvas scaling.
+- **Volumetric interactive companions & 8-band audio spectrum telemetry (`packages/ui/src/components/assistant/companion/`, `packages/ui/src/components/assistant/CompanionHud.tsx`, `apps/android/app/src/main/java/com/ancilla/companion/`).** Delivered volumetric 3D/optical companion stages across Web, Desktop HUD, and Android (`AncillaOrb.kt` single-clock AGSL `RuntimeShader` and Compose `Canvas` parity for API 26–32+, `AvatarForm`/`AvatarMood` presets, and pointer/touch gaze parallax) driven by real 8-band audio spectrum telemetry across Web and Android (`AudioSpectrumAnalyzer`, `VoiceEngine`, `PcmAudioPlayer`, `AudioSource`).
+- **Truthful Orchestrator & Crew parallel intelligence visualizations (`packages/server/src/{companion/routes.ts,server.ts}`, `packages/ui/src/{model/orchestrator.ts,components/orchestrator/,components/crew/}`, `apps/android/app/src/main/java/com/ancilla/companion/ui/runs/OrchestratorFlowCanvas.kt`).** Preserved `artifactId`, `dependsOnArtifacts`, `verifyArtifactId`, `abortedStale`, `claimPool.faultLines`, `hypotheses`, `synthesisCoherence`, `resilience.recoveryDecisions`, and `harborSummary.tamperedPaths` in server companion DTOs; mapped forward dependency/verification conduits, `wave.kind` phase cadences, contested/falsified fault-line tension arcs, synthesis coherence stability, Harbor tamper/escape shields, and positive-delta photon bursts strictly to verified runtime events across Web and Android with zero synthetic fallback edges.
+- **Calibrated OKLCH dimensional surfaces & coherent motion language (`apps/web/src/theme.css`, `packages/ui/src/components/**`, `apps/android/app/src/main/java/com/ancilla/companion/ui/components/AncillaSurfaceEffects.kt`).** Unified surface hierarchy around calibrated OKLCH `.ancilla-surface-{elevated,sunken,glass}` classes and Android `ancillaCardSurface`/`ancillaSunkenSurface`/`ancillaGlassPanel` modifiers, standardized `<300ms` reduced-motion-safe transitions and responsive mobile drawer layout, and aligned Android companion version metadata to `1.0.0`.
+
+### Changed
+
+- **Shared scheduler & offscreen GPU compositing across `Avatar` and `PixelFlow` (`packages/ui/src/components/assistant/companion/Avatar.tsx`, `packages/ui/src/components/ui/PixelFlow.tsx`, `packages/ui/src/rendering/ProceduralCanvas.tsx`).** Routed multi-canvas sigils and studio companions through `prefer2D` shared offscreen blitting without per-canvas swapchain overhead, and migrated `PixelFlow` off standalone RAF loops onto `renderScheduler`.
+- **Android companion single-clock animation & flow parity (`apps/android/app/src/main/java/com/ancilla/companion/`).** Consolidated `AncillaOrb.kt`'s multiple infinite animators onto a single state-gated frame clock respecting `ANIMATOR_DURATION_SCALE`, and aligned `CompanionDtos.kt` and `OrchestratorFlowCanvas.kt` with the desktop runtime-truth contract.
+
+### Fixed
+
+- **Pointer-gaze canvas teardown & WGSL/GLSL shader parity (`packages/ui/src/components/assistant/companion/Avatar.tsx`, `packages/ui/src/rendering/shaders.ts`).** Removed pointer gaze coordinates from `ProceduralCanvas` `redrawKey` so cursor tracking updates dynamically without recreating schedulers or observers, added the missing `disc` SDF branch (`variant == 3`) to `SIGIL_STAGE_WGSL`, and wired `qualityScale` into raymarch step counts.
+- **Synthetic flow edges & straight-line corner highlights (`apps/android/app/src/main/java/com/ancilla/companion/ui/runs/OrchestratorFlowCanvas.kt`, `AncillaSurfaceEffects.kt`).** Removed synthetic fallback edges between unlinked orchestrator columns in `OrchestratorFlowCanvas.kt`, and replaced straight-line top highlights in `AncillaSurfaceEffects.kt` with corner-arc-tracing specular `Path` geometry.
+
 ## 0.52.0
 
 ### New

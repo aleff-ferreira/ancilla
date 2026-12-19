@@ -45,6 +45,7 @@ import com.ancilla.companion.core.security.AndroidKeyStoreSecretStorage
 import com.ancilla.companion.core.security.CredentialStore
 import com.ancilla.companion.core.security.PairedCredentials
 import com.ancilla.companion.core.voice.AncillaVoiceMetrics
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
 import com.ancilla.companion.core.voice.ContinuityLocalInferenceEngine
 import com.ancilla.companion.core.voice.InferenceMessage
 import com.ancilla.companion.core.voice.LiteRtLocalInferenceEngine
@@ -180,6 +181,15 @@ object VoiceLevelSmoother {
         }
         return kotlin.math.sqrt(sumSq / pcm.size).toFloat().coerceIn(0f, 1f)
     }
+
+    fun compute8BandSpectrum(pcm: ShortArray, sampleRate: Int = 16_000): FloatArray =
+        AudioSpectrumAnalyzer.compute8BandFromPcm16(pcm, sampleRate)
+
+    fun compute8BandSpectrum(samples: FloatArray, sampleRate: Int = 16_000): FloatArray =
+        AudioSpectrumAnalyzer.compute8BandFromFloat(samples, sampleRate)
+
+    fun smoothBandsStep(previous: FloatArray, target: FloatArray): FloatArray =
+        AudioSpectrumAnalyzer.smoothBands(previous, target)
 }
 
 private data class ActiveOfflineTurn(
@@ -229,6 +239,12 @@ class CompanionContainer(application: Application) {
 
     private val _speechLevel = MutableStateFlow(0f)
     val speechLevel: StateFlow<Float> = _speechLevel.asStateFlow()
+
+    private val _speechBands = MutableStateFlow(FloatArray(AudioSpectrumAnalyzer.BAND_COUNT))
+    val speechBands: StateFlow<FloatArray> = _speechBands.asStateFlow()
+
+    @Volatile
+    private var wsAudioSampleRate: Int = 24_000
 
     @Volatile
     private var activeSpeakingUtteranceId: Long = 0L
@@ -509,6 +525,7 @@ class CompanionContainer(application: Application) {
 
             is VoiceEngineEvent.SpeakFinished -> {
                 _speechLevel.value = 0f
+                _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                 synchronized(offlineTurnLock) {
                     if (activeOfflineTurn?.clientTurnId == ev.utteranceId) {
                         activeOfflineTurn = null
@@ -528,6 +545,7 @@ class CompanionContainer(application: Application) {
 
             is VoiceEngineEvent.Error -> {
                 _speechLevel.value = 0f
+                _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                 _uiState.update {
                     it.copy(
                         errorMessage = ev.message,
@@ -540,12 +558,19 @@ class CompanionContainer(application: Application) {
             is VoiceEngineEvent.SpeechLevel -> {
                 val target = VoiceLevelSmoother.normalizeRms(ev.rms, ev.speaking)
                 _speechLevel.value = VoiceLevelSmoother.smoothStep(_speechLevel.value, target)
+                val targetBands = if (!ev.speaking && ev.rms < 0.0005f) {
+                    FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+                } else {
+                    ev.bands
+                }
+                _speechBands.value = VoiceLevelSmoother.smoothBandsStep(_speechBands.value, targetBands)
             }
         }
     }
 
     private fun handleOfflineBargeIn(heardPrefix: String) {
-        _speechLevel.value = 0.25f
+        _speechLevel.value = 0f
+        _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
         val currentTurn = synchronized(offlineTurnLock) {
             activeOfflineTurn.also { activeOfflineTurn = null }
         }
@@ -1141,6 +1166,7 @@ class CompanionContainer(application: Application) {
             voiceEngine.stopConnectedAudio()
             activeSpeakingUtteranceId = 0L
             _speechLevel.value = 0f
+            _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
             _uiState.update {
                 it.copy(
                     wsCallActive = false,
@@ -1156,6 +1182,7 @@ class CompanionContainer(application: Application) {
             inferenceEngine.cancel()
             voiceEngine.stopListening()
             _speechLevel.value = 0f
+            _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
             _uiState.update {
                 it.copy(
                     offlineCallActive = false,
@@ -1240,6 +1267,10 @@ class CompanionContainer(application: Application) {
             state.copy(muted = next)
         }
         voiceEngine.setMuted(next)
+        if (next) {
+            _speechLevel.value = 0f
+            _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+        }
         if (_uiState.value.wsCallActive) {
             voiceWsClient.sendControl(VoiceProtocol.ClientMessage.Mute(next))
         }
@@ -1251,7 +1282,8 @@ class CompanionContainer(application: Application) {
             val activeId = activeSpeakingUtteranceId
             voiceWsClient.sendControl(VoiceProtocol.ClientMessage.Interrupt(utterance = activeId, samples = played))
             activeSpeakingUtteranceId = 0L
-            _speechLevel.value = 0.25f
+            _speechLevel.value = 0f
+            _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
             voiceMetrics.markBargeIn(VoiceLatencyMode.CONNECTED_WS, 0, modelId = "desktop")
             _uiState.update {
                 it.copy(
@@ -1657,7 +1689,7 @@ class CompanionContainer(application: Application) {
         }
     }
 
-    private fun handleVoiceWsEvent(ev: VoiceWsEvent) {
+    private suspend fun handleVoiceWsEvent(ev: VoiceWsEvent) {
         when (ev) {
             is VoiceWsEvent.Connected -> {
                 activeSpeakingUtteranceId = 0L
@@ -1673,6 +1705,7 @@ class CompanionContainer(application: Application) {
             is VoiceWsEvent.Control -> {
                 when (val msg = ev.message) {
                     is VoiceProtocol.ServerMessage.Ready -> {
+                        wsAudioSampleRate = msg.sampleRate.coerceAtLeast(8_000)
                         msg.model?.takeIf { it.isNotBlank() }?.let { modelLabel ->
                             _uiState.update { it.copy(activeDesktopModel = modelLabel) }
                         }
@@ -1760,6 +1793,8 @@ class CompanionContainer(application: Application) {
                         if (activeSpeakingUtteranceId == msg.utterance) {
                             activeSpeakingUtteranceId = 0L
                         }
+                        _speechLevel.value = 0f
+                        _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                         voiceEngine.setConnectedSpeaking(false)
                     }
 
@@ -1768,7 +1803,8 @@ class CompanionContainer(application: Application) {
                             activeSpeakingUtteranceId = 0L
                         }
                         voiceEngine.interruptConnectedPlayback()
-                        _speechLevel.value = 0.25f
+                        _speechLevel.value = 0f
+                        _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                         voiceMetrics.markBargeIn(
                             VoiceLatencyMode.CONNECTED_WS,
                             msg.heard.length,
@@ -1819,6 +1855,8 @@ class CompanionContainer(application: Application) {
 
                     is VoiceProtocol.ServerMessage.Ended -> {
                         activeSpeakingUtteranceId = 0L
+                        _speechLevel.value = 0f
+                        _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                         voiceEngine.stopConnectedAudio()
                         _uiState.update {
                             it.copy(
@@ -1834,13 +1872,22 @@ class CompanionContainer(application: Application) {
             }
 
             is VoiceWsEvent.Audio -> {
-                val pcmRms = VoiceLevelSmoother.shortArrayRms(ev.frame.pcm)
-                val target = VoiceLevelSmoother.normalizeRms(pcmRms, speaking = true)
-                _speechLevel.value = VoiceLevelSmoother.smoothStep(_speechLevel.value, target)
-                voiceEngine.playConnectedAudioFrame(ev.frame.pcm) {
-                    val lat = voiceMetrics.markFirstAudio(VoiceLatencyMode.CONNECTED_WS, modelId = "desktop")
-                    if (lat != null) {
-                        _uiState.update { it.copy(endOfSpeechToFirstAudioMs = lat) }
+                if (_uiState.value.muted) {
+                    _speechLevel.value = 0f
+                    _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+                    return
+                }
+                withContext(Dispatchers.Default) {
+                    val pcmRms = VoiceLevelSmoother.shortArrayRms(ev.frame.pcm)
+                    val target = VoiceLevelSmoother.normalizeRms(pcmRms, speaking = true)
+                    _speechLevel.value = VoiceLevelSmoother.smoothStep(_speechLevel.value, target)
+                    val rawBands = VoiceLevelSmoother.compute8BandSpectrum(ev.frame.pcm, wsAudioSampleRate)
+                    _speechBands.value = VoiceLevelSmoother.smoothBandsStep(_speechBands.value, rawBands)
+                    voiceEngine.playConnectedAudioFrame(ev.frame.pcm) {
+                        val lat = voiceMetrics.markFirstAudio(VoiceLatencyMode.CONNECTED_WS, modelId = "desktop")
+                        if (lat != null) {
+                            _uiState.update { it.copy(endOfSpeechToFirstAudioMs = lat) }
+                        }
                     }
                 }
             }
@@ -1848,6 +1895,7 @@ class CompanionContainer(application: Application) {
             is VoiceWsEvent.Closed -> {
                 activeSpeakingUtteranceId = 0L
                 _speechLevel.value = 0f
+                _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                 voiceEngine.stopConnectedAudio()
                 _uiState.update {
                     it.copy(
@@ -1860,6 +1908,7 @@ class CompanionContainer(application: Application) {
             is VoiceWsEvent.Failure -> {
                 activeSpeakingUtteranceId = 0L
                 _speechLevel.value = 0f
+                _speechBands.value = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
                 voiceEngine.stopConnectedAudio()
                 _uiState.update {
                     it.copy(

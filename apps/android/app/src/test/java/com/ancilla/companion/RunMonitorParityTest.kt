@@ -2,14 +2,19 @@ package com.ancilla.companion
 
 import androidx.compose.ui.graphics.Color
 import com.ancilla.companion.core.model.OrchestratorBudgetSummary
+import com.ancilla.companion.core.model.OrchestratorClaimPoolSummary
 import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
 import com.ancilla.companion.core.model.OrchestratorDispatchSummary
 import com.ancilla.companion.core.model.OrchestratorExecutorSummary
+import com.ancilla.companion.core.model.OrchestratorFaultLineSummary
 import com.ancilla.companion.core.model.OrchestratorHarborSummary
+import com.ancilla.companion.core.model.OrchestratorHypothesisSummary
 import com.ancilla.companion.core.model.OrchestratorLeadSummary
 import com.ancilla.companion.core.model.OrchestratorResilienceSummary
 import com.ancilla.companion.core.model.OrchestratorRunSummary
+import com.ancilla.companion.core.model.OrchestratorSynthesisCoherenceSummary
 import com.ancilla.companion.core.model.OrchestratorWaveSummary
+import com.ancilla.companion.ui.runs.FlowEdgeKind
 import com.ancilla.companion.ui.runs.FlowEdgeState
 import com.ancilla.companion.ui.runs.FlowPoint
 import com.ancilla.companion.ui.runs.PhaseCapsuleState
@@ -293,6 +298,7 @@ class RunMonitorParityTest {
                 displayLabel = ex.displayLabel,
                 mode = ex.mode,
                 status = if (i < 5) "running" else "completed",
+                verifyArtifactId = if (i == 0) "art-w3-1" else null,
             )
         }
         val run = OrchestratorRunSummary(
@@ -304,8 +310,8 @@ class RunMonitorParityTest {
             executors = roster,
             waves = listOf(
                 OrchestratorWaveSummary(wave = 1, kind = "dispatch", dispatches = listOf(OrchestratorDispatchSummary("w1-1", "EX-1", status = "completed"))),
-                OrchestratorWaveSummary(wave = 2, kind = "execute", dispatches = listOf(OrchestratorDispatchSummary("w2-1", "EX-1", status = "completed"))),
-                OrchestratorWaveSummary(wave = 3, kind = "refine", dispatches = listOf(OrchestratorDispatchSummary("w3-1", "EX-2", status = "completed"))),
+                OrchestratorWaveSummary(wave = 2, kind = "execute", dispatches = listOf(OrchestratorDispatchSummary("w2-1", "EX-1", status = "completed", artifactId = "art-w2-1"))),
+                OrchestratorWaveSummary(wave = 3, kind = "refine", dispatches = listOf(OrchestratorDispatchSummary("w3-1", "EX-2", status = "completed", artifactId = "art-w3-1", dependsOnArtifacts = listOf("art-w2-1")))),
                 OrchestratorWaveSummary(wave = 4, kind = "verify", dispatches = dispatchesWave4),
             ),
         )
@@ -648,6 +654,156 @@ class RunMonitorParityTest {
         assertEquals(1, priorLayout.hiddenPriorWaves)
         assertEquals(listOf("EX-1"), priorLayout.priorWaveOnlyExecutors.map { it.callsign })
         assertTrue(priorLayout.standbyExecutors.isEmpty())
+    }
+
+    @Test
+    fun `computeLiveFlowLayout emits ZERO synthetic wave-to-wave edges without real artifact lineage`() {
+        val roster = listOf(
+            OrchestratorExecutorSummary("k1", "EX-1", "Model 1"),
+            OrchestratorExecutorSummary("k2", "EX-2", "Model 2"),
+        )
+        val runWithoutDeps = OrchestratorRunSummary(
+            runId = "r-no-synth",
+            status = "running",
+            phase = "executing",
+            wave = 3,
+            maxWaves = 3,
+            executors = roster,
+            waves = listOf(
+                OrchestratorWaveSummary(
+                    wave = 1,
+                    kind = "dispatch",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary("w1-a", "EX-1", status = "completed"),
+                        OrchestratorDispatchSummary("w1-b", "EX-2", status = "completed"),
+                    ),
+                ),
+                OrchestratorWaveSummary(
+                    wave = 2,
+                    kind = "verify",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary("w2-a", "EX-1", status = "completed"),
+                        OrchestratorDispatchSummary("w2-b", "EX-2", status = "completed"),
+                    ),
+                ),
+                OrchestratorWaveSummary(
+                    wave = 3,
+                    kind = "refine",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary("w3-a", "EX-1", status = "running"),
+                    ),
+                ),
+            ),
+        )
+
+        val layout = computeLiveFlowLayout(runWithoutDeps, widthPx = 640f)
+        // Only lead -> wave 0 and last-wave -> synthesis edges may exist; NO wave-to-wave edges may be fabricated
+        val waveToWaveEdges = layout.edges.filter { edge ->
+            edge.edgeKind != FlowEdgeKind.LEAD && edge.edgeKind != FlowEdgeKind.SYNTH
+        }
+        assertTrue(
+            "Expected zero synthetic wave-to-wave edges without dependsOnArtifacts/verifyArtifactId, got $waveToWaveEdges",
+            waveToWaveEdges.isEmpty(),
+        )
+        assertTrue(layout.edges.any { it.edgeKind == FlowEdgeKind.LEAD })
+        assertTrue(layout.edges.any { it.edgeKind == FlowEdgeKind.SYNTH })
+    }
+
+    @Test
+    fun `computeLiveFlowLayout renders real data, verify, abortedStale, and faultLine tension arcs`() {
+        val roster = listOf(
+            OrchestratorExecutorSummary("k1", "EX-1", "Model 1"),
+            OrchestratorExecutorSummary("k2", "EX-2", "Model 2"),
+        )
+        val run = OrchestratorRunSummary(
+            runId = "r-truthful-graph",
+            status = "running",
+            phase = "synthesizing",
+            wave = 2,
+            maxWaves = 3,
+            executors = roster,
+            claimPool = OrchestratorClaimPoolSummary(
+                effectiveIndependentFamilies = 2,
+                faultLines = listOf(
+                    OrchestratorFaultLineSummary(
+                        faultLineId = "fl-1",
+                        topic = "auth-token",
+                        opposingArtifactIds = listOf("art-1", "art-2"),
+                        severity = "high",
+                        status = "open",
+                    ),
+                ),
+            ),
+            hypotheses = listOf(
+                OrchestratorHypothesisSummary(
+                    id = "h1",
+                    statement = "Contested timeout hypothesis",
+                    status = "falsified",
+                    supportingArtifacts = listOf("art-1"),
+                    challengingArtifacts = listOf("art-2"),
+                ),
+            ),
+            synthesisCoherence = OrchestratorSynthesisCoherenceSummary(
+                passed = false,
+                fragmentationRiskScore = 0.72,
+                unresolvedFaultLinesCount = 1,
+                repaired = false,
+            ),
+            waves = listOf(
+                OrchestratorWaveSummary(
+                    wave = 1,
+                    kind = "execute",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary("w1-1", "EX-1", status = "completed", artifactId = "art-1"),
+                        OrchestratorDispatchSummary("w1-2", "EX-2", status = "completed", artifactId = "art-2"),
+                    ),
+                ),
+                OrchestratorWaveSummary(
+                    wave = 2,
+                    kind = "verify",
+                    dispatches = listOf(
+                        OrchestratorDispatchSummary(
+                            dispatchId = "w2-1",
+                            callsign = "EX-1",
+                            status = "completed",
+                            dependsOnArtifacts = listOf("art-1"),
+                            verifyArtifactId = "art-2",
+                        ),
+                        OrchestratorDispatchSummary(
+                            dispatchId = "w2-2",
+                            callsign = "EX-2",
+                            status = "failed",
+                            abortedStale = true,
+                            dependsOnArtifacts = listOf("art-2"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val layout = computeLiveFlowLayout(run, widthPx = 640f)
+        assertTrue(layout.edges.any { it.sourceDispatchId == "w1-1" && it.targetDispatchId == "w2-1" && it.key.startsWith("dep-w1-1-w2-1") })
+        assertTrue(layout.edges.any { it.edgeKind == FlowEdgeKind.VERIFY && it.key.startsWith("verify-w1-2-w2-1") })
+        assertTrue(layout.edges.any { it.state == FlowEdgeState.STALE && it.key.startsWith("dep-w1-2-w2-2") })
+        assertTrue(layout.faultLineArcs.any { it.topic == "auth-token" })
+        assertTrue(layout.faultLineArcs.any { it.isFalsified })
+
+        val tamperedRun = OrchestratorRunSummary(
+            runId = "r-tampered-harbor",
+            status = "failed",
+            harborSummary = OrchestratorHarborSummary(
+                stage = "E_strict",
+                status = "passed",
+                passedTests = 10,
+                executedTests = 10,
+                tamperedPaths = listOf("apps/android/build.gradle.kts"),
+            ),
+        )
+        assertEquals("Tampered", RunMonitorFormatters.harborStatusLabel(tamperedRun))
+        val tamperedKpi = buildRunKpiCells(tamperedRun).first { it.key == "harbor" }
+        assertEquals("Tampered", tamperedKpi.value)
+        assertEquals(RunTone.NEGATIVE, tamperedKpi.tone)
+        assertTrue(tamperedKpi.sub.startsWith("TAMPERED (1)"))
     }
 
     private fun compositeOver(foreground: Color, background: Color): Color {

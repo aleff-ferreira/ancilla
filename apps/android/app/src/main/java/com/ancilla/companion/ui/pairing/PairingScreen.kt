@@ -110,6 +110,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ancilla.companion.ui.components.AncillaHaloMark
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
 import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.theme.AncillaMotion
 import com.ancilla.companion.ui.theme.AncillaRadii
@@ -479,8 +480,10 @@ internal fun PairingScreenContent(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .height(260.dp)
-                                                    .clip(RoundedCornerShape(AncillaRadii.composerOuter))
-                                                    .background(colors.bgSunken),
+                                                    .ancillaSunkenSurface(
+                                                        cornerRadius = AncillaRadii.composerOuter,
+                                                        colors = colors,
+                                                    ),
                                             ) {
                                                 QrScannerPreview(
                                                     onDecoded = { decoded ->

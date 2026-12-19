@@ -39,7 +39,7 @@ function ContextMeterTrigger({ view }: { view: ReturnType<typeof contextMeterVie
 }
 
 function ContextPopoverSurface({ sessionId }: { sessionId: string }) {
-  const surfaceStyle = "pop z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(360px,calc(100dvw-24px))] overflow-y-auto rounded-xl border border-line-strong/75 bg-raised text-fg shadow-pop outline-none";
+  const surfaceStyle = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(360px,calc(100dvw-24px))] overflow-y-auto rounded-xl text-fg shadow-pop outline-none";
   return (<Popover.Portal><Popover.Content side="top" align="end" sideOffset={6} className={surfaceStyle} {...FLOATING}><ContextPanel sessionId={sessionId} /></Popover.Content></Popover.Portal>);
 }
 

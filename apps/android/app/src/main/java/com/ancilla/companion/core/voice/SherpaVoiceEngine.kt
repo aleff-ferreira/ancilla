@@ -186,6 +186,17 @@ class SherpaVoiceEngine(
         get() = modelStorage.resolveSupertonicDir() != null
 
     init {
+        player.setSpectrumListener { rms, bands ->
+            if (_state.value == VoiceEngineState.SPEAKING && captureMode != CaptureMode.CONNECTED_WS) {
+                _events.trySend(
+                    VoiceEngineEvent.SpeechLevel(
+                        rms = rms,
+                        speaking = rms > 0.003f,
+                        bands = bands,
+                    ),
+                )
+            }
+        }
         scope.launch {
             fallbackTts.events.collect { ev ->
                 when (ev) {
@@ -342,6 +353,13 @@ class SherpaVoiceEngine(
             val finalText = finishActiveStreamText()
             captureMode = CaptureMode.NONE
             audioSource.stop()
+            _events.trySend(
+                VoiceEngineEvent.SpeechLevel(
+                    rms = 0f,
+                    speaking = false,
+                    bands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT),
+                ),
+            )
             if (finalText.isNotBlank()) {
                 val eosMs = System.currentTimeMillis()
                 markUserSpeechEnd(eosMs)
@@ -357,6 +375,15 @@ class SherpaVoiceEngine(
     override fun setMuted(muted: Boolean) {
         this.muted = muted
         fallbackTts.setMuted(muted)
+        if (muted) {
+            _events.trySend(
+                VoiceEngineEvent.SpeechLevel(
+                    rms = 0f,
+                    speaking = false,
+                    bands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT),
+                ),
+            )
+        }
     }
 
     override fun speak(utteranceId: String, text: String) {
@@ -766,8 +793,23 @@ class SherpaVoiceEngine(
             if (!muted) {
                 connectedAudioCallback?.invoke(frame)
             }
+            val floatFrame = toFloatArray(frame)
+            val micRms = computeRms(floatFrame)
+            if (!connectedSpeaking) {
+                val micBands = if (!muted && micRms >= 0.0005f) {
+                    audioSource.latestSpectrumBands
+                } else {
+                    FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+                }
+                _events.trySend(
+                    VoiceEngineEvent.SpeechLevel(
+                        rms = micRms,
+                        speaking = !muted && micRms >= 0.015f,
+                        bands = micBands,
+                    ),
+                )
+            }
             if (connectedSpeaking && !muted) {
-                val floatFrame = toFloatArray(frame)
                 val prob = computeVadProb(floatFrame)
                 frameClockMs += 32L
                 val events = synchronized(turnTakerLock) {
@@ -797,17 +839,22 @@ class SherpaVoiceEngine(
         frameClockMs = totalSamplesAfterPush / 16L
         val floatFrame = toFloatArray(frame)
         val rms = computeRms(floatFrame)
+        val bands = if (!muted && rms >= 0.0005f) {
+            audioSource.latestSpectrumBands
+        } else {
+            FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+        }
 
         if (mode == CaptureMode.OFFLINE_PTT) {
             if (pttDown) {
                 feedActiveStreamIfNeeded(frame, floatFrame, totalSamplesAfterPush)
-                _events.trySend(VoiceEngineEvent.SpeechLevel(rms, speaking = true))
+                _events.trySend(VoiceEngineEvent.SpeechLevel(rms, speaking = true, bands = bands))
             }
             return
         }
 
         val prob = computeVadProb(floatFrame)
-        _events.trySend(VoiceEngineEvent.SpeechLevel(rms, speaking = prob >= 0.50f))
+        _events.trySend(VoiceEngineEvent.SpeechLevel(rms, speaking = prob >= 0.50f, bands = bands))
 
         val turnEvents = synchronized(turnTakerLock) {
             turnTaker.frame(frameClockMs, prob)

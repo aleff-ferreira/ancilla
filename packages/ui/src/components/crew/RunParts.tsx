@@ -171,7 +171,15 @@ export function Spine({ segs, label, className }: SpineProps) {
   const fresh = useFresh(packed.map((seg) => ({ key: seg.key, on: seg.tone === "done" })));
   const done = segs.filter((seg) => seg.tone === "done").length;
   return (
-    <div className={cn("run-spine", className)} role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={segs.length} aria-valuenow={done} aria-valuetext={`${done} of ${segs.length}`}>
+    <div
+      className={cn("run-spine shadow-[inset_0_1px_1px_oklch(0_0_0/0.12)]", className)}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={segs.length}
+      aria-valuenow={done}
+      aria-valuetext={`${done} of ${segs.length}`}
+    >
       {packed.map((seg) => (
         <i key={seg.key} className={cn(seg.tone, fresh.has(seg.key) && "fresh")} style={seg.n > 1 ? { flexGrow: seg.n } : undefined} title={seg.label || undefined}>
           <b className="dn" />
@@ -254,7 +262,7 @@ export function PlanSteps({ view }: { view: TaskPlanView }) {
         const running = item.status === "inProgress" && view.animate;
         const cls = item.status === "completed" ? "done" : running ? "live" : item.status === "failed" ? "fail" : "";
         return (
-          <li key={`${index}:${item.text}`} className={cls} aria-current={running ? "step" : undefined}>
+          <li key={`${index}:${item.text}`} className={cls} style={running ? { boxShadow: "var(--rim-top)" } : undefined} aria-current={running ? "step" : undefined}>
             <span className="mk">
               <StepMark status={item.status} plan={view} fresh={fresh.has(`${index}:${item.text}`)} />
             </span>

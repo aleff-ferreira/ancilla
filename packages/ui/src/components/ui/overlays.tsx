@@ -27,7 +27,7 @@ export const MenuTrigger = DropdownMenu.Trigger;
 export const MenuRadioGroup = DropdownMenu.RadioGroup;
 export const MenuSub = DropdownMenu.Sub;
 
-const MENU_BOX_STYLE = "pop glass-surface z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl border border-[var(--rim-border)] p-1.5 text-sm text-fg shadow-pop outline-none";
+const MENU_BOX_STYLE = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl p-1.5 text-sm text-fg shadow-pop outline-none";
 const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-[background-color,color] duration-120 ease-[var(--ease-out)] data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function guardCloseAutoFocus(evt: Event) {
@@ -136,7 +136,7 @@ function ScrimOverlay() {
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };
 
 export function Sheet({ open, onOpenChange, title, description, children, className }: SheetProps) {
-  const sheetContainerClass = cn("sheet-in fixed inset-y-0 right-0 z-[var(--z-modal)] flex w-[min(560px,100vw)] flex-col border-l border-[var(--rim-border)] bg-raised text-fg shadow-pop outline-none", className);
+  const sheetContainerClass = cn("sheet-in ancilla-surface-elevated fixed inset-y-0 right-0 z-[var(--z-modal)] flex w-[min(560px,100vw)] flex-col border-0 border-l border-[var(--rim-border)] text-fg shadow-pop outline-none", className);
   const descMarkup = description ? (
     <RDialog.Description className="mt-0.5 text-xs text-pretty text-muted">{description}</RDialog.Description>
   ) : (
@@ -162,7 +162,7 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
 
 export type ModalProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string; hideTitle?: boolean; bare?: boolean };
 
-const MODAL_BASE_CLASS = "modal-pop glass-surface fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl border border-[var(--rim-border)] text-fg shadow-pop outline-none";
+const MODAL_BASE_CLASS = "modal-pop ancilla-surface-glass fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl text-fg shadow-pop outline-none";
 
 export function Modal({ open, onOpenChange, title, description, children, className, hideTitle, bare }: ModalProps) {
   function guardAutoFocus(evt: Event) {

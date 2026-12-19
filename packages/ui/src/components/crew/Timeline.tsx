@@ -1189,13 +1189,13 @@ export function Timeline(props: TimelineProps) {
       className="shrink-0 border-b border-line"
       data-collapsed={collapsed || undefined}
     >
-      <div className="flex h-[30px] items-center gap-2 pr-4 pl-3">
-        <button
-          type="button"
-          aria-expanded={!collapsed}
-          onClick={onToggle}
-          className="-ml-1 inline-flex h-6 items-center gap-2 rounded-md px-1 text-xs font-medium text-muted hover:bg-hover hover:text-fg"
-        >
+      <div className="flex h-[30px] items-center gap-2 pr-4 pl-3 shadow-[var(--rim-top)]">
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={onToggle}
+            className="-ml-1 inline-flex h-6 items-center gap-2 rounded-md px-1 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+          >
           <span className="flex w-3 justify-center text-subtle">
             {collapsed ? <CaretRightIcon size={11} /> : <CaretDownIcon size={11} />}
           </span>

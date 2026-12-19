@@ -128,6 +128,7 @@ import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.UtteranceRecord
 import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.core.network.ConnectionMode
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.AncillaHaloMark
@@ -137,7 +138,9 @@ import com.ancilla.companion.ui.components.RollingDigits
 import com.ancilla.companion.ui.components.SwapIcon
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
 import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaGlassPanel
 import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.preview.PreviewFixtures
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
@@ -281,6 +284,7 @@ fun VoiceCallScreen(
     speechLevelProvider: () -> Float = { 0f },
     onClearError: () -> Unit = {},
     onClearStatus: () -> Unit = {},
+    speechBandsProvider: () -> FloatArray = { FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) },
 ) {
     VoiceCallScreenContent(
         state = state,
@@ -293,6 +297,7 @@ fun VoiceCallScreen(
         onDecideApproval = onDecideApproval,
         onOpenModelManager = onOpenModelManager,
         speechLevelProvider = speechLevelProvider,
+        speechBandsProvider = speechBandsProvider,
         onClearError = onClearError,
         onClearStatus = onClearStatus,
         initialDraft = "",
@@ -315,6 +320,7 @@ internal fun VoiceCallScreenContent(
     onClearError: () -> Unit = {},
     onClearStatus: () -> Unit = {},
     initialDraft: String = "",
+    speechBandsProvider: () -> FloatArray = { FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) },
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -562,6 +568,8 @@ internal fun VoiceCallScreenContent(
                     isMuted = state.muted,
                     bargeInTick = state.bargeInTick,
                     speechLevelProvider = speechLevelProvider,
+                    speechBandsProvider = speechBandsProvider,
+                    avatarConfig = state.profile.character.avatar,
                     partialTranscript = if (!useCompactOrb) state.partialTranscript else "",
                     compact = useCompactOrb,
                     hasError = state.errorMessage != null,
@@ -612,6 +620,8 @@ internal fun VoiceCallScreenContent(
                             isMuted = state.muted,
                             bargeInTick = state.bargeInTick,
                             speechLevelProvider = speechLevelProvider,
+                            speechBandsProvider = speechBandsProvider,
+                            avatarConfig = state.profile.character.avatar,
                             partialTranscript = "",
                             compact = true,
                             hasError = state.errorMessage != null,
@@ -1762,11 +1772,13 @@ private fun ApprovalCard(
             )
 
             if (item.detail.isNotBlank()) {
-                Surface(
-                    color = colors.bgSunken,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier.fillMaxWidth(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .ancillaSunkenSurface(
+                            cornerRadius = 10.dp,
+                            colors = colors,
+                        ),
                 ) {
                     Text(
                         text = item.detail,

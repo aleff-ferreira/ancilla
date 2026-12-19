@@ -454,5 +454,13 @@ class RunMonitorAndOrchestratorParityE2ETest {
         assertEquals("In-Place", runs[2].txnBadgeLabel())
         assertEquals("Escape", RunMonitorFormatters.harborStatusLabel(runs[2]))
         assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.harborTone(runs[2].harborSummary?.status, runs[2].harborSummary!!.hostEscapeDetected))
+
+        // Tampered paths surface negative harbor tone even before host escape flag is set
+        val tampered = OrchestratorHarborSummary(
+            status = "passed",
+            hostEscapeDetected = false,
+            tamperedPaths = listOf("packages/core/src/index.ts"),
+        )
+        assertEquals(RunTone.NEGATIVE, RunMonitorFormatters.harborTone(tampered.status, tampered.hostEscapeDetected || tampered.tamperedPaths.isNotEmpty()))
     }
 }

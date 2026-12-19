@@ -74,6 +74,7 @@ import com.ancilla.companion.core.model.ResidentInstanceView
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.RollingDigits
 import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
@@ -854,11 +855,13 @@ internal fun ProviderDetailSheetContent(
             )
         }
 
-        Surface(
-            color = colors.bgSunken,
-            shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
-            border = BorderStroke(1.dp, colors.border),
-            modifier = Modifier.fillMaxWidth(),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .ancillaSunkenSurface(
+                    cornerRadius = AncillaRadii.phaseCapsule,
+                    colors = colors,
+                ),
         ) {
             Column(
                 modifier = Modifier.padding(12.dp),
@@ -892,11 +895,13 @@ internal fun ProviderDetailSheetContent(
             }
         }
 
-        Surface(
-            color = colors.bgSunken,
-            shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
-            border = BorderStroke(1.dp, colors.border),
-            modifier = Modifier.fillMaxWidth(),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .ancillaSunkenSurface(
+                    cornerRadius = AncillaRadii.phaseCapsule,
+                    colors = colors,
+                ),
         ) {
             Column(
                 modifier = Modifier.padding(12.dp),
@@ -1079,7 +1084,7 @@ internal fun TailnetFleetCard(
                             }
                         }
                     }
-                    val maxQueue = maxOf(fleet?.queueDepth ?: 0, localRuntime?.queueDepth ?: 0)
+                    val maxQueue = maxOf(fleet.queueDepth, localRuntime?.queueDepth ?: 0)
                     if (maxQueue > 0) {
                         SettingsAccentPill(
                             label = "$maxQueue queued",

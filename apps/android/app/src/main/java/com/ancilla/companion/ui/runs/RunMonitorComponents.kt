@@ -49,9 +49,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.ui.components.RollingDigits
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
@@ -162,22 +165,22 @@ internal fun RunProgressConduit(
     val reducedMotion = rememberAncillaReducedMotion()
     val isLive = run.isLive
 
-    val sweepT = if (isLive && !inspection && !reducedMotion) {
-        val transition = rememberInfiniteTransition(label = "run_conduit_sweep")
-        val t by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1500, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "conduit_sweep_t",
-        )
-        t
-    } else if (inspection && isLive) {
-        0.45f
-    } else {
-        0f
+    var sweepT by remember(run.runId) { mutableFloatStateOf(if (inspection && isLive) 0.45f else 0f) }
+    LaunchedEffect(isLive, inspection, reducedMotion, run.runId) {
+        if (!isLive || inspection || reducedMotion) {
+            sweepT = if (inspection && isLive) 0.45f else 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                    sweepT = (sweepT + dt / 1.5f) % 1f
+                }
+                lastNs = frameNs
+            }
+        }
     }
 
     val trackBg = colors.bgSunken.copy(alpha = 0.88f).compositeOver(colors.bgRaised)
@@ -454,7 +457,10 @@ internal fun buildRunKpiCells(
 
     // 4. Harbor
     val harborVal = RunMonitorFormatters.harborStatusLabel(run)
-    val harborTone = RunMonitorFormatters.harborTone(harbor?.status, harbor?.hostEscapeDetected == true)
+    val harborTone = RunMonitorFormatters.harborTone(
+        status = harbor?.status,
+        hostEscapeDetected = harbor?.hostEscapeDetected == true || harbor?.tamperedPaths?.isNotEmpty() == true,
+    )
     val harborSub = harbor?.let {
         val base = if (it.passedTests != null && it.executedTests != null) {
             val baseStr = it.baselineTests?.let { b -> " (base $b)" }.orEmpty()
@@ -464,7 +470,11 @@ internal fun buildRunKpiCells(
         } else {
             it.stage
         }
-        if (it.hostEscapeDetected) "ESCAPE · $base" else base
+        when {
+            it.hostEscapeDetected -> "ESCAPE · $base"
+            it.tamperedPaths.isNotEmpty() -> "TAMPERED (${it.tamperedPaths.size}) · $base"
+            else -> base
+        }
     } ?: (run.txnBadgeLabel() ?: run.txnMode ?: "direct")
     cells.add(
         RunKpiCellModel(
@@ -764,22 +774,25 @@ internal fun PhaseRail(
     val inspection = LocalInspectionMode.current
     val reducedMotion = rememberAncillaReducedMotion()
 
-    val surgeT = if (items.any { it.state == PhaseCapsuleState.LIVE } && !inspection && !reducedMotion) {
-        val transition = rememberInfiniteTransition(label = "phase_rail_surge")
-        val t by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2200, easing = AncillaMotion.EaseInOut),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "phase_surge_t",
-        )
-        t
-    } else if (inspection) {
-        0.5f
-    } else {
-        0f
+    val hasLiveCapsule = items.any { it.state == PhaseCapsuleState.LIVE }
+    var surgeT by remember { mutableFloatStateOf(if (inspection) 0.5f else 0f) }
+    LaunchedEffect(hasLiveCapsule, inspection, reducedMotion) {
+        if (!hasLiveCapsule || inspection || reducedMotion) {
+            surgeT = if (inspection) 0.5f else 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        var raw = 0f
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                    raw = (raw + dt / 2.2f) % 1f
+                    surgeT = AncillaMotion.EaseInOut.transform(raw)
+                }
+                lastNs = frameNs
+            }
+        }
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
@@ -1234,12 +1247,15 @@ internal fun RunTimelinePanel(
     val reducedMotion = rememberAncillaReducedMotion()
     val elapsedMs = resolveRunElapsedMs(run)
 
-    Surface(
-        color = colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, colors.border),
+    Box(
         modifier = modifier
             .fillMaxWidth()
+            .ancillaSunkenSurface(
+                cornerRadius = 12.dp,
+                containerColor = colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised),
+                borderColor = colors.border,
+                colors = colors,
+            )
             .then(if (reducedMotion) Modifier else Modifier.animateContentSize(AncillaMotion.SpatialGentleSize)),
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {

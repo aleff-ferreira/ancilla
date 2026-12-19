@@ -486,7 +486,7 @@ function ThreadHeader(props: {
     }
   };
 
-  return ( <header data-drag-region {...dragAreaProps} className="@container flex h-12 shrink-0 items-center gap-1 overflow-hidden border-b border-line/80 bg-bg/85 px-2.5 shadow-[var(--rim-top)] backdrop-blur-md @min-[640px]:gap-1.5 @min-[640px]:px-4">
+  return ( <header data-drag-region {...dragAreaProps} className="@container ancilla-surface-glass flex h-12 shrink-0 items-center gap-1 overflow-hidden rounded-none border-x-0 border-t-0 border-b border-line/80 px-2.5 @min-[640px]:gap-1.5 @min-[640px]:px-4">
       <TrafficLightSpacer />
       <SidebarToggle />
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-1">

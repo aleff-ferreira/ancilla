@@ -59,7 +59,7 @@ function SystemTelemetryStrip({
         type="button"
         onClick={() => ctrl.navigate({ kind: "settings" })}
         title="Open provider and connection settings"
-        className="inline-flex h-7 max-w-full items-center gap-2 rounded-full border border-line/80 bg-raised/80 px-3 text-xs text-muted shadow-[var(--ao-contact)] backdrop-blur-md transition-[border-color,background-color,color,transform] duration-150 hover:border-brand-line/60 hover:bg-raised hover:text-fg active:scale-[0.985]"
+        className="ancilla-surface-glass inline-flex h-7 max-w-full items-center gap-2 rounded-full px-3 text-xs text-muted transition-[border-color,background-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line/60 hover:text-fg active:scale-[0.985]"
       >
         <span className="telemetry-dot size-1.5 shrink-0 rounded-full bg-brand" aria-hidden="true" />
         <span className="font-mono text-[10.5px] font-semibold tracking-[0.09em] text-fg/85 uppercase">
@@ -212,7 +212,7 @@ function RecentThreadCard({
             <button
               type="button"
               onClick={() => onLaunch(item.sessionId)}
-              className="group/recent flex h-10 w-full items-center gap-3 rounded-xl border border-line/65 bg-raised/65 px-3.5 text-left shadow-[var(--rim-top)] backdrop-blur-sm transition-[background-color,border-color,box-shadow,color,transform] duration-150 hover:border-brand-line/55 hover:bg-raised/95 hover:shadow-[var(--ao-contact)] active:scale-[0.995]"
+              className="group/recent ancilla-surface-elevated flex h-10 w-full items-center gap-3 rounded-xl px-3.5 text-left transition-[background-color,border-color,box-shadow,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line/55 hover:bg-hover active:scale-[0.995]"
             >
               <span className="flex-1 min-w-0 truncate text-sm text-muted transition-colors group-hover/recent:text-fg">{item.title}</span>
               <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{relativeTime(item.activityAt, clockNow)}</span>

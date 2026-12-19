@@ -20,7 +20,7 @@ export function WriteCardView(props: { card: AssistantWriteCard; busy?: boolean;
   const { card } = props;
   const kind = KIND[card.class];
   return (
-    <div role="group" aria-label={`A change the assistant wants to make in ${card.connectorName}`} className="w-full space-y-2.5 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-[var(--ao-contact)]">
+    <div role="group" aria-label={`A change the assistant wants to make in ${card.connectorName}`} className="ancilla-surface-elevated w-full space-y-2.5 rounded-xl p-3.5">
       <div className="space-y-1">
         <p className="flex flex-wrap items-center gap-2 text-xs text-muted">
           <span>The assistant wants to</span>

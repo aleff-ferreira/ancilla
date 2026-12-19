@@ -118,7 +118,7 @@ function GoalProgressIndicator({ percent, tone }: { percent: number; tone: GoalT
   const rounded = Math.round(percent);
   return (
     <div role="progressbar" aria-label="Goal progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={rounded} className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-active shadow-[inset_0_1px_1px_oklch(0_0_0/0.08)]">
-      <div className={cn("h-full rounded-full shadow-[var(--rim-top)] transition-[width] duration-300 ease-out", resolveProgressFill(tone))} style={{ width: `${percent}%` }} />
+      <div className={cn("h-full rounded-full shadow-[var(--rim-top)] transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]", resolveProgressFill(tone))} style={{ width: `${percent}%` }} />
     </div>
   );
 }

@@ -307,7 +307,7 @@ import {
 } from "./subscriptionQuota.js";
 import { ensureMuseStorage, inspectMuseStorage, repairMuseStorage, type MuseStorageDiagnosis, type MuseStorageOptions } from "./museStorage.js";
 
-export const ANCILLA_VERSION = "0.52.0";
+export const ANCILLA_VERSION = "1.0.0";
 
 /** Information describing why and how a host process exited. */
 export interface HostExit {
@@ -5872,11 +5872,63 @@ export class AncillaServer {
   private sanitizeOrchestratorRun(v: OrchestratorRunView): CompanionOrchestratorRunSummary {
     const session = this.store.getSession(v.sessionId);
     const artifactByDispatch = new Map<string, string | null>();
+    const artifactIdByDispatch = new Map<string, string>();
     for (const art of v.blackboard ?? []) {
+      if (!art || typeof art !== "object") continue;
       if (art.dispatchId && art.verdict) {
         artifactByDispatch.set(art.dispatchId, art.verdict);
       }
+      if (art.dispatchId && art.artifactId) {
+        artifactIdByDispatch.set(art.dispatchId, art.artifactId);
+      }
     }
+    const clampUnit = (n: unknown, fallback = 0): number =>
+      typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : fallback;
+    const clampNonNegInt = (n: unknown, fallback = 0): number =>
+      typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
+    const sanitizeId = (raw: unknown): string | null => {
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim().slice(0, 64);
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    const sanitizeIdList = (raw: unknown, maxItems: number): string[] => {
+      if (!Array.isArray(raw)) return [];
+      const out: string[] = [];
+      for (const item of raw) {
+        const clean = sanitizeId(item);
+        if (clean) {
+          out.push(clean);
+          if (out.length >= maxItems) break;
+        }
+      }
+      return out;
+    };
+    const sanitizeRelativePath = (raw: unknown): string | null => {
+      if (typeof raw !== "string") return null;
+      let clean = raw.trim().replace(/\\/g, "/");
+      if (!clean) return null;
+      clean = clean
+        .replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~")
+        .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/i, "~");
+      if (clean.startsWith("/")) {
+        const parts = clean.split("/").filter(Boolean);
+        clean = parts.length > 3 ? `.../${parts.slice(-3).join("/")}` : parts.join("/");
+      }
+      return clean.slice(0, 160) || null;
+    };
+
+    const tamperedPaths: string[] = [];
+    const rawTamperedPaths = Array.isArray(v.harborSummary?.tamperedPaths)
+      ? v.harborSummary.tamperedPaths
+      : [];
+    for (const p of rawTamperedPaths) {
+      const clean = sanitizeRelativePath(p);
+      if (clean) {
+        tamperedPaths.push(clean);
+        if (tamperedPaths.length >= 32) break;
+      }
+    }
+
     return {
       runId: v.runId,
       sessionId: v.sessionId,
@@ -5893,32 +5945,43 @@ export class AncillaServer {
         providerId: v.blueprint?.orchestrator?.providerId ?? v.config?.orchestrator?.providerId ?? "api",
         locality: v.blueprint?.orchestrator?.locality ?? "cloud",
       },
-      executors: (v.blueprint?.executors ?? []).map((ex) => ({
-        agentKey: ex.agentKey,
-        callsign: ex.callsign,
-        displayLabel: ex.displayLabel,
-        providerId: ex.providerId,
-        locality: ex.locality,
-        mode: ex.executionMode,
-        hasVision: Boolean(ex.profile?.hasVision),
-      })),
-      waves: (v.waves ?? []).map((w) => ({
-        wave: w.wave,
-        kind: w.kind,
-        goal: (w.goal ?? "").slice(0, 200),
-        dispatches: (w.dispatches ?? []).map((d) => ({
-          dispatchId: d.dispatchId,
-          callsign: d.callsign,
-          displayLabel: d.displayLabel,
-          mode: d.mode,
-          status: d.status,
-          activity: d.activity ? d.activity.slice(0, 180) : null,
-          toolCalls: d.toolCalls ?? 0,
-          verdict: artifactByDispatch.get(d.dispatchId) ?? null,
-          error: d.error ? d.error.slice(0, 200) : null,
+      executors: (Array.isArray(v.blueprint?.executors) ? v.blueprint.executors : [])
+        .filter((ex): ex is NonNullable<typeof ex> => Boolean(ex) && typeof ex === "object")
+        .map((ex) => ({
+          agentKey: ex.agentKey,
+          callsign: ex.callsign,
+          displayLabel: ex.displayLabel,
+          providerId: ex.providerId,
+          locality: ex.locality,
+          mode: ex.executionMode,
+          hasVision: Boolean(ex.profile?.hasVision),
         })),
-      })),
-      synergiesTriggered: (v.synergiesTriggered ?? []).slice(0, 12),
+      waves: (Array.isArray(v.waves) ? v.waves : [])
+        .filter((w): w is NonNullable<typeof w> => Boolean(w) && typeof w === "object")
+        .map((w) => ({
+          wave: w.wave,
+          kind: w.kind,
+          goal: typeof w.goal === "string" ? w.goal.slice(0, 200) : "",
+          dispatches: (Array.isArray(w.dispatches) ? w.dispatches : [])
+            .filter((d): d is NonNullable<typeof d> => Boolean(d) && typeof d === "object")
+            .map((d) => ({
+              dispatchId: d.dispatchId,
+              callsign: d.callsign,
+              displayLabel: d.displayLabel,
+              mode: d.mode,
+              status: d.status,
+              activity: typeof d.activity === "string" ? d.activity.slice(0, 180) : null,
+              toolCalls: clampNonNegInt(d.toolCalls),
+              verdict: artifactByDispatch.get(d.dispatchId) ?? null,
+              error: typeof d.error === "string" ? d.error.slice(0, 200) : null,
+              artifactId: sanitizeId(d.artifactId) ?? sanitizeId(artifactIdByDispatch.get(d.dispatchId)),
+              dependsOnArtifacts: sanitizeIdList(d.dependsOnArtifacts, 16),
+              verifyArtifactId: sanitizeId(d.verifyArtifactId),
+              abortedStale: Boolean(d.abortedStale),
+              outputTokens: clampNonNegInt(d.usage?.outputTokens),
+            })),
+        })),
+      synergiesTriggered: (Array.isArray(v.synergiesTriggered) ? v.synergiesTriggered : []).slice(0, 12),
       convergence: v.convergence
         ? {
             score: v.convergence.score,
@@ -5934,13 +5997,28 @@ export class AncillaServer {
           }
         : null,
       resilience: v.resilience
-        ? {
-            stateEpoch: v.resilience.stateEpoch,
-            activeRegime: v.resilience.activeRegime,
-            validUnderLatestState: v.resilience.validUnderLatestState,
-            recoveryCount: v.resilience.recoveryDecisions?.length ?? 0,
-            hedgeDriftSuspended: v.resilience.hedgeDriftSuspended,
-          }
+        ? (() => {
+            const validDecisions = (Array.isArray(v.resilience.recoveryDecisions) ? v.resilience.recoveryDecisions : []).filter(
+              (dec): dec is NonNullable<typeof dec> => Boolean(dec) && typeof dec === "object",
+            );
+            return {
+              stateEpoch: v.resilience.stateEpoch,
+              activeRegime: v.resilience.activeRegime,
+              validUnderLatestState: v.resilience.validUnderLatestState,
+              recoveryCount: validDecisions.length,
+              hedgeDriftSuspended: v.resilience.hedgeDriftSuspended,
+              recoveryDecisions: validDecisions.slice(-16).map((dec) => ({
+                epoch: clampNonNegInt(dec.epoch, 1),
+                action: typeof dec.action === "string" ? dec.action.trim().slice(0, 48) : "",
+                blastRadius:
+                  typeof dec.blastRadius === "number" && Number.isFinite(dec.blastRadius)
+                    ? Math.max(0, dec.blastRadius)
+                    : 0,
+                rationale: typeof dec.rationale === "string" ? dec.rationale.trim().slice(0, 200) : "",
+                timestamp: typeof dec.timestamp === "string" ? dec.timestamp.slice(0, 64) : "",
+              })),
+            };
+          })()
         : null,
       txnMode: v.txnMode ?? null,
       harborSummary: v.harborSummary
@@ -5952,6 +6030,7 @@ export class AncillaServer {
             baselineTests: v.harborSummary.baselineTests ?? null,
             hostEscapeDetected: Boolean(v.harborSummary.hostEscapeDetected),
             durationMs: v.harborSummary.durationMs ?? 0,
+            tamperedPaths,
           }
         : null,
       budgetLedger: v.budgetLedger
@@ -5963,6 +6042,58 @@ export class AncillaServer {
             exceeded: Boolean(v.budgetLedger.exceeded),
           }
         : null,
+      claimPool: v.claimPool
+        ? {
+            faultLines: (Array.isArray(v.claimPool.faultLines) ? v.claimPool.faultLines : [])
+              .filter((fl): fl is NonNullable<typeof fl> => Boolean(fl) && typeof fl === "object")
+              .slice(0, 24)
+              .map((fl) => {
+                const rawClaim = (fl as { topic?: unknown; claim?: unknown }).topic ?? (fl as { claim?: unknown }).claim;
+                return {
+                  faultLineId: sanitizeId(fl.faultLineId) ?? "",
+                  topic: typeof rawClaim === "string" ? rawClaim.trim().slice(0, 180) : "",
+                  opposingArtifactIds: sanitizeIdList(fl.opposingArtifactIds, 12),
+                  severity: typeof fl.severity === "string" ? fl.severity.trim().slice(0, 24) : "medium",
+                  status: typeof fl.status === "string" ? fl.status.trim().slice(0, 24) : "open",
+                  resolutionSummary:
+                    typeof fl.resolutionSummary === "string"
+                      ? fl.resolutionSummary.trim().slice(0, 180) || null
+                      : null,
+                };
+              }),
+            effectiveIndependentFamilies: clampNonNegInt(v.claimPool.effectiveIndependentFamilies),
+          }
+        : null,
+      hypotheses: (Array.isArray(v.hypotheses) ? v.hypotheses : [])
+        .filter((h): h is NonNullable<typeof h> => Boolean(h) && typeof h === "object")
+        .slice(0, 16)
+        .map((h) => {
+          const rawStmt = (h as { statement?: unknown; claim?: unknown }).statement ?? (h as { claim?: unknown }).claim;
+          return {
+            id: sanitizeId(h.id) ?? "",
+            statement: typeof rawStmt === "string" ? rawStmt.trim().slice(0, 240) : "",
+            status: typeof h.status === "string" ? h.status.trim().slice(0, 24) : "proposed",
+            supportingArtifacts: sanitizeIdList(h.supportingArtifacts, 12),
+            challengingArtifacts: sanitizeIdList(h.challengingArtifacts, 12),
+          };
+        }),
+      synthesisCoherence: v.synthesisCoherence
+        ? {
+            passed: Boolean(v.synthesisCoherence.passed),
+            fragmentationRiskScore: clampUnit(v.synthesisCoherence.fragmentationRiskScore),
+            unsharedEvidenceRecall: clampUnit(v.synthesisCoherence.unsharedEvidenceRecall, 1),
+            unresolvedFaultLinesCount: clampNonNegInt(v.synthesisCoherence.unresolvedFaultLinesCount),
+            detectedIssues: (Array.isArray(v.synthesisCoherence.detectedIssues)
+              ? v.synthesisCoherence.detectedIssues
+              : []
+            )
+              .slice(0, 12)
+              .map((issue) => (typeof issue === "string" ? issue.trim().slice(0, 200) : ""))
+              .filter(Boolean),
+            repaired: Boolean(v.synthesisCoherence.repaired),
+          }
+        : null,
+      outputTokens: clampNonNegInt(v.usage?.outputTokens),
       synthesisPreview: v.synthesis ? v.synthesis.trim().slice(0, 600) : null,
       failure: v.failure ? v.failure.trim().slice(0, 300) : null,
       createdAt: v.createdAt,

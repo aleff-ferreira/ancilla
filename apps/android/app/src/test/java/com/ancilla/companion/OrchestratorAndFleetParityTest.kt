@@ -942,4 +942,163 @@ class OrchestratorAndFleetParityTest {
         checkScheme("Dark", AncillaDarkExtendedColors, AncillaDarkColors.onError)
         checkScheme("Light", AncillaLightExtendedColors, AncillaLightColors.onError)
     }
+
+    @Test
+    fun orchestratorRunNormalizerParsesM3LineageClaimPoolSynthesisCoherenceAndHarborTampering() {
+        val rawJson = """
+            {
+              "runId": "run-m3-parity",
+              "sessionId": "sess-9",
+              "status": "running",
+              "phase": "synthesizing",
+              "wave": 2,
+              "maxWaves": 4,
+              "outputTokens": 4820,
+              "claimPool": {
+                "effectiveIndependentFamilies": 2,
+                "faultLines": [
+                  {
+                    "faultLineId": "fl-1",
+                    "topic": "lock-order",
+                    "opposingArtifactIds": ["art-1", "art-2"],
+                    "severity": "high",
+                    "status": "open"
+                  }
+                ]
+              },
+              "hypotheses": [
+                {
+                  "id": "hyp-1",
+                  "statement": "Race condition in queue flush",
+                  "status": "supported",
+                  "supportingArtifacts": ["art-1"],
+                  "challengingArtifacts": []
+                },
+                {
+                  "id": "hyp-2",
+                  "statement": "Single-thread scheduler prevents overlap",
+                  "status": "falsified",
+                  "supportingArtifacts": [],
+                  "challengingArtifacts": ["art-2"]
+                }
+              ],
+              "synthesisCoherence": {
+                "passed": false,
+                "fragmentationRiskScore": 0.64,
+                "unsharedEvidenceRecall": 0.28,
+                "unresolvedFaultLinesCount": 1,
+                "detectedIssues": ["Claim lock-order unresolved between EX-1 and EX-2"],
+                "repaired": false
+              },
+              "harborSummary": {
+                "status": "failed",
+                "passedTests": 12,
+                "executedTests": 14,
+                "hostEscapeDetected": false,
+                "tamperedPaths": ["apps/android/build.gradle.kts"]
+              },
+              "resilience": {
+                "stateEpoch": 7,
+                "recoveryCount": 2,
+                "recoveryDecisions": [
+                  {
+                    "epoch": 7,
+                    "action": "hedge",
+                    "blastRadius": 1,
+                    "rationale": "Slow verifier turnaround",
+                    "timestamp": "2026-12-18T12:00:00Z"
+                  }
+                ]
+              },
+              "waves": [
+                {
+                  "wave": 1,
+                  "kind": "execute",
+                  "dispatches": [
+                    {
+                      "dispatchId": "d-1",
+                      "callsign": "EX-1",
+                      "status": "completed",
+                      "artifactId": "art-1",
+                      "outputTokens": 1200
+                    }
+                  ]
+                },
+                {
+                  "wave": 2,
+                  "kind": "verify",
+                  "dispatches": [
+                    {
+                      "dispatchId": "d-2",
+                      "callsign": "EX-2",
+                      "status": "failed",
+                      "artifactId": "art-2",
+                      "dependsOnArtifacts": ["art-1"],
+                      "verifyArtifactId": "art-1",
+                      "abortedStale": true
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = CompanionJson.parseToJsonElement(rawJson)
+        val run = OrchestratorRunNormalizer.fromSseJson(parsed as kotlinx.serialization.json.JsonObject)
+        assertNotNull(run)
+        assertEquals(4820L, run!!.outputTokens)
+        assertEquals(1, run.claimPool?.faultLines?.size)
+        assertEquals("lock-order", run.claimPool!!.faultLines.first().topic)
+        assertEquals(2, run.hypotheses.size)
+        assertEquals("falsified", run.hypotheses[1].status)
+        assertEquals(false, run.synthesisCoherence?.passed)
+        assertEquals(0.64, run.synthesisCoherence?.fragmentationRiskScore ?: 0.0, 0.001)
+        assertEquals(listOf("apps/android/build.gradle.kts"), run.harborSummary?.tamperedPaths)
+        assertEquals(7, run.resilience?.stateEpoch)
+        assertEquals(1, run.resilience?.recoveryDecisions?.size)
+        assertEquals("hedge", run.resilience!!.recoveryDecisions.first().action)
+
+        val d1 = run.waves[0].dispatches[0]
+        val d2 = run.waves[1].dispatches[0]
+        assertEquals("art-1", d1.artifactId)
+        assertEquals(1200L, d1.outputTokens)
+        assertEquals("art-2", d2.artifactId)
+        assertEquals(listOf("art-1"), d2.dependsOnArtifacts)
+        assertEquals("art-1", d2.verifyArtifactId)
+        assertTrue(d2.abortedStale)
+    }
+
+    @Test
+    fun orchestratorRunNormalizerBackwardCompatibleWhenM3OptionalFieldsAbsent() {
+        val legacyJson = """
+            {
+              "runId": "run-legacy",
+              "status": "completed",
+              "phase": "done",
+              "wave": 1,
+              "maxWaves": 1,
+              "waves": [
+                {
+                  "wave": 1,
+                  "kind": "execute",
+                  "dispatches": [
+                    { "dispatchId": "leg-1", "callsign": "EX-1", "status": "completed" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val run = OrchestratorRunNormalizer.fromSseJson(
+            CompanionJson.parseToJsonElement(legacyJson) as kotlinx.serialization.json.JsonObject,
+        )
+        assertNotNull(run)
+        assertNull(run!!.claimPool)
+        assertTrue(run.hypotheses.isEmpty())
+        assertNull(run.synthesisCoherence)
+        assertEquals(0L, run.outputTokens)
+        val d = run.waves.first().dispatches.first()
+        assertNull(d.artifactId)
+        assertTrue(d.dependsOnArtifacts.isEmpty())
+        assertNull(d.verifyArtifactId)
+        assertFalse(d.abortedStale)
+    }
 }

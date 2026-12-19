@@ -244,7 +244,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
 
   return (
     <div>
-      <div className="mt-6 rounded-xl border border-line/80 bg-raised px-4 py-3.5 shadow-[var(--ao-contact)]">
+      <div className="ancilla-surface-elevated mt-6 rounded-xl px-4 py-3.5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-fg">

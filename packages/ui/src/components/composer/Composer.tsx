@@ -633,7 +633,7 @@ export function Composer(props: ComposerProps) {
       data-running={props.running ? "true" : undefined}
       data-orchestrator={isOrchestratorEnabled ? "true" : undefined}
       className={cn(
-        "composer-surface @container relative min-w-0 max-w-full bg-raised/95 transition-shadow duration-200 ease-out",
+        "composer-surface @container relative min-w-0 max-w-full bg-raised/95 transition-shadow duration-[var(--dur-fill)] ease-[var(--ease-out)]",
         props.readOnly && "opacity-75",
       )}
       onMouseDown={(e) => {
@@ -1432,7 +1432,7 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
         </Tip>
       )}
 
-      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} onOpenAutoFocus={(e) => { e.preventDefault(); initialFieldRef.current?.focus(); }} className="pop z-[var(--z-dropdown)] w-72 rounded-xl bg-raised p-3 text-xs shadow-pop outline-none">
+      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} onOpenAutoFocus={(e) => { e.preventDefault(); initialFieldRef.current?.focus(); }} className="pop ancilla-surface-glass z-[var(--z-dropdown)] w-72 rounded-xl p-3 text-xs shadow-pop outline-none">
           <div className="flex items-center justify-between pb-2">
             <span className="font-semibold text-fg">Research run options</span>
             <span className="text-2xs text-subtle">Saved per run</span>
@@ -1646,7 +1646,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
           icon={<BrainIcon size={13} />}
           label={effortTextLabel} />
       </Popover.Trigger>
-      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} className="pop z-[var(--z-dropdown)] w-72 rounded-xl bg-raised p-3 text-xs shadow-pop outline-none">
+      <Popover.Portal><Popover.Content side={props.side} align="start" sideOffset={6} className="pop ancilla-surface-glass z-[var(--z-dropdown)] w-72 rounded-xl p-3 text-xs shadow-pop outline-none">
           <div className="flex items-center justify-between pb-2">
             <span className="font-semibold text-fg">Reasoning effort</span>
             <Tip label="Higher effort thinks longer for more thorough answers, but each turn takes more time.">

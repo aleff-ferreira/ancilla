@@ -61,7 +61,7 @@ export function About({ version, remoteDeployment, sourceOfferUrl }: AboutProps)
         ))}
       </nav>
       {remoteDeployment ? (
-        <aside className="mt-2.5 rounded-lg border border-line bg-sunken px-3 py-2 text-xs leading-relaxed text-muted shadow-[var(--rim-top)]">
+        <aside className="ancilla-surface-sunken mt-2.5 rounded-lg px-3 py-2 text-xs leading-relaxed text-muted">
           Remote network deployment active (GNU AGPLv3 §13):{" "}
           <a
             href={canonicalSourceHref}

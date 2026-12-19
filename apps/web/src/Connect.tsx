@@ -75,7 +75,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
   };
   return (
     <main className="cyber-grid-canvas mx-auto flex min-h-dvh w-full items-center justify-center px-4 py-8 sm:px-6 sm:py-10" role="main">
-      <div className="w-full max-w-[440px] rounded-2xl border border-line/80 bg-raised/90 p-5 shadow-[var(--shadow-card)] backdrop-blur-xl sm:p-6">
+      <div className="ancilla-surface-glass w-full max-w-[440px] rounded-2xl p-5 sm:p-6">
         <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-brand-line/40 bg-brand-soft/60 px-2.5 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.06em] text-brand-text uppercase shadow-[var(--rim-top)]">
           <span className="telemetry-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
           <span>Ancilla Link</span>

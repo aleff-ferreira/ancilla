@@ -115,6 +115,7 @@ class TextFallbackVoiceEngine(context: Context? = null) : VoiceEngine {
             finishedText
         }
         _state.value = VoiceEngineState.IDLE
+        _events.trySend(VoiceEngineEvent.SpeechLevel(0f, speaking = false, bands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)))
         _events.trySend(VoiceEngineEvent.SpeakFinished(id, text))
     }
 
@@ -125,6 +126,7 @@ class TextFallbackVoiceEngine(context: Context? = null) : VoiceEngine {
             activeText = ""
         }
         _state.value = VoiceEngineState.IDLE
+        _events.trySend(VoiceEngineEvent.SpeechLevel(0f, speaking = false, bands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)))
     }
 
     private fun ensureTtsInitialized() {
@@ -267,6 +269,7 @@ class TextFallbackVoiceEngine(context: Context? = null) : VoiceEngine {
         }
         _state.value = VoiceEngineState.IDLE
         _metrics.value = _metrics.value.copy(lastBargeInAtMs = clockMs())
+        _events.trySend(VoiceEngineEvent.SpeechLevel(0f, speaking = false, bands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)))
         return heard
     }
 

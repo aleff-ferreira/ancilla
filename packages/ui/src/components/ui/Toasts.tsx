@@ -71,7 +71,7 @@ function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotific
       onDragEnd={onDragRelease}
       className={TOAST_WRAPPER_CLASS}
     >
-      <div role={isAlertRole ? "alert" : "status"} className="glass-surface flex items-start gap-3 rounded-2xl border border-[var(--rim-border)] p-3 shadow-pop">
+      <div role={isAlertRole ? "alert" : "status"} className="ancilla-surface-glass flex items-start gap-3 rounded-2xl p-3 shadow-pop">
         <span className={cn("mt-px inline-flex size-7 shrink-0 items-center justify-center rounded-full", badgeClasses)}>
           {glyph}
         </span>

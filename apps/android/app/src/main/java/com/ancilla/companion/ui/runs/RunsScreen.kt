@@ -87,11 +87,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ancilla.companion.core.model.OrchestratorClaimPoolSummary
 import com.ancilla.companion.core.model.OrchestratorConvergenceSummary
 import com.ancilla.companion.core.model.OrchestratorDispatchSummary
 import com.ancilla.companion.core.model.OrchestratorExecutorSummary
+import com.ancilla.companion.core.model.OrchestratorHypothesisSummary
 import com.ancilla.companion.core.model.OrchestratorResilienceSummary
 import com.ancilla.companion.core.model.OrchestratorRunSummary
+import com.ancilla.companion.core.model.OrchestratorSynthesisCoherenceSummary
 import com.ancilla.companion.core.model.OrchestratorWaveSummary
 import com.ancilla.companion.core.network.ConnectionMode
 import com.ancilla.companion.ui.CompanionUiState
@@ -100,6 +103,7 @@ import com.ancilla.companion.ui.components.RollingDigits
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
 import com.ancilla.companion.ui.components.ancillaCardSurface
 import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
@@ -107,6 +111,7 @@ import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
 import com.ancilla.companion.ui.theme.LocalAncillaColors
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -924,15 +929,45 @@ private fun OrchestratorRunCard(
                     res.stateEpoch > 1 ||
                     res.activeRegime != "coordinated-team" ||
                     res.recoveryCount > 0 ||
+                    res.recoveryDecisions.isNotEmpty() ||
                     res.hedgeDriftSuspended
                 ) {
                     ResilienceStrip(resilience = res, colors = colors)
                 }
             }
 
+            // 6b. Harbor Integrity / Tamper Shield
+            run.harborSummary?.let { harbor ->
+                if (harbor.hostEscapeDetected || harbor.tamperedPaths.isNotEmpty() || harbor.status.equals("tampered", ignoreCase = true)) {
+                    HarborAlertBanner(
+                        hostEscapeDetected = harbor.hostEscapeDetected,
+                        tamperedPaths = harbor.tamperedPaths,
+                        colors = colors,
+                    )
+                }
+            }
+
             // 7. Epistemic Convergence Strip
             run.convergence?.let { conv ->
                 ConvergenceStrip(convergence = conv, colors = colors)
+            }
+
+            // 7b. Fault Lines & Contested Hypotheses Strip
+            val openFaults = run.claimPool?.faultLines?.filter { !it.status.equals("resolved", ignoreCase = true) }.orEmpty()
+            val tensionHypotheses = run.hypotheses.filter {
+                it.status.equals("contested", ignoreCase = true) || it.status.equals("falsified", ignoreCase = true)
+            }
+            if (openFaults.isNotEmpty() || tensionHypotheses.isNotEmpty()) {
+                FaultLinesAndHypothesesStrip(
+                    claimPool = run.claimPool,
+                    hypotheses = tensionHypotheses,
+                    colors = colors,
+                )
+            }
+
+            // 7c. Synthesis Coherence Strip
+            run.synthesisCoherence?.let { coh ->
+                SynthesisCoherenceStrip(coherence = coh, colors = colors)
             }
 
             // 8. Multi-Wave Intelligence Emergence Flow Canvas
@@ -1187,39 +1222,235 @@ private fun ResilienceStrip(
     resilience: OrchestratorResilienceSummary,
     colors: AncillaExtendedColors,
 ) {
-    FlowRow(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised))
-            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+            .ancillaSunkenSurface(
+                cornerRadius = 10.dp,
+                containerColor = colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised),
+                borderColor = colors.border,
+                colors = colors,
+            )
             .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "EPOCH E${resilience.stateEpoch} · ${if (resilience.validUnderLatestState) "VALID LATEST STATE" else "NEEDS REPAIR"}",
+                style = AncillaTextStyles.microLabel,
+                color = if (resilience.validUnderLatestState) colors.okText else colors.warnText,
+            )
+            Text(
+                text = "Regime: ${resilience.activeRegime}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            val recTotal = maxOf(resilience.recoveryCount, resilience.recoveryDecisions.size)
+            if (recTotal > 0) {
+                Text(
+                    text = "$recTotal recover${if (recTotal == 1) "y" else "ies"}",
+                    style = AncillaTextStyles.captionMono,
+                    color = colors.cyberText,
+                )
+            }
+            if (resilience.hedgeDriftSuspended) {
+                RunMicroChip(
+                    text = "Drift-Paused",
+                    containerColor = colors.warnSoft.compositeOver(colors.bgRaised),
+                    contentColor = colors.warnText,
+                    borderColor = colors.warnLine,
+                )
+            }
+        }
+        if (resilience.recoveryDecisions.isNotEmpty()) {
+            resilience.recoveryDecisions.take(3).forEach { dec ->
+                Text(
+                    text = buildString {
+                        append("E${dec.epoch} · ${dec.action.ifBlank { "recovery" }}")
+                        if (dec.blastRadius > 0.0) append(" (blast ${(dec.blastRadius * 100.0).roundToInt()}%)")
+                        if (dec.rationale.isNotBlank()) append(": ${dec.rationale}")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.fgSubtle,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HarborAlertBanner(
+    hostEscapeDetected: Boolean,
+    tamperedPaths: List<String>,
+    colors: AncillaExtendedColors,
+) {
+    val errVisual = resolveToneVisual(RunTone.NEGATIVE, colors)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaSunkenSurface(
+                cornerRadius = 10.dp,
+                containerColor = errVisual.container.compositeOver(colors.bgRaised),
+                borderColor = errVisual.border,
+                colors = colors,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Shield,
+                contentDescription = null,
+                tint = errVisual.content,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = when {
+                    hostEscapeDetected -> "HARBOR INTEGRITY SHIELD · HOST ESCAPE DETECTED"
+                    tamperedPaths.isNotEmpty() -> "HARBOR INTEGRITY SHIELD · ${tamperedPaths.size} TAMPERED PATH${if (tamperedPaths.size == 1) "" else "S"}"
+                    else -> "HARBOR INTEGRITY SHIELD · TAMPER DETECTED"
+                },
+                style = AncillaTextStyles.microLabel,
+                color = errVisual.content,
+            )
+        }
+        if (tamperedPaths.isNotEmpty()) {
+            Text(
+                text = tamperedPaths.take(4).joinToString(", ") +
+                    if (tamperedPaths.size > 4) " (+${tamperedPaths.size - 4} more)" else "",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FaultLinesAndHypothesesStrip(
+    claimPool: OrchestratorClaimPoolSummary?,
+    hypotheses: List<OrchestratorHypothesisSummary>,
+    colors: AncillaExtendedColors,
+) {
+    val openFaults = claimPool?.faultLines?.filter { !it.status.equals("resolved", ignoreCase = true) }.orEmpty()
+    val hasFalsified = hypotheses.any { it.status.equals("falsified", ignoreCase = true) } ||
+        openFaults.any { it.severity.equals("high", ignoreCase = true) }
+    val toneColor = if (hasFalsified) colors.dangerText else colors.warnText
+    val borderColor = if (hasFalsified) colors.danger.copy(alpha = 0.42f) else colors.warnLine
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaSunkenSurface(
+                cornerRadius = 10.dp,
+                containerColor = (if (hasFalsified) colors.dangerSoft else colors.warnSoft).compositeOver(colors.bgRaised),
+                borderColor = borderColor,
+                colors = colors,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
-            text = "EPOCH E${resilience.stateEpoch} · ${if (resilience.validUnderLatestState) "VALID LATEST STATE" else "NEEDS REPAIR"}",
+            text = buildString {
+                append("EPISTEMIC TENSION")
+                if (openFaults.isNotEmpty()) append(" · ${openFaults.size} FAULT LINE${if (openFaults.size == 1) "" else "S"}")
+                if (hypotheses.isNotEmpty()) append(" · ${hypotheses.size} CONTESTED")
+            },
             style = AncillaTextStyles.microLabel,
-            color = if (resilience.validUnderLatestState) colors.okText else colors.warnText,
+            color = toneColor,
         )
-        Text(
-            text = "Regime: ${resilience.activeRegime}",
-            style = AncillaTextStyles.captionMono,
-            color = colors.fgMuted,
-        )
-        if (resilience.recoveryCount > 0) {
+        openFaults.take(3).forEach { fl ->
             Text(
-                text = "${resilience.recoveryCount} recover${if (resilience.recoveryCount == 1) "y" else "ies"}",
-                style = AncillaTextStyles.captionMono,
-                color = colors.cyberText,
+                text = "[${fl.severity.uppercase(Locale.US)}] ${fl.topic}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fg,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        if (resilience.hedgeDriftSuspended) {
-            RunMicroChip(
-                text = "Drift-Paused",
-                containerColor = colors.warnSoft.compositeOver(colors.bgRaised),
-                contentColor = colors.warnText,
-                borderColor = colors.warnLine,
+        hypotheses.take(2).forEach { h ->
+            Text(
+                text = "${h.status.uppercase(Locale.US)}: ${h.statement}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fgMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SynthesisCoherenceStrip(
+    coherence: OrchestratorSynthesisCoherenceSummary,
+    colors: AncillaExtendedColors,
+) {
+    val fragile = (!coherence.passed || coherence.unresolvedFaultLinesCount > 0 || coherence.fragmentationRiskScore >= 0.45) &&
+        !coherence.repaired
+    val statusColor = when {
+        fragile -> colors.warnText
+        coherence.repaired -> colors.cyberText
+        else -> colors.okText
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaSunkenSurface(
+                cornerRadius = 10.dp,
+                containerColor = colors.bgSunken.copy(alpha = 0.72f).compositeOver(colors.bgRaised),
+                borderColor = if (fragile) colors.warnLine else colors.border,
+                colors = colors,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = when {
+                    coherence.repaired -> "COHERENCE · REPAIRED"
+                    coherence.passed -> "COHERENCE · VERIFIED"
+                    else -> "COHERENCE · WARNING"
+                },
+                style = AncillaTextStyles.microLabel,
+                color = statusColor,
+            )
+            Text(
+                text = "Frag ${finitePercent(coherence.fragmentationRiskScore)}%",
+                style = AncillaTextStyles.captionMono,
+                color = if (coherence.fragmentationRiskScore >= 0.45) colors.warnText else colors.fgMuted,
+            )
+            Text(
+                text = "Recall ${finitePercent(coherence.unsharedEvidenceRecall)}%",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgMuted,
+            )
+            if (coherence.unresolvedFaultLinesCount > 0) {
+                Text(
+                    text = "${coherence.unresolvedFaultLinesCount} open fault",
+                    style = AncillaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.warnText,
+                )
+            }
+        }
+        if (coherence.detectedIssues.isNotEmpty()) {
+            Text(
+                text = coherence.detectedIssues.take(2).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fgSubtle,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1547,6 +1778,15 @@ private fun DispatchRow(
                         leadingIcon = Icons.Default.Visibility,
                     )
                 }
+                if (dispatch.abortedStale) {
+                    val staleVisual = resolveToneVisual(RunTone.WARNING, colors)
+                    RunMicroChip(
+                        text = "aborted stale",
+                        containerColor = staleVisual.container.compositeOver(colors.bgRaised),
+                        contentColor = staleVisual.content,
+                        borderColor = staleVisual.border,
+                    )
+                }
                 if (dispatch.status.equals("timed_out", ignoreCase = true)) {
                     val failVisual = resolveToneVisual(RunTone.NEGATIVE, colors)
                     RunMicroChip(
@@ -1868,6 +2108,40 @@ internal fun ArtifactInspectorSheetBody(
                     borderColor = colors.border,
                 )
             }
+            if (dispatch.abortedStale) {
+                val staleVisual = resolveToneVisual(RunTone.WARNING, colors)
+                RunMicroChip(
+                    text = "Aborted Stale",
+                    containerColor = staleVisual.container.compositeOver(colors.bgRaised),
+                    contentColor = staleVisual.content,
+                    borderColor = staleVisual.border,
+                )
+            }
+            dispatch.artifactId?.takeIf { it.isNotBlank() }?.let { artId ->
+                RunMicroChip(
+                    text = "Artifact: $artId",
+                    containerColor = colors.bgSunken,
+                    contentColor = colors.fgMuted,
+                    borderColor = colors.border,
+                )
+            }
+            dispatch.verifyArtifactId?.takeIf { it.isNotBlank() }?.let { verifyId ->
+                RunMicroChip(
+                    text = "Verifies: $verifyId",
+                    containerColor = colors.ionSoft.compositeOver(colors.bgRaised),
+                    contentColor = colors.ionText,
+                    borderColor = colors.ionLine,
+                )
+            }
+        }
+        if (dispatch.dependsOnArtifacts.isNotEmpty()) {
+            Text(
+                text = "Depends on: ${dispatch.dependsOnArtifacts.joinToString(", ")}",
+                style = AncillaTextStyles.captionMono,
+                color = colors.fgSubtle,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         // Executor routing metadata (when matched in run.executors)
@@ -2208,6 +2482,7 @@ internal object RunMonitorFormatters {
 
     fun harborStatusLabel(run: OrchestratorRunSummary): String {
         val harbor = run.harborSummary
+        if (harbor != null && harbor.tamperedPaths.isNotEmpty()) return "Tampered"
         return when (harbor?.status?.lowercase(Locale.US)) {
             "passed" -> if (harbor.hostEscapeDetected) "Escape" else "Passed"
             "failed" -> "Failed"

@@ -11,7 +11,7 @@ import {
   type GPUDeviceLike,
   type RenderTier,
 } from "./capabilities.js";
-import { renderScheduler, type QualityTier } from "./scheduler.js";
+import { renderScheduler, type QualityTier, type RenderTaskHandle } from "./scheduler.js";
 
 export interface ProceduralCanvasFrame {
   readonly width: number;
@@ -42,6 +42,7 @@ export interface ProceduralCanvasProps {
   readonly style?: CSSProperties;
   readonly active?: boolean;
   readonly priority?: number;
+  readonly fpsCap?: number;
   readonly prefer2D?: boolean;
   readonly onDrawCanvas2D?: (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => void;
   readonly onInitWebGL?: (gl: WebGL2RenderingContext, canvas: HTMLCanvasElement) => (() => void) | void;
@@ -72,6 +73,7 @@ export function ProceduralCanvas({
   style,
   active = true,
   priority = 0,
+  fpsCap,
   prefer2D = false,
   onDrawCanvas2D,
   onInitWebGL,
@@ -154,6 +156,13 @@ export function ProceduralCanvas({
 
   const startMsRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
   const drawStaticRef = useRef<(() => void) | null>(null);
+  const taskRef = useRef<RenderTaskHandle | null>(null);
+  const fpsCapRef = useRef<number | undefined>(fpsCap);
+  fpsCapRef.current = fpsCap;
+
+  useEffect(() => {
+    taskRef.current?.setFpsCap(fpsCap);
+  }, [fpsCap]);
 
   const dprRef = useRef(capabilities.dpr);
   dprRef.current = capabilities.dpr;
@@ -397,15 +406,18 @@ export function ProceduralCanvas({
       element: canvas,
       priority,
       active: active && !capabilities.reducedMotion,
+      fpsCap: fpsCapRef.current,
       onFrame: (dt, now, budget) => {
         renderFrame(dt, now, budget.dprScale, budget.quality);
       },
     });
+    taskRef.current = task;
 
     // Draw initial crisp frame immediately (covers active=false, reducedMotion, or first paint)
     drawStatic();
 
     return () => {
+      taskRef.current = null;
       drawStaticRef.current = null;
       task.dispose();
       resizeObserver?.disconnect();

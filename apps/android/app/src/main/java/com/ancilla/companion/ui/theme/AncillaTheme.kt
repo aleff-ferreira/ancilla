@@ -268,6 +268,12 @@ data class AncillaExtendedColors(
     // Run Monitor & Timeline Mixes
     val hatch: Color = Color(0xFF00CAD3).copy(alpha = 0.55f),
     val laneDone: Color = Color(0xFF2E704D),
+    // 2036 Optical Surface Tokens
+    val rimTop: Color = Color.White.copy(alpha = 0.085f),
+    val rimBorder: Color = Color(0xFFF1FBF7).copy(alpha = 0.11f),
+    val aoContact: Color = Color.Black.copy(alpha = 0.28f),
+    val glassBg: Color = Color(0xFF08110F).copy(alpha = 0.78f),
+    val warnGlow: Color = Color(0xFFF5AE39).copy(alpha = 0.18f),
     // Legacy Orb & Caller Compatibility Fields
     val orbCore: Color = AncillaPalette.LuminousCyan,
     val orbHalo: Color = AncillaPalette.ElectricIndigo,
@@ -329,6 +335,11 @@ val AncillaLightExtendedColors = AncillaExtendedColors(
     borderStrong = Color(0xFF101E1A).copy(alpha = 0.19f),
     hatch = Color(0xFF008392).copy(alpha = 0.55f),
     laneDone = Color(0xFF4F936A),
+    rimTop = Color.White.copy(alpha = 0.72f),
+    rimBorder = Color(0xFF101E1A).copy(alpha = 0.12f),
+    aoContact = Color(0xFF0A1411).copy(alpha = 0.08f),
+    glassBg = Color(0xFFFFFFFF).copy(alpha = 0.84f),
+    warnGlow = Color(0xFFEA9602).copy(alpha = 0.16f),
     orbCore = Color(0xFF008392),
     orbHalo = Color(0xFF606AC5),
     orbPulse = Color(0xFF007A57),
@@ -579,7 +590,9 @@ object AncillaMotion {
     const val DurSwapMs = 180
     const val DurFillMs = 200
     const val DurCollapseMs = 260
+    const val DurDisclosureMs = 260
     const val DurDigitsMs = 320
+    const val DurPlanStepMs = 440
     const val DurDigitsCooldownMs = 700L
     const val DurSheenMs = 900
     const val DurBreatheMs = 2400

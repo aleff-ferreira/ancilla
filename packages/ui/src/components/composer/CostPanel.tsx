@@ -9,7 +9,7 @@ import type { ModelOption } from "../../types.js";
 import { Tip, FLOATING } from "../ui/overlays.js";
 
 const POP_OFFSET_PX = 6;
-const POP_SURFACE_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(340px,calc(100dvw-24px))] overflow-y-auto rounded-xl border border-line-strong/75 bg-raised text-fg shadow-pop outline-none";
+const POP_SURFACE_STYLE = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(340px,calc(100dvw-24px))] overflow-y-auto rounded-xl text-fg shadow-pop outline-none";
 const TRIGGER_CLASS = "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-transparent px-1.5 text-2xs text-subtle tabular-nums transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out hover:border-line/70 hover:bg-hover hover:text-fg hover:shadow-[var(--rim-top)] active:scale-[0.985] data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg data-[state=open]:shadow-[var(--rim-top)]";
 
 function useThreadCostSnapshot(sessionId: string) {

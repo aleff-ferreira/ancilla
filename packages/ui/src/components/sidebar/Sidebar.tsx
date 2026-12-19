@@ -1712,7 +1712,7 @@ function SidebarBottomBar() {
   ].filter(Boolean);
 
   return (
-    <div className="flex shrink-0 flex-col gap-2 border-t border-line/80 bg-sunken/50 px-3 pt-2.5 pb-2.5 shadow-[var(--rim-top)]">
+    <div className="ancilla-surface-sunken flex shrink-0 flex-col gap-2 rounded-none border-x-0 border-b-0 border-t border-line/80 px-3 pt-2.5 pb-2.5 shadow-[var(--rim-top)]">
       <SidebarMachineRow />
       <div className="flex items-center justify-between gap-2 px-0.5">
         <Tip label={footerHoverText} side="top" align="start">
@@ -1843,13 +1843,16 @@ function SidebarEmptyWorkspacePrompt() {
 
 export function Sidebar() {
   const panelWidth = useApp((s) => s.prefs.sidebarWidth);
+  const sidebarCollapsed = useApp((s) => s.prefs.sidebarCollapsed);
   const showTitlebar = useTitlebarOverlay();
   const ctrl = useController();
   const activeRoute = useApp((s) => s.route.kind);
 
   return (
     <aside
-      aria-label="Sidebar" className="@container relative flex h-full shrink-0 flex-col border-r border-line bg-sidebar"
+      aria-label="Sidebar"
+      data-collapsed={sidebarCollapsed ? "true" : undefined}
+      className="@container relative flex h-full shrink-0 flex-col border-r border-line bg-sidebar"
       style={{ width: panelWidth }}
     >
       {showTitlebar ? <WindowDragSpacer /> : null}

@@ -78,12 +78,14 @@ import com.ancilla.companion.core.model.PendingApprovalItem
 import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.core.models.ModelArtifactSpec
 import com.ancilla.companion.core.network.ConnectionMode
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
 import com.ancilla.companion.ui.CompanionContainer
 import com.ancilla.companion.ui.CompanionTab
 import com.ancilla.companion.ui.CompanionUiState
 import com.ancilla.companion.ui.call.VoiceCallScreen
 import com.ancilla.companion.ui.components.AncillaHaloMark
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
+import com.ancilla.companion.ui.components.ancillaGlassPanel
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.pairing.PairingScreen
 import com.ancilla.companion.ui.preview.PreviewFixtures
@@ -174,6 +176,7 @@ fun AncillaCompanionRoot(
 ) {
     val state by container.uiState.collectAsState()
     val speechLevel by container.speechLevel.collectAsState()
+    val speechBands by container.speechBands.collectAsState()
 
     AncillaTheme(
         darkTheme = darkTheme,
@@ -198,6 +201,7 @@ fun AncillaCompanionRoot(
         AncillaCompanionScaffold(
             state = state,
             speechLevelProvider = { speechLevel },
+            speechBandsProvider = { speechBands },
             onReconnectSync = { container.reconnectAndSync() },
             onSelectTab = { tab -> container.selectTab(tab) },
             onToggleCall = { container.toggleVoiceCall() },
@@ -265,6 +269,7 @@ fun AncillaCompanionScaffold(
     onToggleAutoReconnect: (Boolean) -> Unit = {},
     onLoadModel: ((String) -> Unit)? = null,
     onUnloadModel: ((String?) -> Unit)? = null,
+    speechBandsProvider: () -> FloatArray = { FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) },
 ) {
     val haptics = LocalHapticFeedback.current
     val inspection = LocalInspectionMode.current
@@ -297,10 +302,17 @@ fun AncillaCompanionScaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = Color.Transparent,
             topBar = {
-                Column {
+                Column(
+                    modifier = Modifier.ancillaGlassPanel(
+                        cornerRadius = 0.dp,
+                        containerColor = colors.glassBg,
+                        borderColor = colors.border,
+                        colors = colors,
+                    ),
+                ) {
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = colors.bg.copy(alpha = 0.88f),
+                            containerColor = Color.Transparent,
                             titleContentColor = colors.fg,
                             actionIconContentColor = colors.fg,
                         ),
@@ -477,6 +489,7 @@ fun AncillaCompanionScaffold(
                                 onDecideApproval = onDecideApproval,
                                 onOpenModelManager = { onSelectTab(CompanionTab.SETTINGS) },
                                 speechLevelProvider = speechLevelProvider,
+                                speechBandsProvider = speechBandsProvider,
                                 onClearError = onClearError,
                                 onClearStatus = onClearStatus,
                             )

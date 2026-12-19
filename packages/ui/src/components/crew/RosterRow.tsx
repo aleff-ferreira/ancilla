@@ -161,7 +161,7 @@ export function ShareBar(props: { className?: string; finale: boolean; agent: Ag
 
   const fractionRatio = agent.shareOfLongest;
   const fillToneClass = resolveShareBarFillClass(agent.state, finale);
-  const containerClasses = cn("monitor-share-track relative block h-1.5 overflow-hidden rounded-full", className);
+  const containerClasses = cn("monitor-share-track relative block h-1.5 overflow-hidden rounded-full shadow-[inset_0_1px_1px_oklch(0_0_0/0.14)]", className);
 
   return (
     <span className={containerClasses} aria-hidden="true">
@@ -222,7 +222,7 @@ function ConfirmPromptPlate(props: {
 
   return (
     <span
-      className="absolute right-3 z-[1] inline-flex items-center gap-1.5 rounded-md bg-raised p-px pl-2 text-xs text-fg shadow-btn"
+      className="absolute right-3 z-[1] inline-flex items-center gap-1.5 rounded-md bg-raised p-px pl-2 text-xs text-fg shadow-[var(--ao-contact)]"
       role="group"
       aria-label={isSkipAction ? "Confirm skip" : "Confirm stop"}
     >
@@ -309,7 +309,7 @@ function ActionControlsPlate(props: {
     );
   }
 
-  const plateClasses = "absolute right-3 z-[1] inline-flex items-center gap-0.5 rounded-md bg-raised p-px shadow-btn";
+  const plateClasses = "absolute right-3 z-[1] inline-flex items-center gap-0.5 rounded-md bg-raised p-px shadow-[var(--ao-contact)]";
   const researchTooltip = agent.kind === "research" ? RESEARCH_OWN : agent.kind === "orchestrator" ? ORCHESTRATOR_OWN : undefined;
 
   return (

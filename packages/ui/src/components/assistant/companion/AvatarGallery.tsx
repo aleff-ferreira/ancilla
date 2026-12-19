@@ -52,7 +52,7 @@ function Sigils(props: { hue: number; glow: number }) {
                 <th className="pr-3 text-right text-xs font-medium text-muted">{f.name}</th>
                 {MOODS.map((mood: AvatarMood) => (
                   <td key={mood} data-cell={`${f.form}-${mood}`}>
-                    <Avatar spec={spec(f.form)} mood={mood} burst={1} size={132} stage look />
+                    <Avatar spec={spec(f.form)} mood={mood} burst={1} size={132} stage look fpsCap={20} />
                   </td>
                 ))}
               </tr>
@@ -62,21 +62,21 @@ function Sigils(props: { hue: number; glow: number }) {
       </div>
       <h2 className="mt-8 mb-2 text-sm font-semibold">Variants</h2>
       <div className="flex flex-wrap gap-4" data-block="variants">
-        {SIGIL_FORMS.flatMap((f) => [0, 1, 2, 3].map((d) => <Avatar key={`${f.form}${d}`} spec={spec(f.form, d)} size={96} stage />))}
+        {SIGIL_FORMS.flatMap((f) => [0, 1, 2, 3].map((d) => <Avatar key={`${f.form}${d}`} spec={spec(f.form, d)} size={96} stage fpsCap={20} />))}
       </div>
       <h2 className="mt-8 mb-2 text-sm font-semibold">Hues</h2>
       <div className="flex flex-wrap gap-4" data-block="hues">
         {HUES.map((h) => (
-          <Avatar key={h.name} spec={spec("optic", 1, h.hue)} size={96} stage />
+          <Avatar key={h.name} spec={spec("optic", 1, h.hue)} size={96} stage fpsCap={20} />
         ))}
       </div>
       <h2 className="mt-8 mb-2 text-sm font-semibold">Small</h2>
       <div className="flex items-center gap-4" data-block="small">
         {SIGIL_FORMS.map((f) => (
-          <Avatar key={f.form} spec={spec(f.form)} size={32} stage />
+          <Avatar key={f.form} spec={spec(f.form)} size={32} stage fpsCap={20} />
         ))}
         {SIGIL_FORMS.map((f) => (
-          <Avatar key={`m${f.form}`} spec={spec(f.form)} size={48} stage />
+          <Avatar key={`m${f.form}`} spec={spec(f.form)} size={48} stage fpsCap={20} />
         ))}
       </div>
     </>
@@ -94,11 +94,11 @@ function Presets() {
             {COMPANIONS.filter((c) => c.group === group).map((c) => (
               <figure
                 key={c.id}
-                className="flex w-36 flex-col items-center gap-2 rounded-xl border border-line/65 bg-raised/60 p-2.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.05)]"
+                className="ancilla-surface-elevated flex w-36 flex-col items-center gap-2 rounded-xl p-2.5"
                 data-preset={c.id}
               >
                 <div className="cp-card-stage w-full" style={{ ["--h" as string]: c.hue, ["--g" as string]: (c.glow / 100).toFixed(2) }}>
-                  <Avatar spec={companionSpec(c.id, c.hue, c.glow)} name={c.name} size={120} look />
+                  <Avatar spec={companionSpec(c.id, c.hue, c.glow)} name={c.name} size={120} look fpsCap={20} />
                 </div>
                 <figcaption className="text-xs font-medium text-fg">{c.name}</figcaption>
               </figure>
@@ -131,7 +131,7 @@ function Moods() {
                 <th className="pr-3 text-right text-xs font-medium text-muted">{c.name}</th>
                 {MOODS.map((mood) => (
                   <td key={mood} data-cell={`${c.id}-${mood}`}>
-                    <Avatar spec={companionSpec(c.id, c.hue, c.glow)} mood={mood} burst={1} size={112} stage look />
+                    <Avatar spec={companionSpec(c.id, c.hue, c.glow)} mood={mood} burst={1} size={112} stage look fpsCap={20} />
                   </td>
                 ))}
               </tr>
@@ -151,7 +151,7 @@ function Parts(props: { hue: number; glow: number }) {
       <div className="flex flex-wrap gap-4" data-block={`parts-${slot}`}>
         {CATALOGUE[slot].map((part) => (
           <figure key={part.id} className="flex w-24 flex-col items-center gap-1" data-part={`${slot}-${part.id}`}>
-            <Avatar spec={figureSpec({ ...base, [slot]: part.id }, props.hue, props.glow)} size={92} stage />
+            <Avatar spec={figureSpec({ ...base, [slot]: part.id }, props.hue, props.glow)} size={92} stage fpsCap={20} />
             <figcaption className="text-2xs text-muted">{part.name}</figcaption>
           </figure>
         ))}
@@ -167,7 +167,7 @@ function Parts(props: { hue: number; glow: number }) {
         <div className="flex flex-wrap gap-4" data-block="parts-shade">
           {SHADES.map((name, i) => (
             <figure key={name} className="flex w-24 flex-col items-center gap-1">
-              <Avatar spec={figureSpec({ ...base, shade: i }, props.hue, props.glow)} size={92} stage />
+              <Avatar spec={figureSpec({ ...base, shade: i }, props.hue, props.glow)} size={92} stage fpsCap={20} />
               <figcaption className="text-2xs text-muted">{name}</figcaption>
             </figure>
           ))}
@@ -178,7 +178,7 @@ function Parts(props: { hue: number; glow: number }) {
         <div className="flex flex-wrap gap-4" data-block="parts-hues">
           {HUES.map((h) => (
             <figure key={h.name} className="flex w-24 flex-col items-center gap-1">
-              <Avatar spec={figureSpec({ ...base, top: "cat", mark: "blush" }, h.hue, props.glow)} size={92} stage />
+              <Avatar spec={figureSpec({ ...base, top: "cat", mark: "blush" }, h.hue, props.glow)} size={92} stage fpsCap={20} />
               <figcaption className="text-2xs text-muted">{h.name}</figcaption>
             </figure>
           ))}
@@ -203,7 +203,7 @@ export function AvatarGallery(props: { hue?: number; glow?: number; section?: st
       <div className="mx-auto max-w-[1280px]">
         <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line/70 pb-4">
           <h1 className="text-lg font-semibold tracking-[-0.015em] text-fg">The assistant&apos;s face</h1>
-          <nav aria-label="Avatar gallery sections" className="flex flex-wrap items-center gap-1 rounded-xl border border-line/70 bg-sunken/80 p-1">
+          <nav aria-label="Avatar gallery sections" className="ancilla-surface-sunken flex flex-wrap items-center gap-1 rounded-xl p-1">
             {GALLERY_SECTIONS.map((item) => {
               const active = section === item.id;
               return (

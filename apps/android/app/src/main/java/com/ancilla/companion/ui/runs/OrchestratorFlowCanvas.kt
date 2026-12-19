@@ -1,44 +1,15 @@
 package com.ancilla.companion.ui.runs
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,7 +38,39 @@ import com.ancilla.companion.core.model.OrchestratorDispatchSummary
 import com.ancilla.companion.core.model.OrchestratorExecutorSummary
 import com.ancilla.companion.core.model.OrchestratorRunSummary
 import com.ancilla.companion.core.model.OrchestratorWaveSummary
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaRadii
 import com.ancilla.companion.ui.theme.AncillaTextStyles
@@ -87,10 +90,31 @@ internal enum class FlowEdgeState {
     VERIFY,
     DONE,
     FAILED,
+    STALE,
     QUEUED,
     AMBIENT,
     IDLE,
 }
+
+internal enum class FlowEdgeKind {
+    LEAD,
+    DATA,
+    VERIFY,
+    DEBATE,
+    REPAIR,
+    HEDGE,
+    CANARY,
+    RESTART,
+    SYNTH,
+}
+
+internal data class FlowFaultLineArc(
+    val key: String,
+    val start: FlowPoint,
+    val end: FlowPoint,
+    val topic: String,
+    val isFalsified: Boolean,
+)
 
 internal data class FlowNodeLayout(
     val dispatch: OrchestratorDispatchSummary,
@@ -122,10 +146,14 @@ internal data class FlowEdgeLayout(
     val delayFraction: Float,
     val sourceDispatchId: String?,
     val targetDispatchId: String?,
+    val edgeKind: FlowEdgeKind = FlowEdgeKind.DATA,
+    val waveKind: String = "dispatch",
+    val abortedStale: Boolean = false,
 ) {
     val isLive: Boolean get() = state == FlowEdgeState.LIVE
     val isVerify: Boolean get() = state == FlowEdgeState.VERIFY
     val isFailed: Boolean get() = state == FlowEdgeState.FAILED
+    val isStale: Boolean get() = state == FlowEdgeState.STALE
     val isDone: Boolean get() = state == FlowEdgeState.DONE
 }
 
@@ -152,6 +180,7 @@ internal data class LiveFlowLayout(
     val nodes: List<FlowNodeLayout>,
     val standbyNodes: List<FlowStandbyNodeLayout>,
     val edges: List<FlowEdgeLayout>,
+    val faultLineArcs: List<FlowFaultLineArc> = emptyList(),
 )
 
 internal fun clipFlowLabel(raw: String, maxChars: Int): String {
@@ -289,8 +318,8 @@ internal fun computeLiveFlowLayout(
     val placedByWave = ArrayList<List<FlowNodeLayout>>(shownWaves.size)
     val standbyNodes = ArrayList<FlowStandbyNodeLayout>()
     val edges = ArrayList<FlowEdgeLayout>()
+    val faultLineArcs = ArrayList<FlowFaultLineArc>()
     val placedVias = ArrayList<FlowPoint>()
-    val hasOutgoingEdge = HashSet<String>()
 
     val isRunLive = run.isLive
     val synthActive = isRunLive && run.phase.equals("synthesizing", ignoreCase = true)
@@ -317,8 +346,20 @@ internal fun computeLiveFlowLayout(
             placedByWave.add(colItems)
         }
 
+        // Index real artifactId -> placed FlowNodeLayout for truthful dependency & verification routing
+        val artifactToNode = HashMap<String, FlowNodeLayout>()
+        for (col in placedByWave) {
+            for (node in col) {
+                val artId = node.dispatch.artifactId?.trim()
+                if (!artId.isNullOrEmpty()) {
+                    artifactToNode[artId] = node
+                }
+            }
+        }
+
         // 1. Lead -> Wave 0
         val firstCol = placedByWave.firstOrNull().orEmpty()
+        val firstWaveKind = shownWaves.firstOrNull()?.kind ?: "dispatch"
         firstCol.forEachIndexed { idx, item ->
             val sx = leadX + leadW / 2f
             val ex = item.centerX - nodeW / 2f
@@ -327,6 +368,7 @@ internal fun computeLiveFlowLayout(
                 status = item.dispatch.status,
                 isRunLive = isRunLive,
                 isVerify = false,
+                abortedStale = item.dispatch.abortedStale,
             )
             val via = placeNonCollidingVia(
                 sx = sx,
@@ -351,38 +393,33 @@ internal fun computeLiveFlowLayout(
                     delayFraction = (idx * 0.18f) % 1f,
                     sourceDispatchId = null,
                     targetDispatchId = item.dispatch.dispatchId,
+                    edgeKind = FlowEdgeKind.LEAD,
+                    waveKind = firstWaveKind,
+                    abortedStale = item.dispatch.abortedStale,
                 ),
             )
         }
 
-        // 2. Wave wIdx-1 -> Wave wIdx (matching callsign fallback, fan-in when curCol.size == 1, plus ambient forward links)
-        for (wIdx in 1 until placedByWave.size) {
-            val prevCol = placedByWave[wIdx - 1]
+        // 2. Real Artifact Edges ONLY (dependsOnArtifacts -> DATA/waveKind, verifyArtifactId -> VERIFY).
+        // Zero synthetic fallback edges when artifact references are absent.
+        for (wIdx in shownWaves.indices) {
+            val waveKind = shownWaves[wIdx].kind
             val curCol = placedByWave[wIdx]
-            val isVerifyWave = shownWaves[wIdx].kind.equals("verify", ignoreCase = true)
-
             curCol.forEachIndexed { idx, target ->
-                val targetCallsign = target.dispatch.callsign.trim().lowercase(Locale.US)
-                val sources: List<FlowNodeLayout> = when {
-                    prevCol.isEmpty() -> emptyList()
-                    curCol.size == 1 -> prevCol.take(2)
-                    else -> {
-                        val sameAgent = prevCol.firstOrNull {
-                            targetCallsign.isNotEmpty() &&
-                                it.dispatch.callsign.trim().lowercase(Locale.US) == targetCallsign
-                        }
-                        listOf(sameAgent ?: prevCol[idx % prevCol.size])
-                    }
-                }
-                sources.forEachIndexed { sIdx, src ->
-                    hasOutgoingEdge.add(src.dispatch.dispatchId)
+                val d = target.dispatch
+                // 2a. Data / Wave-kind handoffs from real dependsOnArtifacts (strictly forward: src.waveIdx < wIdx)
+                d.dependsOnArtifacts.forEachIndexed { depIdx, depArtifactId ->
+                    val src = artifactToNode[depArtifactId.trim()] ?: return@forEachIndexed
+                    if (src.waveIdx >= wIdx || src.dispatch.dispatchId == d.dispatchId) return@forEachIndexed
                     val sx = src.centerX + nodeW / 2f
                     val ex = target.centerX - nodeW / 2f
                     val cx = (sx + ex) / 2f
+                    val isStale = d.abortedStale || src.dispatch.abortedStale
                     val edgeState = edgeStateForDispatchStatus(
-                        status = target.dispatch.status,
+                        status = d.status,
                         isRunLive = isRunLive,
-                        isVerify = isVerifyWave,
+                        isVerify = waveKind.equals("verify", ignoreCase = true),
+                        abortedStale = isStale,
                     )
                     val via = placeNonCollidingVia(
                         sx = sx,
@@ -390,83 +427,90 @@ internal fun computeLiveFlowLayout(
                         cx = cx,
                         ex = ex,
                         ey = target.centerY,
-                        wantsVia = edgeState == FlowEdgeState.LIVE || edgeState == FlowEdgeState.VERIFY,
+                        wantsVia = !isStale && (edgeState == FlowEdgeState.LIVE || edgeState == FlowEdgeState.VERIFY),
                         placedVias = placedVias,
                         minSeparation = viaMinSeparationPx,
                     )
                     edges.add(
                         FlowEdgeLayout(
-                            key = "w-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}-$wIdx",
+                            key = "dep-${src.dispatch.dispatchId}-${d.dispatchId}-$depIdx-$wIdx",
                             start = FlowPoint(sx, src.centerY),
                             c1 = FlowPoint(cx, src.centerY),
                             c2 = FlowPoint(cx, target.centerY),
                             end = FlowPoint(ex, target.centerY),
                             via = via,
                             state = edgeState,
-                            mode = target.dispatch.mode,
-                            delayFraction = ((idx + sIdx) * 0.16f) % 1f,
+                            mode = d.mode,
+                            delayFraction = ((idx + depIdx) * 0.16f) % 1f,
                             sourceDispatchId = src.dispatch.dispatchId,
-                            targetDispatchId = target.dispatch.dispatchId,
+                            targetDispatchId = d.dispatchId,
+                            edgeKind = edgeKindForWaveKind(waveKind),
+                            waveKind = waveKind,
+                            abortedStale = isStale,
                         ),
                     )
                 }
-            }
 
-            // Route unreferenced completed nodes gently forward so none look orphaned
-            prevCol.forEachIndexed { pIdx, src ->
-                if (
-                    !hasOutgoingEdge.contains(src.dispatch.dispatchId) &&
-                    src.dispatch.status.equals("completed", ignoreCase = true) &&
-                    curCol.isNotEmpty()
-                ) {
-                    val target = curCol[minOf(pIdx, curCol.lastIndex)]
-                    hasOutgoingEdge.add(src.dispatch.dispatchId)
-                    val sx = src.centerX + nodeW / 2f
-                    val ex = target.centerX - nodeW / 2f
-                    val cx = (sx + ex) / 2f
-                    val edgeState = if (isRunLive && target.dispatch.status.equals("running", ignoreCase = true)) {
-                        FlowEdgeState.LIVE
-                    } else {
-                        FlowEdgeState.AMBIENT
+                // 2b. Verification cross-beam from real verifyArtifactId (strictly forward: src.waveIdx < wIdx)
+                val verifyId = d.verifyArtifactId?.trim()
+                if (!verifyId.isNullOrEmpty()) {
+                    val src = artifactToNode[verifyId]
+                    if (src != null && src.waveIdx < wIdx && src.dispatch.dispatchId != d.dispatchId) {
+                        val sx = src.centerX + nodeW / 2f
+                        val ex = target.centerX - nodeW / 2f
+                        val cx = (sx + ex) / 2f
+                        val isStale = d.abortedStale || src.dispatch.abortedStale
+                        val edgeState = edgeStateForDispatchStatus(
+                            status = d.status,
+                            isRunLive = isRunLive,
+                            isVerify = true,
+                            abortedStale = isStale,
+                        )
+                        val via = placeNonCollidingVia(
+                            sx = sx,
+                            sy = src.centerY,
+                            cx = cx,
+                            ex = ex,
+                            ey = target.centerY,
+                            wantsVia = !isStale && edgeState != FlowEdgeState.FAILED,
+                            placedVias = placedVias,
+                            minSeparation = viaMinSeparationPx,
+                        )
+                        edges.add(
+                            FlowEdgeLayout(
+                                key = "verify-${src.dispatch.dispatchId}-${d.dispatchId}-$wIdx",
+                                start = FlowPoint(sx, src.centerY),
+                                c1 = FlowPoint(cx, src.centerY),
+                                c2 = FlowPoint(cx, target.centerY),
+                                end = FlowPoint(ex, target.centerY),
+                                via = via,
+                                state = edgeState,
+                                mode = d.mode,
+                                delayFraction = (idx * 0.19f) % 1f,
+                                sourceDispatchId = src.dispatch.dispatchId,
+                                targetDispatchId = d.dispatchId,
+                                edgeKind = FlowEdgeKind.VERIFY,
+                                waveKind = waveKind,
+                                abortedStale = isStale,
+                            ),
+                        )
                     }
-                    val via = placeNonCollidingVia(
-                        sx = sx,
-                        sy = src.centerY,
-                        cx = cx,
-                        ex = ex,
-                        ey = target.centerY,
-                        wantsVia = edgeState == FlowEdgeState.LIVE,
-                        placedVias = placedVias,
-                        minSeparation = viaMinSeparationPx,
-                    )
-                    edges.add(
-                        FlowEdgeLayout(
-                            key = "bb-${src.dispatch.dispatchId}-${target.dispatch.dispatchId}-$wIdx",
-                            start = FlowPoint(sx, src.centerY),
-                            c1 = FlowPoint(cx, src.centerY),
-                            c2 = FlowPoint(cx, target.centerY),
-                            end = FlowPoint(ex, target.centerY),
-                            via = via,
-                            state = edgeState,
-                            mode = target.dispatch.mode,
-                            delayFraction = ((pIdx + 1) * 0.19f) % 1f,
-                            sourceDispatchId = src.dispatch.dispatchId,
-                            targetDispatchId = target.dispatch.dispatchId,
-                        ),
-                    )
                 }
             }
         }
 
         // 3. Last Wave -> Synthesis
         val lastCol = placedByWave.lastOrNull().orEmpty()
+        val lastWaveKind = shownWaves.lastOrNull()?.kind ?: "dispatch"
         lastCol.forEachIndexed { idx, item ->
             val sx = item.centerX + nodeW / 2f
             val ex = synthX - synthW / 2f
             val cx = (sx + ex) / 2f
-            // Only completed specialists converge into Synthesis; failed or incomplete peers must never fire convergence pulses.
+            // Only completed non-stale specialists converge into Synthesis.
             val st = item.dispatch.status.lowercase(Locale.US)
+            val isStale = item.dispatch.abortedStale
             val edgeState = when {
+                isStale -> FlowEdgeState.STALE
                 st == "failed" || st == "timed_out" -> FlowEdgeState.FAILED
                 synthDone && st == "completed" -> FlowEdgeState.DONE
                 st == "completed" && (synthActive || isRunLive) -> FlowEdgeState.LIVE
@@ -478,7 +522,7 @@ internal fun computeLiveFlowLayout(
                 cx = cx,
                 ex = ex,
                 ey = midY,
-                wantsVia = edgeState == FlowEdgeState.LIVE,
+                wantsVia = !isStale && edgeState == FlowEdgeState.LIVE,
                 placedVias = placedVias,
                 minSeparation = viaMinSeparationPx,
             )
@@ -495,8 +539,50 @@ internal fun computeLiveFlowLayout(
                     delayFraction = (idx * 0.21f) % 1f,
                     sourceDispatchId = item.dispatch.dispatchId,
                     targetDispatchId = null,
+                    edgeKind = FlowEdgeKind.SYNTH,
+                    waveKind = lastWaveKind,
+                    abortedStale = isStale,
                 ),
             )
+        }
+
+        // 4. Claim-pool Fault Lines & Contested/Falsified Hypothesis Tension Arcs
+        val openFaultLines = run.claimPool?.faultLines
+            ?.filter { !it.status.equals("resolved", ignoreCase = true) }
+            .orEmpty()
+        openFaultLines.forEachIndexed { fIdx, fl ->
+            val nodes = fl.opposingArtifactIds.mapNotNull { artifactToNode[it.trim()] }.distinctBy { it.dispatch.dispatchId }
+            if (nodes.size >= 2) {
+                val nA = nodes[0]
+                val nB = nodes[1]
+                faultLineArcs.add(
+                    FlowFaultLineArc(
+                        key = "fl-${fl.faultLineId.ifBlank { fIdx.toString() }}",
+                        start = FlowPoint(nA.centerX, nA.centerY),
+                        end = FlowPoint(nB.centerX, nB.centerY),
+                        topic = fl.topic,
+                        isFalsified = fl.severity.equals("high", ignoreCase = true),
+                    ),
+                )
+            }
+        }
+        run.hypotheses.forEachIndexed { hIdx, hyp ->
+            val st = hyp.status.lowercase(Locale.US)
+            if (st == "contested" || st == "falsified") {
+                val sup = hyp.supportingArtifacts.firstNotNullOfOrNull { artifactToNode[it.trim()] }
+                val chal = hyp.challengingArtifacts.firstNotNullOfOrNull { artifactToNode[it.trim()] }
+                if (sup != null && chal != null && sup.dispatch.dispatchId != chal.dispatch.dispatchId) {
+                    faultLineArcs.add(
+                        FlowFaultLineArc(
+                            key = "hyp-${hyp.id.ifBlank { hIdx.toString() }}",
+                            start = FlowPoint(sup.centerX, sup.centerY),
+                            end = FlowPoint(chal.centerX, chal.centerY),
+                            topic = hyp.statement,
+                            isFalsified = st == "falsified",
+                        ),
+                    )
+                }
+            }
         }
     } else {
         // Planning / Standby stage: Lead -> ALL selected executors -> Synthesis
@@ -614,24 +700,40 @@ internal fun computeLiveFlowLayout(
         nodes = placedByWave.flatten(),
         standbyNodes = standbyNodes,
         edges = edges,
+        faultLineArcs = faultLineArcs,
     )
+}
+
+private fun edgeKindForWaveKind(waveKind: String): FlowEdgeKind = when (waveKind.trim().lowercase(Locale.US)) {
+    "verify" -> FlowEdgeKind.VERIFY
+    "debate" -> FlowEdgeKind.DEBATE
+    "repair", "refine" -> FlowEdgeKind.REPAIR
+    "hedge" -> FlowEdgeKind.HEDGE
+    "canary" -> FlowEdgeKind.CANARY
+    "restart" -> FlowEdgeKind.RESTART
+    else -> FlowEdgeKind.DATA
 }
 
 private fun edgeStateForDispatchStatus(
     status: String,
     isRunLive: Boolean,
     isVerify: Boolean,
+    abortedStale: Boolean = false,
 ): FlowEdgeState =
-    when (status.lowercase(Locale.US)) {
-        "running" -> when {
-            !isRunLive -> FlowEdgeState.IDLE
-            isVerify -> FlowEdgeState.VERIFY
-            else -> FlowEdgeState.LIVE
+    if (abortedStale) {
+        FlowEdgeState.STALE
+    } else {
+        when (status.lowercase(Locale.US)) {
+            "running" -> when {
+                !isRunLive -> FlowEdgeState.IDLE
+                isVerify -> FlowEdgeState.VERIFY
+                else -> FlowEdgeState.LIVE
+            }
+            "completed" -> if (isVerify && isRunLive) FlowEdgeState.VERIFY else FlowEdgeState.DONE
+            "failed", "timed_out" -> FlowEdgeState.FAILED
+            "queued" -> FlowEdgeState.QUEUED
+            else -> FlowEdgeState.IDLE
         }
-        "completed" -> if (isVerify && isRunLive) FlowEdgeState.VERIFY else FlowEdgeState.DONE
-        "failed", "timed_out" -> FlowEdgeState.FAILED
-        "queued" -> FlowEdgeState.QUEUED
-        else -> FlowEdgeState.IDLE
     }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -648,23 +750,82 @@ internal fun OrchestratorLiveFlowPanel(
     val isLive = run.isLive
     val synthActive = isLive && run.phase.equals("synthesizing", ignoreCase = true)
     val synthDone = !run.synthesisPreview.isNullOrBlank() || run.status.equals("completed", ignoreCase = true)
+    val coherence = run.synthesisCoherence
+    val coherenceFragile = coherence != null &&
+        (!coherence.passed || coherence.unresolvedFaultLinesCount > 0 || coherence.fragmentationRiskScore >= 0.45) &&
+        !coherence.repaired
+    val harborAlert = run.harborSummary?.let {
+        it.hostEscapeDetected || it.tamperedPaths.isNotEmpty() || it.status.equals("tampered", ignoreCase = true)
+    } == true
 
-    val pulseT = if (isLive && !inspection && !reducedMotion) {
-        val transition = rememberInfiniteTransition(label = "orch_live_flow_pulse")
-        val p by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1620, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "flow_packet_t",
-        )
-        p
-    } else if (inspection && isLive) {
-        0.44f
-    } else {
-        0f
+    // Track real positive telemetry increments (toolCalls, outputTokens, stateEpoch) for 600ms burst energy
+    val prevTelemetry = remember(run.runId) { mutableStateMapOf<String, Long>() }
+    val burstPeakMs = remember(run.runId) { mutableStateMapOf<String, Long>() }
+    var burstUntilMs by remember(run.runId) { mutableLongStateOf(0L) }
+    val telemetryKey = remember(run.waves, run.resilience?.stateEpoch, run.outputTokens) {
+        var total = (run.resilience?.stateEpoch?.toLong() ?: 0L) + run.outputTokens
+        for (w in run.waves) {
+            for (d in w.dispatches) {
+                total += d.toolCalls.toLong() + d.outputTokens
+            }
+        }
+        total
+    }
+    LaunchedEffect(telemetryKey, run.runId) {
+        val nowMs = System.currentTimeMillis()
+        var newestBurst = 0L
+        for (w in run.waves) {
+            for (d in w.dispatches) {
+                val metric = d.toolCalls.toLong() + d.outputTokens
+                val prev = prevTelemetry[d.dispatchId]
+                if (prev != null && metric > prev) {
+                    burstPeakMs[d.dispatchId] = nowMs
+                    newestBurst = nowMs
+                }
+                prevTelemetry[d.dispatchId] = metric
+            }
+        }
+        val runMetric = (run.resilience?.stateEpoch?.toLong() ?: 0L) + run.outputTokens
+        val prevRun = prevTelemetry["__run__"]
+        if (prevRun != null && runMetric > prevRun) {
+            burstPeakMs["__run__"] = nowMs
+            newestBurst = nowMs
+        }
+        prevTelemetry["__run__"] = runMetric
+        if (newestBurst > 0L) {
+            burstUntilMs = newestBurst + 600L
+        }
+    }
+
+    val hasLiveDispatches = remember(run.waves, isLive) {
+        isLive && run.waves.any { w -> w.dispatches.any { d -> d.status.equals("running", ignoreCase = true) && !d.abortedStale } }
+    }
+    val burstActive = burstUntilMs > 0L
+    val hasActiveClock = isLive && !inspection && !reducedMotion && (hasLiveDispatches || synthActive || run.waves.isEmpty() || burstActive)
+    var pulseT by remember(run.runId) { mutableFloatStateOf(if (inspection && isLive) 0.44f else 0f) }
+    var frameClockMs by remember(run.runId) { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(hasActiveClock, run.runId) {
+        if (!hasActiveClock) {
+            pulseT = if (inspection && isLive) 0.44f else 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dtSec = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                    pulseT = (pulseT + dtSec / 1.62f) % 1f
+                    val now = System.currentTimeMillis()
+                    frameClockMs = now
+                    val deadline = burstUntilMs
+                    if (deadline > 0L && now >= deadline) {
+                        burstUntilMs = 0L
+                    }
+                }
+                lastNs = frameNs
+            }
+        }
     }
 
     val participationBadge = remember(run.executors, run.waves) {
@@ -676,6 +837,7 @@ internal fun OrchestratorLiveFlowPanel(
     val hasWaves = dispatchWaves.isNotEmpty()
     val hiddenPriorWaves = (dispatchWaves.size - 3).coerceAtLeast(0)
     val dotColor = when {
+        harborAlert -> colors.danger
         isLive -> colors.cyber
         synthDone -> colors.ok
         else -> colors.fgSubtle
@@ -692,9 +854,12 @@ internal fun OrchestratorLiveFlowPanel(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(stageBg)
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .ancillaSunkenSurface(
+                cornerRadius = 12.dp,
+                containerColor = stageBg,
+                borderColor = if (harborAlert) colors.danger.copy(alpha = 0.55f) else colors.border,
+                colors = colors,
+            )
             .padding(horizontal = 10.dp, vertical = 10.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -725,6 +890,40 @@ internal fun OrchestratorLiveFlowPanel(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
+                    }
+
+                    if (harborAlert) {
+                        val hSummary = run.harborSummary
+                        val tamperCount = hSummary.tamperedPaths.size
+                        val shieldText = when {
+                            hSummary.hostEscapeDetected -> "HOST ESCAPE"
+                            tamperCount > 0 -> "TAMPERED ($tamperCount)"
+                            else -> "TAMPER ALERT"
+                        }
+                        Surface(
+                            color = colors.dangerSoft.compositeOver(colors.bgRaised),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.55f)),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = null,
+                                    tint = colors.dangerText,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                                Text(
+                                    text = shieldText,
+                                    style = AncillaTextStyles.microLabel.copy(fontSize = 9.sp),
+                                    color = colors.dangerText,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
 
                     if (run.executors.isNotEmpty()) {
@@ -800,9 +999,7 @@ internal fun OrchestratorLiveFlowPanel(
                     val needsScroll = stageWidthDp > maxWidth
                     val stageHeightDp = with(density) { layout.canvasHeight.toDp() }
                     val tracePath = remember { Path() }
-                    val dashStreamEffect = remember(pulseT) {
-                        PathEffect.dashPathEffect(floatArrayOf(14f, 22f), phase = -pulseT * 36f)
-                    }
+                    val dashIntervals = remember { floatArrayOf(14f, 22f) }
                     val queuedDashEffect = remember {
                         PathEffect.dashPathEffect(floatArrayOf(10f, 10f), phase = 0f)
                     }
@@ -921,28 +1118,56 @@ internal fun OrchestratorLiveFlowPanel(
                                 for (edge in layout.edges) {
                                     val highlighted = selectedDispatchId != null &&
                                         (edge.sourceDispatchId == selectedDispatchId || edge.targetDispatchId == selectedDispatchId)
-                                    val isEnergized = edge.isLive || (edge.isVerify && isLive)
+                                    val isStale = edge.state == FlowEdgeState.STALE || edge.abortedStale
+                                    val isEnergized = !isStale && (edge.isLive || (edge.isVerify && isLive))
                                     val isAmbient = edge.state == FlowEdgeState.AMBIENT
                                     val isQueued = edge.state == FlowEdgeState.QUEUED
                                     val isIdle = edge.state == FlowEdgeState.IDLE
                                     val modeAccent = resolveExecutionModeVisual(edge.mode, colors).indicator
 
                                     val strokeBrush = when (edge.state) {
+                                        FlowEdgeState.STALE -> Brush.horizontalGradient(
+                                            listOf(colors.warn, colors.fgSubtle),
+                                            startX = edge.start.x,
+                                            endX = edge.end.x,
+                                        )
                                         FlowEdgeState.FAILED -> Brush.horizontalGradient(
                                             listOf(colors.danger, colors.danger),
                                             startX = edge.start.x,
                                             endX = edge.end.x,
                                         )
                                         FlowEdgeState.VERIFY -> Brush.horizontalGradient(
-                                            listOf(colors.cyber, colors.ok, colors.brandText),
+                                            listOf(colors.ion, colors.cyber, colors.ok),
                                             startX = edge.start.x,
                                             endX = edge.end.x,
                                         )
-                                        FlowEdgeState.LIVE -> Brush.horizontalGradient(
-                                            listOf(colors.brand, colors.cyber, colors.orbitCrest),
-                                            startX = edge.start.x,
-                                            endX = edge.end.x,
-                                        )
+                                        FlowEdgeState.LIVE -> when (edge.edgeKind) {
+                                            FlowEdgeKind.DEBATE -> Brush.horizontalGradient(
+                                                listOf(colors.warn, colors.ion, colors.warn),
+                                                startX = edge.start.x,
+                                                endX = edge.end.x,
+                                            )
+                                            FlowEdgeKind.REPAIR -> Brush.horizontalGradient(
+                                                listOf(colors.ok, colors.brand, colors.cyber),
+                                                startX = edge.start.x,
+                                                endX = edge.end.x,
+                                            )
+                                            FlowEdgeKind.HEDGE, FlowEdgeKind.CANARY -> Brush.horizontalGradient(
+                                                listOf(colors.ion, colors.cyber),
+                                                startX = edge.start.x,
+                                                endX = edge.end.x,
+                                            )
+                                            FlowEdgeKind.RESTART -> Brush.horizontalGradient(
+                                                listOf(colors.warn, colors.danger, colors.cyber),
+                                                startX = edge.start.x,
+                                                endX = edge.end.x,
+                                            )
+                                            else -> Brush.horizontalGradient(
+                                                listOf(colors.brand, colors.cyber, colors.orbitCrest),
+                                                startX = edge.start.x,
+                                                endX = edge.end.x,
+                                            )
+                                        }
                                         FlowEdgeState.DONE, FlowEdgeState.AMBIENT -> Brush.horizontalGradient(
                                             listOf(colors.brand.copy(alpha = 0.85f), colors.ok),
                                             startX = edge.start.x,
@@ -960,6 +1185,16 @@ internal fun OrchestratorLiveFlowPanel(
                                         )
                                     }
 
+                                    val targetBurstPeak = edge.targetDispatchId?.let { burstPeakMs[it] }
+                                        ?: edge.sourceDispatchId?.let { burstPeakMs[it] }
+                                        ?: 0L
+                                    val burstEnergy = if (!reducedMotion && targetBurstPeak > 0L) {
+                                        val ageMs = (frameClockMs - targetBurstPeak).coerceAtLeast(0L)
+                                        if (ageMs < 600L) (1f - ageMs / 600f).coerceIn(0f, 1f) else 0f
+                                    } else {
+                                        0f
+                                    }
+
                                     tracePath.rewind()
                                     tracePath.moveTo(edge.start.x, edge.start.y)
                                     tracePath.cubicTo(
@@ -971,13 +1206,13 @@ internal fun OrchestratorLiveFlowPanel(
                                         edge.end.y,
                                     )
 
-                                    if (isEnergized || edge.isDone || edge.isVerify || highlighted) {
+                                    if (!isStale && (isEnergized || edge.isDone || edge.isVerify || highlighted || burstEnergy > 0.05f)) {
                                         drawPath(
                                             path = tracePath,
                                             brush = strokeBrush,
-                                            alpha = if (highlighted) 0.25f else if (isEnergized) 0.17f else 0.10f,
+                                            alpha = (if (highlighted) 0.25f else if (isEnergized) 0.16f else 0.10f) + 0.18f * burstEnergy,
                                             style = Stroke(
-                                                width = (if (highlighted) 5.5f else if (isEnergized) 4.6f else 2.8f).dp.toPx(),
+                                                width = (if (highlighted) 5.5f else if (isEnergized) 4.4f else 2.8f).dp.toPx() + 2.dp.toPx() * burstEnergy,
                                                 cap = StrokeCap.Round,
                                             ),
                                         )
@@ -985,10 +1220,11 @@ internal fun OrchestratorLiveFlowPanel(
 
                                     val baseAlpha = when {
                                         highlighted -> 0.96f
+                                        isStale -> 0.62f
                                         isQueued -> 0.56f
                                         isIdle -> 0.42f
                                         isAmbient -> 0.45f
-                                        isEnergized -> 0.80f
+                                        isEnergized -> 0.78f + 0.18f * burstEnergy
                                         else -> 0.68f
                                     }
                                     drawPath(
@@ -996,11 +1232,11 @@ internal fun OrchestratorLiveFlowPanel(
                                         brush = strokeBrush,
                                         alpha = baseAlpha,
                                         style = Stroke(
-                                            width = (if (highlighted) 1.85f else if (isEnergized) 1.45f else if (isQueued) 1.25f else 1.15f).dp.toPx(),
+                                            width = (if (highlighted) 1.85f else if (isEnergized) 1.45f else if (isQueued || isStale) 1.25f else 1.15f).dp.toPx(),
                                             cap = StrokeCap.Round,
                                             pathEffect = when {
-                                                isQueued -> queuedDashEffect
-                                                isIdle || isAmbient -> idleDashEffect
+                                                isStale || isQueued || edge.edgeKind == FlowEdgeKind.HEDGE || edge.edgeKind == FlowEdgeKind.CANARY -> queuedDashEffect
+                                                isIdle || isAmbient || edge.edgeKind == FlowEdgeKind.DEBATE -> idleDashEffect
                                                 else -> null
                                             },
                                         ),
@@ -1010,19 +1246,45 @@ internal fun OrchestratorLiveFlowPanel(
                                         drawPath(
                                             path = tracePath,
                                             brush = strokeBrush,
-                                            alpha = 0.85f,
+                                            alpha = 0.72f + 0.22f * burstEnergy,
                                             style = Stroke(
-                                                width = 1.8.dp.toPx(),
+                                                width = 1.7.dp.toPx(),
                                                 cap = StrokeCap.Round,
-                                                pathEffect = dashStreamEffect,
+                                                pathEffect = PathEffect.dashPathEffect(dashIntervals, phase = -pulseT * 36f),
                                             ),
+                                        )
+                                    }
+
+                                    // Slashed stall marker on abortedStale edges or discontinuity tick on restart
+                                    if (isStale || edge.edgeKind == FlowEdgeKind.RESTART) {
+                                        val midPt = evalHorizontalCubic(
+                                            sx = edge.start.x,
+                                            sy = edge.start.y,
+                                            cx = edge.c1.x,
+                                            ex = edge.end.x,
+                                            ey = edge.end.y,
+                                            t = 0.5f,
+                                        )
+                                        val slashR = 3.6.dp.toPx()
+                                        val slashColor = if (isStale) colors.warn else colors.danger
+                                        drawLine(
+                                            color = slashColor,
+                                            start = Offset(midPt.x - slashR, midPt.y + slashR),
+                                            end = Offset(midPt.x + slashR, midPt.y - slashR),
+                                            strokeWidth = 1.5.dp.toPx(),
+                                            cap = StrokeCap.Round,
                                         )
                                     }
 
                                     // Non-colliding diamond switching via
                                     edge.via?.let { via ->
                                         val viaSize = 4.6.dp.toPx()
-                                        val viaStroke = if (edge.isVerify) colors.ok else colors.cyber
+                                        val viaStroke = when {
+                                            edge.isVerify -> colors.ok
+                                            edge.edgeKind == FlowEdgeKind.DEBATE -> colors.warn
+                                            edge.edgeKind == FlowEdgeKind.REPAIR -> colors.brand
+                                            else -> colors.cyber
+                                        }
                                         rotate(degrees = 45f, pivot = Offset(via.x, via.y)) {
                                             drawRoundRect(
                                                 color = colors.bgRaised,
@@ -1040,8 +1302,8 @@ internal fun OrchestratorLiveFlowPanel(
                                         }
                                     }
 
-                                    // Firing action-potential photons (guarded by reducedMotion)
-                                    val showPhotons = !reducedMotion && isLive && (isEnergized || edge.isDone || isAmbient)
+                                    // Firing action-potential photons (guarded by reducedMotion & strictly suppressed on stale/failed edges)
+                                    val showPhotons = !isStale && !reducedMotion && isLive && (isEnergized || edge.isDone || isAmbient)
                                     if (showPhotons) {
                                         val tPrimary = (pulseT + edge.delayFraction) % 1f
                                         val pPrimary = evalHorizontalCubic(
@@ -1053,30 +1315,38 @@ internal fun OrchestratorLiveFlowPanel(
                                             t = tPrimary,
                                         )
                                         if (isEnergized) {
+                                            val haloR = (4.2f + 1.8f * burstEnergy).dp.toPx()
+                                            val coreR = (2.2f + 0.8f * burstEnergy).dp.toPx()
                                             drawCircle(
-                                                color = colors.cyber.copy(alpha = 0.40f),
-                                                radius = 4.6.dp.toPx(),
+                                                color = (if (edge.isVerify) colors.ion else colors.cyber).copy(alpha = 0.36f + 0.24f * burstEnergy),
+                                                radius = haloR,
                                                 center = Offset(pPrimary.x, pPrimary.y),
                                             )
                                             drawCircle(
                                                 color = colors.photonCore,
-                                                radius = 2.4.dp.toPx(),
+                                                radius = coreR,
                                                 center = Offset(pPrimary.x, pPrimary.y),
                                             )
-                                            val tEcho = (tPrimary + 0.78f) % 1f
-                                            val pEcho = evalHorizontalCubic(
-                                                sx = edge.start.x,
-                                                sy = edge.start.y,
-                                                cx = edge.c1.x,
-                                                ex = edge.end.x,
-                                                ey = edge.end.y,
-                                                t = tEcho,
-                                            )
-                                            drawCircle(
-                                                color = if (edge.isVerify) colors.ok else colors.cyberText,
-                                                radius = 1.6.dp.toPx(),
-                                                center = Offset(pEcho.x, pEcho.y),
-                                            )
+                                            if (burstEnergy > 0.05f || edge.edgeKind == FlowEdgeKind.DEBATE) {
+                                                val tEcho = (tPrimary + 0.78f) % 1f
+                                                val pEcho = evalHorizontalCubic(
+                                                    sx = edge.start.x,
+                                                    sy = edge.start.y,
+                                                    cx = edge.c1.x,
+                                                    ex = edge.end.x,
+                                                    ey = edge.end.y,
+                                                    t = tEcho,
+                                                )
+                                                drawCircle(
+                                                    color = when {
+                                                        edge.edgeKind == FlowEdgeKind.DEBATE -> colors.warn
+                                                        edge.isVerify -> colors.ok
+                                                        else -> colors.cyberText
+                                                    },
+                                                    radius = 1.6.dp.toPx(),
+                                                    center = Offset(pEcho.x, pEcho.y),
+                                                )
+                                            }
                                         } else {
                                             drawCircle(
                                                 color = colors.ok.copy(alpha = 0.85f),
@@ -1085,6 +1355,30 @@ internal fun OrchestratorLiveFlowPanel(
                                             )
                                         }
                                     }
+                                }
+
+                                // Fault-line & contested hypothesis tension arcs (only when real open faultLines / contested hypotheses exist)
+                                for (arc in layout.faultLineArcs) {
+                                    val arcColor = if (arc.isFalsified) colors.danger else colors.warn
+                                    val midX = (arc.start.x + arc.end.x) * 0.5f + 16.dp.toPx()
+                                    val midY = (arc.start.y + arc.end.y) * 0.5f
+                                    tracePath.rewind()
+                                    tracePath.moveTo(arc.start.x, arc.start.y)
+                                    tracePath.quadraticTo(midX, midY, arc.end.x, arc.end.y)
+                                    drawPath(
+                                        path = tracePath,
+                                        color = arcColor.copy(alpha = 0.78f),
+                                        style = Stroke(
+                                            width = 1.4.dp.toPx(),
+                                            cap = StrokeCap.Round,
+                                            pathEffect = idleDashEffect,
+                                        ),
+                                    )
+                                    drawCircle(
+                                        color = arcColor,
+                                        radius = 2.4.dp.toPx(),
+                                        center = Offset(midX * 0.5f + (arc.start.x + arc.end.x) * 0.25f, midY),
+                                    )
                                 }
                             }
 
@@ -1167,9 +1461,14 @@ internal fun OrchestratorLiveFlowPanel(
                                 val isSelected = selectedDispatchId == dispatch.dispatchId
                                 val isRunning = isLive && dispatch.status.equals("running", ignoreCase = true)
                                 val effectiveStatus = effectiveDispatchStatus(dispatch.status, isLive)
+                                val isStale = dispatch.abortedStale
                                 val isFailed = effectiveStatus.equals("failed", ignoreCase = true) ||
                                     effectiveStatus.equals("timed_out", ignoreCase = true)
-                                val statusVisual = resolveDispatchFlowStroke(effectiveStatus, dispatch.mode, colors)
+                                val statusVisual = if (isStale) {
+                                    colors.warn to colors.warnText
+                                } else {
+                                    resolveDispatchFlowStroke(effectiveStatus, dispatch.mode, colors)
+                                }
                                 val modeVisual = resolveExecutionModeVisual(dispatch.mode, colors)
                                 val hitW = with(density) { max(node.width, 48.dp.toPx()) }
                                 val hitH = with(density) { max(node.height, 48.dp.toPx()) }
@@ -1252,18 +1551,19 @@ internal fun OrchestratorLiveFlowPanel(
                                                     )
                                                 }
                                                 Text(
-                                                    text = shortMode(dispatch.mode),
+                                                    text = if (isStale) "STALE" else shortMode(dispatch.mode),
                                                     style = AncillaTextStyles.microLabel.copy(fontSize = 8.sp),
-                                                    color = modeVisual.content,
+                                                    color = if (isStale) colors.warnText else modeVisual.content,
                                                     maxLines = 1,
                                                 )
                                             }
-                                            val subtitleText = when (effectiveStatus.lowercase(Locale.US)) {
-                                                "running" -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Firing…"
-                                                "queued" -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Queued"
-                                                "failed" -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Failed"
-                                                "timed_out" -> "${clipFlowLabel(dispatch.displayLabel, 10)} · Timeout"
-                                                "cancelled" -> "${clipFlowLabel(dispatch.displayLabel, 11)} · Stopped"
+                                            val subtitleText = when {
+                                                isStale -> "${clipFlowLabel(dispatch.displayLabel, 11)} · Stale"
+                                                effectiveStatus.equals("running", ignoreCase = true) -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Firing…"
+                                                effectiveStatus.equals("queued", ignoreCase = true) -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Queued"
+                                                effectiveStatus.equals("failed", ignoreCase = true) -> "${clipFlowLabel(dispatch.displayLabel, 12)} · Failed"
+                                                effectiveStatus.equals("timed_out", ignoreCase = true) -> "${clipFlowLabel(dispatch.displayLabel, 10)} · Timeout"
+                                                effectiveStatus.equals("cancelled", ignoreCase = true) -> "${clipFlowLabel(dispatch.displayLabel, 11)} · Stopped"
                                                 else -> dispatch.displayLabel
                                             }
                                             Text(
@@ -1272,6 +1572,7 @@ internal fun OrchestratorLiveFlowPanel(
                                                     fontSize = if (layout.dense) 8.sp else 8.5.sp,
                                                 ),
                                                 color = when {
+                                                    isStale -> colors.warnText
                                                     isRunning -> colors.cyberText
                                                     isFailed -> colors.dangerText
                                                     else -> colors.fgSubtle
@@ -1343,10 +1644,11 @@ internal fun OrchestratorLiveFlowPanel(
                                 }
                             }
 
-                            // 6. Emergence Synthesis Core Node
+                            // 6. Emergence Synthesis Core Node (with SynthesisCoherence stability)
                             val synthWidthDp = with(density) { layout.synthWidth.toDp() }
                             val synthHeightDp = with(density) { layout.synthHeight.toDp() }
                             val synthBorderColor = when {
+                                coherenceFragile -> colors.warn
                                 synthDone -> colors.ok
                                 synthActive -> colors.cyber
                                 else -> colors.borderStrong
@@ -1355,7 +1657,7 @@ internal fun OrchestratorLiveFlowPanel(
                                 color = colors.bgRaised,
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(
-                                    width = if (synthDone || synthActive) 1.45.dp else 1.15.dp,
+                                    width = if (coherenceFragile || synthDone || synthActive) 1.45.dp else 1.15.dp,
                                     color = synthBorderColor,
                                 ),
                                 modifier = Modifier
@@ -1377,12 +1679,15 @@ internal fun OrchestratorLiveFlowPanel(
                                 ) {
                                     Text(
                                         text = when {
+                                            coherenceFragile -> "FRAGILE"
+                                            coherence?.repaired == true -> "REPAIRED"
                                             synthDone -> "CONVERGED"
                                             synthActive -> "MERGING"
                                             else -> "EMERGENCE"
                                         },
                                         style = AncillaTextStyles.microLabel.copy(fontSize = 8.2.sp),
                                         color = when {
+                                            coherenceFragile -> colors.warnText
                                             synthDone -> colors.okText
                                             synthActive -> colors.cyberText
                                             else -> colors.fgSubtle
@@ -1392,6 +1697,7 @@ internal fun OrchestratorLiveFlowPanel(
                                     )
                                     Text(
                                         text = when {
+                                            coherenceFragile -> "Check Coh."
                                             synthDone -> "Synthesis"
                                             synthActive -> "Synthesizing…"
                                             else -> "Synthesis"
@@ -1400,7 +1706,7 @@ internal fun OrchestratorLiveFlowPanel(
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.SemiBold,
                                         ),
-                                        color = if (synthDone || synthActive) colors.fg else colors.fgMuted,
+                                        color = if (coherenceFragile || synthDone || synthActive) colors.fg else colors.fgMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1553,22 +1859,22 @@ internal fun WaveConnectorBeam(
 ) {
     val inspection = LocalInspectionMode.current
     val reducedMotion = rememberAncillaReducedMotion()
-    val dropFraction = if (isLive && !inspection && !reducedMotion) {
-        val transition = rememberInfiniteTransition(label = "wave_connector_drop")
-        val t by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1400, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "wave_drop_t",
-        )
-        t
-    } else if (inspection && isLive) {
-        0.48f
-    } else {
-        0f
+    var dropFraction by remember { mutableFloatStateOf(if (inspection && isLive) 0.48f else 0f) }
+    LaunchedEffect(isLive, inspection, reducedMotion) {
+        if (!isLive || inspection || reducedMotion) {
+            dropFraction = if (inspection && isLive) 0.48f else 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dtSec = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                    dropFraction = (dropFraction + dtSec / 1.4f) % 1f
+                }
+                lastNs = frameNs
+            }
+        }
     }
 
     Box(

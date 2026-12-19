@@ -65,6 +65,11 @@ export interface CompanionOrchestratorDispatchSummary {
   toolCalls: number;
   verdict: string | null;
   error: string | null;
+  artifactId?: string | null;
+  dependsOnArtifacts?: string[];
+  verifyArtifactId?: string | null;
+  abortedStale?: boolean;
+  outputTokens?: number;
 }
 
 export interface CompanionOrchestratorWaveSummary {
@@ -87,12 +92,21 @@ export interface CompanionOrchestratorConvergenceSummary {
   openUncertainties: number;
 }
 
+export interface CompanionOrchestratorRecoveryDecisionSummary {
+  epoch: number;
+  action: string;
+  blastRadius: number;
+  rationale: string;
+  timestamp: string;
+}
+
 export interface CompanionOrchestratorResilienceSummary {
   stateEpoch: number;
   activeRegime: string;
   validUnderLatestState: boolean;
   recoveryCount: number;
   hedgeDriftSuspended: boolean;
+  recoveryDecisions?: CompanionOrchestratorRecoveryDecisionSummary[];
 }
 
 export interface CompanionOrchestratorHarborSummary {
@@ -103,6 +117,7 @@ export interface CompanionOrchestratorHarborSummary {
   baselineTests: number | null;
   hostEscapeDetected: boolean;
   durationMs: number;
+  tamperedPaths?: string[];
 }
 
 export interface CompanionOrchestratorBudgetSummary {
@@ -111,6 +126,37 @@ export interface CompanionOrchestratorBudgetSummary {
   maxTotalTokens: number | null;
   maxCostUsd: number | null;
   exceeded: boolean;
+}
+
+export interface CompanionOrchestratorFaultLineSummary {
+  faultLineId: string;
+  topic: string;
+  opposingArtifactIds: string[];
+  severity: string;
+  status: string;
+  resolutionSummary?: string | null;
+}
+
+export interface CompanionOrchestratorClaimPoolSummary {
+  faultLines: CompanionOrchestratorFaultLineSummary[];
+  effectiveIndependentFamilies: number;
+}
+
+export interface CompanionOrchestratorHypothesisSummary {
+  id: string;
+  statement: string;
+  status: string;
+  supportingArtifacts: string[];
+  challengingArtifacts: string[];
+}
+
+export interface CompanionOrchestratorSynthesisCoherenceSummary {
+  passed: boolean;
+  fragmentationRiskScore: number;
+  unsharedEvidenceRecall: number;
+  unresolvedFaultLinesCount: number;
+  detectedIssues: string[];
+  repaired: boolean;
 }
 
 export interface CompanionOrchestratorRunSummary {
@@ -133,6 +179,10 @@ export interface CompanionOrchestratorRunSummary {
   txnMode: string | null;
   harborSummary: CompanionOrchestratorHarborSummary | null;
   budgetLedger: CompanionOrchestratorBudgetSummary | null;
+  claimPool?: CompanionOrchestratorClaimPoolSummary | null;
+  hypotheses?: CompanionOrchestratorHypothesisSummary[];
+  synthesisCoherence?: CompanionOrchestratorSynthesisCoherenceSummary | null;
+  outputTokens?: number;
   synthesisPreview: string | null;
   failure: string | null;
   createdAt: string;

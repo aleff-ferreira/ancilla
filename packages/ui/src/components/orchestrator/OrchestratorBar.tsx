@@ -127,6 +127,7 @@ function SynapseStageBus({
         to: { x: isFanout ? branchX : trunkX, y: isFanout ? y : midY },
         c1: { x: ctrlX, y: isFanout ? midY : y },
         c2: { x: ctrlX, y: isFanout ? y : midY },
+        kind: isFanout ? "lead" : "synth",
         tone: isFanout ? tone : "ok",
         active: !reducedMotion,
         bidirectional: isFanout,
@@ -285,6 +286,7 @@ function VerticalSynapticBus({
       {
         from: { x: fanout ? midX : leftX, y: topY },
         to: { x: fanout ? leftX : midX, y: botY },
+        kind: fanout ? "lead" : "synth",
         tone: fanout ? leftC : "ok",
         active: !frame.reducedMotion,
         gateAt: fanout ? 0.35 : 0.65,
@@ -298,6 +300,7 @@ function VerticalSynapticBus({
       conduits.push({
         from: { x: fanout ? midX : rightX, y: topY },
         to: { x: fanout ? rightX : midX, y: botY },
+        kind: fanout ? "lead" : "synth",
         tone: fanout ? rightC : "ok",
         active: !frame.reducedMotion,
         phaseOffset: 0.42,
@@ -758,7 +761,7 @@ export function OrchestratorBar() {
           ) : (
             <div
               data-parallel-stage="true"
-              className="orch-parallel-stage relative min-w-0 flex-1 rounded-xl border border-cyber/25 bg-sunken/35 p-[5px]"
+              className="orch-parallel-stage relative min-w-0 flex-1 rounded-xl border border-cyber/25 bg-sunken/35 p-[5px] shadow-[var(--rim-top)]"
             >
               {/* Border-docked bank synaptic pins aligned pixel-for-pixel with left & right SVG conduits */}
               {rowCenters.map((y, rIdx) => (

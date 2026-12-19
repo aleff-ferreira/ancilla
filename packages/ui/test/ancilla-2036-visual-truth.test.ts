@@ -742,8 +742,12 @@ describe("Rendering capabilities, scheduler gating & voice spectrum truth", () =
     }
 
     const avatarSrc = readFileSync(join(repoRoot(), "packages/ui/src/components/assistant/companion/Avatar.tsx"), "utf8");
-    assert.match(avatarSrc, /const prefer2DCanvas = isStudioCompanion \|\| \(isSdfSigil && capabilities\.tier !== "webgpu"\);/);
-    assert.match(avatarSrc, /prefer2D=\{prefer2DCanvas\}/);
+    assert.match(avatarSrc, /const gazeRef = useRef<PointerGazeState>\(gaze\);/);
+    assert.match(avatarSrc, /const useSharedGpuBlit = capabilities\.tier === "webgpu" \|\| capabilities\.tier === "webgl2";/);
+    assert.match(avatarSrc, /renderCompanionStage\(/);
+    assert.match(avatarSrc, /drawCompanionOptic2D\(/);
+    assert.match(avatarSrc, /prefer2D=\{true\}/);
+    assert.doesNotMatch(avatarSrc, /redrawKey=\{[^\n]*gaze\./, "gaze coordinates must never appear in ProceduralCanvas redrawKey");
   });
 });
 
@@ -887,6 +891,104 @@ describe("Runtime truthfulness across Orchestrator, GPU/Fleet telemetry & Model 
     const pills = modelReadinessPills({ loading: true, ready: false, resident: false });
     assert.equal(pills[0]?.label, "Loading...");
     assert.doesNotMatch(pills[0]?.label ?? "", /%/);
+  });
+
+  it("surfaces harbor tamper/escape alerts, active fault lines, recovery decision counts, and synthesis coherence truthfully", () => {
+    const cleanHtml = renderRow(makeTruthRun());
+    assert.doesNotMatch(cleanHtml, /data-harbor-alert="true"/);
+    assert.doesNotMatch(cleanHtml, /data-fault-lines-count=/);
+    assert.doesNotMatch(cleanHtml, /data-recovery-count=/);
+
+    const alertRun = makeTruthRun({
+      harborSummary: {
+        id: "h-alert",
+        stage: "E_strict",
+        status: "tampered",
+        isolationTier: "tier-a",
+        exitCode: 1,
+        executedTests: 10,
+        passedTests: 9,
+        baselineTests: 10,
+        tamperedPaths: ["packages/server/src/server.ts"],
+        hostEscapeDetected: true,
+        durationMs: 420,
+        command: ["npm", "test"],
+        digest: "abc",
+      },
+      claimPool: {
+        clusters: [],
+        unsharedEvidence: [],
+        faultLines: [
+          {
+            faultLineId: "fl-1",
+            topic: "Divergent benchmark threshold",
+            claimIds: ["c1"],
+            opposingArtifactIds: ["A1"],
+            opposingFamilies: ["qwen"],
+            severity: "high",
+            status: "open",
+          },
+        ],
+        effectiveIndependentFamilies: 1,
+      },
+      resilience: {
+        stateEpoch: 2,
+        activeRegime: "coordinated-team",
+        regimeRationale: "Repaired",
+        effectiveWorkspaceAccess: "workspace-write",
+        premises: [],
+        changeEvents: [],
+        recoveryDecisions: [
+          {
+            epoch: 2,
+            action: "local-repair",
+            blastRadius: 0.25,
+            affectedArtifactIds: ["A1"],
+            preservedArtifactIds: [],
+            rationale: "Scoped premise repair",
+            timestamp: "2026-12-18T12:00:00.000Z",
+          },
+        ],
+        costBreakdown: {
+          primaryTokens: 100,
+          preparationTokens: 0,
+          canaryTokens: 0,
+          repairTokens: 40,
+          verificationTokens: 0,
+          coordinationTokens: 0,
+          restartTokens: 0,
+          wastedStaleTokens: 0,
+          totalTokens: 140,
+          abortedStaleCalls: 0,
+          duplicateCallsBlocked: 0,
+          staleCommitsBlocked: 0,
+          lateCommitsAdmitted: 0,
+          survivedViaAltCount: 0,
+          earlyCutoffCount: 0,
+          implicitDepsCaught: 0,
+        },
+        validUnderLatestState: true,
+        staleIssues: [],
+        hedgeDriftSuspended: false,
+      },
+      synthesisCoherence: {
+        passed: false,
+        fragmentationRiskScore: 0.42,
+        unsharedEvidenceRecall: 0.75,
+        unresolvedFaultLinesCount: 1,
+        detectedIssues: ["Missing unshared caveat"],
+        repaired: false,
+      },
+    });
+    const alertHtml = renderRow(alertRun);
+    assert.match(alertHtml, /data-harbor-alert="true"/);
+    assert.match(alertHtml, /Host escape/);
+    assert.match(alertHtml, /1 tampered/);
+    assert.match(alertHtml, /data-fault-lines-count="1"/);
+    assert.match(alertHtml, /data-recovery-count="1"/);
+    assert.match(alertHtml, /Fragmentation Warning/);
+    assert.match(alertHtml, /Frag 42%/);
+    assert.match(alertHtml, /1 open fault/);
   });
 });
 

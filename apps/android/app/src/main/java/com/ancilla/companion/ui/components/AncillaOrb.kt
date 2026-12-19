@@ -11,14 +11,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.StartOffset
-import androidx.compose.animation.core.StartOffsetType
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -29,6 +22,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,12 +48,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +75,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.Role
@@ -91,7 +88,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.ancilla.companion.core.model.AvatarConfig
+import com.ancilla.companion.core.model.AvatarForm
 import com.ancilla.companion.core.model.VoiceProtocol
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
 import com.ancilla.companion.ui.theme.AncillaDarkExtendedColors
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaLightExtendedColors
@@ -120,6 +120,47 @@ enum class VoiceOrbState {
     THINKING,
     SPEAKING,
     ERROR,
+}
+
+enum class AvatarMood {
+    idle,
+    working,
+    attention,
+    delight,
+    concern,
+    asleep,
+}
+
+internal fun resolveAvatarMood(
+    orbState: VoiceOrbState,
+    isCallActive: Boolean,
+    isBargeIn: Boolean = false,
+    isMuted: Boolean = false,
+): AvatarMood = when {
+    isBargeIn -> AvatarMood.attention
+    orbState == VoiceOrbState.ERROR -> AvatarMood.concern
+    orbState == VoiceOrbState.THINKING -> AvatarMood.working
+    orbState == VoiceOrbState.SPEAKING -> AvatarMood.delight
+    orbState == VoiceOrbState.LISTENING -> AvatarMood.attention
+    isMuted && !isCallActive -> AvatarMood.asleep
+    else -> AvatarMood.idle
+}
+
+internal fun avatarFormIndex(form: AvatarForm): Int = when (form) {
+    AvatarForm.halo -> 0
+    AvatarForm.optic -> 1
+    AvatarForm.hologram -> 2
+    AvatarForm.critter -> 3
+    AvatarForm.cipher -> 4
+}
+
+internal fun avatarMoodIndex(mood: AvatarMood): Int = when (mood) {
+    AvatarMood.idle -> 0
+    AvatarMood.working -> 1
+    AvatarMood.attention -> 2
+    AvatarMood.delight -> 3
+    AvatarMood.concern -> 4
+    AvatarMood.asleep -> 5
 }
 
 internal enum class SynapseTone {
@@ -251,32 +292,112 @@ uniform float2 iResolution;
 uniform float iTime;
 uniform float iEnergy;
 uniform float iBargeFlash;
+uniform float iForm;
+uniform float iMood;
+uniform float2 iGaze;
+uniform float4 iBands0;
+uniform float4 iBands1;
 uniform float4 iCoreColor;
 uniform float4 iHaloColor;
 uniform float4 iCoralColor;
 
+float sampleBand8(float normIdx) {
+    float idx = clamp(normIdx, 0.0, 1.0) * 7.0;
+    float i0 = floor(idx);
+    float f = idx - i0;
+    float a = 0.0;
+    float b = 0.0;
+    if (i0 < 0.5) { a = iBands0.x; b = iBands0.y; }
+    else if (i0 < 1.5) { a = iBands0.y; b = iBands0.z; }
+    else if (i0 < 2.5) { a = iBands0.z; b = iBands0.w; }
+    else if (i0 < 3.5) { a = iBands0.w; b = iBands1.x; }
+    else if (i0 < 4.5) { a = iBands1.x; b = iBands1.y; }
+    else if (i0 < 5.5) { a = iBands1.y; b = iBands1.z; }
+    else { a = iBands1.z; b = iBands1.w; }
+    return mix(a, b, f);
+}
+
 half4 main(float2 fragCoord) {
     float minDim = max(min(iResolution.x, iResolution.y), 1.0);
     float2 uv = (fragCoord - 0.5 * iResolution) / minDim;
+    float2 gazeShift = iGaze * 0.075;
+    float2 p = uv - gazeShift;
     float d = length(uv);
-    float angle = atan(uv.y, uv.x);
+    float dp = length(p);
+    float angle = atan(p.y, p.x);
 
-    float w1 = sin(angle * 3.0 + iTime * 2.1) * (0.015 + 0.035 * iEnergy);
-    float w2 = cos(angle * 5.0 - iTime * 1.6) * (0.010 + 0.025 * iEnergy);
-    float radialWarp = d + w1 + w2;
+    float bass = (iBands0.x + iBands0.y) * 0.5;
+    float mid = (iBands0.z + iBands0.w + iBands1.x) * 0.3333;
+    float high = (iBands1.y + iBands1.z + iBands1.w) * 0.3333;
+    float angNorm = abs(angle) / 3.14159265;
+    float bandSample = sampleBand8(angNorm);
+
+    // Volumetric spherical lens normal for optical refraction & Fresnel rim dispersion
+    float sphereR = 0.39 + 0.025 * bass;
+    float z2 = max(0.0, sphereR * sphereR - dp * dp);
+    float nz = sqrt(z2) / max(sphereR, 0.001);
+    float fresnel = pow(clamp(1.0 - nz, 0.0, 1.0), 2.35);
+
+    // Spectral harmonic radial warp driven by real 8-band audio energy
+    float w1 = sin(angle * 3.0 + iTime * 2.1) * (0.010 + 0.028 * iEnergy + 0.032 * bass);
+    float w2 = cos(angle * 6.0 - iTime * 1.7) * (0.007 + 0.020 * mid + 0.018 * bandSample);
+    float w3 = sin(angle * 11.0 + iTime * 2.9) * (0.004 + 0.014 * high);
+    float radialWarp = dp + w1 + w2 + w3;
+
+    // Form-modulated optical structure: 0=halo 1=optic 2=hologram 3=critter 4=cipher
+    float formDetail = 0.0;
+    if (iForm < 0.5) {
+        // Halo: twin orbital torus ring
+        float ring = exp(-pow((radialWarp - (0.28 + 0.04 * iEnergy)) * 16.0, 2.0));
+        formDetail = ring * 0.85;
+    } else if (iForm < 1.5) {
+        // Optic: precision aperture blades + pupil focal depth
+        float blades = 0.5 + 0.5 * cos(angle * 8.0 + iTime * 0.9);
+        float iris = exp(-pow((dp - (0.22 + 0.04 * mid)) * 18.0, 2.0)) * (0.65 + 0.35 * blades);
+        formDetail = iris;
+    } else if (iForm < 2.5) {
+        // Hologram: crisp volumetric scanlines + interference ring
+        float scan = 0.5 + 0.5 * sin(uv.y * 58.0 - iTime * 3.2);
+        float ring = exp(-pow((radialWarp - 0.27) * 14.0, 2.0));
+        formDetail = ring * (0.55 + 0.45 * scan);
+    } else if (iForm < 3.5) {
+        // Critter: playful organic warm-pulse lobes
+        float2 eyeL = p - float2(-0.085, -0.02);
+        float2 eyeR = p - float2(0.085, -0.02);
+        float eyes = smoothstep(0.055, 0.015, length(eyeL)) + smoothstep(0.055, 0.015, length(eyeR));
+        formDetail = clamp(eyes * 0.65, 0.0, 1.0);
+    } else {
+        // Cipher: hexagonal lattice harmonic contour
+        float hexD = max(abs(p.x) * 0.866025 + abs(p.y) * 0.5, abs(p.y));
+        formDetail = exp(-pow((hexD - (0.24 + 0.03 * iEnergy)) * 20.0, 2.0));
+    }
 
     float coreMask = smoothstep(0.32 + 0.05 * iEnergy, 0.03, radialWarp);
-    float rimRadius = 0.25 + 0.06 * iEnergy;
+    float rimRadius = 0.25 + 0.06 * iEnergy + 0.03 * bandSample;
     float rim = exp(-pow((radialWarp - rimRadius) * 14.5, 2.0));
-    float outerHalo = smoothstep(0.49, 0.14, d) * (0.30 + 0.40 * iEnergy);
+    float outerHalo = smoothstep(0.50, 0.14, d) * (0.28 + 0.40 * iEnergy + 0.18 * high);
 
-    float mixWave = 0.5 + 0.5 * sin(angle * 2.0 - iTime * 1.4 + d * 8.0);
+    // Specular optical dome catchlight shifted by gaze
+    float2 specPos = float2(-0.12, -0.14) + iGaze * 0.06;
+    float spec = exp(-dot(uv - specPos, uv - specPos) * 42.0) * (0.28 + 0.22 * nz);
+
+    float mixWave = 0.5 + 0.5 * sin(angle * 2.0 - iTime * 1.4 + dp * 8.0);
     float3 baseCol = mix(iCoreColor.rgb, iHaloColor.rgb, mixWave);
-    float3 flashCol = mix(baseCol, iCoralColor.rgb, clamp(iBargeFlash, 0.0, 1.0));
+    // Chromatic Fresnel dispersion along outer curvature
+    float3 dispCol = mix(baseCol, iHaloColor.rgb * float3(0.85, 1.08, 1.20), fresnel * 0.65);
+    if (iMood > 3.5 && iMood < 4.5) {
+        // concern mood shifts toward coral/amber tension
+        dispCol = mix(dispCol, iCoralColor.rgb, 0.45);
+    } else if (iMood > 4.5) {
+        // asleep mood softens energy & saturation
+        dispCol *= 0.62;
+    }
+    float3 flashCol = mix(dispCol, iCoralColor.rgb, clamp(iBargeFlash, 0.0, 1.0));
 
-    float3 rgb = flashCol * (coreMask * 0.72 + rim * 0.95 + outerHalo * 0.45);
-    float alpha = clamp(coreMask * 0.85 + rim * 0.90 + outerHalo * 0.55, 0.0, 1.0);
-    alpha *= smoothstep(0.50, 0.40, d);
+    float bodyLum = coreMask * 0.66 + rim * 0.72 + formDetail * 0.52 + outerHalo * 0.42 + fresnel * 0.32;
+    float3 rgb = flashCol * bodyLum + float3(1.0) * spec;
+    float alpha = clamp(coreMask * 0.85 + rim * 0.85 + outerHalo * 0.56 + formDetail * 0.35 + spec * 0.4, 0.0, 1.0);
+    alpha *= smoothstep(0.50, 0.39, d);
     return half4(rgb * alpha, alpha);
 }
 """
@@ -542,55 +663,99 @@ internal fun resolveDiePalette(
     }
 }
 
-private data class SynapticAnimationState(
-    val isLive: Boolean,
-    val showDynamicLayers: Boolean,
-    val staticOpacityMultiplier: Float,
-    val haloPhase: Float,
-    val ripplePhaseA: Float,
-    val ripplePhaseB: Float,
-    val perimCwPhase: Float,
-    val perimCcwPhase: Float,
-    val latticePhase: Float,
-    val traceClock: Float,
-    val gatePhase: Float,
-    val corePhase: Float,
+internal data class SynapticAnimationState(
+    var isLive: Boolean,
+    var showDynamicLayers: Boolean,
+    var staticOpacityMultiplier: Float,
+    var haloPhase: Float,
+    var ripplePhaseA: Float,
+    var ripplePhaseB: Float,
+    var perimCwPhase: Float,
+    var perimCcwPhase: Float,
+    var latticePhase: Float,
+    var traceClock: Float,
+    var gatePhase: Float,
+    var corePhase: Float,
     val armImpulses: FloatArray,
 )
 
-@Composable
-private fun rememberSynapticAnimationState(
-    animated: Boolean,
+private fun pingPongPhase(elapsedMs: Float, periodMs: Int): Float {
+    val p = periodMs.coerceAtLeast(1).toFloat()
+    val cycle = (elapsedMs / p) % 2f
+    return if (cycle <= 1f) cycle else 2f - cycle
+}
+
+internal fun computeSynapticAnimationStateInto(
+    clockSec: Float,
+    speedMultiplier: Float = 1f,
+    out: SynapticAnimationState,
+): SynapticAnimationState {
+    val safeSpeed = speedMultiplier.coerceIn(0.35f, 2.5f)
+    val elapsedMs = (clockSec.coerceAtLeast(0f) * 1000f) * safeSpeed
+    for (index in SYNAPSE_ARMS.indices) {
+        val arm = SYNAPSE_ARMS[index]
+        val shifted = elapsedMs + arm.beginMs.toFloat()
+        out.armImpulses[index] = (shifted / arm.durMs.toFloat()) % 1f
+    }
+    out.isLive = true
+    out.showDynamicLayers = true
+    out.staticOpacityMultiplier = 1f
+    out.haloPhase = AncillaMotion.EaseInOut.transform(pingPongPhase(elapsedMs, 2700))
+    out.ripplePhaseA = (elapsedMs / 2800f) % 1f
+    out.ripplePhaseB = ((elapsedMs + 1400f) / 2800f) % 1f
+    out.perimCwPhase = (elapsedMs / 2800f) % 1f
+    out.perimCcwPhase = (elapsedMs / 3600f) % 1f
+    out.latticePhase = AncillaMotion.EaseInOut.transform(pingPongPhase(elapsedMs, 3200))
+    out.traceClock = (elapsedMs / 2100f) % 1f
+    out.gatePhase = AncillaMotion.EaseInOut.transform(pingPongPhase(elapsedMs, 2600))
+    out.corePhase = AncillaMotion.EaseInOut.transform(pingPongPhase(elapsedMs, 2200))
+    return out
+}
+
+internal fun computeSynapticAnimationState(
+    clockSec: Float,
     speedMultiplier: Float = 1f,
 ): SynapticAnimationState {
-    val inspection = LocalInspectionMode.current
-    val reducedMotion = rememberAncillaReducedMotion()
-    val isAnimating = animated && !reducedMotion && !inspection
+    val out = SynapticAnimationState(
+        isLive = true,
+        showDynamicLayers = true,
+        staticOpacityMultiplier = 1f,
+        haloPhase = 0f,
+        ripplePhaseA = 0f,
+        ripplePhaseB = 0f,
+        perimCwPhase = 0f,
+        perimCcwPhase = 0f,
+        latticePhase = 0f,
+        traceClock = 0f,
+        gatePhase = 0f,
+        corePhase = 0f,
+        armImpulses = FloatArray(SYNAPSE_ARMS.size),
+    )
+    return computeSynapticAnimationStateInto(clockSec, speedMultiplier, out)
+}
 
-    if (!isAnimating) {
-        if (inspection && animated) {
-            // Deterministic rich mid-flight snapshot so all 7 layers render crisply in previews
-            val snapImpulses = FloatArray(SYNAPSE_ARMS.size) { index ->
-                (0.35f + index * 0.14f) % 1f
-            }
-            return SynapticAnimationState(
-                isLive = true,
-                showDynamicLayers = true,
-                staticOpacityMultiplier = 1f,
-                haloPhase = 0.55f,
-                ripplePhaseA = 0.35f,
-                ripplePhaseB = 0.85f,
-                perimCwPhase = 0.35f,
-                perimCcwPhase = 0.35f,
-                latticePhase = 0.65f,
-                traceClock = 0.35f,
-                gatePhase = 0.60f,
-                corePhase = 0.55f,
-                armImpulses = snapImpulses,
-            )
+internal fun staticSynapticAnimationState(previewSnapshot: Boolean): SynapticAnimationState =
+    if (previewSnapshot) {
+        val snapImpulses = FloatArray(SYNAPSE_ARMS.size) { index ->
+            (0.35f + index * 0.14f) % 1f
         }
-        // Static / reduced-motion fallback (theme.css:5871-5888): hide ripples & impulses, 0.85f opacity
-        return SynapticAnimationState(
+        SynapticAnimationState(
+            isLive = true,
+            showDynamicLayers = true,
+            staticOpacityMultiplier = 1f,
+            haloPhase = 0.55f,
+            ripplePhaseA = 0.35f,
+            ripplePhaseB = 0.85f,
+            perimCwPhase = 0.35f,
+            perimCcwPhase = 0.35f,
+            latticePhase = 0.65f,
+            traceClock = 0.35f,
+            gatePhase = 0.60f,
+            corePhase = 0.55f,
+            armImpulses = snapImpulses,
+        )
+    } else {
+        SynapticAnimationState(
             isLive = false,
             showDynamicLayers = false,
             staticOpacityMultiplier = 0.85f,
@@ -607,125 +772,40 @@ private fun rememberSynapticAnimationState(
         )
     }
 
-    val safeSpeed = speedMultiplier.coerceIn(0.5f, 2.5f)
-    fun scaledDur(ms: Int): Int = (ms / safeSpeed).toInt().coerceAtLeast(350)
+@Composable
+private fun rememberSynapticAnimationState(
+    animated: Boolean,
+    speedMultiplier: Float = 1f,
+    sharedClockSec: Float? = null,
+): SynapticAnimationState {
+    val inspection = LocalInspectionMode.current
+    val reducedMotion = rememberAncillaReducedMotion()
+    val isAnimating = animated && !reducedMotion && !inspection
 
-    val transition = rememberInfiniteTransition(label = "synaptic_die")
-
-    val haloPhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2700), easing = AncillaMotion.EaseInOut),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "halo_phase",
-    )
-    val ripplePhaseA by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2800), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ripple_a",
-    )
-    val ripplePhaseB by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2800), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-            initialStartOffset = StartOffset(scaledDur(1400), StartOffsetType.FastForward),
-        ),
-        label = "ripple_b",
-    )
-    val perimCwPhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2800), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "perim_cw",
-    )
-    val perimCcwPhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(3600), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "perim_ccw",
-    )
-    val latticePhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(3200), easing = AncillaMotion.EaseInOut),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "lattice",
-    )
-    val traceClock by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2100), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "trace_clock",
-    )
-    val gatePhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2600), easing = AncillaMotion.EaseInOut),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "gate_phase",
-    )
-    val corePhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(scaledDur(2200), easing = AncillaMotion.EaseInOut),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "core_phase",
-    )
-
-    val armImpulses = FloatArray(SYNAPSE_ARMS.size)
-    for (i in SYNAPSE_ARMS.indices) {
-        val arm = SYNAPSE_ARMS[i]
-        val armAnim by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(scaledDur(arm.durMs), easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-                initialStartOffset = StartOffset(scaledDur(arm.beginMs), StartOffsetType.FastForward),
-            ),
-            label = "impulse_$i",
-        )
-        armImpulses[i] = armAnim
+    if (!isAnimating) {
+        return remember(animated, inspection, reducedMotion) {
+            staticSynapticAnimationState(previewSnapshot = inspection && animated)
+        }
     }
 
-    return SynapticAnimationState(
-        isLive = true,
-        showDynamicLayers = true,
-        staticOpacityMultiplier = 1f,
-        haloPhase = haloPhase,
-        ripplePhaseA = ripplePhaseA,
-        ripplePhaseB = ripplePhaseB,
-        perimCwPhase = perimCwPhase,
-        perimCcwPhase = perimCcwPhase,
-        latticePhase = latticePhase,
-        traceClock = traceClock,
-        gatePhase = gatePhase,
-        corePhase = corePhase,
-        armImpulses = armImpulses,
-    )
+    if (sharedClockSec != null) {
+        return computeSynapticAnimationState(sharedClockSec, speedMultiplier)
+    }
+
+    var clockSec by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    clockSec += dt
+                }
+                lastNs = frameNs
+            }
+        }
+    }
+    return computeSynapticAnimationState(clockSec, speedMultiplier)
 }
 
 /**
@@ -1258,6 +1338,8 @@ fun AncillaOrbPanel(
     onInterrupt: () -> Unit,
     modifier: Modifier = Modifier,
     hasError: Boolean = false,
+    speechBandsProvider: () -> FloatArray = { FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) },
+    avatarConfig: AvatarConfig = AvatarConfig(),
 ) {
     val extended = LocalAncillaColors.current
     val haptics = LocalHapticFeedback.current
@@ -1296,6 +1378,12 @@ fun AncillaOrbPanel(
         isMuted = isMuted,
         hasError = hasError,
     )
+    val avatarMood = resolveAvatarMood(
+        orbState = orbState,
+        isCallActive = isCallActive,
+        isBargeIn = bargeInFlash.value > 0.15f,
+        isMuted = isMuted,
+    )
 
     val palette = resolveOrbPanelPalette(
         orbState = orbState,
@@ -1329,19 +1417,39 @@ fun AncillaOrbPanel(
         label = "orb_title_color",
     )
 
-    val timeAngleState: State<Float> = if (!inspection && !reducedMotion) {
-        val infiniteTransition = rememberInfiniteTransition(label = "orb_time")
-        infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 7200, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "orb_rotation",
-        )
-    } else {
-        remember { mutableFloatStateOf(45f) }
+    // Single state-gated animation clock replacing multiple infiniteRepeatable animators:
+    // paused under reducedMotion/inspection/error, throttled calm breathing in passive idle,
+    // full frame-rate during active voice call / listening / thinking / speaking.
+    val isActiveVoice = isCallActive || orbState != VoiceOrbState.IDLE
+    val shouldTickClock = !inspection && !reducedMotion && orbState != VoiceOrbState.ERROR
+    var orbClockSec by remember { mutableFloatStateOf(if (inspection) 1.25f else 0f) }
+    LaunchedEffect(shouldTickClock, isActiveVoice, orbState) {
+        if (!shouldTickClock) {
+            if (inspection) orbClockSec = 1.25f else if (reducedMotion) orbClockSec = 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        var accumDt = 0f
+        val rate = when {
+            orbState == VoiceOrbState.THINKING -> 1.35f
+            orbState == VoiceOrbState.SPEAKING -> 1.15f
+            isActiveVoice -> 1.0f
+            else -> 0.35f // calm idle breathing
+        }
+        val minStepSec = if (isActiveVoice) 0f else 0.048f // ~20fps throttle when passive idle
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                    accumDt += dt
+                    if (accumDt >= minStepSec) {
+                        orbClockSec += accumDt * rate
+                        accumDt = 0f
+                    }
+                }
+                lastNs = frameNs
+            }
+        }
     }
 
     val containerBg = if (orbState == VoiceOrbState.LISTENING || orbState == VoiceOrbState.SPEAKING) {
@@ -1350,8 +1458,9 @@ fun AncillaOrbPanel(
         extended.bgSunken
     }
     val liveOrbitActive = isCallActive && orbState != VoiceOrbState.ERROR
+    val panelRadius = 26.dp
 
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .animateContentSize(
@@ -1359,19 +1468,30 @@ fun AncillaOrbPanel(
             )
             .ancillaOrbitBorder(
                 active = liveOrbitActive,
-                cornerRadius = 26.dp,
+                cornerRadius = panelRadius,
                 colors = extended,
-            ),
-        shape = MaterialTheme.shapes.large,
-        color = containerBg,
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
-                orbState == VoiceOrbState.ERROR -> extended.danger.copy(alpha = 0.55f)
-                liveOrbitActive -> Color.Transparent
-                else -> extended.border
+            )
+            .let { base ->
+                if (orbState == VoiceOrbState.LISTENING || orbState == VoiceOrbState.SPEAKING) {
+                    base.ancillaCardSurface(
+                        cornerRadius = panelRadius,
+                        containerColor = containerBg,
+                        borderColor = if (liveOrbitActive) Color.Transparent else extended.border,
+                        colors = extended,
+                    )
+                } else {
+                    base.ancillaSunkenSurface(
+                        cornerRadius = panelRadius,
+                        containerColor = containerBg,
+                        borderColor = when {
+                            orbState == VoiceOrbState.ERROR -> extended.danger.copy(alpha = 0.55f)
+                            liveOrbitActive -> Color.Transparent
+                            else -> extended.border
+                        },
+                        colors = extended,
+                    )
+                }
             },
-        ),
     ) {
         if (compact) {
             Row(
@@ -1385,9 +1505,13 @@ fun AncillaOrbPanel(
                 ReactiveOrbCanvas(
                     orbState = orbState,
                     isCallActive = isCallActive,
-                    timeDegProvider = { timeAngleState.value },
+                    timeDegProvider = { (orbClockSec * 50f) % 360f },
                     bargeFlashProvider = { bargeInFlash.value },
                     speechLevelProvider = speechLevelProvider,
+                    speechBandsProvider = speechBandsProvider,
+                    avatarConfig = avatarConfig,
+                    avatarMood = avatarMood,
+                    sharedClockSecProvider = { orbClockSec },
                     coreColor = accentColor,
                     haloColor = if (orbState == VoiceOrbState.THINKING) extended.ion else extended.cyber,
                     coralColor = extended.bargeInCoral,
@@ -1466,9 +1590,13 @@ fun AncillaOrbPanel(
                     ReactiveOrbCanvas(
                         orbState = orbState,
                         isCallActive = isCallActive,
-                        timeDegProvider = { timeAngleState.value },
+                        timeDegProvider = { (orbClockSec * 50f) % 360f },
                         bargeFlashProvider = { bargeInFlash.value },
                         speechLevelProvider = speechLevelProvider,
+                        speechBandsProvider = speechBandsProvider,
+                        avatarConfig = avatarConfig,
+                        avatarMood = avatarMood,
+                        sharedClockSecProvider = { orbClockSec },
                         coreColor = accentColor,
                         haloColor = if (orbState == VoiceOrbState.THINKING) extended.ion else extended.cyber,
                         coralColor = extended.bargeInCoral,
@@ -1681,6 +1809,10 @@ internal fun ReactiveOrbCanvas(
     onClick: () -> Unit,
     stateDescriptionText: String,
     modifier: Modifier = Modifier,
+    speechBandsProvider: () -> FloatArray = { FloatArray(AudioSpectrumAnalyzer.BAND_COUNT) },
+    avatarConfig: AvatarConfig = AvatarConfig(),
+    avatarMood: AvatarMood = AvatarMood.idle,
+    sharedClockSecProvider: (() -> Float)? = null,
 ) {
     val inspection = LocalInspectionMode.current
     val reducedMotion = rememberAncillaReducedMotion()
@@ -1695,34 +1827,94 @@ internal fun ReactiveOrbCanvas(
     val interactionSource = remember { MutableInteractionSource() }
     val geometry = remember { SynapticDieGeometry() }
 
+    // Touch/drag gaze parallax vector decaying smoothly back to center on release
+    var gazeTargetX by remember { mutableFloatStateOf(0f) }
+    var gazeTargetY by remember { mutableFloatStateOf(0f) }
+    var pointerActive by remember { mutableStateOf(false) }
+    val gazeAnimX = remember { Animatable(0f) }
+    val gazeAnimY = remember { Animatable(0f) }
+
+    LaunchedEffect(pointerActive, gazeTargetX, gazeTargetY, reducedMotion) {
+        if (reducedMotion) {
+            gazeAnimX.snapTo(0f)
+            gazeAnimY.snapTo(0f)
+        } else if (pointerActive) {
+            gazeAnimX.animateTo(gazeTargetX, AncillaMotion.SpatialSnappy)
+            gazeAnimY.animateTo(gazeTargetY, AncillaMotion.SpatialSnappy)
+        } else {
+            gazeAnimX.animateTo(0f, AncillaMotion.SpatialGentle)
+            gazeAnimY.animateTo(0f, AncillaMotion.SpatialGentle)
+        }
+    }
+
     val dieToneMode = when (orbState) {
         VoiceOrbState.LISTENING -> AncillaOrbToneMode.BRAND
         VoiceOrbState.THINKING -> AncillaOrbToneMode.ION
         VoiceOrbState.SPEAKING -> AncillaOrbToneMode.CYBER
         VoiceOrbState.IDLE, VoiceOrbState.ERROR -> AncillaOrbToneMode.SYNAPTIC
     }
-    val diePalette = remember(extendedColors, dieToneMode, orbState) {
+    val diePalette = remember(extendedColors, dieToneMode, orbState, avatarConfig.hue) {
         resolveDiePalette(
             extended = extendedColors,
             toneMode = dieToneMode,
-            avatarHue = 232,
+            avatarHue = avatarConfig.hue,
             overridePrimary = if (orbState == VoiceOrbState.ERROR) extendedColors.danger else null,
         )
     }
-    val dieAnim = rememberSynapticAnimationState(
-        animated = orbState != VoiceOrbState.ERROR && (isCallActive || orbState != VoiceOrbState.IDLE),
-        speedMultiplier = when (orbState) {
-            VoiceOrbState.THINKING -> 1.85f
-            VoiceOrbState.SPEAKING -> 1.35f
-            VoiceOrbState.LISTENING -> 1.15f
-            VoiceOrbState.IDLE, VoiceOrbState.ERROR -> 1f
-        },
-    )
+    val dieAnimated = orbState != VoiceOrbState.ERROR && (isCallActive || orbState != VoiceOrbState.IDLE)
+    val dieSpeedMultiplier = when (orbState) {
+        VoiceOrbState.THINKING -> 1.85f
+        VoiceOrbState.SPEAKING -> 1.35f
+        VoiceOrbState.LISTENING -> 1.15f
+        VoiceOrbState.IDLE, VoiceOrbState.ERROR -> 1f
+    }
+    var fallbackClockSec by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(dieAnimated, reducedMotion, inspection, sharedClockSecProvider == null) {
+        if (!dieAnimated || reducedMotion || inspection || sharedClockSecProvider != null) {
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    fallbackClockSec += dt
+                }
+                lastNs = frameNs
+            }
+        }
+    }
+
+    val formIdx = avatarFormIndex(avatarConfig.form).toFloat()
+    val moodIdx = avatarMoodIndex(avatarMood).toFloat()
+    val glowScale = (avatarConfig.glow.coerceIn(20, 100)) / 100f
 
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .clip(CircleShape)
+            .pointerInput(reducedMotion) {
+                if (reducedMotion) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val cx = size.width * 0.5f
+                    val cy = size.height * 0.5f
+                    val half = min(cx, cy).coerceAtLeast(1f)
+                    pointerActive = true
+                    gazeTargetX = ((down.position.x - cx) / half).coerceIn(-1f, 1f)
+                    gazeTargetY = ((down.position.y - cy) / half).coerceIn(-1f, 1f)
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) break
+                        gazeTargetX = ((change.position.x - cx) / half).coerceIn(-1f, 1f)
+                        gazeTargetY = ((change.position.y - cy) / half).coerceIn(-1f, 1f)
+                    }
+                    pointerActive = false
+                    gazeTargetX = 0f
+                    gazeTargetY = 0f
+                }
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -1736,19 +1928,45 @@ internal fun ReactiveOrbCanvas(
             .drawWithCache {
                 val waveformPath = Path()
                 val agslBrush = shader?.let { ShaderBrush(it) }
+                val liveDie = dieAnimated && !reducedMotion && !inspection
+                val scratchDieAnim = staticSynapticAnimationState(previewSnapshot = inspection && dieAnimated)
                 onDrawBehind {
+                    val dieAnim = if (liveDie) {
+                        val clk = (sharedClockSecProvider?.invoke() ?: fallbackClockSec)
+                        computeSynapticAnimationStateInto(
+                            clockSec = clk,
+                            speedMultiplier = dieSpeedMultiplier,
+                            out = scratchDieAnim,
+                        )
+                    } else {
+                        scratchDieAnim
+                    }
                     val level = speechLevelProvider().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val rawBands = speechBandsProvider()
+                    val b0 = rawBands.getOrNull(0)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b1 = rawBands.getOrNull(1)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b2 = rawBands.getOrNull(2)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b3 = rawBands.getOrNull(3)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b4 = rawBands.getOrNull(4)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b5 = rawBands.getOrNull(5)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b6 = rawBands.getOrNull(6)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val b7 = rawBands.getOrNull(7)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val bandMean = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7) / 8f
+
                     val flash = bargeFlashProvider().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
                     val timeDeg = timeDegProvider().takeIf { it.isFinite() } ?: 0f
                     val timeRad = (timeDeg * PI / 180.0).toFloat()
+                    val effectiveLevel = max(level, bandMean * 0.9f)
                     val stateEnergy = when (orbState) {
                         VoiceOrbState.ERROR -> 0.14f
-                        VoiceOrbState.LISTENING -> (0.25f + level * 0.75f)
+                        VoiceOrbState.LISTENING -> (0.25f + effectiveLevel * 0.75f)
                         VoiceOrbState.THINKING -> 0.52f
-                        VoiceOrbState.SPEAKING -> (0.38f + level * 0.62f + 0.14f * sin(timeRad * 4f).coerceAtLeast(0f)).coerceIn(0f, 1f)
+                        VoiceOrbState.SPEAKING -> (0.38f + effectiveLevel * 0.62f + 0.12f * sin(timeRad * 4f).coerceAtLeast(0f)).coerceIn(0f, 1f)
                         VoiceOrbState.IDLE -> if (isCallActive) 0.24f else 0.12f + 0.05f * sin(timeRad * 2f)
-                    }
+                    } * (0.68f + 0.32f * glowScale)
 
+                    val gx = gazeAnimX.value
+                    val gy = gazeAnimY.value
                     val c = center
                     val minDim = size.minDimension
                     val maxRadius = minDim * 0.5f
@@ -1759,22 +1977,54 @@ internal fun ReactiveOrbCanvas(
                             shader.setFloatUniform("iTime", timeRad)
                             shader.setFloatUniform("iEnergy", stateEnergy)
                             shader.setFloatUniform("iBargeFlash", flash)
+                            shader.setFloatUniform("iForm", formIdx)
+                            shader.setFloatUniform("iMood", moodIdx)
+                            shader.setFloatUniform("iGaze", gx, gy)
+                            shader.setFloatUniform("iBands0", b0, b1, b2, b3)
+                            shader.setFloatUniform("iBands1", b4, b5, b6, b7)
                             shader.setFloatUniform("iCoreColor", coreColor.red, coreColor.green, coreColor.blue, 1f)
                             shader.setFloatUniform("iHaloColor", haloColor.red, haloColor.green, haloColor.blue, 1f)
                             shader.setFloatUniform("iCoralColor", coralColor.red, coralColor.green, coralColor.blue, 1f)
                             drawCircle(brush = agslBrush, radius = maxRadius, center = c)
                         } catch (_: Throwable) {
-                            drawFallbackOrb(c, maxRadius, stateEnergy, flash, timeDeg, coreColor, haloColor, coralColor)
+                            drawFallbackOrb(
+                                center = c,
+                                maxRadius = maxRadius,
+                                energy = stateEnergy,
+                                flash = flash,
+                                timeDeg = timeDeg,
+                                coreColor = coreColor,
+                                haloColor = haloColor,
+                                coralColor = coralColor,
+                                form = avatarConfig.form,
+                                mood = avatarMood,
+                                gaze = Offset(gx, gy),
+                                bands = rawBands,
+                            )
                         }
                     } else {
-                        drawFallbackOrb(c, maxRadius, stateEnergy, flash, timeDeg, coreColor, haloColor, coralColor)
+                        drawFallbackOrb(
+                            center = c,
+                            maxRadius = maxRadius,
+                            energy = stateEnergy,
+                            flash = flash,
+                            timeDeg = timeDeg,
+                            coreColor = coreColor,
+                            haloColor = haloColor,
+                            coralColor = coralColor,
+                            form = avatarConfig.form,
+                            mood = avatarMood,
+                            gaze = Offset(gx, gy),
+                            bands = rawBands,
+                        )
                     }
 
-                    // Overlay the 7-layer hexagonal Synaptic Silicon CMOS die centered inside the orb
+                    // Overlay the 7-layer hexagonal Synaptic Silicon CMOS die with subtle gaze parallax
                     val dieSizePx = maxRadius * 2f * 0.84f
                     val dieScale = dieSizePx / 32f
-                    val offsetX = c.x - dieSizePx * 0.5f
-                    val offsetY = c.y - dieSizePx * 0.5f
+                    val parallaxMax = (maxRadius * 0.06f).coerceAtMost(3.dp.toPx())
+                    val offsetX = c.x - dieSizePx * 0.5f + gx * parallaxMax
+                    val offsetY = c.y - dieSizePx * 0.5f + gy * parallaxMax
                     val dieAlpha = when (orbState) {
                         VoiceOrbState.ERROR -> 0.45f
                         VoiceOrbState.IDLE -> if (isCallActive) 0.85f else 0.65f
@@ -1792,7 +2042,7 @@ internal fun ReactiveOrbCanvas(
                         }
                     }
 
-                    // Multi-band harmonic waveform bars when listening or speaking
+                    // Multi-band harmonic waveform bars driven by real 8-band spectrum when listening or speaking
                     if (orbState == VoiceOrbState.LISTENING || orbState == VoiceOrbState.SPEAKING) {
                         drawHarmonicBars(
                             path = waveformPath,
@@ -1801,6 +2051,7 @@ internal fun ReactiveOrbCanvas(
                             maxHalfHeight = maxRadius * 0.24f,
                             energy = stateEnergy,
                             phase = timeRad * 4f,
+                            bands = rawBands,
                             color = extendedColors.orbCoreHi.copy(alpha = 0.88f),
                         )
                     }
@@ -1832,6 +2083,10 @@ private fun DrawScope.drawFallbackOrb(
     coreColor: Color,
     haloColor: Color,
     coralColor: Color,
+    form: AvatarForm = AvatarForm.halo,
+    mood: AvatarMood = AvatarMood.idle,
+    gaze: Offset = Offset.Zero,
+    bands: FloatArray = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT),
 ) {
     val activeCore = if (flash > 0.1f) {
         Color(
@@ -1840,57 +2095,160 @@ private fun DrawScope.drawFallbackOrb(
             blue = coreColor.blue * (1f - flash) + coralColor.blue * flash,
             alpha = 1f,
         )
+    } else if (mood == AvatarMood.concern) {
+        Color(
+            red = coreColor.red * 0.65f + coralColor.red * 0.35f,
+            green = coreColor.green * 0.65f + coralColor.green * 0.35f,
+            blue = coreColor.blue * 0.65f + coralColor.blue * 0.35f,
+            alpha = 1f,
+        )
     } else {
         coreColor
     }
 
-    // Outer ambient bloom
+    val bass = ((bands.getOrNull(0) ?: 0f) + (bands.getOrNull(1) ?: 0f)) * 0.5f
+    val mid = ((bands.getOrNull(2) ?: 0f) + (bands.getOrNull(3) ?: 0f) + (bands.getOrNull(4) ?: 0f)) / 3f
+    val high = ((bands.getOrNull(5) ?: 0f) + (bands.getOrNull(6) ?: 0f) + (bands.getOrNull(7) ?: 0f)) / 3f
+    val moodDim = if (mood == AvatarMood.asleep) 0.62f else 1f
+    val gazeOffset = Offset(gaze.x * maxRadius * 0.12f, gaze.y * maxRadius * 0.12f)
+    val focalCenter = center + gazeOffset
+
+    // Outer ambient bloom + bass pulse
     drawCircle(
         brush = Brush.radialGradient(
             colors = listOf(
-                activeCore.copy(alpha = 0.34f + 0.28f * energy),
-                haloColor.copy(alpha = 0.18f + 0.16f * energy),
+                activeCore.copy(alpha = (0.30f + 0.26f * energy + 0.12f * bass) * moodDim),
+                haloColor.copy(alpha = (0.16f + 0.14f * energy + 0.10f * high) * moodDim),
                 Color.Transparent,
             ),
-            center = center,
+            center = focalCenter,
             radius = maxRadius,
         ),
         radius = maxRadius,
         center = center,
     )
 
-    // Inner luminous core
-    val innerR = maxRadius * (0.48f + 0.10f * energy)
+    // Volumetric glass dome interior + Fresnel chromatic rim dispersion
+    val shellR = maxRadius * (0.76f + 0.05f * bass)
     drawCircle(
         brush = Brush.radialGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.48f),
-                activeCore.copy(alpha = 0.68f),
-                haloColor.copy(alpha = 0.28f),
-                Color.Transparent,
-            ),
+            0f to Color.Transparent,
+            0.68f to activeCore.copy(alpha = 0.08f * moodDim),
+            0.88f to haloColor.copy(alpha = (0.22f + 0.24f * energy) * moodDim),
+            1f to Color.Transparent,
             center = center,
-            radius = innerR,
+            radius = shellR,
         ),
-        radius = innerR,
+        radius = shellR,
         center = center,
     )
 
-    rotate(degrees = timeDeg, pivot = center) {
-        drawCircle(
-            brush = Brush.sweepGradient(
-                colors = listOf(
-                    activeCore.copy(alpha = 0.0f),
-                    activeCore.copy(alpha = 0.55f),
-                    haloColor.copy(alpha = 0.40f),
-                    activeCore.copy(alpha = 0.0f),
-                ),
-                center = center,
+    // Inner luminous core shifted by gaze parallax
+    val innerR = maxRadius * (0.48f + 0.10f * energy + 0.05f * mid)
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.44f * moodDim),
+                activeCore.copy(alpha = 0.66f * moodDim),
+                haloColor.copy(alpha = 0.26f * moodDim),
+                Color.Transparent,
             ),
-            radius = innerR * 1.15f,
-            center = center,
-            style = Stroke(width = 1.6.dp.toPx()),
-        )
+            center = focalCenter,
+            radius = innerR,
+        ),
+        radius = innerR,
+        center = focalCenter,
+    )
+
+    // Specular optical lens catchlight
+    val specCenter = center + Offset(-maxRadius * 0.24f, -maxRadius * 0.26f) + gazeOffset * 0.6f
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(Color.White.copy(alpha = 0.34f * moodDim), Color.Transparent),
+            center = specCenter,
+            radius = maxRadius * 0.24f,
+        ),
+        radius = maxRadius * 0.24f,
+        center = specCenter,
+    )
+
+    // Form-specific orbital silhouette for API 26-32 parity
+    when (form) {
+        AvatarForm.halo -> {
+            rotate(degrees = timeDeg, pivot = center) {
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            activeCore.copy(alpha = 0.0f),
+                            activeCore.copy(alpha = 0.58f * moodDim),
+                            haloColor.copy(alpha = 0.42f * moodDim),
+                            activeCore.copy(alpha = 0.0f),
+                        ),
+                        center = center,
+                    ),
+                    radius = innerR * 1.16f,
+                    center = center,
+                    style = Stroke(width = 1.7.dp.toPx()),
+                )
+            }
+        }
+        AvatarForm.optic -> {
+            val irisR = maxRadius * (0.58f + 0.08f * mid)
+            drawCircle(
+                color = activeCore.copy(alpha = 0.42f * moodDim),
+                radius = irisR,
+                center = focalCenter,
+                style = Stroke(width = 1.4.dp.toPx()),
+            )
+            for (k in 0 until 8) {
+                val a = ((k * 45f + timeDeg * 0.4f) * PI / 180.0).toFloat()
+                val p1 = focalCenter + Offset(cos(a) * irisR * 0.72f, sin(a) * irisR * 0.72f)
+                val p2 = focalCenter + Offset(cos(a) * irisR * 1.04f, sin(a) * irisR * 1.04f)
+                drawLine(
+                    color = haloColor.copy(alpha = 0.45f * moodDim),
+                    start = p1,
+                    end = p2,
+                    strokeWidth = 1.1.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+        AvatarForm.hologram -> {
+            val scanCount = 5
+            for (s in -2..2) {
+                val yOff = s * maxRadius * 0.20f
+                val halfSpan = kotlin.math.sqrt((maxRadius * maxRadius * 0.56f - yOff * yOff).coerceAtLeast(0f))
+                if (halfSpan > 2f) {
+                    drawLine(
+                        color = activeCore.copy(alpha = (0.20f + 0.25f * high) * moodDim),
+                        start = Offset(center.x - halfSpan, center.y + yOff),
+                        end = Offset(center.x + halfSpan, center.y + yOff),
+                        strokeWidth = 0.9.dp.toPx(),
+                    )
+                }
+            }
+        }
+        AvatarForm.critter -> {
+            val eyeSep = maxRadius * 0.22f
+            val eyeY = focalCenter.y - maxRadius * 0.05f
+            val eyeR = maxRadius * (0.075f + 0.025f * mid)
+            drawCircle(color = Color.White.copy(alpha = 0.65f * moodDim), radius = eyeR, center = Offset(focalCenter.x - eyeSep, eyeY))
+            drawCircle(color = Color.White.copy(alpha = 0.65f * moodDim), radius = eyeR, center = Offset(focalCenter.x + eyeSep, eyeY))
+        }
+        AvatarForm.cipher -> {
+            rotate(degrees = -timeDeg * 0.5f, pivot = center) {
+                val tickR = maxRadius * 0.66f
+                for (k in 0 until 6) {
+                    val a = (k * 60.0 * PI / 180.0).toFloat()
+                    val pos = center + Offset(cos(a) * tickR, sin(a) * tickR)
+                    drawCircle(
+                        color = haloColor.copy(alpha = 0.58f * moodDim),
+                        radius = 1.6.dp.toPx(),
+                        center = pos,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1902,17 +2260,31 @@ private fun DrawScope.drawHarmonicBars(
     energy: Float,
     phase: Float,
     color: Color,
+    bands: FloatArray = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT),
 ) {
     val barCount = 15
     val step = spanWidth / (barCount - 1)
     val startX = center.x - spanWidth / 2f
     val barWidth = (step * 0.45f).coerceIn(1.5.dp.toPx(), 3.dp.toPx())
+    val hasRealBands = bands.any { it.isFinite() && it > 0.005f }
 
     path.rewind()
     for (i in 0 until barCount) {
         val norm = (i - (barCount - 1) / 2f) / ((barCount - 1) / 2f)
         val envelope = 1f - norm * norm * 0.72f
-        val harmonic = 0.45f + 0.55f * abs(sin(phase + i * 0.65f))
+        val harmonic = if (hasRealBands) {
+            // Mirror 8 real frequency bands symmetrically from center bass/low-mid to outer highs
+            val distFromCenter = abs(norm) * 7f
+            val bIdx0 = distFromCenter.toInt().coerceIn(0, 7)
+            val bIdx1 = (bIdx0 + 1).coerceIn(0, 7)
+            val frac = distFromCenter - bIdx0
+            val v0 = bands.getOrNull(bIdx0)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+            val v1 = bands.getOrNull(bIdx1)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+            val bandVal = v0 * (1f - frac) + v1 * frac
+            (0.18f + 0.82f * bandVal)
+        } else {
+            0.35f + 0.45f * abs(sin(phase + i * 0.65f))
+        }
         val halfH = (maxHalfHeight * envelope * (0.20f + 0.80f * energy) * harmonic)
             .coerceAtLeast(2.dp.toPx())
         val x = startX + i * step

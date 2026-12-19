@@ -76,6 +76,7 @@ interface AudioSource {
     val isRecording: Boolean get() = false
     val isAecAvailable: Boolean get() = false
     val isAecActive: Boolean get() = false
+    val latestSpectrumBands: FloatArray get() = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
 
     fun start(onFrame: (ShortArray) -> Unit, onError: (String) -> Unit = {})
     fun stop()
@@ -305,12 +306,19 @@ class InjectableAudioSource(
     private var overrideMode = false
 
     @Volatile
+    private var latestBands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+
+    override val latestSpectrumBands: FloatArray
+        get() = latestBands.copyOf()
+
+    @Volatile
     private var activeCallback: ((ShortArray) -> Unit)? = null
 
     fun setTestOverrideMode(enabled: Boolean) {
         overrideMode = enabled
         if (enabled) {
             delegate.stop()
+            latestBands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
         }
     }
 
@@ -320,6 +328,7 @@ class InjectableAudioSource(
             delegate.start(
                 onFrame = { frame ->
                     if (!overrideMode) {
+                        latestBands = AudioSpectrumAnalyzer.compute8BandFromPcm16(frame, sampleRate)
                         onFrame(frame)
                     }
                 },
@@ -330,11 +339,13 @@ class InjectableAudioSource(
 
     override fun stop() {
         activeCallback = null
+        latestBands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
         delegate.stop()
     }
 
     override fun release() {
         activeCallback = null
+        latestBands = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
         delegate.release()
     }
 
@@ -345,6 +356,7 @@ class InjectableAudioSource(
             val frame = ShortArray(frameSamples)
             val copyLen = min(frameSamples, samples.size - idx)
             samples.copyInto(frame, 0, idx, idx + copyLen)
+            latestBands = AudioSpectrumAnalyzer.compute8BandFromPcm16(frame, sampleRate)
             cb(frame)
             idx += frameSamples
             if (realtimePace && frameDelayMs > 0L) {

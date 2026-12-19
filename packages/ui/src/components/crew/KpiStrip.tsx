@@ -309,7 +309,7 @@ function KpiCellCard({ cell, isLive, run, spanClass }: { cell: Cell; isLive: boo
       key={cell.key}
       role="listitem"
       data-kpi={cell.key}
-      className={cn("min-w-0 bg-[var(--pane-bg)] px-2.5 py-1.5", spanClass)}
+      className={cn("min-w-0 bg-[var(--pane-bg)] px-2.5 py-1.5 shadow-[var(--rim-top)]", spanClass)}
     >
       <div className={cn("flex items-center gap-1.5 truncate text-[10.5px] leading-4 text-subtle")}>{cell.label}</div>
       <div className={cn("mt-0.5 flex h-[22px] items-baseline gap-1 whitespace-nowrap text-[15px] leading-[22px] font-semibold tracking-[-0.015em] tabular-nums")}>
@@ -352,7 +352,7 @@ export function KpiStrip(props: KpiStripProps) {
     ? undefined
     : { gridTemplateColumns: "repeat(auto-fit, minmax(136px, 1fr))" };
   const stripCompositeClass = cn(
-    "mt-2 grid gap-px overflow-hidden rounded-xl border border-line/70 bg-line/45",
+    "mt-2 grid gap-px overflow-hidden rounded-xl border border-line/70 bg-line/45 shadow-[var(--ao-contact)]",
     isSixCellGrid && "grid-cols-2 @min-[360px]:grid-cols-3 @min-[740px]:grid-cols-6",
     isFiveCellGrid && "grid-cols-6 @min-[740px]:grid-cols-5",
     isThreeCellGrid && "grid-cols-3",

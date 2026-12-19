@@ -297,7 +297,7 @@ export function AssistantChatPanel(props: {
 
   return (
     <div className="mt-6 flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line/80 bg-raised px-3.5 py-2.5 shadow-[var(--ao-contact)]">
+      <div className="ancilla-surface-elevated flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <label className="sr-only" htmlFor="assistant-chat-conv">Conversation</label>
           <select
@@ -390,7 +390,7 @@ export function AssistantChatPanel(props: {
         </div>
       ) : null}
 
-      <div className="flex min-h-[260px] max-h-[520px] flex-col gap-3 overflow-y-auto rounded-2xl border border-line/80 bg-raised p-4 shadow-[var(--elev-card)]">
+      <div className="ancilla-surface-elevated flex min-h-[260px] max-h-[520px] flex-col gap-3 overflow-y-auto rounded-2xl p-4">
         {loadingTranscript && utterances.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-muted">
             <Spinner size={12} /> Loading conversation…
@@ -521,7 +521,7 @@ export function AssistantChatPanel(props: {
           e.preventDefault();
           void handleSend();
         }}
-        className="flex flex-col gap-2 rounded-2xl border border-line/85 bg-raised p-3 shadow-[var(--ao-contact)]"
+        className="ancilla-surface-elevated flex flex-col gap-2 rounded-2xl p-3"
       >
         <label htmlFor="assistant-chat-input" className="sr-only">Message assistant</label>
         <textarea

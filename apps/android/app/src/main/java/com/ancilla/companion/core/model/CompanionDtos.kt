@@ -296,6 +296,11 @@ data class OrchestratorDispatchSummary(
     val toolCalls: Int = 0,
     val verdict: String? = null,
     val error: String? = null,
+    val artifactId: String? = null,
+    val dependsOnArtifacts: List<String> = emptyList(),
+    val verifyArtifactId: String? = null,
+    val abortedStale: Boolean = false,
+    val outputTokens: Long = 0L,
 )
 
 @Serializable
@@ -304,6 +309,50 @@ data class OrchestratorWaveSummary(
     val kind: String = "dispatch",
     val goal: String = "",
     val dispatches: List<OrchestratorDispatchSummary> = emptyList(),
+)
+
+@Serializable
+data class OrchestratorFaultLineSummary(
+    val faultLineId: String = "",
+    val topic: String = "",
+    val opposingArtifactIds: List<String> = emptyList(),
+    val severity: String = "medium",
+    val status: String = "open",
+    val resolutionSummary: String? = null,
+)
+
+@Serializable
+data class OrchestratorClaimPoolSummary(
+    val faultLines: List<OrchestratorFaultLineSummary> = emptyList(),
+    val effectiveIndependentFamilies: Int = 0,
+)
+
+@Serializable
+data class OrchestratorHypothesisSummary(
+    val id: String = "",
+    val statement: String = "",
+    val status: String = "proposed",
+    val supportingArtifacts: List<String> = emptyList(),
+    val challengingArtifacts: List<String> = emptyList(),
+)
+
+@Serializable
+data class OrchestratorSynthesisCoherenceSummary(
+    val passed: Boolean = true,
+    val fragmentationRiskScore: Double = 0.0,
+    val unsharedEvidenceRecall: Double = 1.0,
+    val unresolvedFaultLinesCount: Int = 0,
+    val detectedIssues: List<String> = emptyList(),
+    val repaired: Boolean = false,
+)
+
+@Serializable
+data class OrchestratorRecoveryDecisionSummary(
+    val epoch: Int = 1,
+    val action: String = "",
+    val blastRadius: Double = 0.0,
+    val rationale: String = "",
+    val timestamp: String = "",
 )
 
 @Serializable
@@ -337,6 +386,7 @@ data class OrchestratorResilienceSummary(
     val validUnderLatestState: Boolean = true,
     val recoveryCount: Int = 0,
     val hedgeDriftSuspended: Boolean = false,
+    val recoveryDecisions: List<OrchestratorRecoveryDecisionSummary> = emptyList(),
 )
 
 @Serializable
@@ -348,6 +398,7 @@ data class OrchestratorHarborSummary(
     val baselineTests: Int? = null,
     val hostEscapeDetected: Boolean = false,
     val durationMs: Long = 0L,
+    val tamperedPaths: List<String> = emptyList(),
 )
 
 @Serializable
@@ -380,6 +431,10 @@ data class OrchestratorRunSummary(
     val txnMode: String? = null,
     val harborSummary: OrchestratorHarborSummary? = null,
     val budgetLedger: OrchestratorBudgetSummary? = null,
+    val claimPool: OrchestratorClaimPoolSummary? = null,
+    val hypotheses: List<OrchestratorHypothesisSummary> = emptyList(),
+    val synthesisCoherence: OrchestratorSynthesisCoherenceSummary? = null,
+    val outputTokens: Long = 0L,
     val synthesisPreview: String? = null,
     val failure: String? = null,
     val createdAt: String = "",
@@ -1003,12 +1058,17 @@ object OrchestratorRunNormalizer {
         }.orEmpty()
 
         val verdictsByDispatch = HashMap<String, String>()
+        val artifactIdByDispatch = HashMap<String, String>()
         (obj["blackboard"] as? JsonArray)?.forEach { el ->
             val art = el as? JsonObject ?: return@forEach
             val did = art.str("dispatchId")
             val verdict = art.str("verdict")
+            val artId = art.str("artifactId")
             if (did != null && verdict != null) {
                 verdictsByDispatch[did] = verdict
+            }
+            if (did != null && artId != null) {
+                artifactIdByDispatch[did] = artId
             }
         }
 
@@ -1017,6 +1077,11 @@ object OrchestratorRunNormalizer {
             val dispatches = (w["dispatches"] as? JsonArray)?.mapNotNull { dEl ->
                 val d = dEl as? JsonObject ?: return@mapNotNull null
                 val did = d.str("dispatchId").orEmpty()
+                val usageObj = d["usage"] as? JsonObject
+                val outTok = (d.long("outputTokens") ?: usageObj?.long("outputTokens") ?: 0L).coerceAtLeast(0L)
+                val deps = (d["dependsOnArtifacts"] as? JsonArray)
+                    ?.mapNotNull { it.asNonBlankString() }
+                    .orEmpty()
                 OrchestratorDispatchSummary(
                     dispatchId = did,
                     callsign = d.str("callsign") ?: d.str("agentKey").orEmpty(),
@@ -1027,6 +1092,11 @@ object OrchestratorRunNormalizer {
                     toolCalls = (d.int("toolCalls") ?: 0).coerceAtLeast(0),
                     verdict = d.str("verdict") ?: verdictsByDispatch[did],
                     error = d.str("error")?.take(200),
+                    artifactId = d.str("artifactId") ?: artifactIdByDispatch[did],
+                    dependsOnArtifacts = deps,
+                    verifyArtifactId = d.str("verifyArtifactId"),
+                    abortedStale = d.bool("abortedStale") ?: false,
+                    outputTokens = outTok,
                 )
             }.orEmpty()
             OrchestratorWaveSummary(
@@ -1060,6 +1130,16 @@ object OrchestratorRunNormalizer {
 
         val resObj = obj["resilience"] as? JsonObject
         val resilience = resObj?.let {
+            val recoveryDecisions = (it["recoveryDecisions"] as? JsonArray)?.mapNotNull { rEl ->
+                val rec = rEl as? JsonObject ?: return@mapNotNull null
+                OrchestratorRecoveryDecisionSummary(
+                    epoch = (rec.int("epoch") ?: 1).coerceAtLeast(1),
+                    action = rec.str("action") ?: rec.str("id").orEmpty(),
+                    blastRadius = sanitizeNullableNonNegativeDouble(rec.double("blastRadius")) ?: 0.0,
+                    rationale = rec.str("rationale").orEmpty().take(200),
+                    timestamp = rec.str("timestamp").orEmpty(),
+                )
+            }.orEmpty()
             val recoveryCount = (it.int("recoveryCount")
                 ?: (it["recoveryDecisions"] as? JsonArray)?.size
                 ?: 0).coerceAtLeast(0)
@@ -1069,11 +1149,16 @@ object OrchestratorRunNormalizer {
                 validUnderLatestState = it.bool("validUnderLatestState") ?: true,
                 recoveryCount = recoveryCount,
                 hedgeDriftSuspended = it.bool("hedgeDriftSuspended") ?: false,
+                recoveryDecisions = recoveryDecisions,
             )
         }
 
         val harborObj = obj["harborSummary"] as? JsonObject
         val harbor = harborObj?.let {
+            val tampered = (it["tamperedPaths"] as? JsonArray)
+                ?.mapNotNull { p -> p.asNonBlankString() }
+                ?.take(32)
+                .orEmpty()
             OrchestratorHarborSummary(
                 stage = it.str("stage") ?: "E_strict",
                 status = it.str("status") ?: "skipped",
@@ -1082,6 +1167,7 @@ object OrchestratorRunNormalizer {
                 baselineTests = it.int("baselineTests")?.coerceAtLeast(0),
                 hostEscapeDetected = it.bool("hostEscapeDetected") ?: false,
                 durationMs = (it.long("durationMs") ?: 0L).coerceAtLeast(0L),
+                tamperedPaths = tampered,
             )
         }
 
@@ -1095,6 +1181,61 @@ object OrchestratorRunNormalizer {
                 exceeded = it.bool("exceeded") ?: false,
             )
         }
+
+        val claimPoolObj = obj["claimPool"] as? JsonObject
+        val claimPool = claimPoolObj?.let { cp ->
+            val faultLines = (cp["faultLines"] as? JsonArray)?.mapNotNull { fEl ->
+                val fl = fEl as? JsonObject ?: return@mapNotNull null
+                OrchestratorFaultLineSummary(
+                    faultLineId = fl.str("faultLineId").orEmpty(),
+                    topic = fl.str("topic") ?: fl.str("claim").orEmpty(),
+                    opposingArtifactIds = (fl["opposingArtifactIds"] as? JsonArray)
+                        ?.mapNotNull { it.asNonBlankString() }
+                        .orEmpty(),
+                    severity = fl.str("severity") ?: "medium",
+                    status = fl.str("status") ?: "open",
+                    resolutionSummary = fl.str("resolutionSummary")?.take(200),
+                )
+            }.orEmpty()
+            OrchestratorClaimPoolSummary(
+                faultLines = faultLines,
+                effectiveIndependentFamilies = (cp.int("effectiveIndependentFamilies") ?: 0).coerceAtLeast(0),
+            )
+        }
+
+        val hypotheses = (obj["hypotheses"] as? JsonArray)?.mapNotNull { hEl ->
+            val h = hEl as? JsonObject ?: return@mapNotNull null
+            val stmt = (h.str("statement") ?: h.str("claim")).orEmpty()
+            OrchestratorHypothesisSummary(
+                id = h.str("id").orEmpty(),
+                statement = stmt.take(240),
+                status = h.str("status") ?: "proposed",
+                supportingArtifacts = (h["supportingArtifacts"] as? JsonArray)
+                    ?.mapNotNull { it.asNonBlankString() }
+                    .orEmpty(),
+                challengingArtifacts = (h["challengingArtifacts"] as? JsonArray)
+                    ?.mapNotNull { it.asNonBlankString() }
+                    .orEmpty(),
+            )
+        }.orEmpty()
+
+        val cohObj = obj["synthesisCoherence"] as? JsonObject
+        val synthesisCoherence = cohObj?.let { coh ->
+            OrchestratorSynthesisCoherenceSummary(
+                passed = coh.bool("passed") ?: true,
+                fragmentationRiskScore = sanitizeFraction(coh.double("fragmentationRiskScore")),
+                unsharedEvidenceRecall = sanitizeFraction(coh.double("unsharedEvidenceRecall") ?: 1.0),
+                unresolvedFaultLinesCount = (coh.int("unresolvedFaultLinesCount") ?: 0).coerceAtLeast(0),
+                detectedIssues = (coh["detectedIssues"] as? JsonArray)
+                    ?.mapNotNull { it.asNonBlankString()?.take(200) }
+                    ?.take(12)
+                    .orEmpty(),
+                repaired = coh.bool("repaired") ?: false,
+            )
+        }
+
+        val runUsageObj = obj["usage"] as? JsonObject
+        val runOutputTokens = (obj.long("outputTokens") ?: runUsageObj?.long("outputTokens") ?: 0L).coerceAtLeast(0L)
 
         return OrchestratorRunSummary(
             runId = runId,
@@ -1116,6 +1257,10 @@ object OrchestratorRunNormalizer {
             txnMode = obj.str("txnMode"),
             harborSummary = harbor,
             budgetLedger = budget,
+            claimPool = claimPool,
+            hypotheses = hypotheses,
+            synthesisCoherence = synthesisCoherence,
+            outputTokens = runOutputTokens,
             synthesisPreview = (obj.str("synthesisPreview") ?: obj.str("synthesis"))?.take(600),
             failure = obj.str("failure")?.take(300),
             createdAt = obj.str("createdAt").orEmpty(),

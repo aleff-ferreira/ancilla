@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -71,6 +72,7 @@ import com.ancilla.companion.ui.components.AncillaOrbToneMode
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
 import com.ancilla.companion.ui.components.ancillaCardSurface
 import com.ancilla.companion.ui.components.ancillaOrbitBorder
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.preview.PreviewFixtures
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
@@ -604,39 +606,57 @@ fun ThreadsScreen(
 
                     AnimatedVisibility(
                         visible = selected && state.selectedSessionEvents.isNotEmpty(),
-                        enter = if (reducedMotion) EnterTransition.None else fadeIn() + expandVertically(),
-                        exit = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(),
+                        enter = if (reducedMotion) {
+                            EnterTransition.None
+                        } else {
+                            fadeIn(tween(AncillaMotion.DurDisclosureMs)) +
+                                expandVertically(AncillaMotion.SpatialGentleSize)
+                        },
+                        exit = if (reducedMotion) {
+                            ExitTransition.None
+                        } else {
+                            fadeOut(tween(AncillaMotion.DurMicroMs)) +
+                                shrinkVertically(AncillaMotion.SpatialGentleSize)
+                        },
                     ) {
-                        Column(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                .padding(top = 6.dp)
+                                .ancillaSunkenSurface(
+                                    cornerRadius = AncillaRadii.chip,
+                                    colors = colors,
+                                ),
                         ) {
-                            HorizontalDivider(color = colors.border)
-                            Text(
-                                text = "Recent Activity",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.brandText,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                            for (ev in state.selectedSessionEvents.takeLast(6)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = "#${ev.seq}",
-                                        style = AncillaTextStyles.numericMono,
-                                        color = colors.fgSubtle,
-                                    )
-                                    Text(
-                                        text = ev.method,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.fg,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "Recent Activity",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.brandText,
+                                )
+                                for (ev in state.selectedSessionEvents.takeLast(6)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "#${ev.seq}",
+                                            style = AncillaTextStyles.numericMono,
+                                            color = colors.fgSubtle,
+                                        )
+                                        Text(
+                                            text = ev.method,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.fg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }

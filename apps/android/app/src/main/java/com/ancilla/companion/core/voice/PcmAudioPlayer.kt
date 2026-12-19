@@ -6,6 +6,7 @@ import android.media.AudioTrack
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 internal interface TrackSink {
     val playState: Int
@@ -74,6 +75,18 @@ class PcmAudioPlayer internal constructor(
     @Volatile
     private var ducked: Boolean = false
 
+    @Volatile
+    private var latestBands: FloatArray = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+
+    @Volatile
+    private var spectrumListener: ((rms: Float, bands: FloatArray) -> Unit)? = null
+
+    fun setSpectrumListener(listener: ((rms: Float, bands: FloatArray) -> Unit)?) {
+        spectrumListener = listener
+    }
+
+    fun currentSpectrumBands(): FloatArray = latestBands.copyOf()
+
     fun currentGeneration(): Long = generation.get()
 
     fun chunksWritten(): Long = utteranceChunksWritten
@@ -91,6 +104,7 @@ class PcmAudioPlayer internal constructor(
             utteranceChunksWritten = 0L
             firstWriteAtMs = 0L
             ducked = false
+            resetSpectrumLocked()
             return gen
         }
     }
@@ -160,6 +174,7 @@ class PcmAudioPlayer internal constructor(
                 }
             }
             if (stale) break
+            emitPlaybackSpectrum(pcm16, offset, written, sampleRate)
             totalWritten += written
             offset += written
         }
@@ -206,6 +221,7 @@ class PcmAudioPlayer internal constructor(
         writtenSamples = 0L
         firstWriteAtMs = 0L
         ducked = false
+        resetSpectrumLocked()
         played
     }
 
@@ -223,6 +239,7 @@ class PcmAudioPlayer internal constructor(
             writtenSamples = 0L
             utteranceChunksWritten = 0L
             firstWriteAtMs = 0L
+            resetSpectrumLocked()
         }
     }
 
@@ -299,6 +316,32 @@ class PcmAudioPlayer internal constructor(
             if (v > 64 || v < -64) return true
         }
         return false
+    }
+
+    private fun emitPlaybackSpectrum(pcm: ShortArray, offset: Int, count: Int, sampleRate: Int) {
+        if (count <= 0 || sampleRate <= 0) return
+        val end = min(pcm.size, offset + count)
+        val len = end - offset
+        if (len <= 0) return
+        var sumSq = 0.0
+        for (i in offset until end) {
+            val s = pcm[i] / 32768.0
+            sumSq += s * s
+        }
+        val rms = sqrt(sumSq / len).toFloat().coerceIn(0f, 1f)
+        val bands = if (rms < 0.0005f) {
+            FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+        } else {
+            AudioSpectrumAnalyzer.compute8BandFromPcm16(pcm, sampleRate, offset, len)
+        }
+        latestBands = bands
+        spectrumListener?.invoke(rms, bands)
+    }
+
+    private fun resetSpectrumLocked() {
+        val zeros = FloatArray(AudioSpectrumAnalyzer.BAND_COUNT)
+        latestBands = zeros
+        spectrumListener?.invoke(0f, zeros)
     }
 
     companion object {

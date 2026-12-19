@@ -60,7 +60,7 @@ export function Samples(props: { draft: Draft; name: string; now?: number }) {
     ["A task finished", say("taskDone", props.draft, vars, at)],
   ];
   return (
-    <div className="rounded-xl border border-line/80 bg-sunken/85 p-3 shadow-[var(--rim-top)]" aria-label="How it would say it">
+    <div className="ancilla-surface-sunken rounded-xl p-3" aria-label="How it would say it">
       <p className="mb-1.5 text-2xs font-medium tracking-wide text-subtle uppercase">How it would say it</p>
       <ul className="space-y-1">
         {rows.map(([what, line]) => (
@@ -97,7 +97,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
         </div>
       </Field>
       <Field label="Dials" hint="Each moves what it says and how it is told to sound. Choosing a voice sets them to that voice's own.">
-        <div className="divide-y divide-line rounded-xl border border-line/80 bg-sunken/85 px-3">
+        <div className="ancilla-surface-sunken divide-y divide-line rounded-xl px-3">
           {DIALS.map((d) => (
             <Dial key={d.key} dial={d} value={draft.voice[d.key]} onChange={(value) => onChange({ voice: { [d.key]: value } })} />
           ))}

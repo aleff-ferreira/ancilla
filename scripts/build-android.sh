@@ -253,7 +253,7 @@ if [[ -n "${VERSION_OVERRIDE}" ]]; then
 else
   APP_VERSION="$(grep -E '^\s*\?:\s*"[0-9]+\.[0-9]+\.[0-9]+"' "${ANDROID_DIR}/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')"
   if [[ -z "${APP_VERSION}" ]]; then
-    APP_VERSION="0.48.3"
+    APP_VERSION="1.0.0"
   fi
 fi
 

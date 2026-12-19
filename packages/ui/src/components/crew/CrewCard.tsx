@@ -528,7 +528,7 @@ function CardNoticeBanner({ stale, run }: StaleOrPartialNoticeProps): ReactEleme
     const staleTimeSuffix = run.staleAt !== null ? ` at ${formatClock(run.staleAt, run.clockAt)}` : "";
     const actor = run.actor ?? "Muse";
     return (
-      <div className="crew-note">
+      <div className="crew-note shadow-[var(--rim-top)]">
         <ClockCounterClockwiseIcon size={13} />
         <span>
           <b>Last known{staleTimeSuffix}</b> · {actor} is not reachable, nothing has been lost
@@ -544,7 +544,7 @@ function CardNoticeBanner({ stale, run }: StaleOrPartialNoticeProps): ReactEleme
       : "";
 
     return (
-      <div className="crew-note">
+      <div className="crew-note shadow-[var(--rim-top)]">
         <InfoIcon size={13} />
         <span>
           <b>Counts are from loaded history.</b> The earliest revisions of this run were not loaded, so{" "}

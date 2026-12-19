@@ -1,3 +1,4 @@
+import type { SynapticEdgeKind } from "../rendering/index.js";
 import type {
   ClaimPoolSummary,
   OrchestratorAgentSelection,
@@ -8,6 +9,7 @@ import type {
   OrchestratorExecutionRegime,
   OrchestratorExecutorMode,
   OrchestratorHardwareInfo,
+  OrchestratorHarborSummaryView,
   OrchestratorHedgePolicy,
   OrchestratorLocality,
   OrchestratorRecoveryPolicy,
@@ -17,6 +19,7 @@ import type {
   OrchestratorStrategy,
   OrchestratorTeamBlueprint,
   OrchestratorVerificationPolicy,
+  OrchestratorWaveView,
   OrchestratorWorkspaceAccess,
   ProviderId,
 } from "../types.js";
@@ -1203,15 +1206,20 @@ export interface ClaimPoolSummaryStats {
  * Summarizes collective-intelligence claim pool counts for compact UI telemetry pills.
  * Returns `null` when `claimPool` is absent (e.g. legacy persisted runs).
  */
+function isResolvedFaultStatus(status: unknown): boolean {
+  return typeof status === "string" && status.trim().toLowerCase() === "resolved";
+}
+
 export function summarizeClaimPool(
   claimPool: ClaimPoolSummary | null | undefined,
 ): ClaimPoolSummaryStats | null {
   if (!claimPool) return null;
-  const openFaultLines = claimPool.faultLines.filter((f) => f.status !== "resolved").length;
-  const resolvedFaultLines = claimPool.faultLines.length - openFaultLines;
+  const faultLines = Array.isArray(claimPool.faultLines) ? claimPool.faultLines : [];
+  const openFaultLines = faultLines.filter((f) => Boolean(f) && !isResolvedFaultStatus(f.status)).length;
+  const resolvedFaultLines = faultLines.filter((f) => Boolean(f) && isResolvedFaultStatus(f.status)).length;
   return {
-    clusterCount: claimPool.clusters.length,
-    unsharedCount: claimPool.unsharedEvidence.length,
+    clusterCount: Array.isArray(claimPool.clusters) ? claimPool.clusters.length : 0,
+    unsharedCount: Array.isArray(claimPool.unsharedEvidence) ? claimPool.unsharedEvidence.length : 0,
     openFaultLines,
     resolvedFaultLines,
     effectiveIndependentFamilies: claimPool.effectiveIndependentFamilies,
@@ -1266,4 +1274,89 @@ export function formatOrchestratorLocalityPill(
     return { label: `Peer: ${peerLabel}`, tone: "cyber" };
   }
   return null;
+}
+
+export const TELEMETRY_BURST_DECAY_MS = 600;
+
+/**
+ * Computes discrete telemetry burst intensity (`0..1`) decaying cleanly over `600ms`
+ * strictly from verified positive runtime increments (`toolCalls`, `outputTokens`, `stateEpoch`).
+ */
+export function computeTelemetryBurstEnergy(
+  nowMs: number,
+  burstUntilMs: number,
+  windowMs = TELEMETRY_BURST_DECAY_MS,
+): number {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(burstUntilMs) || windowMs <= 0) return 0;
+  const remaining = burstUntilMs - nowMs;
+  if (remaining <= 0) return 0;
+  return Math.max(0, Math.min(1, remaining / windowMs));
+}
+
+/**
+ * Maps runtime wave kind and explicit dependency/verification flags directly onto optical `SynapticEdgeKind`.
+ */
+export function waveKindToSynapticEdgeKind(
+  waveKind: OrchestratorWaveView["kind"],
+  opts: { isVerify?: boolean; fromLead?: boolean } = {},
+): SynapticEdgeKind {
+  if (opts.isVerify || waveKind === "verify") return "verify";
+  if (waveKind === "debate") return "debate";
+  if (waveKind === "repair" || waveKind === "refine") return "repair";
+  if (waveKind === "hedge") return "hedge";
+  if (waveKind === "canary") return "canary";
+  if (opts.fromLead || waveKind === "restart") return "lead";
+  return "data";
+}
+
+export function hasHarborIntegrityAlert(
+  harbor: Pick<OrchestratorHarborSummaryView, "status" | "hostEscapeDetected" | "tamperedPaths"> | null | undefined,
+): boolean {
+  if (!harbor) return false;
+  const normalizedStatus = typeof harbor.status === "string" ? harbor.status.trim().toLowerCase() : "";
+  return Boolean(
+    harbor.hostEscapeDetected ||
+      normalizedStatus === "tampered" ||
+      (Array.isArray(harbor.tamperedPaths) && harbor.tamperedPaths.length > 0),
+  );
+}
+
+export interface TruthfulFaultLineDescriptor {
+  readonly id: string;
+  readonly claim: string;
+  readonly severity: "contested" | "falsified";
+  readonly artifactIds: readonly string[];
+}
+
+/**
+ * Extracts active fault-line tension descriptors strictly from `claimPool.faultLines` (non-resolved)
+ * and `hypotheses` (`contested` | `falsified`). Returns `[]` when zero active disagreements exist.
+ */
+export function extractActiveFaultLines(
+  run: Pick<OrchestratorRunView, "claimPool" | "hypotheses">,
+): TruthfulFaultLineDescriptor[] {
+  const out: TruthfulFaultLineDescriptor[] = [];
+  for (const fl of run.claimPool?.faultLines ?? []) {
+    if (!fl || isResolvedFaultStatus(fl.status)) continue;
+    const normalizedSeverity = typeof fl.severity === "string" ? fl.severity.trim().toLowerCase() : "";
+    out.push({
+      id: fl.faultLineId,
+      claim: fl.topic,
+      severity: normalizedSeverity === "high" ? "falsified" : "contested",
+      artifactIds: Array.isArray(fl.opposingArtifactIds) ? fl.opposingArtifactIds : [],
+    });
+  }
+  for (const hyp of run.hypotheses ?? []) {
+    if (!hyp) continue;
+    const normalizedStatus = typeof hyp.status === "string" ? hyp.status.trim().toLowerCase() : "";
+    if (normalizedStatus !== "contested" && normalizedStatus !== "falsified") continue;
+    const refs = [...(hyp.supportingArtifacts ?? []), ...(hyp.challengingArtifacts ?? [])];
+    out.push({
+      id: hyp.id,
+      claim: hyp.statement,
+      severity: normalizedStatus === "falsified" ? "falsified" : "contested",
+      artifactIds: refs,
+    });
+  }
+  return out;
 }

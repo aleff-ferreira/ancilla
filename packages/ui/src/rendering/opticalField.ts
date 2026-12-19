@@ -4,10 +4,18 @@ import { renderScheduler } from "./scheduler.js";
 import { hueToSigilPalette, oklchToCss, type SdfMood } from "./shaders.js";
 
 export type ConduitTone = "brand" | "cyber" | "ion" | "warn" | "ok" | "danger" | "muted";
+export type SynapticEdgeKind = "data" | "verify" | "debate" | "repair" | "hedge" | "canary" | "lead" | "synth";
 
 export interface SynapticPoint {
   readonly x: number;
   readonly y: number;
+}
+
+export interface SynapticFaultLineItem {
+  readonly claim: string;
+  readonly from: SynapticPoint;
+  readonly to: SynapticPoint;
+  readonly severity: "contested" | "falsified";
 }
 
 export interface SynapticConduitItem {
@@ -16,12 +24,15 @@ export interface SynapticConduitItem {
   readonly c1?: SynapticPoint;
   readonly c2?: SynapticPoint;
   readonly tone?: ConduitTone;
+  readonly kind?: SynapticEdgeKind;
   readonly active?: boolean;
+  readonly abortedStale?: boolean;
   readonly bidirectional?: boolean;
   readonly weight?: number; // 0.5 .. 2.0
   readonly phaseOffset?: number;
   readonly gateAt?: number; // 0..1 parametric position of transistor gate diamond
   readonly pulseTrigger?: number; // optional burst intensity 0..1 driven by real toolCalls/token updates
+  readonly burstEnergy?: number; // optional discrete delta burst 0..1
 }
 
 export interface SynapticNodeItem {
@@ -49,6 +60,10 @@ export interface SynapticConvergenceSpec {
   readonly score: number; // 0..1
   readonly verificationCoverage?: number; // 0..1
   readonly unresolvedContradictions?: number;
+  readonly passed?: boolean;
+  readonly fragmentationRiskScore?: number;
+  readonly unsharedEvidenceRecall?: number;
+  readonly repaired?: boolean;
 }
 
 export interface SynapticConduitSpec {
@@ -58,6 +73,8 @@ export interface SynapticConduitSpec {
   readonly conduits: readonly SynapticConduitItem[];
   readonly nodes?: readonly SynapticNodeItem[];
   readonly bridges?: readonly SynapticBridgeItem[];
+  readonly faultLines?: readonly SynapticFaultLineItem[];
+  readonly harborAlert?: boolean;
   readonly convergence?: SynapticConvergenceSpec | null;
   readonly darkTheme?: boolean;
   readonly reducedMotion?: boolean;
@@ -186,13 +203,15 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
   for (let i = 0; i < conduits.length; i++) {
     const conduit = conduits[i]!;
     const [c1, c2] = resolveControlPoints(conduit);
-    const tone = conduit.tone ?? "cyber";
+    const aborted = Boolean(conduit.abortedStale);
+    const kind = conduit.kind ?? "data";
+    const tone = aborted ? "warn" : (conduit.tone ?? "cyber");
     const rgb = toneRgb(tone, dark);
-    const active = conduit.active ?? false;
+    const active = Boolean(conduit.active) && !aborted;
     const weight = conduit.weight ?? 1;
 
     // Soft under-trace (zero blur filter cost)
-    if (quality !== "low" || active) {
+    if ((quality !== "low" || active) && !aborted) {
       ctx.strokeStyle = rgba(rgb, active ? (dark ? 0.2 : 0.16) : 0.07);
       ctx.lineWidth = (active ? 4.4 : 2.8) * weight;
       ctx.lineCap = "round";
@@ -202,23 +221,94 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.stroke();
     }
 
-    // Core conductive axon
-    const grad = ctx.createLinearGradient(conduit.from.x, conduit.from.y, conduit.to.x, conduit.to.y);
-    const brandRgb = toneRgb("brand", dark);
-    grad.addColorStop(0, rgba(brandRgb, active ? 0.78 : 0.32));
-    grad.addColorStop(0.5, rgba(rgb, active ? 0.88 : 0.38));
-    grad.addColorStop(1, rgba(rgb, active ? 0.92 : 0.34));
-
-    ctx.strokeStyle = grad;
+    // Core conductive axon (with semantic edge-kind cadence)
+    ctx.save();
+    if (aborted) {
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = rgba(rgb, 0.52);
+    } else {
+      if (kind === "hedge" || kind === "canary") {
+        ctx.setLineDash([5, 3]);
+      } else if (kind === "debate") {
+        ctx.setLineDash([3, 2]);
+      }
+      const grad = ctx.createLinearGradient(conduit.from.x, conduit.from.y, conduit.to.x, conduit.to.y);
+      const brandRgb = toneRgb("brand", dark);
+      grad.addColorStop(0, rgba(brandRgb, active ? 0.78 : 0.32));
+      grad.addColorStop(0.5, rgba(rgb, active ? 0.88 : 0.38));
+      grad.addColorStop(1, rgba(rgb, active ? 0.92 : 0.34));
+      ctx.strokeStyle = grad;
+    }
     ctx.lineWidth = (active ? 1.55 : 1.1) * weight;
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(conduit.from.x, conduit.from.y);
     ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, conduit.to.x, conduit.to.y);
     ctx.stroke();
+    ctx.restore();
+
+    // Secondary verification/repair/debate edge-kind signature (zero noise)
+    if (!aborted && (kind === "verify" || kind === "repair" || kind === "debate")) {
+      const mid = cubicPoint(conduit.from, c1, c2, conduit.to, 0.5);
+      const prev = cubicPoint(conduit.from, c1, c2, conduit.to, 0.45);
+      const dx = mid.x - prev.x;
+      const dy = mid.y - prev.y;
+      const angle = Math.atan2(dy, dx);
+      ctx.save();
+      ctx.translate(mid.x, mid.y);
+      ctx.rotate(angle);
+      ctx.strokeStyle = rgba(rgb, active ? 0.85 : 0.48);
+      ctx.lineWidth = 1.15;
+      if (kind === "verify") {
+        // Double cross-check bars perpendicular to verification beam
+        ctx.beginPath();
+        ctx.moveTo(-2.2, -3.2);
+        ctx.lineTo(-2.2, 3.2);
+        ctx.moveTo(2.2, -3.2);
+        ctx.lineTo(2.2, 3.2);
+        ctx.stroke();
+      } else if (kind === "repair") {
+        // Mend chevron
+        ctx.beginPath();
+        ctx.moveTo(-3, -2.8);
+        ctx.lineTo(1.5, 0);
+        ctx.lineTo(-3, 2.8);
+        ctx.stroke();
+      } else {
+        // Opposing phase chevrons for debate
+        ctx.beginPath();
+        ctx.moveTo(-2.5, -2.6);
+        ctx.lineTo(-0.5, 0);
+        ctx.lineTo(-2.5, 2.6);
+        ctx.moveTo(2.5, -2.6);
+        ctx.lineTo(0.5, 0);
+        ctx.lineTo(2.5, 2.6);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Distinct amber/slate slashed stall marker for abortedStale dispatches
+    if (aborted) {
+      const sp = cubicPoint(conduit.from, c1, c2, conduit.to, 0.5);
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.fillStyle = dark ? "#0f1716" : "#ffffff";
+      ctx.strokeStyle = rgba(rgb, 0.88);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-2.4, 2.4);
+      ctx.lineTo(2.4, -2.4);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Micro-transistor switching gate diamond
-    if (conduit.gateAt !== undefined) {
+    if (conduit.gateAt !== undefined && !aborted) {
       const gp = cubicPoint(conduit.from, c1, c2, conduit.to, clamp01(conduit.gateAt));
       const r = active ? 2.8 : 2.2;
       ctx.save();
@@ -242,14 +332,14 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       }
     }
 
-    // Phase-locked neural/photon packet pulses (strictly only when active & motion allowed)
+    // Phase-locked neural/photon packet pulses (strictly only when active, non-stale & motion allowed)
     if (active && !reduced) {
       const phase = conduit.phaseOffset ?? i * 0.27;
-      const burst = clamp01(conduit.pulseTrigger ?? 0);
+      const burst = Math.max(clamp01(conduit.pulseTrigger ?? 0), clamp01(conduit.burstEnergy ?? 0));
       const speed = 0.56 + burst * 0.35;
       const t = (timeSec * speed + phase) % 1;
       const pt = cubicPoint(conduit.from, c1, c2, conduit.to, t);
-      const wakeT = Math.max(0, t - 0.08);
+      const wakeT = Math.max(0, t - (0.08 + burst * 0.04));
       const wakePt = cubicPoint(conduit.from, c1, c2, conduit.to, wakeT);
 
       const envelope = Math.sin(Math.min(1, t / 0.14) * (Math.PI / 2)) * Math.sin(Math.min(1, (1 - t) / 0.14) * (Math.PI / 2));
@@ -257,9 +347,9 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       // Tapered wake
       const wakeGrad = ctx.createLinearGradient(wakePt.x, wakePt.y, pt.x, pt.y);
       wakeGrad.addColorStop(0, rgba(rgb, 0));
-      wakeGrad.addColorStop(1, rgba(rgb, 0.72 * envelope));
+      wakeGrad.addColorStop(1, rgba(rgb, (0.68 + burst * 0.22) * envelope));
       ctx.strokeStyle = wakeGrad;
-      ctx.lineWidth = 2.4 * weight;
+      ctx.lineWidth = (2.3 + burst * 0.8) * weight;
       ctx.lineCap = "round";
       ctx.beginPath();
       ctx.moveTo(wakePt.x, wakePt.y);
@@ -267,7 +357,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.stroke();
 
       // Photon core
-      const haloR = 5.5 + burst * 2.5;
+      const haloR = 5.2 + burst * 3.0;
       const glowGrad = ctx.createRadialGradient(pt.x, pt.y, 0.4, pt.x, pt.y, haloR);
       glowGrad.addColorStop(0, rgba([255, 255, 255], 0.95 * envelope));
       glowGrad.addColorStop(0.42, rgba(rgb, 0.65 * envelope));
@@ -277,7 +367,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
       ctx.fill();
 
-      if (conduit.bidirectional) {
+      if (conduit.bidirectional || kind === "debate") {
         const revT = 1 - ((timeSec * 0.42 + phase + 0.5) % 1);
         const revPt = cubicPoint(conduit.from, c1, c2, conduit.to, revT);
         ctx.fillStyle = rgba(rgb, 0.75);
@@ -285,6 +375,54 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
         ctx.arc(revPt.x, revPt.y, 1.4, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+  }
+
+  // ClaimPool fault lines (contested / falsified tension arcs — strictly 0 when empty/absent)
+  if (state.faultLines && state.faultLines.length > 0) {
+    for (let i = 0; i < state.faultLines.length; i++) {
+      const fl = state.faultLines[i]!;
+      const isFalsified = fl.severity === "falsified";
+      const flRgb = toneRgb(isFalsified ? "danger" : "warn", dark);
+      const dx = fl.to.x - fl.from.x;
+      const dy = fl.to.y - fl.from.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const bow = Math.min(26, Math.max(10, len * 0.16)) * (i % 2 === 0 ? 1 : -1);
+      const ctrl = {
+        x: (fl.from.x + fl.to.x) * 0.5 + nx * bow,
+        y: (fl.from.y + fl.to.y) * 0.5 + ny * bow,
+      };
+      const mid = {
+        x: 0.25 * fl.from.x + 0.5 * ctrl.x + 0.25 * fl.to.x,
+        y: 0.25 * fl.from.y + 0.5 * ctrl.y + 0.25 * fl.to.y,
+      };
+
+      ctx.save();
+      ctx.strokeStyle = rgba(flRgb, isFalsified ? 0.82 : 0.68);
+      ctx.lineWidth = isFalsified ? 1.5 : 1.25;
+      ctx.setLineDash(isFalsified ? [4, 2.5] : [3, 3]);
+      if (!reduced) {
+        ctx.lineDashOffset = -timeSec * 10;
+      }
+      ctx.beginPath();
+      ctx.moveTo(fl.from.x, fl.from.y);
+      ctx.quadraticCurveTo(ctrl.x, ctrl.y, fl.to.x, fl.to.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Central fault diamond
+      ctx.translate(mid.x, mid.y);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = dark ? "#140d0e" : "#ffffff";
+      ctx.strokeStyle = rgba(flRgb, 0.95);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.rect(-3.2, -3.2, 6.4, 6.4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
@@ -324,8 +462,12 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     const score = clamp01(conv.score);
     const cov = clamp01(conv.verificationCoverage ?? score);
     const startAngle = -Math.PI / 2;
-    const hasConflicts = (conv.unresolvedContradictions ?? 0) > 0;
-    const okRgb = toneRgb(hasConflicts ? "warn" : "ok", dark);
+    const fragRisk = clamp01(conv.fragmentationRiskScore ?? 0);
+    const hasConflicts =
+      (conv.unresolvedContradictions ?? 0) > 0 ||
+      conv.passed === false ||
+      (fragRisk > 0.35 && !conv.repaired);
+    const okRgb = toneRgb(hasConflicts ? "warn" : conv.repaired ? "brand" : "ok", dark);
     const cyberRgb = toneRgb("cyber", dark);
 
     // Track ring
@@ -337,12 +479,17 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
 
     // Primary convergence score arc
     if (score > 0.005) {
+      ctx.save();
       ctx.strokeStyle = rgba(okRgb, 0.9);
       ctx.lineWidth = 2.2;
       ctx.lineCap = "round";
+      if (hasConflicts && fragRisk > 0.35) {
+        ctx.setLineDash([6, 3]);
+      }
       ctx.beginPath();
       ctx.arc(conv.x, conv.y, conv.radius, startAngle, startAngle + Math.PI * 2 * score);
       ctx.stroke();
+      ctx.restore();
     }
 
     // Inner verification coverage arc
@@ -354,6 +501,49 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.arc(conv.x, conv.y, Math.max(4, conv.radius - 4), startAngle, startAngle + Math.PI * 2 * cov);
       ctx.stroke();
     }
+
+    // Unshared evidence recall inner lattice arc (when reported)
+    if (conv.unsharedEvidenceRecall !== undefined) {
+      const recall = clamp01(conv.unsharedEvidenceRecall);
+      if (recall > 0.005) {
+        const recallRgb = toneRgb(conv.repaired ? "ok" : recall < 0.5 ? "warn" : "ion", dark);
+        ctx.strokeStyle = rgba(recallRgb, 0.72);
+        ctx.lineWidth = 1.1;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.arc(conv.x, conv.y, Math.max(3, conv.radius - 7.5), startAngle, startAngle + Math.PI * 2 * recall);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Harbor integrity tamper / host-escape alert framing
+  if (state.harborAlert) {
+    const alertRgb = toneRgb("danger", dark);
+    const pulse = reduced ? 0.72 : 0.55 + 0.3 * Math.sin(timeSec * 4.0);
+    const pad = 3;
+    const arm = 10;
+    ctx.strokeStyle = rgba(alertRgb, pulse);
+    ctx.lineWidth = 1.75;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    // Top-left bracket
+    ctx.moveTo(pad, pad + arm);
+    ctx.lineTo(pad, pad);
+    ctx.lineTo(pad + arm, pad);
+    // Top-right bracket
+    ctx.moveTo(width - pad - arm, pad);
+    ctx.lineTo(width - pad, pad);
+    ctx.lineTo(width - pad, pad + arm);
+    // Bottom-left bracket
+    ctx.moveTo(pad, height - pad - arm);
+    ctx.lineTo(pad, height - pad);
+    ctx.lineTo(pad + arm, height - pad);
+    // Bottom-right bracket
+    ctx.moveTo(width - pad - arm, height - pad);
+    ctx.lineTo(width - pad, height - pad);
+    ctx.lineTo(width - pad, height - pad - arm);
+    ctx.stroke();
   }
 
   ctx.restore();
@@ -419,7 +609,7 @@ export function drawCompanionOptic2D(ctx: CanvasRenderingContext2D, spec: Compan
     ctx.restore();
   }
 
-  // Real audio-coupled concentric acoustic corona (strictly 0 when silent)
+  // Real audio-coupled concentric acoustic corona + 8-band harmonic arcs (strictly 0 when silent)
   if (audio > 0.004) {
     const baseR = 58 + audio * 11;
     const ringGrad = ctx.createRadialGradient(80, 80, baseR * 0.65, 80, 80, baseR + 12);
@@ -430,6 +620,23 @@ export function drawCompanionOptic2D(ctx: CanvasRenderingContext2D, spec: Compan
     ctx.beginPath();
     ctx.arc(80, 80, baseR + 12, 0, Math.PI * 2);
     ctx.fill();
+
+    if (spec.bands && spec.bands.length > 0) {
+      const bandCount = Math.min(8, spec.bands.length);
+      ctx.strokeStyle = oklchToCss(0.84, 0.15, voice >= mic ? hueDeg : 204, 0.42 + audio * 0.35);
+      ctx.lineWidth = 1.35;
+      ctx.lineCap = "round";
+      for (let b = 0; b < bandCount; b++) {
+        const amp = clamp01(spec.bands[b] ?? 0);
+        if (amp <= 0.02) continue;
+        const a0 = -Math.PI / 2 + (b * Math.PI * 2) / bandCount + 0.08;
+        const a1 = a0 + (Math.PI * 2) / bandCount - 0.16;
+        const r = baseR + 2 + amp * 8;
+        ctx.beginPath();
+        ctx.arc(80, 80, r, a0, a1);
+        ctx.stroke();
+      }
+    }
   }
 
   if (spec.form === "halo") {
@@ -575,6 +782,9 @@ export interface PointerGazeState {
   x: number;
   y: number;
   readonly current: { readonly x: number; readonly y: number };
+  targetX?: number;
+  targetY?: number;
+  active?: boolean;
 }
 
 /**
@@ -589,6 +799,9 @@ export function usePointerGaze(ref: RefObject<Element | null>, enabled = true): 
     const obj: PointerGazeState = {
       x: 0,
       y: 0,
+      targetX: 0,
+      targetY: 0,
+      active: false,
       get current() {
         return obj;
       },
@@ -610,6 +823,9 @@ export function usePointerGaze(ref: RefObject<Element | null>, enabled = true): 
     };
 
     if (!enabled || reducedMotion || !el || typeof window === "undefined") {
+      state.targetX = 0;
+      state.targetY = 0;
+      state.active = false;
       setCss(0, 0);
       return undefined;
     }
@@ -650,6 +866,7 @@ export function usePointerGaze(ref: RefObject<Element | null>, enabled = true): 
           setCss(tx, ty);
           vx = 0;
           vy = 0;
+          state.active = false;
           task.setActive(false);
         }
       },
@@ -675,12 +892,18 @@ export function usePointerGaze(ref: RefObject<Element | null>, enabled = true): 
       const reach = Math.min(1, distance / 240);
       tx = (dx / distance) * reach;
       ty = (dy / distance) * reach;
+      state.targetX = tx;
+      state.targetY = ty;
+      state.active = true;
       task.setActive(true);
     };
 
     const onLeave = () => {
       tx = 0;
       ty = 0;
+      state.targetX = 0;
+      state.targetY = 0;
+      state.active = true;
       task.setActive(true);
     };
 

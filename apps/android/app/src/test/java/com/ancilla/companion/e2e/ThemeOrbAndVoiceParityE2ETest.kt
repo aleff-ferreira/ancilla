@@ -6,6 +6,8 @@ import com.ancilla.companion.core.model.AvatarForm
 import com.ancilla.companion.core.model.CompanionJson
 import com.ancilla.companion.core.model.SessionSummary
 import com.ancilla.companion.core.model.VoiceProtocol
+import com.ancilla.companion.core.voice.AudioSpectrumAnalyzer
+import com.ancilla.companion.core.voice.VoiceEngineEvent
 import com.ancilla.companion.ui.VoiceLevelSmoother
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.AncillaOrbitDefaults
@@ -745,5 +747,41 @@ class ThemeOrbAndVoiceParityE2ETest {
         assertEquals("Thread abc12345", AncillaFormatters.humanConversationTitle("mob-abc123456789", ""))
         assertEquals("Thread deadbeef", AncillaFormatters.humanConversationTitle("cv_deadbeefcafe", "\n"))
         assertEquals("Custom Title", AncillaFormatters.humanConversationTitle("default", "  Custom Title  "))
+    }
+
+    @Test
+    fun `T2 F4 F5 real 8-band spectrum analyzer maps silence to zero and isolates speech frequency bands`() {
+        val sampleRate = 16_000
+        // 1. Exact silence produces exact zero bands (PCM16 and Float)
+        val silentPcm = ShortArray(512) { 0 }
+        val silentBands = AudioSpectrumAnalyzer.compute8BandFromPcm16(silentPcm, sampleRate)
+        assertEquals(8, silentBands.size)
+        assertTrue("Silence must produce exact 0f bands", silentBands.all { it == 0f })
+
+        val silentFloatBands = VoiceLevelSmoother.compute8BandSpectrum(FloatArray(512), sampleRate)
+        assertTrue("Zero FloatArray samples must produce exact 0f bands", silentFloatBands.all { it == 0f })
+
+        // 2. 1450 Hz sine wave (band index 4) concentrates energy in mid-speech band 4
+        val sineMidPcm = ShortArray(512) { i ->
+            (kotlin.math.sin(2.0 * kotlin.math.PI * 1450.0 * i / sampleRate) * 14_000.0).toInt().toShort()
+        }
+        val midBands = AudioSpectrumAnalyzer.compute8BandFromPcm16(sineMidPcm, sampleRate)
+        val peakIdx = midBands.indices.maxByOrNull { midBands[it] } ?: -1
+        assertEquals(4, peakIdx)
+        assertTrue(midBands[4] > midBands[0] * 3f)
+        assertTrue(midBands[4] > midBands[7] * 3f)
+        assertTrue(midBands.all { it.isFinite() && it in 0f..1f })
+
+        // 3. NaN/Inf float samples are safely sanitized
+        val noisyFloat = FloatArray(256) { if (it % 2 == 0) Float.NaN else Float.POSITIVE_INFINITY }
+        val sanitized = AudioSpectrumAnalyzer.compute8BandFromFloat(noisyFloat, sampleRate)
+        assertTrue(sanitized.all { it == 0f })
+
+        // 4. Backward-compatible SpeechLevel default constructor preserves 8-element bands
+        val compatEvent = VoiceEngineEvent.SpeechLevel(rms = 0.4f, speaking = true)
+        assertEquals(8, compatEvent.bands.size)
+        assertTrue(compatEvent.bands.all { it == 0f })
+        val customEvent = VoiceEngineEvent.SpeechLevel(rms = 0.4f, speaking = true, bands = midBands)
+        assertFalse(compatEvent == customEvent)
     }
 }

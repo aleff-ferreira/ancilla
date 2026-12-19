@@ -54,7 +54,7 @@ export function Collapse({
   return (
     <div
       className={cn(
-        "grid transition-[grid-template-rows,opacity] duration-[260ms] ease-out motion-reduce:transition-[opacity] motion-reduce:duration-[120ms]",
+        "grid transition-[grid-template-rows,opacity] duration-[var(--dur-disclosure,260ms)] ease-[var(--ease-out)] motion-reduce:transition-[opacity] motion-reduce:duration-[120ms]",
         className,
       )}
       style={containerStyle}

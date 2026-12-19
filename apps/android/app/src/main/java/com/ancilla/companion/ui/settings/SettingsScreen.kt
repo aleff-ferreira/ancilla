@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -91,6 +92,7 @@ import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.RollingDigits
 import com.ancilla.companion.ui.components.ancillaCanvasGlow
 import com.ancilla.companion.ui.components.ancillaCardSurface
+import com.ancilla.companion.ui.components.ancillaSunkenSurface
 import com.ancilla.companion.ui.components.rememberAncillaReducedMotion
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
 import com.ancilla.companion.ui.theme.AncillaMotion
@@ -913,15 +915,27 @@ fun SettingsScreen(
 
                 AnimatedVisibility(
                     visible = state.contextPreview != null,
-                    enter = if (reducedMotion || inspection) EnterTransition.None else fadeIn() + expandVertically(),
-                    exit = if (reducedMotion || inspection) ExitTransition.None else fadeOut() + shrinkVertically(),
+                    enter = if (reducedMotion || inspection) {
+                        EnterTransition.None
+                    } else {
+                        fadeIn(tween(AncillaMotion.DurDisclosureMs)) +
+                            expandVertically(AncillaMotion.SpatialGentleSize)
+                    },
+                    exit = if (reducedMotion || inspection) {
+                        ExitTransition.None
+                    } else {
+                        fadeOut(tween(AncillaMotion.DurMicroMs)) +
+                            shrinkVertically(AncillaMotion.SpatialGentleSize)
+                    },
                 ) {
                     state.contextPreview?.let { preview ->
-                        Surface(
-                            color = colors.bgSunken,
-                            shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
-                            border = BorderStroke(1.dp, colors.border),
-                            modifier = Modifier.fillMaxWidth(),
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .ancillaSunkenSurface(
+                                    cornerRadius = AncillaRadii.phaseCapsule,
+                                    colors = colors,
+                                ),
                         ) {
                             Column(
                                 modifier = Modifier.padding(12.dp),
@@ -1246,11 +1260,11 @@ private fun MetricTile(
     valueColor: Color = colors.fg,
     useRollingDigits: Boolean = false,
 ) {
-    Surface(
-        color = colors.bgSunken,
-        shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
-        border = BorderStroke(1.dp, colors.border),
-        modifier = modifier,
+    Box(
+        modifier = modifier.ancillaSunkenSurface(
+            cornerRadius = AncillaRadii.phaseCapsule,
+            colors = colors,
+        ),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -1299,18 +1313,18 @@ private fun ModelArtifactRow(
     onCancel: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
-    Surface(
-        color = colors.bgSunken,
-        shape = RoundedCornerShape(AncillaRadii.phaseCapsule),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (dlState is ModelDownloadState.Installed) {
-                colors.ok.copy(alpha = 0.35f)
-            } else {
-                colors.border
-            },
-        ),
-        modifier = Modifier.fillMaxWidth(),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ancillaSunkenSurface(
+                cornerRadius = AncillaRadii.phaseCapsule,
+                borderColor = if (dlState is ModelDownloadState.Installed) {
+                    colors.ok.copy(alpha = 0.35f)
+                } else {
+                    colors.border
+                },
+                colors = colors,
+            ),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),

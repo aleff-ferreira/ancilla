@@ -9,6 +9,7 @@ import com.ancilla.companion.core.model.VoiceProtocol
 import com.ancilla.companion.ui.VoiceLevelSmoother
 import com.ancilla.companion.ui.components.AncillaFormatters
 import com.ancilla.companion.ui.components.AncillaOrbToneMode
+import com.ancilla.companion.ui.components.AvatarMood
 import com.ancilla.companion.ui.components.HEX_DIE_PATH_DATA
 import com.ancilla.companion.ui.components.HEX_RIPPLE_PATH_DATA
 import com.ancilla.companion.ui.components.INNER_GATE_LATTICE_DATA
@@ -18,10 +19,13 @@ import com.ancilla.companion.ui.components.SOMA_CORE_PATH_DATA
 import com.ancilla.companion.ui.components.SYNAPSE_ARMS
 import com.ancilla.companion.ui.components.VoiceOrbState
 import com.ancilla.companion.ui.components.buildOrbitGradientStops
+import com.ancilla.companion.ui.components.computeSynapticAnimationState
+import com.ancilla.companion.ui.components.resolveAvatarMood
 import com.ancilla.companion.ui.components.resolveDiePalette
 import com.ancilla.companion.ui.components.resolveOrbPanelPalette
 import com.ancilla.companion.ui.components.resolveSafeLineHeightSp
 import com.ancilla.companion.ui.components.resolveVoiceOrbState
+import com.ancilla.companion.ui.components.staticSynapticAnimationState
 import com.ancilla.companion.ui.theme.AncillaDarkColors
 import com.ancilla.companion.ui.theme.AncillaDarkExtendedColors
 import com.ancilla.companion.ui.theme.AncillaExtendedColors
@@ -544,6 +548,56 @@ class UiThemeAndFormattersTest {
                 resolveOrbPanelPalette(VoiceOrbState.LISTENING, hasError = false, isMuted = false, isCallActive = true, extended = colors).accentColor,
             )
         }
+    }
+
+    @Test
+    fun resolveAvatarMoodAndUnifiedSynapticClockReflectStateAndReducedMotionGating() {
+        assertEquals(AvatarMood.idle, resolveAvatarMood(VoiceOrbState.IDLE, isCallActive = false))
+        assertEquals(AvatarMood.working, resolveAvatarMood(VoiceOrbState.THINKING, isCallActive = true))
+        assertEquals(AvatarMood.attention, resolveAvatarMood(VoiceOrbState.LISTENING, isCallActive = true))
+        assertEquals(AvatarMood.attention, resolveAvatarMood(VoiceOrbState.SPEAKING, isCallActive = true, isBargeIn = true))
+        assertEquals(AvatarMood.delight, resolveAvatarMood(VoiceOrbState.SPEAKING, isCallActive = true))
+        assertEquals(AvatarMood.concern, resolveAvatarMood(VoiceOrbState.ERROR, isCallActive = false))
+        assertEquals(AvatarMood.asleep, resolveAvatarMood(VoiceOrbState.IDLE, isCallActive = false, isMuted = true))
+
+        val liveA = computeSynapticAnimationState(clockSec = 0.75f, speedMultiplier = 1f)
+        val liveB = computeSynapticAnimationState(clockSec = 1.65f, speedMultiplier = 1f)
+        assertTrue(liveA.isLive)
+        assertTrue(liveA.showDynamicLayers)
+        assertEquals(SYNAPSE_ARMS.size, liveA.armImpulses.size)
+        assertFalse(liveA.traceClock == liveB.traceClock)
+
+        val reducedStatic = staticSynapticAnimationState(previewSnapshot = false)
+        assertFalse(reducedStatic.isLive)
+        assertFalse(reducedStatic.showDynamicLayers)
+        assertTrue(reducedStatic.armImpulses.all { it == 0f })
+
+        val previewStatic = staticSynapticAnimationState(previewSnapshot = true)
+        assertTrue(previewStatic.isLive)
+        assertTrue(previewStatic.showDynamicLayers)
+
+        val scratch = staticSynapticAnimationState(previewSnapshot = false)
+        com.ancilla.companion.ui.components.computeSynapticAnimationStateInto(clockSec = 0.75f, speedMultiplier = 1f, out = scratch)
+        assertEquals(liveA.traceClock, scratch.traceClock, 0.0001f)
+        assertEquals(liveA.corePhase, scratch.corePhase, 0.0001f)
+    }
+
+    @Test
+    fun darkAndLightExtendedColorsExposeOpticalRimAoAndGlassTokensWithTimingBounds() {
+        assertTrue(AncillaDarkExtendedColors.rimTop.alpha > 0f)
+        assertTrue(AncillaDarkExtendedColors.rimBorder.alpha > 0f)
+        assertTrue(AncillaDarkExtendedColors.aoContact.alpha > 0f)
+        assertTrue(AncillaDarkExtendedColors.glassBg.alpha > 0f)
+        assertTrue(AncillaDarkExtendedColors.warnGlow.alpha > 0f)
+
+        assertTrue(AncillaLightExtendedColors.rimTop.alpha > 0f)
+        assertTrue(AncillaLightExtendedColors.rimBorder.alpha > 0f)
+        assertTrue(AncillaLightExtendedColors.aoContact.alpha > 0f)
+        assertTrue(AncillaLightExtendedColors.glassBg.alpha > 0f)
+        assertTrue(AncillaLightExtendedColors.warnGlow.alpha > 0f)
+
+        assertTrue(AncillaMotion.DurDisclosureMs in 150..400)
+        assertTrue(AncillaMotion.DurPlanStepMs > AncillaMotion.DurDisclosureMs)
     }
 
     private fun compositeOver(foreground: Color, background: Color): Color {

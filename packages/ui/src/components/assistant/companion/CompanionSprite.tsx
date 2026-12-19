@@ -52,12 +52,10 @@ export function CompanionSprite(props: {
       <g className="cp-motion" style={enhancedCanvas ? { filter: "none" } : undefined}>
         <g className="cp-lean">
           <image href={companion.src} x={box.x} y={box.y} width={box.size} height={box.size} preserveAspectRatio="xMidYMid meet" className="cp-img" />
-          {!enhancedCanvas ? (
-            <g className="cp-optic" style={{ transformOrigin: `${cx}px ${cy}px` }} aria-hidden="true">
-              <circle cx={cx} cy={cy} r={r * 1.45} fill={`url(#${id}cg)`} className="cp-glint" />
-              {mood === "attention" ? <circle cx={cx} cy={cy} r={r * 1.35} className="cp-beacon" /> : null}
-            </g>
-          ) : null}
+          <g className="cp-optic" style={{ transformOrigin: `${cx}px ${cy}px` }} aria-hidden="true">
+            <circle cx={cx} cy={cy} r={r * 1.45} fill={`url(#${id}cg)`} className="cp-glint" />
+            {mood === "attention" ? <circle cx={cx} cy={cy} r={r * 1.35} className="cp-beacon" /> : null}
+          </g>
         </g>
       </g>
 

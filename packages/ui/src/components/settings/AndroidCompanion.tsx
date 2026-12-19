@@ -285,7 +285,7 @@ function CompanionControls() {
             {fleet.machines.map((machine) => (
               <div
                 key={machine.id}
-                className="space-y-1.5 rounded-xl border border-line/80 bg-sunken/55 p-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)]"
+                className="ancilla-surface-sunken space-y-1.5 rounded-xl p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -388,7 +388,7 @@ export function AndroidCompanion() {
   const [open, setOpen] = useState(false);
   return (
     <details
-      className="mt-6 rounded-xl border border-line/80 bg-raised p-4 text-fg shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)] transition-[border-color] duration-150 open:border-line-strong"
+      className="ancilla-surface-elevated mt-6 rounded-xl p-4 text-fg transition-[border-color] duration-[var(--dur-micro)] ease-[var(--ease-out)] open:border-line-strong"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className="cursor-pointer font-medium select-none">Android phone</summary>

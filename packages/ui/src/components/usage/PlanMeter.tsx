@@ -172,7 +172,7 @@ function MeterRow(props: { row: PlanRow; reportedBy: string }) {
       {row.standing === "current" ? <div role="progressbar" aria-label={`${row.label} used`} aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={row.barPercent} aria-valuetext={`${row.percent}% used as last reported by ${reportedBy}`}
         className="mt-2 h-1.5 overflow-hidden rounded-full bg-active ring-1 ring-inset ring-line/50">
-        <div className={cn("h-full rounded-full transition-[width] duration-300 ease-out", FILL[row.tone])} style={{ width: `${row.barPercent}%` }} />
+        <div className={cn("h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]", FILL[row.tone])} style={{ width: `${row.barPercent}%` }} />
       </div> : row.standing === "last" ? <div aria-hidden="true" className="mt-2 h-1.5 overflow-hidden rounded-full bg-active ring-1 ring-inset ring-line/50">
         <div className={cn("h-full rounded-full opacity-40", FILL[row.tone])} style={{ width: `${row.barPercent}%` }} />
       </div> : <p className="mt-2 text-2xs text-subtle tabular-nums">Last report: {row.percent}% used, before it {row.key === "window" ? "ended" : "reset"}.</p>}

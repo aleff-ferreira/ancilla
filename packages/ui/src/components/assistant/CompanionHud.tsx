@@ -261,7 +261,7 @@ export function CompanionHud() {
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-bg text-fg select-none">
       <header
         data-tauri-drag-region
-        className="glass-surface flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2 shadow-[var(--rim-top)]"
+        className="ancilla-surface-glass flex shrink-0 items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-line px-3 py-2"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {profile ? (
@@ -286,7 +286,7 @@ export function CompanionHud() {
                 {voice.live ? "In live call" : waitingCount > 0 ? `${waitingCount} waiting on you` : "Ready"}
               </p>
               {voice.live || audioLive ? (
-                <span className="hidden shrink-0 items-center rounded-md border border-line/70 bg-sunken/80 px-1 py-0.5 min-[360px]:inline-flex">
+                <span data-live="true" className="voice-hud-frame hidden shrink-0 items-center rounded-md px-1 py-0.5 min-[360px]:inline-flex">
                   <ProceduralCanvas
                     width={42}
                     height={12}
@@ -386,7 +386,7 @@ export function CompanionHud() {
         {error ? <Notice tone="error">{error}</Notice> : null}
 
         {voiHold ? (
-          <section aria-label="Clarification needed" className="space-y-2 rounded-xl border border-line-strong/75 bg-raised p-3 shadow-[var(--ao-contact)]">
+          <section aria-label="Clarification needed" className="ancilla-surface-elevated space-y-2 rounded-xl p-3">
             <p className="text-xs font-medium text-fg [overflow-wrap:anywhere]">{voiHold.question}</p>
             <div className="flex flex-wrap gap-2">
               <Button size="xs" variant="accent" disabled={busy} onClick={() => void resolveVoiHold("approve")}>
@@ -409,7 +409,7 @@ export function CompanionHud() {
           <section aria-label="Pulse briefings" className="space-y-2">
             <p className="text-[11px] font-medium tracking-wide text-subtle uppercase">Pulse Briefings</p>
             {briefings.map((b) => (
-              <div key={b.id} className="space-y-1 rounded-xl border border-line-strong/75 bg-raised p-3 shadow-[var(--ao-contact)]">
+              <div key={b.id} className="ancilla-surface-elevated space-y-1 rounded-xl p-3">
                 <div className="flex items-start justify-between gap-2">
                   <p className="min-w-0 text-xs font-medium text-fg [overflow-wrap:anywhere]">{b.title}</p>
                   <Button size="xs" variant="ghost" onClick={() => void dismissBriefing(b.id)}>
@@ -425,7 +425,7 @@ export function CompanionHud() {
         {(tasksData.data?.tasks ?? []).slice(0, 4).map((t) => {
           const needsApproval = taskAwaitsApproval(t);
           return (
-            <div key={t.id} className="space-y-2 rounded-xl border border-line-strong/75 bg-raised px-3 py-2.5 shadow-[var(--ao-contact)]">
+            <div key={t.id} className="ancilla-surface-elevated space-y-2 rounded-xl px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-medium text-fg">{t.title}</p>

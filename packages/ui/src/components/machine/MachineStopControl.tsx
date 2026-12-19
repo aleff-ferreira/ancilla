@@ -116,7 +116,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
             align="end"
             sideOffset={6}
             {...FLOATING}
-            className="pop z-[var(--z-dropdown)] w-[min(340px,calc(100dvw-24px))] rounded-xl border border-line bg-raised p-3 text-xs text-fg shadow-pop outline-none"
+            className="pop ancilla-surface-glass z-[var(--z-dropdown)] w-[min(340px,calc(100dvw-24px))] rounded-xl p-3 text-xs text-fg shadow-pop outline-none"
           >
             <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
               <div className="min-w-0">
@@ -315,7 +315,7 @@ export function SidebarMachineRow() {
   const lease = status.activeLease;
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-raised/65 px-2 py-1 shadow-[var(--rim-top)]">
+    <div className="ancilla-surface-elevated flex items-center justify-between gap-2 rounded-lg px-2 py-1">
       <div className="flex min-w-0 items-center gap-1.5 text-2xs">
         <span
           aria-hidden="true"

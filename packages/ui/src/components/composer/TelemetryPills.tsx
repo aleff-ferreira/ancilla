@@ -9,7 +9,7 @@ import { Tip, FLOATING } from "../ui/overlays.js";
 
 type ActiveTelemetryModal = "time" | "usage" | null;
 
-const FLYOUT_SURFACE_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[340px] max-w-[calc(100dvw-24px)] overflow-y-auto rounded-xl border border-line-strong/75 bg-raised text-fg shadow-pop outline-none";
+const FLYOUT_SURFACE_STYLE = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[340px] max-w-[calc(100dvw-24px)] overflow-y-auto rounded-xl text-fg shadow-pop outline-none";
 const FLYOUT_OFFSET_PX = 6;
 const PILL_TRIGGER_STYLE = "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-transparent px-2 text-2xs text-subtle tabular-nums transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out hover:border-line/70 hover:bg-hover hover:text-fg hover:shadow-[var(--rim-top)] active:scale-[0.985] data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg data-[state=open]:shadow-[var(--rim-top)]";
 

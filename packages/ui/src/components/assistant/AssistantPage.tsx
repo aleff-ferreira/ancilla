@@ -201,7 +201,7 @@ export function AssistantPage() {
 
 function Asleep(props: { onWake: () => void }) {
   return (
-    <div className="mt-6 rounded-2xl border border-line/80 bg-raised p-5 shadow-[var(--elev-card)]">
+    <div className="ancilla-surface-elevated mt-6 rounded-2xl p-5">
       <p className="text-sm text-fg">It is switched off, so it keeps nothing new and starts nothing. What it already holds is still here, and unused.</p>
       <div className="mt-3">
         <Button variant="accent" onClick={props.onWake}>

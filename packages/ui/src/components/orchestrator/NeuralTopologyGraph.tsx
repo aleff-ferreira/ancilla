@@ -181,6 +181,7 @@ export function NeuralTopologyGraph({
       conduits.push({
         from: leadPort,
         to: { x: leftX, y: midY },
+        kind: "lead",
         tone,
         active: true,
         bidirectional: true,
@@ -190,6 +191,7 @@ export function NeuralTopologyGraph({
       conduits.push({
         from: { x: rightX, y: midY },
         to: synthPort,
+        kind: "synth",
         tone: "ok",
         active: true,
         phaseOffset: i * 0.22 + 0.38,
@@ -339,7 +341,7 @@ export function NeuralTopologyGraph({
                     data-topology-node-callsign={ex.callsign}
                     title={`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortMode})`}
                     className={cn(
-                      "relative min-w-0 overflow-hidden rounded-[9px] border bg-raised/95 px-2 shadow-[var(--rim-top)]",
+                      "relative min-w-0 overflow-hidden rounded-[9px] border bg-raised/95 px-2 shadow-[var(--ao-contact)]",
                       dense ? "py-1" : "py-1.5",
                       modeBorderStyle(ex.executionMode),
                     )}
