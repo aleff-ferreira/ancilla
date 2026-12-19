@@ -183,8 +183,8 @@ function FileTabItem({
       aria-selected={isActive}
       title={path}
       className={cn(
-        "group/tab flex h-7 max-w-[200px] shrink-0 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs transition-colors duration-100",
-        isActive ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg",
+        "group/tab flex h-7 max-w-[200px] shrink-0 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs transition-[background-color,box-shadow,color] duration-100",
+        isActive ? "bg-active text-fg shadow-[var(--rim-top)]" : "text-muted hover:bg-hover hover:text-fg",
       )}
     >
       <button

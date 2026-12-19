@@ -12,7 +12,7 @@ export function slashOptionId(menuId: string, index: number): string {
   return `${menuId}-option-${index}`;
 }
 
-const OPTION_ROW_STYLE = "flex min-h-9 cursor-default items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm select-none";
+const OPTION_ROW_STYLE = "flex min-h-9 cursor-default items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm transition-[background-color,box-shadow] duration-100 select-none";
 
 function resolveActionIcon(action?: SlashAction | null): ReactNode {
   switch (action) {
@@ -55,7 +55,7 @@ export function SlashMenu(props: SlashMenuProps) {
       role="listbox"
       aria-label={ariaLabel}
       onMouseDown={(e) => e.preventDefault()}
-      className={cn("@container absolute inset-x-0 z-[var(--z-dropdown)] flex max-h-[min(380px,48vh)] flex-col overflow-hidden rounded-xl bg-raised text-fg shadow-pop", positionClass)}
+      className={cn("@container absolute inset-x-0 z-[var(--z-dropdown)] flex max-h-[min(380px,48vh)] flex-col overflow-hidden rounded-xl border border-line-strong/75 bg-raised text-fg shadow-pop", positionClass)}
     >
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {state.kind === "list" && (
@@ -149,7 +149,7 @@ function CommandOptionRow({
         title={command.skill ? command.skill.description : undefined}
         onMouseMove={onHover}
         onClick={onSelect}
-        className={cn(OPTION_ROW_STYLE, isSelected && "bg-hover")}
+        className={cn(OPTION_ROW_STYLE, isSelected && "bg-hover shadow-[var(--rim-top)]")}
       >
         <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted">
           {resolveActionIcon(command.action)}

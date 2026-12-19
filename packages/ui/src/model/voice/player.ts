@@ -26,6 +26,8 @@ export interface Player {
   resume?(): void;
   /** How loud the voice is right now, 0 to 1. */
   level(): number;
+  /** Optional 8-band spectral telemetry alongside overall voice level, each 0 to 1. */
+  spectrum?(): { voice: number; bands: readonly number[] };
   close(): void;
 }
 
@@ -141,6 +143,8 @@ export class WebPlayer implements Player {
   private readonly scheduledSamples = new Map<number, number>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly scratch: Uint8Array<ArrayBuffer>;
+  private readonly freqScratch: Uint8Array<ArrayBuffer>;
+  private readonly bandLevels = new Array<number>(8).fill(0);
   private paused: PausedState | null = null;
   private ducked = false;
 
@@ -154,6 +158,8 @@ export class WebPlayer implements Player {
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 512;
     this.scratch = new Uint8Array(new ArrayBuffer(this.analyser.fftSize));
+    const binCount = this.analyser.frequencyBinCount > 0 ? this.analyser.frequencyBinCount : this.analyser.fftSize / 2;
+    this.freqScratch = new Uint8Array(new ArrayBuffer(binCount));
     this.gain.connect(this.analyser);
     this.analyser.connect(ctx.destination);
   }
@@ -353,6 +359,39 @@ export class WebPlayer implements Player {
       sum += x * x;
     }
     return Math.min(1, Math.sqrt(sum / this.scratch.length) * 3.2);
+  }
+
+  spectrum(): { voice: number; bands: readonly number[] } {
+    const voice = this.level();
+    if (typeof this.analyser.getByteFrequencyData !== "function" || this.freqScratch.length === 0 || voice <= 0.002) {
+      this.bandLevels.fill(0);
+      return { voice, bands: this.bandLevels };
+    }
+    this.analyser.getByteFrequencyData(this.freqScratch);
+    const bins = this.freqScratch.length;
+    const nyquist = (this.ctx.sampleRate > 0 ? this.ctx.sampleRate : this.rate) * 0.5;
+    // 8 log-spaced speech bands between ~110 Hz and ~7200 Hz
+    const minHz = 110;
+    const maxHz = Math.min(7200, nyquist * 0.92);
+    const ratio = maxHz / minHz;
+    for (let b = 0; b < 8; b++) {
+      const f0 = minHz * Math.pow(ratio, b / 8);
+      const f1 = minHz * Math.pow(ratio, (b + 1) / 8);
+      const k0 = Math.max(1, Math.floor((f0 / nyquist) * bins));
+      const k1 = Math.min(bins - 1, Math.max(k0, Math.ceil((f1 / nyquist) * bins)));
+      let peak = 0;
+      let sum = 0;
+      let count = 0;
+      for (let k = k0; k <= k1; k++) {
+        const val = (this.freqScratch[k] ?? 0) / 255;
+        if (val > peak) peak = val;
+        sum += val;
+        count += 1;
+      }
+      const avg = count > 0 ? sum / count : 0;
+      this.bandLevels[b] = Math.min(1, (peak * 0.65 + avg * 0.35) * 1.35);
+    }
+    return { voice, bands: this.bandLevels };
   }
 
   close(): void {

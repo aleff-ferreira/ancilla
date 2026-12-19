@@ -51,7 +51,7 @@ export function OrderCardView(props: OrderCardProps) {
   const shown = order?.manifest && !props.edited ? order : null;
   const noNetwork = props.kept.length === 0;
   return (
-    <div role="group" aria-label="The Wi-Fi order" className="w-full space-y-3 rounded-xl border border-line-strong/80 bg-raised p-4 shadow-sm">
+    <div role="group" aria-label="The Wi-Fi order" className="w-full space-y-3 rounded-xl border border-line-strong/80 bg-raised p-4 shadow-[var(--ao-contact)]">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-medium text-fg">Keep Wi-Fi connected</h3>
         <Chip tone={chip.tone}>{chip.label}</Chip>

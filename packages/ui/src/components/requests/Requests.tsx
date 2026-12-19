@@ -31,8 +31,11 @@ import {
 } from "../ui/icons.js";
 import { PlanSteps, RunGlyph, Spine, Swap, useDwell } from "../crew/RunParts.js";
 
-const REQUEST_CARD_SHADOW = "shadow-[0_0_0_1px_var(--warn-line),0_2px_14px_-2px_var(--warn-glow)]";
-const REQUEST_CARD_BASE_CLASS = cn("enter-up overflow-hidden rounded-2xl bg-sunken", REQUEST_CARD_SHADOW);
+const REQUEST_CARD_SHADOW = "shadow-[var(--rim-top),0_0_0_1px_var(--warn-line),0_2px_14px_-2px_var(--warn-glow)]";
+const REQUEST_CARD_BASE_CLASS = cn(
+  "enter-up overflow-hidden rounded-2xl bg-sunken transition-[box-shadow] duration-150 focus-within:shadow-[var(--rim-top),0_0_0_1.5px_var(--warn),0_4px_18px_-2px_var(--warn-glow)]",
+  REQUEST_CARD_SHADOW,
+);
 
 export function isTyping(target: EventTarget | null): boolean {
   if (typeof HTMLElement !== "undefined" && !(target instanceof HTMLElement)) return false;

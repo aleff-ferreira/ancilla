@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
+import {
+  drawAcousticRibbon2D,
+  getVoiceTelemetry,
+  isDarkThemeActive,
+  ProceduralCanvas,
+  useReducedMotionPreference,
+  useVoiceTelemetry,
+} from "../../rendering/index.js";
 import type { AssistantStatusView, AssistantTaskView, AssistantWriteCard } from "../../types.js";
 import { MicrophoneIcon, PhoneDisconnectIcon } from "../ui/icons.js";
 import { Button } from "../ui/primitives.js";
@@ -244,27 +252,64 @@ export function CompanionHud() {
   const profile = status.data?.profile;
   const companionName = profile?.name ?? "Companion";
   const waitingCount = status.data?.tasks?.needsYou ?? 0;
+  const telemetry = useVoiceTelemetry();
+  const reducedMotion = useReducedMotionPreference();
+  const audioLive = telemetry.active && (telemetry.micRms > 0.004 || telemetry.voiceRms > 0.004);
+  const hudMood = busy ? "working" : voice.live ? "working" : waitingCount > 0 ? "attention" : "idle";
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg select-none">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-bg text-fg select-none">
       <header
         data-tauri-drag-region
-        className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface/90 px-3.5 py-2.5"
+        className="glass-surface flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2 shadow-[var(--rim-top)]"
       >
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {profile ? (
-            <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-line bg-sunken">
-              <Avatar spec={profile.character.avatar} name={companionName} mood={voice.live ? "working" : waitingCount > 0 ? "attention" : "idle"} size={32} stage />
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line-strong/85 bg-sunken shadow-[var(--ao-contact)]">
+              <Avatar spec={profile.character.avatar} name={companionName} mood={hudMood} size={44} stage look />
             </div>
           ) : null}
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-fg">{companionName}</p>
-            <p className="truncate text-[11px] text-muted">
-              {voice.live ? "In live call" : waitingCount > 0 ? `${waitingCount} waiting on you` : "Ready"}
-            </p>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm leading-tight font-semibold text-fg">{companionName}</p>
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+              <span
+                aria-hidden="true"
+                className={`size-1.5 shrink-0 rounded-full ${
+                  voice.live
+                    ? "bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_65%,transparent)]"
+                    : waitingCount > 0
+                      ? "bg-warn"
+                      : "bg-ok"
+                }`}
+              />
+              <p className="min-w-0 truncate text-[11px] text-muted">
+                {voice.live ? "In live call" : waitingCount > 0 ? `${waitingCount} waiting on you` : "Ready"}
+              </p>
+              {voice.live || audioLive ? (
+                <span className="hidden shrink-0 items-center rounded-md border border-line/70 bg-sunken/80 px-1 py-0.5 min-[360px]:inline-flex">
+                  <ProceduralCanvas
+                    width={42}
+                    height={12}
+                    prefer2D
+                    active={!reducedMotion}
+                    className="block h-3 w-[42px]"
+                    onDrawCanvas2D={(ctx, frame) => {
+                      const snap = getVoiceTelemetry();
+                      drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
+                        width: frame.width,
+                        height: frame.height,
+                        darkTheme: isDarkThemeActive(),
+                        phaseSec: frame.elapsedSec,
+                        reducedMotion: frame.reducedMotion,
+                      });
+                    }}
+                  />
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           {controller.hasVoice ? (
             <Button
               size="xs"
@@ -292,7 +337,7 @@ export function CompanionHud() {
         </div>
       </header>
 
-      <main className="flex-1 space-y-3 overflow-y-auto p-3.5 select-text">
+      <main className="min-w-0 flex-1 space-y-2.5 overflow-y-auto p-3 select-text">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -301,34 +346,36 @@ export function CompanionHud() {
           className="space-y-2"
         >
           <select aria-label="Quick action" value={taskProject} onChange={e => setTaskProject(e.currentTarget.value)}
-            className="rounded border border-line bg-sunken px-2 py-1 text-xs">
+            className="h-7 w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus">
             <option value="">Save a general note</option>
             {projects.map(p => <option key={p.cwd} value={p.cwd}>Delegate a task in {p.displayName}</option>)}
           </select>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <input
               aria-label="Quick command or note"
               value={command}
               onChange={(e) => setCommand(e.currentTarget.value)}
               placeholder={taskProject ? "Describe the task..." : "Write a note to remember..."}
-              className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+              className="h-8 min-w-[140px] flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
             />
-            <Button size="xs" variant="secondary" type="button" disabled={busy} onClick={() => void lookAtWindow()} title="Explicitly capture current window title with pre-capture secret redaction">
-              Look at window
-            </Button>
-            <Button size="xs" variant="accent" type="submit" disabled={busy || command.trim().length < 3}>
-              {taskProject ? "Run" : "Save note"}
-            </Button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button size="xs" variant="secondary" type="button" disabled={busy} onClick={() => void lookAtWindow()} title="Explicitly capture current window title with pre-capture secret redaction">
+                Look at window
+              </Button>
+              <Button size="xs" variant="accent" type="submit" disabled={busy || command.trim().length < 3}>
+                {taskProject ? "Run" : "Save note"}
+              </Button>
+            </div>
           </div>
           {shutterActive || windowContext ? (
-            <div role="status" aria-live="polite" className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11px]">
+            <div role="status" aria-live="polite" className="flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/90 px-2.5 py-1.5 text-[11px] shadow-[var(--rim-top)]">
               <span className="truncate text-fg">
                 {shutterActive
                   ? "Shutter active: reading focused window metadata..."
                   : `Attached window: ${windowContext?.appName} — ${windowContext?.windowTitle}`}
               </span>
               {windowContext ? (
-                <button type="button" onClick={() => setWindowContext(null)} className="shrink-0 text-muted hover:text-fg">
+                <button type="button" onClick={() => setWindowContext(null)} className="shrink-0 text-muted transition-colors hover:text-fg">
                   Clear
                 </button>
               ) : null}
@@ -339,9 +386,9 @@ export function CompanionHud() {
         {error ? <Notice tone="error">{error}</Notice> : null}
 
         {voiHold ? (
-          <section aria-label="Clarification needed" className="space-y-2 rounded-xl border border-line bg-surface p-3">
-            <p className="text-xs font-medium text-fg">{voiHold.question}</p>
-            <div className="flex gap-2">
+          <section aria-label="Clarification needed" className="space-y-2 rounded-xl border border-line-strong/75 bg-raised p-3 shadow-[var(--ao-contact)]">
+            <p className="text-xs font-medium text-fg [overflow-wrap:anywhere]">{voiHold.question}</p>
+            <div className="flex flex-wrap gap-2">
               <Button size="xs" variant="accent" disabled={busy} onClick={() => void resolveVoiHold("approve")}>
                 Proceed anyway
               </Button>
@@ -362,14 +409,14 @@ export function CompanionHud() {
           <section aria-label="Pulse briefings" className="space-y-2">
             <p className="text-[11px] font-medium tracking-wide text-subtle uppercase">Pulse Briefings</p>
             {briefings.map((b) => (
-              <div key={b.id} className="space-y-1 rounded-xl border border-line bg-surface p-3">
+              <div key={b.id} className="space-y-1 rounded-xl border border-line-strong/75 bg-raised p-3 shadow-[var(--ao-contact)]">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="text-xs font-medium text-fg">{b.title}</p>
+                  <p className="min-w-0 text-xs font-medium text-fg [overflow-wrap:anywhere]">{b.title}</p>
                   <Button size="xs" variant="ghost" onClick={() => void dismissBriefing(b.id)}>
                     Dismiss
                   </Button>
                 </div>
-                <p className="whitespace-pre-wrap text-xs text-muted">{b.body}</p>
+                <p className="whitespace-pre-wrap text-xs text-muted [overflow-wrap:anywhere]">{b.body}</p>
               </div>
             ))}
           </section>
@@ -378,7 +425,7 @@ export function CompanionHud() {
         {(tasksData.data?.tasks ?? []).slice(0, 4).map((t) => {
           const needsApproval = taskAwaitsApproval(t);
           return (
-            <div key={t.id} className="space-y-2 rounded-lg border border-line bg-surface px-3 py-2">
+            <div key={t.id} className="space-y-2 rounded-xl border border-line-strong/75 bg-raised px-3 py-2.5 shadow-[var(--ao-contact)]">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-medium text-fg">{t.title}</p>
@@ -389,7 +436,7 @@ export function CompanionHud() {
                 </Chip>
               </div>
               {needsApproval && voiHold?.taskId !== t.id ? (
-                <div className="flex gap-1.5">
+                <div className="flex flex-wrap gap-1.5">
                   <Button size="xs" variant="accent" disabled={busy} onClick={() => void actOnTask(t.id, "approve")}>
                     Approve
                   </Button>

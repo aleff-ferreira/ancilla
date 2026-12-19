@@ -178,7 +178,7 @@ export function ChooseTab(props: { draft: Draft; onChange: AvatarChange; onOpenB
                   onClick={() => onChange({ avatar: { look: { kind: "companion", id: c.id }, hue: c.hue, glow: c.glow } })}
                   className="items-stretch gap-2 p-2 text-left"
                 >
-                  <div className="cp-card-stage" style={{ ["--h" as string]: h, ["--g" as string]: (g / 100).toFixed(2) }}>
+                  <div className="cp-card-stage shadow-[var(--rim-top)]" style={{ ["--h" as string]: h, ["--g" as string]: (g / 100).toFixed(2) }}>
                     <Avatar spec={thumb(av, { look: { kind: "companion", id: c.id }, hue: h, glow: g })} name={c.name} size={92} className="av-calm" />
                   </div>
                   <div className="px-1 pb-0.5">

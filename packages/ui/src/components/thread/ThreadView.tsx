@@ -8,7 +8,7 @@ function StopTurnHeaderButton({ sessionId }: { sessionId: string }) {
 
 function GitBranchHeaderChip({ branch }: { branch: string | null }) {
   if (!branch) return null;
-  return ( <span className="hidden min-w-0 items-center gap-1.5 rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-xs text-subtle lg:flex">
+  return ( <span className="hidden min-w-0 max-w-[160px] shrink items-center gap-1.5 rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-xs text-subtle shadow-[var(--rim-top)] @min-[820px]:flex">
       <GitBranchIcon size={11} className="shrink-0 text-brand-text/80" /><span className="truncate font-mono text-[11px]">{branch}</span>
     </span>
   );
@@ -258,7 +258,7 @@ function ProjectFolderBadge({
         <button
           type="button"
           title={cwd}
-          className="flex min-w-0 shrink items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-subtle transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-hover"
+          className="flex min-w-0 max-w-[150px] shrink items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-subtle transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-hover"
         >
           <FolderIcon size={12} className="shrink-0" />
           <span className="truncate">{badgeLabel}</span>
@@ -324,7 +324,7 @@ function ProjectFolderBadge({
 
 function SandboxDisabledAlert() {
   const alertTip = "This thread started while sandboxing was switched off, so its shells run unconfined";
-  return <Tip label={alertTip}><span className="flex shrink-0 items-center gap-1.5 px-1 text-xs font-medium text-warn-text"><ShieldSlashIcon size={12} aria-hidden="true" /><span className="sr-only">Sandbox off</span><span aria-hidden="true" className="@max-[420px]:hidden">Sandbox off</span></span></Tip>;
+  return <Tip label={alertTip}><span className="flex shrink-0 items-center gap-1.5 px-1 text-xs font-medium text-warn-text"><ShieldSlashIcon size={12} aria-hidden="true" /><span className="sr-only">Sandbox off</span><span aria-hidden="true" className="@max-[600px]:hidden">Sandbox off</span></span></Tip>;
 }
 
 function ThreadLockBadge() {
@@ -334,7 +334,7 @@ function ThreadLockBadge() {
 function OpenInEditorButton({ cwd }: { cwd: string | null }) {
   const ctrl = useController();
   if (!cwd) return null;
-  return <span className="@max-[360px]:hidden"><Tip label="Open in VS Code"><IconButton label="Open in VS Code" onClick={() => void ctrl.openFolder(cwd, "editor")}><CodeIcon size={15} /></IconButton></Tip></span>;
+  return <span className="hidden shrink-0 @min-[660px]:inline-flex"><Tip label="Open in VS Code"><IconButton label="Open in VS Code" onClick={() => void ctrl.openFolder(cwd, "editor")}><CodeIcon size={15} /></IconButton></Tip></span>;
 }
 
 function ThreadHeaderMenu({
@@ -351,6 +351,7 @@ function ThreadHeaderMenu({
   isReadOnly: boolean;
 }) {
   const ctrl = useController();
+  const activeSide = useApp((st) => st.prefs.sidePanel);
   const { sessionId, cwd } = session;
   const isTurnBusy = running || busy;
   const supportsFork = session.capabilities?.supportsFork !== false;
@@ -384,6 +385,13 @@ function ThreadHeaderMenu({
             Compact context
           </MenuItem>
         ) : null}
+        <MenuSeparator />
+        <MenuItem icon={<GlobeIcon size={14} />} onSelect={() => ctrl.toggleBrowserPanel()}>
+          {activeSide === "browser" ? "Hide browser" : "Show browser"}
+        </MenuItem>
+        <MenuItem icon={<TreeStructureIcon size={14} />} onSelect={() => ctrl.toggleFiles()}>
+          {activeSide === "files" ? "Hide files" : "Show files"}
+        </MenuItem>
         <MenuSeparator />
         {cwd ? (
           <>
@@ -478,17 +486,17 @@ function ThreadHeader(props: {
     }
   };
 
-  return ( <header data-drag-region {...dragAreaProps} className="@container flex h-12 shrink-0 items-center gap-2 overflow-hidden border-b border-line/80 bg-bg/80 px-4 backdrop-blur-md">
+  return ( <header data-drag-region {...dragAreaProps} className="@container flex h-12 shrink-0 items-center gap-1 overflow-hidden border-b border-line/80 bg-bg/85 px-2.5 shadow-[var(--rim-top)] backdrop-blur-md @min-[640px]:gap-1.5 @min-[640px]:px-4">
       <TrafficLightSpacer />
       <SidebarToggle />
-      <div className="flex min-w-0 flex-1 items-center gap-2 pl-1">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-1">
         {showTitleInput ? (
           <TitleField initial={session.title} onDone={handleTitleDone} />
         ) : (
-          <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-[80px] flex-1 cursor-text truncate overflow-hidden text-sm font-semibold text-nowrap text-ellipsis text-fg">{session.title}</h1>
+          <h1 data-no-drag {...noDragProps} title={`${session.title} (double-click to rename)`} onDoubleClick={() => setIsRenamingTitle(true)} className="min-w-0 flex-1 cursor-text truncate text-sm font-semibold text-fg">{session.title}</h1>
         )}
         {session.cwd || session.scope === "general" ? (
-          <span className="hidden min-w-0 shrink @min-[500px]:flex">
+          <span className="hidden min-w-0 shrink @min-[720px]:flex">
             {session.scope === "general" ? <span className="text-xs text-muted">General</span> : <ProjectFolderBadge session={session} running={props.running || props.busy} />}
           </span>
         ) : null}
@@ -498,32 +506,38 @@ function ThreadHeader(props: {
       {session.sandboxDisabled === true ? <SandboxDisabledAlert /> : null}
 
       <NeedsYouChip count={pendingRequestsCount} onClick={() => focusRequestPanel()} />
-      {renderCrewStatus()}
+      <span className={pendingRequestsCount > 0 ? "hidden shrink-0 items-center @min-[760px]:inline-flex" : "inline-flex shrink-0 items-center"}>
+        {renderCrewStatus()}
+      </span>
 
       {props.running ? <StopTurnHeaderButton sessionId={session.sessionId} /> : null}
 
       <HiddenCardsButton sessionId={session.sessionId} running={props.running} />
 
-      <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line/80 @min-[500px]:block" />
+      <span aria-hidden="true" className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-line/80 @min-[660px]:block" />
 
       <CrewToggle
         active={activeSide === "crew"}
         count={props.crew ? (isRunActive && activeRun ? activeRun.counts.total : 0) + props.crew.tasks.length + props.crew.subagents.length || null : null}
         onClick={() => ctrl.toggleCrewPanel()} />
 
-      <Tip label="Browser" shortcut={[MOD, "Shift", "B"]}>
-        <IconButton
-          label={isBrowserTrayOpen ? "Hide the browser" : "Show the browser"}
-          active={isBrowserTrayOpen}
-          onClick={() => ctrl.toggleBrowserPanel()}>
-          <GlobeIcon size={15} /></IconButton></Tip>
+      <span className="hidden shrink-0 items-center @min-[460px]:inline-flex">
+        <Tip label="Browser" shortcut={[MOD, "Shift", "B"]}>
+          <IconButton
+            label={isBrowserTrayOpen ? "Hide the browser" : "Show the browser"}
+            active={isBrowserTrayOpen}
+            onClick={() => ctrl.toggleBrowserPanel()}>
+            <GlobeIcon size={15} /></IconButton></Tip>
+      </span>
 
-      <Tip label={isFilesTrayOpen ? "Hide files" : "Show files"} shortcut={[MOD, "Shift", "E"]}>
-        <IconButton
-          label={isFilesTrayOpen ? "Hide files" : "Show files"}
-          active={isFilesTrayOpen}
-          onClick={() => ctrl.toggleFiles()}>
-          <TreeStructureIcon size={15} /></IconButton></Tip>
+      <span className="hidden shrink-0 items-center @min-[460px]:inline-flex">
+        <Tip label={isFilesTrayOpen ? "Hide files" : "Show files"} shortcut={[MOD, "Shift", "E"]}>
+          <IconButton
+            label={isFilesTrayOpen ? "Hide files" : "Show files"}
+            active={isFilesTrayOpen}
+            onClick={() => ctrl.toggleFiles()}>
+            <TreeStructureIcon size={15} /></IconButton></Tip>
+      </span>
 
       <OpenInEditorButton cwd={session.cwd} />
 
@@ -646,7 +660,7 @@ function Dock(props: {
   const resolvedPlanPlacement = isPlanSuppressed ? "none" : planPlace(mainRun, derivedPlan);
 
   return ( <div className="shrink-0">
-      <div className="mx-auto flex w-full max-w-[776px] flex-col gap-3.5 px-4 pb-3 @min-[520px]:px-6">
+      <div className="mx-auto flex w-full max-w-[776px] flex-col gap-3.5 px-3 pb-3 @min-[520px]:px-6">
         <MachineHaltedBanner />
         <ThreadStatusNotices thread={thread} sessionId={session.sessionId} running={props.running} />
 

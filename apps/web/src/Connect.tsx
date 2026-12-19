@@ -74,16 +74,16 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
     }
   };
   return (
-    <main className="cyber-grid-canvas mx-auto flex min-h-dvh w-full items-center justify-center px-6 py-10" role="main">
-      <div className="w-full max-w-[440px] rounded-2xl border border-line/80 bg-raised/90 p-6 shadow-[var(--shadow-card)] backdrop-blur-xl">
-        <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-brand-line/40 bg-brand-soft/60 px-2.5 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.06em] text-brand-text uppercase">
+    <main className="cyber-grid-canvas mx-auto flex min-h-dvh w-full items-center justify-center px-4 py-8 sm:px-6 sm:py-10" role="main">
+      <div className="w-full max-w-[440px] rounded-2xl border border-line/80 bg-raised/90 p-5 shadow-[var(--shadow-card)] backdrop-blur-xl sm:p-6">
+        <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-brand-line/40 bg-brand-soft/60 px-2.5 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.06em] text-brand-text uppercase shadow-[var(--rim-top)]">
           <span className="telemetry-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
           <span>Ancilla Link</span>
         </div>
         <h1 className="text-lg font-semibold tracking-[-0.01em] text-fg">{"Connect to a daemon"}</h1>
         <p className="mt-1 text-xs text-pretty text-muted" id="daemon-connect-desc">
           Leave the address empty to use the server that served this page. A daemon elsewhere has to be started with{" "}
-          <code className="mx-1 rounded bg-sunken px-1 py-0.5 font-mono text-2xs">--allow-origin {window.location.origin}</code>{" "}
+          <code className="mx-1 inline-block max-w-full rounded bg-sunken px-1 py-0.5 font-mono text-2xs [overflow-wrap:anywhere]">--allow-origin {window.location.origin}</code>{" "}
           {"and, unless it is on this machine, reached over HTTPS."}
         </p>
         <form className="mt-5 flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
@@ -121,7 +121,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
             aria-label="Connect to daemon"
             disabled={isVerifying}
             aria-busy={isVerifying}
-            className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg shadow-[0_2px_10px_-2px_color-mix(in_oklch,var(--brand)_45%,transparent)] transition-colors duration-100 hover:bg-brand-hover disabled:opacity-60"
+            className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg shadow-[var(--rim-top),0_2px_10px_-2px_color-mix(in_oklch,var(--brand)_45%,transparent)] transition-[background-color,transform,opacity] duration-100 hover:bg-brand-hover active:scale-[0.985] disabled:opacity-60"
           >{isVerifying ? "Verifying..." : "Connect"}</button>
         </form>
       </div>

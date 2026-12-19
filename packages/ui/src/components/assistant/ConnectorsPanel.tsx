@@ -244,7 +244,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
 
   return (
     <div>
-      <div className="mt-6 rounded-xl border border-line bg-raised px-4 py-3.5 shadow-panel">
+      <div className="mt-6 rounded-xl border border-line/80 bg-raised px-4 py-3.5 shadow-[var(--ao-contact)]">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-fg">
@@ -294,9 +294,9 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
                   aria-selected={active}
                   onClick={() => setFilter(tab.id)}
                   className={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
+                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
                     active
-                      ? "border-accent bg-accent/15 text-fg"
+                      ? "border-accent bg-accent/15 text-fg shadow-[var(--rim-top)]"
                       : "border-line bg-sunken text-muted hover:border-line-strong hover:text-fg",
                   )}
                 >
@@ -693,7 +693,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
           onChange={(e) => setHostInput(e.currentTarget.value)}
           placeholder="ubuntu@203.0.113.10 or dev-box.local"
           aria-label="SSH user@hostname"
-          className={`${INPUT} min-w-[200px] flex-1`}
+          className={`${INPUT} min-w-[160px] flex-1`}
         />
         <input
           type="text"
@@ -701,7 +701,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
           onChange={(e) => setAliasInput(e.currentTarget.value)}
           placeholder="Nickname (optional)"
           aria-label="SSH machine nickname"
-          className={`${INPUT} w-36`}
+          className={`${INPUT} w-32 sm:w-36`}
         />
         <input
           type="number"
@@ -1303,8 +1303,8 @@ export function ActivityList(props: { entries: AssistantConnectorActivity[]; now
       ) : (
         <ul>
           {props.entries.map((entry, index) => (
-            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 border-t border-line px-4 py-2 text-xs first:border-t-0">
-              <span className={entry.ok ? "text-fg" : "text-warn-text"}>{activityLine(entry, props.nameOf)}</span>
+            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 border-t border-line px-4 py-2 text-xs transition-colors duration-150 first:border-t-0 hover:bg-hover/40">
+              <span className={cn("min-w-0 [overflow-wrap:anywhere]", entry.ok ? "text-fg" : "text-warn-text")}>{activityLine(entry, props.nameOf)}</span>
               <span className="shrink-0 text-subtle">{ago(entry.at, props.now)}</span>
             </li>
           ))}

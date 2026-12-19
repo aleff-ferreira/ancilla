@@ -35,11 +35,11 @@ function ContextRingSvg({ radius, fill, tone }: { radius: number; fill: number; 
 }
 
 function ContextMeterTrigger({ view }: { view: ReturnType<typeof contextMeterView> }) {
-  return (<Tip label={view.tip}><Popover.Trigger asChild><button type="button" aria-label={view.aria} className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-1.5 text-2xs text-subtle tabular-nums transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-hover data-[state=open]:text-fg"><ContextRingSvg radius={6} fill={view.fill ?? 0} tone={view.tone} />{view.text}</button></Popover.Trigger></Tip>);
+  return (<Tip label={view.tip}><Popover.Trigger asChild><button type="button" aria-label={view.aria} className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-transparent px-1.5 text-2xs text-subtle tabular-nums transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out hover:border-line/70 hover:bg-hover hover:text-fg hover:shadow-[var(--rim-top)] active:scale-[0.985] data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg data-[state=open]:shadow-[var(--rim-top)]"><ContextRingSvg radius={6} fill={view.fill ?? 0} tone={view.tone} />{view.text}</button></Popover.Trigger></Tip>);
 }
 
 function ContextPopoverSurface({ sessionId }: { sessionId: string }) {
-  const surfaceStyle = "pop z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[360px] max-w-[calc(100dvw-24px)] overflow-y-auto rounded-xl bg-raised text-fg shadow-pop outline-none";
+  const surfaceStyle = "pop z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(360px,calc(100dvw-24px))] overflow-y-auto rounded-xl border border-line-strong/75 bg-raised text-fg shadow-pop outline-none";
   return (<Popover.Portal><Popover.Content side="top" align="end" sideOffset={6} className={surfaceStyle} {...FLOATING}><ContextPanel sessionId={sessionId} /></Popover.Content></Popover.Portal>);
 }
 
@@ -158,7 +158,7 @@ function SegmentBar({ breakdown }: { breakdown: ContextBreakdown }) {
   const denominator = window ?? used;
 
   return (
-    <div role="img" aria-label={segmentBarLabel(used, window)} className="mt-2 flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-active">
+    <div role="img" aria-label={segmentBarLabel(used, window)} className="mt-2 flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-active shadow-[inset_0_1px_1px_oklch(0_0_0/0.08)]">
       {slices.map((item) => (
         <span key={item.key} className={cn("h-full shrink-0 first:rounded-l-full", resolveSliceColor(item.key))} style={{ width: `${Math.max((item.tokens / denominator) * 100, 0.6)}%` }} />
       ))}

@@ -395,11 +395,11 @@ export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(
             <div
               key={tab.id}
               className={cn(
-                "group flex h-7 max-w-44 min-w-24 items-center gap-1.5 rounded-lg pr-1 pl-2.5 text-xs transition-colors",
+                "group flex h-7 max-w-44 min-w-24 items-center gap-1.5 rounded-lg pr-1 pl-2.5 text-xs transition-[background-color,color,box-shadow] duration-150",
                 selected ? "bg-raised font-medium text-fg shadow-btn" : "text-muted hover:bg-hover/70 hover:text-fg",
               )}
             >
-              {tab.loading ? <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" /> : null}
+              {tab.loading ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklch,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklch,var(--accent)_55%,transparent)]" /> : null}
               <button type="button" role="tab" aria-selected={selected} title={tabLabel(tab)} onClick={() => props.onSwitch(tab.id)} className="min-w-0 flex-1 truncate text-left">
                 {tabLabel(tab)}
               </button>
@@ -477,7 +477,11 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
           <ArrowSquareOutIcon size={14} />
         </IconButton>
       </Tip>
-      {props.tab?.loading ? <div role="progressbar" aria-label="Loading" className="absolute right-0 bottom-0 left-0 h-0.5 animate-pulse bg-accent" /> : null}
+      {props.tab?.loading ? (
+        <div role="progressbar" aria-label="Loading" className="monitor-progress-track live absolute right-0 bottom-0 left-0 h-0.5 overflow-hidden">
+          <span className="monitor-progress-live block h-full w-full" />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -524,7 +528,7 @@ export function DialogBox(props: { dialog: PaneDialog; onAnswer(accept: boolean,
   const leave = dialog.kind === "beforeunload";
   return (
     <div role="alertdialog" aria-modal="true" aria-label={DIALOG_TITLE[dialog.kind] ?? "This page says"} className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="w-full max-w-sm rounded-xl border border-line-strong/80 bg-raised p-4 text-sm shadow-panel">
+      <div className="w-full max-w-sm rounded-xl border border-line-strong/80 bg-raised p-4 text-sm shadow-card">
         <h2 className="mb-1 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{DIALOG_TITLE[dialog.kind] ?? "This page says"}</h2>
         <p className="mb-3 break-words whitespace-pre-wrap text-fg">{dialog.message || (leave ? "Changes you made may not be saved." : "")}</p>
         {dialog.kind === "prompt" ? (

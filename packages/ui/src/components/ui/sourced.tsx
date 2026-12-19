@@ -3,6 +3,25 @@ import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode 
 import { cn } from "./primitives.js";
 
 const COLLAPSE_EASE: [number, number, number, number] = [0.23, 1, 0.32, 1];
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia(REDUCED_MOTION_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(REDUCED_MOTION_QUERY);
+    setReduced(mq.matches);
+    const onChange = (evt: MediaQueryListEvent) => setReduced(evt.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+
+  return reduced;
+}
 
 /**
  * Animates vertical disclosure height using CSS grid row sizing (`0fr` -> `1fr`).
@@ -34,7 +53,10 @@ export function Collapse({
 
   return (
     <div
-      className={cn("grid transition-[grid-template-rows,opacity] duration-[260ms] ease-out", className)}
+      className={cn(
+        "grid transition-[grid-template-rows,opacity] duration-[260ms] ease-out motion-reduce:transition-[opacity] motion-reduce:duration-[120ms]",
+        className,
+      )}
       style={containerStyle}
       aria-hidden={open ? undefined : true}
       {...closedAttributes}
@@ -48,9 +70,8 @@ export function Collapse({
  * Ancilla Synaptic Transistor Neural Orb: a living hexagonal CMOS silicon-neural processor die
  * with mathematically seamless pathLength=100 counter-flowing perimeter buses, 6 branching
  * dendritic-transistor axonal pathways with midpoint gate vias, an inner synaptic crossbar
- * lattice, bidirectional <animateMotion> action-potential charge packets, arrival-synchronized
- * igniting synaptic terminal boutons, and an incandescent diamond CMOS-soma core.
- * Zero atom-model ellipses.
+ * lattice, synchronized synaptic terminal nodes, and an incandescent diamond CMOS-soma core.
+ * Uses pure GPU-friendly CSS transitions/animations without SMIL <animateMotion> or SVG filter cascades.
  */
 const SYNAPSE_ARMS = [
   {
@@ -146,6 +167,7 @@ export function PixelLoader({
   className?: string;
   small?: boolean;
 }) {
+  const reducedMotion = usePrefersReducedMotion();
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "ancilla";
   const ringGradId = `ancilla-pl-g-${uid}`;
@@ -167,6 +189,7 @@ export function PixelLoader({
   return (
     <span
       aria-hidden="true"
+      data-reduced-motion={reducedMotion ? "true" : undefined}
       className={cn("pixel-loader relative inline-flex shrink-0 items-center justify-center", sizeClass, className)}
     >
       <svg
@@ -332,67 +355,18 @@ export function PixelLoader({
           ))}
         </g>
 
-        {/* Blazing action-potential charge packets zipping along synaptic pathways */}
-        <g className="pixel-loader-impulses">
-          {SYNAPSE_ARMS.map((arm) => (
-            <circle
-              key={`imp-${arm.id}`}
-              r={small ? 1.4 : 1.3}
-              fill="var(--orb-core-hi)"
-              stroke={toneColor(arm.tone)}
-              strokeWidth={small ? 0.8 : 0.72}
-              opacity="0"
-              className="pixel-loader-impulse"
-            >
-              <animateMotion
-                dur={arm.dur}
-                begin={arm.begin}
-                repeatCount="indefinite"
-                calcMode="linear"
-                keyPoints={arm.inward ? "1;0" : "0;1"}
-                keyTimes="0;1"
-                path={arm.d}
-              />
-              <animate
-                attributeName="opacity"
-                values="0;1;1;0"
-                keyTimes="0;0.12;0.84;1"
-                dur={arm.dur}
-                begin={arm.begin}
-                repeatCount="indefinite"
-              />
-            </circle>
-          ))}
-        </g>
-
-        {/* Six peripheral synaptic terminal boutons synchronized to ignite on action-potential impact */}
+        {/* Six peripheral synaptic terminal boutons synchronized via CSS phase offsets (zero SMIL <animate*>) */}
         <g className="pixel-loader-terminals">
           {SYNAPSE_ARMS.map((arm) => (
             <g key={`term-${arm.id}`} className={`pixel-loader-terminal pixel-loader-node-${arm.id}`}>
               <circle
                 cx={arm.tx}
                 cy={arm.ty}
-                r={small ? 2.1 : 1.95}
+                r={small ? 2.2 : 2.05}
                 fill={`url(#${sparkGlowId})`}
-                opacity="0.45"
-              >
-                <animate
-                  attributeName="r"
-                  values={arm.inward ? "2.6;1.5;1.6;2.6" : "1.5;1.7;2.8;1.5"}
-                  keyTimes={arm.inward ? "0;0.24;0.82;1" : "0;0.74;0.9;1"}
-                  dur={arm.dur}
-                  begin={arm.begin}
-                  repeatCount="indefinite"
-                />
-                <animate
-                  attributeName="opacity"
-                  values={arm.inward ? "0.95;0.32;0.35;0.95" : "0.28;0.36;0.96;0.28"}
-                  keyTimes={arm.inward ? "0;0.24;0.82;1" : "0;0.74;0.9;1"}
-                  dur={arm.dur}
-                  begin={arm.begin}
-                  repeatCount="indefinite"
-                />
-              </circle>
+                className="pixel-loader-terminal-glow"
+                style={{ animationDelay: `-${arm.begin}` }}
+              />
               <circle
                 cx={arm.tx}
                 cy={arm.ty}
@@ -443,6 +417,7 @@ export function RollingDigits({
   value: string;
   className?: string;
 }) {
+  const reducedMotion = usePrefersReducedMotion();
   const committedValueRef = useRef(value);
   const lastAnimationMsRef = useRef(Number.NEGATIVE_INFINITY);
 
@@ -461,7 +436,7 @@ export function RollingDigits({
     committedValueRef.current = value;
 
     const timestamp = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (timestamp - lastAnimationMsRef.current < DIGIT_COOLDOWN_MS) {
+    if (reducedMotion || timestamp - lastAnimationMsRef.current < DIGIT_COOLDOWN_MS) {
       lastAnimationMsRef.current = timestamp;
       setIsRolling(false);
       setHasShifted(false);
@@ -497,7 +472,7 @@ export function RollingDigits({
       cancelAnimationFrame(rafInner);
       window.clearTimeout(settleTimer);
     };
-  }, [value]);
+  }, [reducedMotion, value]);
 
   const displayedText = isRolling ? nextText : prevText;
 
@@ -546,8 +521,8 @@ export function RollingDigits({
 }
 
 /**
- * Transitions between icon glyphs with a brief scale and blur dissolve unless
- * reduced motion is requested.
+ * Transitions between icon glyphs with a crisp scale and opacity dissolve,
+ * falling back to a 120ms opacity fade when reduced motion is requested.
  */
 export function SwapIcon({
   value,
@@ -558,7 +533,9 @@ export function SwapIcon({
   children: ReactNode;
   className?: string;
 }) {
-  const prefersReducedMotion = useReducedMotion();
+  const motionReduce = useReducedMotion();
+  const reactiveReduce = usePrefersReducedMotion();
+  const prefersReducedMotion = Boolean(motionReduce || reactiveReduce);
 
   return (
     <span className={cn("relative inline-grid shrink-0 place-items-center", className)}>
@@ -566,10 +543,10 @@ export function SwapIcon({
         <motion.span
           key={value}
           aria-hidden="true"
-          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.4, filter: "blur(6px)" }}
-          animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-          exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.4, filter: "blur(6px)" }}
-          transition={{ duration: 0.18, ease: COLLAPSE_EASE }}
+          initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+          animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+          exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+          transition={{ duration: prefersReducedMotion ? 0.12 : 0.16, ease: COLLAPSE_EASE }}
           className="col-start-1 row-start-1 inline-flex items-center justify-center"
         >
           {children}

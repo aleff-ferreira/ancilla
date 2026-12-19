@@ -210,7 +210,7 @@ export function PersonaPanel(props: { profile: AssistantProfileView; changed: ()
                     key={preset.id}
                     type="button"
                     onClick={() => controller.setPrefs({ assistantAvatarSize: preset.size })}
-                    className={`h-6 flex-1 rounded-lg text-xs font-semibold transition-colors ${active ? "bg-accent text-accent-fg" : "bg-sunken text-muted hover:bg-hover hover:text-fg"}`}
+                    className={`h-6 flex-1 rounded-lg text-xs font-semibold transition-[background-color,color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] ${active ? "bg-accent text-accent-fg shadow-[var(--rim-top)]" : "bg-sunken text-muted hover:bg-hover hover:text-fg"}`}
                   >
                     {preset.label}
                   </button>

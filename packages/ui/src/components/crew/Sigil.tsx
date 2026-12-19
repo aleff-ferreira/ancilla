@@ -100,7 +100,7 @@ function SigilMatrixSvg({ agentName, pixelResolution }: { agentName: string; pix
   }
 
   return (
-    <svg width={pixelResolution} height={pixelResolution} viewBox="0 0 5 5" shapeRendering="crispEdges">
+    <svg width={pixelResolution} height={pixelResolution} viewBox="0 0 5 5">
       {renderedPixels}
     </svg>
   );

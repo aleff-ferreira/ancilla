@@ -790,9 +790,9 @@ type ToolbarTriggerProps = ButtonHTMLAttributes<HTMLButtonElement> & { icon: Rea
 
 export const ToolbarTrigger = forwardRef<HTMLButtonElement, ToolbarTriggerProps>(function ToolbarTrigger({ icon, label, tone, className, ...rest }, ref) {
   const triggerToneClass = tone === "warn"
-    ? "border-warn-line/50 bg-warn-soft/80 text-warn-text hover:border-warn-line hover:bg-warn-soft hover:text-warn-text data-[state=open]:border-warn-line"
-    : "border-transparent text-muted hover:border-line/70 hover:bg-hover hover:text-fg data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg";
-  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-[30px] max-w-[168px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-150", triggerToneClass, className)}>
+    ? "border-warn-line/65 bg-warn-soft/85 text-warn-text shadow-[var(--rim-top)] hover:border-warn-line hover:bg-warn-soft hover:text-warn-text data-[state=open]:border-warn-line"
+    : "border-line/70 bg-raised/75 text-muted shadow-[var(--rim-top)] hover:border-line-strong/85 hover:bg-raised hover:text-fg data-[state=open]:border-line-strong data-[state=open]:bg-raised data-[state=open]:text-fg";
+  return ( <button ref={ref} type="button" {...rest} className={cn("inline-flex h-[30px] max-w-[168px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out active:scale-[0.985]", triggerToneClass, className)}>
       <span className="shrink-0 opacity-85">{icon}</span>
       <span className="flex min-w-0 items-center truncate">{label}</span>
       <CaretDownIcon size={11} className="shrink-0 opacity-55" />
@@ -880,7 +880,7 @@ function ModelRow(props: { choice: ModelChoice; localRuntime?: LocalRuntimeStatu
             <span
               key={pill.label}
               className={cn(
-                "shrink-0 rounded-[5px] px-1 py-px text-2xs font-medium",
+                "inline-flex shrink-0 items-center gap-1 rounded-[5px] px-1 py-px text-2xs font-medium tabular-nums",
                 pill.tone === "ready"
                   ? "bg-ok-soft text-ok-text"
                   : pill.tone === "loading" || pill.tone === "queued"
@@ -892,6 +892,9 @@ function ModelRow(props: { choice: ModelChoice; localRuntime?: LocalRuntimeStatu
                         : "bg-active text-muted",
               )}
             >
+              {pill.tone === "loading" ? (
+                <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-warn" />
+              ) : null}
               {pill.label}
             </span>
           ))}
@@ -1144,7 +1147,6 @@ export function ModelPicker(props: { sessionId: string | null; cwd: string | nul
           <ToolbarTrigger
             aria-label={buttonAccessibleLabel}
             tone={isUnavailable ? "warn" : undefined}
-            className={!isUnavailable ? "border-line/75 bg-raised/80 shadow-[0_1px_2px_oklch(0_0_0/0.04)]" : undefined}
             icon={<CpuIcon size={13} />}
             label={<span className="flex min-w-0 items-center"><span className="max-w-[168px] truncate text-fg/95">{triggerName}</span>{trigger.note ? <span className="ml-1 shrink-0">({trigger.note})</span> : null}{trigger.contributor ? <span className="ml-1.5"><ContributorBadge tip /></span> : null}</span>} />
         </MenuTrigger>
@@ -1266,7 +1268,6 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
           <ToolbarTrigger
             disabled={props.disabled}
             aria-label={`Account: ${displayLabel}`}
-            className="border-line/75 bg-raised/80 shadow-[0_1px_2px_oklch(0_0_0/0.04)]"
             icon={<UserIcon size={13} />}
             label={<span className="max-w-[160px] truncate text-fg/90">{pillLabel}</span>} />
         </MenuTrigger>
@@ -1379,8 +1380,8 @@ function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; di
 
   const triggerSplitGroup = (
     <span className={cn(
-      "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border transition-[background-color,border-color] duration-150",
-      isModeArmed ? "border-brand-line bg-brand-soft" : "border-transparent hover:border-line/70",
+      "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border shadow-[var(--rim-top)] transition-[background-color,border-color,box-shadow] duration-150 ease-out",
+      isModeArmed ? "border-brand-line bg-brand-soft" : "border-line/70 bg-raised/75 hover:border-line-strong/85 hover:bg-raised",
     )}>
       <button
         type="button"
@@ -1514,10 +1515,10 @@ function OrchestratorTrigger(props: { sessionId: string | null; disabled: boolea
   const triggerSplitGroup = (
     <span
       className={cn(
-        "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border transition-[background-color,border-color,box-shadow] duration-150",
+        "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border shadow-[var(--rim-top)] transition-[background-color,border-color,box-shadow] duration-150 ease-out",
         isModeArmed
-          ? "border-cyber/65 bg-cyber-soft shadow-[0_0_14px_-4px_color-mix(in_oklch,var(--cyber)_55%,transparent)]"
-          : "border-transparent hover:border-line/70",
+          ? "border-cyber/65 bg-cyber-soft shadow-[var(--rim-top),0_0_14px_-4px_color-mix(in_oklch,var(--cyber)_55%,transparent)]"
+          : "border-line/70 bg-raised/75 hover:border-line-strong/85 hover:bg-raised",
       )}
     >
       <button
@@ -1985,7 +1986,7 @@ export function ComposerFooter(props: { cwd: string | null; branch: string | nul
     ? `Enter queues · ${MOD}+Enter steers · Esc stops`
     : "Enter to send · Shift+Enter newline · / commands · ! shell";
 
-  return ( <div className="flex h-8 items-center gap-3 px-2 text-xs text-subtle">
+  return ( <div className="flex h-8 min-w-0 items-center gap-3 px-2 text-xs text-subtle">
       {props.lead}
       {props.cwd ? <FooterCwdPill path={props.cwd} /> : null}
       {props.branch ? <FooterBranchPill branchName={props.branch} /> : null}

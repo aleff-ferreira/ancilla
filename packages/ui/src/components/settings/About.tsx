@@ -42,8 +42,8 @@ export function About({ version, remoteDeployment, sourceOfferUrl }: AboutProps)
   const canonicalSourceHref = sourceOfferUrl?.trim() || ANCILLA_SOURCE_REPO;
 
   return (
-    <section className="px-4 py-3" aria-label="About Ancilla">
-      <p className="text-sm text-pretty text-fg">
+    <section className="px-5 py-3.5" aria-label="About Ancilla">
+      <p className="text-sm text-pretty text-fg tabular-nums">
         {effectiveRelease ? `Ancilla ${effectiveRelease}` : "Ancilla"} · GNU AGPL v3
       </p>
       <p className="mt-1 text-xs text-muted">An AMAZONIA WORKS product</p>
@@ -61,7 +61,7 @@ export function About({ version, remoteDeployment, sourceOfferUrl }: AboutProps)
         ))}
       </nav>
       {remoteDeployment ? (
-        <aside className="mt-2.5 rounded-lg border border-line bg-sunken px-3 py-2 text-xs leading-relaxed text-muted">
+        <aside className="mt-2.5 rounded-lg border border-line bg-sunken px-3 py-2 text-xs leading-relaxed text-muted shadow-[var(--rim-top)]">
           Remote network deployment active (GNU AGPLv3 §13):{" "}
           <a
             href={canonicalSourceHref}

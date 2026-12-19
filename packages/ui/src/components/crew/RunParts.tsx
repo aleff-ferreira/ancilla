@@ -2,6 +2,7 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { actionText, callTime, type ActionLook, type Glyph, type Seg, type SegTone, type Tick } from "../../model/runCard.js";
 import type { TaskPlanView, TaskStepStatus } from "../../model/taskPlan.js";
+import { useReducedMotionPreference } from "../../rendering/index.js";
 import {
   CheckCircleIcon,
   CircleIcon,
@@ -59,7 +60,9 @@ export function useFresh(entries: readonly { key: string; on: boolean }[]): Read
 
 /** One line of text that gives way to the next with a short slide, so the card reads as moving on rather than flickering. */
 export function Swap(props: { id: string; className?: string; title?: string; lite?: boolean; children: ReactNode }) {
-  const reduce = useReducedMotion();
+  const motionReduce = useReducedMotion();
+  const reactiveReduce = useReducedMotionPreference();
+  const reduce = Boolean(motionReduce || reactiveReduce);
   const shift = props.lite || reduce ? 0 : 7;
   return (
     <span className={cn("relative block overflow-hidden", props.className)}>
@@ -71,7 +74,7 @@ export function Swap(props: { id: string; className?: string; title?: string; li
           initial={{ opacity: 0, y: shift }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -shift }}
-          transition={{ duration: props.lite ? 0.16 : 0.22, ease: EASE_OUT }}
+          transition={{ duration: reduce ? 0.12 : props.lite ? 0.16 : 0.22, ease: EASE_OUT }}
         >
           {props.children}
         </motion.span>
@@ -276,7 +279,9 @@ function CallMark({ tone }: { tone: ActionLook["tone"] }) {
 
 /** The last few calls, newest at the bottom: each lands in place and the oldest slips away, so the list is a quiet log of work. */
 export function Latest({ items }: { items: readonly ActionLook[] }) {
-  const reduce = useReducedMotion();
+  const motionReduce = useReducedMotion();
+  const reactiveReduce = useReducedMotionPreference();
+  const reduce = Boolean(motionReduce || reactiveReduce);
   return (
     <ul className="run-latest" aria-label="Latest actions">
       <AnimatePresence initial={false} mode="popLayout">
@@ -288,7 +293,7 @@ export function Latest({ items }: { items: readonly ActionLook[] }) {
             initial={reduce ? false : { opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: EASE_OUT }}
+            transition={{ duration: reduce ? 0.12 : 0.2, ease: EASE_OUT }}
           >
             <span className="mk"><CallMark tone={action.tone} /></span>
             <span className="v">{action.verb}</span>

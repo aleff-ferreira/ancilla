@@ -60,7 +60,7 @@ export function CopyButton({ text, label = "Copy", className }: { text: string; 
     <button type="button"
       aria-label={accessibilityTitle}
       onClick={() => performCopy(text)}
-      className={cn("inline-flex size-6 items-center justify-center rounded-md text-subtle transition-colors hover:bg-hover hover:text-fg", className)}
+      className={cn("inline-flex size-6 items-center justify-center rounded-md text-subtle transition-[background-color,color,opacity,transform] duration-150 ease-[var(--ease-out)] hover:bg-hover hover:text-fg active:scale-[0.94]", className)}
     >
       <SwapIcon value={isCopied ? "copied" : "copy"}>
         {buttonGlyph}
@@ -123,16 +123,16 @@ export const CodeBlock = memo(function CodeBlock({ code, language, className }: 
 
   return (
     <div className={cn("code-surface group/code my-3 overflow-hidden rounded-xl bg-sunken/95", className)}>
-      <header className="flex h-9 items-center justify-between border-b border-line/75 bg-raised/65 pr-1.5 pl-3.5">
+      <header className="flex h-9 items-center justify-between border-b border-line/80 bg-[color-mix(in_oklch,var(--bg-raised)_78%,var(--bg-sunken))] pr-2 pl-3.5 shadow-[var(--rim-top)]">
         <div className="flex items-center gap-2">
-          <span className="flex items-center gap-1 opacity-55" aria-hidden="true">
+          <span className="flex items-center gap-1 opacity-60" aria-hidden="true">
             <span className="size-2 rounded-full bg-line-strong" />
             <span className="size-2 rounded-full bg-line-strong" />
-            <span className="size-2 rounded-full bg-brand/70" />
+            <span className="size-2 rounded-full bg-brand/75" />
           </span>
-          <span className="font-mono text-[11px] font-medium tracking-[0.06em] text-subtle uppercase">{language ?? "text"}</span>
+          <span className="font-mono text-[11px] font-medium tracking-[0.06em] text-muted uppercase">{language ?? "text"}</span>
         </div>
-        <CopyButton text={code} label="Copy code" className="opacity-65 group-hover/code:opacity-100 focus-visible:opacity-100" />
+        <CopyButton text={code} label="Copy code" className="opacity-70 group-hover/code:opacity-100 focus-visible:opacity-100" />
       </header>
       <pre className="max-h-[480px] overflow-auto px-4 py-3">
         {formattedHtml !== null ? <code dangerouslySetInnerHTML={{ __html: formattedHtml }} /> : <code>{code}</code>}
@@ -168,7 +168,9 @@ function navigateToAnchor(targetAnchor: string): void {
   requestAnimationFrame(() => {
     const targetElement = document.getElementById(decodedId);
     if (!targetElement) return;
-    targetElement.scrollIntoView({ block: "center", behavior: "smooth" });
+    const prefersReduced = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    targetElement.scrollIntoView({ block: "center", behavior: prefersReduced ? "auto" : "smooth" });
     targetElement.classList.add("jumped");
     setTimeout(() => targetElement.classList.remove("jumped"), 1600);
   });

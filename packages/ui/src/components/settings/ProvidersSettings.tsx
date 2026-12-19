@@ -111,11 +111,11 @@ export const API_PRESETS: readonly {
   },
 ];
 
-function StatusPill(props: { tone: "ok" | "warn" | "neutral"; children: string }) {
+function StatusPill(props: { tone: "ok" | "warn" | "neutral"; pulsing?: boolean; children: string }) {
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-2xs font-medium",
+        "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs font-medium shadow-[var(--rim-top)] tabular-nums",
         props.tone === "ok"
           ? "bg-ok-soft text-ok-text"
           : props.tone === "warn"
@@ -123,6 +123,7 @@ function StatusPill(props: { tone: "ok" | "warn" | "neutral"; children: string }
             : "bg-active text-muted",
       )}
     >
+      {props.pulsing ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-warn" /> : null}
       {props.children}
     </span>
   );
@@ -1028,14 +1029,14 @@ export function LocalRuntimeSection({
         />
       </Row>
       {localRt.config.channel === "custom" || Boolean(localRt.config.llamaServerPath) ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/30 px-6 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/30 px-5 py-2.5">
           <input
             type="text"
             aria-label="Custom llama-server binary path"
             value={customBinDraft}
             onChange={(e) => onCustomBinDraftChange(e.target.value)}
             placeholder="/path/to/llama-server"
-            className={cn(INPUT_CLASS, "h-8 min-w-[220px] flex-1 text-xs")}
+            className={cn(INPUT_CLASS, "h-8 min-w-[180px] flex-1 text-xs")}
           />
           <Button size="sm" variant="secondary" loading={busy === "config"} disabled={Boolean(busy)} onClick={onSaveCustomBinary}>
             Save path
@@ -1048,7 +1049,7 @@ export function LocalRuntimeSection({
         </div>
       ) : null}
       {localRt.instances.length > 0 ? (
-        <div className="border-t border-line bg-sunken/40 px-6 py-2.5">
+        <div className="border-t border-line bg-sunken/40 px-5 py-2.5">
           <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">Resident GPU instances</p>
           <div className="flex flex-col gap-1.5">
             {localRt.instances.map((inst) => {
@@ -1063,10 +1064,10 @@ export function LocalRuntimeSection({
                   : `${Math.round(effCtx / 1024)}K eff ctx`;
               return (
                 <div key={inst.instanceId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-fg">{inst.modelId}</span>
+                  <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-fg [overflow-wrap:anywhere]">{inst.modelId}</span>
                     {inst.status === "starting" ? (
-                      <StatusPill tone="warn">Loading...</StatusPill>
+                      <StatusPill tone="warn" pulsing>Loading...</StatusPill>
                     ) : inst.activeRequests > 0 ? (
                       <StatusPill tone="ok">{`Busy (${inst.activeRequests} active)`}</StatusPill>
                     ) : (
@@ -1076,7 +1077,7 @@ export function LocalRuntimeSection({
                     )}
                     <StatusPill tone="neutral">{inst.backend}</StatusPill>
                     {inst.sharedSibling ? <StatusPill tone="neutral">Shared</StatusPill> : null}
-                    <span className="text-2xs text-muted">
+                    <span className="text-2xs text-muted tabular-nums">
                       {`${vramLabel} · ${ctxLabel} · ${inst.parallelSlots} slot${inst.parallelSlots === 1 ? "" : "s"} · :${inst.port}`}
                     </span>
                   </span>
@@ -1122,11 +1123,12 @@ export function LocalRuntimeSection({
           <Row
             key={m.id}
             label={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                <span>{m.displayName}</span>
+              <span className="inline-flex min-w-0 flex-wrap items-center gap-2">
+                <span className="[overflow-wrap:anywhere]">{m.displayName}</span>
                 {pills.map((pill) => (
                   <StatusPill
                     key={pill.label}
+                    pulsing={pill.tone === "loading"}
                     tone={
                       pill.tone === "ready" || pill.tone === "busy"
                         ? "ok"
@@ -1620,7 +1622,7 @@ export function ProvidersSettings() {
               {accounts.map((acct) => {
                 const acctBadge = authBadge(acct.auth, provider.binary.available, canAutoProvision);
                 return (
-                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/40 px-6 py-2.5">
+                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/40 px-5 py-2.5">
                     <div className="min-w-0 flex-1">
                       <p className="flex items-center gap-2 text-xs font-medium text-fg">
                         <span>{acct.name}</span>
@@ -1724,6 +1726,7 @@ export function ProvidersSettings() {
                     {residentInstances.map((inst) => (
                       <StatusPill
                         key={`${machine.id}:${inst.modelId}`}
+                        pulsing={inst.status === "starting"}
                         tone={inst.status === "starting" || inst.status === "unloading" ? "warn" : "ok"}
                       >
                         {`${inst.status === "starting" ? "Loading" : inst.activeRequests > 0 ? "Busy" : "Loaded"}: ${inst.modelId}${inst.gpuIds.length > 0 ? ` · GPU ${inst.gpuIds.join(",")}` : ""}`}

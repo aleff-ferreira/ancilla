@@ -62,7 +62,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
           <div className="flex items-start gap-2.5">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
-                <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+                <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklch,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklch,var(--accent)_55%,transparent)]" />
                 <p className="text-xs font-semibold text-fg">The assistant is browsing</p>
               </div>
               <p className="mt-0.5 truncate text-xs text-muted" title={job.goal}>
@@ -85,7 +85,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
           ) : null}
           {job.question && isActionQuestion(job.question) ? <ActionQuestionCard question={job.question} busy={props.busy} onPickNative={props.onPickNative} onPickNativeFiles={props.onPickNativeFiles} onAnswer={props.onAction} /> : null}
           {job.question && !isActionQuestion(job.question) ? (
-            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 rounded-xl border border-line-strong/80 bg-bg p-3 shadow-sm">
+            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 rounded-xl border border-line-strong/80 bg-bg p-3 shadow-card">
               <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
                 It wants to open <span className="font-semibold">{job.question.origin}</span>
                 {job.question.kind === "local" ? " (a page on this computer or your network)" : ""}. Allow it?

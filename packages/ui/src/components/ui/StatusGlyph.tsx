@@ -50,7 +50,7 @@ export function StatusGlyph({ status, className }: StatusGlyphProps): JSX.Elemen
   if (status === "unread") {
     return (
       <span
-        className={cn("block size-[7px] rounded-full bg-brand", className)}
+        className={cn("block size-[7px] rounded-full bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_55%,transparent)]", className)}
         aria-hidden="true"
       />
     );

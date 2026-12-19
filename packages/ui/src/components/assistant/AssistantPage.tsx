@@ -90,7 +90,7 @@ export function AssistantPage() {
               <p className="text-xs text-muted">Remembers what you tell it, with your exact words, and works on what you approve. Kept on this device, in its own file.</p>
             </div>
             {profile && configured && !meeting ? (
-              <div className="order-2 ml-auto flex items-center gap-3 @min-[520px]:order-3 @min-[520px]:ml-0">
+              <div className="order-2 ml-auto flex flex-wrap items-center justify-end gap-2.5 @min-[520px]:order-3 @min-[520px]:ml-0 @min-[520px]:flex-nowrap @min-[520px]:gap-3">
                 <MachineStatusPill compact />
                 {profile.enabled && controller.hasVoice ? (
                   <Button size="sm" variant={voice.live ? "danger" : "accent"} onClick={voice.talk} onPointerEnter={voice.warm} onFocus={voice.warm} aria-label={voice.live ? "End the call" : `Talk to ${profile.name}`}>
@@ -128,8 +128,10 @@ export function AssistantPage() {
 
           {data && profile && !meeting ? (
             <>
-              <div className="mt-6 flex flex-wrap items-center gap-3">
+              <div className="mt-5 flex flex-wrap items-center gap-2.5">
                 <Pick<Tab>
+                  wrap
+                  className="w-full @min-[680px]:w-auto"
                   value={tab}
                   options={[
                     { value: "home", label: "Home" },
@@ -199,7 +201,7 @@ export function AssistantPage() {
 
 function Asleep(props: { onWake: () => void }) {
   return (
-    <div className="mt-6 rounded-xl bg-raised p-5 shadow-panel">
+    <div className="mt-6 rounded-2xl border border-line/80 bg-raised p-5 shadow-[var(--elev-card)]">
       <p className="text-sm text-fg">It is switched off, so it keeps nothing new and starts nothing. What it already holds is still here, and unused.</p>
       <div className="mt-3">
         <Button variant="accent" onClick={props.onWake}>
@@ -267,8 +269,8 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
       {status.profile.enabled && hasAttention ? (
         <Section title="Attention Inbox">
           {pendingThreadApprovals.length > 0 ? (
-            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
-              <p className="text-xs text-fg">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+              <p className="min-w-0 flex-1 text-xs text-fg [overflow-wrap:anywhere]">
                 {pendingThreadApprovals.length} coding thread{pendingThreadApprovals.length === 1 ? "" : "s"} waiting for tool approval or input ({pendingThreadApprovals[0]?.title || "Open thread"}).
               </p>
               <Button
@@ -281,34 +283,34 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
             </div>
           ) : null}
           {disputedCount > 0 ? (
-            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
-              <p className="text-xs text-fg">{disputedCount} memory item{disputedCount === 1 ? "" : "s"} waiting for your review or dispute resolution.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+              <p className="min-w-0 flex-1 text-xs text-fg">{disputedCount} memory item{disputedCount === 1 ? "" : "s"} waiting for your review or dispute resolution.</p>
               <Button size="xs" variant="secondary" onClick={() => props.onTab("memory")}>
                 Review memory [2]
               </Button>
             </div>
           ) : null}
           {taskNeedsYou > 0 ? (
-            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
-              <p className="text-xs text-fg">{taskNeedsYou} task{taskNeedsYou === 1 ? "" : "s"} or browser/connector gate{taskNeedsYou === 1 ? "" : "s"} waiting on your decision.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+              <p className="min-w-0 flex-1 text-xs text-fg">{taskNeedsYou} task{taskNeedsYou === 1 ? "" : "s"} or browser/connector gate{taskNeedsYou === 1 ? "" : "s"} waiting on your decision.</p>
               <Button size="xs" variant="accent" onClick={() => props.onTab("tasks")}>
                 Review tasks [3]
               </Button>
             </div>
           ) : null}
           {connectorProposals.length > 0 ? (
-            <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
-              <p className="text-xs text-fg">{connectorProposals.length} connector write proposal{connectorProposals.length === 1 ? "" : "s"} queued for signature-bound approval.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+              <p className="min-w-0 flex-1 text-xs text-fg">{connectorProposals.length} connector write proposal{connectorProposals.length === 1 ? "" : "s"} queued for signature-bound approval.</p>
               <Button size="xs" variant="secondary" onClick={() => props.onTab("connectors")}>
                 Review connectors [4]
               </Button>
             </div>
           ) : null}
           {briefings.map((b) => (
-            <div key={b.id} className="flex items-start justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+            <div key={b.id} className="flex items-start justify-between gap-3 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium text-fg">{b.title}</p>
-                <p className="mt-0.5 whitespace-pre-wrap text-xs text-muted">{b.body}</p>
+                <p className="text-xs font-medium text-fg [overflow-wrap:anywhere]">{b.title}</p>
+                <p className="mt-0.5 whitespace-pre-wrap text-xs text-muted [overflow-wrap:anywhere]">{b.body}</p>
               </div>
               <Button
                 size="xs"

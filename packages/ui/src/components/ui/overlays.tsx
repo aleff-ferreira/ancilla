@@ -14,7 +14,7 @@ export type TipProps = { label: ReactNode; shortcut?: readonly string[] | string
 
 export const Tip = forwardRef<HTMLElement, TipProps>(function Tip({ label, shortcut, side = "bottom", align = "center", children, ...rest }, ref) {
   const shortcutDisplay = shortcut ? <Shortcut keys={shortcut} className="opacity-80 [&_kbd]:border-transparent [&_kbd]:bg-white/15 [&_kbd]:text-inverse-fg" /> : null;
-  const tipClasses = "pop z-[var(--z-tooltip)] flex max-w-[min(360px,calc(100dvw-24px))] items-center gap-2 rounded-md bg-inverse px-2 py-1 text-xs font-medium text-inverse-fg";
+  const tipClasses = "pop z-[var(--z-tooltip)] flex max-w-[min(360px,calc(100dvw-24px))] items-center gap-2 rounded-md bg-inverse px-2 py-1 text-xs font-medium text-inverse-fg shadow-[var(--rim-top),0_4px_14px_-4px_oklch(0_0_0/0.28)]";
 
   return <RTooltip.Root>
       <RTooltip.Trigger ref={ref as never} asChild {...rest}>{children}</RTooltip.Trigger>
@@ -27,8 +27,8 @@ export const MenuTrigger = DropdownMenu.Trigger;
 export const MenuRadioGroup = DropdownMenu.RadioGroup;
 export const MenuSub = DropdownMenu.Sub;
 
-const MENU_BOX_STYLE = "pop z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl border border-line/60 bg-raised/95 p-1.5 text-sm text-fg shadow-pop backdrop-blur-xl outline-none";
-const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-colors duration-100 data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
+const MENU_BOX_STYLE = "pop glass-surface z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl border border-[var(--rim-border)] p-1.5 text-sm text-fg shadow-pop outline-none";
+const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-[background-color,color] duration-120 ease-[var(--ease-out)] data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function guardCloseAutoFocus(evt: Event) {
   if (typeof document === "undefined") return;
@@ -130,13 +130,13 @@ export function MenuSeparator({ className }: { className?: string } = {}) {
 }
 
 function ScrimOverlay() {
-  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.08_0.014_182/0.54)] backdrop-blur-[5px]" />;
+  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.08_0.014_182/0.5)] backdrop-blur-[6px]" />;
 }
 
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };
 
 export function Sheet({ open, onOpenChange, title, description, children, className }: SheetProps) {
-  const sheetContainerClass = cn("sheet-in fixed inset-y-0 right-0 z-[var(--z-modal)] flex w-[min(560px,100vw)] flex-col bg-raised text-fg shadow-pop outline-none", className);
+  const sheetContainerClass = cn("sheet-in fixed inset-y-0 right-0 z-[var(--z-modal)] flex w-[min(560px,100vw)] flex-col border-l border-[var(--rim-border)] bg-raised text-fg shadow-pop outline-none", className);
   const descMarkup = description ? (
     <RDialog.Description className="mt-0.5 text-xs text-pretty text-muted">{description}</RDialog.Description>
   ) : (
@@ -147,12 +147,12 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
       <RDialog.Portal>
         <ScrimOverlay />
         <RDialog.Content className={sheetContainerClass}>
-          <header className={cn("flex shrink-0 items-start gap-3 border-b border-line px-5 py-4")}>
+          <header className={cn("flex shrink-0 items-start gap-3 border-b border-line/80 px-5 py-4 shadow-[var(--rim-top)]")}>
             <div className="min-w-0 flex-1">
               <RDialog.Title className="text-base font-semibold tracking-[-0.01em]">{title}</RDialog.Title>
               {descMarkup}
             </div>
-            <RDialog.Close aria-label="Close" className="-m-1 shrink-0 rounded-lg p-1 text-subtle transition-colors duration-100 hover:bg-hover hover:text-fg"><XIcon size={16} /></RDialog.Close>
+            <RDialog.Close aria-label="Close" className="-m-1 shrink-0 rounded-lg p-1 text-subtle transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-hover hover:text-fg active:scale-[0.95]"><XIcon size={16} /></RDialog.Close>
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
         </RDialog.Content>
@@ -162,7 +162,7 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
 
 export type ModalProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string; hideTitle?: boolean; bare?: boolean };
 
-const MODAL_BASE_CLASS = "modal-pop fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl border border-line/70 bg-raised/95 text-fg shadow-pop backdrop-blur-xl outline-none";
+const MODAL_BASE_CLASS = "modal-pop glass-surface fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl border border-[var(--rim-border)] text-fg shadow-pop outline-none";
 
 export function Modal({ open, onOpenChange, title, description, children, className, hideTitle, bare }: ModalProps) {
   function guardAutoFocus(evt: Event) {

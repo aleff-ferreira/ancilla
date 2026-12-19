@@ -1587,7 +1587,7 @@ interface DialogHeaderProps {
 
 function DialogHeader({ onBack, icon, action, children }: DialogHeaderProps): JSX.Element {
   return (
-    <header className="flex h-14 items-center gap-2 border-b border-line pr-3 pl-2">
+    <header className="flex h-14 min-w-0 items-center gap-2 border-b border-line pr-2.5 pl-2 @min-[480px]:pr-3">
       {onBack ? (
         <button
           onClick={onBack}
@@ -1650,7 +1650,7 @@ interface DialogFooterProps {
 
 function DialogFooter({ hints, right }: DialogFooterProps): JSX.Element {
   return (
-    <footer className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-sunken px-4 py-2 text-xs text-muted">
+    <footer className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-sunken px-3 py-2 text-xs text-muted @min-[480px]:px-4">
       {hints.map((hint) => (
         <span key={hint.label} className="inline-flex items-center gap-1.5">
           <span className="flex gap-0.5">

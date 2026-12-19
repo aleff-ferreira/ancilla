@@ -176,7 +176,7 @@ export function ArchivedThreadsBody({
       </header>
 
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
-        <div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-lg bg-sunken px-2.5 py-1.5">
+        <div className="flex min-w-[160px] flex-1 items-center gap-2 rounded-lg border border-line/80 bg-sunken px-2.5 py-1.5 shadow-[var(--rim-top)]">
           <MagnifyingGlassIcon size={14} className="shrink-0 text-subtle" />
           <input
             autoFocus
@@ -206,7 +206,7 @@ export function ArchivedThreadsBody({
               onClick={() => setProjectFilter(null)}
               className={cn(
                 "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
-                projectFilter === null ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                projectFilter === null ? "bg-active text-fg shadow-[var(--rim-top)]" : "text-muted hover:bg-hover hover:text-fg",
               )}
             >
               All projects
@@ -218,7 +218,7 @@ export function ArchivedThreadsBody({
                 onClick={() => setProjectFilter(projectFilter === opt.cwd ? null : opt.cwd)}
                 className={cn(
                   "inline-flex max-w-[160px] items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
-                  projectFilter === opt.cwd ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                  projectFilter === opt.cwd ? "bg-active text-fg shadow-[var(--rim-top)]" : "text-muted hover:bg-hover hover:text-fg",
                 )}
               >
                 <FolderIcon size={12} className="shrink-0" />
@@ -303,7 +303,7 @@ export function ArchivedThreadsBody({
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
                     {isConfirmingDelete ? (
                       <>
                         <Button

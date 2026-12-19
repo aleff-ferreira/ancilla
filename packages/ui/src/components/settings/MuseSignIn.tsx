@@ -8,7 +8,7 @@ export function MuseApiKeyNotice() {
   const inherited = useApp((s) => s.metaApiKeyInherited);
   if (!inherited) return null;
   return (
-    <div className="rounded-lg border border-line bg-warn-soft p-3 text-sm text-warn-text">
+    <div className="rounded-lg border border-warn-line/50 bg-warn-soft p-3 text-sm text-warn-text shadow-[var(--rim-top)]">
       <p className="flex items-center gap-2 font-medium"><WarningIcon size={15} /> An API key is overriding browser sign-in</p>
       <p className="mt-1 leading-relaxed">
         Muse uses <code className="font-mono text-xs">META_API_KEY</code> before a browser login, including for named accounts.
@@ -120,7 +120,7 @@ export function DeviceLoginModal() {
                   <li>
                     <span className="text-fg">{device.code ? "Check or enter this code, then approve access." : "Approve Muse Code access in the browser."}</span>
                     {device.code ? (
-                      <div className="mt-2 flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3">
+                      <div className="mt-2 flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-[var(--rim-top)]">
                         <code className="break-all font-mono text-lg tracking-wide text-fg" aria-label={`Sign-in code: ${device.code}`}>{device.code}</code>
                         <CopyButton text={device.code} label="Copy sign-in code" />
                       </div>

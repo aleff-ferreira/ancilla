@@ -297,7 +297,7 @@ export function AssistantChatPanel(props: {
 
   return (
     <div className="mt-6 flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-raised px-3.5 py-2.5 shadow-panel">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line/80 bg-raised px-3.5 py-2.5 shadow-[var(--ao-contact)]">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <label className="sr-only" htmlFor="assistant-chat-conv">Conversation</label>
           <select
@@ -305,7 +305,7 @@ export function AssistantChatPanel(props: {
             aria-label="Conversation"
             value={activeId}
             onChange={(e) => handleSelectConversation(e.currentTarget.value)}
-            className="h-7 max-w-[240px] rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-0 max-w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[240px]"
           >
             {!persistedIds.has(activeId) ? (
               <option value={activeId}>New conversation</option>
@@ -323,7 +323,7 @@ export function AssistantChatPanel(props: {
             aria-label="Project scope"
             value={selectedProject}
             onChange={(e) => setSelectedProject(e.currentTarget.value)}
-            className="h-7 max-w-[200px] rounded-lg border border-line bg-sunken px-2 text-xs text-muted outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-0 max-w-full rounded-lg border border-line bg-sunken px-2 text-xs text-muted outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[200px]"
           >
             <option value="">General (no project)</option>
             {projects.map((proj) => (
@@ -355,7 +355,7 @@ export function AssistantChatPanel(props: {
               key={approval.id}
               role="region"
               aria-label={`Authorization request: ${approval.title}`}
-              className="rounded-xl border border-warn-line bg-warn-soft/20 px-3.5 py-3"
+              className="rounded-xl border border-warn-line bg-warn-soft/20 px-3.5 py-3 shadow-[var(--ao-contact)]"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
@@ -390,7 +390,7 @@ export function AssistantChatPanel(props: {
         </div>
       ) : null}
 
-      <div className="flex min-h-[260px] max-h-[520px] flex-col gap-3 overflow-y-auto rounded-2xl border border-line/80 bg-raised p-4 shadow-panel">
+      <div className="flex min-h-[260px] max-h-[520px] flex-col gap-3 overflow-y-auto rounded-2xl border border-line/80 bg-raised p-4 shadow-[var(--elev-card)]">
         {loadingTranscript && utterances.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-muted">
             <Spinner size={12} /> Loading conversation…
@@ -413,8 +413,8 @@ export function AssistantChatPanel(props: {
               <div
                 key={`${u.id}-${u.turn}-${u.role}`}
                 className={cn(
-                  "flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5",
-                  isUser ? "ml-auto max-w-[85%] bg-sunken text-fg" : "mr-auto w-full bg-bg/60 border border-line/70 text-fg",
+                  "flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 shadow-[var(--rim-top)]",
+                  isUser ? "ml-auto max-w-[85%] border border-line/60 bg-sunken text-fg" : "mr-auto w-full border border-line/75 bg-bg/70 text-fg",
                 )}
               >
                 <div className="flex items-center justify-between gap-2 text-2xs text-subtle">
@@ -521,7 +521,7 @@ export function AssistantChatPanel(props: {
           e.preventDefault();
           void handleSend();
         }}
-        className="flex flex-col gap-2 rounded-2xl border border-line bg-raised p-3 shadow-panel"
+        className="flex flex-col gap-2 rounded-2xl border border-line/85 bg-raised p-3 shadow-[var(--ao-contact)]"
       >
         <label htmlFor="assistant-chat-input" className="sr-only">Message assistant</label>
         <textarea
@@ -532,7 +532,7 @@ export function AssistantChatPanel(props: {
           placeholder={props.profile.enabled ? `Message ${props.profile.name}… (Enter to send, Shift+Enter for newline)` : "Switch the assistant on to send messages"}
           onChange={(e) => setDraft(e.currentTarget.value)}
           onKeyDown={handleKeyDown}
-          className="w-full resize-none rounded-xl bg-sunken px-3 py-2 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50"
+          className="w-full resize-none rounded-xl border border-line/75 bg-sunken px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50"
         />
         <div className="flex items-center justify-between gap-2">
           <span className="text-2xs text-subtle">

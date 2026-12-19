@@ -65,6 +65,7 @@ import {
   type RosterSort,
 } from "./panel.js";
 import { usePanelKeys, type PanelKeyAction } from "./usePanelKeys.js";
+import { useReducedMotionPreference } from "../../rendering/index.js";
 
 /** Minimum width the transcript thread requires beside docked panel before overlaying. */
 export const DOCK_MIN_THREAD = 560;
@@ -294,6 +295,7 @@ function PanelDefaultHeading({
   onRequestStopRun: () => void;
 }): ReactElement {
   const disableDragAttrs = useOverlayDragProps("off");
+  const reducedMotion = useReducedMotionPreference();
   let mainTitle = "Run Monitor";
   if (displayRun?.name) {
     mainTitle = displayRun.name;
@@ -310,7 +312,7 @@ function PanelDefaultHeading({
       {statusBadge ? (
         <span
           className={cn(
-            "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full px-2 text-2xs font-medium",
+            "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full px-2 text-2xs font-medium tabular-nums",
             statusBadge.tone === "run" && "border border-cyber-line/45 bg-cyber-soft/65 text-cyber-text",
             statusBadge.tone === "ok" && "border border-ok/25 bg-ok-soft text-ok-text",
             statusBadge.tone === "mute" && "bg-active text-muted",
@@ -318,7 +320,13 @@ function PanelDefaultHeading({
           )}
         >
           {statusBadge.tone === "run" ? (
-            <span className="orchestrator-pulse-dot size-1.5 rounded-full bg-cyber" aria-hidden="true" />
+            <span
+              className={cn(
+                "size-1.5 rounded-full bg-cyber",
+                !reducedMotion && "orchestrator-pulse-dot",
+              )}
+              aria-hidden="true"
+            />
           ) : null}
           {statusBadge.text}
         </span>
@@ -378,7 +386,7 @@ function PanelHeaderBar({
     <header
       data-drag-region
       {...overlayDragAttrs}
-      className="flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4"
+      className="flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4 shadow-[var(--rim-top)]"
     >
       {isCrumbView && selectedAgent ? (
         <PanelBreadcrumbNav
@@ -569,7 +577,7 @@ function OrchestratorEnsembleStrip({
 
   return (
     <div
-      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2"
+      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2 shadow-[var(--rim-top)]"
       data-monitor-ensemble="true"
       data-monitor-executor-total={meta.executorCount}
     >
@@ -594,16 +602,19 @@ function OrchestratorEnsembleStrip({
       <div className="flex flex-wrap items-center gap-1">
         {meta.roster.map((member) => {
           const isStandby = member.state === "standby";
+          const isActuallyRunning = isLiveRun && member.state === "running";
           const stateLabel =
-            member.state === "running"
+            isActuallyRunning
               ? "firing"
-              : member.state === "standby"
-                ? isLiveRun
-                  ? "standby"
-                  : "unscheduled"
-                : member.state;
+              : member.state === "running"
+                ? "halted"
+                : member.state === "standby"
+                  ? isLiveRun
+                    ? "standby"
+                    : "unscheduled"
+                  : member.state;
           const dotClass =
-            member.state === "running"
+            isActuallyRunning
               ? "bg-cyber"
               : member.state === "done"
                 ? "bg-ok"
@@ -619,12 +630,12 @@ function OrchestratorEnsembleStrip({
               data-monitor-agent-state={member.state}
               title={`${member.callsign} · ${member.displayLabel} (${shortExecutionModeLabel(member.mode)} · ${stateLabel})`}
               className={cn(
-                "inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] leading-tight",
+                "inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] leading-tight shadow-[var(--rim-top)]",
                 isStandby
                   ? "border-dashed border-line-strong/75 bg-raised/55 text-muted"
                   : member.state === "failed"
                     ? "border-danger/45 bg-danger-soft/45 text-danger-text"
-                    : member.state === "running"
+                    : isActuallyRunning
                       ? "border-cyber/55 bg-cyber-soft/45 text-fg"
                       : "border-line/70 bg-raised/85 text-fg/90",
               )}
@@ -1323,6 +1334,9 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
     />
   );
 
+  const rosterColumnWidth = currentDisplayMode === "inspector" && isSplitLayout ? panelRenderWidth - 360 : panelRenderWidth;
+  const isRosterNarrow = rosterColumnWidth <= NARROW_AT;
+
   const renderRosterColumn = (additionalClassName?: string) => (
     <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", additionalClassName)}>
       {consolidatedAgentList.length > 0 ? (
@@ -1330,7 +1344,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
           counts={filterMetricsCounts}
           filter={panelPreferences.filter}
           query={panelPreferences.query}
-          narrow={isNarrowLayout}
+          narrow={isRosterNarrow}
           onFilter={(f) => mainController.setCrewFilter(sessionId, f)}
           onQuery={(q) => mainController.setCrewFilter(sessionId, panelPreferences.filter, q)}
           searchRef={searchInputRef}
@@ -1461,7 +1475,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
       className={cn(
         "@container flex h-full shrink-0 flex-col outline-none",
         isOverlayMode
-          ? "overlay absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-pop"
+          ? "overlay absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-[var(--shadow-float)]"
           : "relative border-l border-line bg-bg",
         isNarrowLayout && "narrow",
         isSplitLayout && "split",

@@ -100,7 +100,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
   const mutation = Boolean(busy["linux-setup:install"] || busy["linux-setup:cancel"] || busy["linux-setup:repair"]);
   const accountName = accountId ? accounts?.find((account) => account.id === accountId)?.name ?? accountId : "Default login";
   return (
-    <section aria-label="Linux setup" className="rounded-xl border border-line bg-raised p-4">
+    <section aria-label="Linux setup" className="rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-xs font-medium tracking-wide text-subtle uppercase">{props.firstRun ? "Get ready on Linux" : "Linux setup"}</h2>
         <Button size="xs" variant="ghost" loading={Boolean(busy["linux-setup:check"])} disabled={mutation} onClick={() => {

@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 0.51.0:** Adds a file-locked cross-process host runtime registry with borrower leases and VRAM-aware waiter scheduling, resident-aware multi-GPU and Tailscale fleet/mesh orchestration across Orchestrator and Deep Research workers, and live local-hardware model load/unload controls and readiness indicators across Desktop, Web, and the Android companion app. [Release notes](docs/CHANGELOG.md#0510).
+> **New in 0.52.0:** Introduces a zero-dependency optical rendering engine (`packages/ui/src/rendering/`) with shared WebGPU/WebGL2 3D raymarched SDF+PBR sigils, adaptive DPR scheduling, live 8-band voice spectrum telemetry, and a 2.5D articulated companion stage; upgrades Orchestrator and Crew visualizations to hybrid `ProceduralCanvas` + DOM topology mapped strictly to runtime events; resolves Orchestrator Studio header overflow, narrow `ThreadHeader`/`E-Stop` clipping, undefined theme tokens, and compositor stalls; and applies optical rim/depth tokens and tactile motion across the interface. [Release notes](docs/CHANGELOG.md#0520).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

@@ -60,7 +60,7 @@ export function Samples(props: { draft: Draft; name: string; now?: number }) {
     ["A task finished", say("taskDone", props.draft, vars, at)],
   ];
   return (
-    <div className="rounded-xl bg-sunken p-3 shadow-[0_0_0_1px_var(--border)]" aria-label="How it would say it">
+    <div className="rounded-xl border border-line/80 bg-sunken/85 p-3 shadow-[var(--rim-top)]" aria-label="How it would say it">
       <p className="mb-1.5 text-2xs font-medium tracking-wide text-subtle uppercase">How it would say it</p>
       <ul className="space-y-1">
         {rows.map(([what, line]) => (
@@ -97,7 +97,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
         </div>
       </Field>
       <Field label="Dials" hint="Each moves what it says and how it is told to sound. Choosing a voice sets them to that voice's own.">
-        <div className="divide-y divide-line rounded-xl bg-sunken px-3 shadow-[0_0_0_1px_var(--border)]">
+        <div className="divide-y divide-line rounded-xl border border-line/80 bg-sunken/85 px-3">
           {DIALS.map((d) => (
             <Dial key={d.key} dial={d} value={draft.voice[d.key]} onChange={(value) => onChange({ voice: { [d.key]: value } })} />
           ))}
@@ -112,7 +112,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
           value={draft.callsUser}
           placeholder="Alex"
           onChange={(e) => onChange({ callsUser: e.currentTarget.value })}
-          className="h-9 w-full max-w-72 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-9 w-full max-w-72 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
         />
       </Field>
       <Field label="Habits" hint="Up to four small things it does or never does, in your own words.">
@@ -125,7 +125,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
                 maxLength={80}
                 value={q}
                 onChange={(e) => onChange({ quirks: quirks.map((x, j) => (j === i ? e.currentTarget.value : x)) })}
-                className="h-9 min-w-0 flex-1 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+                className="h-9 min-w-0 flex-1 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
               />
               <Button size="sm" variant="ghost" onClick={() => onChange({ quirks: quirks.filter((_, j) => j !== i) })}>
                 Remove
@@ -181,7 +181,10 @@ export function Preview(props: { draft: Draft; name: string; size?: number; line
                 type="button"
                 aria-pressed={mood === m}
                 onClick={() => pick(m)}
-                className={cn("h-6 rounded-md px-2 text-2xs font-medium whitespace-nowrap transition-colors", mood === m ? "bg-accent-soft text-accent-text" : "bg-sunken text-subtle hover:bg-hover hover:text-fg")}
+                className={cn(
+                  "h-6 rounded-md px-2 text-2xs font-medium whitespace-nowrap transition-[background-color,color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+                  mood === m ? "bg-accent-soft text-accent-text shadow-[var(--rim-top),0_0_0_1px_var(--accent)]" : "bg-sunken text-subtle hover:bg-hover hover:text-fg",
+                )}
               >
                 {MOOD_LABEL[m]}
               </button>

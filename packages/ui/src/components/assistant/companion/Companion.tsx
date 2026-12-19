@@ -73,7 +73,7 @@ export function CompanionHero(props: { status: AssistantStatusView; onMake: () =
     if (bond.replaced > 0) facts.push(`${bond.replaced} change${bond.replaced === 1 ? "" : "s"} of mind kept`);
   }
   return (
-    <section aria-label={`${glance.name}, your assistant`} className="companion-hero grid overflow-hidden rounded-2xl bg-raised shadow-panel @min-[560px]:grid-cols-[232px_minmax(0,1fr)]">
+    <section aria-label={`${glance.name}, your assistant`} className="companion-hero grid overflow-hidden rounded-2xl border border-line/80 bg-raised shadow-[var(--elev-card)] @min-[560px]:grid-cols-[232px_minmax(0,1fr)]">
       <div className="ch-stage" style={vars}>
         <Avatar spec={ch.avatar} name={glance.name} mood={face.mood} burst={face.burst} size={176} look />
       </div>
@@ -131,7 +131,7 @@ export function IdentityBar(props: { status: AssistantStatusView }) {
   const face = useFaceMood(glance, reaction);
   const now = useNow(60_000);
   return (
-    <div className="mt-6 flex items-center gap-3 rounded-xl bg-raised p-3 shadow-panel">
+    <div className="mt-6 flex items-center gap-3 rounded-xl border border-line/80 bg-raised p-3 shadow-[var(--ao-contact)]">
       <Avatar spec={glance.character.avatar} name={glance.name} mood={face.mood} burst={face.burst} size={44} stage look />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium text-fg">{glance.name}</p>

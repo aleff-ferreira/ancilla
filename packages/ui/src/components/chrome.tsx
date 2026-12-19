@@ -51,7 +51,7 @@ export function TrafficLightSpacer(): JSX.Element | null {
  */
 export function TopBar({ children, className }: TopBarProps): JSX.Element {
   const dragAttributes = useOverlayDragProps();
-  const barClass = cn("flex h-12 shrink-0 items-center gap-2 px-3", className);
+  const barClass = cn("flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden px-2.5 @min-[520px]:px-3", className);
 
   return (
     <header data-drag-region {...dragAttributes} className={barClass}>

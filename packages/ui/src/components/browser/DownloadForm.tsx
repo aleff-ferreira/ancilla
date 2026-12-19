@@ -202,7 +202,7 @@ export function DownloadBox(props: {
   const { download } = props;
   return (
     <div role="dialog" aria-modal="true" aria-label="Save this file" className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-panel">
+      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-card">
         <h2 className="mb-2 text-xs font-semibold tracking-[0.02em] text-muted uppercase">Save this file?</h2>
         <DownloadForm
           key={download.id}
@@ -464,7 +464,7 @@ export function UploadBox(props: {
   const { upload } = props;
   return (
     <div role="dialog" aria-modal="true" aria-label="Upload a file" className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-panel">
+      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-card">
         <h2 className="mb-2 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{upload.multiple ? "Upload files?" : "Upload a file?"}</h2>
         <UploadForm
           key={upload.id}

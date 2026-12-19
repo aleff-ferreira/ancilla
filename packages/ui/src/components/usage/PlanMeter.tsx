@@ -43,13 +43,13 @@ export function PlanMeter() {
   useEffect(() => startPlanPolling(controller, document), [controller]);
   const title = choices.find((choice) => choice.id === accountId)?.name ?? "Default login";
   return (
-    <section aria-label="Muse subscription" className="rounded-xl bg-raised px-4 py-3.5 shadow-panel">
+    <section aria-label="Muse subscription" className="rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
       <div className="flex flex-wrap items-center gap-2">
-        <GaugeIcon size={15} className="text-subtle" />
-        <h2 className="text-sm font-medium text-fg">Muse subscription</h2>
+        <GaugeIcon size={15} className="shrink-0 text-subtle" />
+        <h2 className="min-w-0 text-sm font-medium text-fg">Muse subscription</h2>
         <span className="flex-1" />
         {choices.length > 1 ? <select aria-label="Subscription account" value={accountId ?? ""}
-          className="max-w-full rounded-md border border-line bg-raised px-2 py-1 text-xs text-fg"
+          className="min-w-0 max-w-full rounded-md border border-line bg-raised px-2 py-1 text-xs text-fg"
           onChange={(event) => controller.selectPlanUsageAccount(event.currentTarget.value || null)}>
           {choices.map((choice) => <option key={choice.id ?? ""} value={choice.id ?? ""}>{choice.name}</option>)}
         </select> : null}
@@ -119,7 +119,7 @@ function MissingQuota(props: { loading?: boolean; status: PlanAccountUsage["stat
   return (
     <div className="mt-3 grid gap-3 @min-[520px]:grid-cols-2">
       {["Usage window", "Weekly limit"].map((label) => (
-        <div key={label} className="rounded-lg border border-line px-3 py-2.5">
+        <div key={label} className="rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5">
           <p className="text-xs text-muted">{label}</p>
           <p className="mt-1 text-sm text-subtle">{message}</p>
         </div>
@@ -145,7 +145,7 @@ export function MeterDetails(props: { view: PlanView; title: string; saved?: boo
         <h3 className="font-medium text-muted">{title}</h3>
         {planName ? <span className="rounded-md bg-active px-1.5 py-px text-2xs text-muted">{planName}</span> : null}
         <span className="flex-1" />
-        <time dateTime={new Date(view.observedAtMs).toISOString()} title={new Date(view.observedAtMs).toLocaleString()} className={cn("text-2xs", view.stale || saved ? "text-warn-text" : "text-subtle")}>
+        <time dateTime={new Date(view.observedAtMs).toISOString()} title={new Date(view.observedAtMs).toLocaleString()} className={cn("text-2xs tabular-nums", view.stale || saved ? "text-warn-text" : "text-subtle")}>
           {source} · {updatedLabel(view)}
         </time>
       </div>
@@ -161,7 +161,7 @@ export function MeterDetails(props: { view: PlanView; title: string; saved?: boo
 function MeterRow(props: { row: PlanRow; reportedBy: string }) {
   const { row, reportedBy } = props;
   return (
-    <div className="min-w-0 rounded-lg border border-line px-3 py-2.5">
+    <div className="min-w-0 rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
         <span className="text-muted">{row.label}</span>
         <span className="flex-1" />
@@ -171,9 +171,9 @@ function MeterRow(props: { row: PlanRow; reportedBy: string }) {
       </div>
       {row.standing === "current" ? <div role="progressbar" aria-label={`${row.label} used`} aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={row.barPercent} aria-valuetext={`${row.percent}% used as last reported by ${reportedBy}`}
-        className="mt-2 h-1.5 overflow-hidden rounded-full bg-active">
+        className="mt-2 h-1.5 overflow-hidden rounded-full bg-active ring-1 ring-inset ring-line/50">
         <div className={cn("h-full rounded-full transition-[width] duration-300 ease-out", FILL[row.tone])} style={{ width: `${row.barPercent}%` }} />
-      </div> : row.standing === "last" ? <div aria-hidden="true" className="mt-2 h-1.5 overflow-hidden rounded-full bg-active">
+      </div> : row.standing === "last" ? <div aria-hidden="true" className="mt-2 h-1.5 overflow-hidden rounded-full bg-active ring-1 ring-inset ring-line/50">
         <div className={cn("h-full rounded-full opacity-40", FILL[row.tone])} style={{ width: `${row.barPercent}%` }} />
       </div> : <p className="mt-2 text-2xs text-subtle tabular-nums">Last report: {row.percent}% used, before it {row.key === "window" ? "ended" : "reset"}.</p>}
       <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-2xs tabular-nums">
@@ -226,7 +226,7 @@ export function AccountMeters() {
   if (others.length === 0) return null;
   return (
     <div className="mb-6 grid gap-3">
-      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="rounded-xl bg-raised px-4 py-3.5 shadow-panel">
+      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
         <AccountDetails account={account} title={name} now={now} />
       </section>)}
     </div>

@@ -1,4 +1,22 @@
-import { useEffect, useId, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  drawCompanionOptic2D,
+  getVoiceTelemetry,
+  isDarkThemeActive,
+  ProceduralCanvas,
+  renderSigilWebGL2To2D,
+  SIGIL_STAGE_WGSL,
+  SIGIL_UNIFORM_FLOATS,
+  subscribeVoiceTelemetry,
+  usePointerGaze,
+  useRenderCapabilities,
+  writeSigilUniforms,
+  type GPUBufferLike,
+  type GPUDeviceLike,
+  type ProceduralCanvasFrame,
+  type WebGPUCanvasInitContext,
+} from "../../../rendering/index.js";
+import { cn } from "../../ui/primitives.js";
 import { CompanionSprite } from "./CompanionSprite.js";
 import { avatarVars, particles, polygon, pointsOf, type AvatarMood, type AvatarSpec } from "./faces.js";
 import { accentHue } from "./figure/parts.js";
@@ -8,10 +26,9 @@ import { usePack } from "./packs.js";
 import { ImageSprite, PixelLook } from "./sprite.js";
 
 /**
- * The assistant's face, drawn as SVG and moved by CSS (see `.av` in the stylesheet). One component, whatever it wears: a
- * sigil (five forms of light), a figure built from parts, or something the user drew or brought. It breathes and blinks
- * on its own, looks where the pointer is when asked to, reacts to what the assistant is doing in any of six moods, and a
- * transient mood (delight, concern) plays its burst again each time `burst` changes. Reduced motion holds it still, lit.
+ * The assistant's face, drawn as SVG and layered with procedural WebGPU/WebGL2/Canvas2D optics on the client at stage
+ * sizes (`>= 44px`). One component, whatever it wears: a sigil, a built-in studio companion, a figure built from parts,
+ * or something the user drew or brought. Reduced motion and micro chip sizes (`<= 36px`) stay calm and lightweight.
  */
 
 export interface AvatarProps {
@@ -32,46 +49,84 @@ export interface AvatarProps {
   render?: RenderLook;
 }
 
-/** The pointer's direction from the face, eased, as two numbers from -1 to 1 on the element: the eyes read them. */
-function useLook(ref: RefObject<SVGSVGElement | null>, enabled: boolean): void {
-  useEffect(() => {
-    const el = ref.current;
-    if (!enabled || !el || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return undefined;
-    let frame = 0;
-    let tx = 0;
-    let ty = 0;
-    let x = 0;
-    let y = 0;
-    const tick = () => {
-      frame = 0;
-      x += (tx - x) * 0.16;
-      y += (ty - y) * 0.16;
-      el.style.setProperty("--lx", x.toFixed(3));
-      el.style.setProperty("--ly", y.toFixed(3));
-      if (Math.abs(tx - x) > 0.004 || Math.abs(ty - y) > 0.004) frame = requestAnimationFrame(tick);
-    };
-    const onMove = (event: PointerEvent) => {
-      const box = el.getBoundingClientRect();
-      const dx = event.clientX - (box.left + box.width / 2);
-      const dy = event.clientY - (box.top + box.height / 2);
-      const distance = Math.hypot(dx, dy) || 1;
-      const reach = Math.min(1, distance / 240);
-      tx = (dx / distance) * reach;
-      ty = (dy / distance) * reach;
-      if (!frame) frame = requestAnimationFrame(tick);
-    };
-    window.addEventListener("pointermove", onMove, { passive: true });
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      if (frame) cancelAnimationFrame(frame);
-    };
-  }, [ref, enabled]);
+interface SharedSigilWebGPUPipeline {
+  readonly bindGroupLayout: unknown;
+  readonly pipeline: unknown;
+}
+
+const SHARED_SIGIL_PIPELINES = new WeakMap<GPUDeviceLike, Map<string, SharedSigilWebGPUPipeline>>();
+
+function getSharedSigilWebGPUPipeline(device: GPUDeviceLike, format: string): SharedSigilWebGPUPipeline {
+  let byFormat = SHARED_SIGIL_PIPELINES.get(device);
+  if (!byFormat) {
+    byFormat = new Map();
+    SHARED_SIGIL_PIPELINES.set(device, byFormat);
+  }
+  const cached = byFormat.get(format);
+  if (cached) return cached;
+
+  const g = globalThis as { GPUShaderStage?: { VERTEX: number; FRAGMENT: number } };
+  const shaderModule = device.createShaderModule({ code: SIGIL_STAGE_WGSL });
+  const bindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: g.GPUShaderStage ? (g.GPUShaderStage.VERTEX | g.GPUShaderStage.FRAGMENT) : 0x3,
+        buffer: { type: "uniform" },
+      },
+    ],
+  });
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+  const pipeline = device.createRenderPipeline({
+    layout: pipelineLayout,
+    vertex: { module: shaderModule, entryPoint: "vs_main" },
+    fragment: {
+      module: shaderModule,
+      entryPoint: "fs_main",
+      targets: [
+        {
+          format,
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        },
+      ],
+    },
+    primitive: { topology: "triangle-list" },
+  });
+  const created: SharedSigilWebGPUPipeline = { bindGroupLayout, pipeline };
+  byFormat.set(format, created);
+  return created;
 }
 
 export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, size = 96, look = false, stage = false, className, render }: AvatarProps) {
   const id = useId().replace(/:/g, "");
-  const ref = useRef<SVGSVGElement>(null);
-  useLook(ref, look);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const capabilities = useRenderCapabilities();
+  const [mounted, setMounted] = useState(false);
+  const [canvasReady, setCanvasReady] = useState(false);
+  const [calmActive, setCalmActive] = useState(false);
+  const [audioLive, setAudioLive] = useState(() => {
+    const snap = getVoiceTelemetry();
+    return snap.active && (snap.micRms > 0.004 || snap.voiceRms > 0.004);
+  });
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  useEffect(() => {
+    return subscribeVoiceTelemetry(() => {
+      const snap = getVoiceTelemetry();
+      const next = snap.active && (snap.micRms > 0.004 || snap.voiceRms > 0.004);
+      setAudioLive((prev) => (prev === next ? prev : next));
+    });
+  }, []);
+
+  const isCalm = Boolean(className && /\bav-calm\b/.test(className));
+  const gaze = usePointerGaze(svgRef, look && !isCalm && size > 36);
+
   const wanted = render ? null : packRef(spec);
   const pack = usePack(wanted?.id ?? null, wanted?.rev ?? 0);
   const wears: RenderLook = render ?? resolveLook(spec, pack);
@@ -79,14 +134,133 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
   if (wears.kind === "figure") vars["--fa"] = accentHue(wears.figure, spec.hue);
   const style = { ...vars, width: size, height: size } as CSSProperties;
   const transient = mood === "delight" || mood === "concern";
-  const root = wears.kind === "figure" ? " fg" : wears.kind === "companion" ? " cp" : wears.kind === "pixel" || wears.kind === "image" ? " pk" : "";
-  return (
+  const root = wears.kind === "figure" ? "fg" : wears.kind === "companion" ? "cp" : wears.kind === "pixel" || wears.kind === "image" ? "pk" : "";
+
+  const isSdfSigil = wears.kind === "sigil" && (spec.form === "halo" || spec.form === "optic" || spec.form === "cipher");
+  const isStudioCompanion = wears.kind === "companion";
+  const useClientCanvas = mounted && size >= 44 && capabilities.tier !== "static" && (isSdfSigil || isStudioCompanion);
+  const prefer2DCanvas = isStudioCompanion || (isSdfSigil && capabilities.tier !== "webgpu");
+  const canvasActive = !capabilities.reducedMotion && mood !== "asleep" && (!isCalm || calmActive || audioLive);
+  const canvasPriority = mood === "attention" ? 3 : mood === "working" || mood === "delight" || mood === "concern" ? 2 : mood === "asleep" ? -1 : 0;
+
+  useEffect(() => {
+    if (!useClientCanvas) setCanvasReady(false);
+  }, [useClientCanvas]);
+
+  const uniformBufRef = useRef<Float32Array>(new Float32Array(SIGIL_UNIFORM_FLOATS));
+  const webgpuStateRef = useRef<{ pipeline: unknown; uniformBuffer: GPUBufferLike; bindGroup: unknown } | null>(null);
+
+  const sigilHue = isSdfSigil && mood === "attention" ? 75 : spec.hue;
+  const sigilGlow = mood === "asleep" ? (spec.glow / 100) * 0.38 : spec.glow / 100;
+
+  const packSigilUniforms = (frame: ProceduralCanvasFrame) => {
+    const voice = getVoiceTelemetry();
+    return writeSigilUniforms(uniformBufRef.current, {
+      width: frame.width,
+      height: frame.height,
+      timeSec: frame.reducedMotion ? 0.35 : frame.elapsedSec,
+      variant: spec.form === "optic" ? "optic" : spec.form === "cipher" ? "cipher" : "halo",
+      hueDeg: sigilHue,
+      glow: sigilGlow,
+      detail: spec.detail,
+      mood,
+      gazeX: gaze.x,
+      gazeY: gaze.y,
+      micRms: voice.micRms,
+      voiceRms: voice.voiceRms,
+      darkTheme: isDarkThemeActive(),
+    });
+  };
+
+  const handleDraw2D = (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
+    if (isSdfSigil && capabilities.hasWebGL2) {
+      const ok = renderSigilWebGL2To2D(
+        ctx,
+        packSigilUniforms(frame),
+        frame.width,
+        frame.height,
+        frame.backingWidth,
+        frame.backingHeight,
+      );
+      if (ok) return;
+    }
+    const voice = getVoiceTelemetry();
+    drawCompanionOptic2D(ctx, {
+      width: frame.width,
+      height: frame.height,
+      timeSec: frame.reducedMotion ? 0.35 : frame.elapsedSec,
+      hueDeg: sigilHue,
+      glow: sigilGlow,
+      mood,
+      gazeX: gaze.x,
+      gazeY: gaze.y,
+      micRms: voice.micRms,
+      voiceRms: voice.voiceRms,
+      bands: voice.bands,
+      optic: wears.kind === "companion" ? wears.companion.optic : undefined,
+      form: isSdfSigil ? (spec.form as "halo" | "optic" | "cipher") : "companion",
+      detail: spec.detail,
+      stage,
+      darkTheme: isDarkThemeActive(),
+      reducedMotion: frame.reducedMotion,
+    });
+  };
+
+  const handleInitWebGPU = (ctx: WebGPUCanvasInitContext) => {
+    const g = globalThis as {
+      GPUBufferUsage?: { UNIFORM: number; COPY_DST: number };
+    };
+    const { bindGroupLayout, pipeline } = getSharedSigilWebGPUPipeline(ctx.device, ctx.format);
+    const uniformBuffer = ctx.device.createBuffer({
+      size: SIGIL_UNIFORM_FLOATS * 4,
+      usage: (g.GPUBufferUsage?.UNIFORM ?? 0x0040) | (g.GPUBufferUsage?.COPY_DST ?? 0x0008),
+    });
+    const bindGroup = ctx.device.createBindGroup({
+      layout: bindGroupLayout,
+      entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
+    });
+    webgpuStateRef.current = { pipeline, uniformBuffer, bindGroup };
+    return () => {
+      try {
+        uniformBuffer.destroy();
+      } catch {
+        /* already destroyed */
+      }
+      webgpuStateRef.current = null;
+    };
+  };
+
+  const handleDrawWebGPU = (ctx: WebGPUCanvasInitContext, frame: ProceduralCanvasFrame) => {
+    const gpuState = webgpuStateRef.current;
+    if (!gpuState) return;
+    const uniforms = packSigilUniforms(frame);
+    ctx.device.queue.writeBuffer(gpuState.uniformBuffer, 0, uniforms);
+    const encoder = ctx.device.createCommandEncoder();
+    const view = ctx.context.getCurrentTexture().createView();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+    });
+    pass.setPipeline(gpuState.pipeline);
+    pass.setBindGroup(0, gpuState.bindGroup);
+    pass.draw(3);
+    pass.end();
+    ctx.device.queue.submit([encoder.finish()]);
+  };
+
+  const svgElement = (
     <svg
-      ref={ref}
+      ref={svgRef}
       viewBox="0 0 160 160"
       role="img"
       aria-label={describeLook(spec, name, mood, wears)}
-      className={`av${root}${className ? ` ${className}` : ""}`}
+      className={cn("av", root, !useClientCanvas && className)}
       data-form={wears.kind === "sigil" ? spec.form : wears.kind === "companion" ? wears.companion.id : wears.kind}
       data-look={wears.kind}
       data-mood={mood}
@@ -106,8 +280,12 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
           <circle cx="80" cy="80" r="78" fill={`url(#${id}stg)`} className="av-stage" />
         </>
       ) : null}
-      {wears.kind === "sigil" ? <Sigil id={id} spec={spec} /> : null}
-      {wears.kind === "companion" ? <CompanionSprite id={id} companion={wears.companion} mood={mood} stage={stage} /> : null}
+      {wears.kind === "sigil" ? (
+        <g className={useClientCanvas && isSdfSigil && canvasReady ? "av-calm opacity-0" : undefined}>
+          <Sigil id={id} spec={spec} />
+        </g>
+      ) : null}
+      {wears.kind === "companion" ? <CompanionSprite id={id} companion={wears.companion} mood={mood} stage={stage} enhancedCanvas={useClientCanvas} /> : null}
       {wears.kind === "figure" ? <Figure id={id} figure={wears.figure} seed={spec.seed} /> : null}
       {wears.kind === "image" ? (
         <>
@@ -123,6 +301,41 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
       ) : null}
       {transient ? <Burst key={burst} mood={mood} /> : null}
     </svg>
+  );
+
+  if (!useClientCanvas) {
+    return svgElement;
+  }
+
+  return (
+    <span
+      className={cn("av-host relative inline-flex shrink-0 items-center justify-center", mood === "asleep" && "opacity-60 saturate-50", className)}
+      style={{ width: size, height: size }}
+      onPointerEnter={isCalm ? () => setCalmActive(true) : undefined}
+      onPointerLeave={isCalm ? () => setCalmActive(false) : undefined}
+      onFocus={isCalm ? () => setCalmActive(true) : undefined}
+      onBlur={isCalm ? () => setCalmActive(false) : undefined}
+    >
+      {svgElement}
+      <ProceduralCanvas
+        width={size}
+        height={size}
+        active={canvasActive}
+        priority={canvasPriority}
+        prefer2D={prefer2DCanvas}
+        redrawKey={`${wears.kind}:${spec.form}:${spec.hue}:${spec.glow}:${spec.detail}:${mood}:${stage ? 1 : 0}:${gaze.x.toFixed(3)}:${gaze.y.toFixed(3)}`}
+        onDrawCanvas2D={handleDraw2D}
+        onInitWebGPU={isSdfSigil && capabilities.tier === "webgpu" ? handleInitWebGPU : undefined}
+        onDrawWebGPU={isSdfSigil && capabilities.tier === "webgpu" ? handleDrawWebGPU : undefined}
+        onFirstFrame={(tier) => {
+          if (tier !== "static") setCanvasReady(true);
+        }}
+        onTierChange={(tier) => {
+          if (tier === "static") setCanvasReady(false);
+        }}
+        className="pointer-events-none absolute inset-0"
+      />
+    </span>
   );
 }
 

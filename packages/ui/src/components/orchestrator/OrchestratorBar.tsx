@@ -1,4 +1,4 @@
-import { useId, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import {
   ORCHESTRATOR_MAX_EXECUTORS,
@@ -10,6 +10,17 @@ import {
   type ResolvedEnsembleExecutor,
 } from "../../model/orchestrator.js";
 import { providerBadgeName } from "../../model/models.js";
+import {
+  ProceduralCanvas,
+  drawSynapticField2D,
+  isDarkThemeActive,
+  useReducedMotionPreference,
+  useRenderCapabilities,
+  type ConduitTone,
+  type ProceduralCanvasFrame,
+  type SynapticConduitItem,
+  type SynapticNodeItem,
+} from "../../rendering/index.js";
 import type { OrchestratorExecutorMode } from "../../types.js";
 import {
   ArrowsClockwiseIcon,
@@ -46,14 +57,25 @@ function modeStrokeVar(tone: ModeTone): string {
   }
 }
 
+function conduitToneFor(tone: ModeTone): ConduitTone {
+  switch (tone) {
+    case "write":
+      return "brand";
+    case "pure":
+      return "ion";
+    case "visual":
+      return "warn";
+    default:
+      return "cyber";
+  }
+}
+
 /**
- * Precision multi-branch SVG Synaptic-Transistor Conduit Bus supporting both fan-out
+ * Precision multi-branch Optical Synaptic-Transistor Conduit Bus supporting both fan-out
  * (Lead Core -> 1..4 parallel ensemble rows) and convergence (1..4 parallel ensemble rows -> Emergence Synthesis).
  *
- * Geometry is locked to exact pixel row centers so every axon curve originates at a docked emitter pin,
- * passes through a central micro-transistor gate diamond, and terminates flush into a receptor pin
- * with zero crossing wires and zero CSS seams. Visibility is controlled solely by `className` so
- * fan-out and convergence buses can never disagree with their adjacent nuclei.
+ * Uses ProceduralCanvas + drawSynapticField2D (Canvas2D via RenderScheduler) with zero SVG blur/SMIL overhead,
+ * while preserving a static SVG structural fallback for Tier-0/SSR environments.
  */
 function SynapseStageBus({
   direction,
@@ -70,183 +92,145 @@ function SynapseStageBus({
   empty?: boolean;
   className?: string;
 }) {
-  const rawUid = useId();
-  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "sbus";
-  const glowId = `orch-sb-g-${uid}`;
+  const reducedMotion = useReducedMotionPreference();
+  const capabilities = useRenderCapabilities();
   const width = 28;
-
-  if (empty) {
-    const emptyMid = totalHeight / 2;
-    return (
-      <svg
-        viewBox={`0 0 ${width} ${totalHeight}`}
-        fill="none"
-        aria-hidden="true"
-        style={{ height: `${totalHeight}px` }}
-        className={cn(
-          "orch-flow-bus orch-synapse-bus w-[28px] shrink-0 overflow-visible",
-          className,
-        )}
-      >
-        <path
-          d={`M 0 ${emptyMid} L ${width} ${emptyMid}`}
-          stroke="var(--border-strong)"
-          strokeWidth="1.25"
-          strokeDasharray="3 4"
-          strokeLinecap="round"
-        />
-        <rect
-          x={width / 2 - 2.3}
-          y={emptyMid - 2.3}
-          width="4.6"
-          height="4.6"
-          rx="1"
-          transform={`rotate(45 ${width / 2} ${emptyMid})`}
-          fill="var(--bg-raised)"
-          stroke="var(--border-strong)"
-          strokeWidth="1.1"
-        />
-      </svg>
-    );
-  }
-
   const isFanout = direction === "fanout";
   const midY = totalHeight / 2;
-  const trunkX = isFanout ? 0 : width;
-  const branchX = isFanout ? width : 0;
-  const gateX = isFanout ? 9 : width - 9;
-  const ctrlX = isFanout ? 18 : width - 18;
+
+  const spec = useMemo(() => {
+    if (empty) {
+      const conduits: SynapticConduitItem[] = [
+        {
+          from: { x: 0, y: midY },
+          to: { x: width, y: midY },
+          tone: "muted",
+          active: false,
+          gateAt: 0.5,
+        },
+      ];
+      const nodes: SynapticNodeItem[] = [
+        { x: width / 2, y: midY, r: 2, tone: "muted", active: false, halo: false },
+      ];
+      return { conduits, nodes };
+    }
+
+    const trunkX = isFanout ? 0 : width;
+    const branchX = isFanout ? width : 0;
+    const gateX = isFanout ? 9 : width - 9;
+    const ctrlX = isFanout ? 18 : width - 18;
+
+    const conduits: SynapticConduitItem[] = rowCenters.map((y, idx) => {
+      const tone = conduitToneFor(rowTones[idx] ?? "read");
+      return {
+        from: { x: isFanout ? trunkX : branchX, y: isFanout ? midY : y },
+        to: { x: isFanout ? branchX : trunkX, y: isFanout ? y : midY },
+        c1: { x: ctrlX, y: isFanout ? midY : y },
+        c2: { x: ctrlX, y: isFanout ? y : midY },
+        tone: isFanout ? tone : "ok",
+        active: !reducedMotion,
+        bidirectional: isFanout,
+        phaseOffset: (isFanout ? 0 : 0.35) + idx * 0.24,
+        gateAt: isFanout ? 0.32 : 0.68,
+      };
+    });
+
+    const nodes: SynapticNodeItem[] = [
+      {
+        x: gateX,
+        y: midY,
+        r: 2.1,
+        tone: isFanout ? "cyber" : "ok",
+        active: !reducedMotion,
+        halo: true,
+      },
+    ];
+    return { conduits, nodes };
+  }, [empty, isFanout, midY, reducedMotion, rowCenters, rowTones]);
+
+  const specRef = useRef(spec);
+  specRef.current = spec;
+  const [redrawTick, setRedrawTick] = useState(0);
+  const specSignature = `${empty}:${direction}:${totalHeight}:${rowCenters.join(",")}:${rowTones.join(",")}`;
+  useEffect(() => {
+    if (empty || reducedMotion) {
+      setRedrawTick((n) => (n + 1) % 1000);
+    }
+  }, [empty, reducedMotion, specSignature]);
+
+  const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
+    const current = specRef.current;
+    drawSynapticField2D(ctx, {
+      width: frame.width,
+      height: frame.height,
+      timeSec: frame.elapsedSec,
+      conduits: current.conduits,
+      nodes: current.nodes,
+      darkTheme: isDarkThemeActive(),
+      reducedMotion: frame.reducedMotion,
+      quality: frame.quality,
+    });
+  }, []);
+
+  const isAnimating = !empty && !reducedMotion;
 
   return (
-    <svg
-      viewBox={`0 0 ${width} ${totalHeight}`}
-      fill="none"
+    <div
       aria-hidden="true"
       data-bus-direction={direction}
       style={{ height: `${totalHeight}px` }}
       className={cn(
-        "orch-flow-bus orch-synapse-bus w-[28px] shrink-0 overflow-visible",
+        "orch-flow-bus orch-synapse-bus relative w-[28px] shrink-0 overflow-visible",
         className,
       )}
     >
-      <defs>
-        {rowCenters.map((y, idx) => {
-          const toneColor = modeStrokeVar(rowTones[idx] ?? "read");
-          return (
-            <linearGradient
-              key={`grad-${idx}`}
-              id={`orch-sb-${uid}-${idx}`}
-              x1={0}
-              y1={isFanout ? midY : y}
-              x2={width}
-              y2={isFanout ? y : midY}
-              gradientUnits="userSpaceOnUse"
-            >
-              {isFanout ? (
-                <>
-                  <stop offset="0%" stopColor="var(--brand)" />
-                  <stop offset="52%" stopColor="var(--cyber)" />
-                  <stop offset="100%" stopColor={toneColor} />
-                </>
-              ) : (
-                <>
-                  <stop offset="0%" stopColor={toneColor} />
-                  <stop offset="52%" stopColor="var(--cyber)" />
-                  <stop offset="100%" stopColor="var(--ok)" />
-                </>
-              )}
-            </linearGradient>
-          );
-        })}
-        <filter id={glowId} x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="1.7" result="b" />
-          <feMerge>
-            <feMergeNode in="b" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
-
-      {rowCenters.map((y, idx) => {
-        const toneColor = modeStrokeVar(rowTones[idx] ?? "read");
-        const gradUrl = `url(#orch-sb-${uid}-${idx})`;
-        // Always trace left-to-right so action-potential photons flow Lead -> Specialists -> Synthesis
-        const pathD = isFanout
-          ? `M ${trunkX} ${midY} L ${gateX} ${midY} C ${ctrlX} ${midY}, ${ctrlX} ${y}, ${branchX} ${y}`
-          : `M ${branchX} ${y} C ${ctrlX} ${y}, ${ctrlX} ${midY}, ${gateX} ${midY} L ${trunkX} ${midY}`;
-        const dur = `${(1.62 + idx * 0.19).toFixed(2)}s`;
-        const begin = `${((isFanout ? 0 : 0.42) + idx * 0.24).toFixed(2)}s`;
-        const echoDur = `${(2.85 + idx * 0.22).toFixed(2)}s`;
-        const echoBegin = `${(0.85 + idx * 0.28).toFixed(2)}s`;
-
-        return (
-          <g key={`row-${idx}`}>
-            {/* Optical bloom under-trace */}
-            <path d={pathD} stroke={gradUrl} strokeWidth="4.2" strokeOpacity="0.15" strokeLinecap="round" />
-            {/* Conductive axon substrate */}
-            <path d={pathD} stroke={gradUrl} strokeWidth="1.2" strokeOpacity="0.68" strokeLinecap="round" />
-            {/* Live flowing synaptic current stream */}
+      <ProceduralCanvas
+        prefer2D
+        width={width}
+        height={totalHeight}
+        active={isAnimating}
+        priority={isAnimating ? 1 : (redrawTick % 2) * 0.001}
+        onDrawCanvas2D={onDrawCanvas2D}
+        className="block size-full"
+      />
+      {capabilities.tier === "static" ? (
+        <svg
+          viewBox={`0 0 ${width} ${totalHeight}`}
+          fill="none"
+          className="pointer-events-none absolute inset-0 size-full overflow-visible"
+        >
+          {empty ? (
             <path
-              d={pathD}
-              stroke={gradUrl}
-              strokeWidth="1.6"
+              d={`M 0 ${midY} L ${width} ${midY}`}
+              stroke="var(--border-strong)"
+              strokeWidth="1.25"
+              strokeDasharray="3 4"
               strokeLinecap="round"
-              className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
             />
-            {/* Forward action-potential photon (Lead -> Specialists -> Synthesis) */}
-            <circle
-              r="2.1"
-              fill="var(--photon-core)"
-              stroke={isFanout ? "var(--cyber)" : "var(--ok)"}
-              strokeWidth="0.75"
-              opacity="0"
-              filter={`url(#${glowId})`}
-              className="orch-photon-packet"
-            >
-              <animateMotion dur={dur} begin={begin} repeatCount="indefinite" path={pathD} />
-              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.12;0.86;1" dur={dur} begin={begin} repeatCount="indefinite" />
-            </circle>
-            {/* Subtle return resonance spark on fan-out side */}
-            {isFanout ? (
-              <circle r="1.25" fill={toneColor} opacity="0" className="orch-photon-packet">
-                <animateMotion
-                  dur={echoDur}
-                  begin={echoBegin}
-                  repeatCount="indefinite"
-                  calcMode="linear"
-                  keyPoints="1;0"
-                  keyTimes="0;1"
-                  path={pathD}
+          ) : (
+            rowCenters.map((y, idx) => {
+              const trunkX = isFanout ? 0 : width;
+              const branchX = isFanout ? width : 0;
+              const gateX = isFanout ? 9 : width - 9;
+              const ctrlX = isFanout ? 18 : width - 18;
+              const pathD = isFanout
+                ? `M ${trunkX} ${midY} L ${gateX} ${midY} C ${ctrlX} ${midY}, ${ctrlX} ${y}, ${branchX} ${y}`
+                : `M ${branchX} ${y} C ${ctrlX} ${y}, ${ctrlX} ${midY}, ${gateX} ${midY} L ${trunkX} ${midY}`;
+              return (
+                <path
+                  key={`s-${idx}`}
+                  d={pathD}
+                  stroke={isFanout ? modeStrokeVar(rowTones[idx] ?? "read") : "var(--ok)"}
+                  strokeWidth="1.25"
+                  strokeOpacity="0.65"
+                  strokeLinecap="round"
                 />
-                <animate attributeName="opacity" values="0;0.8;0.8;0" keyTimes="0;0.14;0.86;1" dur={echoDur} begin={echoBegin} repeatCount="indefinite" />
-              </circle>
-            ) : null}
-          </g>
-        );
-      })}
-
-      {/* Central micro-transistor switching gate diamond */}
-      <rect
-        x={gateX - 2.5}
-        y={midY - 2.5}
-        width="5"
-        height="5"
-        rx="1"
-        transform={`rotate(45 ${gateX} ${midY})`}
-        fill="var(--bg-raised)"
-        stroke={isFanout ? "var(--cyber)" : "var(--ok)"}
-        strokeWidth="1.15"
-        className="orch-transistor-via"
-      />
-      <circle
-        cx={gateX}
-        cy={midY}
-        r="1.15"
-        fill={isFanout ? "var(--orbit-crest)" : "var(--ok)"}
-        filter={`url(#${glowId})`}
-        className="orch-spark-node"
-      />
-    </svg>
+              );
+            })
+          )}
+        </svg>
+      ) : null}
+    </div>
   );
 }
 
@@ -268,72 +252,114 @@ function VerticalSynapticBus({
   hasTwoCols: boolean;
   className?: string;
 }) {
-  const rawUid = useId();
-  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "vbus";
-  const gradId = `orch-vbus-g-${uid}`;
+  const reducedMotion = useReducedMotionPreference();
+  const capabilities = useRenderCapabilities();
   const isFanout = direction === "fanout";
+
+  const drawSpec = useMemo(() => {
+    const leftC = conduitToneFor(leftTone);
+    const rightC = rightTone ? conduitToneFor(rightTone) : leftC;
+    return { isFanout, hasTwoCols, leftC, rightC };
+  }, [isFanout, hasTwoCols, leftTone, rightTone]);
+
+  const specRef = useRef(drawSpec);
+  specRef.current = drawSpec;
+  const [redrawTick, setRedrawTick] = useState(0);
+  useEffect(() => {
+    if (reducedMotion) {
+      setRedrawTick((n) => (n + 1) % 1000);
+    }
+  }, [reducedMotion, direction, leftTone, rightTone, hasTwoCols]);
+
+  const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
+    const { width, height } = frame;
+    const { isFanout: fanout, hasTwoCols: twoCols, leftC, rightC } = specRef.current;
+    const midX = width * 0.5;
+    const leftX = twoCols ? width * 0.25 : midX;
+    const rightX = width * 0.75;
+    const topY = 2;
+    const botY = Math.max(6, height - 2);
+    const gateY = fanout ? height * 0.42 : height * 0.58;
+
+    const conduits: SynapticConduitItem[] = [
+      {
+        from: { x: fanout ? midX : leftX, y: topY },
+        to: { x: fanout ? leftX : midX, y: botY },
+        tone: fanout ? leftC : "ok",
+        active: !frame.reducedMotion,
+        gateAt: fanout ? 0.35 : 0.65,
+      },
+    ];
+    const nodes: SynapticNodeItem[] = [
+      { x: midX, y: fanout ? topY : botY, r: 2, tone: fanout ? "brand" : "ok", active: !frame.reducedMotion, halo: false },
+      { x: leftX, y: fanout ? botY : topY, r: 2, tone: leftC, active: !frame.reducedMotion, halo: false },
+    ];
+    if (twoCols) {
+      conduits.push({
+        from: { x: fanout ? midX : rightX, y: topY },
+        to: { x: fanout ? rightX : midX, y: botY },
+        tone: fanout ? rightC : "ok",
+        active: !frame.reducedMotion,
+        phaseOffset: 0.42,
+        gateAt: fanout ? 0.35 : 0.65,
+      });
+      nodes.push({ x: rightX, y: fanout ? botY : topY, r: 2, tone: rightC, active: !frame.reducedMotion, halo: false });
+    }
+    nodes.push({
+      x: midX,
+      y: gateY,
+      r: 2,
+      tone: fanout ? "cyber" : "ok",
+      active: !frame.reducedMotion,
+      halo: true,
+    });
+
+    drawSynapticField2D(ctx, {
+      width,
+      height,
+      timeSec: frame.elapsedSec,
+      conduits,
+      nodes,
+      darkTheme: isDarkThemeActive(),
+      reducedMotion: frame.reducedMotion,
+      quality: frame.quality,
+    });
+  }, []);
+
   const leftPath = isFanout
     ? hasTwoCols
-      ? "M 140 2 L 140 10 C 140 16, 70 14, 70 24"
-      : "M 140 2 L 140 24"
+      ? "M 140 2 L 140 10 C 140 16, 70 14, 70 22"
+      : "M 140 2 L 140 22"
     : hasTwoCols
-      ? "M 70 2 C 70 12, 140 10, 140 16 L 140 24"
-      : "M 140 2 L 140 24";
+      ? "M 70 2 C 70 12, 140 10, 140 14 L 140 22"
+      : "M 140 2 L 140 22";
   const rightPath = isFanout
-    ? "M 140 2 L 140 10 C 140 16, 210 14, 210 24"
-    : "M 210 2 C 210 12, 140 10, 140 16 L 140 24";
-  const gateY = isFanout ? 10 : 16;
+    ? "M 140 2 L 140 10 C 140 16, 210 14, 210 22"
+    : "M 210 2 C 210 12, 140 10, 140 14 L 140 22";
 
   return (
-    <svg
-      viewBox="0 0 280 26"
-      preserveAspectRatio="none"
-      fill="none"
+    <div
       aria-hidden="true"
       data-vertical-direction={direction}
       data-vertical-cols={hasTwoCols ? "2" : "1"}
-      className={cn("orch-flow-bus-vertical h-[20px] w-full overflow-visible", className ?? "block @min-[600px]:hidden")}
+      className={cn("orch-flow-bus-vertical relative h-[22px] w-full overflow-hidden", className ?? "block @min-[600px]:hidden")}
     >
-      <defs>
-        <linearGradient id={gradId} x1="140" y1="2" x2="140" y2="24" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor={isFanout ? "var(--brand)" : "var(--cyber)"} />
-          <stop offset="100%" stopColor={isFanout ? "var(--cyber)" : "var(--ok)"} />
-        </linearGradient>
-      </defs>
-      <path d={leftPath} stroke={`url(#${gradId})`} strokeWidth="3.8" strokeOpacity="0.16" strokeLinecap="round" />
-      <path d={leftPath} stroke={isFanout ? modeStrokeVar(leftTone) : "var(--ok)"} strokeWidth="1.2" strokeOpacity="0.52" strokeLinecap="round" />
-      <path d={leftPath} stroke={isFanout ? modeStrokeVar(leftTone) : "var(--ok)"} strokeWidth="1.45" strokeLinecap="round" className="orch-elec-stream" />
-      <circle r="2" fill="var(--photon-core)" stroke={isFanout ? "var(--cyber)" : "var(--ok)"} strokeWidth="0.7" opacity="0" className="orch-photon-packet">
-        <animateMotion dur="1.55s" repeatCount="indefinite" path={leftPath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.55s" repeatCount="indefinite" />
-      </circle>
-      <circle cx={hasTwoCols ? 70 : 140} cy={isFanout ? 24 : 2} r="2" fill={modeStrokeVar(leftTone)} />
-      {hasTwoCols && rightTone ? (
-        <>
-          <path d={rightPath} stroke={`url(#${gradId})`} strokeWidth="3.8" strokeOpacity="0.16" strokeLinecap="round" />
-          <path d={rightPath} stroke={isFanout ? modeStrokeVar(rightTone) : "var(--ok)"} strokeWidth="1.2" strokeOpacity="0.52" strokeLinecap="round" />
-          <path d={rightPath} stroke={isFanout ? modeStrokeVar(rightTone) : "var(--ok)"} strokeWidth="1.45" strokeLinecap="round" className="orch-elec-stream orch-elec-stream-alt" />
-          <circle r="2" fill="var(--photon-core)" stroke={isFanout ? "var(--cyber)" : "var(--ok)"} strokeWidth="0.7" opacity="0" className="orch-photon-packet">
-            <animateMotion dur="1.78s" begin="0.45s" repeatCount="indefinite" path={rightPath} />
-            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.86;1" dur="1.78s" begin="0.45s" repeatCount="indefinite" />
-          </circle>
-          <circle cx="210" cy={isFanout ? 24 : 2} r="2" fill={modeStrokeVar(rightTone)} />
-        </>
-      ) : null}
-      <rect
-        x="137.5"
-        y={gateY - 2.5}
-        width="5"
-        height="5"
-        rx="1"
-        transform={`rotate(45 140 ${gateY})`}
-        fill="var(--bg-raised)"
-        stroke={isFanout ? "var(--cyber)" : "var(--ok)"}
-        strokeWidth="1.1"
-        className="orch-transistor-via"
+      <ProceduralCanvas
+        prefer2D
+        active={!reducedMotion}
+        priority={!reducedMotion ? 1 : (redrawTick % 2) * 0.001}
+        onDrawCanvas2D={onDrawCanvas2D}
+        className="block size-full"
       />
-      <circle cx="140" cy={isFanout ? 2 : 24} r="2.2" fill={isFanout ? "var(--brand)" : "var(--ok)"} className="orch-spark-node" />
-    </svg>
+      {capabilities.tier === "static" ? (
+        <svg viewBox="0 0 280 24" preserveAspectRatio="none" fill="none" className="pointer-events-none absolute inset-0 size-full">
+          <path d={leftPath} stroke={isFanout ? modeStrokeVar(leftTone) : "var(--ok)"} strokeWidth="1.25" strokeOpacity="0.6" strokeLinecap="round" />
+          {hasTwoCols && rightTone ? (
+            <path d={rightPath} stroke={isFanout ? modeStrokeVar(rightTone) : "var(--ok)"} strokeWidth="1.25" strokeOpacity="0.6" strokeLinecap="round" />
+          ) : null}
+        </svg>
+      ) : null}
+    </div>
   );
 }
 
@@ -545,7 +571,7 @@ export function OrchestratorBar() {
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-semibold tracking-[0.12em] text-brand-text uppercase">
-            <span className="orchestrator-pulse-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
+            <span className="size-1.5 rounded-full bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_60%,transparent)]" aria-hidden="true" />
             Orchestrator
           </span>
 

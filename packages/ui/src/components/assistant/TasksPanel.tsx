@@ -433,7 +433,7 @@ function TaskDetail(props: { id: string; now: number; changed: () => void; bump:
     <div className="space-y-3 px-4 pb-4">
       <ol className="space-y-2">
         {d.steps.map((s) => (
-          <li key={s.id} className="rounded-lg bg-sunken px-3 py-2 text-xs">
+          <li key={s.id} className="rounded-lg border border-line/70 bg-sunken px-3 py-2 text-xs shadow-[var(--rim-top)]">
             <div className="flex flex-wrap items-center gap-2">
               <span className="tabular-nums text-muted">{s.ord + 1}.</span>
               <span className="min-w-0 flex-1 text-sm text-fg [overflow-wrap:anywhere]">{s.title}</span>

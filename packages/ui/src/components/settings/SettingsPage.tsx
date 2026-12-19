@@ -222,9 +222,9 @@ function ResearchRows({ config, scope, controller }: { config: ResearchConfig; s
 
 function Fact({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-line px-4 py-2.5 first:border-t-0">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-line px-5 py-2.5 first:border-t-0">
       <span className="text-sm text-muted">{label}</span>
-      <span className="min-w-0 font-mono text-xs break-all text-fg">{value}</span>
+      <span className="min-w-0 font-mono text-xs tabular-nums [overflow-wrap:anywhere] text-fg">{value}</span>
     </div>
   );
 }
@@ -1060,11 +1060,11 @@ function SettingsHeader({
 }) {
   return (
     <div data-drag-region {...dragProps} className="shrink-0">
-      <header className="mx-auto flex w-full max-w-[720px] items-center gap-3 px-4 pt-8 pb-1 @min-[520px]:px-6">
-        <Button size="sm" variant="ghost" onClick={onGoBack}><ArrowLeftIcon size={14} /> Back</Button>
-        <div className="min-w-0 flex-1">
+      <header className="mx-auto flex w-full max-w-[720px] flex-wrap items-start gap-x-3 gap-y-2 px-4 pt-6 pb-1 @min-[520px]:flex-nowrap @min-[520px]:items-center @min-[520px]:px-6 @min-[520px]:pt-8">
+        <Button size="sm" variant="ghost" onClick={onGoBack} className="shrink-0"><ArrowLeftIcon size={14} /> Back</Button>
+        <div className="min-w-0 flex-1 basis-56">
           <h1 className="text-lg font-semibold text-fg">Settings</h1>
-          <p className="text-xs text-muted">Kept on this device. Most settings leave running threads alone; the sandbox and YOLO switches restart running provider hosts at once.</p>
+          <p className="text-xs text-pretty text-muted">Kept on this device. Most settings leave running threads alone; the sandbox and YOLO switches restart running provider hosts at once.</p>
         </div>
       </header>
     </div>

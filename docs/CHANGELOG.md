@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.52.0
+
+### New
+
+- **Zero-dependency optical rendering engine (`packages/ui/src/rendering/`).** Added a self-contained WGSL/GLSL/Canvas2D rendering core with shared WebGPU compositing verification, a single-context offscreen WebGL2 3D raymarched SDF+PBR sigil blitter, an adaptive DPR and visibility-gated `RenderScheduler`, `device.lost` recovery with automatic tier fallback, and reactive `prefers-reduced-motion` fading (`useReducedMotionPreference()`).
+- **Live voice spectrum telemetry & 2.5D articulated companion stage (`packages/ui/src/model/voice/{player,session}.ts`, `packages/ui/src/components/assistant/companion/`, `packages/ui/src/components/assistant/CompanionHud.tsx`).** Added live 8-band voice spectrum telemetry (`WebPlayer.spectrum()`, `CallSession.spectrum()`), a 2.5D articulated studio companion stage (`usePointerGaze`, `drawCompanionOptic2D`), and a compact `CompanionHud` pedestal paired with a live voice strip.
+
+### Changed
+
+- **Hybrid Orchestrator topology & runtime-faithful flow (`packages/ui/src/components/orchestrator/{OrchestratorBar,OrchestratorRunRow,NeuralTopologyGraph}.tsx`).** Migrated `OrchestratorBar`, `OrchestratorRunRow`, and `NeuralTopologyGraph` to hybrid `ProceduralCanvas` + DOM topology and packet flow mapped strictly to verified runtime events (`dispatch.status`, `dependsOnArtifacts`, `verifyArtifactId`, `toolCalls`, `usage`, `convergence`, and `blackboard`).
+- **Full-interface optical depth tokens & tactile transitions (`apps/web/src/theme.css`, `packages/ui/src/components/**`, `apps/web/src/Connect.tsx`).** Added calibrated optical rim, depth, and translucency tokens (`--rim-top`, `--rim-border`, `--ao-contact`, `--glass-bg`) and coherent tactile transitions across Composer, Crew, Deep Research, Browser, Requests, Settings, Usage, Onboarding, and Shell.
+
+### Fixed
+
+- **Orchestrator Ensemble Studio modal header & `NeuralTopologyGraph` layout (`packages/ui/src/components/orchestrator/{OrchestratorStudioModal,NeuralTopologyGraph}.tsx`).** Split the Studio modal header into a pinned two-row layout keeping `Refresh` and `Close` visible alongside a wrapping/capped fleet telemetry strip (`+N more`), and fixed `NeuralTopologyGraph` center-column balance and lead indicator dot clearance against `LEAD CORE` and executor callsign badges.
+- **Undefined theme tokens & narrow-viewport clipping (`apps/web/src/theme.css`, `packages/ui/src/components/assistant/CompanionHud.tsx`, `packages/ui/src/components/settings/AndroidCompanion.tsx`, `packages/ui/src/components/assistant/companion/AvatarGallery.tsx`, `packages/ui/src/components/thread/ThreadView.tsx`, `packages/ui/src/components/crew/HeaderChips.tsx`, `packages/ui/src/components/machine/MachineStopControl.tsx`).** Defined `--warn-glow` and replaced undefined canvas/surface/app background utilities with calibrated surface tokens, and eliminated narrow `ThreadHeader`/`NeedsYouChip`/`MachineStopControl` badge overlap and right-edge clipping at `900×700` and `390×844`.
+- **`PixelFlow` & SVG compositor stalls (`packages/ui/src/components/ui/PixelFlow.tsx`, `packages/ui/src/components/orchestrator/**`).** Removed heavy SVG `<feGaussianBlur>` + `<animateMotion>` filter cascades and unbounded per-instance RAF loops, bringing gallery pacing from `24.49` to `60.0 FPS`, live run pacing from `33.48` to `59.5 FPS`, and cutting layout thrash by `90%`.
+
 ## 0.51.0
 
 ### New

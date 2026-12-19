@@ -102,11 +102,11 @@ function ColumnNavToolbar({
   onNavigateNext,
 }: ColumnNavToolbarProps): ReactElement {
   return (
-    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line pr-2 pl-3">
+    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line pr-2 pl-3 shadow-[var(--rim-top)]">
       <button
         type="button"
         onClick={onNavigateBack}
-        className="inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 text-sm text-muted hover:bg-hover hover:text-fg"
+        className="inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 text-sm text-muted transition-[background-color,color] duration-150 hover:bg-hover hover:text-fg"
       >
         <CaretLeftIcon className="shrink-0 text-subtle" size={12} />
         <span className="truncate">{"back to the run"}</span>
@@ -172,7 +172,7 @@ function TabBarNavigation({
             data-tab={tabItem.id}
             onClick={() => onSelectTab(tabItem.id)}
             className={cn(
-              "relative inline-flex h-[34px] items-center gap-1.5 text-sm font-medium whitespace-nowrap outline-none",
+              "relative inline-flex h-[34px] items-center gap-1.5 text-sm font-medium whitespace-nowrap transition-colors duration-150 outline-none",
               isCurrent
                 ? "text-fg after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:rounded-sm after:bg-fg after:content-['']"
                 : "text-subtle hover:text-fg",

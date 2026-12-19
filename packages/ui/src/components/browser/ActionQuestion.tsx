@@ -23,7 +23,7 @@ export function ActionQuestionCard(props: {
   if (question.download) {
     const d = question.download;
     return (
-      <div aria-label="A download the assistant started" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-sm">
+      <div aria-label="A download the assistant started" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
         <DownloadForm
           name={d.name}
           size={d.size}
@@ -43,7 +43,7 @@ export function ActionQuestionCard(props: {
   if (question.upload) {
     const u = question.upload;
     return (
-      <div aria-label="A file upload the assistant's page opened" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-sm">
+      <div aria-label="A file upload the assistant's page opened" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
         <UploadForm
           multiple={u.multiple}
           origin={question.origin}
@@ -59,7 +59,7 @@ export function ActionQuestionCard(props: {
     );
   }
   return (
-    <div role="group" aria-label="An action the assistant wants to take" className="w-full space-y-2.5 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-sm">
+    <div role="group" aria-label="An action the assistant wants to take" className="w-full space-y-2.5 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
       <div className="space-y-1">
         <p className="text-xs text-muted">The assistant wants to</p>
         <p className="text-sm font-medium text-fg [overflow-wrap:anywhere]">{question.what}</p>

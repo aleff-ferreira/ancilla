@@ -219,7 +219,7 @@ function Goals(props: { bump: number; changed: () => void }) {
   return (
     <Section title="What it is working toward">
       {goals.data?.goals.map((g) => (
-        <div key={g.id} className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3 first:border-t-0">
+        <div key={g.id} className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/40">
           <span className="min-w-0 flex-1 text-sm text-fg [overflow-wrap:anywhere]">{g.text}</span>
           <Chip tone={g.status === "active" ? "accent" : "plain"}>{g.status === "active" ? "Active" : g.status === "paused" ? "Paused" : "Done"}</Chip>
           <Button size="xs" variant="secondary" onClick={() => void run(() => call("PATCH", `/goals/${encodeURIComponent(g.id)}`, { status: g.status === "active" ? "paused" : "active" }))}>
@@ -249,7 +249,7 @@ function Goals(props: { bump: number; changed: () => void }) {
               void run(() => call("POST", "/goals", { text: text.trim() })).then(() => setText(""));
             }
           }}
-          className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-line/80 bg-sunken px-2.5 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
         />
         <Button size="md" variant="secondary" disabled={!text.trim()} onClick={() => void run(() => call("POST", "/goals", { text: text.trim() })).then(() => setText(""))}>
           Add goal

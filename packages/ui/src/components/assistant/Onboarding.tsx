@@ -62,21 +62,29 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
 
   return (
     <div className="mt-6" data-step={step}>
-      <ol className="mb-5 flex items-center gap-2" aria-label="Steps">
+      <ol className="mb-5 flex flex-wrap items-center gap-y-2 gap-x-1.5 sm:gap-x-2" aria-label="Steps">
         {STEPS.map((label, i) => (
-          <li key={label} className="flex items-center gap-2" aria-current={i === step ? "step" : undefined}>
-            <span className={`flex h-6 items-center rounded-full px-2.5 text-2xs font-medium ${i === step ? "bg-accent-soft text-accent-text" : i < step ? "text-fg" : "text-subtle"}`}>
+          <li key={label} className="flex items-center gap-1.5 sm:gap-2" aria-current={i === step ? "step" : undefined}>
+            <span
+              className={`flex h-6 items-center rounded-full px-2.5 text-2xs font-medium transition-[background-color,color,box-shadow] duration-150 ${
+                i === step
+                  ? "bg-accent-soft text-accent-text shadow-[var(--ao-contact)]"
+                  : i < step
+                    ? "border border-line/70 bg-sunken/80 text-fg"
+                    : "text-subtle"
+              }`}
+            >
               {i + 1}. {label}
             </span>
-            {i < STEPS.length - 1 ? <span className="h-px w-4 bg-line" aria-hidden="true" /> : null}
+            {i < STEPS.length - 1 ? <span className="h-px w-3 bg-line sm:w-4" aria-hidden="true" /> : null}
           </li>
         ))}
       </ol>
 
       {step === 0 ? (
-        <section className="companion-hello rounded-2xl bg-raised p-6 shadow-panel @min-[560px]:p-8" aria-label="Hello">
+        <section className="companion-hello rounded-2xl border border-line/80 bg-raised p-5 shadow-[var(--elev-card)] @min-[560px]:p-8" aria-label="Hello">
           <div className="flex flex-col items-center gap-6 text-center @min-[560px]:flex-row @min-[560px]:items-center @min-[560px]:text-left">
-            <div className="companion-assemble ch-stage rounded-2xl" style={{ ["--h" as string]: character.avatar.hue, ["--g" as string]: (character.avatar.glow / 100).toFixed(2) }}>
+            <div className="companion-assemble ch-stage rounded-2xl border border-white/10 shadow-[var(--shadow-float)]" style={{ ["--h" as string]: character.avatar.hue, ["--g" as string]: (character.avatar.glow / 100).toFixed(2) }}>
               <Avatar spec={character.avatar} name={shown} size={168} look />
             </div>
             <div className="min-w-0 flex-1">
@@ -91,7 +99,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
                 maxLength={60}
                 value={name}
                 onChange={(e) => setName(e.currentTarget.value)}
-                className="mt-1.5 h-10 w-full max-w-72 rounded-lg bg-sunken px-3 text-base text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                className="mt-1.5 h-10 w-full max-w-72 rounded-lg border border-line/85 bg-sunken px-3 text-base text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus"
               />
             </div>
           </div>
@@ -101,7 +109,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
           <div className="@min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
             <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, Date.now()) : greeting(character, { name: shown }, Date.now())} />
           </div>
-          <div className="min-w-0 rounded-2xl bg-raised p-4 shadow-panel @min-[560px]:p-5">
+          <div className="min-w-0 rounded-2xl border border-line/80 bg-raised p-4 shadow-[var(--elev-card)] @min-[560px]:p-5">
             {step === 1 ? <LookEditor draft={character} onChange={change} /> : null}
             {step === 2 ? <VoiceEditor draft={character} name={shown} onChange={change} /> : null}
             {step === 3 ? (

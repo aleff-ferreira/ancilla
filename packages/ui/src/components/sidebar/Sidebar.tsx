@@ -208,7 +208,7 @@ function SidebarNavItem({
 }) {
   const rowTone = isSelected ? "text-fg" : "text-muted hover:bg-hover hover:text-fg";
   return (
-    <button type="button" onClick={onActivate} aria-current={isSelected ? "page" : undefined} className={cn("selection-row group/nav relative flex h-[34px] w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors duration-100", rowTone)}>
+    <button type="button" onClick={onActivate} aria-current={isSelected ? "page" : undefined} className={cn("selection-row group/nav relative flex h-[34px] w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-[background-color,color,transform] duration-100 active:scale-[0.99]", rowTone)}>
       <span className="flex size-4 shrink-0 items-center justify-center">{iconElement}</span>
       <span className="min-w-0 flex-1 truncate text-left">{itemLabel}</span>
       <span className="hidden shrink-0 @min-[16rem]:block">
@@ -272,7 +272,7 @@ function ElapsedTimeIndicator({ session }: { session: SessionSummary }) {
   const secondTicker = useNow(1000);
 
   return (
-    <span className="text-accent-text">
+    <span className="text-accent-text tabular-nums">
       Working
       {initialTick ? <span className="ml-1">{formatElapsed(secondTicker - initialTick)}</span> : null}
     </span>
@@ -1712,7 +1712,7 @@ function SidebarBottomBar() {
   ].filter(Boolean);
 
   return (
-    <div className="flex shrink-0 flex-col gap-2 border-t border-line/80 bg-sunken/40 px-3 pt-2.5 pb-2.5">
+    <div className="flex shrink-0 flex-col gap-2 border-t border-line/80 bg-sunken/50 px-3 pt-2.5 pb-2.5 shadow-[var(--rim-top)]">
       <SidebarMachineRow />
       <div className="flex items-center justify-between gap-2 px-0.5">
         <Tip label={footerHoverText} side="top" align="start">

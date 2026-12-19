@@ -243,9 +243,9 @@ function CompanionControls() {
           Expose this Ancilla host over your private Tailscale network without colliding with existing HTTPS services.
         </p>
         {connectivity?.tunnelStatus === "running" && connectivity.remoteUrl ? (
-          <p className="text-xs">
+          <p className="min-w-0 text-xs">
             Remote URL:{" "}
-            <a className="font-mono text-accent underline" href={connectivity.remoteUrl} target="_blank" rel="noreferrer">
+            <a className="font-mono break-all text-accent underline underline-offset-2" href={connectivity.remoteUrl} target="_blank" rel="noreferrer">
               {connectivity.remoteUrl}
             </a>
           </p>
@@ -268,7 +268,7 @@ function CompanionControls() {
       </div>
       <div className="space-y-2 border-t border-line pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+          <div className="min-w-0 flex-1">
             <h3 className="font-medium">Machines on your account</h3>
             <p className="text-xs text-muted">
               {fleet?.tailscaleConnected
@@ -276,35 +276,64 @@ function CompanionControls() {
                 : "Sign in to Tailscale to discover your other online workstations, laptops, and phones."}
             </p>
           </div>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void refreshFleet()}>
+          <Button size="sm" variant="ghost" className="shrink-0" disabled={busy} onClick={() => void refreshFleet()}>
             Refresh machines
           </Button>
         </div>
         {fleet?.machines?.length ? (
           <div className="space-y-2">
             {fleet.machines.map((machine) => (
-              <div key={machine.id} className="space-y-1.5 rounded-lg border border-line bg-sunken/40 p-3">
+              <div
+                key={machine.id}
+                className="space-y-1.5 rounded-xl border border-line/80 bg-sunken/55 p-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)]"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span
-                      className={`inline-block h-2 w-2 rounded-full ${machine.online ? "bg-emerald-500" : "bg-muted"}`}
+                      className={`inline-block size-2 shrink-0 rounded-full ${machine.online ? "bg-ok" : "bg-subtle"}`}
                       aria-hidden="true"
                     />
-                    <span className="font-medium">{machine.hostname}</span>
-                    {machine.isSelf ? <span className="rounded bg-active px-1.5 py-0.5 text-2xs text-muted">This machine</span> : null}
+                    <span className="max-w-full truncate font-medium">{machine.hostname}</span>
+                    {machine.isSelf ? <span className="rounded-md border border-line/70 bg-active px-1.5 py-0.5 text-2xs text-muted">This machine</span> : null}
                     <span className="text-xs text-muted">{machine.online ? "Online" : "Offline"}</span>
                   </div>
-                  <span className="font-mono text-2xs text-muted">
+                  <span className="font-mono text-2xs text-muted tabular-nums">
                     {[machine.os, machine.tailscaleIp].filter(Boolean).join(" · ")}
                   </span>
                 </div>
                 {machine.hardware?.gpus?.length ? (
-                  <div className="flex flex-wrap gap-2 text-2xs text-muted">
-                    {machine.hardware.gpus.map((gpu) => (
-                      <span key={gpu.index} className="rounded border border-line/70 bg-surface px-2 py-0.5 font-mono">
-                        GPU{gpu.index}: {gpu.name} · {formatGiB(gpu.memoryUsedMiB)}/{formatGiB(gpu.memoryTotalMiB)} · {gpu.utilizationPct}% · {gpu.temperatureC}°C
-                      </span>
-                    ))}
+                  <div className="flex flex-wrap gap-1.5 text-2xs text-muted">
+                    {machine.hardware.gpus.map((gpu) => {
+                      const stats: string[] = [];
+                      if (
+                        typeof gpu.memoryUsedMiB === "number" &&
+                        Number.isFinite(gpu.memoryUsedMiB) &&
+                        typeof gpu.memoryTotalMiB === "number" &&
+                        Number.isFinite(gpu.memoryTotalMiB) &&
+                        gpu.memoryTotalMiB > 0
+                      ) {
+                        stats.push(`${formatGiB(gpu.memoryUsedMiB)}/${formatGiB(gpu.memoryTotalMiB)}`);
+                      } else if (typeof gpu.memoryTotalMiB === "number" && Number.isFinite(gpu.memoryTotalMiB) && gpu.memoryTotalMiB > 0) {
+                        stats.push(formatGiB(gpu.memoryTotalMiB));
+                      }
+                      if (typeof gpu.utilizationPct === "number" && Number.isFinite(gpu.utilizationPct)) {
+                        stats.push(`${Math.round(gpu.utilizationPct)}%`);
+                      }
+                      if (typeof gpu.temperatureC === "number" && Number.isFinite(gpu.temperatureC)) {
+                        stats.push(`${Math.round(gpu.temperatureC)}°C`);
+                      }
+                      return (
+                        <span
+                          key={gpu.index}
+                          className="inline-flex max-w-full items-center rounded-md border border-line/80 bg-raised px-2 py-0.5 font-mono text-muted shadow-[inset_0_1px_0_oklch(1_0_0/0.04)] tabular-nums"
+                        >
+                          <span className="truncate">
+                            GPU{gpu.index}: {gpu.name}
+                            {stats.length > 0 ? ` · ${stats.join(" · ")}` : ""}
+                          </span>
+                        </span>
+                      );
+                    })}
                   </div>
                 ) : null}
                 {(machine.ancillaUrl || machine.studioUrl || machine.modelServers.length > 0) ? (
@@ -358,8 +387,11 @@ function CompanionControls() {
 export function AndroidCompanion() {
   const [open, setOpen] = useState(false);
   return (
-    <details className="mt-6 rounded-xl border border-line bg-surface p-4 text-fg" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer font-medium">Android phone</summary>
+    <details
+      className="mt-6 rounded-xl border border-line/80 bg-raised p-4 text-fg shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)] transition-[border-color] duration-150 open:border-line-strong"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium select-none">Android phone</summary>
       {open ? <CompanionControls /> : null}
     </details>
   );

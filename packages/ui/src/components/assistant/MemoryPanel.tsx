@@ -121,7 +121,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
             aria-label="Kind"
             value={kind}
             onChange={(e) => setKind(e.currentTarget.value as MemoryKind | "")}
-            className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 rounded-md border border-line/80 bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus"
           >
             <option value="">All kinds</option>
             {KINDS.map((k) => (
@@ -136,7 +136,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
             placeholder="Search notes"
             value={query}
             onChange={(e) => setQuery(e.currentTarget.value)}
-            className="h-7 min-w-32 flex-1 rounded-md bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-32 flex-1 rounded-md border border-line/80 bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
           />
         </div>
         {list.error ? <div className="p-4"><Notice tone="error">{list.error}</Notice></div> : null}

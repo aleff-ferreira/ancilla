@@ -35,7 +35,7 @@ const PALETTE_GROUP_CLASS =
   "[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2.5 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-subtle";
 
 const PALETTE_ROW_CLASS =
-  "selection-row flex h-9 cursor-default items-center gap-3 rounded-lg px-2.5 text-sm text-fg outline-none select-none data-[selected=true]:bg-hover";
+  "selection-row flex h-9 cursor-default items-center gap-3 rounded-lg px-2.5 text-sm text-fg outline-none transition-[background-color,box-shadow] duration-100 select-none data-[selected=true]:bg-hover data-[selected=true]:shadow-[var(--rim-top)]";
 
 interface PaletteRowProps {
   value: string;
@@ -51,7 +51,7 @@ function PaletteRow({ value, keywords, onSelect, icon, children, hint }: Palette
     <Command.Item value={value} keywords={keywords} onSelect={onSelect} className={PALETTE_ROW_CLASS}>
       <span className="flex size-4 shrink-0 items-center justify-center text-muted">{icon}</span>
       <span className="flex min-w-0 flex-1 items-center gap-2">{children}</span>
-      {hint ? <span className="shrink-0 text-xs text-subtle">{hint}</span> : null}
+      {hint ? <span className="shrink-0 text-xs text-subtle tabular-nums">{hint}</span> : null}
     </Command.Item>
   );
 }

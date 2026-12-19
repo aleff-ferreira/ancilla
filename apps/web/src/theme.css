@@ -58,6 +58,7 @@
   --warn-text: oklch(0.5 0.12 65);
   --warn-soft: oklch(0.82 0.15 80 / 0.18);
   --warn-line: oklch(0.7 0.15 70 / 0.45);
+  --warn-glow: oklch(0.74 0.16 70 / 0.22);
   --danger: oklch(0.58 0.21 27);
   --danger-text: oklch(0.52 0.19 27);
   --danger-soft: oklch(0.62 0.2 27 / 0.1);
@@ -75,9 +76,16 @@
   --sh-string: oklch(0.47 0.12 150);
   --sh-keyword: oklch(0.5 0.17 20);
   --sh-comment: oklch(0.55 0.01 255);
+  /* Calibrated optical material tokens: 135-deg top-left catchlight, contact AO, controlled glass. */
+  --rim-top: inset 0 1px 0 oklch(1 0 0 / 0.88);
+  --rim-border: oklch(0.22 0.02 175 / 0.14);
+  --ao-contact: var(--rim-top), 0 1px 2px oklch(0.18 0.02 175 / 0.07), 0 0 0 1px var(--border);
+  --shadow-contact: 0 1px 2px oklch(0.18 0.02 175 / 0.08), 0 3px 8px -4px oklch(0.18 0.02 175 / 0.12);
+  --shadow-float: var(--rim-top), 0 0 0 1px var(--border-strong), 0 12px 28px -10px oklch(0.18 0.02 175 / 0.16), 0 3px 8px -2px oklch(0.18 0.02 175 / 0.08);
+  --glass-bg: oklch(0.994 0.002 176 / 0.92);
   /* Elevation: a hairline ring plus a short layered shadow, never a wide blur. */
-  --elev-btn: 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0.2 0.02 170 / 0.06);
-  --elev-card: 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 175 / 0.04), 0 8px 22px -10px oklch(0.2 0.02 175 / 0.09);
+  --elev-btn: var(--rim-top), 0 0 0 1px var(--border-strong), 0 1px 2px oklch(0.2 0.02 170 / 0.06);
+  --elev-card: var(--rim-top), 0 0 0 1px var(--border), 0 1px 2px oklch(0.2 0.02 175 / 0.04), 0 8px 22px -10px oklch(0.2 0.02 175 / 0.09);
   --canvas-glow:
     radial-gradient(85% 44% at 48% -8%, color-mix(in oklch, var(--brand) 7%, transparent) 0%, transparent 72%),
     radial-gradient(52% 38% at 92% 4%, color-mix(in oklch, var(--cyber) 5.5%, transparent) 0%, transparent 74%);
@@ -153,6 +161,7 @@
   --warn-text: oklch(0.83 0.13 80);
   --warn-soft: oklch(0.8 0.15 75 / 0.12);
   --warn-line: oklch(0.8 0.15 75 / 0.35);
+  --warn-glow: oklch(0.8 0.15 75 / 0.26);
   --danger: oklch(0.68 0.19 25);
   --danger-text: oklch(0.74 0.15 25);
   --danger-soft: oklch(0.68 0.19 25 / 0.12);
@@ -170,8 +179,15 @@
   --sh-string: oklch(0.8 0.12 150);
   --sh-keyword: oklch(0.76 0.13 20);
   --sh-comment: oklch(0.62 0.01 255);
+  /* Calibrated dark optical material tokens: crisp edge catchlight, contact AO, controlled glass. */
+  --rim-top: inset 0 1px 0 oklch(1 0 0 / 0.085);
+  --rim-border: oklch(1 0 0 / 0.11);
+  --ao-contact: var(--rim-top), 0 1px 3px oklch(0 0 0 / 0.4), 0 0 0 1px var(--border);
+  --shadow-contact: 0 1px 3px oklch(0 0 0 / 0.42), 0 4px 10px -4px oklch(0 0 0 / 0.46);
+  --shadow-float: var(--rim-top), 0 0 0 1px var(--rim-border), 0 16px 36px -12px oklch(0 0 0 / 0.52), 0 4px 12px -2px oklch(0 0 0 / 0.28);
+  --glass-bg: oklch(0.168 0.014 180 / 0.9);
   /* In dark mode the ring turns into a faint light edge that melts into the shadow. */
-  --elev-btn: inset 0 1px 0 oklch(1 0 0 / 0.07), 0 0 0 1px oklch(1 0 0 / 0.11), 0 1px 2px oklch(0 0 0 / 0.4);
+  --elev-btn: var(--rim-top), 0 0 0 1px var(--rim-border), 0 1px 2px oklch(0 0 0 / 0.4);
   --elev-card: inset 0 1px 0 oklch(1 0 0 / 0.065), 0 0 0 1px oklch(1 0 0 / 0.095), 0 4px 12px oklch(0 0 0 / 0.34), 0 14px 32px -12px oklch(0 0 0 / 0.5);
   --canvas-glow:
     radial-gradient(84% 46% at 50% -10%, color-mix(in oklch, var(--brand) 10.5%, transparent) 0%, transparent 72%),
@@ -279,8 +295,9 @@
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --shadow-pop: inset 0 1px 0 oklch(1 0 0 / 0.08), 0 0 0 1px var(--border-strong), 0 16px 36px -12px oklch(0 0 0 / 0.44), 0 4px 12px -2px oklch(0 0 0 / 0.2);
-  --shadow-soft: 0 1px 2px oklch(0 0 0 / 0.06), 0 0 0 1px var(--border);
+  --shadow-pop: var(--shadow-float);
+  --shadow-soft: var(--ao-contact);
+  --shadow-ao: var(--ao-contact);
   --shadow-btn: var(--elev-btn);
   --shadow-card: var(--elev-card);
   --shadow-panel: 0 0 0 1px var(--border);
@@ -385,14 +402,12 @@
   }
 }
 
-/* GPU-interpolated orbit angle for infinite continuous rounded-box perimeter light traces. */
-@property --ancilla-orbit {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
 @layer components {
+  .glass-surface {
+    background-color: var(--glass-bg);
+    backdrop-filter: blur(14px) saturate(1.15);
+    -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  }
   /* Selection is a static brand cue. Runtime glyphs keep their own status colors. */
   .selection-row:is([aria-current="page"], [data-selected="true"]) {
     background-color: var(--selection-bg);
@@ -430,61 +445,58 @@
     background-image: radial-gradient(color-mix(in oklch, var(--brand) 14%, transparent) 1px, transparent 1px);
   }
   .telemetry-dot {
-    box-shadow: 0 0 9px color-mix(in oklch, var(--brand) 65%, transparent);
-    animation: ancilla-beacon 2.6s var(--ease-in-out) infinite;
+    box-shadow:
+      0 0 0 2px color-mix(in oklch, var(--brand) 16%, transparent),
+      0 0 8px color-mix(in oklch, var(--brand) 58%, transparent);
   }
   .composer-surface {
     border-radius: 20px;
-    backdrop-filter: blur(16px);
-    background: color-mix(in oklch, var(--bg-raised) 97%, transparent);
+    backdrop-filter: blur(14px) saturate(1.15);
+    -webkit-backdrop-filter: blur(14px) saturate(1.15);
+    background: var(--glass-bg);
     box-shadow:
-      inset 0 1px 0 oklch(1 0 0 / 0.1),
+      var(--rim-top),
       0 0 0 1px color-mix(in oklch, var(--border-strong) 92%, var(--brand-line) 8%),
       0 6px 18px -6px oklch(0 0 0 / 0.14),
-      0 18px 42px -14px oklch(0 0 0 / 0.34);
+      0 18px 42px -14px oklch(0 0 0 / 0.28);
   }
   .composer-surface:focus-within {
     box-shadow:
-      inset 0 1px 0 oklch(1 0 0 / 0.12),
+      var(--rim-top),
       0 0 0 1px color-mix(in oklch, var(--brand) 76%, var(--cyber)),
       0 0 0 4px color-mix(in oklch, var(--brand) 14%, transparent),
-      0 20px 46px -12px oklch(0 0 0 / 0.4),
+      0 20px 46px -12px oklch(0 0 0 / 0.34),
       0 0 32px -8px color-mix(in oklch, var(--cyber) 26%, transparent);
   }
-  /* Infinite continuous orbiting photonic light around the entire rounded Composer perimeter while running. */
+  .composer-surface[data-running="true"] {
+    box-shadow:
+      var(--rim-top),
+      0 0 0 1.25px color-mix(in oklch, var(--cyber) 44%, var(--brand-line)),
+      0 8px 24px -8px oklch(0 0 0 / 0.26),
+      0 0 28px -10px color-mix(in oklch, var(--cyber) 28%, transparent);
+  }
+  /* GPU-composited optical edge sheen along the upper perimeter while running (transform/opacity only). */
   .composer-surface[data-running="true"]::after {
     content: "";
     position: absolute;
-    inset: 0;
-    padding: 1.75px;
-    border-radius: inherit;
+    top: 0;
+    left: 20px;
+    right: 20px;
+    height: 2px;
+    border-radius: 9999px;
     pointer-events: none;
     z-index: 3;
-    background: conic-gradient(
-      from var(--ancilla-orbit),
-      var(--orbit-base) 0deg,
-      color-mix(in oklch, var(--brand) 54%, transparent) 24deg,
-      var(--brand) 52deg,
-      var(--cyber) 76deg,
-      var(--orbit-crest) 88deg,
-      var(--cyber) 100deg,
-      color-mix(in oklch, var(--cyber) 44%, transparent) 128deg,
-      var(--orbit-base) 160deg,
-      color-mix(in oklch, var(--brand) 50%, transparent) 200deg,
-      var(--brand) 232deg,
-      var(--cyber) 256deg,
-      var(--orbit-crest) 268deg,
-      var(--cyber) 280deg,
-      color-mix(in oklch, var(--brand) 44%, transparent) 312deg,
-      var(--orbit-base) 360deg
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 72%, transparent) 20%,
+      var(--cyber) 48%,
+      var(--orbit-crest) 56%,
+      var(--brand) 80%,
+      transparent 100%
     );
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-    animation: ancilla-perimeter-orbit 4.2s linear infinite;
-  }
-  :root[data-theme="dark"] .composer-surface[data-running="true"]::after {
-    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 52%, transparent));
+    transform-origin: center;
+    animation: ancilla-edge-sheen 2.4s var(--ease-in-out) infinite;
   }
 
   /* Clips inner composer zones cleanly to the 20px outer radius while allowing SlashMenu to float outside. */
@@ -807,40 +819,35 @@
       0 14px 36px -14px oklch(0 0 0 / 0.56),
       0 0 40px -22px color-mix(in oklch, var(--cyber) 36%, transparent);
   }
-  /* Infinite orbiting photonic perimeter glow around active OrchestratorRunRow card. */
+  .orchestrator-card[data-live="true"] {
+    box-shadow:
+      var(--rim-top),
+      0 0 0 1.25px color-mix(in oklch, var(--cyber) 44%, var(--brand-line)),
+      0 12px 32px -14px oklch(0 0 0 / 0.36),
+      0 0 30px -16px color-mix(in oklch, var(--cyber) 32%, transparent);
+  }
+  /* GPU-composited optical edge sheen along active OrchestratorRunRow card (transform/opacity only). */
   .orchestrator-card[data-live="true"]::before {
     content: "";
     position: absolute;
-    inset: 0;
-    padding: 1.75px;
-    border-radius: inherit;
+    top: 0;
+    left: 20px;
+    right: 20px;
+    height: 2px;
+    border-radius: 9999px;
     pointer-events: none;
     z-index: 3;
-    background: conic-gradient(
-      from var(--ancilla-orbit),
-      var(--orbit-base) 0deg,
-      color-mix(in oklch, var(--brand) 54%, transparent) 24deg,
-      var(--brand) 52deg,
-      var(--cyber) 76deg,
-      var(--orbit-crest) 88deg,
-      var(--cyber) 100deg,
-      color-mix(in oklch, var(--cyber) 44%, transparent) 128deg,
-      var(--orbit-base) 160deg,
-      color-mix(in oklch, var(--brand) 50%, transparent) 200deg,
-      var(--brand) 232deg,
-      var(--cyber) 256deg,
-      var(--orbit-crest) 268deg,
-      var(--cyber) 280deg,
-      color-mix(in oklch, var(--brand) 44%, transparent) 312deg,
-      var(--orbit-base) 360deg
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 72%, transparent) 20%,
+      var(--cyber) 48%,
+      var(--orbit-crest) 56%,
+      var(--brand) 80%,
+      transparent 100%
     );
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-    animation: ancilla-perimeter-orbit 3.8s linear infinite;
-  }
-  :root[data-theme="dark"] .orchestrator-card[data-live="true"]::before {
-    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 52%, transparent));
+    transform-origin: center;
+    animation: ancilla-edge-sheen 2.4s var(--ease-in-out) infinite;
   }
   .orchestrator-node {
     transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out), background-color 180ms var(--ease-out);
@@ -951,22 +958,41 @@
   }
 
   /* Ancilla Synaptic Silicon Neural Orb: hexagonal CMOS die, seam-free pathLength=100 counter-flowing buses,
-     branching dendritic-transistor axonal discharges, synchronized igniting terminals, and CMOS soma gate. */
-  .pixel-loader-svg {
-    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 44%, transparent));
-  }
-  :root:not([data-theme="dark"]) .pixel-loader-svg {
-    filter: drop-shadow(0 0 1.8px color-mix(in oklch, var(--brand) 22%, transparent));
-  }
+     branching dendritic-transistor axonal discharges, synchronized terminal nodes, and CMOS soma gate.
+     All motion uses lightweight CSS opacity/transform/dashoffset without SVG <feGaussianBlur> or <animateMotion>. */
   .pixel-loader-ring,
   .pixel-loader-lattice,
   .pixel-loader-gate,
   .pixel-loader-ripple,
   .pixel-loader-ripple-b,
   .pixel-loader-core,
-  .pixel-loader-halo {
+  .pixel-loader-halo,
+  .pixel-loader-terminal-glow {
     transform-box: view-box;
     transform-origin: 16px 16px;
+  }
+  .pixel-loader-terminal-glow {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: ancilla-terminal-pulse 2.1s var(--ease-in-out) infinite;
+  }
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-ring,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-perim-cw,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-perim-ccw,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-lattice,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-trace,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-terminal,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-terminal-glow,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-gate,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-core,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-halo,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-ripple,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-ripple-b {
+    animation: none;
+  }
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-ripple,
+  .pixel-loader[data-reduced-motion="true"] .pixel-loader-ripple-b {
+    display: none;
   }
   .pixel-loader-perim-cw {
     stroke-dasharray: 18 32;
@@ -1203,7 +1229,7 @@
   }
 
   .code-surface {
-    box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.045), 0 0 0 1px var(--border-strong), 0 4px 14px -8px oklch(0 0 0 / 0.25);
+    box-shadow: var(--rim-top), 0 0 0 1px var(--border-strong), var(--shadow-contact);
   }
   .code-surface pre {
     margin: 0;
@@ -2283,15 +2309,24 @@
   .run-card::after {
     content: "";
     position: absolute;
-    inset: 0;
-    padding: 1.75px;
-    border-radius: inherit;
+    top: 0;
+    left: 18px;
+    right: 18px;
+    height: 2px;
+    border-radius: 9999px;
     pointer-events: none;
     z-index: 3;
     opacity: 0;
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--brand) 72%, transparent) 20%,
+      var(--cyber) 48%,
+      var(--orbit-crest) 56%,
+      var(--brand) 80%,
+      transparent 100%
+    );
+    transform-origin: center;
     transition: opacity 420ms var(--ease-out);
   }
   .run-card[data-live="true"]::before {
@@ -2300,28 +2335,7 @@
   }
   .run-card[data-live="true"]::after {
     opacity: 1;
-    background: conic-gradient(
-      from var(--ancilla-orbit),
-      var(--orbit-base) 0deg,
-      color-mix(in oklch, var(--brand) 54%, transparent) 24deg,
-      var(--brand) 52deg,
-      var(--cyber) 76deg,
-      var(--orbit-crest) 88deg,
-      var(--cyber) 100deg,
-      color-mix(in oklch, var(--cyber) 44%, transparent) 128deg,
-      var(--orbit-base) 160deg,
-      color-mix(in oklch, var(--brand) 50%, transparent) 200deg,
-      var(--brand) 232deg,
-      var(--cyber) 256deg,
-      var(--orbit-crest) 268deg,
-      var(--cyber) 280deg,
-      color-mix(in oklch, var(--brand) 44%, transparent) 312deg,
-      var(--orbit-base) 360deg
-    );
-    animation: ancilla-perimeter-orbit 3.9s linear infinite;
-  }
-  :root[data-theme="dark"] .run-card[data-live="true"]::after {
-    filter: drop-shadow(0 0 4.5px color-mix(in oklch, var(--cyber) 52%, transparent));
+    animation: ancilla-edge-sheen 2.5s var(--ease-in-out) infinite;
   }
   .run-head {
     position: relative;
@@ -2360,10 +2374,9 @@
     margin-top: -1px;
   }
   .run-glyph.work { color: var(--brand-text); }
-  /* Crisp living luminance for the photonic singularity orb in the card header. */
+  /* Crisp scale for the photonic singularity orb in the card header without heavy filter rasterization. */
   .run-glyph.work .pixel-loader {
     transform: scale(1.22);
-    filter: drop-shadow(0 0 5px color-mix(in oklab, var(--cyber) 46%, transparent));
   }
   .run-glyph.ok { color: var(--ok); }
   /* A run that lands rings once, where the grid was. */
@@ -4236,9 +4249,27 @@
   }
 }
 
-@keyframes ancilla-perimeter-orbit {
-  to {
-    --ancilla-orbit: 360deg;
+@keyframes ancilla-edge-sheen {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scaleX(0.76);
+  }
+  50% {
+    opacity: 0.96;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes ancilla-terminal-pulse {
+  0%,
+  100% {
+    opacity: 0.32;
+    transform: scale(0.84);
+  }
+  50% {
+    opacity: 0.92;
+    transform: scale(1.24);
   }
 }
 
@@ -5449,15 +5480,10 @@
 }
 
 /*
- * The assistant in the sidebar, and beside the composer. Until it is set up its card asks, with a light that goes round
- * its edge (a conic gradient whose angle is animated; where `@property` is not known the edge simply stays lit), and a
- * "not now" stops the light. Once it is set up the card is quiet: the face, the name and one plain line.
+ * The assistant in the sidebar, and beside the composer. Until it is set up its card invites with a calm
+ * emerald-cyan specular rim and soft hover emphasis (zero continuous idle animation). Once it is set up
+ * the card is quiet: the face, the name and one plain line.
  */
-@property --cc-a {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
 .companion-chip {
   position: relative;
   display: flex;
@@ -5542,7 +5568,7 @@
 }
 .companion-chip[data-state="invite"] {
   background: linear-gradient(135deg, color-mix(in oklab, var(--brand) 12%, var(--bg-raised)), color-mix(in oklab, var(--cyber) 6%, var(--bg-raised)) 72%);
-  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand) 36%, var(--border));
+  box-shadow: var(--rim-top), 0 0 0 1px color-mix(in oklab, var(--brand) 36%, var(--border));
 }
 .companion-chip[data-state="invite"] .cc-name {
   font-weight: 650;
@@ -5553,32 +5579,18 @@
   white-space: normal;
   text-overflow: clip;
 }
-.companion-chip[data-state="invite"][data-invite="pulse"]::before {
-  content: "";
-  position: absolute;
-  inset: -1px;
-  padding: 1.5px;
-  border-radius: 13px;
-  pointer-events: none;
-  background: conic-gradient(from var(--cc-a), transparent 0 50%, var(--brand) 74%, var(--cyber) 88%, transparent 100%);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-  animation: cc-turn 3.6s linear infinite;
+.companion-chip[data-state="invite"][data-invite="pulse"] {
+  box-shadow:
+    var(--rim-top),
+    0 0 0 1px color-mix(in oklab, var(--brand) 48%, var(--cyber) 26%),
+    var(--shadow-contact);
 }
-.companion-chip[data-state="invite"][data-invite="pulse"] .cc-go {
-  animation: ancilla-pulse 2.2s var(--ease-in-out) infinite;
-}
-@keyframes cc-turn {
-  to {
-    --cc-a: 360deg;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .companion-chip[data-state="invite"][data-invite="pulse"]::before,
-  .companion-chip[data-state="invite"][data-invite="pulse"] .cc-go {
-    animation: none;
-  }
+.companion-chip[data-state="invite"][data-invite="pulse"]:hover,
+.companion-chip[data-state="invite"][data-invite="pulse"]:focus-visible {
+  box-shadow:
+    var(--rim-top),
+    0 0 0 1.25px color-mix(in oklab, var(--cyber) 56%, var(--brand)),
+    0 6px 18px -8px color-mix(in oklab, var(--brand) 38%, transparent);
 }
 
 /* The line beside the composer's face: a small bubble that slides out to its right and stays a few seconds. It rests on the
@@ -5880,6 +5892,7 @@
   .pixel-loader-lattice,
   .pixel-loader-trace,
   .pixel-loader-terminal,
+  .pixel-loader-terminal-glow,
   .pixel-loader-gate,
   .pixel-loader-core,
   .pixel-loader-halo {
@@ -5952,10 +5965,18 @@
   .run-card[data-live="true"]::before {
     animation: none;
   }
+  .composer-surface[data-running="true"]::after,
+  .orchestrator-card[data-live="true"]::before,
+  .run-card[data-live="true"]::after {
+    animation: none;
+    transform: none;
+  }
   *,
   *::before,
   *::after {
-    transition-duration: 0.01ms !important;
+    transition-property: opacity, color, background-color, border-color, box-shadow, fill, stroke !important;
+    transition-duration: 120ms !important;
+    transition-timing-function: ease-out !important;
     scroll-behavior: auto !important;
   }
 }

@@ -59,7 +59,7 @@ function SystemTelemetryStrip({
         type="button"
         onClick={() => ctrl.navigate({ kind: "settings" })}
         title="Open provider and connection settings"
-        className="inline-flex h-7 items-center gap-2 rounded-full border border-line/80 bg-raised/75 px-3 text-xs text-muted shadow-[var(--shadow-soft)] backdrop-blur-md transition-[border-color,background-color,color] duration-150 hover:border-brand-line/60 hover:bg-raised hover:text-fg"
+        className="inline-flex h-7 max-w-full items-center gap-2 rounded-full border border-line/80 bg-raised/80 px-3 text-xs text-muted shadow-[var(--ao-contact)] backdrop-blur-md transition-[border-color,background-color,color,transform] duration-150 hover:border-brand-line/60 hover:bg-raised hover:text-fg active:scale-[0.985]"
       >
         <span className="telemetry-dot size-1.5 shrink-0 rounded-full bg-brand" aria-hidden="true" />
         <span className="font-mono text-[10.5px] font-semibold tracking-[0.09em] text-fg/85 uppercase">
@@ -162,11 +162,11 @@ function ProjectSelectorMenu({
       <Menu>
         <MenuTrigger asChild>
           <button
-            className="inline-flex items-center gap-1.5 rounded-xl border border-brand-line/40 bg-brand-soft/65 px-2.5 py-0.5 text-brand-text shadow-[inset_0_1px_0_oklch(1_0_0/0.06)] transition-[background-color,border-color,box-shadow] duration-150 hover:border-brand-line/80 hover:bg-brand-soft data-[state=open]:border-brand-line data-[state=open]:bg-brand-soft"
+            className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-brand-line/40 bg-brand-soft/65 px-2.5 py-0.5 text-brand-text shadow-[var(--rim-top)] transition-[background-color,border-color,box-shadow,transform] duration-150 hover:border-brand-line/80 hover:bg-brand-soft active:scale-[0.99] data-[state=open]:border-brand-line data-[state=open]:bg-brand-soft"
             type="button"
           >
-            <span>{project?.displayName ?? "General"}</span>
-            <CaretDownIcon size={20} weight="regular" aria-hidden="true" className="translate-y-[1px] self-center opacity-80" />
+            <span className="truncate">{project?.displayName ?? "General"}</span>
+            <CaretDownIcon size={20} weight="regular" aria-hidden="true" className="shrink-0 translate-y-[1px] self-center opacity-80" />
           </button>
         </MenuTrigger>
         <MenuContent className="w-[320px] p-1">
@@ -212,7 +212,7 @@ function RecentThreadCard({
             <button
               type="button"
               onClick={() => onLaunch(item.sessionId)}
-              className="group/recent flex h-10 w-full items-center gap-3 rounded-xl border border-line/65 bg-raised/60 px-3.5 text-left backdrop-blur-sm transition-[background-color,border-color,box-shadow,color] duration-150 hover:border-brand-line/55 hover:bg-raised/95 hover:shadow-[var(--shadow-soft)]"
+              className="group/recent flex h-10 w-full items-center gap-3 rounded-xl border border-line/65 bg-raised/65 px-3.5 text-left shadow-[var(--rim-top)] backdrop-blur-sm transition-[background-color,border-color,box-shadow,color,transform] duration-150 hover:border-brand-line/55 hover:bg-raised/95 hover:shadow-[var(--ao-contact)] active:scale-[0.995]"
             >
               <span className="flex-1 min-w-0 truncate text-sm text-muted transition-colors group-hover/recent:text-fg">{item.title}</span>
               <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{relativeTime(item.activityAt, clockNow)}</span>
@@ -261,10 +261,10 @@ export function NewThread(props: { cwd: string | null }) {
   }
 
   return (
-    <div className="flex-1 flex flex-col h-full min-w-0">
+    <div className="@container flex-1 flex flex-col h-full min-w-0">
       <TopBar />
       <div className="cyber-grid-canvas min-h-0 flex-1 overflow-y-auto">
-        <main className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-center px-6 pt-8 pb-[10vh]">
+        <main className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-center px-4 pt-6 pb-[10vh] @min-[520px]:px-6 @min-[520px]:pt-8">
           <SystemTelemetryStrip providerId={providerId} accountId={accountId} />
           <h1 className={HERO_TITLE_STYLE}>
             Start a thread in <ProjectSelectorMenu project={matchedProject} projects={workspaceProjects} />
@@ -279,7 +279,7 @@ export function NewThread(props: { cwd: string | null }) {
           </section>}
 
           {shouldShowSignIn && (
-            <div className="mt-6 rounded-xl border border-line bg-raised p-4">
+            <div className="mt-6 rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
               <MuseSubscriptionCard />
             </div>
           )}
@@ -329,9 +329,9 @@ export function Welcome() {
   };
 
   return (
-    <div className="flex flex-col h-full min-w-0 flex-1">
+    <div className="@container flex flex-col h-full min-w-0 flex-1">
       <TopBar />
-      <div className="flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 pb-[10vh]">
+      <div className="flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-4 pb-[10vh] @min-[520px]:px-6">
         <article className="my-auto w-full max-w-[540px] py-6">
           <FolderArt label="Add your first project" onActivate={() => inputElemRef.current?.focus()} />
           <h1 className={cn(HERO_TITLE_STYLE, "mt-8")}>Welcome to Ancilla</h1>
@@ -347,7 +347,7 @@ export function Welcome() {
                 <LinuxSetupCard firstRun showSubscription />
               </section>
             ) : (
-              <section className="mt-6 rounded-xl border border-line bg-raised p-4">
+              <section className="mt-6 rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
                 <MuseSubscriptionCard />
               </section>
             )
@@ -364,7 +364,7 @@ export function Welcome() {
             </div>
           )}
 
-          <form className="mt-8 flex gap-2" onSubmit={handleFormSubmit}>
+          <form className="mt-8 flex flex-col gap-2 @min-[420px]:flex-row" onSubmit={handleFormSubmit}>
             <input
               ref={inputElemRef}
               aria-label="Project folder path"
@@ -413,7 +413,7 @@ export function Onboarding() {
   if (!hostEnv) return null;
 
   const providerSetupCard = (
-    <section aria-label="Connect an AI provider" className="rounded-xl border border-line bg-raised p-4">
+    <section aria-label="Connect an AI provider" className="rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
       <h2 className="text-sm font-medium text-fg">Use any AI subscription, API key, or local model</h2>
       <p className="mt-1.5 text-sm leading-relaxed text-muted">
         Connect OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot, Kimi, Qwen, OpenCode, ACP agents, Direct API keys, or local model servers.
@@ -428,7 +428,7 @@ export function Onboarding() {
 
   if (hostEnv.platform === "linux") {
     return (
-      <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-6 py-10">
+      <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
         <main className="my-auto w-full max-w-[560px]">
           <Logo size={40} />
           <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
@@ -497,7 +497,7 @@ export function Onboarding() {
   });
 
   return (
-    <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-6 py-10">
+    <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
       <main className="my-auto w-full max-w-[560px]">
         <Logo size={40} />
         <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
@@ -514,7 +514,7 @@ export function Onboarding() {
           {stepItems.map((step, idx) => (
             <li
               key={step.heading}
-              className="flex gap-3.5 rounded-xl bg-raised p-4 shadow-[0_0_0_1px_var(--border)]"
+              className="flex gap-3.5 rounded-xl bg-raised p-4 shadow-[var(--shadow-card)]"
             >
               <span
                 aria-label={step.status === true ? "Done" : step.status === false ? "Needs attention" : "Check yourself"}

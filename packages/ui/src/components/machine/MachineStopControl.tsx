@@ -53,12 +53,12 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
         title={statusError ?? "Machine control status unavailable"}
         aria-label="Retry loading machine control status"
         className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-sunken px-2 text-xs text-muted hover:bg-hover hover:text-fg",
+          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-sunken/85 px-2 text-xs text-muted shadow-[var(--rim-top)] transition-colors hover:bg-hover hover:text-fg",
           props.className,
         )}
       >
-        <WarningIcon size={12} className="text-warn-text" />
-        <span>Machine offline</span>
+        <WarningIcon size={12} className="shrink-0 text-warn-text" />
+        <span className={props.compact ? "sr-only @min-[480px]:not-sr-only" : undefined}>Machine offline</span>
       </button>
     );
   }
@@ -70,10 +70,10 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
   const recent = status.recentSafetyEvents.slice(-5).reverse();
 
   const statusToneClass = halted
-    ? "border-danger/35 bg-danger-soft text-danger-text"
+    ? "border-danger/35 bg-danger-soft text-danger-text shadow-[var(--rim-top)]"
     : lease
-      ? "border-warn-line bg-warn-soft text-warn-text"
-      : "border-line bg-sunken text-muted hover:bg-hover hover:text-fg";
+      ? "border-warn-line bg-warn-soft text-warn-text shadow-[var(--rim-top)]"
+      : "border-line bg-sunken/85 text-muted shadow-[var(--rim-top)] hover:bg-hover hover:text-fg";
 
   const statusLabel = halted
     ? "Machine Halted"
@@ -89,9 +89,11 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
         <Popover.Trigger asChild>
           <button
             type="button"
+            title={statusLabel}
             aria-label={`Machine control status: ${statusLabel}`}
             className={cn(
-              "inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors",
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-150",
+              props.compact ? "max-w-[92px] @min-[480px]:max-w-[120px] @min-[720px]:max-w-[180px]" : "max-w-[140px] @min-[720px]:max-w-[180px]",
               statusToneClass,
             )}
           >
@@ -102,9 +104,9 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
                 halted ? "bg-danger" : lease ? "bg-warn" : "bg-ok",
               )}
             />
-            <span className="truncate">{statusLabel}</span>
+            <span className={cn("truncate", props.compact && !halted && !lease && "hidden @min-[480px]:inline")}>{statusLabel}</span>
             {heldCount > 0 ? (
-              <span className="shrink-0 rounded bg-bg/50 px-1 font-mono text-[10px]">{heldCount}</span>
+              <span className="shrink-0 rounded bg-bg/50 px-1 font-mono text-[10px] tabular-nums">{heldCount}</span>
             ) : null}
           </button>
         </Popover.Trigger>
@@ -159,7 +161,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
             <div className="mt-2 space-y-1 text-2xs text-muted">
               <div className="flex justify-between gap-2">
                 <span>Held inputs</span>
-                <span className="font-mono text-fg">{heldCount}</span>
+                <span className="font-mono text-fg tabular-nums">{heldCount}</span>
               </div>
               {lease ? (
                 <div className="flex justify-between gap-2">
@@ -170,7 +172,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
               {status.boundTarget ? (
                 <div className="flex justify-between gap-2">
                   <span>Bound process</span>
-                  <span className="truncate font-mono text-fg">
+                  <span className="truncate font-mono text-fg tabular-nums">
                     {status.boundTarget.appName ? `${status.boundTarget.appName} ` : ""}pid {status.boundTarget.pid}
                   </span>
                 </div>
@@ -184,7 +186,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
                   {recent.map((ev, idx) => (
                     <li key={`${ev.type}-${ev.id}-${ev.timestampMs}-${idx}`} className="flex items-baseline justify-between gap-2 text-2xs">
                       <span className="min-w-0 truncate text-fg">{summarizeEvent(ev)}</span>
-                      <span className="shrink-0 font-mono text-subtle">{formatEventTime(ev.timestampMs)}</span>
+                      <span className="shrink-0 font-mono text-subtle tabular-nums">{formatEventTime(ev.timestampMs)}</span>
                     </li>
                   ))}
                 </ul>
@@ -221,16 +223,20 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
           size="xs"
           variant="accent"
           loading={resetting}
+          className="shrink-0"
           aria-label="Reset machine emergency stop"
+          title="Reset machine emergency stop"
           onClick={() => void ctrl.resetEmergencyStop()}
         >
-          Reset Stop
+          <span className={props.compact ? "hidden @min-[680px]:inline" : undefined}>Reset Stop</span>
+          {props.compact ? <span aria-hidden="true" className="@min-[680px]:hidden">Reset</span> : null}
         </Button>
       ) : (
         <Button
           size="xs"
           variant="danger"
           loading={stopping}
+          className="shrink-0"
           aria-label="Emergency stop machine control"
           title="Immediately halt machine control and release held inputs"
           onClick={() => void ctrl.triggerEmergencyStop("ui_header_stop")}
@@ -262,7 +268,7 @@ export function MachineHaltedBanner(props: { className?: string }) {
     <div
       role="alert"
       className={cn(
-        "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/35 bg-danger-soft px-3.5 py-2.5 text-xs text-danger-text",
+        "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/35 bg-danger-soft px-3.5 py-2.5 text-xs text-danger-text shadow-[var(--rim-top)]",
         props.className,
       )}
     >
@@ -309,7 +315,7 @@ export function SidebarMachineRow() {
   const lease = status.activeLease;
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-raised/60 px-2 py-1">
+    <div className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-raised/65 px-2 py-1 shadow-[var(--rim-top)]">
       <div className="flex min-w-0 items-center gap-1.5 text-2xs">
         <span
           aria-hidden="true"

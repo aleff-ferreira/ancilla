@@ -90,6 +90,16 @@ function Progress(props: { run: ResearchRunView }) {
   const pending = run.runId.startsWith("pending:");
   return (
     <div className="flex flex-col gap-2">
+      <div
+        role="progressbar"
+        aria-label={run.status === "queued" ? "Queued for research" : "Research in progress"}
+        className={cn(
+          "monitor-progress-track h-1 w-full overflow-hidden rounded-full",
+          run.status === "running" && "live",
+        )}
+      >
+        {run.status === "running" ? <span className="monitor-progress-live block h-full w-full" /> : null}
+      </div>
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
         <span data-research-phase>{stopping ? STOPPING_LINE[stopping] : phaseLine(run)}</span>
         {clock.remainingMs !== null && !stopping ? (
@@ -103,11 +113,11 @@ function Progress(props: { run: ResearchRunView }) {
           ))}
         </ul>
       ) : null}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         {sources ? (
           <>
             <Tip label={SOURCES_LINE_TITLE} side="top" align="start">
-              <span tabIndex={0} aria-describedby={explainId} className="rounded-md text-xs text-subtle tabular-nums">
+              <span tabIndex={0} aria-describedby={explainId} className="inline-flex items-center rounded-md border border-line/70 bg-sunken/85 px-2 py-0.5 text-xs text-muted shadow-[var(--rim-top)] tabular-nums">
                 {sources}
               </span>
             </Tip>
@@ -180,8 +190,8 @@ function WorkerChip(props: { worker: ResearchWorkerView }) {
   return (
     <li
       className={cn(
-        "inline-flex h-[22px] max-w-full items-center gap-1.5 rounded-md px-1.5 text-2xs font-medium tabular-nums",
-        worker.state === "failed" || worker.state === "timed_out" ? "bg-danger-soft text-danger-text" : "bg-active text-muted",
+        "inline-flex h-[22px] max-w-full items-center gap-1.5 rounded-md border border-line/60 px-1.5 text-2xs font-medium shadow-[var(--rim-top)] tabular-nums",
+        worker.state === "failed" || worker.state === "timed_out" ? "border-danger/30 bg-danger-soft text-danger-text" : "bg-active/90 text-muted",
       )}
       title={`${WORKER_STATE_WORD[worker.state]}${worker.discovery ? " · discovery" : ""}`}
       data-worker-state={worker.state}

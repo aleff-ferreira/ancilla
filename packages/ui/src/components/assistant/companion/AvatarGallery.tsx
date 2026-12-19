@@ -1,8 +1,10 @@
+import { useEffect, useState } from "react";
 import type { FigureSpec } from "../../../types.js";
 import { COMPANIONS, COMPANION_GROUPS } from "./companions/catalog.js";
 import { FORMS, HUES, MOODS, SIGIL_FORMS, type AvatarMood, type AvatarSpec } from "./faces.js";
 import { Avatar } from "./Avatar.js";
 import { CATALOGUE, DEFAULT_FIGURE, SHADES, SLOTS, SLOT_LABEL, type Slot } from "./figure/parts.js";
+import { cn } from "../../ui/primitives.js";
 
 /**
  * Every face on one page. A development view for the browser demo (`demo.html?gallery=avatars&section=...`): it is how the
@@ -13,6 +15,17 @@ import { CATALOGUE, DEFAULT_FIGURE, SHADES, SLOTS, SLOT_LABEL, type Slot } from 
 
 type Section = "sigils" | "presets" | "moods" | "parts";
 
+const GALLERY_SECTIONS: ReadonlyArray<{ id: Section; label: string }> = [
+  { id: "sigils", label: "Sigils" },
+  { id: "presets", label: "Presets" },
+  { id: "moods", label: "Moods" },
+  { id: "parts", label: "Parts" },
+];
+
+function normalizeSection(value: string | null | undefined): Section {
+  return value === "presets" || value === "moods" || value === "parts" ? value : "sigils";
+}
+
 const figureSpec = (figure: FigureSpec, hue: number, glow: number, seed = 12345): AvatarSpec => ({ form: "halo", hue, glow, detail: 1, seed, look: { kind: "figure", figure } });
 
 const companionSpec = (id: string, hue: number, glow: number, seed = 12345): AvatarSpec => ({ form: "halo", hue, glow, detail: 1, seed, look: { kind: "companion", id } });
@@ -22,8 +35,8 @@ function Sigils(props: { hue: number; glow: number }) {
   const spec = (form: (typeof FORMS)[number]["form"], detail = 1, h = hue): AvatarSpec => ({ form, hue: h, glow, detail, seed: 12345 });
   return (
     <>
-      <p className="mb-6 text-sm text-muted">Each geometric sigil in each mood; then its four variants; then each hue.</p>
-      <div className="overflow-x-auto">
+      <p className="mb-5 text-sm text-muted">Each geometric sigil in each mood; then its four variants; then each hue.</p>
+      <div className="-mx-2 overflow-x-auto px-2 pb-2">
         <table className="border-separate border-spacing-x-3 border-spacing-y-3">
           <thead>
             <tr>
@@ -75,11 +88,15 @@ function Presets() {
     <>
       <p className="mb-4 text-sm text-muted">Studio companions, resting.</p>
       {COMPANION_GROUPS.map((group) => (
-        <div key={group} className="mb-6">
-          <h2 className="mb-2 text-sm font-semibold">{group}</h2>
-          <div className="flex flex-wrap gap-5" data-block={`presets-${group}`}>
+        <div key={group} className="mb-7">
+          <h2 className="mb-2.5 text-sm font-semibold text-fg">{group}</h2>
+          <div className="flex flex-wrap gap-4 sm:gap-5" data-block={`presets-${group}`}>
             {COMPANIONS.filter((c) => c.group === group).map((c) => (
-              <figure key={c.id} className="flex w-36 flex-col items-center gap-1.5" data-preset={c.id}>
+              <figure
+                key={c.id}
+                className="flex w-36 flex-col items-center gap-2 rounded-xl border border-line/65 bg-raised/60 p-2.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.05)]"
+                data-preset={c.id}
+              >
                 <div className="cp-card-stage w-full" style={{ ["--h" as string]: c.hue, ["--g" as string]: (c.glow / 100).toFixed(2) }}>
                   <Avatar spec={companionSpec(c.id, c.hue, c.glow)} name={c.name} size={120} look />
                 </div>
@@ -98,7 +115,7 @@ function Moods() {
   return (
     <>
       <p className="mb-4 text-sm text-muted">Studio companions in every mood.</p>
-      <div className="overflow-x-auto">
+      <div className="-mx-2 overflow-x-auto px-2 pb-2">
         <table className="border-separate border-spacing-x-2 border-spacing-y-2">
           <thead>
             <tr>
@@ -174,14 +191,43 @@ function Parts(props: { hue: number; glow: number }) {
 export function AvatarGallery(props: { hue?: number; glow?: number; section?: string | null }) {
   const hue = props.hue ?? 232;
   const glow = props.glow ?? 65;
-  const section: Section = props.section === "presets" || props.section === "moods" || props.section === "parts" ? props.section : "sigils";
+  const propSection = normalizeSection(props.section);
+  const [section, setSection] = useState<Section>(propSection);
+
+  useEffect(() => {
+    setSection(propSection);
+  }, [propSection]);
+
   return (
-    <div className="h-screen overflow-y-auto bg-app p-8 text-fg">
-      <h1 className="mb-1 text-lg font-semibold">The assistant's face</h1>
-      {section === "sigils" ? <Sigils hue={hue} glow={glow} /> : null}
-      {section === "presets" ? <Presets /> : null}
-      {section === "moods" ? <Moods /> : null}
-      {section === "parts" ? <Parts hue={hue} glow={glow} /> : null}
+    <div className="h-[100dvh] overflow-y-auto bg-bg p-5 text-fg sm:p-8">
+      <div className="mx-auto max-w-[1280px]">
+        <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line/70 pb-4">
+          <h1 className="text-lg font-semibold tracking-[-0.015em] text-fg">The assistant&apos;s face</h1>
+          <nav aria-label="Avatar gallery sections" className="flex flex-wrap items-center gap-1 rounded-xl border border-line/70 bg-sunken/80 p-1">
+            {GALLERY_SECTIONS.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSection(item.id)}
+                  className={cn(
+                    "h-7 rounded-lg px-3 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+                    active ? "selected-control bg-raised text-fg shadow-soft" : "text-muted hover:text-fg",
+                  )}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        </header>
+        {section === "sigils" ? <Sigils hue={hue} glow={glow} /> : null}
+        {section === "presets" ? <Presets /> : null}
+        {section === "moods" ? <Moods /> : null}
+        {section === "parts" ? <Parts hue={hue} glow={glow} /> : null}
+      </div>
     </div>
   );
 }

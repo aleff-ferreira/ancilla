@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
@@ -7,6 +7,14 @@ import { Chip, Notice } from "../assistant/parts.js";
 import { ModelPick, Pick, Row, Section, buildProviderAccountOptions, voiceProviderKey } from "../settings/layout.js";
 import { Button, Toggle } from "../ui/primitives.js";
 import { ago } from "../assistant/api.js";
+import {
+  drawAcousticRibbon2D,
+  getVoiceTelemetry,
+  isDarkThemeActive,
+  ProceduralCanvas,
+  useReducedMotionPreference,
+  useVoiceTelemetry,
+} from "../../rendering/index.js";
 import { startCall } from "./call.js";
 import { forgetVoiceStatus } from "./talk.js";
 
@@ -140,7 +148,18 @@ export function VoicePanel(props: { changed?: () => void; status?: VoiceStatusVi
       <Conversations settings={s} save={save} changed={props.changed ?? (() => {})} />
       <Section title="How it is going">
         <Row label="Time to the first word" description={currentStatus.latency.turns === 0 ? "Measured as you talk: from when you stop speaking to when the reply begins." : `Over your last ${currentStatus.latency.turns} turns. Half of them were quicker than the first number; nineteen in twenty were quicker than the second.`}>
-          <span className="text-sm text-fg">{currentStatus.latency.firstAudio.p50 === null ? "no calls yet" : `${(currentStatus.latency.firstAudio.p50 / 1000).toFixed(1)} s · ${((currentStatus.latency.firstAudio.p95 ?? currentStatus.latency.firstAudio.p50) / 1000).toFixed(1)} s`}</span>
+          {currentStatus.latency.firstAudio.p50 === null ? (
+            <span className="text-sm text-muted">no calls yet</span>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
+              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-fg">
+                p50 {(currentStatus.latency.firstAudio.p50 / 1000).toFixed(1)} s
+              </span>
+              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-muted">
+                p95 {((currentStatus.latency.firstAudio.p95 ?? currentStatus.latency.firstAudio.p50) / 1000).toFixed(1)} s
+              </span>
+            </div>
+          )}
         </Row>
       </Section>
     </div>
@@ -629,13 +648,13 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
             label="On this computer"
             description={found === null ? "Looking for Ollama, LM Studio, llama.cpp, vLLM and Jan…" : found.length === 0 ? "No model server answered at its usual address. Start one and press Detect, or type its address below." : "Model servers running here. Pick one of their models."}
           >
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {(found ?? []).flatMap((s) =>
                 s.models.length === 0
                   ? [<Chip key={s.id}>{s.label}: no model loaded</Chip>]
                   : s.models.slice(0, 8).map((m) => (
-                      <Button key={`${s.id}:${m.id}`} size="xs" variant={draft.kind === "openai" && draft.baseUrl === s.baseUrl && draft.model === m.id ? "primary" : "secondary"} onClick={() => void apply({ kind: "openai", baseUrl: s.baseUrl, model: m.id, local: true, apiKeyEnv: "" })}>
-                        {s.label} · {m.id}{m.phase ? " · " + m.phase : ""}{m.queued ? " (" + m.queued + " waiting)" : ""}
+                      <Button key={`${s.id}:${m.id}`} size="xs" className="max-w-full" variant={draft.kind === "openai" && draft.baseUrl === s.baseUrl && draft.model === m.id ? "primary" : "secondary"} onClick={() => void apply({ kind: "openai", baseUrl: s.baseUrl, model: m.id, local: true, apiKeyEnv: "" })}>
+                        <span className="truncate">{s.label} · {m.id}{m.phase ? " · " + m.phase : ""}{m.queued ? " (" + m.queued + " waiting)" : ""}</span>
                       </Button>
                     )),
               )}
@@ -719,9 +738,55 @@ function Sound(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
   const { settings, status } = props;
   const [speed, setSpeed] = useState(settings.speed);
   useEffect(() => setSpeed(settings.speed), [settings.speed]);
+  const telemetry = useVoiceTelemetry();
+  const reducedMotion = useReducedMotionPreference();
   const voices = status.voices;
   return (
     <Section title="Sound and listening">
+      <Row
+        label="Live audio spectrum"
+        description={
+          telemetry.active
+            ? telemetry.speaking
+              ? "Assistant voice output active."
+              : telemetry.listening
+                ? "Microphone input active."
+                : "Call open — waiting for speech."
+            : "Shows real microphone and voice energy while a call is active."
+        }
+      >
+        <div className="flex w-52 max-w-full items-center gap-2.5 rounded-xl border border-line/75 bg-sunken/75 px-2.5 py-1.5">
+          <span
+            aria-hidden="true"
+            className={`size-1.5 shrink-0 rounded-full ${
+              telemetry.active
+                ? telemetry.speaking
+                  ? "bg-accent"
+                  : telemetry.listening
+                    ? "bg-ok-text"
+                    : "bg-brand"
+                : "bg-subtle/40"
+            }`}
+          />
+          <ProceduralCanvas
+            width={156}
+            height={22}
+            prefer2D
+            active={telemetry.active && !reducedMotion}
+            className="block h-[22px] min-w-0 flex-1"
+            onDrawCanvas2D={(ctx, frame) => {
+              const snap = getVoiceTelemetry();
+              drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
+                width: frame.width,
+                height: frame.height,
+                darkTheme: isDarkThemeActive(),
+                phaseSec: frame.elapsedSec,
+                reducedMotion: frame.reducedMotion,
+              });
+            }}
+          />
+        </div>
+      </Row>
       <Row label="Voice" description="Pick one for each language, or let it choose a voice that speaks the language you are using.">
         <select
           aria-label="Voice"
@@ -752,7 +817,19 @@ function Sound(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
         </select>
       </Row>
       <Row label={`Speed: ${speed.toFixed(2)}×`}>
-        <input type="range" min={0.7} max={1.4} step={0.05} value={speed} aria-label="Speaking speed" onChange={(e) => setSpeed(Number(e.target.value))} onPointerUp={() => void props.save({ speed })} onKeyUp={() => void props.save({ speed })} className="w-48" />
+        <input
+          type="range"
+          min={0.7}
+          max={1.4}
+          step={0.05}
+          value={speed}
+          aria-label="Speaking speed"
+          style={{ "--v": `${Math.max(0, Math.min(100, ((speed - 0.7) / 0.7) * 100)).toFixed(1)}%` } as CSSProperties}
+          onChange={(e) => setSpeed(Number(e.target.value))}
+          onPointerUp={() => void props.save({ speed })}
+          onKeyUp={() => void props.save({ speed })}
+          className="companion-range w-48 max-w-full"
+        />
       </Row>
       <Row label="How you talk" description="Hands-free listens all the time and works out when you have finished. Push to talk listens only while you hold the button or the space bar.">
         <Pick<"hands-free" | "push-to-talk">
@@ -935,7 +1012,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
             </div>
           </Row>
           {expandedId === c.id ? (
-            <div className="mx-3 mb-2 max-h-56 overflow-y-auto rounded-lg bg-sunken px-3 py-2 text-xs text-muted space-y-1.5">
+            <div className="mx-3 mb-2 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-line/70 bg-sunken/80 px-3 py-2 text-xs text-muted">
               {utterances.length === 0 ? (
                 <div>No turns recorded in this conversation.</div>
               ) : (

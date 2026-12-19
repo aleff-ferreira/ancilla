@@ -35,11 +35,13 @@ export function NeedsYouChip(props: { count: number; onClick: () => void }) {
       type="button"
       className="crew-need-chip"
       aria-label={`Needs you: ${count} ${noun}`}
+      title={`Needs you · ${count}`}
       onClick={onClick}
     >
       <ShieldWarningIcon size={13} aria-hidden="true" />
       <span aria-hidden="true">
-        Needs you · <RollingDigits value={String(count)} />
+        <span className="hidden @min-[480px]:inline">Needs you · </span>
+        <RollingDigits value={String(count)} />
       </span>
     </button>
   );

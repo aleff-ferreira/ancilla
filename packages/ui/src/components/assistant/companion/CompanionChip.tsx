@@ -64,9 +64,9 @@ export function CompanionChip() {
               aria-label={floating ? `Stop floating ${glance.name}` : `Float ${glance.name} on screen`}
               onClick={() => controller.setPrefs({ assistantFloat: !floating })}
               className={cn(
-                "inline-flex size-7 items-center justify-center rounded-lg transition-colors",
+                "inline-flex size-7 items-center justify-center rounded-lg transition-[opacity,background-color,color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.95]",
                 floating
-                  ? "bg-accent-soft/40 text-accent-text"
+                  ? "bg-accent-soft/40 text-accent-text shadow-[var(--rim-top)]"
                   : "text-subtle opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/cc:opacity-100",
               )}
             >
@@ -81,7 +81,7 @@ export function CompanionChip() {
                 onClick={voice.talk}
                 onFocus={voice.warm}
                 className={cn(
-                  "inline-flex size-7 items-center justify-center rounded-lg transition-colors",
+                  "inline-flex size-7 items-center justify-center rounded-lg transition-[opacity,background-color,color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.95]",
                   voice.live ? "bg-danger-soft text-danger-text" : "text-subtle opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/cc:opacity-100",
                 )}
               >

@@ -309,10 +309,10 @@ function makeRun(runId: string, status: OrchestratorRunView["status"], waveCount
 }
 
 describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail, and neural flow", () => {
-  it("defines infinite continuous orbiting perimeter light without abrupt top-edge cutoffs", () => {
+  it("defines compositor-only optical edge sheen without conic-gradient perimeter repaint", () => {
     const css = loadThemeCss();
-    assert.match(css, /@property --ancilla-orbit\s*\{[\s\S]*syntax:\s*"<angle>"/);
-    assert.match(css, /@keyframes ancilla-perimeter-orbit\s*\{[\s\S]*--ancilla-orbit:\s*360deg/);
+    assert.doesNotMatch(css, /@property --ancilla-orbit/, "conic-gradient perimeter repaint must stay replaced by compositor-only sheen");
+    assert.match(css, /@keyframes ancilla-edge-sheen\s*\{[\s\S]*transform:/);
 
     for (const selector of [
       ".run-card[data-live=\"true\"]::after",
@@ -324,8 +324,8 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       const end = css.indexOf("}", idx);
       assert.ok(end !== -1, `Expected closing brace for ${selector}`);
       const block = css.slice(idx, end + 1);
-      assert.match(block, /conic-gradient\([\s\S]*from var\(--ancilla-orbit\)/, `${selector} must orbit around the full perimeter`);
-      assert.match(block, /ancilla-perimeter-orbit/, `${selector} must animate --ancilla-orbit`);
+      assert.doesNotMatch(block, /conic-gradient/, `${selector} must avoid full-card conic-gradient repaint`);
+      assert.match(block, /ancilla-edge-sheen/, `${selector} must animate via compositor-only ancilla-edge-sheen`);
     }
 
     // Orphan collapsed grey diamond must be gone: active segment indicator only applies when card is expanded
@@ -354,10 +354,11 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(css, /\.composer-shell\s*\{[\s\S]*overflow:\s*hidden/);
   });
 
-  it("renders Synaptic Silicon Neural Orb with hexagonal die, 6 dendritic-transistor traces, igniting terminals, and zero atom ellipses", () => {
+  it("renders Synaptic Silicon Neural Orb with hexagonal die, 6 dendritic-transistor traces, CSS-synchronized terminals, and zero SMIL or atom ellipses", () => {
     const html = renderToStaticMarkup(createElement(PixelLoader));
     assert.match(html, /viewBox="0 0 32 32"/);
     assert.doesNotMatch(html, /<ellipse/, "loading orb must be synaptic-transistor inspired rather than Bohr atom ellipses");
+    assert.doesNotMatch(html, /<animate/, "PixelLoader must avoid SMIL animate/animateMotion elements");
     for (const cls of [
       "pixel-loader-halo",
       "pixel-loader-ripple",
@@ -369,8 +370,8 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       "pixel-loader-synapse-net",
       "pixel-loader-trace-0",
       "pixel-loader-trace-5",
-      "pixel-loader-impulses",
       "pixel-loader-terminals",
+      "pixel-loader-terminal-glow",
       "pixel-loader-node-0",
       "pixel-loader-node-5",
       "pixel-loader-gate",
@@ -378,15 +379,24 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     ]) {
       assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing synaptic orb layer ${cls}`);
     }
-    // Every traveling charge packet starts hidden at opacity="0" so nothing parks at SVG (0,0)
-    const impulseCircles = html.match(/<circle[^>]*class="pixel-loader-impulse"[^>]*>/g) ?? [];
-    assert.ok(impulseCircles.length >= 6, "synaptic orb should animate at least 6 axonal charge packets");
-    for (const circleTag of impulseCircles) {
-      assert.match(circleTag, /opacity="0"/, `orb impulse must start hidden before animateMotion: ${circleTag}`);
-    }
+    // Every peripheral synaptic terminal uses CSS phase-offset glow with zero SMIL circles parked at (0,0)
+    const terminalGlows = html.match(/<circle[^>]*class="pixel-loader-terminal-glow"[^>]*>/g) ?? [];
+    assert.equal(terminalGlows.length, 6, "synaptic orb should render 6 terminal glow nodes");
     // Incandescent soma core uses its dedicated centered radial gradient
     assert.match(html, /id="ancilla-pl-st-[^"]+"/);
     assert.match(html, /fill="url\(#ancilla-pl-st-[^"]+\)"/);
+
+    // Reduced-motion equilibrium sets data-reduced-motion="true" on PixelLoader root
+    const origWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        matchMedia: (q: string) => ({ matches: q.includes("prefers-reduced-motion") }),
+      };
+      const rmHtml = renderToStaticMarkup(createElement(PixelLoader));
+      assert.match(rmHtml, /data-reduced-motion="true"/);
+    } finally {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
   });
 
   it("renders wave-to-wave flow bridges in PhaseRail and collapses older ended runs in CrewDockCard", () => {
@@ -568,8 +578,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         assert.match(html, /Add Executor models/);
       } else {
         assert.match(html, /orch-synapse-bus/);
-        assert.match(html, /orch-transistor-via/);
-        assert.match(html, /orch-elec-stream/);
+        assert.match(html, /data-render-tier="/, "OrchestratorBar must host ProceduralCanvas synaptic field");
         assert.match(html, /orch-flow-bus-vertical/, "OrchestratorBar must provide vertical synaptic bus for narrow split-pane containers");
         assert.match(html, /data-vertical-direction="converge"/, "narrow split-pane layout must also converge into compact Synthesis");
         assert.match(html, /orch-lead-port-r/);
@@ -577,6 +586,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         assert.match(html, /orch-flow-synth/, "OrchestratorBar must include unified Emergence Synthesis endpoint");
         assert.match(html, /orch-port-left/);
         assert.match(html, /orch-port-right/);
+        assert.doesNotMatch(html, /<animateMotion/, "OrchestratorBar must not use SMIL animateMotion");
         // Every single selected executor must appear in exact user roster order (callsign + displayLabel)
         let prevPos = -1;
         for (let i = 1; i <= count; i += 1) {
@@ -593,11 +603,6 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       }
       if (count === 8) {
         assert.doesNotMatch(html, /aria-label="Add another Executor model"/, "at 8/8 max executors, + button must be hidden");
-      }
-      // Every animated photon circle must start at opacity="0" so nothing parks visibly at SVG (0,0)
-      const photonCircles = html.match(/<circle[^>]*class="orch-photon-packet"[^>]*>/g) ?? [];
-      for (const circleTag of photonCircles) {
-        assert.match(circleTag, /opacity="0"/, `photon packet must start hidden before animateMotion: ${circleTag}`);
       }
     }
   });
@@ -672,9 +677,9 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
 
     const twoWave = renderRow(makeRun("r2", "running", 2));
     assert.match(twoWave, /data-orchestrator-flow="true"/);
-    assert.match(twoWave, /orch-wave-connector/);
-    assert.match(twoWave, /orch-transistor-via/, "live orchestrator flow should show midpoint micro-transistor vias");
-    assert.match(twoWave, /class="block h-auto w-full select-none"/, "live orchestrator SVG should preserve natural aspect ratio");
+    assert.match(twoWave, /<canvas[^>]*aria-label="Orchestrator intelligence flow/, "live orchestrator flow renders ProceduralCanvas topology");
+    assert.match(twoWave, /data-render-tier="/);
+    assert.doesNotMatch(twoWave, /<animateMotion/, "live orchestrator flow must not use SMIL animateMotion");
     assert.match(twoWave, /WAVE 1/);
     assert.match(twoWave, /WAVE 2/);
 
@@ -762,35 +767,25 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(css, /\.monitor-progress-spark/);
     assert.match(css, /\.monitor-share-sweep/);
 
-    // 1. PixelLoader uses pathLength="100" seam-free perimeter & axonal traces + synchronized terminal r animations
+    // 1. PixelLoader uses pathLength="100" seam-free perimeter & axonal traces + CSS terminal glow pulses
     const orbHtml = renderToStaticMarkup(createElement(PixelLoader));
     assert.match(orbHtml, /pathLength="100"/);
     assert.match(orbHtml, /<radialGradient id="ancilla-pl-tc-[^"]+" cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse"/);
-    assert.match(orbHtml, /attributeName="r"/);
+    assert.match(orbHtml, /pixel-loader-terminal-glow/);
 
     // 2. NeuralTopologyGraph renders unified planar Left-to-Right Lead -> All 1..8 Specialists -> Synthesis
-    //    with every staggered transistor via seated cleanly inside the open left corridor (x=136..186) and zero overlap
+    //    via ProceduralCanvas + collision-free DOM node cards in exact user roster order
     for (const count of [1, 3, 5, 6, 8]) {
       const { blueprint } = makeBlueprintFor(count);
       const graphHtml = renderToStaticMarkup(createElement(NeuralTopologyGraph, { blueprint }));
       assert.match(graphHtml, /data-topology-orientation="left-to-right"/);
       assert.match(graphHtml, new RegExp(`data-topology-executor-count="${count}"`));
+      assert.match(graphHtml, /<canvas[^>]*aria-label="Neural topology:/);
+      assert.match(graphHtml, /data-render-tier="/);
+      assert.doesNotMatch(graphHtml, /<feGaussianBlur|<animateMotion/, "NeuralTopologyGraph must not emit SVG filter/SMIL cascades");
       assert.match(graphHtml, /LEAD CORE/);
       assert.match(graphHtml, /EMERGENCE/);
       assert.match(graphHtml, /Synthesis/);
-      assert.match(graphHtml, /orch-transistor-via/);
-      const viaMatches = [...graphHtml.matchAll(/transform="rotate\(45 ([\d.]+) ([\d.]+)\)"/g)];
-      assert.equal(viaMatches.length, count, `count=${count} must place one switching via per executor`);
-      const viaCoords = viaMatches.map((m) => ({ x: Number(m[1]), y: Number(m[2]) }));
-      for (const pt of viaCoords) {
-        assert.ok(pt.x > 136 && pt.x < 186, `count=${count} via x=${pt.x} must sit cleanly inside left conduit corridor (136..186)`);
-      }
-      for (let i = 0; i < viaCoords.length; i += 1) {
-        for (let j = i + 1; j < viaCoords.length; j += 1) {
-          const dist = Math.hypot(viaCoords[i]!.x - viaCoords[j]!.x, viaCoords[i]!.y - viaCoords[j]!.y);
-          assert.ok(dist >= 10, `count=${count} vias ${i} and ${j} collided (dist=${dist.toFixed(1)})`);
-        }
-      }
       let prevIdx = -1;
       for (let i = 1; i <= count; i += 1) {
         const pos = graphHtml.indexOf(`data-topology-node-callsign="SPEC-${i}"`);
@@ -1004,7 +999,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(fullHtml, /5\/5 agents/);
     assert.doesNotMatch(fullHtml, /\+1 more/, "OrchestratorLiveFlow must NEVER truncate 5th dispatch");
     assert.doesNotMatch(fullHtml, /data-standby-roster="true"/, "full participation must not show standby strip");
-    assert.match(fullHtml, /data-edge-state="queued"/, "queued dispatches must render visible wired conduits instead of invisible 0.2 border-strong");
+    assert.match(fullHtml, /<canvas[^>]*aria-label="Orchestrator intelligence flow/, "OrchestratorLiveFlow renders ProceduralCanvas synaptic conduits");
     assert.doesNotMatch(fullHtml, /stroke-opacity="0\.2"/, "no conduit edge may drop to invisible 0.2 opacity");
     assert.match(fullHtml, /Queued/, "queued nodes in OrchestratorLiveFlow must show explicit Queued readout");
     assert.match(fullHtml, /shrink-0 truncate font-mono text-\[11px\] font-semibold text-fg">MEDGEMMA<\/span>/, "WaveSection callsign must use shrink-0 so MEDGEMMA never clips to MEDGE...");
@@ -1160,19 +1155,8 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
         assert.ok(heavy8Html.includes(`data-flow-dispatch-id="w${w}-d${i}"`), `missing w${w}-d${i} in 8x3 LiveFlow`);
       }
     }
-    const flowSvgSlice = heavy8Html.match(/<svg[^>]*aria-label="Orchestrator intelligence flow[^"]*"[\s\S]*?<\/svg>/)?.[0] ?? "";
-    assert.ok(flowSvgSlice.length > 0, "expected OrchestratorLiveFlow SVG in heavy8Html");
-    const flowVias = [...flowSvgSlice.matchAll(/transform="rotate\(45 ([\d.]+) ([\d.]+)\)"/g)].map((m) => ({
-      x: Number(m[1]),
-      y: Number(m[2]),
-    }));
-    assert.ok(flowVias.length > 0, "8x3 LiveFlow must render switching vias");
-    for (let i = 0; i < flowVias.length; i += 1) {
-      for (let j = i + 1; j < flowVias.length; j += 1) {
-        const dist = Math.hypot(flowVias[i]!.x - flowVias[j]!.x, flowVias[i]!.y - flowVias[j]!.y);
-        assert.ok(dist >= 10.5, `8x3 LiveFlow vias ${i} and ${j} collided (dist=${dist.toFixed(1)})`);
-      }
-    }
+    assert.match(heavy8Html, /<canvas[^>]*aria-label="Orchestrator intelligence flow/, "expected OrchestratorLiveFlow ProceduralCanvas in heavy8Html");
+    assert.doesNotMatch(heavy8Html, /<feGaussianBlur|<animateMotion/, "8x3 LiveFlow must avoid SVG filter/SMIL bottlenecks");
 
     // 2. Stale-blueprint immunity: removing executor #0 from draft while old blueprint is still in store
     //    must NEVER display deleted executor #0's metadata on slot #0!
@@ -1404,7 +1388,8 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     const emptyW2Html = renderRun(emptyWave2Run);
     assert.match(emptyW2Html, /5\/5 agents/);
     assert.doesNotMatch(emptyW2Html, /WAVE 2 ·/, "empty trailing wave must not render a disconnected blank column");
-    assert.match(emptyW2Html, /data-edge-state="live"/, "Wave 1 must remain wired live into Synthesis when Wave 2 has 0 dispatches");
+    assert.match(emptyW2Html, /data-orchestrator-flow="true"/);
+    assert.match(emptyW2Html, /<canvas[^>]*aria-label="Orchestrator intelligence flow/);
 
     // 6. Hidden prior-wave participants strip: when Wave 1 (5 agents) scrolls off the 3-wave canvas behind Waves 2..4
     //    (which only ran GPT-SOL, MEDGEMMA, SONNET), MEDGEMMA-2 & ASTRA must appear in data-prior-wave-roster (NOT standby!)

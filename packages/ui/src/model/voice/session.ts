@@ -113,6 +113,32 @@ function micSilent(label: string): string {
   return `Ancilla is getting no sound at all from the microphone${which}. Check that it is not muted and is the one you speak into. You can still type.`;
 }
 
+const MIC_BAND_FREQS = [140, 240, 400, 680, 1150, 1950, 3300, 5600] as const;
+const MIC_SAMPLE_RATE = 16_000;
+const MIC_GOERTZEL_COEFFS = MIC_BAND_FREQS.map((freq) => 2 * Math.cos((2 * Math.PI * freq) / MIC_SAMPLE_RATE));
+
+function computeMicSpectrum(pcm: Int16Array, out: number[]): void {
+  const n = pcm.length;
+  if (n === 0) {
+    out.fill(0);
+    return;
+  }
+  const invScale = 1 / (32768 * n * 0.25);
+  for (let b = 0; b < MIC_GOERTZEL_COEFFS.length; b++) {
+    const coeff = MIC_GOERTZEL_COEFFS[b]!;
+    let s1 = 0;
+    let s2 = 0;
+    for (let i = 0; i < n; i++) {
+      const s0 = (pcm[i] as number) + coeff * s1 - s2;
+      s2 = s1;
+      s1 = s0;
+    }
+    const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    const mag = Math.sqrt(Math.max(0, power)) * invScale;
+    out[b] = Math.min(1, mag);
+  }
+}
+
 export class CallSession {
   private state: CallView;
   private readonly listeners = new Set<() => void>();
@@ -125,6 +151,8 @@ export class CallSession {
   private reconnects = 0;
   private sessionId: string | null = null;
   private micLevel = 0;
+  private readonly micBands = new Array<number>(8).fill(0);
+  private readonly combinedBands = new Array<number>(8).fill(0);
   private echoCancelled = false;
   private micSettled = false;
   private helloSent = false;
@@ -172,6 +200,19 @@ export class CallSession {
   /** How loud the person (from the microphone) and the assistant (from the speakers) are now, each 0 to 1. */
   levels(): { mic: number; voice: number } {
     return { mic: this.state.muted ? 0 : this.micLevel, voice: this.player?.level() ?? 0 };
+  }
+
+  /** Real-time mic and assistant speaker levels plus 8-band spectral energy, each 0 to 1. */
+  spectrum(): { mic: number; voice: number; bands: readonly number[] } {
+    const mic = this.state.muted ? 0 : this.micLevel;
+    const pSpec = this.player?.spectrum?.();
+    const voice = pSpec ? pSpec.voice : (this.player?.level() ?? 0);
+    for (let i = 0; i < 8; i++) {
+      const mb = mic > 0.002 ? (this.micBands[i] ?? 0) : 0;
+      const vb = voice > 0.002 && pSpec ? (pSpec.bands[i] ?? 0) : 0;
+      this.combinedBands[i] = Math.max(mb, vb);
+    }
+    return { mic, voice, bands: this.combinedBands };
   }
 
   // -------------------------------------------------------------------------------------------------------------------
@@ -421,6 +462,11 @@ export class CallSession {
   private onMicFrame(pcm: Int16Array, rms: number, reportedPeak?: number): void {
     const peak = framePeakInt16(pcm, reportedPeak);
     this.micLevel = Math.min(1, rms * 6);
+    if (!this.state.muted && !this.closing && this.micLevel > 0.004) {
+      computeMicSpectrum(pcm, this.micBands);
+    } else {
+      this.micBands.fill(0);
+    }
     this.listenForSilence(peak);
     if (this.closing || this.state.muted || this.state.micPaused) return;
     if (this.state.status !== "ready") {
@@ -488,6 +534,8 @@ export class CallSession {
 
   private releaseMachine(): void {
     this.micLevel = 0;
+    this.micBands.fill(0);
+    this.combinedBands.fill(0);
     this.clearPreReady();
     this.mic?.stop();
     this.mic = null;
@@ -554,7 +602,10 @@ export class CallSession {
 
   setMuted(on: boolean): void {
     if (on === this.state.muted) return;
-    if (on) this.clearPreReady();
+    if (on) {
+      this.clearPreReady();
+      this.micBands.fill(0);
+    }
     this.set({ ...this.state, muted: on, talking: false, ...(on ? {} : { micPaused: false, micPausedReason: null }) });
     this.sendMessage({ type: "mute", on });
   }

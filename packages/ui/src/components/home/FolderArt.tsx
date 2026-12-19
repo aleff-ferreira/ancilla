@@ -1,5 +1,6 @@
 import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useState, type CSSProperties } from "react";
+import { useReducedMotionPreference } from "../../rendering/index.js";
 import { Logo } from "../ui/primitives.js";
 
 const FOLDER_GEOMETRY = {
@@ -29,7 +30,7 @@ const FLAP_DEFLECTION_DEGREES = { rest: -14, hover: -42, open: -56 } as const;
 const BACKDROP_PLATE_STYLE: CSSProperties = {
   borderRadius: "25px",
   backgroundColor: "var(--folder-back)",
-  boxShadow: "inset 0 0 6px 2px oklch(1 0 0 / 0.30)",
+  boxShadow: "inset 0 1px 0 oklch(1 0 0 / 0.34), inset 0 0 8px 1px oklch(1 0 0 / 0.16), 0 14px 28px -14px oklch(0 0 0 / 0.36)",
 };
 
 function IllustratedPageSheet() {
@@ -77,7 +78,9 @@ function FolderFrontFlap({
 }
 
 export function FolderArt({ onActivate, label }: { onActivate?: () => void; label: string }) {
-  const isReducedMotionPreferred = useReducedMotion();
+  const motionReduced = useReducedMotion();
+  const capabilityReduced = useReducedMotionPreference();
+  const isReducedMotionPreferred = Boolean(motionReduced || capabilityReduced);
   const [pointerHovered, setPointerHovered] = useState(false);
   const [openedByUser, setOpenedByUser] = useState(false);
 

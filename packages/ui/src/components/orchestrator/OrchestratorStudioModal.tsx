@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useApp, useController } from "../../app/context.js";
 import {
   EXECUTOR_MODE_OPTIONS,
@@ -9,7 +9,6 @@ import {
   ORCHESTRATOR_REGIME_OPTIONS,
   ORCHESTRATOR_STRATEGIES,
   ORCHESTRATOR_VERIFICATION_OPTIONS,
-  ensembleFromBlueprint,
   filterOrchestratorCatalog,
   formatContextCompact,
   formatHardwareFleetBadges,
@@ -19,15 +18,12 @@ import {
   resolveOrchestratorEnsemble,
   resolveOrchestratorHasWorkspace,
   selectionRefKey,
-  shortExecutionModeLabel,
   type CatalogFilterCategory,
   type OrchestratorDraftState,
-  type ResolvedOrchestratorEnsemble,
 } from "../../model/orchestrator.js";
 import type {
   OrchestratorCatalogEntry,
   OrchestratorExecutorMode,
-  OrchestratorTeamBlueprint,
 } from "../../types.js";
 import {
   ArrowsClockwiseIcon,
@@ -47,6 +43,11 @@ import {
 } from "./orchestratorIcons.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Spinner, cn } from "../ui/primitives.js";
+import { NeuralTopologyGraph } from "./NeuralTopologyGraph.js";
+
+export { NeuralTopologyGraph };
+
+const MAX_INLINE_FLEET_BADGES = 4;
 
 const FILTER_TABS: ReadonlyArray<{ id: CatalogFilterCategory; label: string }> = [
   { id: "all", label: "All Models" },
@@ -56,503 +57,6 @@ const FILTER_TABS: ReadonlyArray<{ id: CatalogFilterCategory; label: string }> =
   { id: "specialists", label: "Specialists" },
   { id: "visual", label: "Visual" },
 ];
-
-function truncateLabel(text: string, maxChars: number): string {
-  const clean = text.trim();
-  if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, maxChars - 1).replace(/[-_\s]+$/, "")}…`;
-}
-
-function evalHorizontalCubic(
-  sx: number,
-  sy: number,
-  cx: number,
-  ex: number,
-  ey: number,
-  t: number,
-): { x: number; y: number } {
-  const u = 1 - t;
-  const x = u * u * u * sx + 3 * u * u * t * cx + 3 * u * t * t * cx + t * t * t * ex;
-  const y = u * u * u * sy + 3 * u * u * t * sy + 3 * u * t * t * ey + t * t * t * ey;
-  return { x, y };
-}
-
-/**
- * Unified Left-to-Right Living Neural Topology Graph illustrating the exact flow across all panels:
- *   [LEAD CORE] ---> [ALL 1..8 SELECTED EXECUTORS in exact user roster order] ---> [EMERGENCE Synthesis]
- *
- * 100% planar at every ensemble size (1..8) with zero tier-splitting, zero crossing wires,
- * non-colliding staggered micro-transistor switching gates, photonic energy packets, and
- * cross-family verification resonance links.
- */
-export function NeuralTopologyGraph({
-  blueprint,
-  ensemble,
-  strategyLabel,
-}: {
-  blueprint?: OrchestratorTeamBlueprint | null;
-  ensemble?: ResolvedOrchestratorEnsemble | null;
-  strategyLabel?: string;
-}) {
-  const rawUid = useId();
-  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, "") || "topo";
-  const edgeGradId = `orch-edge-grad-${uid}`;
-  const convGradId = `orch-conv-grad-${uid}`;
-  const glowId = `orch-topo-glow-${uid}`;
-  const leadAuraId = `orch-topo-aura-${uid}`;
-  const synthAuraId = `orch-topo-synth-${uid}`;
-  const gridPatId = `orch-topo-grid-${uid}`;
-
-  const resolved = ensemble ?? (blueprint ? ensembleFromBlueprint(blueprint) : null);
-  if (!resolved) return null;
-
-  const execs = resolved.executors;
-  const count = execs.length;
-  const width = 580;
-  const dense = count >= 6;
-  const nodeH = dense ? 34 : 38;
-  const rowPitch = dense ? 40 : 46;
-  const topPad = 30;
-  const botPad = 18;
-  const height = Math.max(138, topPad + botPad + Math.max(1, count) * rowPitch);
-  const midY = height / 2;
-
-  const leadW = 128;
-  const leadX = 72; // x: 8..136
-  const execW = 216;
-  const centerX = 294; // x: 186..402
-  const synthW = 120;
-  const synthX = 512; // x: 452..572
-
-  const totalStackH = Math.max(0, (count - 1) * rowPitch);
-  const startY = midY - totalStackH / 2;
-
-  const execPositions = execs.map((ex, idx) => ({
-    ex,
-    idx,
-    x: centerX,
-    y: startY + idx * rowPitch,
-  }));
-
-  const modeColor = (mode: OrchestratorExecutorMode): string =>
-    mode === "visual"
-      ? "var(--warn)"
-      : mode === "pure-inference"
-        ? "var(--ion)"
-        : mode === "workspace-write"
-          ? "var(--brand)"
-          : "var(--cyber)";
-
-  const resolvedStrategyShort =
-    strategyLabel ??
-    ORCHESTRATOR_STRATEGIES.find((s) => s.value === resolved.strategy)?.short ??
-    "Adaptive";
-
-  return (
-    <div
-      className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-3 py-2.5"
-      data-topology-orientation="left-to-right"
-      data-topology-executor-count={count}
-    >
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="block h-auto w-full select-none"
-        role="img"
-        aria-label={`Neural topology: ${resolved.lead.displayLabel} orchestrating ${count} executor model${count === 1 ? "" : "s"} into Synthesis`}
-      >
-        <defs>
-          <pattern id={gridPatId} width="18" height="18" patternUnits="userSpaceOnUse">
-            <circle cx="9" cy="9" r="0.65" fill="var(--cyber)" opacity="0.13" />
-          </pattern>
-          <linearGradient id={edgeGradId} x1={leadX + leadW / 2} y1={midY} x2={centerX - execW / 2} y2={midY} gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.95" />
-            <stop offset="52%" stopColor="var(--cyber)" stopOpacity="0.95" />
-            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.92" />
-          </linearGradient>
-          <linearGradient id={convGradId} x1={centerX + execW / 2} y1={midY} x2={synthX - synthW / 2} y2={midY} gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--cyber)" stopOpacity="0.88" />
-            <stop offset="58%" stopColor="var(--ok)" stopOpacity="0.92" />
-            <stop offset="100%" stopColor="var(--brand-text)" stopOpacity="0.95" />
-          </linearGradient>
-          <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="2.2" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
-          <radialGradient id={leadAuraId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.26" />
-            <stop offset="62%" stopColor="var(--cyber)" stopOpacity="0.08" />
-            <stop offset="100%" stopColor="var(--brand)" stopOpacity="0" />
-          </radialGradient>
-          <radialGradient id={synthAuraId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--ok)" stopOpacity="0.24" />
-            <stop offset="62%" stopColor="var(--cyber)" stopOpacity="0.08" />
-            <stop offset="100%" stopColor="var(--ok)" stopOpacity="0" />
-          </radialGradient>
-        </defs>
-
-        {/* Subtle silicon-die micro-substrate */}
-        <rect x="0" y="0" width={width} height={height} fill={`url(#${gridPatId})`} opacity="0.72" />
-
-        {/* Ambient energy fields around Lead & Emergence nuclei */}
-        <ellipse cx={leadX} cy={midY} rx={leadW * 0.68} ry={34} fill={`url(#${leadAuraId})`} className="orch-nucleus-halo" />
-        <ellipse cx={synthX} cy={midY} rx={synthW * 0.68} ry={32} fill={`url(#${synthAuraId})`} />
-
-        {/* Center stage column caption */}
-        <text
-          x={centerX}
-          y={14}
-          textAnchor="middle"
-          fill="var(--fg-subtle)"
-          fontSize="8.5"
-          fontWeight="600"
-          letterSpacing="0.07em"
-          fontFamily="var(--font-mono)"
-        >
-          {count > 0 ? `ENSEMBLE SPECIALISTS (${count})` : "ENSEMBLE SPECIALISTS"}
-        </text>
-
-        {/* Cross-family verification vertical micro-resonance bridges between adjacent distinct-family specialists */}
-        {execPositions.length >= 2 &&
-          execPositions.slice(0, -1).map((top, idx) => {
-            const bot = execPositions[idx + 1]!;
-            if (top.ex.executionMode === "visual" || bot.ex.executionMode === "visual") return null;
-            if (top.ex.family === bot.ex.family) return null;
-            const y1 = top.y + nodeH / 2;
-            const y2 = bot.y - nodeH / 2;
-            const my = (y1 + y2) / 2;
-            return (
-              <g key={`cross-${top.ex.key}-${bot.ex.key}`}>
-                <line
-                  x1={centerX}
-                  y1={y1}
-                  x2={centerX}
-                  y2={y2}
-                  stroke="var(--ok)"
-                  strokeOpacity="0.6"
-                  strokeWidth="1.25"
-                  strokeDasharray="2 2"
-                  className="orch-verify-arc"
-                />
-                <circle cx={centerX} cy={my} r={1.8} fill="var(--ok)" opacity="0.88" />
-              </g>
-            );
-          })}
-
-        {/* Primary Planar Conduits: Lead -> Executor (fan-out) and Executor -> Synthesis (convergence) */}
-        {execPositions.map(({ ex, x, y, idx }) => {
-          const sx = leadX + leadW / 2;
-          const exLeft = x - execW / 2;
-          const cx = (sx + exLeft) / 2;
-          const fanoutPath = `M ${sx} ${midY} C ${cx} ${midY}, ${cx} ${y}, ${exLeft} ${y}`;
-
-          const sx2 = x + execW / 2;
-          const exSynth = synthX - synthW / 2;
-          const cx2 = (sx2 + exSynth) / 2;
-          const convergePath = `M ${sx2} ${y} C ${cx2} ${y}, ${cx2} ${midY}, ${exSynth} ${midY}`;
-
-          // Place switching gate diamonds in a clean planar transistor column inside the open left corridor [136..186]
-          // where the cubic Bezier fanout has already separated (>25px spacing even at 8 executors)
-          const gateT = count === 1 ? 0.5 : 0.64;
-          const viaPt = evalHorizontalCubic(sx, midY, cx, exLeft, y, gateT);
-
-          const stroke = modeColor(ex.executionMode);
-          const delay = `${(idx * 0.28).toFixed(2)}s`;
-          const convDelay = `${(idx * 0.28 + 0.55).toFixed(2)}s`;
-          const returnDelay = `${(idx * 0.34 + 1.05).toFixed(2)}s`;
-
-          return (
-            <g key={`edge-${ex.key}`}>
-              {/* Left Fan-Out Conduit (Lead -> Specialist) */}
-              <path
-                d={fanoutPath}
-                fill="none"
-                stroke={`url(#${edgeGradId})`}
-                strokeWidth="4.2"
-                strokeOpacity="0.15"
-                strokeLinecap="round"
-              />
-              <path
-                d={fanoutPath}
-                fill="none"
-                stroke={`url(#${edgeGradId})`}
-                strokeWidth="1.2"
-                strokeOpacity="0.68"
-                strokeLinecap="round"
-              />
-              <path
-                d={fanoutPath}
-                fill="none"
-                stroke={`url(#${edgeGradId})`}
-                strokeWidth="1.65"
-                strokeLinecap="round"
-                className={cn("orch-elec-stream", idx % 2 === 1 && "orch-elec-stream-alt")}
-              />
-
-              {/* Micro-transistor switching gate diamond seated in unobstructed left conduit corridor */}
-              <rect
-                x={viaPt.x - 2.2}
-                y={viaPt.y - 2.2}
-                width="4.4"
-                height="4.4"
-                rx="0.85"
-                transform={`rotate(45 ${viaPt.x} ${viaPt.y})`}
-                fill="var(--bg-raised)"
-                stroke={stroke}
-                strokeWidth="1.05"
-                className="orch-transistor-via"
-              />
-
-              {/* Outbound photonic packet (Lead -> Specialist) */}
-              <circle
-                r="2.4"
-                fill="var(--photon-core)"
-                stroke="var(--cyber)"
-                strokeWidth="0.85"
-                opacity="0"
-                filter={`url(#${glowId})`}
-                className="orch-photon-packet"
-              >
-                <animateMotion dur="1.8s" begin={delay} repeatCount="indefinite" path={fanoutPath} />
-                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.88;1" dur="1.8s" begin={delay} repeatCount="indefinite" />
-              </circle>
-
-              {/* Return feedback resonance spark (Specialist -> Lead) */}
-              <circle r="1.45" fill={stroke} opacity="0" className="orch-photon-packet">
-                <animateMotion
-                  dur="3.0s"
-                  begin={returnDelay}
-                  repeatCount="indefinite"
-                  calcMode="linear"
-                  keyPoints="1;0"
-                  keyTimes="0;1"
-                  path={fanoutPath}
-                />
-                <animate attributeName="opacity" values="0;0.84;0.84;0" keyTimes="0;0.12;0.88;1" dur="3.0s" begin={returnDelay} repeatCount="indefinite" />
-              </circle>
-
-              {/* Right Convergence Conduit (Specialist -> Synthesis) */}
-              <path
-                d={convergePath}
-                fill="none"
-                stroke={`url(#${convGradId})`}
-                strokeWidth="3.6"
-                strokeOpacity="0.12"
-                strokeLinecap="round"
-              />
-              <path
-                d={convergePath}
-                fill="none"
-                stroke={`url(#${convGradId})`}
-                strokeWidth="1.15"
-                strokeOpacity="0.58"
-                strokeLinecap="round"
-              />
-              <path
-                d={convergePath}
-                fill="none"
-                stroke={`url(#${convGradId})`}
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                className={cn("orch-elec-stream", idx % 2 === 0 && "orch-elec-stream-alt")}
-              />
-              <circle
-                r="2.0"
-                fill="var(--photon-core)"
-                stroke="var(--ok)"
-                strokeWidth="0.75"
-                opacity="0"
-                filter={`url(#${glowId})`}
-                className="orch-photon-packet"
-              >
-                <animateMotion dur="2.1s" begin={convDelay} repeatCount="indefinite" path={convergePath} />
-                <animate attributeName="opacity" values="0;0.95;0.95;0" keyTimes="0;0.12;0.88;1" dur="2.1s" begin={convDelay} repeatCount="indefinite" />
-              </circle>
-            </g>
-          );
-        })}
-
-        {/* Left: Sculpted Silicon-Neural Lead Coordinator Nucleus */}
-        <g transform={`translate(${leadX}, ${midY})`}>
-          <title>{`Orchestrator Lead: ${resolved.lead.displayLabel}`}</title>
-          <rect
-            x={-leadW / 2 - 3}
-            y={-23}
-            width={leadW + 6}
-            height={46}
-            rx={13}
-            fill="none"
-            stroke="var(--brand)"
-            strokeOpacity="0.34"
-            strokeWidth="1.2"
-            className="orch-nucleus-halo"
-          />
-          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke="var(--cyber)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke="var(--brand)" strokeOpacity="0.48" strokeWidth="1.2" strokeLinecap="round" />
-          <rect
-            x={-leadW / 2}
-            y={-20}
-            width={leadW}
-            height={40}
-            rx={10}
-            fill="var(--bg-raised)"
-            stroke="var(--brand)"
-            strokeWidth="1.45"
-          />
-          <circle cx={-leadW / 2 + 12} cy={-6.5} r={2.6} fill="var(--brand)" filter={`url(#${glowId})`} className="orch-spark-node" />
-          <text x={-leadW / 2 + 20} y={-3.5} fill="var(--brand-text)" fontSize="8.8" fontWeight="700" letterSpacing="0.06em" fontFamily="var(--font-mono)">
-            LEAD CORE
-          </text>
-          <text x={-leadW / 2 + 11} y={12} fill="var(--fg)" fontSize="10.4" fontWeight="600" fontFamily="var(--font-mono)">
-            {truncateLabel(resolved.lead.displayLabel, 15)}
-          </text>
-          <circle cx={leadW / 2} cy={0} r={2.9} fill="var(--brand)" stroke="var(--bg-raised)" strokeWidth="0.8" filter={`url(#${glowId})`} />
-        </g>
-
-        {/* Center: ALL Selected Executor Specialist Nodes (1..8 in exact user setup order) */}
-        {execPositions.map(({ ex, x, y }) => {
-          const stroke = modeColor(ex.executionMode);
-          const shortMode = shortExecutionModeLabel(ex.executionMode);
-          const topTextY = dense ? -3 : -3.5;
-          const botTextY = dense ? 10.5 : 11.5;
-          const dotY = dense ? -6 : -6.5;
-          return (
-            <g
-              key={`node-${ex.key}`}
-              transform={`translate(${x}, ${y})`}
-              data-topology-node-callsign={ex.callsign}
-            >
-              <title>{`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortMode})`}</title>
-              <rect
-                x={-execW / 2}
-                y={-nodeH / 2}
-                width={execW}
-                height={nodeH}
-                rx={8.5}
-                fill="var(--bg-raised)"
-                stroke={stroke}
-                strokeWidth="1.25"
-                strokeOpacity="0.9"
-              />
-              {/* Docked left input & right output synaptic terminals */}
-              <circle cx={-execW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" />
-              <circle cx={execW / 2} cy={0} r={2.2} fill={stroke} stroke="var(--bg-raised)" strokeWidth="0.6" />
-
-              {/* Top row: mode beacon + Callsign left, Mode tag right */}
-              <circle cx={-execW / 2 + 11} cy={dotY} r={2.4} fill={stroke} filter={`url(#${glowId})`} />
-              <text
-                x={-execW / 2 + 19}
-                y={topTextY}
-                fill="var(--fg)"
-                fontSize={dense ? "9.6" : "10.2"}
-                fontWeight="600"
-                fontFamily="var(--font-mono)"
-              >
-                {truncateLabel(ex.callsign, 18)}
-              </text>
-              <text
-                x={execW / 2 - 9}
-                y={topTextY}
-                textAnchor="end"
-                fill={stroke}
-                fontSize="8.6"
-                fontWeight="600"
-                fontFamily="var(--font-mono)"
-              >
-                {shortMode}
-              </text>
-
-              {/* Bottom row: model displayLabel */}
-              <text
-                x={-execW / 2 + 11}
-                y={botTextY}
-                fill="var(--fg-subtle)"
-                fontSize={dense ? "8.6" : "9"}
-                fontWeight="500"
-                fontFamily="var(--font-mono)"
-              >
-                {truncateLabel(ex.displayLabel, 29)}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Right: Sculpted Emergent Synthesis Core */}
-        <g transform={`translate(${synthX}, ${midY})`}>
-          <title>{`Emergent Synthesis (${resolvedStrategyShort})`}</title>
-          <line x1={-16} y1={-22.5} x2={-16} y2={-19.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={-22.5} x2={0} y2={-19.5} stroke="var(--brand)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={-22.5} x2={16} y2={-19.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={-16} y1={19.5} x2={-16} y2={22.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={0} y1={19.5} x2={0} y2={22.5} stroke="var(--brand)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <line x1={16} y1={19.5} x2={16} y2={22.5} stroke="var(--ok)" strokeOpacity="0.44" strokeWidth="1.2" strokeLinecap="round" />
-          <rect
-            x={-synthW / 2}
-            y={-20}
-            width={synthW}
-            height={40}
-            rx={10}
-            fill="var(--bg-raised)"
-            stroke={count > 0 ? "var(--ok)" : "var(--border-strong)"}
-            strokeWidth={count > 0 ? "1.35" : "1.15"}
-            strokeDasharray={count === 0 ? "3 3" : undefined}
-          />
-          <circle
-            cx={-synthW / 2}
-            cy={0}
-            r={2.8}
-            fill={count > 0 ? "var(--ok)" : "var(--border-strong)"}
-            stroke="var(--bg-raised)"
-            strokeWidth="0.8"
-            filter={count > 0 ? `url(#${glowId})` : undefined}
-          />
-          <text
-            x={0}
-            y={-3.5}
-            textAnchor="middle"
-            fill={count > 0 ? "var(--ok-text)" : "var(--fg-subtle)"}
-            fontSize="8.8"
-            fontWeight="700"
-            letterSpacing="0.06em"
-            fontFamily="var(--font-mono)"
-          >
-            EMERGENCE
-          </text>
-          <text
-            x={0}
-            y={12}
-            textAnchor="middle"
-            fill={count > 0 ? "var(--fg)" : "var(--fg-muted)"}
-            fontSize="10.4"
-            fontWeight="600"
-            fontFamily="var(--font-mono)"
-          >
-            {count > 0 ? "Synthesis" : "Standby"}
-          </text>
-        </g>
-
-        {count === 0 ? (
-          <text
-            x={centerX}
-            y={midY + 4}
-            textAnchor="middle"
-            fill="var(--fg-subtle)"
-            fontSize="10.5"
-            fontFamily="var(--font-sans)"
-          >
-            Select 1+ Executor models on the left
-          </text>
-        ) : null}
-      </svg>
-    </div>
-  );
-}
 
 function CapabilityPills({ entry }: { entry: OrchestratorCatalogEntry }) {
   const effectiveCtx = entry.profile.effectiveContextLength ?? entry.profile.contextWindowTokens;
@@ -596,14 +100,14 @@ function CapabilityPills({ entry }: { entry: OrchestratorCatalogEntry }) {
         <span
           key={p.label}
           className={cn(
-            "inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium",
+            "inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
             p.tone === "brand"
-              ? "bg-brand-soft text-brand-text"
+              ? "border-brand-line/35 bg-brand-soft text-brand-text"
               : p.tone === "cyber"
-                ? "bg-cyber-soft text-cyber-text"
+                ? "border-cyber-line/35 bg-cyber-soft text-cyber-text"
                 : p.tone === "warn"
-                  ? "bg-warn-soft text-warn-text"
-                  : "bg-sunken text-subtle",
+                  ? "border-warn-line/40 bg-warn-soft text-warn-text"
+                  : "border-line/60 bg-sunken text-subtle",
           )}
         >
           {p.label}
@@ -645,12 +149,12 @@ export function OrchestratorStrategyControls({
   const activeHedge = draft.hedgePolicy ?? "adaptive-voi";
 
   return (
-    <div className="flex flex-col gap-3.5 rounded-xl border border-line/70 bg-raised/60 p-4">
+    <div className="flex flex-col gap-3.5 rounded-xl border border-line/75 bg-raised/70 p-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.05)]">
       <div className="flex flex-col gap-1.5">
         <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
           Orchestration Strategy
         </span>
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
           {ORCHESTRATOR_STRATEGIES.map((st) => (
             <button
               key={st.value}
@@ -658,10 +162,10 @@ export function OrchestratorStrategyControls({
               onClick={() => onUpdate({ strategy: st.value })}
               title={st.description}
               className={cn(
-                "rounded-lg border px-2.5 py-2 text-left transition-colors",
+                "rounded-lg border px-2.5 py-2 text-left transition-[background-color,border-color,color,transform] duration-150 ease-out active:scale-[0.985]",
                 draft.strategy === st.value
-                  ? "border-brand-line bg-brand-soft/65 text-fg"
-                  : "border-line/70 bg-sunken/50 text-muted hover:border-line-strong hover:text-fg",
+                  ? "border-brand-line bg-brand-soft/65 text-fg shadow-[inset_0_1px_0_oklch(1_0_0/0.06)]"
+                  : "border-line/70 bg-sunken/50 text-muted hover:border-line-strong hover:bg-sunken/80 hover:text-fg",
               )}
             >
               <div className="text-xs font-semibold">{st.label}</div>
@@ -809,22 +313,22 @@ export function OrchestratorStrategyControls({
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t border-line/60 pt-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-3">
+        <div className="min-w-0">
           <div className="text-xs font-medium text-fg">Maximum Coordination Waves</div>
           <div className="text-2xs text-subtle">Adaptive multi-wave depth before final synthesis</div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {[1, 2, 3, 4, 6, 8, 12].map((n) => (
             <button
               key={n}
               type="button"
               onClick={() => onUpdate({ maxWaves: n })}
               className={cn(
-                "inline-flex size-7 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors",
+                "inline-flex size-7 items-center justify-center rounded-lg border font-mono text-xs font-semibold tabular-nums transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.95]",
                 draft.maxWaves === n
-                  ? "border-brand bg-brand text-brand-fg"
-                  : "border-line/70 bg-sunken/60 text-muted hover:text-fg",
+                  ? "border-brand bg-brand text-brand-fg shadow-sm"
+                  : "border-line/70 bg-sunken/60 text-muted hover:border-line-strong hover:text-fg",
               )}
             >
               {n}
@@ -852,7 +356,7 @@ export function OrchestratorStudioModal() {
       title="Orchestrator Ensemble Studio"
       hideTitle
       bare
-      className="orchestrator-studio top-[5vh] flex max-h-[90vh] w-[min(1120px,calc(100vw-32px))] flex-col overflow-hidden"
+      className="orchestrator-studio top-[12px] flex max-h-[calc(100dvh-24px)] w-[min(1120px,calc(100dvw-24px))] flex-col overflow-hidden sm:top-[max(12px,4dvh)]"
     >
       <OrchestratorStudioContent />
     </Modal>
@@ -873,6 +377,7 @@ export function OrchestratorStudioContent() {
   const [category, setCategory] = useState<CatalogFilterCategory>("all");
   const [showBriefing, setShowBriefing] = useState(false);
   const [mobilePane, setMobilePane] = useState<"models" | "blueprint">("models");
+  const [fleetExpanded, setFleetExpanded] = useState(false);
 
   const filteredModels = useMemo(
     () => filterOrchestratorCatalog(catalog?.models ?? [], { query, category }),
@@ -892,6 +397,15 @@ export function OrchestratorStudioContent() {
 
   const hardware = catalog?.hardware;
   const fleetBadges = useMemo(() => (hardware ? formatHardwareFleetBadges(hardware) : []), [hardware]);
+  const hasLocalGpu = Boolean(hardware && hardware.gpuCount > 0);
+  const localGpuVramLabel =
+    hardware && typeof hardware.totalGpuVramMiB === "number" && Number.isFinite(hardware.totalGpuVramMiB) && hardware.totalGpuVramMiB > 0
+      ? ` · ${(hardware.totalGpuVramMiB / 1024).toFixed(0)} GiB`
+      : "";
+  const localGpuSummary = hasLocalGpu ? `${hardware!.gpuCount}× GPU${localGpuVramLabel}` : null;
+  const visibleFleetBadges = fleetExpanded ? fleetBadges : fleetBadges.slice(0, MAX_INLINE_FLEET_BADGES);
+  const hiddenFleetCount = Math.max(0, fleetBadges.length - MAX_INLINE_FLEET_BADGES);
+  const showTelemetryStrip = fleetBadges.length > 0 || hasLocalGpu;
   const presets = catalog?.presets ?? [];
   const strategyLabel = ORCHESTRATOR_STRATEGIES.find((st) => st.value === draft.strategy)?.short ?? "Adaptive";
   const ensemble = useMemo(
@@ -925,84 +439,112 @@ export function OrchestratorStudioContent() {
   return (
     <>
       {/* Top Studio Header */}
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line/80 bg-sunken/40 px-5 py-3.5 sm:px-6">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-brand-line/50 bg-brand-soft/80 text-brand-text shadow-[var(--shadow-soft)]">
-            <TreeStructureIcon size={18} />
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="truncate text-base font-semibold tracking-[-0.015em] text-fg">
-                Orchestrator Ensemble Studio
-              </h2>
-              <span className="hidden rounded-full border border-brand-line/40 bg-brand-soft/60 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-brand-text uppercase sm:inline-flex">
-                Emergent Multi-Model
-              </span>
+      <header className="flex shrink-0 flex-col gap-2.5 border-b border-line/80 bg-sunken/45 px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.06)] sm:px-6 sm:py-3.5">
+        {/* Row 1: Pinned Title Bar */}
+        <div className="flex min-w-0 items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-brand-line/50 bg-brand-soft/80 text-brand-text shadow-[var(--shadow-soft)]">
+              <TreeStructureIcon size={19} />
             </div>
-            <p className="mt-0.5 truncate text-xs text-muted">
-              Pick any model as Lead and pair complementary Executors. Ancilla compiles a tailored Team Synergy Blueprint automatically.
-            </p>
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="min-w-0 truncate text-sm font-semibold tracking-[-0.015em] text-fg sm:text-base">
+                  Orchestrator Ensemble Studio
+                </h2>
+                <span className="hidden shrink-0 items-center rounded-full border border-brand-line/40 bg-brand-soft/60 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider whitespace-nowrap text-brand-text uppercase sm:inline-flex">
+                  Emergent Multi-Model
+                </span>
+              </div>
+              <p className="mt-0.5 line-clamp-1 text-xs text-muted">
+                Pick any model as Lead and pair complementary Executors. Ancilla compiles a tailored Team Synergy Blueprint automatically.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {localGpuSummary ? (
+              <span className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-cyber-line/60 bg-cyber-soft/75 px-2.5 py-1 font-mono text-[11px] whitespace-nowrap text-cyber-text tabular-nums sm:inline-flex">
+                <CpuIcon size={12} className="shrink-0 text-cyber-text" />
+                {localGpuSummary}
+              </span>
+            ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="shrink-0"
+              disabled={catalogLoading}
+              onClick={() => void controller.loadOrchestratorCatalog(true)}
+            >
+              <ArrowsClockwiseIcon size={13} className={cn(catalogLoading && "animate-spin")} />
+              <span className="hidden sm:inline">Refresh</span>
+            </Button>
+            <button
+              type="button"
+              aria-label="Close Orchestrator Studio"
+              onClick={() => controller.setOrchestratorStudioOpen(false)}
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-subtle transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-fg active:scale-[0.94]"
+            >
+              <XIcon size={16} />
+            </button>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {hardware && hardware.gpuCount > 0 ? (
-            <span className="hidden items-center gap-1.5 rounded-lg border border-cyber-line/60 bg-cyber-soft/75 px-2.5 py-1 font-mono text-[11px] text-cyber-text md:inline-flex">
-              <CpuIcon size={12} className="text-cyber-text" />
-              {hardware.gpuCount}× GPU · {(hardware.totalGpuVramMiB / 1024).toFixed(0)} GiB
-            </span>
-          ) : null}
-          {fleetBadges.length > 0 ? (
-            <div className="hidden items-center gap-1.5 md:flex">
-              {fleetBadges.map((badge) => (
-                <span
-                  key={badge.hostId}
-                  data-hardware-host={badge.hostId}
-                  data-hardware-tone={badge.tone}
-                  title={badge.title}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10.5px] font-medium",
-                    badge.tone === "danger"
-                      ? "border-danger/45 bg-danger-soft/75 text-danger-text"
-                      : badge.tone === "warn"
-                        ? "border-warn-line/60 bg-warn-soft/75 text-warn-text"
-                        : badge.tone === "ok"
-                          ? "border-ok-text/30 bg-ok-soft/65 text-ok-text"
-                          : "border-line/70 bg-sunken/75 text-muted",
-                  )}
-                >
-                  {badge.label}
-                </span>
-              ))}
-            </div>
-          ) : null}
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={catalogLoading}
-            onClick={() => void controller.loadOrchestratorCatalog(true)}
+        {/* Row 2: Dedicated Fleet & Telemetry Strip */}
+        {showTelemetryStrip ? (
+          <div
+            data-telemetry-strip="true"
+            className={cn(
+              "flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2.5",
+              fleetBadges.length === 0 && "sm:hidden",
+            )}
           >
-            <ArrowsClockwiseIcon size={13} className={cn(catalogLoading && "animate-spin")} />
-            <span className="hidden sm:inline">Refresh</span>
-          </Button>
-          <button
-            type="button"
-            aria-label="Close Orchestrator Studio"
-            onClick={() => controller.setOrchestratorStudioOpen(false)}
-            className="inline-flex size-8 items-center justify-center rounded-lg text-subtle transition-colors hover:bg-hover hover:text-fg"
-          >
-            <XIcon size={16} />
-          </button>
-        </div>
+            {localGpuSummary ? (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-cyber-line/60 bg-cyber-soft/75 px-2 py-0.5 font-mono text-[10.5px] whitespace-nowrap text-cyber-text tabular-nums sm:hidden">
+                <CpuIcon size={11} className="shrink-0 text-cyber-text" />
+                {localGpuSummary}
+              </span>
+            ) : null}
+            {visibleFleetBadges.map((badge) => (
+              <span
+                key={badge.hostId}
+                data-hardware-host={badge.hostId}
+                data-hardware-tone={badge.tone}
+                title={badge.title}
+                className={cn(
+                  "inline-flex max-w-full min-w-0 items-center gap-1 rounded-lg border px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums",
+                  badge.tone === "danger"
+                    ? "border-danger/45 bg-danger-soft/75 text-danger-text"
+                    : badge.tone === "warn"
+                      ? "border-warn-line/60 bg-warn-soft/75 text-warn-text"
+                      : badge.tone === "ok"
+                        ? "border-ok-text/30 bg-ok-soft/65 text-ok-text"
+                        : "border-line/70 bg-sunken/75 text-muted",
+                )}
+              >
+                <span className="max-w-[200px] truncate">{badge.label}</span>
+              </span>
+            ))}
+            {hiddenFleetCount > 0 ? (
+              <button
+                type="button"
+                aria-expanded={fleetExpanded}
+                onClick={() => setFleetExpanded((v) => !v)}
+                className="inline-flex shrink-0 items-center rounded-lg border border-line/75 bg-raised/75 px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted tabular-nums transition-[background-color,border-color,color,transform] duration-150 hover:border-line-strong hover:bg-hover hover:text-fg active:scale-[0.97]"
+              >
+                {fleetExpanded ? "Show less" : `+${hiddenFleetCount} more`}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </header>
 
       {/* Responsive Narrow-Viewport Pane Switcher (< 1024px) */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-line/70 bg-sunken/30 px-5 py-2 lg:hidden">
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-line/70 bg-sunken/30 px-4 py-2 sm:px-5 lg:hidden">
         <button
           type="button"
           onClick={() => setMobilePane("models")}
           className={cn(
-            "flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors",
+            "flex-1 rounded-lg py-1.5 text-xs font-semibold tabular-nums transition-[background-color,color,box-shadow] duration-150",
             mobilePane === "models"
               ? "bg-brand-soft text-brand-text shadow-[inset_0_0_0_1px_var(--brand-line)]"
               : "text-muted hover:bg-hover hover:text-fg",
@@ -1014,7 +556,7 @@ export function OrchestratorStudioContent() {
           type="button"
           onClick={() => setMobilePane("blueprint")}
           className={cn(
-            "flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors",
+            "flex-1 rounded-lg py-1.5 text-xs font-semibold tabular-nums transition-[background-color,color,box-shadow] duration-150",
             mobilePane === "blueprint"
               ? "bg-cyber-soft text-cyber-text shadow-[inset_0_0_0_1px_var(--cyber-line)]"
               : "text-muted hover:bg-hover hover:text-fg",
@@ -1034,7 +576,7 @@ export function OrchestratorStudioContent() {
           )}
         >
           {/* Sticky Filter & Search Bar (optional filter — all models visible immediately) */}
-          <div className="flex shrink-0 flex-col gap-2.5 border-b border-line/60 px-5 py-3 sm:px-6">
+          <div className="flex shrink-0 flex-col gap-2.5 border-b border-line/60 px-4 py-3 sm:px-6">
             <div className="relative flex items-center">
               <MagnifyingGlassIcon size={14} className="pointer-events-none absolute left-3 text-subtle" />
               <input
@@ -1080,7 +622,7 @@ export function OrchestratorStudioContent() {
           </div>
 
           {/* Scrollable Presets + All-Available-Models List */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
             {presets.length > 0 && !query.trim() && category === "all" ? (
               <div className="mb-5">
                 <div className="mb-2 flex items-center justify-between">
@@ -1144,7 +686,7 @@ export function OrchestratorStudioContent() {
                       <h3 className="font-mono text-[11px] font-semibold tracking-[0.07em] text-muted uppercase">
                         {group.accountLabel}
                       </h3>
-                      <span className="font-mono text-[10.5px] text-subtle">
+                      <span className="font-mono text-[10.5px] text-subtle tabular-nums">
                         ({group.models.length})
                       </span>
                     </div>
@@ -1196,7 +738,7 @@ export function OrchestratorStudioContent() {
                                       : `Set ${entry.displayLabel} as Orchestrator Lead`
                                 }
                                 className={cn(
-                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40",
                                   isLead
                                     ? "border-brand bg-brand text-brand-fg shadow-sm"
                                     : "border-line/80 bg-raised text-muted hover:border-brand-line hover:text-fg",
@@ -1216,7 +758,7 @@ export function OrchestratorStudioContent() {
                                     : `Add ${entry.displayLabel} as an Executor agent`
                                 }
                                 className={cn(
-                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40",
                                   execCount > 0
                                     ? "border-cyber/70 bg-cyber-soft text-fg hover:border-cyber"
                                     : "border-line/80 bg-raised text-muted hover:border-cyber/60 hover:text-fg",
@@ -1240,7 +782,7 @@ export function OrchestratorStudioContent() {
         {/* RIGHT PANE: Live Synergy Blueprint, Roster & Execution Strategy */}
         <section
           className={cn(
-            "min-h-0 flex-1 flex-col overflow-y-auto bg-sunken/20 px-5 py-5 sm:px-6",
+            "min-h-0 flex-1 flex-col overflow-y-auto bg-sunken/20 px-4 py-4 sm:px-6 sm:py-5",
             mobilePane === "blueprint" ? "flex" : "hidden lg:flex",
           )}
         >
@@ -1302,9 +844,13 @@ export function OrchestratorStudioContent() {
               {syncedBlueprint && (syncedBlueprint.gpuSchedule.cohostPacks?.length ?? 0) > 1 ? (
                 <div
                   data-cohost-packs={syncedBlueprint.gpuSchedule.cohostPacks!.length}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyber-line/45 bg-cyber-soft/45 px-3 py-2 text-xs text-cyber-text"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyber-line/45 bg-cyber-soft/45 px-3 py-2 text-xs text-cyber-text tabular-nums"
                   title={syncedBlueprint.gpuSchedule.cohostPacks!
-                    .map((p) => `${p.packId}: ${p.groupKeys.join(" + ")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`)
+                    .map((p) =>
+                      typeof p.estimatedVramMiB === "number" && Number.isFinite(p.estimatedVramMiB) && p.estimatedVramMiB > 0
+                        ? `${p.packId}: ${p.groupKeys.join(" + ")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`
+                        : `${p.packId}: ${p.groupKeys.join(" + ")}`,
+                    )
                     .join(" | ")}
                 >
                   <span className="font-mono text-[10.5px] font-semibold uppercase">
@@ -1312,7 +858,11 @@ export function OrchestratorStudioContent() {
                   </span>
                   <span className="font-mono text-[10.5px] text-muted">
                     {syncedBlueprint.gpuSchedule.cohostPacks!
-                      .map((p) => `${p.groupKeys.join("+")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`)
+                      .map((p) =>
+                        typeof p.estimatedVramMiB === "number" && Number.isFinite(p.estimatedVramMiB) && p.estimatedVramMiB > 0
+                          ? `${p.groupKeys.join("+")} (${(p.estimatedVramMiB / 1024).toFixed(1)} GiB)`
+                          : p.groupKeys.join("+"),
+                      )
                       .join(" · ")}
                   </span>
                 </div>
@@ -1321,8 +871,8 @@ export function OrchestratorStudioContent() {
 
             {/* Active Roster (Editable Mode & Role) */}
             <div className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle tabular-nums uppercase">
                   Active Executor Roster ({ensemble.executors.length}/{ORCHESTRATOR_MAX_EXECUTORS})
                 </span>
                 {ensemble.executors.length > 0 ? (
@@ -1481,23 +1031,23 @@ export function OrchestratorStudioContent() {
       </div>
 
       {/* Clean Spacious Footer */}
-      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-sunken/40 px-6 py-3.5">
-        <div className="flex items-center gap-2 text-xs text-muted">
+      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-sunken/45 px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)] sm:px-6 sm:py-3.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted">
           {draft.orchestrator ? (
             <>
-              <span className="size-2 rounded-full bg-brand" aria-hidden="true" />
-              <span>
+              <span className="size-2 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+              <span className="truncate tabular-nums">
                 <strong>{ensemble.lead.displayLabel}</strong> leading{" "}
                 <strong>{ensemble.executors.length}</strong> executor{ensemble.executors.length === 1 ? "" : "s"}
                 {syncedBlueprint ? ` · ${syncedBlueprint.topologyName}` : blueprintLoading ? " · Compiling…" : ""}
               </span>
             </>
           ) : (
-            <span>Select a Lead and at least one Executor to arm Orchestrator Mode.</span>
+            <span className="truncate">Select a Lead and at least one Executor to arm Orchestrator Mode.</span>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button variant="ghost" size="sm" onClick={() => controller.setOrchestratorStudioOpen(false)}>
             Close
           </Button>

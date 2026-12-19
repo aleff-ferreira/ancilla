@@ -73,6 +73,7 @@ export function PhaseRail(props: PhaseRailProps) {
       role="tablist"
       aria-label="Phases"
       data-wrap={wrapGrid ? "true" : undefined}
+      data-stale={stale ? "true" : undefined}
       className="crew-rail"
     >
       {phases.map((entry, idx) => {
@@ -105,7 +106,7 @@ export function PhaseRail(props: PhaseRailProps) {
               <span className="lbl">
                 <PhaseIndicatorSymbol phase={entry} stale={stale} />
                 <b>{entry.name}</b>
-                <span>{rolling(tallyText)}</span>
+                <span className="tabular-nums">{rolling(tallyText)}</span>
               </span>
               <Strip decorative size="rail" finale={finale} sheen={sheen} stale={stale} groups={matrixGroups} />
             </button>

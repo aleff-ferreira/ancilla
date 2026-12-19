@@ -345,7 +345,7 @@ function FreshThreadCleanSlate({ sessionId }: { sessionId: string }) {
 }
 
 function TranscriptSkeletonCards() {
-  return <div className="flex flex-col gap-8" aria-busy="true" aria-label="Loading thread">{[0, 1].map((i) => (<div key={i} className="flex flex-col gap-3"><div className="ml-auto h-10 w-[46%] rounded-2xl bg-hover" /><div className="h-3 w-[30%] rounded bg-hover" /><div className="h-3 w-[88%] rounded bg-hover" /><div className="h-3 w-[72%] rounded bg-hover" /></div>))}</div>;
+  return <div className="flex flex-col gap-8" aria-busy="true" aria-label="Loading thread">{[0, 1].map((i) => (<div key={i} className="flex flex-col gap-3"><div className="ml-auto h-10 w-[46%] rounded-2xl bg-hover/75" /><div className="h-3 w-[30%] rounded bg-hover/75" /><div className="h-3 w-[88%] rounded bg-hover/75" /><div className="h-3 w-[72%] rounded bg-hover/75" /></div>))}</div>;
 }
 
 interface TurnBlockPresentationProps { turn: TurnView; gates: GateMapping; answers: AnswerMapping; attachments: Record<string, AttachmentView[]>; sessionId: string; providerId?: string; isLast: boolean; followed: boolean; readOnly: boolean; speed: TurnSpeed | null; cost: TurnCost | null; }
@@ -545,7 +545,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
             {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate sessionId={sessionId} />}
           </div>
         </div>
-        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-brand-line/45 bg-raised/90 px-3 text-xs font-medium text-muted shadow-pop backdrop-blur-md transition-colors hover:border-brand-line hover:text-fg"><ArrowDownIcon size={13} /> Latest</button></div>)}
+        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-brand-line/50 bg-raised/92 px-3 text-xs font-medium text-muted shadow-pop backdrop-blur-md transition-[border-color,color,transform] duration-150 ease-out hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
       </div>
     </FileLinksContext.Provider>
   );

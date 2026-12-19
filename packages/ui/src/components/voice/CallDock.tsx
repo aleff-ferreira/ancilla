@@ -54,6 +54,16 @@ import {
 } from "../ui/icons.js";
 import { Tip } from "../ui/overlays.js";
 import { IconButton, cn } from "../ui/primitives.js";
+import {
+  drawAcousticRibbon2D,
+  getVoiceTelemetry,
+  isDarkThemeActive,
+  ProceduralCanvas,
+  publishVoiceTelemetry,
+  renderScheduler,
+  resetVoiceTelemetry,
+  useReducedMotionPreference,
+} from "../../rendering/index.js";
 import { callIsLive, closeCall, useCallSession, useCallView } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
 import { useTalk } from "./talk.js";
@@ -101,6 +111,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 interface MovableSpot {
   boxRef: RefObject<HTMLElement>;
   coords: { left: number; top: number };
+  viewport: { width: number; height: number };
   dragging: boolean;
   placement: BubblePlacement;
   onDragPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
@@ -108,6 +119,18 @@ interface MovableSpot {
   resetSpot: () => void;
   hasCustomSpot: boolean;
 }
+
+const OPTICAL_GLASS_STYLE: CSSProperties = {
+  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  boxShadow:
+    "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 16px 36px -12px oklch(0 0 0 / 0.36))",
+};
+
+const OPTICAL_PILL_STYLE: CSSProperties = {
+  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  boxShadow:
+    "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
+};
 
 function useMovableSpot(estimatedWidth: number, estimatedHeight: number): MovableSpot {
   const controller = useController();
@@ -155,14 +178,25 @@ function useMovableSpot(estimatedWidth: number, estimatedHeight: number): Movabl
     return () => observer.disconnect();
   }, [estimatedWidth, estimatedHeight]);
 
+  const effectiveEstWidth = Math.min(estimatedWidth, Math.max(180, viewport.width - 24));
+  const effectiveEstHeight = Math.min(estimatedHeight, Math.max(140, viewport.height - 24));
+
   const settled = resolveFloatingPosition({
     anchor,
     viewportWidth: viewport.width,
     viewportHeight: viewport.height,
-    boxWidth: boxSize.width,
-    boxHeight: boxSize.height,
+    boxWidth: Math.min(boxSize.width, Math.max(180, viewport.width - 24)),
+    boxHeight: Math.min(boxSize.height, Math.max(140, viewport.height - 24)),
   });
   const coords = dragCoords ?? settled;
+
+  useEffect(() => {
+    setBoxSize((prev) =>
+      prev.width === effectiveEstWidth && prev.height === effectiveEstHeight
+        ? prev
+        : { width: effectiveEstWidth, height: effectiveEstHeight },
+    );
+  }, [effectiveEstWidth, effectiveEstHeight]);
 
   const onDragPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
@@ -268,6 +302,7 @@ function useMovableSpot(estimatedWidth: number, estimatedHeight: number): Movabl
   return {
     boxRef,
     coords,
+    viewport,
     dragging: dragCoords !== null,
     placement,
     onDragPointerDown,
@@ -327,8 +362,9 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
     if (view?.approval || view?.error) setCaptionsOpen(true);
   }, [view?.approval, view?.error]);
 
-  const spot = useMovableSpot(Math.max(156, avatarSize + 28), avatarSize + 54);
-  const ring = useRing(session, live);
+  const spot = useMovableSpot(Math.min(Math.max(156, avatarSize + 28), 356), avatarSize + 54);
+  const ring = useRing(session, live, view);
+  const reducedMotion = useReducedMotionPreference();
 
   const onAvatarWheel = (event: ReactWheelEvent<HTMLElement>) => {
     if (!event.altKey && !event.ctrlKey && !event.metaKey) return;
@@ -361,14 +397,27 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
     setTypedText("");
   };
 
+  const narrowViewport = spot.viewport.width < 520;
+  const maxBubbleW = Math.max(200, Math.min(spot.placement.maxWidth, spot.viewport.width - 28));
+  const clampedNarrowLeft = (() => {
+    const desiredScreenLeft = Math.max(14, Math.min(spot.viewport.width - maxBubbleW - 14, spot.coords.left + 78 - maxBubbleW / 2));
+    return Math.round(desiredScreenLeft - spot.coords.left);
+  })();
+
   const bubblePosClass = cn(
-    "pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl bg-raised/94 p-3 shadow-panel ring-1 ring-line-strong/80 backdrop-blur-md",
-    spot.placement.side === "left" ? "right-full mr-3" : "left-full ml-3",
-    spot.placement.align === "bottom"
-      ? "bottom-2"
-      : spot.placement.align === "top"
-        ? "top-2"
-        : "top-1/2 -translate-y-1/2",
+    "pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3 ring-1 ring-line-strong/80 backdrop-blur-md",
+    narrowViewport
+      ? spot.coords.top > spot.viewport.height * 0.45
+        ? "bottom-full mb-2.5"
+        : "top-full mt-2.5"
+      : cn(
+          spot.placement.side === "left" ? "right-full mr-3" : "left-full ml-3",
+          spot.placement.align === "bottom"
+            ? "bottom-2"
+            : spot.placement.align === "top"
+              ? "top-2"
+              : "top-1/2 -translate-y-1/2",
+        ),
   );
 
   const idleSummary = glance ? chipSub(stateOf(glance), glance.needsYou) : "Ready";
@@ -383,7 +432,15 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
     >
       {/* Directional speech, status, and authorization bubble */}
       {showBubble && view ? (
-        <div style={{ width: spot.placement.maxWidth }} className={bubblePosClass} data-no-drag>
+        <div
+          style={{
+            ...OPTICAL_GLASS_STYLE,
+            width: maxBubbleW,
+            ...(narrowViewport ? { left: clampedNarrowLeft } : {}),
+          }}
+          className={bubblePosClass}
+          data-no-drag
+        >
           <div className="flex items-center justify-between gap-2 border-b border-line/55 pb-1.5">
             <div className="flex min-w-0 items-center gap-1.5 text-xs">
               <span className="truncate font-semibold text-fg">{name}</span>
@@ -476,10 +533,8 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
       {sizeOpen ? (
         <div
           data-no-drag
-          style={{ width: Math.min(284, spot.placement.maxWidth) }}
-          className={cn(
-            "pointer-events-auto mb-2 rounded-2xl bg-raised/95 p-3 shadow-panel ring-1 ring-line-strong/80 backdrop-blur-md",
-          )}
+          style={{ ...OPTICAL_GLASS_STYLE, width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
+          className="pointer-events-auto mb-2 rounded-2xl p-3 ring-1 ring-line-strong/80 backdrop-blur-md"
         >
           <AvatarSizeControls
             size={avatarSize}
@@ -554,7 +609,8 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
       {live && typingOpen && session ? (
         <form
           data-no-drag
-          className="pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-32px))] items-center gap-1.5 rounded-xl bg-raised/95 p-1.5 shadow-pop ring-1 ring-line-strong/80 backdrop-blur-md"
+          style={OPTICAL_PILL_STYLE}
+          className="pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5 ring-1 ring-line-strong/80 backdrop-blur-md"
           onSubmit={(event) => {
             event.preventDefault();
             sendTyped();
@@ -585,6 +641,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
             hasUnreadCaption={!captionsOpen && hasSpeechLines}
             typingOpen={typingOpen}
             sizeOpen={sizeOpen}
+            reducedMotion={reducedMotion}
             onToggleCaptions={() => setCaptionsOpen((v) => !v)}
             onToggleTyping={() => setTypingOpen((v) => !v)}
             onToggleSize={() => setSizeOpen((v) => !v)}
@@ -593,7 +650,8 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         ) : (
           <div
             data-no-drag
-            className="pointer-events-auto mt-1 flex items-center gap-1.5 rounded-full bg-raised/95 px-3 py-1 text-xs shadow-pop ring-1 ring-line-strong/80 backdrop-blur-md"
+            style={OPTICAL_PILL_STYLE}
+            className="pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs ring-1 ring-line-strong/80 backdrop-blur-md"
           >
             <span className="max-w-[160px] truncate text-muted">
               {view.status === "failed" ? "Call did not start" : (view.endedReason ?? "Call ended")}
@@ -645,6 +703,7 @@ function FloatingCallPill(props: {
   hasUnreadCaption: boolean;
   typingOpen: boolean;
   sizeOpen: boolean;
+  reducedMotion: boolean;
   onToggleCaptions: () => void;
   onToggleTyping: () => void;
   onToggleSize: () => void;
@@ -655,7 +714,8 @@ function FloatingCallPill(props: {
   return (
     <div
       data-no-drag
-      className="pointer-events-auto mt-1 flex items-center gap-1 rounded-full bg-raised/95 px-2 py-1 shadow-pop ring-1 ring-line-strong/80 backdrop-blur-md"
+      style={OPTICAL_PILL_STYLE}
+      className="pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1 ring-1 ring-line-strong/80 backdrop-blur-md"
     >
       <span
         aria-hidden="true"
@@ -667,6 +727,23 @@ function FloatingCallPill(props: {
       <span className="mr-0.5 max-w-[92px] truncate text-[11px] font-medium text-muted" role="status" aria-live="polite">
         {phaseLabel(view)}
       </span>
+      <ProceduralCanvas
+        width={42}
+        height={14}
+        prefer2D
+        active={!props.reducedMotion}
+        className="mx-0.5 hidden shrink-0 sm:block"
+        onDrawCanvas2D={(ctx, frame) => {
+          const snap = getVoiceTelemetry();
+          drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
+            width: frame.width,
+            height: frame.height,
+            darkTheme: isDarkThemeActive(),
+            phaseSec: frame.elapsedSec,
+            reducedMotion: frame.reducedMotion,
+          });
+        }}
+      />
 
       <Tip label={view.muted ? "Unmute microphone" : "Mute microphone"}>
         <IconButton
@@ -778,8 +855,9 @@ function FloatingIdlePill(props: {
   return (
     <div
       data-no-drag
+      style={OPTICAL_PILL_STYLE}
       className={cn(
-        "pointer-events-auto mt-1 flex items-center gap-1 rounded-full bg-raised/92 px-2.5 py-1 shadow-pop ring-1 ring-line-strong/75 backdrop-blur-md transition-opacity",
+        "pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 ring-1 ring-line-strong/75 backdrop-blur-md transition-opacity",
         props.sizeOpen || needs ? "opacity-100" : "opacity-85 group-hover/float:opacity-100",
       )}
     >
@@ -856,7 +934,8 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
   usePushToTalkSpace(session, view, live);
 
   const spot = useMovableSpot(expanded ? 440 : 364, expanded ? 560 : 380);
-  const ring = useRing(session, live);
+  const ring = useRing(session, live, view);
+  const reducedMotion = useReducedMotionPreference();
   const last = view.metrics[view.metrics.length - 1];
   const activeTasks = view.tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "waiting");
   const name = glance?.name ?? "Assistant";
@@ -868,10 +947,12 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       ref={spot.boxRef}
       aria-label={`Call with ${name}`}
       onClickCapture={spot.onClickCapture}
-      style={{ left: spot.coords.left, top: spot.coords.top }}
+      style={{ ...OPTICAL_GLASS_STYLE, left: spot.coords.left, top: spot.coords.top }}
       className={cn(
-        "fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl bg-raised/96 shadow-panel ring-1 ring-line backdrop-blur-md",
-        expanded ? "h-[min(640px,calc(100vh-32px))] w-[min(440px,calc(100vw-32px))]" : "w-[min(368px,calc(100vw-32px))]",
+        "fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl ring-1 ring-line-strong/75 backdrop-blur-md",
+        expanded
+          ? "h-[min(640px,calc(100dvh-24px))] w-[min(440px,calc(100vw-24px))]"
+          : "max-h-[calc(100dvh-24px)] w-[min(368px,calc(100vw-24px))]",
       )}
     >
       <header
@@ -973,6 +1054,27 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
           ) : null}
         </div>
       </header>
+
+      {live ? (
+        <div className="border-b border-line/45 bg-sunken/35 px-3.5 py-1">
+          <ProceduralCanvas
+            height={22}
+            prefer2D
+            active={!reducedMotion}
+            className="block h-[22px] w-full"
+            onDrawCanvas2D={(ctx, frame) => {
+              const snap = getVoiceTelemetry();
+              drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
+                width: frame.width,
+                height: frame.height,
+                darkTheme: isDarkThemeActive(),
+                phaseSec: frame.elapsedSec,
+                reducedMotion: frame.reducedMotion,
+              });
+            }}
+          />
+        </div>
+      ) : null}
 
       {sizeOpen ? (
         <div className="border-b border-line/60 bg-sunken/45 px-3.5 py-2.5" data-no-drag>
@@ -1384,25 +1486,60 @@ function Ended(props: { view: CallView; onClose: () => void; onAgain: () => void
   );
 }
 
-/** Moves the face's aura with the sound on the line: the microphone's level and the voice's, polled once a frame. */
-function useRing(session: CallSession | null, live: boolean) {
+/** Moves the face's aura and shared voice telemetry with real line energy, coordinated by `renderScheduler`. */
+function useRing(session: CallSession | null, live: boolean, view: CallView | null) {
   const ref = useRef<HTMLDivElement>(null);
+  const reducedMotion = useReducedMotionPreference();
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
   useEffect(() => {
     const el = ref.current;
-    if (!session || !el || !live || typeof window === "undefined" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return undefined;
-    let frame = 0;
+    if (!session || !el || !live || reducedMotion || typeof window === "undefined") {
+      if (el) {
+        el.style.setProperty("--mic", "0");
+        el.style.setProperty("--voice", "0");
+      }
+      resetVoiceTelemetry();
+      return undefined;
+    }
+
     let mic = 0;
     let voice = 0;
-    const tick = () => {
-      const now = session.levels();
-      mic += (now.mic - mic) * 0.35;
-      voice += (now.voice - voice) * 0.35;
-      el.style.setProperty("--mic", mic.toFixed(3));
-      el.style.setProperty("--voice", voice.toFixed(3));
-      frame = requestAnimationFrame(tick);
+    const smoothBands = new Float32Array(8);
+
+    const task = renderScheduler.register({
+      element: el,
+      priority: 2,
+      active: true,
+      onFrame: () => {
+        const spec = session.spectrum();
+        mic += (spec.mic - mic) * 0.35;
+        voice += (spec.voice - voice) * 0.35;
+        for (let i = 0; i < 8; i++) {
+          const target = spec.bands[i] ?? 0;
+          smoothBands[i] = (smoothBands[i] ?? 0) + (target - (smoothBands[i] ?? 0)) * 0.4;
+        }
+        el.style.setProperty("--mic", mic.toFixed(3));
+        el.style.setProperty("--voice", voice.toFixed(3));
+        const curView = viewRef.current;
+        publishVoiceTelemetry({
+          micRms: mic < 0.002 ? 0 : mic,
+          voiceRms: voice < 0.002 ? 0 : voice,
+          bands: smoothBands,
+          active: true,
+          speaking: Boolean(curView?.phase === "speaking" && !curView.ducked && voice > 0.01),
+          listening: Boolean(curView?.heard || mic > 0.015),
+        });
+      },
+    });
+
+    return () => {
+      task.dispose();
+      el.style.setProperty("--mic", "0");
+      el.style.setProperty("--voice", "0");
+      resetVoiceTelemetry();
     };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [session, live]);
+  }, [session, live, reducedMotion]);
   return ref;
 }
