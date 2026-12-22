@@ -4,6 +4,7 @@ import type { ProviderIsolationTier } from "../providers/types.js";
 import type {
   AgentFamily,
   AtomicClaim,
+  ClaimJudgment,
   CompiledExecutorSpec,
   EvidenceSourceRef,
   ExecutorMode,
@@ -17,6 +18,17 @@ import type {
   VerificationVerdict,
 } from "./types.js";
 import type { HarborVerificationSummary, TaintTag } from "./txnTypes.js";
+
+/** Strict JSON Schema for the Lead's judgment of which claims agree or conflict. */
+export const ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["same", "conflicts"],
+  properties: {
+    same: { type: "array", items: { type: "array", items: { type: "string" } } },
+    conflicts: { type: "array", items: { type: "array", items: { type: "string" } } },
+  },
+} as const;
 
 /** Strict JSON Schema for structured independent verification verdicts (`outputSchema` / `--json-schema`). */
 export const ORCHESTRATOR_VERDICT_JSON_SCHEMA = {
@@ -320,6 +332,36 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
     }
   }
   return fallbackObj;
+}
+
+/**
+ * Reads the Lead's claim judgment, keeping only pairs of known claims from different artifacts. A pair listed as
+ * both agreeing and conflicting counts as conflicting. Returns null when the reply is not a judgment.
+ */
+export function parseClaimJudgment(
+  text: string,
+  claims: ReadonlyArray<{ claimId: string; artifactId: string }>,
+): ClaimJudgment | null {
+  const parsed = tryParseJsonObject(text);
+  if (!parsed || !Array.isArray(parsed["same"]) || !Array.isArray(parsed["conflicts"])) return null;
+  const artifactOf = new Map(claims.map((c) => [c.claimId, c.artifactId]));
+  const pairsOf = (groups: readonly unknown[]): Array<[string, string]> => {
+    const pairs: Array<[string, string]> = [];
+    for (const group of groups) {
+      if (!Array.isArray(group)) continue;
+      const ids = group.filter((id): id is string => typeof id === "string" && artifactOf.has(id));
+      for (let i = 0; i < ids.length; i += 1) {
+        for (let j = i + 1; j < ids.length; j += 1) {
+          if (artifactOf.get(ids[i]!) !== artifactOf.get(ids[j]!)) pairs.push([ids[i]!, ids[j]!]);
+        }
+      }
+    }
+    return pairs;
+  };
+  const conflicts = pairsOf(parsed["conflicts"]);
+  const conflicting = new Set(conflicts.map((pair) => [...pair].sort().join("|")));
+  const same = pairsOf(parsed["same"]).filter((pair) => !conflicting.has([...pair].sort().join("|")));
+  return { judged: claims.map((c) => c.claimId), same, conflicts };
 }
 
 function escapeRegExp(text: string): string {

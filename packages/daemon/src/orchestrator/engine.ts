@@ -3,6 +3,7 @@ import { classifyProviderIsolationProfile } from "../providers/types.js";
 import {
   CrossInhibitoryStoppingGuard,
   LyapunovProgressGuard,
+  collectJudgeableClaims,
   computeCompetencePosterior,
   createBudgetLedger,
   evaluateVerificationVoC,
@@ -12,17 +13,20 @@ import {
   recordBudgetUsage,
 } from "./calibration.js";
 import {
+  ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA,
   ORCHESTRATOR_VERDICT_JSON_SCHEMA,
   buildBlackboardArtifact,
   buildOrchestratorWaveJsonSchema,
   isActionableVerificationIssue,
   isIndependentVerification,
   isPureVisualUpscaler,
+  parseClaimJudgment,
   parseWaveDecision,
   stripThinkBlocks,
 } from "./parse.js";
 import { planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
 import {
+  buildClaimJudgePrompt,
   buildExecutorTaskPrompt,
   buildOrchestratorWavePrompt,
   buildSynthesisPrompt,
@@ -48,12 +52,14 @@ import type {
   TxnWorktreeLease,
 } from "./txnTypes.js";
 import type {
+  ClaimJudgment,
   ClaimPoolSummary,
   CompiledExecutorSpec,
   ExecutorMode,
   ExecutorPlacementHint,
   ExecutorRunRequest,
   ExecutorRunResult,
+  FaultLineRecord,
   ModelLocality,
   OrchestratorAgentSelection,
   OrchestratorArtifact,
@@ -1313,13 +1319,40 @@ function buildAutoVerificationDecision(
   };
 }
 
+/** Longest a claim judgment may run before findings are matched by wording instead. */
+const CLAIM_JUDGE_TIMEOUT_MS = 120_000;
+
+/** Identifies a conflict by who disagrees: fault-line IDs are positional and shift as claims are regrouped. */
+function faultLineKey(fault: FaultLineRecord): string {
+  return [...fault.opposingArtifactIds].sort().join("|");
+}
+
+/**
+ * An open high-severity conflict that no debate has taken up. A conflict involving a debate's own output has
+ * had its round: debating it again would repeat the same disagreement every wave.
+ */
+function isDebatableFaultLine(
+  view: Pick<OrchestratorRunView, "waves">,
+  fault: FaultLineRecord,
+  attemptedFaultKeys: ReadonlySet<string>,
+): boolean {
+  if (fault.status === "resolved" || fault.severity !== "high" || attemptedFaultKeys.has(faultLineKey(fault))) {
+    return false;
+  }
+  return !view.waves.some(
+    (w) =>
+      w.kind === "debate" &&
+      w.dispatches.some((d) => d.artifactId && fault.opposingArtifactIds.includes(d.artifactId)),
+  );
+}
+
 function buildAutoFaultLineDebateDecision(
   view: OrchestratorRunView,
   claimPool: ClaimPoolSummary | null | undefined,
   executors: readonly CompiledExecutorSpec[],
-  attemptedFaultLineIds: ReadonlySet<string>,
+  attemptedFaultKeys: ReadonlySet<string>,
   maxDispatches: number,
-): { decision: OrchestratorWaveDecision; addressedFaultLineId: string } | null {
+): { decision: OrchestratorWaveDecision; addressedFaultKey: string } | null {
   if (!claimPool || maxDispatches < 2) return null;
   const nonVisual = executors.filter((e) => e.executionMode !== "visual");
   if (nonVisual.length < 2) return null;
@@ -1333,9 +1366,7 @@ function buildAutoFaultLineDebateDecision(
 
   const targetFault = claimPool.faultLines.find(
     (f) =>
-      f.status !== "resolved" &&
-      f.severity === "high" &&
-      !attemptedFaultLineIds.has(f.faultLineId) &&
+      isDebatableFaultLine(view, f, attemptedFaultKeys) &&
       f.opposingArtifactIds.length >= 2 &&
       !f.opposingArtifactIds.some((id) => unresolvedVerifyTargets.has(id)),
   );
@@ -1363,7 +1394,7 @@ function buildAutoFaultLineDebateDecision(
   if (chosenExecs.length < 2) return null;
 
   return {
-    addressedFaultLineId: targetFault.faultLineId,
+    addressedFaultKey: faultLineKey(targetFault),
     decision: {
       thought: `Open high-severity fault line ${targetFault.faultLineId} ("${targetFault.topic}") separates ${targetFault.opposingArtifactIds.join(" vs ")}; launching targeted dialectical arbitration.`,
       action: "debate",
@@ -1419,6 +1450,7 @@ function computePriorityVerificationState(params: {
   attemptedVerifyArtifactIds: ReadonlySet<string>;
   unavailableAgentKeys: ReadonlySet<string>;
   budgetLedger: OrchestratorBudgetLedger;
+  judgment: ClaimJudgment | null;
 }): {
   claimPool: ClaimPoolSummary;
   priorityVerifyIds: Set<string>;
@@ -1434,6 +1466,7 @@ function computePriorityVerificationState(params: {
     attemptedVerifyArtifactIds,
     unavailableAgentKeys,
     budgetLedger,
+    judgment,
   } = params;
   const claimPool = poolBlackboardClaims({
     blackboard: view.blackboard,
@@ -1441,6 +1474,7 @@ function computePriorityVerificationState(params: {
     waves: view.waves,
     getCalibration: deps.getCalibration,
     hasWorkspace: input.hasWorkspace,
+    judgment,
   });
   view.claimPool = claimPool;
 
@@ -1809,15 +1843,15 @@ export function evaluateSynthesisCoherence(params: {
   }
 
   const artById = new Map(blackboard.map((a) => [a.artifactId, a]));
-  const nonFalsifiedUnshared = (claimPool?.unsharedEvidence ?? []).filter(
-    (u) => u.corroborationStatus !== "falsified",
-  );
+  // Only single-source findings that something has checked must appear. Requiring an unchecked claim would
+  // push one agent's mistake into the answer; the Lead is free to leave it out.
+  const requiredUnshared = (claimPool?.unsharedEvidence ?? []).filter((u) => u.corroborationStatus === "verified");
   let totalUnsharedWeight = 0;
   let recalledUnsharedWeight = 0;
   let groundedUnsharedWeight = 0;
   const missingUnshared: string[] = [];
 
-  for (const ue of nonFalsifiedUnshared) {
+  for (const ue of requiredUnshared) {
     const art = artById.get(ue.artifactId);
     const hasLocator = ue.sourceLocators.some((l) => !l.startsWith("harbor:"));
     const isSubstantiveHeadings =
@@ -2314,18 +2348,74 @@ export async function runOrchestratorEngine(
     streamUpdatePending = false;
   };
 
+  // The Lead's latest judgment of which findings agree or conflict; wording decides wherever it is silent.
+  let claimJudgment: ClaimJudgment | null = null;
+  let judgedClaimsSignature = "";
+  const poolClaims = (): ClaimPoolSummary =>
+    poolBlackboardClaims({
+      blackboard: view.blackboard,
+      blueprint,
+      waves: view.waves,
+      getCalibration: deps.getCalibration,
+      hasWorkspace: input.hasWorkspace,
+      judgment: claimJudgment,
+    });
+  const refreshClaimJudgment = async (): Promise<void> => {
+    // Only the coordinated team has agents to compare; the single and handoff regimes avoid extra Lead calls.
+    if (
+      !deps.judgeClaims ||
+      tm.getRegime() !== "coordinated-team" ||
+      config.strategy === "fast-delegate" ||
+      signal.aborted ||
+      budgetLedger.exceeded
+    ) {
+      return;
+    }
+    const claims = collectJudgeableClaims(view.blackboard);
+    const signature = claims.map((c) => `${c.claimId} ${c.statement}`).join("\n");
+    if (new Set(claims.map((c) => c.artifactId)).size < 2 || signature === judgedClaimsSignature) return;
+    judgedClaimsSignature = signature;
+    try {
+      const res = await deps.judgeClaims({
+        kind: "judge-claims",
+        prompt: buildClaimJudgePrompt(input.prompt, claims),
+        orchestrator: blueprint.orchestrator,
+        jsonSchema: ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA as unknown as Record<string, unknown>,
+        expectJsonSchema: true,
+        timeoutMs: Math.min(config.orchestratorTimeoutMs, CLAIM_JUDGE_TIMEOUT_MS),
+        signal,
+      });
+      if (res.usage) {
+        view.usage = addUsage(view.usage, res.usage);
+        recordBudgetUsage(budgetLedger, {
+          usage: res.usage,
+          locality: blueprint.orchestrator.locality,
+          isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+          family: blueprint.orchestrator.profile.family,
+        });
+      }
+      tm.recordCost("coordination", res.usage?.totalTokens ?? 0, 1);
+      const parsed = parseClaimJudgment(res.text, claims);
+      if (!parsed) {
+        deps.log?.("orchestrator: claim judgment was unusable; matching findings by wording.");
+        return;
+      }
+      claimJudgment = parsed;
+      view.claimPool = poolClaims();
+      deps.onEvent?.("claims_judged", { claims: claims.length, same: parsed.same.length, conflicts: parsed.conflicts.length });
+    } catch (err) {
+      deps.log?.(
+        `orchestrator: claim judgment failed (${err instanceof Error ? err.message : String(err)}); matching findings by wording.`,
+      );
+    }
+  };
+
   const emitUpdate = (): void => {
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
     if (view.blackboard.length > 0) {
-      view.claimPool = poolBlackboardClaims({
-        blackboard: view.blackboard,
-        blueprint,
-        waves: view.waves,
-        getCalibration: deps.getCalibration,
-        hasWorkspace: input.hasWorkspace,
-      });
+      view.claimPool = poolClaims();
     }
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
@@ -2356,13 +2446,7 @@ export async function runOrchestratorEngine(
     streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
     if (view.blackboard.length > 0) {
-      view.claimPool = poolBlackboardClaims({
-        blackboard: view.blackboard,
-        blueprint,
-        waves: view.waves,
-        getCalibration: deps.getCalibration,
-        hasWorkspace: input.hasWorkspace,
-      });
+      view.claimPool = poolClaims();
     }
     view.convergence = computeConvergenceMetrics(view);
     view.synergiesTriggered = computeTriggeredSynergies(view);
@@ -2384,7 +2468,7 @@ export async function runOrchestratorEngine(
   const promoteMutex = new AsyncMutex();
   const attemptedVerifyArtifactIds = new Set<string>();
   const attemptedRefineVerificationIds = new Set<string>();
-  const attemptedFaultLineIds = new Set<string>();
+  const attemptedFaultKeys = new Set<string>();
   const stoppingGuard = new CrossInhibitoryStoppingGuard();
   const seenStoppingSourceLocators = new Set<string>();
   const lastClaimPolarityByKey = new Map<string, string>();
@@ -3048,6 +3132,8 @@ export async function runOrchestratorEngine(
 
     for (let synthCycle = 0; synthCycle < 3; synthCycle += 1) {
       for (; ; waveNum += 1) {
+        // Compare the last wave's findings before anything is decided from them.
+        await refreshClaimJudgment();
         if (waveNum > config.maxWaves) {
           const activeBoardForGrace = view.blackboard.filter((a) => isArtifactActive(a));
           const unresolvedForGrace = findUnresolvedVerifications(view).filter((v) =>
@@ -3070,7 +3156,7 @@ export async function runOrchestratorEngine(
             }),
           );
           const hasOpenHighFaultGrace =
-            (view.claimPool?.faultLines.some((f) => f.status !== "resolved" && f.severity === "high") ?? false);
+            (view.claimPool?.faultLines.some((f) => isDebatableFaultLine(view, f, attemptedFaultKeys)) ?? false);
           const canUseContradictionGraceWave =
             graceWavesUsed < MAX_CONTRADICTION_GRACE_WAVES &&
             config.verificationPolicy !== "off" &&
@@ -3401,6 +3487,7 @@ export async function runOrchestratorEngine(
               attemptedVerifyArtifactIds,
               unavailableAgentKeys: currentUnavailableAgentKeys,
               budgetLedger,
+              judgment: claimJudgment,
             });
             const autoRefine = buildAutoRefinementDecision(view, blueprint.executors, attemptedRefineVerificationIds, {
               includeIssuesFound: hasActionableIssues(view, verifyState.claimPool),
@@ -3429,11 +3516,11 @@ export async function runOrchestratorEngine(
                 view,
                 verifyState.claimPool,
                 blueprint.executors,
-                attemptedFaultLineIds,
+                attemptedFaultKeys,
                 maxWaveDispatches,
               );
               if (autoFaultDebate) {
-                attemptedFaultLineIds.add(autoFaultDebate.addressedFaultLineId);
+                attemptedFaultKeys.add(autoFaultDebate.addressedFaultKey);
                 deterministicFallback = autoFaultDebate.decision;
               }
             }
@@ -3621,6 +3708,7 @@ export async function runOrchestratorEngine(
         attemptedVerifyArtifactIds,
         unavailableAgentKeys: currentUnavailableAgentKeys,
         budgetLedger,
+        judgment: claimJudgment,
       });
       const priorityVerifyIds = verifyState.priorityVerifyIds;
       const hasUnauditedUncertainArtifact = priorityVerifyIds.size > 0;
@@ -3680,11 +3768,11 @@ export async function runOrchestratorEngine(
           view,
           verifyState.claimPool,
           blueprint.executors,
-          attemptedFaultLineIds,
+          attemptedFaultKeys,
           maxWaveDispatches,
         );
         if (autoFaultDebate) {
-          attemptedFaultLineIds.add(autoFaultDebate.addressedFaultLineId);
+          attemptedFaultKeys.add(autoFaultDebate.addressedFaultKey);
           decision = autoFaultDebate.decision;
         }
       }
@@ -3791,8 +3879,8 @@ export async function runOrchestratorEngine(
         unresolvedVerifications.length === 0 &&
         tm.certifyCompletionValidity().valid
       ) {
-        const openHighFaults = verifyState.claimPool.faultLines.filter(
-          (f) => f.status !== "resolved" && f.severity === "high",
+        const openHighFaults = verifyState.claimPool.faultLines.filter((f) =>
+          isDebatableFaultLine(view, f, attemptedFaultKeys),
         ).length;
         const missingNow = enforceSelectedParticipation
           ? getUnutilizedSelectedExecutors({
@@ -4394,6 +4482,7 @@ export async function runOrchestratorEngine(
             isVisual: rec.mode === "visual",
             waveKind: rec.costCategory === "preparation" ? "hedge" : waveKind,
             perspective: rec.perspective ?? null,
+            threadContext: input.threadContext,
           });
 
           const useIsolatedWorktree = Boolean(
@@ -6064,13 +6153,8 @@ export async function runOrchestratorEngine(
       const activePrimaryArtifacts = tm
         .getActiveArtifacts()
         .filter((a) => a.verifiedArtifactId === null && a.costCategory !== "preparation");
-      const synthClaimPool = poolBlackboardClaims({
-        blackboard: view.blackboard,
-        blueprint,
-        waves: view.waves,
-        getCalibration: deps.getCalibration,
-        hasWorkspace: input.hasWorkspace,
-      });
+      await refreshClaimJudgment();
+      const synthClaimPool = poolClaims();
       view.claimPool = synthClaimPool;
 
       const canBypassPeerHandoff = ((): boolean => {
@@ -6212,7 +6296,7 @@ export async function runOrchestratorEngine(
                 `Your previous draft failed coherence validation:`,
                 ...initialCoherence.detectedIssues.map((iss) => `- ${iss}`),
                 ``,
-                `Rewrite the synthesis strictly by problem space (eliminating per-agent/artifact headings), integrating all grounded unshared evidence items and addressing high-severity fault lines.`,
+                `Rewrite the synthesis strictly by problem space (eliminating per-agent/artifact headings), integrating the verified unshared evidence items named above and addressing high-severity fault lines.`,
                 ``,
                 `Previous Draft:`,
                 finalSynthesis.slice(0, 6000),
@@ -6386,15 +6470,7 @@ export async function runOrchestratorEngine(
     }
 
     const activeArts = view.blackboard.filter((a) => isArtifactActive(a));
-    const finalClaimPool =
-      view.claimPool ??
-      poolBlackboardClaims({
-        blackboard: view.blackboard,
-        blueprint,
-        waves: view.waves,
-        getCalibration: deps.getCalibration,
-        hasWorkspace: input.hasWorkspace,
-      });
+    const finalClaimPool = view.claimPool ?? poolClaims();
     view.claimPool = finalClaimPool;
 
     if (enforceSelectedParticipation) {

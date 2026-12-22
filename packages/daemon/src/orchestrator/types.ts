@@ -682,6 +682,14 @@ export interface ClaimClusterSummary {
   status: "corroborated" | "unshared-grounded" | "contested" | "falsified";
 }
 
+/** Which reported findings agree or cannot both be true, as the Lead judged them by meaning. */
+export interface ClaimJudgment {
+  /** Claim IDs the judgment covered; other claims are matched by their wording. */
+  judged: string[];
+  same: Array<[string, string]>;
+  conflicts: Array<[string, string]>;
+}
+
 export interface ClaimPoolSummary {
   clusters: ClaimClusterSummary[];
   unsharedEvidence: UnsharedEvidenceItem[];
@@ -881,7 +889,7 @@ export interface OrchestratorWaveDecision {
 }
 
 export interface OrchestratorControlRequest {
-  kind: "plan" | "synthesize";
+  kind: "plan" | "synthesize" | "judge-claims";
   prompt: string;
   orchestrator: CompiledOrchestratorSpec;
   timeoutMs: number;
@@ -1025,6 +1033,8 @@ export interface OrchestratorEngineInput {
 
 export interface OrchestratorEngineDeps {
   callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
+  /** Lead call that matches findings by meaning; without it, or when it fails, they are matched by wording. */
+  judgeClaims?(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
   runExecutor(req: ExecutorRunRequest): Promise<ExecutorRunResult>;
   onUpdate(view: OrchestratorRunView): void;
   onCheckpoint(view: OrchestratorRunView): Promise<void>;

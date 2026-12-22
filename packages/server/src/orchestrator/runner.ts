@@ -638,7 +638,7 @@ export interface OrchestratorRunnerHost {
     modelId: string;
     usage: TokenUsage;
     durationMs: number;
-    kind: "plan" | "synthesize" | "executor";
+    kind: "plan" | "synthesize" | "judge-claims" | "executor";
   }): void;
   fetchImpl?: typeof fetch;
   clock?: TurnClock;
@@ -1993,8 +1993,10 @@ export class MultiProviderOrchestratorRunner {
   }
 
   async callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse> {
-    const planJsonSchema =
-      req.kind === "plan" && req.expectJsonSchema
+    // Planning and claim judgments are short structured turns: schema-enforced and without long reasoning.
+    const isStructured = req.kind === "plan" || req.kind === "judge-claims";
+    const controlJsonSchema =
+      isStructured && req.expectJsonSchema
         ? (req.jsonSchema ??
           (req.executors && req.executors.length > 0
             ? buildOrchestratorWaveJsonSchema(req.executors)
@@ -2003,23 +2005,22 @@ export class MultiProviderOrchestratorRunner {
 
     const direct = this.host.getDirectOpenAiEndpoint(req.orchestrator.providerId, req.orchestrator.accountId);
     if (direct) {
-      const isPlan = req.kind === "plan";
       const startedAtMs = Date.now();
       const ctxTokens = req.orchestrator.profile.contextWindowTokens ?? 65_536;
       const maxTokens = clampRoundMaxTokens(
-        isPlan ? 6144 : 10240,
+        req.kind === "synthesize" ? 10240 : 6144,
         ctxTokens,
         Math.ceil(req.prompt.length / 3),
       );
-      const effort = isPlan ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort;
+      const effort = isStructured ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort;
       let usageRecorded = false;
       const result = await this.directChatCompletion({
         endpoint: direct,
         modelId: req.orchestrator.modelId,
         prompt: req.prompt,
         maxTokens,
-        jsonSchema: planJsonSchema,
-        suppressThinking: isPlan,
+        jsonSchema: controlJsonSchema,
+        suppressThinking: isStructured,
         reasoningEffort: effort ?? null,
         onUsage: (usage) => {
           usageRecorded = true;
@@ -2064,11 +2065,11 @@ export class MultiProviderOrchestratorRunner {
       control: true,
       mode: "pure-inference",
       workspaceAccess: "read-only",
-      jsonSchema: planJsonSchema,
-      expectJsonObject: expectPlanJson,
+      jsonSchema: controlJsonSchema,
+      expectJsonObject: isStructured && Boolean(req.expectJsonSchema),
       disableWeb: true,
       prompt: req.prompt,
-      reasoningEffort: isPlan ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,
+      reasoningEffort: isStructured ? planReasoningEffortFor(req.orchestrator) : req.orchestrator.reasoningEffort,
       timeoutMs: attempt1TimeoutMs,
       signal: req.signal,
       label: `orchestrator (${req.kind})`,
@@ -2103,7 +2104,7 @@ export class MultiProviderOrchestratorRunner {
         control: true,
         mode: "pure-inference",
         workspaceAccess: "read-only",
-        jsonSchema: planJsonSchema,
+        jsonSchema: controlJsonSchema,
         expectJsonObject: expectPlanJson,
         disableWeb: true,
         prompt: retryPrompt,

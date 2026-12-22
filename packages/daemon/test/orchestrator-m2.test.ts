@@ -833,7 +833,19 @@ describe("M2 Collective-Intelligence Orchestration Engine & Coherent Synthesis",
       createdAt: "2026-12-01T00:00:01Z",
     });
 
-    const pool = poolBlackboardClaims({ blackboard: [a1, a2], blueprint });
+    // Only a checked finding is mandatory in the answer: an independent peer verified A1.
+    const a1Audit = buildBlackboardArtifact({
+      artifactId: "A3",
+      wave: 2,
+      dispatchId: "d3",
+      executor: blueprint.executors[1]!,
+      mode: "read-only",
+      taskTitle: "Audit A1",
+      rawText: "Verdict: verified",
+      verifyArtifactId: "A1",
+      createdAt: "2026-12-01T00:00:02Z",
+    });
+    const pool = poolBlackboardClaims({ blackboard: [a1, a2, a1Audit], blueprint });
     const synthPrompt = buildSynthesisPrompt({
       blueprint,
       objective: "Synthesize lineage mechanism",
@@ -1418,7 +1430,19 @@ describe("M2 Collective-Intelligence Orchestration Engine & Coherent Synthesis",
       verifyArtifactId: null,
       createdAt: "2026-12-01T00:00:02Z",
     });
-    const cohPool = poolBlackboardClaims({ blackboard: [conciseArt, peerArt, peerArtCorroborate], blueprint });
+    // Only a checked finding is mandatory in the answer: an independent peer verified the header bypass.
+    const conciseAudit = buildBlackboardArtifact({
+      artifactId: "A4",
+      wave: 2,
+      dispatchId: "d4",
+      executor: qwenEx!,
+      mode: "pure-inference",
+      taskTitle: "Audit variant call",
+      rawText: "Verdict: verified",
+      verifyArtifactId: "A1",
+      createdAt: "2026-12-01T00:00:03Z",
+    });
+    const cohPool = poolBlackboardClaims({ blackboard: [conciseArt, peerArt, peerArtCorroborate, conciseAudit], blueprint });
 
     const midSynergyReport = evaluateSynthesisCoherence({
       synthesisText: [

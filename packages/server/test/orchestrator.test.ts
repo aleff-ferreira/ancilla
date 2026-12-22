@@ -3546,11 +3546,15 @@ describe("CALM-V Phase 1 server security & host hardening", () => {
     }));
     museConn.replies.set("turn/start", (params: Record<string, unknown>) => {
       const sid = String(params["sessionId"]);
-      const turnId = `muse_t_${++musePlanTurn}`;
+      // The Lead also judges claims between waves: answer that without advancing the planning script.
+      const judging = JSON.stringify(params).includes("MATCH THE TEAM'S FINDINGS BY MEANING");
+      const turnId = judging ? `muse_judge_${sid}` : `muse_t_${++musePlanTurn}`;
       setTimeout(() => {
         museConn.notify("turn/started", { sessionId: sid, turn: { id: turnId } });
         let replyText = "## Consolidated Answer\nAll orchestrator executors verified cleanly.";
-        if (musePlanTurn === 1) {
+        if (judging) {
+          replyText = '{"same":[],"conflicts":[]}';
+        } else if (musePlanTurn === 1) {
           replyText = JSON.stringify({
             thought: "Run copilot read-only, claude workspace-write, and api workspace-write",
             action: "dispatch",

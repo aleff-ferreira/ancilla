@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Orchestrator agents receive the whole request and the conversation (`packages/daemon/src/orchestrator/prompts.ts`).** Each agent used to get an excerpt of about 2,000 characters and none of the earlier messages. It now gets the full request and the recent conversation; only models with 20K tokens of context or less get an excerpt, sized to what their prompt can hold.
+- **A contradiction between agents stays open until something settles it (`packages/daemon/src/orchestrator/{calibration,engine}.ts`).** Any later "verified" verdict, even on an unrelated finding, used to mark it resolved. It is now resolved only by a verified arbitration that saw both sides, or by verification that accepts one side and contradicts the other. Each conflict is debated once, and a run that cannot settle one ends as partial and says so.
+- **The final answer is no longer required to repeat unchecked claims (`packages/daemon/src/orchestrator/{calibration,engine,prompts}.ts`).** The merge check now requires only findings that an independent verifier or a passing test confirmed. Using a tool no longer counts as verification.
+- **Findings are compared by meaning (`packages/daemon/src/orchestrator/`, `packages/server/src/orchestrator/{runner,jobManager}.ts`).** The orchestrator model now says which findings agree and which contradict each other, in one short extra call when a wave adds findings. Matching by shared words remains the fallback.
+
 ## 1.0.0
 
 ### New

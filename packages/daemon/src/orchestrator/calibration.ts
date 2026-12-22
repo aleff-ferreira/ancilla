@@ -1,11 +1,12 @@
 import type { TokenUsage } from "../research/types.js";
-import { isActionableVerificationIssue } from "./parse.js";
+import { isActionableVerificationIssue, isIndependentVerification } from "./parse.js";
 import { resolveModelLineage } from "./profile.js";
 import { isArtifactActive } from "./resilience.js";
 import type {
   AgentFamily,
   AtomicClaim,
   ClaimClusterSummary,
+  ClaimJudgment,
   ClaimPoolSummary,
   CompiledExecutorSpec,
   FaultLineRecord,
@@ -608,11 +609,39 @@ function sigmoid(x: number): number {
   return 1 / (1 + Math.exp(-x));
 }
 
+/** The claims an artifact contributes to pooling, under the IDs a judgment refers to. */
+export function claimStatementsFor(art: OrchestratorArtifact): Array<{ claimId: string; statement: string }> {
+  if (art.atomicClaims && art.atomicClaims.length > 0) {
+    return art.atomicClaims.map((c) => ({ claimId: c.claimId, statement: c.statement }));
+  }
+  const texts = art.claims && art.claims.length > 0 ? art.claims : art.keyFindings;
+  return texts.map((text, idx) => ({ claimId: `${art.artifactId}:C${idx + 1}`, statement: text.slice(0, 360) }));
+}
+
+/** Most claims one judgment covers. */
+const MAX_JUDGED_CLAIMS = 60;
+
+/** Claims of the active primary artifacts, taken in turns so that every agent is represented under the cap. */
+export function collectJudgeableClaims(
+  blackboard: readonly OrchestratorArtifact[],
+): Array<{ claimId: string; artifactId: string; statement: string }> {
+  const perArtifact = blackboard
+    .filter((a) => isArtifactActive(a) && a.verifiedArtifactId === null && a.mode !== "visual")
+    .map((a) => claimStatementsFor(a).map((c) => ({ ...c, artifactId: a.artifactId })));
+  const claims: Array<{ claimId: string; artifactId: string; statement: string }> = [];
+  for (let i = 0; claims.length < MAX_JUDGED_CLAIMS && perArtifact.some((list) => i < list.length); i += 1) {
+    for (const list of perArtifact) {
+      if (list[i] && claims.length < MAX_JUDGED_CLAIMS) claims.push(list[i]!);
+    }
+  }
+  return claims;
+}
+
 /**
  * Correlation-discounted log-odds / Dawid-Skene / Stasser-Titus Hidden-Profile claim pooling.
  *
- * - Partitions candidate clusters by polarity BEFORE topic merging (`>= 0.42` Jaccard) so direct
- *   contradictions never merge silently and always emit `FaultLineRecord`s.
+ * - With a `judgment`, claims it covered are merged and set against each other by meaning. Claims it did
+ *   not cover are matched by wording: partitioned by polarity BEFORE topic merging (`>= 0.42` Jaccard).
  * - Tracks `canonicalModelId`, `correlationGroup` (`family:<modelLineage>`), and normalized
  *   `evidenceSource` locators across distinct families (`rho_same-model = 0.80`,
  *   `rho_same-family = 0.65`, `rho_cross-family-shared-locator = 0.50`, `rho_disjoint = 0.0`).
@@ -626,6 +655,7 @@ export function poolBlackboardClaims(params: {
   waves?: readonly OrchestratorWaveRecord[];
   getCalibration?: (key: string) => OrchestratorCalibrationRecord | null;
   hasWorkspace?: boolean;
+  judgment?: ClaimJudgment | null;
 }): ClaimPoolSummary {
   const executors = params.executors ?? params.blueprint?.executors ?? [];
   const execByKey = new Map(executors.map((e) => [e.agentKey, e]));
@@ -671,6 +701,22 @@ export function poolBlackboardClaims(params: {
       verifierArt: v,
     });
   }
+
+  // What has actually been checked: verdicts from independent verifiers, and deterministic test passes.
+  // An agent having used a tool grounds its claim but does not check it.
+  const independentAudits = verificationArts.filter((v) => {
+    const target = v.verifiedArtifactId ? artById.get(v.verifiedArtifactId) : undefined;
+    return Boolean(
+      target &&
+        !v.salvagedPartial &&
+        isIndependentVerification({ verifierAgentKey: v.agentKey, targetAgentKey: target.agentKey, executors }),
+    );
+  });
+  const endorsed = new Set(independentAudits.filter((v) => v.verdict === "verified").map((v) => v.verifiedArtifactId!));
+  const rejected = new Set(independentAudits.filter((v) => v.verdict === "contradicted").map((v) => v.verifiedArtifactId!));
+  const isChecked = (art: OrchestratorArtifact): boolean =>
+    endorsed.has(art.artifactId) ||
+    Boolean(art.harbor?.status === "passed" && !art.hostEscapeDetected && art.harbor.tamperedPaths.length === 0);
 
   // Compute base epistemic reliability probability per active primary artifact.
   const artifactReliability = new Map<string, number>();
@@ -779,14 +825,14 @@ export function poolBlackboardClaims(params: {
             canonicalModelId: c.canonicalModelId ?? canonicalModelId,
             correlationGroup: c.correlationGroup || correlationGroup,
           }))
-        : (art.claims && art.claims.length > 0 ? art.claims : art.keyFindings).map((stmt, idx) => ({
-            claimId: `${art.artifactId}:C${idx + 1}`,
+        : claimStatementsFor(art).map(({ claimId, statement }) => ({
+            claimId,
             artifactId: art.artifactId,
             agentKey: art.agentKey,
             canonicalModelId,
             correlationGroup,
-            statement: stmt.slice(0, 360),
-            polarity: effectiveClaimPolarity({ polarity: "assert", statement: stmt }),
+            statement,
+            polarity: effectiveClaimPolarity({ polarity: "assert", statement }),
             confidence: art.confidence,
             evidenceSourceIds: [],
             isUnshared: false,
@@ -830,7 +876,25 @@ export function poolBlackboardClaims(params: {
     }
   }
 
-  // Cluster entries: partition strictly by polarityBucket BEFORE Jaccard/locator merging (>= 0.42).
+  const pairOf = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const judged = new Set(params.judgment?.judged ?? []);
+  const judgedSame = new Set((params.judgment?.same ?? []).map(([a, b]) => pairOf(a, b)));
+  const judgedConflicts = new Set((params.judgment?.conflicts ?? []).map(([a, b]) => pairOf(a, b)));
+  const isJudgedPair = (a: CandidateEntry, b: CandidateEntry): boolean =>
+    a.artifact.artifactId !== b.artifact.artifactId && judged.has(a.claim.claimId) && judged.has(b.claim.claimId);
+  // Near-identical wording is decisive on its own, so a lax judge cannot lose "X is safe" / "X is not safe".
+  const isRestatement = (a: CandidateEntry, b: CandidateEntry): boolean =>
+    a.polarityBucket === b.polarityBucket && tokenJaccard(a.tokens, b.tokens) >= 0.9;
+  const isJudgedConflict = (a: CandidateEntry, b: CandidateEntry): boolean =>
+    isJudgedPair(a, b) &&
+    (judgedConflicts.has(pairOf(a.claim.claimId, b.claim.claimId)) ||
+      (a.polarityBucket !== b.polarityBucket &&
+        a.polarityBucket !== "caveat" &&
+        b.polarityBucket !== "caveat" &&
+        tokenJaccard(a.tokens, b.tokens) >= 0.9));
+
+  // Cluster entries. Claims the judge did not compare are partitioned by polarityBucket BEFORE Jaccard/locator
+  // merging (>= 0.42).
   interface MutableCluster {
     clusterId: string;
     polarityBucket: "assert" | "refute" | "caveat";
@@ -844,17 +908,26 @@ export function poolBlackboardClaims(params: {
     let bestCluster: MutableCluster | null = null;
     let bestSim = 0;
     for (const cl of clustersAcc) {
-      // Hardening Note #3: never merge opposing polarities or opposing signed markers into the same cluster!
-      if (cl.polarityBucket !== entry.polarityBucket) continue;
-      if (cl.entries.some((e) => hasSignedMarkerConflict(e, entry))) continue;
-      const jacc = tokenJaccard(cl.tokens, entry.tokens);
-      const sharedLoc =
-        entry.locators.size > 0 &&
-        cl.entries.some((e) => {
-          for (const l of entry.locators) if (e.locators.has(l)) return true;
-          return false;
-        });
-      const sim = sharedLoc ? Math.max(jacc, jacc + 0.15) : jacc;
+      // Hardening Note #3: never merge claims in conflict or opposing signed markers into the same cluster!
+      if (cl.entries.some((e) => hasSignedMarkerConflict(e, entry) || isJudgedConflict(e, entry))) continue;
+      const compared = cl.entries.filter((e) => isJudgedPair(e, entry));
+      let sim: number;
+      if (compared.length > 0) {
+        const agrees = compared.some(
+          (e) => judgedSame.has(pairOf(e.claim.claimId, entry.claim.claimId)) || isRestatement(e, entry),
+        );
+        sim = agrees ? 1 : 0;
+      } else {
+        if (cl.polarityBucket !== entry.polarityBucket) continue;
+        const jacc = tokenJaccard(cl.tokens, entry.tokens);
+        const sharedLoc =
+          entry.locators.size > 0 &&
+          cl.entries.some((e) => {
+            for (const l of entry.locators) if (e.locators.has(l)) return true;
+            return false;
+          });
+        sim = sharedLoc ? Math.max(jacc, jacc + 0.15) : jacc;
+      }
       if (sim >= 0.42 && sim > bestSim) {
         bestSim = sim;
         bestCluster = cl;
@@ -978,7 +1051,7 @@ export function poolBlackboardClaims(params: {
           ? "falsified"
           : targetVer && !targetVer.resolved && targetVer.verdict === "issues-found"
             ? "contested"
-            : (targetVer?.verdict === "verified" || sole.hasToolOrHarborGrounding)
+            : isChecked(sole.artifact)
               ? "verified"
               : "unverified";
 
@@ -1018,12 +1091,55 @@ export function poolBlackboardClaims(params: {
             ? "falsified"
             : targetVer && !targetVer.resolved && targetVer.verdict === "issues-found"
               ? "contested"
-              : targetVer?.verdict === "verified" || art.harbor?.status === "passed"
+              : isChecked(art)
                 ? "verified"
                 : "unverified",
       });
     }
   }
+
+  // A conflict is settled only by a verdict that bears on it: a verified artifact that had both positions in
+  // front of it, or verification that accepts one side and contradicts every artifact on the other. Two sides
+  // each verified on their own, or a verdict about something else, settle nothing.
+  const conflictSettlement = (sideA: readonly string[], sideB: readonly string[]): string | null => {
+    const onlyA = sideA.filter((id) => !sideB.includes(id));
+    const onlyB = sideB.filter((id) => !sideA.includes(id));
+
+    const arbiters = activeArtifacts.filter((r) => {
+      const seen = depsByArtifact.get(r.artifactId);
+      const saw = (side: readonly string[]) => side.some((id) => id !== r.artifactId && seen?.has(id));
+      return (
+        r.verifiedArtifactId === null &&
+        !r.salvagedPartial &&
+        endorsed.has(r.artifactId) &&
+        !rejected.has(r.artifactId) &&
+        saw(onlyA.length > 0 ? onlyA : sideA) &&
+        saw(onlyB.length > 0 ? onlyB : sideB)
+      );
+    });
+    if (arbiters.length > 0) {
+      const split = arbiters.some((r) => onlyA.includes(r.artifactId)) && arbiters.some((r) => onlyB.includes(r.artifactId));
+      return split
+        ? null
+        : `Settled by ${arbiters.map((r) => r.artifactId).join(", ")}, which weighed both positions and was independently verified.`;
+    }
+    // Verdicts choose only between sides that each have an artifact of their own.
+    if (onlyA.length === 0 || onlyB.length === 0) return null;
+
+    const accepted = (side: readonly string[], other: readonly string[]) =>
+      independentAudits.find(
+        (v) =>
+          v.verdict === "verified" &&
+          side.includes(v.verifiedArtifactId!) &&
+          !rejected.has(v.verifiedArtifactId!) &&
+          (other.every((id) => rejected.has(id) && !endorsed.has(id)) ||
+            other.some((id) => depsByArtifact.get(v.artifactId)?.has(id))),
+      );
+    const winA = accepted(onlyA, onlyB);
+    const winB = accepted(onlyB, onlyA);
+    const winner = winA && !winB ? winA : winB && !winA ? winB : null;
+    return winner ? `Settled by verification ${winner.artifactId}, which accepted ${winner.verifiedArtifactId}.` : null;
+  };
 
   // Emit FaultLineRecords:
   // 1. Opposing polarity clusters on overlapping topic (>= 0.42)
@@ -1039,14 +1155,19 @@ export function poolBlackboardClaims(params: {
       const sumA = claimClusters[i]!;
       const sumB = claimClusters[j]!;
       const overlap = tokenJaccard(cA.tokens, cB.tokens);
+      // Wording decides only where the judge did not compare every pair.
+      const allJudged = cA.entries.every((eA) => cB.entries.every((eB) => isJudgedPair(eA, eB)));
+      const judgedOpposed = cA.entries.some((eA) => cB.entries.some((eB) => isJudgedConflict(eA, eB)));
       const isOpposingPolarity =
-        (cA.polarityBucket === "assert" && cB.polarityBucket === "refute") ||
-        (cA.polarityBucket === "refute" && cB.polarityBucket === "assert");
+        !allJudged &&
+        ((cA.polarityBucket === "assert" && cB.polarityBucket === "refute") ||
+          (cA.polarityBucket === "refute" && cB.polarityBucket === "assert"));
       const isSignedMarkerConflict = cA.entries.some((eA) =>
         cB.entries.some((eB) => hasSignedMarkerConflict(eA, eB)),
       );
-      const isDirectConflict = isOpposingPolarity || isSignedMarkerConflict;
+      const isDirectConflict = judgedOpposed || isOpposingPolarity || isSignedMarkerConflict;
       const isCloseCompetition =
+        !allJudged &&
         !isDirectConflict &&
         overlap >= 0.35 &&
         overlap < 0.95 &&
@@ -1055,7 +1176,12 @@ export function poolBlackboardClaims(params: {
         Math.abs(sumA.pooledConfidence - sumB.pooledConfidence) < 0.15 &&
         sumA.supportingArtifactIds.some((id) => !sumB.supportingArtifactIds.includes(id));
 
-      if ((isOpposingPolarity && overlap >= 0.42) || (isSignedMarkerConflict && overlap >= 0.3) || isCloseCompetition) {
+      if (
+        judgedOpposed ||
+        (isOpposingPolarity && overlap >= 0.42) ||
+        (isSignedMarkerConflict && overlap >= 0.3) ||
+        isCloseCompetition
+      ) {
         const oppArts = [...new Set([...sumA.supportingArtifactIds, ...sumB.supportingArtifactIds])].sort();
         const pairKey = `clusters:${oppArts.join(",")}:${cA.clusterId}:${cB.clusterId}`;
         if (seenFaultPairKeys.has(pairKey)) continue;
@@ -1069,13 +1195,7 @@ export function poolBlackboardClaims(params: {
         }
 
         const oppFamilies = [...new Set([...sumA.supportingFamilies, ...sumB.supportingFamilies])];
-        // Check if a later debate/verify resolved this conflict
-        const resolvedByLaterDebate = activeArtifacts.some(
-          (later) =>
-            later.wave > Math.max(...oppArts.map((id) => artById.get(id)?.wave ?? 1)) &&
-            later.verdict === "verified" &&
-            !later.salvagedPartial,
-        );
+        const settlement = conflictSettlement(sumA.supportingArtifactIds, sumB.supportingArtifactIds);
         faultLines.push({
           faultLineId: `FL${faultLines.length + 1}`,
           topic: cA.canonicalStatement.slice(0, 140),
@@ -1085,9 +1205,10 @@ export function poolBlackboardClaims(params: {
           ].slice(0, 8),
           opposingArtifactIds: oppArts,
           opposingFamilies: oppFamilies,
-          severity: isDirectConflict ? "high" : "medium",
-          status: resolvedByLaterDebate ? "resolved" : "open",
-          ...(resolvedByLaterDebate ? { resolutionSummary: "Resolved by subsequent verified wave." } : {}),
+          // One artifact qualifying its own claim is not a conflict between agents: nothing could settle it.
+          severity: isDirectConflict && oppArts.length > 1 ? "high" : "medium",
+          status: settlement ? "resolved" : "open",
+          ...(settlement ? { resolutionSummary: settlement } : {}),
         });
       }
     }
