@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildBlackboardArtifact,
+  buildConvergencePrompt,
   buildExecutorTaskPrompt,
   compileTeamBlueprint,
   evaluateSynthesisCoherence,
@@ -12,7 +13,9 @@ import {
   poolBlackboardClaims,
   runOrchestratorEngine,
   type OrchestratorArtifact,
+  type ExecutorRunResult,
   type OrchestratorCatalogEntry,
+  type OrchestratorConfig,
   type OrchestratorControlRequest,
   type OrchestratorEngineDeps,
   type OrchestratorWaveRecord,
@@ -63,12 +66,12 @@ const TEAM = [
   { agentKey: "exec_3", providerId: "gemini" as const, accountId: null, modelId: "gemini-3-pro", executionMode: "pure-inference" as const },
 ];
 
-function team() {
-  const config = normalizeOrchestratorConfig({ orchestrator: LEAD, executors: TEAM }, false);
+function team(overrides: Partial<OrchestratorConfig> = {}) {
+  const config = normalizeOrchestratorConfig({ orchestrator: LEAD, executors: TEAM, ...overrides }, false);
   const blueprint = compileTeamBlueprint({
     orchestrator: config.orchestrator,
     executors: config.executors,
-    catalog: CATALOG,
+    catalog: [...CATALOG, entry("gemini", "gemini-3-flash")],
     strategy: config.strategy,
     workspaceAccess: config.workspaceAccess,
   });
@@ -108,17 +111,25 @@ function reads(wave: number, seen: Record<string, string[]>): OrchestratorWaveRe
 
 const usage = { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, totalTokens: 150 };
 
-/** Runs the engine with a Lead that fans out once, then asks for synthesis. */
+/** The Lead plans every round, verifies and debates: the app's "Team DAG" regime. */
+const TEAM_DAG: Partial<OrchestratorConfig> = { executionRegime: "coordinated-team" };
+
+/** Runs the engine with a Lead that, when asked to plan, fans out once and then asks for synthesis. */
 async function run(params: {
   prompt: string;
   threadContext?: string | null;
-  reply: (agentKey: string, isVerify: boolean) => string;
+  reply: (agentKey: string, isVerify: boolean, prompt: string) => string;
   judgeClaims?: OrchestratorEngineDeps["judgeClaims"];
+  config?: Partial<OrchestratorConfig>;
+  certainty?: (agentKey: string) => ExecutorRunResult["certainty"];
+  lead?: (prompt: string, call: number) => string;
+  hasWorkspace?: boolean;
 }) {
-  const { config, blueprint } = team();
+  const { config, blueprint } = team(params.config);
   const executorPrompts: Array<{ agentKey: string; wave: number; prompt: string }> = [];
+  const synthesisPrompts: string[] = [];
+  const synthesisModels: string[] = [];
   let planCalls = 0;
-  let synthesisPrompt = "";
   const outcome = await runOrchestratorEngine(
     {
       runId: "run-collective",
@@ -128,7 +139,7 @@ async function run(params: {
       blueprint,
       workspaceSnapshot: null,
       threadContext: params.threadContext ?? null,
-      hasWorkspace: false,
+      hasWorkspace: params.hasWorkspace ?? false,
       createdAt: "2026-12-22T00:00:00.000Z",
       stopWritesSynthesis: false,
     },
@@ -139,8 +150,9 @@ async function run(params: {
       ...(params.judgeClaims ? { judgeClaims: params.judgeClaims } : {}),
       callOrchestrator: async (req) => {
         if (req.kind === "synthesize") {
-          synthesisPrompt ||= req.prompt;
-          return { text: "## Answer\nSee the findings.", usage };
+          synthesisPrompts.push(req.prompt);
+          synthesisModels.push(req.orchestrator.modelId);
+          return { text: params.lead?.(req.prompt, synthesisPrompts.length) ?? "## Answer\nSee the findings.", usage };
         }
         planCalls += 1;
         const dispatches =
@@ -163,12 +175,13 @@ async function run(params: {
       runExecutor: async (req) => {
         executorPrompts.push({ agentKey: req.executor.agentKey, wave: req.wave, prompt: req.prompt });
         const isVerify = req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET");
-        return { status: "completed", text: params.reply(req.executor.agentKey, isVerify), usage, toolCalls: 0, error: null };
+        const certainty = params.certainty?.(req.executor.agentKey) ?? null;
+        return { status: "completed", text: params.reply(req.executor.agentKey, isVerify, req.prompt), usage, toolCalls: 0, error: null, certainty };
       },
     },
     new AbortController().signal,
   );
-  return { outcome, executorPrompts, synthesisPrompt };
+  return { outcome, executorPrompts, synthesisPrompts, synthesisModels, synthesisPrompt: synthesisPrompts[0] ?? "", planCalls };
 }
 
 describe("Orchestrator collective reasoning", () => {
@@ -178,16 +191,19 @@ describe("Orchestrator collective reasoning", () => {
       return `R${i + 1}. Module ${i + 1} must honour setting ${setting}.\n\nBackground: the team discussed this flow at length and agreed that the screen should stay simple, consistent with the rest of the product, and documented before release.`;
     });
     const prompt = `List every requirement that is not yet covered.\n\n${requirements.join("\n\n")}`;
-    const { executorPrompts } = await run({
+    const params = {
       prompt,
       threadContext: "Assistant listed two problems; the second is the ZZ-THREAD scheduler race.",
-      reply: (_agent, isVerify) => (isVerify ? "Verdict: verified" : finding("Coverage looks incomplete.")),
-    });
+      reply: (_agent: string, isVerify: boolean) => (isVerify ? "Verdict: verified" : finding("Coverage looks incomplete.")),
+    };
+    const converging = await run(params);
+    const planned = await run({ ...params, config: TEAM_DAG });
 
-    assert.ok(executorPrompts.some((p) => p.wave > 1), "a verification wave ran");
-    for (const { prompt: sent } of executorPrompts) {
-      assert.equal(new Set(sent.match(/ZZ-10\d\d/g)).size, 20, "all 20 requirements reach the executor");
-      assert.match(sent, /ZZ-THREAD scheduler race/);
+    assert.ok(planned.executorPrompts.some((p) => p.wave > 1), "a verification wave ran");
+    const sent = [...converging.executorPrompts, ...planned.executorPrompts].map((p) => p.prompt);
+    for (const text of [...sent, converging.synthesisPrompt]) {
+      assert.equal(new Set(text.match(/ZZ-10\d\d/g)).size, 20, "all 20 requirements reach it");
+      assert.match(text, /ZZ-THREAD scheduler race/);
     }
   });
 
@@ -212,6 +228,24 @@ describe("Orchestrator collective reasoning", () => {
       threadContext: "Earlier turn. ".repeat(500),
     });
     assert.ok(prompt.length <= 8_000, `prompt is ${prompt.length} chars`);
+  });
+
+  it("fits the reconciliation into a small context window", () => {
+    const author = compileTeamBlueprint({
+      orchestrator: { providerId: "codex", accountId: null, modelId: "tiny" },
+      executors: TEAM,
+      catalog: [...CATALOG, entry("codex", "tiny", 16_000)],
+    }).orchestrator;
+    const prompt = buildConvergencePrompt({
+      author,
+      objective: "Requirement line that must be read. ".repeat(900),
+      threadContext: "Earlier turn. ".repeat(500),
+      answers: ["A".repeat(40_000), "B".repeat(40_000), "C".repeat(40_000)],
+    });
+
+    // About 70% of the window at 3 characters per token.
+    assert.ok(prompt.length <= 33_600, `prompt is ${prompt.length} chars`);
+    for (const part of ["Requirement line", "AAAA", "BBBB", "CCCC", "GIVE THE ANSWER"]) assert.ok(prompt.includes(part), part);
   });
 
   it("keeps a contradiction open until a verdict bears on it", () => {
@@ -341,6 +375,7 @@ describe("Orchestrator collective reasoning", () => {
     const asked: OrchestratorControlRequest[] = [];
     const judged = await run({
       prompt: "Why does the worker run out of memory?",
+      config: TEAM_DAG,
       reply,
       judgeClaims: async (req) => {
         asked.push(req);
@@ -355,6 +390,7 @@ describe("Orchestrator collective reasoning", () => {
 
     const failed = await run({
       prompt: "Why does the worker run out of memory?",
+      config: TEAM_DAG,
       reply,
       judgeClaims: async () => {
         throw new Error("provider down");
@@ -367,6 +403,7 @@ describe("Orchestrator collective reasoning", () => {
   it("debates an unsettled contradiction once and reports it as open", async () => {
     const { outcome, synthesisPrompt } = await run({
       prompt: "Is the session store safe to share between threads?",
+      config: TEAM_DAG,
       reply: (agent, isVerify) =>
         isVerify
           ? "Verdict: verified"
@@ -382,5 +419,109 @@ describe("Orchestrator collective reasoning", () => {
     assert.match(synthesisPrompt, /\[HIGH · open\]/);
     assert.equal(outcome.status, "partial");
     assert.match(outcome.failure ?? "", /open high-severity fault line/);
+  });
+
+  const answerOf = (agent: string): string => `Analysis by ${agent}.\n\nANSWER-${agent.toUpperCase()}\n{"items": ["${agent}"]}`;
+
+  it("converges a run without a workspace: whole request to every member, one reconciliation", async () => {
+    const { outcome, executorPrompts, synthesisPrompts, planCalls } = await run({
+      prompt: "Which services are non-compliant?",
+      reply: (agent) => answerOf(agent),
+    });
+
+    assert.equal(planCalls, 0, "no Lead planning");
+    assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch"]);
+    assert.equal(executorPrompts.length, 3);
+    for (const { prompt } of executorPrompts) assert.match(prompt, /Solve the complete request yourself/);
+    assert.equal(synthesisPrompts.length, 1);
+    for (const agent of ["EXEC_1", "EXEC_2", "EXEC_3"]) assert.match(synthesisPrompts[0]!, new RegExp(`ANSWER-${agent}`));
+    assert.match(synthesisPrompts[0]!, /decide on the facts, not on how many analysts said it/);
+    assert.equal(outcome.status, "completed");
+  });
+
+  it("reconciles the answers it has when the budget runs out", async () => {
+    const { outcome, synthesisPrompt } = await run({
+      prompt: "Which services are non-compliant?",
+      config: { maxTotalTokens: 300 },
+      reply: (agent) => answerOf(agent),
+    });
+
+    assert.match(synthesisPrompt, /GIVE THE ANSWER[\s\S]*ANSWER-EXEC_1[\s\S]*The run stopped early \(Token budget/);
+    assert.equal(outcome.status, "partial");
+  });
+
+  it("keeps Lead-planned waves for Team DAG, strict verification and workspace runs", async () => {
+    for (const params of [{ config: TEAM_DAG }, { config: { verificationPolicy: "strict" as const } }, { hasWorkspace: true }]) {
+      const { planCalls, outcome } = await run({
+        prompt: "Audit the module.",
+        ...params,
+        reply: (_agent, isVerify) => (isVerify ? "Verdict: verified" : finding("Looks fine.")),
+      });
+      assert.ok(planCalls > 0, JSON.stringify(params));
+      assert.ok(outcome.view.waves.some((w) => w.kind === "verify"), JSON.stringify(params));
+    }
+  });
+
+  it("lets a frontier member write the final answer when the Lead is not a frontier model", async () => {
+    const params = { prompt: "Which services are non-compliant?", reply: (agent: string) => answerOf(agent) };
+    const smallLead = await run({ ...params, config: { orchestrator: { providerId: "gemini", accountId: null, modelId: "gemini-3-flash" } } });
+    assert.deepEqual(smallLead.synthesisModels, ["gpt-5.4"]);
+    assert.ok(smallLead.outcome.view.synergiesTriggered.some((tag) => tag.startsWith("Final answer by ")));
+
+    const memberDown = await run({
+      ...params,
+      config: { orchestrator: { providerId: "gemini", accountId: null, modelId: "gemini-3-flash" } },
+      lead: (_prompt, call) => (call === 1 ? "" : "## Answer\nWritten by the Lead."),
+    });
+    assert.deepEqual(memberDown.synthesisModels, ["gpt-5.4", "gemini-3-flash"], "the Lead writes if the member cannot");
+    assert.equal(memberDown.outcome.view.finalAnswerAuthor, undefined);
+    assert.match(memberDown.outcome.synthesis ?? "", /Written by the Lead/);
+
+    const frontierLead = await run(params);
+    assert.deepEqual(frontierLead.synthesisModels, ["claude-opus-5"]);
+    assert.equal(frontierLead.outcome.view.finalAnswerAuthor, undefined);
+  });
+
+  it("audits an answer its author was uncertain about, and tells the Lead", async () => {
+    const uncertain = {
+      shouldVerify: true,
+      reasons: ["high entropy"],
+      tokenCount: 64,
+      meanEntropyNats: 1.4,
+      meanMargin: 0.2,
+      perplexity: 3.1,
+      lowConfidenceRatio: 0.4,
+      meanLogprob: -1.4,
+      lowConfidenceTokens: 25,
+    };
+    const { outcome, synthesisPrompt } = await run({
+      prompt: "Which services are non-compliant?",
+      certainty: (agent) => (agent === "exec_2" ? uncertain : null),
+      reply: (agent, isVerify) => (isVerify ? "Verdict: issues-found\n\nAUDIT-NOTE: SVC-7 is compliant." : answerOf(agent)),
+    });
+
+    assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch", "verify"]);
+    assert.match(synthesisPrompt, /## Independent audit of Analyst 2: issues-found[\s\S]*AUDIT-NOTE/);
+    assert.equal(outcome.status, "completed", "the audit was settled in the final answer");
+  });
+
+  it("repairs a fragmented report from the whole draft and never loses its answer", async () => {
+    const draft = [
+      "### A1 · first agent",
+      "x".repeat(7_000),
+      "### A2 · second agent",
+      "Details.",
+      '{"items": ["kept-answer"]}',
+    ].join("\n\n");
+    const { outcome, synthesisPrompts } = await run({
+      prompt: "Which services are non-compliant?",
+      config: TEAM_DAG,
+      reply: (_agent, isVerify) => (isVerify ? "Verdict: verified" : finding("Looks fine.")),
+      lead: (_prompt, call) => (call === 1 ? draft : "## Findings\nRewritten without the list."),
+    });
+
+    assert.equal(synthesisPrompts.length, 2, "one repair");
+    assert.match(synthesisPrompts[1]!, /kept-answer/, "the repair sees the end of the draft");
+    assert.match(outcome.synthesis ?? "", /kept-answer/, "a repair that drops the answer is not used");
   });
 });

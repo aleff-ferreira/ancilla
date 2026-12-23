@@ -202,7 +202,7 @@ describe("F1 Baseline Bottleneck Proof (T-B1 to T-B6) and Preserved Contracts", 
       {
         orchestrator,
         executors,
-        strategy: "adaptive",
+        strategy: "adaptive", executionRegime: "coordinated-team",
         verificationPolicy: "off",
         workspaceAccess: "read-only",
         maxWaves: 3,
@@ -318,7 +318,7 @@ describe("F1 Baseline Bottleneck Proof (T-B1 to T-B6) and Preserved Contracts", 
     let peakInFlight = 0;
     let planStep = 0;
     const config = normalizeOrchestratorConfig(
-      { orchestrator, executors, strategy: "adaptive", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 2, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
+      { orchestrator, executors, strategy: "adaptive", executionRegime: "coordinated-team", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 2, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
       false,
     );
     await clock.runUntil(
@@ -430,7 +430,7 @@ describe("F1 Baseline Bottleneck Proof (T-B1 to T-B6) and Preserved Contracts", 
     let peakInFlight = 0;
     let planStep = 0;
     const config = normalizeOrchestratorConfig(
-      { orchestrator, executors, strategy: "adaptive", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 2, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
+      { orchestrator, executors, strategy: "adaptive", executionRegime: "coordinated-team", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 2, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
       false,
     );
     await clock.runUntil(
@@ -687,7 +687,7 @@ process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => proce
     ];
     const blueprint = compileTeamBlueprint({ orchestrator, executors, catalog, hardware: CALDERON_HARDWARE });
     const config = normalizeOrchestratorConfig(
-      { orchestrator, executors, strategy: "adaptive", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 4, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
+      { orchestrator, executors, strategy: "adaptive", executionRegime: "coordinated-team", verificationPolicy: "off", workspaceAccess: "read-only", maxWaves: 4, maxParallel: 4, harborPolicy: "off", txnIsolation: "off" },
       false,
     );
 

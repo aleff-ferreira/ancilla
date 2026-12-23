@@ -835,6 +835,8 @@ export interface OrchestratorRunView {
   hypotheses?: OrchestratorHypothesis[];
   claimPool?: ClaimPoolSummary | null;
   synthesisCoherence?: SynthesisCoherenceReport | null;
+  /** Callsign of the member that wrote the final answer in place of the Lead. */
+  finalAnswerAuthor?: string;
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;

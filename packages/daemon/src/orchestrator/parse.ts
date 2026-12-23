@@ -334,6 +334,11 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
   return fallbackObj;
 }
 
+/** True when a reply carries a structured (JSON object) answer, such as a requested output block. */
+export function containsJsonAnswer(text: string): boolean {
+  return tryParseJsonObject(text) !== null;
+}
+
 /**
  * Reads the Lead's claim judgment, keeping only pairs of known claims from different artifacts. A pair listed as
  * both agreeing and conflicting counts as conflicting. Returns null when the reply is not a judgment.

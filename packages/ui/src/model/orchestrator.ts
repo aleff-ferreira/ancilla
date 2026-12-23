@@ -98,7 +98,7 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     value: "adaptive",
     label: "Adaptive DAG",
     short: "Adaptive",
-    description: "Lead dynamically chooses parallel waves, specialist handoffs, verification, and convergence.",
+    description: "Each model answers in full and the answers are reconciled into one; with a workspace, the Lead plans waves.",
   },
   {
     value: "repair-aware",
@@ -110,13 +110,13 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     value: "emergent-convergence",
     label: "Emergent Convergence",
     short: "Emergent",
-    description: "Iterative Decompose -> Verify -> Debate -> Refine loop with live epistemic convergence tracking until contradictions reach zero.",
+    description: "Independent answers and one reconciliation; with a workspace, verify and debate until contradictions reach zero.",
   },
   {
     value: "parallel-consensus",
     label: "Parallel + Consensus",
     short: "Consensus",
-    description: "Fans out across diverse models simultaneously, then reconciles disagreements via critique.",
+    description: "Every model answers independently, then each point where they differ is settled.",
   },
   {
     value: "pipeline-verify",
@@ -160,7 +160,7 @@ export const ORCHESTRATOR_REGIME_OPTIONS: ReadonlyArray<{
   {
     value: "auto",
     label: "Auto",
-    description: "Selects direct-single, peer-handoff, or coordinated-team automatically from task coupling.",
+    description: "Ancilla picks: without a workspace, models answer independently and are reconciled into one answer.",
   },
   {
     value: "direct-single",
@@ -175,7 +175,7 @@ export const ORCHESTRATOR_REGIME_OPTIONS: ReadonlyArray<{
   {
     value: "coordinated-team",
     label: "Team DAG",
-    description: "Full multi-wave Lead orchestrator with parallel fan-out, verification, and synthesis.",
+    description: "The Lead plans every wave, with verification and debate, before writing the synthesis.",
   },
 ];
 

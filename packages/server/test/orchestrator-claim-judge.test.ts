@@ -44,8 +44,9 @@ function entry(modelId: string): OrchestratorCatalogEntry {
 
 function team() {
   const select = (modelId: string) => ({ providerId: "api" as const, accountId: null, modelId });
+  // The Lead judges claims in the regime it plans itself; converging runs reconcile in the final answer.
   const config = normalizeOrchestratorConfig(
-    { orchestrator: select("qwen4"), executors: [select("qwen4"), select("gemma-4")] },
+    { orchestrator: select("qwen4"), executors: [select("qwen4"), select("gemma-4")], executionRegime: "coordinated-team" },
     false,
   );
   const blueprint = compileTeamBlueprint({

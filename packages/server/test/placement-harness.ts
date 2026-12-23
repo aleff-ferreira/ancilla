@@ -1218,6 +1218,8 @@ async function runSingleDesign(
       orchestrator,
       executors,
       strategy: "adaptive",
+      // The designs compare placement of Lead-planned waves, so the Lead plans them.
+      executionRegime: "coordinated-team",
       verificationPolicy: "off",
       workspaceAccess: "read-only",
       maxWaves: 4,

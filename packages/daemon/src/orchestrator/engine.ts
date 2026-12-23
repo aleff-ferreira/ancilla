@@ -17,6 +17,7 @@ import {
   ORCHESTRATOR_VERDICT_JSON_SCHEMA,
   buildBlackboardArtifact,
   buildOrchestratorWaveJsonSchema,
+  containsJsonAnswer,
   isActionableVerificationIssue,
   isIndependentVerification,
   isPureVisualUpscaler,
@@ -26,7 +27,9 @@ import {
 } from "./parse.js";
 import { planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
 import {
+  INDEPENDENT_SOLUTION_INSTRUCTIONS,
   buildClaimJudgePrompt,
+  buildConvergencePrompt,
   buildExecutorTaskPrompt,
   buildOrchestratorWavePrompt,
   buildSynthesisPrompt,
@@ -55,6 +58,7 @@ import type {
   ClaimJudgment,
   ClaimPoolSummary,
   CompiledExecutorSpec,
+  CompiledOrchestratorSpec,
   ExecutorMode,
   ExecutorPlacementHint,
   ExecutorRunRequest,
@@ -64,6 +68,7 @@ import type {
   OrchestratorAgentSelection,
   OrchestratorArtifact,
   OrchestratorChangeEvent,
+  OrchestratorControlResponse,
   OrchestratorConvergenceMetrics,
   OrchestratorCostCategory,
   OrchestratorDispatchRecord,
@@ -73,6 +78,7 @@ import type {
   OrchestratorHypothesis,
   OrchestratorMissionItem,
   OrchestratorRunView,
+  OrchestratorStrategy,
   OrchestratorTeamBlueprint,
   OrchestratorWaveDecision,
   OrchestratorWaveRecord,
@@ -1319,6 +1325,63 @@ function buildAutoVerificationDecision(
   };
 }
 
+// Strategies whose runs without a workspace converge: independent answers, then one reconciliation by the Lead.
+const CONVERGING_STRATEGIES: ReadonlySet<OrchestratorStrategy> = new Set(["adaptive", "parallel-consensus", "emergent-convergence"]);
+
+/** Wave 1 of a converging team: the whole request to every agent, with no roles that would carve it up. */
+function buildIndependentSolutionWave(
+  executors: readonly CompiledExecutorSpec[],
+  maxDispatches: number,
+  access: OrchestratorRunView["config"]["workspaceAccess"],
+): OrchestratorWaveDecision {
+  return {
+    thought: "Every agent solves the complete request on its own; the Lead then reconciles their answers.",
+    action: "dispatch",
+    waveGoal: "Independent answers",
+    dispatches: executors.slice(0, maxDispatches).map((ex) => ({
+      agentKey: ex.agentKey,
+      taskTitle: "Independent answer",
+      instructions: INDEPENDENT_SOLUTION_INSTRUCTIONS,
+      mode: clampModeToAccess(ex.executionMode, access),
+      dependsOnArtifacts: [],
+      verifyArtifactId: null,
+      expectedOutput: null,
+    })),
+    synthesisGuidance: null,
+  };
+}
+
+/**
+ * Who writes a converged answer: the Lead, unless a member outclasses it. A weaker model that re-derives a
+ * stronger member's result tends to lose it, so a frontier member writes when the Lead is not a frontier model.
+ * Only the top tier is compared: the tiers below it are guesses from the model's name.
+ */
+function finalAnswerAuthor(
+  blueprint: OrchestratorTeamBlueprint,
+): { spec: CompiledOrchestratorSpec; member: CompiledExecutorSpec | null } {
+  const isFrontier = (spec: CompiledOrchestratorSpec | CompiledExecutorSpec): boolean =>
+    spec.profile.tier === "frontier" && !/(^|[-_.:/])(mini|nano)($|[-_.:])/i.test(spec.modelId);
+  const lead = blueprint.orchestrator;
+  const member = isFrontier(lead) ? undefined : blueprint.executors.find(isFrontier);
+  if (!member) return { spec: lead, member: null };
+  return {
+    member,
+    spec: {
+      refKey: member.refKey,
+      providerId: member.providerId,
+      providerDisplayName: member.providerDisplayName,
+      accountId: member.accountId,
+      accountLabel: member.accountLabel,
+      modelId: member.modelId,
+      canonicalId: member.canonicalId,
+      displayLabel: member.displayLabel,
+      locality: member.locality,
+      reasoningEffort: member.reasoningEffort,
+      profile: member.profile,
+    },
+  };
+}
+
 /** Longest a claim judgment may run before findings are matched by wording instead. */
 const CLAIM_JUDGE_TIMEOUT_MS = 120_000;
 
@@ -1924,6 +1987,9 @@ function buildFallbackSynthesisFromBlackboard(
 
 function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
   const tags: string[] = [];
+  if (view.finalAnswerAuthor) {
+    tags.push(`Final answer by ${view.finalAnswerAuthor} (strongest model)`);
+  }
   const contributingExecKeys = new Set(view.blackboard.map((a) => a.agentKey));
   const contributingFamilies = new Set<string>([view.blueprint.orchestrator.profile.family]);
   for (const art of view.blackboard) {
@@ -2362,8 +2428,10 @@ export async function runOrchestratorEngine(
     });
   const refreshClaimJudgment = async (): Promise<void> => {
     // Only the coordinated team has agents to compare; the single and handoff regimes avoid extra Lead calls.
+    // A converging run reconciles differences in its final answer, so it does not pay for a judgment.
     if (
       !deps.judgeClaims ||
+      canConverge() ||
       tm.getRegime() !== "coordinated-team" ||
       config.strategy === "fast-delegate" ||
       signal.aborted ||
@@ -2469,6 +2537,31 @@ export async function runOrchestratorEngine(
   const attemptedVerifyArtifactIds = new Set<string>();
   const attemptedRefineVerificationIds = new Set<string>();
   const attemptedFaultKeys = new Set<string>();
+  // Set once the run has independent answers to reconcile: they are converged instead of planning, verifying
+  // or debating further.
+  let converging = false;
+  /**
+   * Runs without a workspace converge. Workspace runs, strict verification, an explicit coordinated-team regime
+   * ("Team DAG") and benchmarks keep the Lead-planned waves with their verification and debate.
+   */
+  const canConverge = (): boolean =>
+    !input.hasWorkspace &&
+    config.executionRegime !== "coordinated-team" &&
+    tm.getRegime() === "coordinated-team" &&
+    CONVERGING_STRATEGIES.has(config.strategy) &&
+    config.verificationPolicy !== "strict" &&
+    !input.taskProfile &&
+    blueprint.executors.length >= 2 &&
+    !blueprint.executors.some((e) => e.executionMode === "visual");
+  /** The latest answer of each agent that still stands. */
+  const standingAnswers = (): OrchestratorArtifact[] => [
+    ...new Map(
+      tm
+        .getActiveArtifacts()
+        .filter((a) => a.verifiedArtifactId === null && a.mode !== "visual" && a.costCategory !== "preparation")
+        .map((a) => [a.agentKey, a]),
+    ).values(),
+  ];
   const stoppingGuard = new CrossInhibitoryStoppingGuard();
   const seenStoppingSourceLocators = new Set<string>();
   const lastClaimPolarityByKey = new Map<string, string>();
@@ -3355,6 +3448,37 @@ export async function runOrchestratorEngine(
           }
         }
 
+        // 3b. Converging team: independent answers, then one reconciliation. No Lead planning.
+        if (!decision && canConverge()) {
+          const answers = standingAnswers();
+          if (view.waves.length === 0) {
+            decision = buildIndependentSolutionWave(blueprint.executors, maxWaveDispatches, tm.getWorkspaceAccess());
+          } else if (answers.length > 0) {
+            converging = true;
+            // A member's own token uncertainty still earns a targeted audit, whose verdict the Lead sees.
+            const uncertain = answers.filter(
+              (a) => a.certainty?.shouldVerify === true && !attemptedVerifyArtifactIds.has(a.artifactId),
+            );
+            const audit =
+              uncertain.length > 0 && config.verificationPolicy !== "off" && !budgetLedger.exceeded
+                ? buildAutoVerificationDecision(answers, blueprint.executors, {
+                    onlyCertaintyUncertain: true,
+                    priorityArtifactIds: new Set(uncertain.map((a) => a.artifactId)),
+                    attemptedVerifyArtifactIds,
+                    unavailableAgentKeys: getUnavailableExecutorKeys(view.waves, view.blackboard, resumedWaveFloor),
+                    maxDispatches: maxWaveDispatches,
+                  })
+                : null;
+            decision = audit ?? {
+              thought: "The team's independent answers are in; they are reconciled into one.",
+              action: "synthesize",
+              waveGoal: "Converge",
+              dispatches: [],
+              synthesisGuidance: null,
+            };
+          }
+        }
+
       // 4. Standard Coordinated-Team Lead planning call (preserved for existing strategies & complex parallel work).
       const currentUnavailableAgentKeys = getUnavailableExecutorKeys(view.waves, view.blackboard, resumedWaveFloor);
       if (!decision) {
@@ -3713,6 +3837,7 @@ export async function runOrchestratorEngine(
       const priorityVerifyIds = verifyState.priorityVerifyIds;
       const hasUnauditedUncertainArtifact = priorityVerifyIds.size > 0;
       if (
+        !converging &&
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
         !budgetLedger.exceeded &&
@@ -3740,6 +3865,7 @@ export async function runOrchestratorEngine(
       }
 
       if (
+        !converging &&
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
         !budgetLedger.exceeded &&
@@ -3758,6 +3884,7 @@ export async function runOrchestratorEngine(
       }
 
       if (
+        !converging &&
         decision.action === "synthesize" &&
         config.verificationPolicy !== "off" &&
         !budgetLedger.exceeded &&
@@ -3778,6 +3905,7 @@ export async function runOrchestratorEngine(
       }
 
       if (
+        !converging &&
         decision.action === "synthesize" &&
         config.strategy === "emergent-convergence" &&
         !budgetLedger.exceeded &&
@@ -6211,7 +6339,37 @@ export async function runOrchestratorEngine(
         await checkpoint();
 
         const artifactWeights = computeArtifactWeights(view);
-        const synthesisPrompt = buildSynthesisPrompt({
+        // However the rounds ended (converged, budget, stop), a converging run reconciles the answers it has.
+        const answers = canConverge() ? standingAnswers() : [];
+        const chosen = answers.length > 0 ? finalAnswerAuthor(blueprint) : { spec: blueprint.orchestrator, member: null };
+        const member = chosen.member;
+        let author = chosen.spec;
+        if (member) {
+          view.finalAnswerAuthor = member.callsign;
+          deps.log?.(`orchestrator: ${member.callsign} (${member.displayLabel}) writes the final answer: it is a frontier model and the Lead is not.`);
+          deps.onEvent?.("final_answer_author", { agentKey: member.agentKey, modelId: member.modelId });
+        }
+        const convergencePromptFor = (writer: CompiledOrchestratorSpec): string =>
+          buildConvergencePrompt({
+            author: writer,
+            objective: input.prompt,
+            threadContext: input.threadContext,
+            answers: answers.map((a) =>
+              a.salvagedPartial ? `[This analyst was cut off; the answer is incomplete.]\n${a.content}` : a.content,
+            ),
+            audits: view.blackboard
+              .filter((v) => isArtifactActive(v) && v.verdict !== null && answers.some((a) => a.artifactId === v.verifiedArtifactId))
+              .map((v) => ({
+                analyst: answers.findIndex((a) => a.artifactId === v.verifiedArtifactId) + 1,
+                verdict: v.verdict!,
+                notes: v.content,
+              })),
+            partialReason: synthPartialReason,
+            mediaMarkdown: [...new Set(answers.flatMap((a) => a.mediaMarkdown))],
+          });
+        const synthesisPrompt = answers.length > 0
+          ? convergencePromptFor(author)
+          : buildSynthesisPrompt({
           blueprint,
           objective: input.prompt,
           waves: view.waves,
@@ -6231,15 +6389,28 @@ export async function runOrchestratorEngine(
         synthesisInvalidatedByChange = false;
         const synthSignal = AbortSignal.any([hardStopSignal, synthAbort.signal]);
 
-        try {
-          const synthRes = await deps.callOrchestrator({
+        const write = (writer: CompiledOrchestratorSpec, prompt: string) =>
+          deps.callOrchestrator({
             kind: "synthesize",
-            prompt: synthesisPrompt,
-            orchestrator: blueprint.orchestrator,
+            prompt,
+            orchestrator: writer,
             timeoutMs: config.orchestratorTimeoutMs,
             signal: synthSignal,
             expectJsonSchema: false,
           });
+
+        try {
+          let synthRes: OrchestratorControlResponse;
+          try {
+            synthRes = await write(author, synthesisPrompt);
+            if (member && !stripThinkBlocks(synthRes.text).trim()) throw new Error("empty reply");
+          } catch (err) {
+            if (!member || synthSignal.aborted) throw err;
+            deps.log?.(`orchestrator: ${member.callsign} could not write the final answer (${err instanceof Error ? err.message : String(err)}); the Lead writes it.`);
+            author = blueprint.orchestrator;
+            delete view.finalAnswerAuthor;
+            synthRes = await write(author, convergencePromptFor(author));
+          }
           drainPendingChanges();
           const staleAfterSynth =
             synthesisInvalidatedByChange ||
@@ -6250,9 +6421,9 @@ export async function runOrchestratorEngine(
             view.usage = addUsage(view.usage, synthRes.usage);
             recordBudgetUsage(budgetLedger, {
               usage: synthRes.usage,
-              locality: blueprint.orchestrator.locality,
-              isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
-              family: blueprint.orchestrator.profile.family,
+              locality: author.locality,
+              isLocalWeight: author.profile.isLocalWeight,
+              family: author.profile.family,
             });
             tm.recordCost(staleAfterSynth ? "wasted-stale" : "coordination", synthRes.usage.totalTokens, 1);
           } else {
@@ -6281,7 +6452,9 @@ export async function runOrchestratorEngine(
             });
             view.synthesisCoherence = initialCoherence;
 
+            // A reconciled answer is the deliverable itself; the report-shaped repair does not apply to it.
             if (
+              answers.length === 0 &&
               !initialCoherence.passed &&
               !budgetLedger.exceeded &&
               !signal.aborted &&
@@ -6298,8 +6471,10 @@ export async function runOrchestratorEngine(
                 ``,
                 `Rewrite the synthesis strictly by problem space (eliminating per-agent/artifact headings), integrating the verified unshared evidence items named above and addressing high-severity fault lines.`,
                 ``,
+                `Keep the answer the request asks for, in its format.`,
+                ``,
                 `Previous Draft:`,
-                finalSynthesis.slice(0, 6000),
+                finalSynthesis,
               ].join("\n");
               try {
                 const repairRes = await deps.callOrchestrator({
@@ -6336,19 +6511,22 @@ export async function runOrchestratorEngine(
                   const strictlyImproved =
                     repairedCoherence.fragmentationRiskScore < initialCoherence.fragmentationRiskScore ||
                     repairedCoherence.unsharedEvidenceRecall > initialCoherence.unsharedEvidenceRecall;
+                  // A repair may reorganize the report but must not lose the answer it delivers.
+                  const keepsAnswer = !containsJsonAnswer(finalSynthesis) || containsJsonAnswer(repairedText);
                   const acceptRepaired =
-                    repairedCoherence.passed ||
+                    keepsAnswer && (repairedCoherence.passed ||
                     (strictlyImproved &&
                       repairedCoherence.fragmentationRiskScore <= initialCoherence.fragmentationRiskScore &&
                       repairedCoherence.unsharedEvidenceRecall >= initialCoherence.unsharedEvidenceRecall &&
-                      repairedCoherence.fragmentationRiskScore < 0.45);
+                      repairedCoherence.fragmentationRiskScore < 0.45));
                   if (acceptRepaired) {
                     finalSynthesis = repairedText;
                     view.synthesisCoherence = repairedCoherence;
                   } else if (
-                    initialCoherence.fragmentationRiskScore < 0.45 &&
-                    initialCoherence.unsharedEvidenceRecall >= 0.5 &&
-                    initialCoherence.unresolvedFaultLinesCount === 0
+                    containsJsonAnswer(finalSynthesis) ||
+                    (initialCoherence.fragmentationRiskScore < 0.45 &&
+                      initialCoherence.unsharedEvidenceRecall >= 0.5 &&
+                      initialCoherence.unresolvedFaultLinesCount === 0)
                   ) {
                     view.synthesisCoherence = { ...initialCoherence, repaired: true };
                   } else {
@@ -6368,7 +6546,7 @@ export async function runOrchestratorEngine(
                       repaired: true,
                     };
                   }
-                } else if (initialCoherence.fragmentationRiskScore >= 0.45) {
+                } else if (initialCoherence.fragmentationRiskScore >= 0.45 && !containsJsonAnswer(finalSynthesis)) {
                   finalSynthesis = buildExtractiveProblemSpaceFallback({
                     objective: input.prompt,
                     blackboard: activeForCoherence,
@@ -6390,7 +6568,7 @@ export async function runOrchestratorEngine(
                   throw repairErr;
                 }
                 // Hardening Note #7d: deterministic fallback if bounded repair call fails.
-                if (initialCoherence.fragmentationRiskScore >= 0.45) {
+                if (initialCoherence.fragmentationRiskScore >= 0.45 && !containsJsonAnswer(finalSynthesis)) {
                   finalSynthesis = buildExtractiveProblemSpaceFallback({
                     objective: input.prompt,
                     blackboard: activeForCoherence,
@@ -6521,12 +6699,14 @@ export async function runOrchestratorEngine(
     if (hadTamperOrEscape && !partialReason) {
       partialReason = "One or more candidate patches were blocked by E_strict Harbor tamper or host-integrity checks.";
     }
-    const unresolvedContradictionsFinal = findUnresolvedVerifications(view).filter((v) =>
-      isActionableVerificationIssue(v),
-    ).length;
-    const openHighFaultLinesFinal = finalClaimPool.faultLines.filter(
-      (f) => f.status !== "resolved" && f.severity === "high",
-    ).length;
+    // A converging run decides every difference, and any audit it had, in the final answer.
+    const reconciled = canConverge() && standingAnswers().length > 0;
+    const unresolvedContradictionsFinal = reconciled
+      ? 0
+      : findUnresolvedVerifications(view).filter((v) => isActionableVerificationIssue(v)).length;
+    const openHighFaultLinesFinal = reconciled
+      ? 0
+      : finalClaimPool.faultLines.filter((f) => f.status !== "resolved" && f.severity === "high").length;
     if (
       config.verificationPolicy !== "off" &&
       (unresolvedContradictionsFinal > 0 || openHighFaultLinesFinal > 0) &&

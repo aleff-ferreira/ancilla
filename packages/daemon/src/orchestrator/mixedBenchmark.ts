@@ -791,7 +791,8 @@ async function runDaemonSingleWorkload(
       : undefined;
 
   let executors: OrchestratorAgentSelection[];
-  let executionRegime: OrchestratorConfig["executionRegime"] = "auto";
+  // The workloads compare placement of Lead-planned waves, so the Lead plans them.
+  let executionRegime: OrchestratorConfig["executionRegime"] = "coordinated-team";
   let taskProfile: OrchestratorTaskProfile | undefined;
   let initialPremises: OrchestratorPremise[] | undefined;
 

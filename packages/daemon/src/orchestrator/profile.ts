@@ -1313,7 +1313,7 @@ export function compileTeamBlueprint(params: {
   } else if (distinctFamilyCount >= 2) {
     topologyId = "cross-family-verification-swarm";
     topologyName = "Cross-Family Verification Swarm";
-    topologySummary = "Independent model architectures decompose, execute, and adversarially cross-verify before emergent convergence.";
+    topologySummary = "Independent model architectures answer and cross-check one another before the Lead converges them.";
   } else if (selfHostedAgents.length === allAgents.length && selfHostedAgents.length > 1) {
     topologyId = "sovereign-local-fleet";
     topologyName = "Sovereign Local GPU Fleet";
@@ -1450,7 +1450,7 @@ export function buildSmartPresets(catalog: readonly OrchestratorCatalogEntry[]):
     presets.push({
       id: "preset-emergent-convergence",
       name: "Emergent Convergence Council",
-      tagline: "Iterative Decompose -> Verify -> Debate -> Refine loop with live epistemic convergence tracking.",
+      tagline: "Independent answers reconciled into one; with a workspace, verify and debate loops.",
       strategy: "emergent-convergence",
       verificationPolicy: "strict",
       orchestrator: toSel(primaryLead),

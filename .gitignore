@@ -82,3 +82,6 @@ apps/android/local.properties
 __pycache__/
 *.pyc
 scripts/heldout-eval/results/partial/
+
+# Cached model replies from scripts/emergence-eval
+.emergence-cache/

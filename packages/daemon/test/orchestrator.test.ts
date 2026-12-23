@@ -5992,6 +5992,7 @@ describe("M2 F3 & F4: Accurate Vision Slot Concurrency & Subset Co-Host Packing"
       {
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: execs,
+        executionRegime: "coordinated-team",
         verificationPolicy: "off",
         workspaceAccess: "read-only",
         maxWaves: 2,
@@ -6416,6 +6417,7 @@ describe("M2 F3 & F4: Accurate Vision Slot Concurrency & Subset Co-Host Packing"
       {
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: execs,
+        executionRegime: "coordinated-team",
         verificationPolicy: "off",
         workspaceAccess: "read-only",
         maxWaves: 1,

@@ -167,7 +167,8 @@ function buildTestBlueprint(
         };
       }),
       strategy: opts?.strategy ?? "adaptive",
-      ...(opts?.executionRegime ? { executionRegime: opts.executionRegime } : {}),
+      // These tests exercise the Lead-planned team ("Team DAG"); runs left on Auto converge instead.
+      executionRegime: opts?.executionRegime ?? "coordinated-team",
       verificationPolicy: opts?.verificationPolicy ?? "auto",
       workspaceAccess: "read-only",
       maxWaves: opts?.maxWaves ?? 3,
