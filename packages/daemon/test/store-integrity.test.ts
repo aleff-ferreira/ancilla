@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AncillaStore, isStoreBusy } from "../src/store.js";
+import { AncillaStore, isStoreBusy, type AncillaStoreOptions } from "../src/store.js";
 
 const dirsToRemove = new Set<string>();
 
@@ -36,8 +36,8 @@ function tmpDb(): { path: string; open: () => DatabaseSync } {
   return { path, open: () => new DatabaseSync(path) };
 }
 
-function seeded(path = ":memory:"): AncillaStore {
-  const store = new AncillaStore(path);
+function seeded(path = ":memory:", options: AncillaStoreOptions = {}): AncillaStore {
+  const store = new AncillaStore(path, options);
   after(() => store.close());
   const project = store.upsertProject("/work/p");
   store.recordSession({ id: "s1", projectId: project.id });
@@ -163,6 +163,64 @@ describe("the turn ledger", () => {
   });
 });
 
+describe("the journal", () => {
+  it("is a write-ahead log that flushes every commit, for a database on disk", () => {
+    const { path, open } = tmpDb();
+    const info = seeded(path).connectionInfo();
+    assert.equal(info.journalMode, "wal");
+    assert.equal(info.synchronous, 2, "FULL");
+    const other = open();
+    assert.equal(String(other.prepare("PRAGMA journal_mode").get()?.["journal_mode"]), "wal", "the file says so too");
+    other.close();
+    assert.equal(seeded().connectionInfo().journalMode, "memory");
+  });
+
+  it("commits while another connection is reading the database, as a backup does", () => {
+    const { path, open } = tmpDb();
+    const store = seeded(path);
+    const reader = open();
+    reader.exec("BEGIN");
+    reader.prepare("SELECT * FROM turns").all();
+    store.finishTurn("t1", "s1", "completed");
+    assert.equal(reader.prepare("SELECT * FROM turns").all().length, 0, "the reader keeps the snapshot it began with");
+    reader.exec("ROLLBACK");
+    reader.close();
+    assert.deepEqual(turnRows(open), [{ id: "t1", status: "completed" }]);
+  });
+
+  it("goes back to the rollback journal when asked", () => {
+    const { path } = tmpDb();
+    const first = new AncillaStore(path);
+    first.recordSession({ id: "s1", projectId: first.upsertProject("/work/p").id });
+    first.close();
+    const store = seeded(path, { journal: "rollback" });
+    assert.equal(store.connectionInfo().journalMode, "delete");
+    assert.equal(store.getSession("s1")?.turnCount, 0, "nothing was lost on the way back");
+  });
+
+  it("keeps the journal it has when the switch is refused, and switches at a later start", () => {
+    const { path } = tmpDb();
+    new AncillaStore(path, { journal: "rollback" }).close();
+    // Another connection that takes a lock just as the switch is made: refused here by hand, as it cannot be timed.
+    const prepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function (sql: string) {
+      if (sql === "PRAGMA journal_mode = WAL") throw Object.assign(new Error("database is locked"), { errcode: 5 });
+      return prepare.call(this, sql);
+    };
+    let store: AncillaStore;
+    try {
+      store = new AncillaStore(path);
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+    }
+    assert.equal(store.connectionInfo().journalMode, "delete");
+    store.close();
+    const later = new AncillaStore(path);
+    assert.equal(later.connectionInfo().journalMode, "wal");
+    later.close();
+  });
+});
+
 describe("the connection", () => {
   it("has foreign keys on and a short steady wait", () => {
     const { path } = tmpDb();
@@ -263,7 +321,7 @@ describe("store.transaction", () => {
 
   it("rolls back and rethrows when the commit itself fails, leaving the store usable", () => {
     const { path, open } = tmpDb();
-    const store = seeded(path);
+    const store = seeded(path, { journal: "rollback" });
     const reader = open();
     // A reader mid-transaction holds a shared lock, which a rollback-journal commit cannot get past.
     reader.exec("BEGIN");

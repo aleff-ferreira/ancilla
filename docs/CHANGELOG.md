@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The main database now uses SQLite's write-ahead log (`packages/daemon/src/store.ts`).** A write to `ancilla.db` flushes the disk once instead of four times, so a slow disk stalls the server less. While the server runs, recent changes sit in `ancilla.db-wal`, so copy the data folder only with the server stopped. For a data folder on a network share, `ANCILLA_DB_JOURNAL=rollback` keeps the old journal.
+
+### Fixed
+
+- **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
+
 ## 1.1.0
 
 ### New

@@ -280,6 +280,10 @@ Projects, pins, thread titles and archive state persist in `~/.ancilla/ancilla.d
 move it, or `:memory:` for a throwaway run). The desktop app keeps the same files in its own app data directory. Threads
 you started from the `muse` terminal are discovered automatically and appear under their project.
 
+The database uses SQLite's write-ahead log, so while the server runs (or after it was killed) recent changes are in
+`ancilla.db-wal` beside it: copy the data folder only with the server stopped. The log needs a local disk; for a data
+folder on a network share, set `ANCILLA_DB_JOURNAL=rollback`.
+
 One server serves a data folder at a time: it writes `ancilla.owner` there, and a second server over the same folder
 exits with code 75 and one line on stderr naming the first, instead of opening the database under it. `"dataDirLock":
 false` in `runtime.json` turns that off. See

@@ -645,6 +645,8 @@ export const STEADY_BUSY_TIMEOUT_MS = 100;
 export interface AncillaStoreOptions {
   bootBusyTimeoutMs?: number;
   busyTimeoutMs?: number;
+  /** `rollback` keeps SQLite's rollback journal, for a data folder where the write-ahead log cannot work (a network share). */
+  journal?: "wal" | "rollback";
 }
 
 export function isStoreBusy(error: unknown): boolean {
@@ -672,29 +674,71 @@ export class AncillaStore {
     try {
       this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.bootBusyTimeoutMs ?? BOOT_BUSY_TIMEOUT_MS))}`);
       this.assertForeignKeys();
+      // Leaving WAL comes first: where its log cannot work, nothing may open it the ordinary way.
+      if (options.journal === "rollback") this.leaveWal();
       this.transaction(() => {
         this.db.exec(SCHEMA);
         this.migrate();
       });
+      this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? STEADY_BUSY_TIMEOUT_MS))}`);
+      // Entering WAL comes after the schema, whose transaction has waited out a last owner still closing the file.
+      if (options.journal !== "rollback") this.enterWal();
+      // Said outright: a build of SQLite may start a WAL connection at NORMAL.
+      this.db.exec("PRAGMA synchronous = FULL");
     } catch (error) {
       this.db.close();
       throw error;
     }
-    this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? STEADY_BUSY_TIMEOUT_MS))}`);
   }
 
-  connectionInfo(): { foreignKeys: boolean; busyTimeoutMs: number } {
-    const fk = this.db.prepare("PRAGMA foreign_keys").get() as Row | undefined;
+  connectionInfo(): { foreignKeys: boolean; busyTimeoutMs: number; journalMode: string; synchronous: number } {
     const wait = this.db.prepare("PRAGMA busy_timeout").get() as Row | undefined;
-    return { foreignKeys: Number(fk?.["foreign_keys"] ?? 0) === 1, busyTimeoutMs: Number(wait?.["timeout"] ?? 0) };
+    const journal = this.db.prepare("PRAGMA journal_mode").get() as Row | undefined;
+    const level = this.db.prepare("PRAGMA synchronous").get() as Row | undefined;
+    return {
+      foreignKeys: this.foreignKeysOn(),
+      busyTimeoutMs: Number(wait?.["timeout"] ?? 0),
+      journalMode: String(journal?.["journal_mode"] ?? ""),
+      synchronous: Number(level?.["synchronous"] ?? -1),
+    };
+  }
+
+  private foreignKeysOn(): boolean {
+    const fk = this.db.prepare("PRAGMA foreign_keys").get() as Row | undefined;
+    return Number(fk?.["foreign_keys"] ?? 0) === 1;
   }
 
   private assertForeignKeys(): void {
-    if (!this.connectionInfo().foreignKeys) {
+    if (!this.foreignKeysOn()) {
       this.db.exec("PRAGMA foreign_keys = ON");
     }
-    if (!this.connectionInfo().foreignKeys) {
+    if (!this.foreignKeysOn()) {
       throw new Error("AncillaStore: SQLite would not turn foreign key checks on.");
+    }
+  }
+
+  /**
+   * WAL flushes once a commit where the rollback journal flushes four times, and a reader in another process (a
+   * backup) no longer makes a commit fail. The mode is kept in the file. A switch that cannot be made now (another
+   * connection holds the database) leaves the journal as it was until a later start.
+   */
+  private enterWal(): void {
+    try {
+      this.db.prepare("PRAGMA journal_mode = WAL").get();
+    } catch {
+      /* the database is as it was */
+    }
+  }
+
+  private leaveWal(): void {
+    // Exclusive locking reads a log without the shared memory beside it, which is what such a file system lacks.
+    this.db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    try {
+      this.db.prepare("PRAGMA journal_mode = DELETE").get();
+    } catch {
+      /* another connection holds it: it stays in WAL until a later start */
+    } finally {
+      this.db.exec("PRAGMA locking_mode = NORMAL");
     }
   }
 
