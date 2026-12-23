@@ -12,6 +12,7 @@ import {
   normalizeOrchestratorConfig,
   probeBwrapAvailability,
   runOrchestratorEngine,
+  type OrchestratorEngineOutcome,
 } from "@ancilla/daemon";
 import { readProjectFile, resolveInRoot, writeProjectFile } from "../src/files.js";
 import { captureWorkspacePremises, createWorkspacePremiseProber } from "../src/orchestrator/envSensor.js";
@@ -77,6 +78,29 @@ function createSampleGitRepo(opts: { unborn?: boolean } = {}): string {
     git(repo, "commit", "-m", "initial commit");
   }
   return repo;
+}
+
+/** Why an engine run ended as it did: the run's reason, each dispatch, each artifact's harbor result, the engine's log. */
+function explainRun(out: OrchestratorEngineOutcome, engineNotes: readonly string[]): string {
+  const dispatches = out.view.waves.flatMap((w) =>
+    w.dispatches.map(
+      (d) => `wave ${w.wave} ${d.agentKey} "${d.taskTitle}": ${d.status}${d.error ? ` (${d.error})` : ""} [${d.activity ?? ""}]`,
+    ),
+  );
+  const artifacts = out.view.blackboard.map(
+    (a) =>
+      `${a.artifactId}: harbor=${a.harbor?.status ?? "none"} escape=${Boolean(a.hostEscapeDetected)}` +
+      (a.harbor && a.harbor.status !== "passed" ? `\n${a.harbor.outputExcerpt?.slice(-1500) ?? ""}` : ""),
+  );
+  return [
+    `run status ${out.status}; reason: ${out.failure ?? "none"}`,
+    "dispatches:",
+    ...dispatches,
+    "artifacts:",
+    ...artifacts,
+    "engine log and events:",
+    ...engineNotes,
+  ].join("\n");
 }
 
 describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & Immutable E_strict Harbor", () => {
@@ -696,6 +720,7 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
     });
     let planCall = 0;
     let wave2SawWave1 = "";
+    const engineNotes: string[] = [];
     const out = await runOrchestratorEngine(
       {
         runId: "run-real-parallel-waves",
@@ -715,6 +740,8 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
         onCheckpoint: async () => {},
         txnManager: txn,
         repoRoot: repo,
+        log: (message) => engineNotes.push(message),
+        onEvent: (kind, payload) => engineNotes.push(`${kind} ${JSON.stringify(payload)}`),
         async callOrchestrator(req) {
           if (req.kind === "synthesize") return { text: "All parallel waves promoted cleanly.", usage: null };
           planCall += 1;
@@ -773,7 +800,8 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       new AbortController().signal,
     );
 
-    assert.equal(out.status, "completed");
+    // A run that ends `partial` says why here, so a failure on a runner nobody can open explains itself.
+    assert.equal(out.status, "completed", explainRun(out, engineNotes));
     assert.equal(out.view.blackboard.some((a) => a.hostEscapeDetected), false, "Parallel promotions must never trigger false host escapes");
     assert.match(wave2SawWave1, /top = 20/);
     assert.match(wave2SawWave1, /bottom = 30/);
