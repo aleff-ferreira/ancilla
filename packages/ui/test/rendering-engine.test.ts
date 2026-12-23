@@ -464,38 +464,51 @@ describe("renderCompanionStage shared WebGPU offscreen blitter & fallback contra
 
       const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
       const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+      const prevPerf = globalThis.performance;
       (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = () => 1;
       (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = () => {};
+      // The blit budget is per frame: the scheduler's frame count plus a 14 ms clock window. No frame ticks here, so
+      // only the clock separates frames, and it is injected: on the real one a slow run crosses a window mid-loop.
+      let nowMs = 1_000_000;
+      globalThis.performance = { ...prevPerf, now: () => nowMs } as Performance;
       const crowdHandles = Array.from({ length: 20 }, () =>
         schedMod.renderScheduler.register({ active: true, onFrame: () => {} }),
       );
       try {
-        const submitsBeforeCrowd = submitCount;
-        let crowdFallbacks = 0;
         const distinctTargets = Array.from({ length: 12 }, () => createMock2DContext().ctx);
-        for (let i = 0; i < distinctTargets.length; i++) {
-          const size = [132, 96, 48][i % 3]!;
-          shadersMod.renderCompanionStage(
-            distinctTargets[i]!,
-            size,
-            size,
-            1,
-            "webgpu",
-            { ...baseUniforms, hueDeg: 10 + i * 25, timeSec: 5.5 + i * 0.25 },
-            () => {
-              crowdFallbacks += 1;
-            },
-          );
-        }
-        const crowdSubmits = submitCount - submitsBeforeCrowd;
+        let crowdFallbacks = 0;
+        const drawCrowd = () => {
+          const submitsBeforeCrowd = submitCount;
+          crowdFallbacks = 0;
+          for (let i = 0; i < distinctTargets.length; i++) {
+            const size = [132, 96, 48][i % 3]!;
+            shadersMod.renderCompanionStage(
+              distinctTargets[i]!,
+              size,
+              size,
+              1,
+              "webgpu",
+              { ...baseUniforms, hueDeg: 10 + i * 25, timeSec: 5.5 + i * 0.25 },
+              () => {
+                crowdFallbacks += 1;
+              },
+            );
+          }
+          return submitCount - submitsBeforeCrowd;
+        };
+        const crowdSubmits = drawCrowd();
         assert.ok(crowdSubmits <= 2, `expected <= 2 fresh GPU blits in a single crowded frame, got ${crowdSubmits}`);
         assert.ok(crowdFallbacks >= 10, `expected remaining cold tiles to yield cleanly to fallback2D, got ${crowdFallbacks}`);
         assert.ok(
           schedMod.renderScheduler.getMetrics().vramBudgetBytes <= 9 * 1024 * 1024,
           "compact blitter + 8 MiB tile cache must stay <= 9 MiB",
         );
+        assert.equal(drawCrowd(), 0, "the same frame has no budget left for the cold tiles");
+        nowMs += 14;
+        assert.equal(drawCrowd(), 2, "the next frame gets the same budget of 2 fresh blits");
       } finally {
         for (const h of crowdHandles) h.dispose();
+        globalThis.performance = prevPerf;
         (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
         (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
         docMutable.createElement = prevCreateElement;
