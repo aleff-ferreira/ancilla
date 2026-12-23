@@ -5,6 +5,7 @@
 ### Changed
 
 - **The main database now uses SQLite's write-ahead log (`packages/daemon/src/store.ts`).** A write to `ancilla.db` flushes the disk once instead of four times, so a slow disk stalls the server less. While the server runs, recent changes sit in `ancilla.db-wal`, so copy the data folder only with the server stopped. For a data folder on a network share, `ANCILLA_DB_JOURNAL=rollback` keeps the old journal.
+- **What streams in during a turn or a run no longer waits for the disk (`packages/daemon/src/store.ts`, `packages/server/src/{orchestrator,research}/jobManager.ts`).** The transcript, usage and a run's progress reach the disk with the next write that is flushed. What you type, how a turn or run ends, settings and deletions are flushed as they are written. Quitting or crashing the app loses nothing; a power cut or an operating system crash can lose the latest output of a turn or run that was still going.
 
 ### Fixed
 

@@ -668,6 +668,8 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 export class AncillaStore {
   private readonly db: DatabaseSync;
   private transactionDepth = 0;
+  /** Whether the database is in WAL, where a commit can leave out its flush without putting the file at risk. */
+  private wal = false;
 
   constructor(path = ":memory:", options: AncillaStoreOptions = {}) {
     this.db = new DatabaseSync(path, { enableForeignKeyConstraints: true });
@@ -685,6 +687,7 @@ export class AncillaStore {
       if (options.journal !== "rollback") this.enterWal();
       // Said outright: a build of SQLite may start a WAL connection at NORMAL.
       this.db.exec("PRAGMA synchronous = FULL");
+      this.wal = this.connectionInfo().journalMode === "wal";
     } catch (error) {
       this.db.close();
       throw error;
@@ -739,6 +742,23 @@ export class AncillaStore {
       /* another connection holds it: it stays in WAL until a later start */
     } finally {
       this.db.exec("PRAGMA locking_mode = NORMAL");
+    }
+  }
+
+  /**
+   * Runs a write that a power cut or an operating system crash may take back; a crash or a kill of this process takes
+   * nothing back. It commits without flushing the log (synchronous=NORMAL), and the next durable commit flushes it
+   * along with its own. Every write not run through here is flushed before it returns. Only in WAL: NORMAL with a
+   * rollback journal can corrupt the file. Inside a transaction the level is that transaction's, since SQLite cannot
+   * change it there.
+   */
+  private relaxed<T>(write: () => T): T {
+    if (!this.wal || this.transactionDepth > 0) return write();
+    this.db.exec("PRAGMA synchronous = NORMAL");
+    try {
+      return write();
+    } finally {
+      this.db.exec("PRAGMA synchronous = FULL");
     }
   }
 
@@ -830,12 +850,14 @@ export class AncillaStore {
   }
 
   setSubscriptionUsage(scope: string, usage: SubscriptionUsage, now: number = Date.now()): void {
-    this.db.prepare(`INSERT INTO subscription_usage (scope, observed_at_ms, usage) VALUES (?, ?, ?)
-      ON CONFLICT(scope) DO UPDATE SET observed_at_ms = excluded.observed_at_ms, usage = excluded.usage
-      WHERE excluded.observed_at_ms >= subscription_usage.observed_at_ms
-        OR subscription_usage.observed_at_ms > ? + 300000`).run(scope, usage.observedAtMs, JSON.stringify(usage), now);
-    this.db.prepare(`DELETE FROM subscription_usage WHERE scope NOT IN
-      (SELECT scope FROM subscription_usage ORDER BY observed_at_ms DESC LIMIT 64)`).run();
+    this.relaxed(() => {
+      this.db.prepare(`INSERT INTO subscription_usage (scope, observed_at_ms, usage) VALUES (?, ?, ?)
+        ON CONFLICT(scope) DO UPDATE SET observed_at_ms = excluded.observed_at_ms, usage = excluded.usage
+        WHERE excluded.observed_at_ms >= subscription_usage.observed_at_ms
+          OR subscription_usage.observed_at_ms > ? + 300000`).run(scope, usage.observedAtMs, JSON.stringify(usage), now);
+      this.db.prepare(`DELETE FROM subscription_usage WHERE scope NOT IN
+        (SELECT scope FROM subscription_usage ORDER BY observed_at_ms DESC LIMIT 64)`).run();
+    });
   }
 
   getTitleSettings(): TitleSettings {
@@ -961,11 +983,14 @@ export class AncillaStore {
     return this.getResearchRun(input.id) as ResearchRunRecord;
   }
 
-  updateResearchRun(id: string, patch: ResearchRunPatch): ResearchRunRecord | null {
+  /** `checkpoint`: a snapshot of a run still going, which a power cut may take back: the run resumes from an earlier one. */
+  updateResearchRun(id: string, patch: ResearchRunPatch, options: { checkpoint?: boolean } = {}): ResearchRunRecord | null {
     const { sets, values } = this.researchRunSets(patch);
     if (sets.length > 0) {
       values.push(id);
-      this.db.prepare(`UPDATE research_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+      const write = () => this.db.prepare(`UPDATE research_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+      if (options.checkpoint) this.relaxed(write);
+      else write();
     }
     return this.getResearchRun(id);
   }
@@ -1057,9 +1082,11 @@ export class AncillaStore {
       agentId: event.agentId,
       payload: event.payload,
     });
-    const result = this.db
-      .prepare(`INSERT OR IGNORE INTO research_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)`)
-      .run(event.runId, event.seq, event.type, event.at, payload);
+    const result = this.relaxed(() =>
+      this.db
+        .prepare(`INSERT OR IGNORE INTO research_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)`)
+        .run(event.runId, event.seq, event.type, event.at, payload),
+    );
     return Number(result.changes) > 0;
   }
 
@@ -1535,6 +1562,10 @@ export class AncillaStore {
   }
 
   recordUsage(call: UsageCall): void {
+    this.relaxed(() => this.storeUsage(call));
+  }
+
+  private storeUsage(call: UsageCall): void {
     const stored = this.db.prepare(`SELECT key FROM usage WHERE key = ?`).get(call.key) as Row | undefined;
     const twin = stored
       ? undefined
@@ -1596,12 +1627,14 @@ export class AncillaStore {
     if (stored && stored.complete === complete && Date.parse(checkedAt) - Date.parse(stored.checkedAt) < USAGE_COVERAGE_RECHECK_MS) {
       return;
     }
-    this.db
-      .prepare(
-        `INSERT INTO usage_coverage (session_id, complete, checked_at) VALUES (?, ?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET complete = excluded.complete, checked_at = excluded.checked_at`,
-      )
-      .run(sessionId, complete ? 1 : 0, checkedAt);
+    this.relaxed(() =>
+      this.db
+        .prepare(
+          `INSERT INTO usage_coverage (session_id, complete, checked_at) VALUES (?, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET complete = excluded.complete, checked_at = excluded.checked_at`,
+        )
+        .run(sessionId, complete ? 1 : 0, checkedAt),
+    );
   }
 
   getUsageCoverage(sessionId: string): { complete: boolean; checkedAt: string } | null {
@@ -1889,8 +1922,19 @@ export class AncillaStore {
     return false;
   }
 
+  /**
+   * Whether an event is a message the user typed into a thread of their own: the one part of the journal that is
+   * flushed as it is written. The prompts Ancilla gives its own workers are not the user's words.
+   */
+  private typedByUser(sessionId: string, params: Record<string, unknown>): boolean {
+    if ((params["item"] as { kind?: unknown } | undefined)?.kind !== "userMessage") return false;
+    const row = this.db.prepare("SELECT origin FROM sessions WHERE id = ?").get(sessionId) as Row | undefined;
+    const origin = row?.["origin"];
+    return origin !== "orchestrator-worker" && origin !== "research-worker";
+  }
+
   appendSessionEvent(sessionId: string, method: string, params: Record<string, unknown>, at: string = nowIso()): number {
-    return this.transaction(() => {
+    const append = (): number => this.transaction(() => {
       const last = this.db
         .prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM session_events WHERE session_id = ?`)
         .get(sessionId) as Row;
@@ -1907,6 +1951,7 @@ export class AncillaStore {
         .run(sessionId, seq, method, JSON.stringify(enriched), at);
       return seq;
     });
+    return this.typedByUser(sessionId, params) ? append() : this.relaxed(append);
   }
 
   listSessionEvents(sessionId: string): StoredJournalEvent[] {
@@ -2537,6 +2582,7 @@ export class AncillaStore {
     return rows.map((r) => this.toOrchestratorRun(r));
   }
 
+  /** `checkpoint`: a snapshot of a run still going, which a power cut may take back: the run resumes from an earlier one. */
   updateOrchestratorRun(
     id: string,
     patch: {
@@ -2547,6 +2593,7 @@ export class AncillaStore {
       startedAt?: string | null;
       endedAt?: string | null;
     },
+    options: { checkpoint?: boolean } = {},
   ): OrchestratorRunRecord | null {
     const cols: string[] = [];
     const params: Array<string | null> = [];
@@ -2575,7 +2622,9 @@ export class AncillaStore {
       params.push(patch.endedAt);
     }
     if (cols.length > 0) {
-      this.db.prepare(`UPDATE orchestrator_runs SET ${cols.join(", ")} WHERE id = ?`).run(...params, id);
+      const write = () => this.db.prepare(`UPDATE orchestrator_runs SET ${cols.join(", ")} WHERE id = ?`).run(...params, id);
+      if (options.checkpoint) this.relaxed(write);
+      else write();
     }
     return this.getOrchestratorRun(id);
   }
@@ -2833,12 +2882,14 @@ export class AncillaStore {
       .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestrator_events WHERE run_id = ?`)
       .get(runId) as Row | undefined;
     const seq = Number(row?.["max_seq"] ?? 0) + 1;
-    this.db
-      .prepare(
-        `INSERT INTO orchestrator_events (run_id, seq, kind, payload_json, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(runId, seq, kind, JSON.stringify(payload), createdAt);
+    this.relaxed(() =>
+      this.db
+        .prepare(
+          `INSERT INTO orchestrator_events (run_id, seq, kind, payload_json, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(runId, seq, kind, JSON.stringify(payload), createdAt),
+    );
     return { runId, seq, kind, payload, createdAt };
   }
 

@@ -388,7 +388,7 @@ export class OrchestratorJobManager {
                   failure: view.failure,
                   startedAt: view.startedAt,
                   endedAt: view.endedAt,
-                });
+                }, { checkpoint: true });
               }
             },
             now: () => this.now(),

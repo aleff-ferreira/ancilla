@@ -9,7 +9,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AncillaStore, isStoreBusy, type AncillaStoreOptions } from "../src/store.js";
+import { resolveResearchConfig } from "../src/research/config.js";
+import { AncillaStore, isStoreBusy, type AncillaStoreOptions, type UsageCall } from "../src/store.js";
 
 const dirsToRemove = new Set<string>();
 
@@ -163,6 +164,38 @@ describe("the turn ledger", () => {
   });
 });
 
+const usage = (): UsageCall => ({
+  key: `call-${Math.random()}`,
+  sessionId: "s1",
+  turnId: "t1",
+  modelId: null,
+  promptTokens: 1,
+  outputTokens: 1,
+  inputTokens: 1,
+  cachedTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  reasoningTokens: 0,
+  durationMs: null,
+  at: new Date().toISOString(),
+});
+
+/** The `synchronous` levels the store sets from here on, in order: what it lowers for a write and puts back. */
+function levelsSet(store: AncillaStore): string[] {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const exec = db.exec.bind(db);
+  const seen: string[] = [];
+  db.exec = (sql: string): void => {
+    const level = /^PRAGMA synchronous = (\w+)/.exec(sql)?.[1];
+    if (level) seen.push(level);
+    exec(sql);
+  };
+  return seen;
+}
+
+/** One write without its own flush: the level goes down for it and comes back. */
+const UNFLUSHED = ["NORMAL", "FULL"];
+
 describe("the journal", () => {
   it("is a write-ahead log that flushes every commit, for a database on disk", () => {
     const { path, open } = tmpDb();
@@ -188,7 +221,64 @@ describe("the journal", () => {
     assert.deepEqual(turnRows(open), [{ id: "t1", status: "completed" }]);
   });
 
-  it("goes back to the rollback journal when asked", () => {
+  it("leaves a turn's stream to the next flush, and flushes what the user typed and how the turn ended", () => {
+    const { path } = tmpDb();
+    const store = seeded(path);
+    const projectId = store.getSession("s1")!.projectId;
+    store.recordSession({ id: "w1", projectId, origin: "orchestrator-worker" });
+    const levels = levelsSet(store);
+    const after = (write: () => unknown): string[] => {
+      write();
+      return levels.splice(0);
+    };
+    const say = (sessionId: string, kind: string) => () => store.appendSessionEvent(sessionId, "item/completed", { item: { kind } });
+
+    assert.deepEqual(after(say("s1", "agentMessage")), UNFLUSHED, "an answer in the journal");
+    assert.deepEqual(after(() => store.recordUsage(usage())), UNFLUSHED, "a usage row");
+    assert.deepEqual(after(() => store.setUsageCoverage("s1", true)), UNFLUSHED);
+    assert.deepEqual(after(say("w1", "userMessage")), UNFLUSHED, "a prompt Ancilla gave its own worker");
+
+    assert.deepEqual(after(say("s1", "userMessage")), [], "what the user typed");
+    assert.deepEqual(after(() => store.registerTurn("t1", "s1")), []);
+    assert.deepEqual(after(() => store.finishTurn("t1", "s1", "completed")), []);
+    assert.deepEqual(after(() => store.updateSession("s1", { title: "renamed" })), []);
+    assert.deepEqual(after(() => store.transaction(say("s1", "agentMessage"))), [], "the caller's transaction decides");
+  });
+
+  it("leaves a run's checkpoints and events to the next flush, and flushes its start and outcome", () => {
+    const { path } = tmpDb();
+    const store = seeded(path);
+    const levels = levelsSet(store);
+    const after = (write: () => unknown): string[] => {
+      write();
+      return levels.splice(0);
+    };
+    const run = { sessionId: "s1", config: {} as never, blueprint: {} as never, state: {} as never, prompt: "p" };
+    assert.deepEqual(after(() => store.createOrchestratorRun({ ...run, id: "o1", commandId: "c1" })), []);
+    assert.deepEqual(after(() => store.updateOrchestratorRun("o1", { status: "running" }, { checkpoint: true })), UNFLUSHED);
+    assert.deepEqual(after(() => store.appendOrchestratorEvent("o1", "run_started", {})), UNFLUSHED);
+    assert.deepEqual(after(() => store.updateOrchestratorRun("o1", { status: "completed" })), []);
+
+    const research = { id: "r1", sessionId: "s1", commandId: "c2", question: "q", config: resolveResearchConfig(null) };
+    assert.deepEqual(after(() => store.createResearchRun(research)), []);
+    assert.deepEqual(after(() => store.updateResearchRun("r1", { state: null }, { checkpoint: true })), UNFLUSHED);
+    assert.deepEqual(after(() => store.appendResearchEvent({ type: "scope_started", runId: "r1", seq: 1, at: "now", phase: null, round: null, agentId: null, payload: {} })), UNFLUSHED);
+    assert.deepEqual(after(() => store.updateResearchRun("r1", { status: "completed" })), []);
+  });
+
+  it("is back at FULL after a write it lowered the level for has failed", () => {
+    const { path, open } = tmpDb();
+    const store = seeded(path);
+    const holder = open();
+    holder.exec("BEGIN IMMEDIATE");
+    assert.throws(() => store.appendSessionEvent("s1", "item/completed", { item: { kind: "agentMessage" } }), isStoreBusy);
+    assert.throws(() => store.recordUsage(usage()), isStoreBusy);
+    holder.exec("ROLLBACK");
+    holder.close();
+    assert.equal(store.connectionInfo().synchronous, 2);
+  });
+
+  it("goes back to the rollback journal when asked, and then flushes every write", () => {
     const { path } = tmpDb();
     const first = new AncillaStore(path);
     first.recordSession({ id: "s1", projectId: first.upsertProject("/work/p").id });
@@ -196,9 +286,12 @@ describe("the journal", () => {
     const store = seeded(path, { journal: "rollback" });
     assert.equal(store.connectionInfo().journalMode, "delete");
     assert.equal(store.getSession("s1")?.turnCount, 0, "nothing was lost on the way back");
+    const levels = levelsSet(store);
+    store.recordUsage(usage());
+    assert.deepEqual(levels, [], "NORMAL with a rollback journal can corrupt the file");
   });
 
-  it("keeps the journal it has when the switch is refused, and switches at a later start", () => {
+  it("keeps the journal it has when the switch is refused, lowers nothing meanwhile, and switches at a later start", () => {
     const { path } = tmpDb();
     new AncillaStore(path, { journal: "rollback" }).close();
     // Another connection that takes a lock just as the switch is made: refused here by hand, as it cannot be timed.
@@ -214,6 +307,9 @@ describe("the journal", () => {
       DatabaseSync.prototype.prepare = prepare;
     }
     assert.equal(store.connectionInfo().journalMode, "delete");
+    const levels = levelsSet(store);
+    store.setUsageCoverage("s1", true);
+    assert.deepEqual(levels, []);
     store.close();
     const later = new AncillaStore(path);
     assert.equal(later.connectionInfo().journalMode, "wal");
