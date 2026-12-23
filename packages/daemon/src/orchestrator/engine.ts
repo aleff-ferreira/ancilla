@@ -1351,20 +1351,30 @@ function buildIndependentSolutionWave(
   };
 }
 
+/** Only the top tier is trusted: the tiers below it are guesses from the model's name. */
+function isFrontierModel(spec: CompiledOrchestratorSpec | CompiledExecutorSpec): boolean {
+  return spec.profile.tier === "frontier" && !/(^|[-_.:/])(mini|nano)($|[-_.:])/i.test(spec.modelId);
+}
+
+/** A model that writes a converged answer: the Lead, or a member standing in. */
+interface FinalWriter {
+  spec: CompiledOrchestratorSpec;
+  member: CompiledExecutorSpec | null;
+}
+
 /**
- * Who writes a converged answer: the Lead, unless a member outclasses it. A weaker model that re-derives a
- * stronger member's result tends to lose it, so a frontier member writes when the Lead is not a frontier model.
- * Only the top tier is compared: the tiers below it are guesses from the model's name.
+ * Who writes a converged answer, best first. A weaker model that re-derives a stronger member's result tends
+ * to lose it, so a frontier member goes before a Lead that is not a frontier model. The second entry writes if
+ * the first cannot (refused, unavailable or empty), and is never the same model.
  */
-function finalAnswerAuthor(
-  blueprint: OrchestratorTeamBlueprint,
-): { spec: CompiledOrchestratorSpec; member: CompiledExecutorSpec | null } {
-  const isFrontier = (spec: CompiledOrchestratorSpec | CompiledExecutorSpec): boolean =>
-    spec.profile.tier === "frontier" && !/(^|[-_.:/])(mini|nano)($|[-_.:])/i.test(spec.modelId);
-  const lead = blueprint.orchestrator;
-  const member = isFrontier(lead) ? undefined : blueprint.executors.find(isFrontier);
-  if (!member) return { spec: lead, member: null };
-  return {
+function finalAnswerWriters(blueprint: OrchestratorTeamBlueprint): FinalWriter[] {
+  const lead: FinalWriter = { spec: blueprint.orchestrator, member: null };
+  const members = blueprint.executors
+    .filter((e) => e.executionMode !== "visual")
+    .sort((a, b) => Number(isFrontierModel(b)) - Number(isFrontierModel(a)));
+  const member = members.find((e) => e.modelId !== blueprint.orchestrator.modelId);
+  if (!member) return [lead];
+  const stand: FinalWriter = {
     member,
     spec: {
       refKey: member.refKey,
@@ -1380,6 +1390,7 @@ function finalAnswerAuthor(
       profile: member.profile,
     },
   };
+  return isFrontierModel(member) && !isFrontierModel(blueprint.orchestrator) ? [stand, lead] : [lead, stand];
 }
 
 /** Longest a claim judgment may run before findings are matched by wording instead. */
@@ -1988,7 +1999,7 @@ function buildFallbackSynthesisFromBlackboard(
 function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
   const tags: string[] = [];
   if (view.finalAnswerAuthor) {
-    tags.push(`Final answer by ${view.finalAnswerAuthor} (strongest model)`);
+    tags.push(`Final answer by ${view.finalAnswerAuthor}`);
   }
   const contributingExecKeys = new Set(view.blackboard.map((a) => a.agentKey));
   const contributingFamilies = new Set<string>([view.blueprint.orchestrator.profile.family]);
@@ -2553,15 +2564,16 @@ export async function runOrchestratorEngine(
     !input.taskProfile &&
     blueprint.executors.length >= 2 &&
     !blueprint.executors.some((e) => e.executionMode === "visual");
-  /** The latest answer of each agent that still stands. */
-  const standingAnswers = (): OrchestratorArtifact[] => [
-    ...new Map(
+  /** The latest answer of each agent that still stands, in team order so that finishing order changes nothing. */
+  const standingAnswers = (): OrchestratorArtifact[] => {
+    const latest = new Map(
       tm
         .getActiveArtifacts()
         .filter((a) => a.verifiedArtifactId === null && a.mode !== "visual" && a.costCategory !== "preparation")
         .map((a) => [a.agentKey, a]),
-    ).values(),
-  ];
+    );
+    return blueprint.executors.map((e) => latest.get(e.agentKey)).filter((a): a is OrchestratorArtifact => a !== undefined);
+  };
   const stoppingGuard = new CrossInhibitoryStoppingGuard();
   const seenStoppingSourceLocators = new Set<string>();
   const lastClaimPolarityByKey = new Map<string, string>();
@@ -6341,14 +6353,10 @@ export async function runOrchestratorEngine(
         const artifactWeights = computeArtifactWeights(view);
         // However the rounds ended (converged, budget, stop), a converging run reconciles the answers it has.
         const answers = canConverge() ? standingAnswers() : [];
-        const chosen = answers.length > 0 ? finalAnswerAuthor(blueprint) : { spec: blueprint.orchestrator, member: null };
-        const member = chosen.member;
-        let author = chosen.spec;
-        if (member) {
-          view.finalAnswerAuthor = member.callsign;
-          deps.log?.(`orchestrator: ${member.callsign} (${member.displayLabel}) writes the final answer: it is a frontier model and the Lead is not.`);
-          deps.onEvent?.("final_answer_author", { agentKey: member.agentKey, modelId: member.modelId });
-        }
+        const writers: FinalWriter[] =
+          answers.length > 0 ? finalAnswerWriters(blueprint) : [{ spec: blueprint.orchestrator, member: null }];
+        let author = writers[0]!.spec;
+        delete view.finalAnswerAuthor;
         const convergencePromptFor = (writer: CompiledOrchestratorSpec): string =>
           buildConvergencePrompt({
             author: writer,
@@ -6394,22 +6402,30 @@ export async function runOrchestratorEngine(
             kind: "synthesize",
             prompt,
             orchestrator: writer,
-            timeoutMs: config.orchestratorTimeoutMs,
+            // Writing a converged answer is answering the whole request, so it gets the time an agent gets.
+            timeoutMs: answers.length > 0 ? Math.max(config.orchestratorTimeoutMs, config.executorTimeoutMs) : config.orchestratorTimeoutMs,
             signal: synthSignal,
             expectJsonSchema: false,
           });
 
         try {
           let synthRes: OrchestratorControlResponse;
-          try {
-            synthRes = await write(author, synthesisPrompt);
-            if (member && !stripThinkBlocks(synthRes.text).trim()) throw new Error("empty reply");
-          } catch (err) {
-            if (!member || synthSignal.aborted) throw err;
-            deps.log?.(`orchestrator: ${member.callsign} could not write the final answer (${err instanceof Error ? err.message : String(err)}); the Lead writes it.`);
-            author = blueprint.orchestrator;
-            delete view.finalAnswerAuthor;
-            synthRes = await write(author, convergencePromptFor(author));
+          for (let attempt = 0; ; attempt += 1) {
+            const { spec, member } = writers[attempt]!;
+            author = spec;
+            try {
+              synthRes = await write(author, attempt === 0 ? synthesisPrompt : convergencePromptFor(author));
+              if (answers.length > 0 && !stripThinkBlocks(synthRes.text).trim()) throw new Error("empty reply");
+              if (member) {
+                view.finalAnswerAuthor = member.callsign;
+                deps.log?.(`orchestrator: ${member.callsign} (${member.displayLabel}) wrote the final answer in place of the Lead.`);
+                deps.onEvent?.("final_answer_author", { agentKey: member.agentKey, modelId: member.modelId });
+              }
+              break;
+            } catch (err) {
+              if (synthSignal.aborted || attempt + 1 >= writers.length) throw err;
+              deps.log?.(`orchestrator: ${spec.displayLabel} could not write the final answer (${err instanceof Error ? err.message : String(err)}); ${writers[attempt + 1]!.spec.displayLabel} writes it.`);
+            }
           }
           drainPendingChanges();
           const staleAfterSynth =
@@ -6663,12 +6679,21 @@ export async function runOrchestratorEngine(
     }
 
     if (!finalSynthesis) {
-      finalSynthesis = buildFallbackSynthesisFromBlackboard(
-        input.prompt,
-        activeArts,
-        partialReason ?? "synthesis returned empty output",
-        finalClaimPool,
-      );
+      // In a converging run every member answered the whole request: one full answer beats a summary of claims.
+      const standing = canConverge() ? standingAnswers() : [];
+      const own =
+        standing.find((a) => {
+          const ex = executorByKey.get(a.agentKey);
+          return ex !== undefined && isFrontierModel(ex);
+        }) ?? standing[0];
+      finalSynthesis = own
+        ? `> *The team's answers could not be reconciled, so this is one analyst's own answer.*\n\n${own.content}`
+        : buildFallbackSynthesisFromBlackboard(
+            input.prompt,
+            activeArts,
+            partialReason ?? "synthesis returned empty output",
+            finalClaimPool,
+          );
       view.synthesisCoherence = evaluateSynthesisCoherence({
         synthesisText: finalSynthesis,
         claimPool: finalClaimPool,

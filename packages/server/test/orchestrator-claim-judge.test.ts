@@ -59,7 +59,7 @@ function team() {
   return { config, blueprint };
 }
 
-describe("claim judgment on the server", () => {
+describe("Lead turns on the server", () => {
   it("sends a judgment as a schema-bound turn without long reasoning and records its usage", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const recorded: string[] = [];
@@ -183,5 +183,44 @@ describe("claim judgment on the server", () => {
       store.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("does not cut off a model that reasons silently before writing the answer", async () => {
+    const handlers = new Set<(method: string, params: Record<string, unknown>) => void>();
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const handle of handlers) handle(method, params);
+    };
+    const runner = new MultiProviderOrchestratorRunner({
+      getDirectOpenAiEndpoint: () => null,
+      controlStallMs: 40,
+      subscribe: (_sessionId, handler) => {
+        handlers.add(handler);
+        return () => handlers.delete(handler);
+      },
+      startSession: async () => ({
+        sessionId: "sess-writer",
+        manager: {
+          sendTurn: async () => {
+            setTimeout(() => {
+              emit("turn/started", { turnId: "t-1" });
+              emit("item/completed", { turnId: "t-1", item: { itemId: "m1", kind: "agentMessage", text: "Final answer." } });
+              emit("turn/completed", { turnId: "t-1", terminal: "completed" });
+            }, 200);
+            return { turnId: "t-1" };
+          },
+          interruptTurn: async () => emit("turn/completed", { turnId: "t-1", terminal: "cancelled" }),
+          cancelTurn: async () => emit("turn/completed", { turnId: "t-1", terminal: "cancelled" }),
+        } as never,
+      }),
+    });
+
+    const out = await runner.callOrchestrator({
+      kind: "synthesize",
+      prompt: "Write the answer",
+      orchestrator: team().blueprint.orchestrator,
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+    });
+    assert.equal(out.text, "Final answer.");
   });
 });

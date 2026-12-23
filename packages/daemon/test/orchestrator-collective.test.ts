@@ -477,6 +477,14 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(memberDown.outcome.view.finalAnswerAuthor, undefined);
     assert.match(memberDown.outcome.synthesis ?? "", /Written by the Lead/);
 
+    const leadDown = await run({ ...params, lead: (_prompt, call) => (call === 1 ? "" : "## Answer\nStood in.") });
+    assert.deepEqual(leadDown.synthesisModels, ["claude-opus-5", "gpt-5.4"], "a member stands in for the Lead");
+    assert.ok(leadDown.outcome.view.finalAnswerAuthor);
+
+    const bothDown = await run({ ...params, lead: () => "" });
+    assert.match(bothDown.outcome.synthesis ?? "", /one analyst's own answer[\s\S]*ANSWER-EXEC_1/);
+    assert.equal(bothDown.outcome.status, "partial");
+
     const frontierLead = await run(params);
     assert.deepEqual(frontierLead.synthesisModels, ["claude-opus-5"]);
     assert.equal(frontierLead.outcome.view.finalAnswerAuthor, undefined);

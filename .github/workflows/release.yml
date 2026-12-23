@@ -35,11 +35,11 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 1.0.0**
-    - **GPU-Accelerated SDF+PBR Rendering Core:** Shared WebGPU/WebGL2/Canvas2D offscreen viewport blitter (`renderCompanionStage`), pooled 8 MiB tile cache (`<32 MiB` VRAM cap), analytical SDF anti-aliasing, ambient occlusion, soft shadows, Fresnel chromatic rim dispersion, and adaptive `RenderScheduler` hysteresis for sustained 60 FPS multi-canvas scaling.
-    - **Volumetric Companions & 8-Band Audio Spectrum:** Unified 3D/optical interactive companions across Web, Desktop HUD, and Android (`AncillaOrb.kt` single-clock AGSL/Compose Canvas parity, `AvatarForm`/`AvatarMood`, pointer/touch gaze parallax) with real 8-band audio spectrum telemetry (`AudioSpectrumAnalyzer`).
-    - **Truthful Orchestrator & Crew Parallel Intelligence:** End-to-end runtime-truth DTOs and canvases across Server, Web UI, and Android (`OrchestratorFlowCanvas.kt` with zero synthetic fallback edges, strictly forward `dependsOnArtifacts`/`verifyArtifactId` conduits, `wave.kind` cadence, `abortedStale`, `claimPool.faultLines`, `hypotheses`, `synthesisCoherence`, `harborSummary` tamper/escape shields, and positive-delta photon bursts).
-    - **Calibrated OKLCH Surfaces & Coherent Motion:** Dimensional `.ancilla-surface-{elevated,sunken,glass}` tokens and Android rounded-arc `ancillaCardSurface`/`ancillaSunkenSurface`/`ancillaGlassPanel` styling, `<300ms` reduced-motion-safe transitions, responsive mobile drawer layout, and `1.0.0` Android companion parity.
+    **New in 1.1.0**
+    - **Models that converge:** In threads without a project, every model now answers the whole request on its own, and one model then settles each point where the answers differ, checking it against the request instead of counting votes.
+    - **The strongest model writes:** When the Lead is not a frontier model and a member is, that member writes the final answer, and the run says so.
+    - **Orchestrator fixes:** Agents get the whole request and the conversation, contradictions stay open until something settles them, findings are matched by meaning, and the final check no longer drops the answer.
+    - **Measure it yourself:** `scripts/emergence-eval/` compares the team with its members on tasks scored by code, including with your own local models.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 

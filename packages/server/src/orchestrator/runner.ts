@@ -1615,6 +1615,8 @@ export class MultiProviderOrchestratorRunner {
     modelId: string;
     title: string;
     control: boolean;
+    /** Off for a control turn that may reason silently for long and is not retried: its timeout bounds it. */
+    stallDetection?: boolean;
     mode: ExecutorMode;
     workspaceAccess: OrchestratorWorkspaceAccess;
     getWorkspaceAccess?: () => OrchestratorWorkspaceAccess;
@@ -1757,7 +1759,7 @@ export class MultiProviderOrchestratorRunner {
     let outcome: Awaited<ReturnType<typeof runTurn>>;
     let sessionCertainty: OrchestratorCertaintyMetrics | null = null;
     let keepWarm = false;
-    const stallMs = params.control
+    const stallMs = params.control && params.stallDetection !== false
       ? (this.host.controlStallMs ??
         (params.timeoutMs >= 30_000 ? Math.min(45_000, Math.round(params.timeoutMs * 0.5)) : 0))
       : 0;
@@ -2063,6 +2065,7 @@ export class MultiProviderOrchestratorRunner {
       modelId: req.orchestrator.modelId,
       title: `Orchestrator ${req.kind}`,
       control: true,
+      stallDetection: req.kind !== "synthesize",
       mode: "pure-inference",
       workspaceAccess: "read-only",
       jsonSchema: controlJsonSchema,
