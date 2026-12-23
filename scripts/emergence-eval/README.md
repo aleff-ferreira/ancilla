@@ -41,7 +41,8 @@ changed. `--out results.json` keeps every row; `--trace-dir` keeps every prompt 
 
 ## What it showed (23 December 2026, engine 1.1.0, seeds 101-106)
 
-Mean score from 0 to 1. One small hosted model, with reasoning off, played every member.
+Mean score from 0 to 1. The fast members were one small hosted model with reasoning off; the strong member
+was a newer small model.
 
 | Team | Tasks | Orchestrator | Members' answers voted | Best single model |
 |---|---|---|---|---|
@@ -58,6 +59,6 @@ Mean score from 0 to 1. One small hosted model, with reasoning off, played every
 - The 1.0.0 engine returned no usable answer to the audits in 3 of 4 runs. Its three measured runs used
   270,000 to 540,000 tokens each, against about 47,000 now.
 
-Limits: one underlying model plays every role, so different models were not compared; the tasks are synthetic;
-no tools and no workspace; six tasks per row.
+Limits: teams of different model families were not tested; the tasks are synthetic; no tools and no
+workspace; six tasks per row.
 
