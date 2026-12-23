@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -660,6 +660,28 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       }).allow,
       false,
     );
+  });
+
+  it("probes host integrity without writing the main repo index, so a touched file is not reported as an escape", async () => {
+    const repo = createSampleGitRepo();
+    const txn = new NodeWorkspaceTxnManager({
+      dataDir: makeTempDir("ancilla-calm-v-idx-data-"),
+      stageBaseDir: makeTempDir("ancilla-calm-v-idx-stage-"),
+    });
+    const before = await txn.snapshotHostIntegrity(repo);
+
+    // Same bytes, new timestamps: the index's cached stat data is now stale, and a `git status` that may take the
+    // index lock rewrites it. The probe's own write would then read as an executor touching the main repo.
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(join(repo, "src", "math.mjs"), later, later);
+    const check = await txn.verifyHostIntegrity(repo, before);
+    assert.deepEqual(check.violations, []);
+
+    // A real change to the index is still seen.
+    writeFileSync(join(repo, "src", "math.mjs"), "export const changed = true;\n", "utf8");
+    git(repo, "add", "src/math.mjs");
+    const staged = await txn.verifyHostIntegrity(repo, before);
+    assert.match(staged.violations.join(" "), /git index mutated/);
   });
 
   it("runs parallel same-file non-overlapping Wave 1 writers + Wave 2 rebase with real NodeWorkspaceTxnManager and zero false host escapes", async () => {
