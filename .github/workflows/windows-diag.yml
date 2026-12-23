@@ -12,13 +12,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  harbor:
+  # The steps of ci.yml's Windows node job, five times side by side.
+  replica:
     strategy:
       fail-fast: false
       matrix:
-        probe: [fixed, old]
+        sample: [1, 2, 3, 4, 5]
     runs-on: windows-2025-vs2026
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -27,32 +28,23 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Put the probes back as they were
-        if: matrix.probe == 'old'
-        shell: bash
-        run: git checkout origin/main -- packages/server/src/orchestrator/workspaceTxn.ts packages/server/src/orchestrator/envSensor.ts
+      - run: node scripts/bump-version.mjs --check
       - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/server
-      - name: Repeat the harbor test
-        shell: bash
-        run: node .github/diag/loop.mjs 250 4 "non-overlapping"
-
-  fixes:
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-      - name: Flush latency on each drive
-        shell: bash
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
+      - shell: bash
         run: |
-          node .github/diag/fsync.mjs
-          mkdir -p "/d/diag-tmp" && TEMP='D:\diag-tmp' TMP='D:\diag-tmp' node .github/diag/fsync.mjs
-      - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/server
-      - name: Repeat the fixed tests on the slow drive
+          set -o pipefail
+          npm run test --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - run: npm run build --workspace @ancilla/web
+      - shell: bash
+        run: |
+          set -o pipefail
+          npm run test --workspace @ancilla/web 2>&1 | tee "$RUNNER_TEMP/web-test.log"
+      - shell: bash
+        run: |
+          set -o pipefail
+          npm run test:scripts 2>&1 | tee "$RUNNER_TEMP/scripts-test.log"
+      - name: Annotate failing tests
+        if: failure()
         shell: bash
-        run: node .github/diag/loop.mjs 25 4
+        run: node scripts/annotate-test-failures.mjs "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/web-test.log" "$RUNNER_TEMP/scripts-test.log"
