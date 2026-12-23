@@ -12,11 +12,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  diag:
+  harbor:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2]
+        probe: [fixed, old]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - name: Put the probes back as they were
+        if: matrix.probe == 'old'
+        shell: bash
+        run: git checkout origin/main -- packages/server/src/orchestrator/workspaceTxn.ts packages/server/src/orchestrator/envSensor.ts
+      - run: npm ci
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/server
+      - name: Repeat the harbor test
+        shell: bash
+        run: node .github/diag/loop.mjs 250 4 "non-overlapping"
+
+  fixes:
     runs-on: windows-2025-vs2026
     timeout-minutes: 45
     steps:
@@ -25,29 +46,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Flush latency on each drive
+        shell: bash
+        run: |
+          node .github/diag/fsync.mjs
+          mkdir -p "/d/diag-tmp" && TEMP='D:\diag-tmp' TMP='D:\diag-tmp' node .github/diag/fsync.mjs
       - run: npm ci
-      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
-      - name: Disk flush latency, idle
-        run: node .github/diag/fsync.mjs
-      - name: Suite with diagnostics
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/server
+      - name: Repeat the fixed tests on the slow drive
         shell: bash
-        continue-on-error: true
-        run: |
-          export DIAG_DIR="$RUNNER_TEMP/diag-suite"
-          export NODE_OPTIONS="--import $(node -p "require('url').pathToFileURL('.github/diag/preload.mjs').href")"
-          npm run test --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server > "$RUNNER_TEMP/suite.log" 2>&1 &
-          suite=$!
-          while kill -0 "$suite" 2>/dev/null; do sleep 60; NODE_OPTIONS= node .github/diag/fsync.mjs; done
-          grep -E "^# (tests|pass|fail)|^ *not ok|^ +error:" "$RUNNER_TEMP/suite.log" | head -60
-      - name: Suite diagnostics report
-        shell: bash
-        run: node .github/diag/report.mjs "$RUNNER_TEMP/diag-suite"
-      - name: Repeat the flaky tests
-        shell: bash
-        run: |
-          export DIAG_DIR="$RUNNER_TEMP/diag-loop"
-          export NODE_OPTIONS="--import $(node -p "require('url').pathToFileURL('.github/diag/preload.mjs').href")"
-          node .github/diag/loop.mjs 20 4
-      - name: Loop diagnostics report
-        shell: bash
-        run: node .github/diag/report.mjs "$RUNNER_TEMP/diag-loop"
+        run: node .github/diag/loop.mjs 25 4
