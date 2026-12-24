@@ -35,11 +35,12 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 1.1.0**
-    - **Models that converge:** In threads without a project, every model now answers the whole request on its own, and one model then settles each point where the answers differ, checking it against the request instead of counting votes.
-    - **The strongest model writes:** When the Lead is not a frontier model and a member is, that member writes the final answer, and the run says so.
-    - **Orchestrator fixes:** Agents get the whole request and the conversation, contradictions stay open until something settles them, findings are matched by meaning, and the final check no longer drops the answer.
-    - **Measure it yourself:** `scripts/emergence-eval/` compares the team with its members on tasks scored by code, including with your own local models.
+    **New in 1.2.0**
+    - **Every model does the whole job, then only the differences are settled:** In a project, each agent works in a copy of its own, and one agent settles what they did differently by running the versions. Your files change once, with the one result. Without a project, the same happens with their answers.
+    - **Answers that are computed:** For sums, dates, long lists or a rule to be found from examples, any model can now answer with a small program. It runs in a sandbox that sees nothing but your text.
+    - **Agreement saves a step:** When the strongest agent and another reach exactly the same result separately, that is the answer, and the run says how many agreed.
+    - **Project runs keep your work:** Changes to existing tests that you asked for are applied, a test that failed before the run no longer blocks the result, and saving a file while agents work no longer costs you the result.
+    - **More Orchestrator fixes:** Agents get the whole request and the conversation, a frontier model writes the final answer if the team has one, and contradictions stay open until something settles them.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
