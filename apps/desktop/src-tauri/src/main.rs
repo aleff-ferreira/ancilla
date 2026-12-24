@@ -132,6 +132,23 @@ enum AtExit<T> {
     Nothing,
 }
 
+/// A second launch that was answered with the window this long before the window's close was asked for counts as one
+/// during the close: the two can reach the app in the other order, and nobody closes a window this soon.
+const LAUNCH_BEFORE_CLOSE: Duration = Duration::from_millis(500);
+
+fn during_close(launched: Instant, close_asked: Instant) -> bool {
+    launched + LAUNCH_BEFORE_CLOSE >= close_asked
+}
+
+/// The main window does not go as soon as it is asked to: the page may install an update first, and only the window's
+/// end begins the quit. A second launch in between is answered with a window that is about to go, so the times tell
+/// whether it was meant for the next copy.
+#[derive(Default)]
+struct WindowUse {
+    close_asked: Option<Instant>,
+    launch: Option<(Instant, Command)>,
+}
+
 #[derive(Default)]
 struct Quit {
     phase: Mutex<QuitPhase>,
@@ -142,8 +159,10 @@ struct Quit {
     /// `"main"` to close instead of hiding to tray.
     allow_window_destroy: AtomicBool,
     /// A copy of Ancilla to start from the Exit event, once the sidecar is dead and the plugins have let go of
-    /// their names: the Linux reopen, or a second launch that arrived while this one was quitting.
+    /// their names: the Linux reopen.
     relaunch: Mutex<Option<Command>>,
+    /// Tells whether a second launch is started from there as well.
+    window: Mutex<WindowUse>,
 }
 
 impl Quit {
@@ -154,6 +173,7 @@ impl Quit {
         if *phase != QuitPhase::Idle {
             return Began::Already;
         }
+        locked(&self.window).close_asked.get_or_insert_with(Instant::now);
         match take() {
             Some(running) => {
                 *phase = QuitPhase::Stopping;
@@ -188,8 +208,22 @@ impl Quit {
         *locked(&self.relaunch) = Some(command);
     }
 
+    /// The main window was asked to close. `goes` is false when it hides in the tray instead.
+    fn close_asked(&self, goes: bool) {
+        locked(&self.window).close_asked = goes.then(Instant::now);
+    }
+
+    fn remember_launch(&self, command: Command) {
+        locked(&self.window).launch = Some((Instant::now(), command));
+    }
+
+    /// The copy to start once this one is over: the reopen, or a second launch that came while this copy was on its
+    /// way out. An exit that is not a user quit has a successor of its own.
     fn take_relaunch(&self) -> Option<Command> {
-        locked(&self.relaunch).take()
+        let reopen = locked(&self.relaunch).take();
+        let WindowUse { close_asked, launch } = std::mem::take(&mut *locked(&self.window));
+        let late = launch.filter(|(at, _)| !self.exits_at_once() && close_asked.is_some_and(|asked| during_close(*at, asked)));
+        reopen.or(late.map(|(_, command)| command))
     }
 
     /// The Exit event's share of the quit. macOS ends a Dock Quit with `terminate:`, which tao delivers as the Exit
@@ -354,17 +388,17 @@ fn relaunch_command(app: &tauri::AppHandle) -> Option<Command> {
     Some(command)
 }
 
-/// A second launch, forwarded by the running copy's single-instance plugin: focus the window, or, while this copy
-/// is quitting, remember to start a fresh one once the stop is over.
+/// A second launch, forwarded by the running copy's single-instance plugin: focus the window, and remember the launch,
+/// so that a fresh copy is started once the stop is over if this one is on its way out.
 fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri_plugin_single_instance::init(|app, argv, _cwd| {
         let Some(quit) = app.try_state::<Quit>() else {
             return;
         };
+        if let Some(command) = relaunch_command(app) {
+            quit.remember_launch(command);
+        }
         if quit.phase() != QuitPhase::Idle {
-            if let Some(command) = relaunch_command(app) {
-                quit.remember_relaunch(command);
-            }
             return;
         }
         if argv.iter().any(|arg| arg == "--hud") {
@@ -1736,7 +1770,9 @@ fn main() {
             if win_handle.label() == "main" {
                 match win_event {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
-                        if resident.should_hide_main_to_tray(&quit) {
+                        let hides = resident.should_hide_main_to_tray(&quit);
+                        quit.close_asked(!hides);
+                        if hides {
                             api.prevent_close();
                             let _ = win_handle.hide();
                             let seq = resident.bump_hidden_seq();
@@ -1853,7 +1889,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        bundled_node, bundled_node_in, classify_exit, error_page_url, find_resource, fresh_port, owned_page, page_response,
+        bundled_node, bundled_node_in, classify_exit, during_close, error_page_url, find_resource, fresh_port, owned_page, page_response,
         parse_listening_url, plain_path, read_owner_record, remember_port, rotate_server_log, server_args, splash_page_url,
         stable_port, start_with_retry, AtExit, Began, BootError, OwnerRecord, Quit, QuitPhase, ResidentState, Sidecar,
         StartFailure, StopOutcome, ERROR_PATH, OWNER_FILE, PORT_FILE, READY_LINE_DEADLINE, SIDECAR_STOP_GRACE, SPLASH_PAGE,
@@ -1866,7 +1902,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -2253,6 +2289,42 @@ mod tests {
         assert!(matches!(quit.begin(|| slot.take()), Began::Stop(1)));
         assert_eq!(quit.admit(2u8, |value| slot = Some(value)), Some(2));
         assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn a_second_launch_during_the_close_is_for_the_next_copy() {
+        let asked = Instant::now() + Duration::from_secs(60);
+        assert!(during_close(asked + Duration::from_secs(9), asked), "the page installs an update before the window goes");
+        assert!(during_close(asked - Duration::from_millis(200), asked), "the two arrived in the other order");
+        assert!(!during_close(asked - Duration::from_secs(2), asked), "that one got the window it asked for");
+
+        let launched = |quit: &Quit| quit.remember_launch(Command::new("ancilla"));
+        let quit = Quit::default();
+        quit.close_asked(true);
+        launched(&quit);
+        assert!(matches!(quit.begin(|| Some(1u8)), Began::Stop(1)));
+        quit.finish();
+        assert!(quit.take_relaunch().is_some(), "before the window was gone");
+        assert!(quit.take_relaunch().is_none());
+
+        let quit = Quit::default();
+        assert!(matches!(quit.begin(|| Some(1u8)), Began::Stop(1)));
+        launched(&quit);
+        quit.finish();
+        assert!(quit.take_relaunch().is_some(), "during a stop that no window's close began");
+
+        let quit = Quit::default();
+        launched(&quit);
+        quit.close_asked(false);
+        assert!(quit.take_relaunch().is_none(), "the window only went to the tray");
+
+        let quit = Quit::default();
+        quit.close_asked(true);
+        launched(&quit);
+        quit.exit_at_once();
+        assert!(quit.take_relaunch().is_none(), "an update or a restart starts the next copy itself");
+        quit.remember_relaunch(Command::new("ancilla"));
+        assert!(quit.take_relaunch().is_some(), "the Linux reopen is such an exit, and names its copy");
     }
 
     #[test]

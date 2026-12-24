@@ -50,8 +50,16 @@ tree_processes() {
   done
 }
 
-app_count() {
-  tree_processes | awk '$2 == "ancilla"' | wc -l
+# Requires that one app process is left, $1 saying when. A helper that the app has just started carries the app's name
+# until it runs its own program, so a count that is off is taken again for up to five seconds.
+expect_one_app() {
+  local count _
+  for _ in $(seq 1 20); do
+    count="$(tree_processes | awk '$2 == "ancilla"' | wc -l)"
+    [ "$count" = 1 ] && return 0
+    sleep 0.25
+  done
+  fail "expected one app process $1, found $count"
 }
 
 server_log() {
@@ -137,12 +145,16 @@ wait_healthy() {
   return 1
 }
 
-# The pid of the tree's server: started by the app with its data folder and the watchdog flag last.
+# The pid of the tree's server: started by the app with its data folder and the watchdog flag last. A program that the
+# server has just started carries its command line until it runs its own, so this looks again for up to five seconds.
 server_pid() {
-  local found
-  found="$(pgrep -f -- "--data-dir $data --close-on-stdin-eof$" || true)"
-  [ "$(printf '%s' "$found" | grep -c .)" = 1 ] || fail "expected one server started with the watchdog flag, found: ${found:-none}"
-  echo "$found"
+  local found _
+  for _ in $(seq 1 20); do
+    found="$(pgrep -f -- "--data-dir $data --close-on-stdin-eof$" || true)"
+    if [ "$(printf '%s' "$found" | grep -c .)" = 1 ]; then echo "$found"; return 0; fi
+    sleep 0.25
+  done
+  fail "expected one server started with the watchdog flag, found: ${found:-none}"
 }
 
 # Asks the app's window to close as a window manager's close button does (WM_DELETE_WINDOW). xdotool's own windowclose
@@ -162,7 +174,8 @@ d = display.Display()
 window = d.create_resource_object("window", int(sys.argv[1]))
 message = protocol.event.ClientMessage(window=window, client_type=d.intern_atom("WM_PROTOCOLS"), data=(32, [d.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]))
 window.send_event(message)
-d.flush()
+# Until the X server has read it: it drops what a client that is gone has left unread.
+d.sync()
 PY
 }
 
@@ -183,7 +196,7 @@ if $bus; then
   wait_healthy "$first" || fail 'the first copy did not stay healthy after the forwarded launch'
   [ "$instance" = "$first_instance" ] || fail 'the forwarded launch replaced the running server'
   cmp -s "$work/port-before" "$data/server-port" || fail 'the forwarded launch rewrote server-port'
-  [ "$(app_count)" = 1 ] || fail "expected one app process after the forwarded launch, found $(app_count)"
+  expect_one_app 'after the forwarded launch'
   echo 'a second launch was forwarded to the running copy'
 fi
 
@@ -209,7 +222,7 @@ wait_healthy "$watched" || fail 'the copy started during the close did not come 
 [ "$port" = "$(cat "$work/port-before")" ] || fail "the second copy came up on port $port instead of $(cat "$work/port-before")"
 [ "$instance" != "$first_instance" ] || fail 'the second copy answered with the first server'
 cmp -s "$work/port-before" "$data/server-port" || fail 'server-port changed across the second launch'
-[ "$(app_count)" = 1 ] || fail "expected one app process after the second launch, found $(app_count)"
+expect_one_app 'after the second launch'
 server="$(server_pid)"
 echo "a copy started during the close came up on port $port (instance $instance)"
 
