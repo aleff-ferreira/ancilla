@@ -45,7 +45,8 @@ function AncillaRoot(): JSX.Element {
   const platformConfig = useMemo(() => getAppPlatform(), []);
   const frameLayout = useMemo(() => getDesktopFrame(), []);
   const titleOverlay = useMemo(() => getTitlebarOverlay(), []);
-  const updaterService = useMemo(() => getDesktopUpdater(), []);
+  // Only the main window looks after updates: the companion HUD, a second page, would download and install them too.
+  const updaterService = useMemo(() => (checkIsHudRoute() ? undefined : getDesktopUpdater()), []);
   const notifierService = useMemo(() => getAppNotifier(), []);
   useEffect(() => {
     if (!isConnectActive && !isHudActive) return bindDesktopHotspot(clientInstance);
