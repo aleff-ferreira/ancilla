@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -651,7 +652,8 @@ describe("run_check: the check's own exit, and what it leaves running", () => {
       } catch {
         /* it ended by itself just now */
       }
-      rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+      // Windows holds the folder for a moment after the process is ended, and only the async removal waits that out.
+      await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
   }
 
