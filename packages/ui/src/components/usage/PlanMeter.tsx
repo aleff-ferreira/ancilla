@@ -43,7 +43,7 @@ export function PlanMeter() {
   useEffect(() => startPlanPolling(controller, document), [controller]);
   const title = choices.find((choice) => choice.id === accountId)?.name ?? "Default login";
   return (
-    <section aria-label="Muse subscription" className="rounded-xl bg-raised px-4 py-3.5 shadow-plate">
+    <section aria-label="Muse subscription" className="plate rounded-xl px-4 py-3.5">
       <div className="flex flex-wrap items-center gap-2">
         <GaugeIcon size={15} className="shrink-0 text-subtle" />
         <h2 className="min-w-0 text-sm font-medium text-fg">Muse subscription</h2>
@@ -226,7 +226,7 @@ export function AccountMeters() {
   if (others.length === 0) return null;
   return (
     <div className="mb-6 grid gap-3">
-      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="rounded-xl bg-raised px-4 py-3.5 shadow-plate">
+      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="plate rounded-xl px-4 py-3.5">
         <AccountDetails account={account} title={name} now={now} />
       </section>)}
     </div>

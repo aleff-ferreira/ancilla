@@ -387,7 +387,7 @@ export function BrowserPanel() {
 
 export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(): void; onSwitch(id: string): void; onClose(id: string): void; onHide(): void }) {
   return (
-    <div role="tablist" aria-label="Browser tabs" className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-sunken/45 px-2">
+    <div role="tablist" aria-label="Browser tabs" className="flex h-10 shrink-0 items-center gap-1 groove-b bg-sunken/45 px-2">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
         {props.tabs.map((tab) => {
           const selected = tab.id === props.active;
@@ -432,7 +432,7 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
     if (!editing) setText(shown);
   }, [shown, editing]);
   return (
-    <div className="relative flex h-10 shrink-0 items-center gap-1 border-b border-line bg-raised/60 px-2">
+    <div className="relative flex h-10 shrink-0 items-center gap-1 groove-b bg-raised/60 px-2">
       <IconButton label="Back" disabled={props.disabled} onClick={props.onBack}>
         <ArrowLeftIcon size={14} />
       </IconButton>
@@ -528,7 +528,7 @@ export function DialogBox(props: { dialog: PaneDialog; onAnswer(accept: boolean,
   const leave = dialog.kind === "beforeunload";
   return (
     <div role="alertdialog" aria-modal="true" aria-label={DIALOG_TITLE[dialog.kind] ?? "This page says"} className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="w-full max-w-sm rounded-xl border border-line-strong/80 bg-raised p-4 text-sm shadow-card">
+      <div className="w-full max-w-sm plate rounded-xl p-4 text-sm">
         <h2 className="mb-1 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{DIALOG_TITLE[dialog.kind] ?? "This page says"}</h2>
         <p className="mb-3 break-words whitespace-pre-wrap text-fg">{dialog.message || (leave ? "Changes you made may not be saved." : "")}</p>
         {dialog.kind === "prompt" ? (

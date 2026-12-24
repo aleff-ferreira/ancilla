@@ -63,7 +63,7 @@ export function SaveFigure({ draft, editing }: { draft: Draft; editing?: AvatarP
           value={name}
           placeholder="My figure"
           onChange={(e) => setName(e.currentTarget.value)}
-          className="h-8 min-w-0 flex-1 rounded-lg bg-raised px-3 text-sm text-fg shadow-plate outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[420px]:max-w-64"
+          className="h-8 min-w-0 flex-1 plate rounded-lg px-3 text-sm text-fg  outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[420px]:max-w-64"
         />
         {editing ? (
           <>

@@ -261,7 +261,7 @@ export function FramesPanel(props: FramesPanelProps) {
         })}
       </div>
       {!shown.own ? (
-        <div className="mt-2 rounded-lg bg-raised p-2 text-xs text-muted shadow-plate">
+        <div className="mt-2 plate rounded-lg p-2 text-xs text-muted">
           <p>
             <span className="font-medium text-fg">{PIXEL_MOOD_LABELS[mood]}</span> wears the resting frames and moves in its own way. Draw on it, or copy them here, to give it frames of its own.
           </p>
@@ -327,7 +327,7 @@ export function FramesPanel(props: FramesPanelProps) {
       {shown.own && mood !== "idle" ? (
         <div className="mt-2.5">
           {confirmDrop ? (
-            <div className="rounded-lg bg-raised p-2 text-xs text-fg shadow-plate">
+            <div className="plate rounded-lg p-2 text-xs text-fg">
               <p>
                 Drop the {n} frame{n === 1 ? "" : "s"} {PIXEL_MOOD_LABELS[mood]} has and wear the resting ones again? Undo brings them back.
               </p>
@@ -474,7 +474,7 @@ export function ImportPanel(props: ImportPanelProps) {
       />
       <p className="mt-1.5 text-2xs text-subtle">It becomes this frame, in as few colours as you choose. Undo puts the frame back.</p>
       {pending ? (
-        <div className="mt-2.5 space-y-2.5 rounded-lg bg-raised p-2.5 shadow-plate">
+        <div className="mt-2.5 space-y-2.5 plate rounded-lg p-2.5">
           <div className="flex items-center gap-3">
             <div className="flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md" style={{ background: CLEAR_SWATCH }}>
               <RgbaThumb rgba={pending.rgba} w={pending.w} h={pending.h} size={56} />

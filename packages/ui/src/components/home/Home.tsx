@@ -281,7 +281,7 @@ export function NewThread(props: { cwd: string | null }) {
           </section>}
 
           {shouldShowSignIn && (
-            <div className="mt-6 rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
+            <div className="mt-6 plate rounded-xl p-4">
               <MuseSubscriptionCard />
             </div>
           )}
@@ -349,7 +349,7 @@ export function Welcome() {
                 <LinuxSetupCard firstRun showSubscription />
               </section>
             ) : (
-              <section className="mt-6 rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
+              <section className="mt-6 plate rounded-xl p-4">
                 <MuseSubscriptionCard />
               </section>
             )
@@ -415,7 +415,7 @@ export function Onboarding() {
   if (!hostEnv) return null;
 
   const providerSetupCard = (
-    <section aria-label="Connect an AI provider" className="rounded-xl border border-line/80 bg-raised p-4 shadow-[var(--shadow-card)]">
+    <section aria-label="Connect an AI provider" className="plate rounded-xl p-4">
       <h2 className="text-sm font-medium text-fg">Use any AI subscription, API key, or local model</h2>
       <p className="mt-1.5 text-sm leading-relaxed text-muted">
         Connect OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot, Kimi, Qwen, OpenCode, ACP agents, Direct API keys, or local model servers.
@@ -516,7 +516,7 @@ export function Onboarding() {
           {stepItems.map((step, idx) => (
             <li
               key={step.heading}
-              className="flex gap-3.5 rounded-xl bg-raised p-4 shadow-[var(--shadow-card)]"
+              className="flex gap-3.5 plate rounded-xl p-4"
             >
               <span
                 aria-label={step.status === true ? "Done" : step.status === false ? "Needs attention" : "Check yourself"}

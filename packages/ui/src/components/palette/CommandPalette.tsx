@@ -27,6 +27,7 @@ import { basename, relativeTime } from "../../model/format.js";
 import { projectForCwd, threadStatus } from "../../model/status.js";
 import { Modal } from "../ui/overlays.js";
 import { MOD, Shortcut } from "../ui/primitives.js";
+import { useGlide } from "../ui/glide.js";
 import { StatusGlyph } from "../ui/StatusGlyph.js";
 import { SlidersIcon, TreeStructureIcon } from "../orchestrator/orchestratorIcons.js";
 import type { ProjectView, SessionSummary } from "../../types.js";
@@ -58,7 +59,7 @@ function PaletteRow({ value, keywords, onSelect, icon, children, hint }: Palette
 
 function PaletteSearchBar() {
   return (
-    <header className="flex h-12 items-center gap-2.5 border-b border-line px-4">
+    <header className="flex h-12 items-center gap-2.5 groove-b px-4">
       <span className="shrink-0 text-subtle">
         <MagnifyingGlassIcon size={16} aria-hidden="true" />
       </span>
@@ -159,6 +160,7 @@ function ProjectPaletteRow({ project, onActivate }: { project: ProjectView; onAc
 }
 
 export function CommandPalette() {
+  const rows = useGlide<HTMLDivElement>('[data-selected="true"]');
   const controller = useController();
   const isOpen = useApp((state) => state.paletteOpen);
   const sessionRecords = useApp((state) => state.sessions) as Record<string, SessionSummary>;
@@ -359,7 +361,7 @@ export function CommandPalette() {
     >
       <Command loop className="command-palette-shell" label="Search threads, projects and actions">
         <PaletteSearchBar />
-        <Command.List className="overflow-y-auto max-h-[min(440px,62vh)] p-1.5">
+        <Command.List ref={rows} className="glide-rows quick overflow-y-auto max-h-[min(440px,62vh)] p-1.5">
           <Command.Empty className="px-3 py-10 text-center text-sm text-muted">Nothing matches that search.</Command.Empty>
           <Command.Group heading="Actions" className={PALETTE_GROUP_CLASS}>
             {actionCatalog

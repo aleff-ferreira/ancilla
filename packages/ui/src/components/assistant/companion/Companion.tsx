@@ -152,7 +152,7 @@ export function History(props: { status: AssistantStatusView }) {
       {marks.length === 0 ? (
         <p className="px-4 py-5 text-sm text-muted">Nothing yet. It starts with the first thing you tell it to keep.</p>
       ) : (
-        <ol className="divide-y divide-line">
+        <ol className="grooves">
           {marks.map((m) => (
             <li key={m.id} className="flex items-baseline gap-3 px-4 py-2.5">
               <span className="w-24 shrink-0 text-xs text-subtle tabular-nums" title={day(m.at)}>{ago(m.at, now)}</span>
@@ -171,12 +171,12 @@ export function Rules(props: { bump: number; onMemory: () => void }) {
   if (!rules.data || rules.data.items.length === 0) return null;
   return (
     <Section title="Rules it follows">
-      <ul className="divide-y divide-line">
+      <ul className="grooves">
         {rules.data.items.map((r) => (
           <li key={r.id} className="px-4 py-2.5 text-sm text-fg [overflow-wrap:anywhere]">{r.text}</li>
         ))}
       </ul>
-      <div className="border-t border-line px-4 py-2">
+      <div className="groove-t px-4 py-2">
         <Button size="xs" variant="ghost" onClick={props.onMemory}>
           See everything it remembers{rules.data.total > rules.data.items.length ? ` (${rules.data.total} rules)` : ""}
         </Button>

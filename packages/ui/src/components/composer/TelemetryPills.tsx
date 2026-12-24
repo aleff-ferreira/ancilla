@@ -185,7 +185,7 @@ function ModelUsageSummary({ models }: { models: readonly TelemetryModelUsage[] 
   if (models.length === 0) return null;
 
   return (
-    <div className="grid gap-1.5 border-t border-line pt-3">
+    <div className="grid gap-1.5 groove-t pt-3">
       {models.map((m) => (
         <div key={m.modelId} className="flex items-baseline justify-between gap-3 text-xs">
           <span className="min-w-0 truncate text-fg">{m.name}</span>

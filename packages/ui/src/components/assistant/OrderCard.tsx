@@ -123,7 +123,7 @@ export function OrderCardView(props: OrderCardProps) {
               ))}
             </ul>
           </div>
-          <dl aria-label="Its limits" className="divide-y divide-line/60 rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
+          <dl aria-label="Its limits" className="grooves rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
             {limitLines(shown.manifest).map((line) => (
               <div key={line.label} className="grid grid-cols-[minmax(6rem,auto)_1fr] gap-x-3 py-1.5">
                 <dt className="shrink-0 font-medium text-muted">{line.label}</dt>
@@ -157,7 +157,7 @@ export function OrderCardView(props: OrderCardProps) {
         {noNetwork ? <span className="text-xs text-subtle">Pick at least one network.</span> : null}
       </div>
 
-      <div className="flex flex-wrap items-start justify-between gap-3 border-t border-line pt-3">
+      <div className="flex flex-wrap items-start justify-between gap-3 groove-t pt-3">
         <div className="min-w-[13rem] flex-1">
           <p className="text-sm text-fg">Rehearse only</p>
           <p className="mt-0.5 text-xs text-muted">It does everything except run the commands: each one is written to the audit as &quot;would have run&quot;. Off by default; it can only make the order do less.</p>

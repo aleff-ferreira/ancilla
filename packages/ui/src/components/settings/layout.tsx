@@ -19,6 +19,7 @@ import type { AccountView, ModelOption, ModelsStatus, ProviderView } from "../..
 import { ModelIdForm } from "../composer/Composer.js";
 import { ArrowsClockwiseIcon, SignInIcon } from "../ui/icons.js";
 import { Button, cn } from "../ui/primitives.js";
+import { useGlide } from "../ui/glide.js";
 
 /** Segmented options picker with responsive wrapping or smooth horizontal overflow. */
 export function Pick<T extends string | number | null>({
@@ -41,8 +42,9 @@ export function Pick<T extends string | number | null>({
     ? "flex-wrap"
     : "overflow-x-auto overscroll-x-contain [scrollbar-width:thin]";
 
+  const row = useGlide<HTMLDivElement>();
   return (
-    <div className={cn("flex max-w-full min-w-0 items-center gap-1 rounded-xl border border-line/75 bg-sunken/85 p-1 shadow-well", flowStyle, className)}>
+    <div ref={row} className={cn("glide-row flex max-w-full min-w-0 items-center gap-1 rounded-xl border border-transparent bg-sunken/85 p-1 shadow-well", flowStyle, className)}>
       {options.map((item) => {
         const isChosen = item.value === value;
         const buttonTheme = isChosen
@@ -76,7 +78,7 @@ export function Section({ title, children }: { title: ReactNode; children: React
         <span className="size-1.5 rounded-full bg-brand/80" aria-hidden="true" />
         {title}
       </h2>
-      <div className="overflow-hidden rounded-2xl border border-line/80 bg-raised/95 shadow-[var(--shadow-card)]">{children}</div>
+      <div className="plate overflow-hidden rounded-2xl">{children}</div>
     </section>
   );
 }
@@ -94,7 +96,7 @@ export function Row({
 }) {
   const textTone = descriptionClassName ?? "text-muted";
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-t border-line px-5 py-3.5 first:border-t-0">
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 groove-t px-5 py-3.5 first:border-t-0 first:shadow-none">
       <div className="min-w-[13rem] flex-1 basis-64">
         <p className="text-sm text-fg">{label}</p>
         {description ? <p className={cn("mt-0.5 text-xs text-pretty", textTone)}>{description}</p> : null}

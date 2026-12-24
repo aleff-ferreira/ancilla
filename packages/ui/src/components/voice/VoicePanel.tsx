@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { AcousticString, VoiceSpectrumBars } from "./VoiceVisuals.js";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
@@ -8,13 +9,8 @@ import { ModelPick, Pick, Row, Section, buildProviderAccountOptions, voiceProvid
 import { Button, Toggle } from "../ui/primitives.js";
 import { ago } from "../assistant/api.js";
 import {
-  drawAcousticRibbon2D,
-  getVoiceTelemetry,
-  isDarkThemeActive,
-  ProceduralCanvas,
   useReducedMotionPreference,
   useVoiceTelemetry,
-  VOICE_SPECTRUM_BANDS,
 } from "../../rendering/index.js";
 import { startCall } from "./call.js";
 import { forgetVoiceStatus } from "./talk.js";
@@ -772,41 +768,8 @@ function Sound(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
                 : "bg-subtle/40"
             }`}
           />
-          <div
-            data-voice-spectrum="8"
-            aria-hidden="true"
-            className="flex h-[18px] shrink-0 items-end gap-[2px]"
-          >
-            {Array.from({ length: VOICE_SPECTRUM_BANDS }, (_, idx) => {
-              const level = telemetry.active ? Math.max(0, Math.min(1, telemetry.bands[idx] ?? 0)) : 0;
-              const px = telemetry.active ? Math.round(2 + level * 15) : 2;
-              const tone = telemetry.speaking ? "bg-accent" : telemetry.listening ? "bg-brand" : "bg-subtle/45";
-              return (
-                <span
-                  key={idx}
-                  className={`voice-spectrum-bar w-[2px] rounded-full ${tone}`}
-                  style={{ height: `${px}px`, opacity: telemetry.active ? 0.5 + level * 0.5 : 0.35 }}
-                />
-              );
-            })}
-          </div>
-          <ProceduralCanvas
-            width={136}
-            height={22}
-            prefer2D
-            active={telemetry.active && !reducedMotion}
-            className="block h-[22px] min-w-0 flex-1"
-            onDrawCanvas2D={(ctx, frame) => {
-              const snap = getVoiceTelemetry();
-              drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-                width: frame.width,
-                height: frame.height,
-                darkTheme: isDarkThemeActive(),
-                phaseSec: frame.elapsedSec,
-                reducedMotion: frame.reducedMotion,
-              });
-            }}
-          />
+          <VoiceSpectrumBars />
+          <AcousticString width={136} height={22} active={telemetry.active && !reducedMotion} className="h-[22px] min-w-0 flex-1" />
         </div>
       </Row>
       <Row label="Voice" description="Pick one for each language, or let it choose a voice that speaks the language you are using.">

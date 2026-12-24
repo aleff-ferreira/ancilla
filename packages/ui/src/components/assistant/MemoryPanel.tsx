@@ -107,7 +107,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
       {error ? <div className="mt-3"><Notice tone="error">{error}</Notice></div> : null}
 
       <Section title="Notes">
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 groove-b px-4 py-3">
           <Pick<View>
             value={view}
             options={VIEWS.map((v) => ({ ...v, label: v.value === "attention" && needs > 0 ? `${v.label} (${needs})` : v.label }))}
@@ -149,7 +149,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
           <NoteRow key={item.id} item={item} now={now} open={open === item.id} onToggle={() => setOpen(open === item.id ? null : item.id)} changed={props.changed} bump={props.bump} />
         ))}
         {list.data && list.data.total > list.data.items.length ? (
-          <div className="border-t border-line px-4 py-3">
+          <div className="groove-t px-4 py-3">
             <Button size="sm" variant="ghost" onClick={() => setLimit((n) => n + 30)}>
               Show more ({list.data.total - list.data.items.length} more)
             </Button>
@@ -209,7 +209,7 @@ function UserModelSection(props: { bump: number; changed: () => void }) {
   return (
     <Section title="Learned Working Habits">
       {blocks.map((b) => (
-        <div key={b.blockKey} className="flex flex-wrap items-start justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+        <div key={b.blockKey} className="flex flex-wrap items-start justify-between gap-3 groove-t px-4 py-3 first:border-t-0 first:shadow-none">
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 text-xs font-medium text-fg">
               <span>{b.title}</span>
@@ -256,7 +256,7 @@ function AddNote(props: { onDone: () => void }) {
     }
   };
   return (
-    <div className="space-y-2 border-t border-line px-4 py-3">
+    <div className="space-y-2 groove-t px-4 py-3">
       <textarea
         aria-label="The note"
         rows={2}
@@ -284,7 +284,7 @@ function NoteRow(props: { item: MemoryItemView; now: number; open: boolean; onTo
   const { item } = props;
   const stale = item.revalidateAfterMs !== null && props.now - item.lastConfirmedAt > item.revalidateAfterMs;
   return (
-    <div className="border-t border-line first:border-t-0">
+    <div className="groove-t first:border-t-0 first:shadow-none">
       <button type="button" aria-expanded={props.open} onClick={props.onToggle} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-hover">
         <Chip tone={item.kind === "constraint" ? "accent" : "plain"} className="@min-[520px]:w-20 @min-[520px]:justify-center">
           {KIND_LABEL[item.kind]}

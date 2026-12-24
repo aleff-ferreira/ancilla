@@ -28,6 +28,7 @@ import {
   MenuSeparator, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger, Modal, Tip,
 } from "../ui/overlays.js";
 import { Button, IconButton, Logo, MOD, Shortcut, Spinner, cn, isMac } from "../ui/primitives.js";
+import { useGlide } from "../ui/glide.js";
 import { StatusGlyph } from "../ui/StatusGlyph.js";
 import type { SidebarCrewSummary } from "../../model/crew.js";
 import { ActivityButton } from "../crew/ActivityBadge.js";
@@ -1423,6 +1424,7 @@ function ThreadNavigationTree() {
   const projectHierarchy = useMemo(() => groupByProject(projectList, entries), [projectList, entries]);
   const [draggedProjectCwd, setDraggedProjectCwd] = useState<string | null>(null);
   const [dragOverTargetCwd, setDragOverTargetCwd] = useState<string | null>(null);
+  const threadList = useGlide<HTMLElement>('[data-selected="true"]');
 
   const clearDragCoordinates = () => {
     setDraggedProjectCwd(null);
@@ -1450,7 +1452,7 @@ function ThreadNavigationTree() {
           <TipIconButton tip="Add project" label="Add project" icon={<FolderPlusIcon size={14} />} onClick={() => ctrl.setAddProjectOpen(true)} />
         </div>
       </div>
-      <nav aria-label="Threads" className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-6">
+      <nav ref={threadList} aria-label="Threads" className="glide-rows scroll-depth min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-6">
         {areSessionsReady && layoutGroupMode === "project" && generalEntries.length > 0 && (
           <StatusGroupSection headerTitle="General" entries={generalEntries} activeId={activeId} now={refreshTimestamp} hasCap />
         )}

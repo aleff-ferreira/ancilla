@@ -474,7 +474,7 @@ export function OrchestratorBar() {
 
   return (
     <div
-      className="orchestrator-bar @container flex flex-col gap-2 border-b border-line/60 px-3 pt-2.5 pb-2.5"
+      className="orchestrator-bar @container flex flex-col gap-2 groove-b px-3 pt-2.5 pb-2.5"
       data-orchestrator-bar="true"
       data-executor-count={count}
     >

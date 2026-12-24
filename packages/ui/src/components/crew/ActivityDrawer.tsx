@@ -124,7 +124,7 @@ export function stopAllQuestion(stopAll: NonNullable<ActivityVM["stopAll"]>): st
 
 function DrawerHeader({ onClose }: { onClose: () => void }) {
   return (
-    <header className={cn("flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4")}>
+    <header className={cn("flex h-12 shrink-0 items-center gap-2 groove-b pr-2.5 pl-4")}>
       <RDialog.Title asChild>
         <h2 className={cn("flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold tracking-[-0.01em]")}>
           <PulseIcon size={16} className={cn("shrink-0 text-subtle")} aria-hidden />
@@ -426,7 +426,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
           )}
           {!view.empty && notePlacement === "end" && noteElement}
         </div>
-        <footer className={cn("flex min-h-11 shrink-0 items-center gap-3 border-t border-line px-4 py-2 text-xs leading-4 text-subtle")}>
+        <footer className={cn("flex min-h-11 shrink-0 items-center gap-3 groove-t px-4 py-2 text-xs leading-4 text-subtle")}>
           {confirmingAll && view.stopAll ? (
             <ConfirmAllFooterContent
               view={view}

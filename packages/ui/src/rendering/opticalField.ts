@@ -919,9 +919,14 @@ export interface AcousticRibbonPalette {
   readonly reducedMotion?: boolean;
 }
 
+const RIBBON_MODES = 8;
+const ribbonAmps = new Float32Array(RIBBON_MODES);
+
 /**
- * Draws a crisp 24-band interpolated acoustic resonance ribbon driven strictly by live mic & voice FFT/RMS energy.
- * Renders a calm hairline baseline when silent (`0` fabricated waves).
+ * The voice as a string held at both ends. Each of the eight bands drives one of its modes, the low ones long and slow,
+ * the high ones short and quick, so a vowel and a consonant bend it differently. What is drawn is what an eye would see
+ * of a moving string: its last few positions, and the room it swings through. With nobody speaking it is a still line;
+ * no movement is made up. Returns whether it is moving.
  */
 export function drawAcousticRibbon2D(
   ctx: CanvasRenderingContext2D,
@@ -929,125 +934,113 @@ export function drawAcousticRibbon2D(
   micRms: number,
   voiceRms: number,
   palette: AcousticRibbonPalette,
-): void {
+): boolean {
   const { width, height } = palette;
-  if (width <= 0 || height <= 0) return;
-
+  if (width <= 0 || height <= 0) return false;
   const dark = palette.darkTheme ?? true;
   const mic = clamp01(micRms);
   const voice = clamp01(voiceRms);
-  const midY = height * 0.5;
+  const middle = height * 0.5;
 
-  let bandPeak = 0;
-  const nIn = bands.length;
-  for (let i = 0; i < nIn; i++) {
-    const v = clamp01(bands[i] ?? 0);
-    if (v > bandPeak) bandPeak = v;
+  let peak = 0;
+  let sum = 0;
+  for (let k = 0; k < RIBBON_MODES; k += 1) {
+    const at = bands.length > 1 ? (k / (RIBBON_MODES - 1)) * (bands.length - 1) : 0;
+    const i = Math.floor(at);
+    const low = clamp01(bands[i] ?? 0);
+    const level = low + (clamp01(bands[Math.min(bands.length - 1, i + 1)] ?? low) - low) * (at - i);
+    peak = Math.max(peak, level);
+    const amp = level / (1 + 0.24 * k);
+    ribbonAmps[k] = amp;
+    sum += amp;
   }
-
-  const totalEnergy = Math.max(mic, voice, bandPeak);
-  const baseLine = palette.baselineColor ?? (dark ? "rgba(255, 255, 255, 0.14)" : "rgba(0, 0, 0, 0.14)");
+  const energy = Math.max(mic, voice, peak);
 
   ctx.save();
   ctx.clearRect(0, 0, width, height);
-
-  // When silent, render only the calm precision hairline baseline (strictly 0 fabricated activity)
-  if (totalEnergy <= 0.004) {
-    ctx.strokeStyle = baseLine;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  if (energy <= 0.004) {
+    ctx.strokeStyle = palette.baselineColor ?? (dark ? "rgba(255, 255, 255, 0.16)" : "rgba(0, 0, 0, 0.15)");
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(width, midY);
+    ctx.moveTo(0, middle);
+    ctx.lineTo(width, middle);
     ctx.stroke();
     ctx.restore();
-    return;
+    return false;
+  }
+  if (sum <= 0) {
+    // Loudness without a spectrum moves the first mode alone.
+    ribbonAmps[0] = energy;
+    sum = energy;
   }
 
-  const bins = 24;
-  const samples = new Float32Array(bins);
-  for (let i = 0; i < bins; i++) {
-    const u = i / (bins - 1);
-    const windowWeight = Math.sin(Math.PI * u); // smooth taper at edges
-    let energy = totalEnergy * 0.45;
-    if (nIn > 0) {
-      const fIdx = u * (nIn - 1);
-      const i0 = Math.floor(fIdx);
-      const i1 = Math.min(nIn - 1, i0 + 1);
-      const frac = fIdx - i0;
-      const b0 = clamp01(bands[i0] ?? 0);
-      const b1 = clamp01(bands[i1] ?? 0);
-      const interp = b0 + (b1 - b0) * frac;
-      energy = Math.max(interp, totalEnergy * 0.25);
+  const speaking = voice >= mic;
+  const ink = speaking ? (palette.voiceColor ?? (dark ? "rgb(52, 211, 153)" : "rgb(10, 128, 92)")) : (palette.micColor ?? (dark ? "rgb(56, 206, 232)" : "rgb(8, 122, 150)"));
+  // Quiet speech should still be seen to move, and a shout should not leave the frame.
+  const swing = (height * 0.46 * Math.min(1, 0.22 + 0.95 * Math.sqrt(energy))) / Math.max(sum * 0.62, 0.05);
+  const still = Boolean(palette.reducedMotion);
+  const time = still ? 0 : (palette.phaseSec ?? 0);
+  const points = Math.max(20, Math.round(width / 2.5));
+
+  const trace = (at: number) => {
+    ctx.beginPath();
+    for (let i = 0; i <= points; i += 1) {
+      const u = i / points;
+      let y = 0;
+      for (let k = 0; k < RIBBON_MODES; k += 1) {
+        const amp = ribbonAmps[k] as number;
+        if (amp > 0.002) y += amp * Math.sin((k + 1) * Math.PI * u) * Math.cos(2 * Math.PI * (1.7 + 1.1 * k) * at + k * 1.9);
+      }
+      const limit = height * 0.47;
+      const place = middle - limit * Math.tanh((y * swing) / limit);
+      if (i === 0) ctx.moveTo(0, place);
+      else ctx.lineTo(u * width, place);
     }
-    const harmonic = palette.reducedMotion ? 1 : 0.88 + 0.12 * Math.sin((palette.phaseSec ?? 0) * 5.2 + i * 0.55);
-    samples[i] = Math.min(1, energy * harmonic) * windowWeight;
-  }
+  };
 
-  const maxAmp = Math.max(2, height * 0.42);
-  const voiceDominant = voice >= mic;
-  const primaryColor = voiceDominant
-    ? (palette.voiceColor ?? (dark ? "rgba(52, 211, 153, 0.92)" : "rgba(16, 152, 110, 0.92)"))
-    : (palette.micColor ?? (dark ? "rgba(56, 206, 232, 0.92)" : "rgba(14, 148, 178, 0.92)"));
-  const fillGrad = ctx.createLinearGradient(0, midY - maxAmp, 0, midY + maxAmp);
-  if (voiceDominant) {
-    fillGrad.addColorStop(0, dark ? "rgba(52, 211, 153, 0.34)" : "rgba(16, 152, 110, 0.28)");
-    fillGrad.addColorStop(0.5, dark ? "rgba(56, 206, 232, 0.16)" : "rgba(14, 148, 178, 0.14)");
-    fillGrad.addColorStop(1, dark ? "rgba(52, 211, 153, 0.34)" : "rgba(16, 152, 110, 0.28)");
-  } else {
-    fillGrad.addColorStop(0, dark ? "rgba(56, 206, 232, 0.36)" : "rgba(14, 148, 178, 0.30)");
-    fillGrad.addColorStop(0.5, dark ? "rgba(52, 211, 153, 0.14)" : "rgba(16, 152, 110, 0.12)");
-    fillGrad.addColorStop(1, dark ? "rgba(56, 206, 232, 0.36)" : "rgba(14, 148, 178, 0.30)");
-  }
-
-  // Bilateral symmetric acoustic ribbon body
-  const stepX = width / (bins - 1);
+  // The room it swings through.
+  ctx.fillStyle = ink;
+  ctx.globalAlpha = dark ? 0.13 : 0.09;
   ctx.beginPath();
-  ctx.moveTo(0, midY);
-  for (let i = 0; i < bins; i++) {
-    const x = i * stepX;
-    const y = midY - samples[i]! * maxAmp;
-    if (i === 0) ctx.lineTo(x, y);
-    else {
-      const px = (i - 1) * stepX;
-      const py = midY - samples[i - 1]! * maxAmp;
-      const cx = (px + x) * 0.5;
-      ctx.quadraticCurveTo(px, py, cx, (py + y) * 0.5);
-    }
-  }
-  ctx.lineTo(width, midY);
-  for (let i = bins - 1; i >= 0; i--) {
-    const x = i * stepX;
-    const y = midY + samples[i]! * maxAmp * 0.85;
-    if (i === bins - 1) ctx.lineTo(x, y);
-    else {
-      const nx = (i + 1) * stepX;
-      const ny = midY + samples[i + 1]! * maxAmp * 0.85;
-      const cx = (nx + x) * 0.5;
-      ctx.quadraticCurveTo(nx, ny, cx, (ny + y) * 0.5);
+  for (const side of [1, -1]) {
+    for (let n = 0; n <= points; n += 1) {
+      const i = side > 0 ? n : points - n;
+      const u = i / points;
+      let power = 0;
+      for (let k = 0; k < RIBBON_MODES; k += 1) power += ((ribbonAmps[k] as number) * Math.sin((k + 1) * Math.PI * u)) ** 2;
+      const reach = height * 0.47 * Math.tanh((Math.sqrt(power) * swing * 1.15) / (height * 0.47));
+      const x = u * width;
+      if (side > 0 && n === 0) ctx.moveTo(x, middle - reach);
+      else ctx.lineTo(x, middle - side * reach);
     }
   }
   ctx.closePath();
-  ctx.fillStyle = fillGrad;
   ctx.fill();
 
-  // Crisp upper resonance crest
-  ctx.strokeStyle = primaryColor;
-  ctx.lineWidth = 1.35;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  for (let i = 0; i < bins; i++) {
-    const x = i * stepX;
-    const y = midY - samples[i]! * maxAmp;
-    if (i === 0) ctx.moveTo(x, y);
-    else {
-      const px = (i - 1) * stepX;
-      const py = midY - samples[i - 1]! * maxAmp;
-      const cx = (px + x) * 0.5;
-      ctx.quadraticCurveTo(px, py, cx, (py + y) * 0.5);
+  ctx.strokeStyle = ink;
+  if (!still) {
+    ctx.lineWidth = 1;
+    for (let past = 3; past >= 1; past -= 1) {
+      ctx.globalAlpha = 0.34 / past;
+      trace(time - past * 0.012);
+      ctx.stroke();
     }
   }
-  ctx.lineTo(width, midY);
+  trace(time);
+  ctx.globalAlpha = dark ? 0.2 : 0.12;
+  ctx.lineWidth = 3.6;
   ctx.stroke();
-
+  ctx.globalAlpha = 0.95;
+  ctx.lineWidth = 1.3;
+  ctx.stroke();
+  if (dark) {
+    ctx.strokeStyle = "rgb(235, 255, 248)";
+    ctx.globalAlpha = 0.55 * Math.min(1, energy * 2);
+    ctx.lineWidth = 0.6;
+    ctx.stroke();
+  }
   ctx.restore();
+  return true;
 }

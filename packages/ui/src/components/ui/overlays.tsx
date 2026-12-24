@@ -147,7 +147,7 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
       <RDialog.Portal>
         <ScrimOverlay />
         <RDialog.Content className={sheetContainerClass}>
-          <header className={cn("flex shrink-0 items-start gap-3 border-b border-line/80 px-5 py-4 shadow-[var(--rim-top)]")}>
+          <header className={cn("flex shrink-0 items-start gap-3 groove-b px-5 py-4")}>
             <div className="min-w-0 flex-1">
               <RDialog.Title className="text-base font-semibold tracking-[-0.01em]">{title}</RDialog.Title>
               {descMarkup}

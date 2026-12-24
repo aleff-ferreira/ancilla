@@ -123,7 +123,7 @@ export const CodeBlock = memo(function CodeBlock({ code, language, className }: 
 
   return (
     <div className={cn("code-surface group/code my-3 overflow-hidden rounded-xl bg-sunken/95 shadow-well", className)}>
-      <header className="flex h-9 items-center justify-between border-b border-line/80 bg-[color-mix(in_oklab,var(--bg-raised)_78%,var(--bg-sunken))] pr-2 pl-3.5 shadow-[var(--rim-top)]">
+      <header className="flex h-9 items-center justify-between groove-b bg-[color-mix(in_oklab,var(--bg-raised)_78%,var(--bg-sunken))] pr-2 pl-3.5">
         <div className="flex items-center gap-2">
           <span className="flex items-center gap-1 opacity-60" aria-hidden="true">
             <span className="size-2 rounded-full bg-line-strong" />

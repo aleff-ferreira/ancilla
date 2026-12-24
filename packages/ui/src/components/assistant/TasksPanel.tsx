@@ -97,7 +97,7 @@ export function Suggestion(props: { suggestion: AssistantSuggestionView; autonom
   };
   const label = s.action.type === "task" ? "Start it" : s.action.type === "confirm-memory" ? "Still true" : "Open";
   return (
-    <div className="border-t border-line px-4 py-3 first:border-t-0">
+    <div className="groove-t px-4 py-3 first:border-t-0 first:shadow-none">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <p className="text-sm text-fg [overflow-wrap:anywhere]">{s.title}</p>
@@ -173,7 +173,7 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
   };
 
   return (
-    <div className="space-y-3 border-t border-line px-4 py-3">
+    <div className="space-y-3 groove-t px-4 py-3">
       <textarea
         aria-label="What the task is"
         rows={3}
@@ -325,7 +325,7 @@ export function TaskRow(props: { task: AssistantTaskView; now: number; open: boo
   const budgetStop = task.status === "blocked" && /budget/i.test(task.reason);
   const open = task.status === "running" || task.status === "queued" || task.status === "waiting";
   return (
-    <div className="border-t border-line first:border-t-0">
+    <div className="groove-t first:border-t-0 first:shadow-none">
       <div className="flex flex-wrap items-start gap-3 px-4 py-3">
         <button type="button" aria-expanded={props.open} onClick={props.onToggle} className="min-w-0 flex-1 text-left">
           <span className="flex flex-wrap items-center gap-2">
@@ -510,7 +510,7 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
   return (
     <Section title="Repeating">
       {props.schedules.map((s) => (
-        <div key={s.id} className="flex flex-wrap items-start gap-3 border-t border-line px-4 py-3 first:border-t-0">
+        <div key={s.id} className="flex flex-wrap items-start gap-3 groove-t px-4 py-3 first:border-t-0 first:shadow-none">
           <div className="min-w-0 flex-1">
             <p className="text-sm text-fg [overflow-wrap:anywhere]">{s.title}</p>
             <p className="mt-0.5 text-xs text-muted">{describe(s)}</p>
@@ -532,7 +532,7 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
         </Button>
       </Row>
       {open ? (
-        <div className="space-y-3 border-t border-line px-4 py-3">
+        <div className="space-y-3 groove-t px-4 py-3">
           <textarea aria-label="What to run" rows={2} value={goal} onChange={(e) => setGoal(e.currentTarget.value)} placeholder="Read last night's CI run and report what failed" className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
             <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well">

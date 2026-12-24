@@ -739,7 +739,7 @@ export function Composer(props: ComposerProps) {
           />
         </div>
 
-        <div className="composer-toolbar flex items-center justify-between gap-1.5 border-t border-line/50 bg-sunken/30 px-3 py-2">
+        <div className="composer-toolbar flex items-center justify-between gap-1.5 groove-t bg-sunken/30 px-3 py-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
             <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
             {!isOrchestratorEnabled ? (
@@ -1076,7 +1076,7 @@ function ModelMenuBody(props: { menu: ModelMenu; scope: ModelsScope; onOther: ()
         </MenuItem>
       ) : null}
       {menu.footer.line || menu.footer.builtIn || menu.footer.hint ? (
-        <div className="mt-1 flex flex-col gap-1 border-t border-line px-2 pt-2 pb-1.5 text-xs text-subtle">
+        <div className="mt-1 flex flex-col gap-1 groove-t px-2 pt-2 pb-1.5 text-xs text-subtle">
           {menu.footer.line ? <p>{menu.footer.line}</p> : null}
           {menu.footer.builtIn ? <p>{menu.footer.builtIn}</p> : null}
           {menu.footer.hint ? <p>{menu.footer.hint}</p> : null}
@@ -1698,7 +1698,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
 
           {explanationNote ? <p className="mt-1 text-xs text-subtle">{explanationNote}</p> : null}
 
-          <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5">
+          <div className="mt-3 flex items-center justify-between groove-t pt-2.5">
             <label htmlFor={switchElemId} className="text-xs text-muted">
               Let {providerName} decide
             </label>

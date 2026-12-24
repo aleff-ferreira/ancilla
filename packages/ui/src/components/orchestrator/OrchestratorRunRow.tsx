@@ -324,7 +324,7 @@ export function ArtifactInspector({
 
   return (
     <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs shadow-well">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 groove-b pb-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded bg-cyber-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-cyber-text">
             {artifact?.artifactId ?? dispatch.dispatchId}
@@ -451,7 +451,7 @@ export function ArtifactInspector({
               </div>
             ) : null}
             {artifact?.evidenceSources?.length ? (
-              <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5">
+              <div className="flex flex-wrap gap-1.5 groove-t pt-1.5">
                 {artifact.evidenceSources.map((src) => (
                   <code
                     key={src.sourceId}
@@ -1754,7 +1754,7 @@ function OrchestratorLiveFlow({
       {hasWaves && priorWaveOnlyExecutors.length > 0 ? (
         <div
           data-prior-wave-roster="true"
-          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+          className="mt-2 flex flex-wrap items-center gap-1.5 groove-t px-1 pt-2 font-mono text-[10px]"
         >
           <span className="shrink-0 font-semibold tracking-[0.06em] text-ok-text/90 uppercase">
             Participated in earlier wave{hiddenPriorWaves === 1 ? "" : "s"}:
@@ -1778,7 +1778,7 @@ function OrchestratorLiveFlow({
       {hasWaves && participation.standbyExecutors.length > 0 ? (
         <div
           data-standby-roster="true"
-          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+          className="mt-2 flex flex-wrap items-center gap-1.5 groove-t px-1 pt-2 font-mono text-[10px]"
         >
           <span className="shrink-0 font-semibold tracking-[0.06em] text-subtle uppercase">
             {live ? "Standby for later wave:" : "Unscheduled in run:"}
@@ -1853,7 +1853,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
       aria-label={`Orchestrator run: ${run.prompt}`}
     >
       {/* Top Telemetry Strip */}
-      <header className="flex flex-wrap items-center gap-2.5 border-b border-line/65 pb-3">
+      <header className="flex flex-wrap items-center gap-2.5 groove-b pb-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.1em] text-brand-text uppercase">
           {live ? (
             <PixelLoader small />
@@ -2113,7 +2113,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           run.resilience.changeEvents.length > 0 ||
           run.resilience.staleIssues.length > 0 ? (
             <details
-              className="border-t border-line/40 pt-1.5 font-sans text-[11px] text-muted"
+              className="groove-t pt-1.5 font-sans text-[11px] text-muted"
               data-recovery-decisions="true"
             >
               <summary className="cursor-pointer select-none font-mono text-[10px] font-medium text-subtle transition-colors hover:text-fg">
@@ -2251,7 +2251,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               return null;
             }
             return (
-              <div className="flex flex-wrap items-center gap-2 border-t border-line/40 pt-1.5 text-[10px]">
+              <div className="flex flex-wrap items-center gap-2 groove-t pt-1.5 text-[10px]">
                 <span className="rounded bg-raised px-1.5 py-0.5 text-muted">
                   Clusters {cpStats.clusterCount}
                 </span>
@@ -2275,7 +2275,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
             );
           })()}
           {((run.missionChecklist && run.missionChecklist.length > 0) || (run.hypotheses && run.hypotheses.length > 0)) ? (
-            <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5 font-sans text-[10.5px]">
+            <div className="flex flex-wrap gap-1.5 groove-t pt-1.5 font-sans text-[10.5px]">
               {(run.missionChecklist ?? []).slice(0, 6).map((item) => (
                 <span
                   key={item.id}
@@ -2402,7 +2402,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
       {/* Final Emergent Synthesis */}
       {run.synthesis ? (
-        <div className="flex flex-col gap-2.5 border-t border-line/70 pt-4">
+        <div className="flex flex-col gap-2.5 groove-t pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.09em] text-brand-text uppercase">
               <ShieldCheckIcon size={13} />
@@ -2479,7 +2479,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
       {/* Post-Run Quick Actions */}
       {!live ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line/50 pt-3">
+        <div className="flex flex-wrap items-center gap-2 groove-t pt-3">
           <Button
             size="sm"
             variant="ghost"

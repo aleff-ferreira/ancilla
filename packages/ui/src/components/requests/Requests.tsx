@@ -503,7 +503,7 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
         ) : null}
       </fieldset>
 
-      <footer className="mt-2.5 flex items-center gap-2 border-t border-line px-3 py-2.5">
+      <footer className="mt-2.5 flex items-center gap-2 groove-t px-3 py-2.5">
         {questionSeries.length > 1 && (
           <nav className="flex items-center gap-0.5 text-subtle">
             <IconButton

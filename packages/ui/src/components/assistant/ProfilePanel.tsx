@@ -219,7 +219,7 @@ function Goals(props: { bump: number; changed: () => void }) {
   return (
     <Section title="What it is working toward">
       {goals.data?.goals.map((g) => (
-        <div key={g.id} className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/40">
+        <div key={g.id} className="flex flex-wrap items-center gap-3 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/40">
           <span className="min-w-0 flex-1 text-sm text-fg [overflow-wrap:anywhere]">{g.text}</span>
           <Chip tone={g.status === "active" ? "accent" : "plain"}>{g.status === "active" ? "Active" : g.status === "paused" ? "Paused" : "Done"}</Chip>
           <Button size="xs" variant="secondary" onClick={() => void run(() => call("PATCH", `/goals/${encodeURIComponent(g.id)}`, { status: g.status === "active" ? "paused" : "active" }))}>
@@ -236,7 +236,7 @@ function Goals(props: { bump: number; changed: () => void }) {
         </div>
       ))}
       {goals.data && goals.data.goals.length === 0 ? <p className="px-4 py-4 text-sm text-muted">No goals yet. Active goals are told to the model with each message, and the assistant says when none has a task working on it.</p> : null}
-      <div className="flex gap-2 border-t border-line px-4 py-3">
+      <div className="flex gap-2 groove-t px-4 py-3">
         <input
           type="text"
           aria-label="A goal"

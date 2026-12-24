@@ -96,7 +96,7 @@ export function GoalPanel(props: { sessionId: string; running: boolean; readOnly
   const totalElapsed = view.startedAt === null ? null : Math.max(0, (view.endedAt ?? currentTimestamp) - view.startedAt - view.pausedMs);
 
   return (
-    <section aria-label="Goal" className="enter-up rounded-2xl bg-raised overflow-hidden shadow-card">
+    <section aria-label="Goal" className="plate enter-up overflow-hidden rounded-2xl">
       <div className="flex items-center pr-2 transition-colors hover:bg-hover">
         <GoalCollapseTrigger
           isExpanded={isExpanded}

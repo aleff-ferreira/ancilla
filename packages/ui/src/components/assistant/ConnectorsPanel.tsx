@@ -326,7 +326,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
       ) : null}
 
       {filteredViews.length === 0 && views.length > 0 ? (
-        <div className="mt-6 rounded-xl border border-line bg-raised p-5 text-center text-xs text-muted">
+        <div className="plate mt-6 rounded-xl p-5 text-center text-xs text-muted">
           No connectors match that filter.
         </div>
       ) : null}
@@ -608,7 +608,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
   };
 
   return (
-    <div className="border-t border-line px-4 py-3.5">
+    <div className="groove-t px-4 py-3.5">
       {discovered.length > 0 ? (
         <div className="mb-3.5">
           <p className="text-xs font-medium text-fg">Discovered in ~/.ssh/config — connect in one click</p>
@@ -762,13 +762,13 @@ export function ProposalList(props: { cards: AssistantWriteCard[]; changed: () =
   return (
     <Section title="Waiting for you">
       {props.cards.map((card) => (
-        <div key={card.id} className="border-t border-line px-4 py-3 first:border-t-0">
+        <div key={card.id} className="groove-t px-4 py-3 first:border-t-0 first:shadow-none">
           <WriteCardView card={card} onAnswer={(choice) => void answer(card, choice)} />
         </div>
       ))}
-      {outcome ? <p className="border-t border-line px-4 py-3 text-xs text-muted [overflow-wrap:anywhere]">{outcome}</p> : null}
+      {outcome ? <p className="groove-t px-4 py-3 text-xs text-muted [overflow-wrap:anywhere]">{outcome}</p> : null}
       {error ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{error}</Notice>
         </div>
       ) : null}
@@ -1182,7 +1182,7 @@ export function ConnectorCardView(props: {
 
       {!view.connected ? (
         hasPrimaryEasyFlow ? (
-          <div className="border-t border-line px-4 py-2.5">
+          <div className="groove-t px-4 py-2.5">
             <details className="text-xs text-muted">
               <summary className="cursor-pointer font-medium text-fg">Advanced: connect with a manual token</summary>
               <p className="mt-1.5 mb-2.5 leading-relaxed">{view.token.recipe}</p>
@@ -1197,7 +1197,7 @@ export function ConnectorCardView(props: {
       ) : null}
 
       {!view.connected && view.caution ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice>{view.caution}</Notice>
         </div>
       ) : null}
@@ -1221,7 +1221,7 @@ export function ConnectorCardView(props: {
         </Row>
       ) : null}
       {view.connected && view.test && !view.test.ok ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{view.test.message}</Notice>
         </div>
       ) : null}
@@ -1274,12 +1274,12 @@ export function ConnectorCardView(props: {
       ) : null}
 
       {state.error ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{state.error}</Notice>
         </div>
       ) : null}
       {state.note ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice>
             {state.note}{" "}
             {!view.connected ? (
@@ -1303,7 +1303,7 @@ export function ActivityList(props: { entries: AssistantConnectorActivity[]; now
       ) : (
         <ul>
           {props.entries.map((entry, index) => (
-            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 border-t border-line px-4 py-2 text-xs transition-colors duration-150 first:border-t-0 hover:bg-hover/40">
+            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 groove-t px-4 py-2 text-xs transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/40">
               <span className={cn("min-w-0 [overflow-wrap:anywhere]", entry.ok ? "text-fg" : "text-warn-text")}>{activityLine(entry, props.nameOf)}</span>
               <span className="shrink-0 text-subtle">{ago(entry.at, props.now)}</span>
             </li>

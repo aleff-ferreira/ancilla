@@ -219,7 +219,7 @@ function UnknownFallbackRow({ menuId, name, onSend }: { menuId: string; name: st
 
 function MenuFooterShortcuts({ stateKind }: { stateKind: SlashMenuState["kind"] }) {
   return (
-    <footer className="flex shrink-0 items-center gap-3 border-t border-line px-3 py-1.5 text-2xs text-subtle">
+    <footer className="flex shrink-0 items-center gap-3 groove-t px-3 py-1.5 text-2xs text-subtle">
       {stateKind === "list" && (
         <span className="inline-flex items-center gap-3">
           <span className="shrink-0">Enter to run</span>

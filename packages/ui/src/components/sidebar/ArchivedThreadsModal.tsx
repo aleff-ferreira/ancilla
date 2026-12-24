@@ -160,7 +160,7 @@ export function ArchivedThreadsBody({
 
   return (
     <div className="flex max-h-[80vh] flex-col">
-      <header className="flex items-center justify-between border-b border-line px-4 py-3">
+      <header className="flex items-center justify-between groove-b px-4 py-3">
         <div className="flex items-center gap-2">
           <ArchiveIcon size={16} className="text-muted" />
           <h2 className="text-sm font-semibold text-fg">Archived threads</h2>
@@ -175,7 +175,7 @@ export function ArchivedThreadsBody({
         </IconButton>
       </header>
 
-      <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
+      <div className="flex flex-wrap items-center gap-2 groove-b px-4 py-2.5">
         <div className="flex min-w-[160px] flex-1 items-center gap-2 rounded-lg border border-transparent bg-sunken px-2.5 py-1.5 shadow-well">
           <MagnifyingGlassIcon size={14} className="shrink-0 text-subtle" />
           <input

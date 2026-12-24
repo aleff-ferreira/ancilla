@@ -102,7 +102,7 @@ function ColumnNavToolbar({
   onNavigateNext,
 }: ColumnNavToolbarProps): ReactElement {
   return (
-    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line pr-2 pl-3 shadow-[var(--rim-top)]">
+    <div className="flex h-10 shrink-0 items-center gap-1 groove-b pr-2 pl-3">
       <button
         type="button"
         onClick={onNavigateBack}
@@ -159,7 +159,7 @@ function TabBarNavigation({
     <div
       role="tablist"
       aria-label="Inspector sections"
-      className="mt-3 flex gap-[18px] border-b border-line px-4"
+      className="mt-3 flex gap-[18px] groove-b px-4"
     >
       {TAB_NAVIGATION_ITEMS.map((tabItem, itemIndex) => {
         const isCurrent = tabItem.id === activeTab;

@@ -9,6 +9,7 @@ import {
   type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { AcousticString, VoiceSpectrumBars } from "./VoiceVisuals.js";
 import { useApp, useController } from "../../app/context.js";
 import type { AssistantGlance } from "../../model/store.js";
 import { emptyLine, phaseLabel, type CallApproval, type CallLine, type CallView } from "../../model/voice/callState.js";
@@ -55,16 +56,11 @@ import {
 import { Tip } from "../ui/overlays.js";
 import { IconButton, cn } from "../ui/primitives.js";
 import {
-  drawAcousticRibbon2D,
-  getVoiceTelemetry,
-  isDarkThemeActive,
-  ProceduralCanvas,
   publishVoiceTelemetry,
   renderScheduler,
   resetVoiceTelemetry,
   useReducedMotionPreference,
   useVoiceTelemetry,
-  VOICE_SPECTRUM_BANDS,
 } from "../../rendering/index.js";
 import { callIsLive, closeCall, useCallSession, useCallView } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
@@ -133,37 +129,6 @@ const OPTICAL_PILL_STYLE: CSSProperties = {
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
 };
-
-function VoiceSpectrumBars(props: { compact?: boolean }) {
-  const telemetry = useVoiceTelemetry();
-  const maxHeight = props.compact ? 11 : 16;
-  const tone = telemetry.active
-    ? telemetry.speaking
-      ? "bg-accent"
-      : telemetry.listening
-        ? "bg-brand"
-        : "bg-ok-text/75"
-    : "bg-subtle/40";
-  return (
-    <div
-      data-voice-spectrum="8"
-      aria-hidden="true"
-      className={cn("flex shrink-0 items-end gap-[2px]", props.compact ? "h-[12px]" : "h-[18px]")}
-    >
-      {Array.from({ length: VOICE_SPECTRUM_BANDS }, (_, idx) => {
-        const level = telemetry.active ? Math.max(0, Math.min(1, telemetry.bands[idx] ?? 0)) : 0;
-        const px = telemetry.active ? Math.round(2 + level * maxHeight) : 2;
-        return (
-          <span
-            key={idx}
-            className={cn("voice-spectrum-bar w-[2px] rounded-full", tone)}
-            style={{ height: `${px}px`, opacity: telemetry.active ? 0.5 + level * 0.5 : 0.35 }}
-          />
-        );
-      })}
-    </div>
-  );
-}
 
 function useMovableSpot(estimatedWidth: number, estimatedHeight: number): MovableSpot {
   const controller = useController();
@@ -474,7 +439,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
           className={bubblePosClass}
           data-no-drag
         >
-          <div className="flex items-center justify-between gap-2 border-b border-line/55 pb-1.5">
+          <div className="flex items-center justify-between gap-2 groove-b pb-1.5">
             <div className="flex min-w-0 items-center gap-1.5 text-xs">
               <span className="truncate font-semibold text-fg">{name}</span>
               <span className="truncate text-subtle">· {phaseLabel(view)}</span>
@@ -762,23 +727,7 @@ function FloatingCallPill(props: {
       </span>
       <span className="hidden items-center gap-1.5 sm:inline-flex">
         <VoiceSpectrumBars compact />
-        <ProceduralCanvas
-          width={36}
-          height={14}
-          prefer2D
-          active={!props.reducedMotion}
-          className="block shrink-0"
-          onDrawCanvas2D={(ctx, frame) => {
-            const snap = getVoiceTelemetry();
-            drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-              width: frame.width,
-              height: frame.height,
-              darkTheme: isDarkThemeActive(),
-              phaseSec: frame.elapsedSec,
-              reducedMotion: frame.reducedMotion,
-            });
-          }}
-        />
+        <AcousticString width={36} height={14} active={!props.reducedMotion} />
       </span>
 
       <Tip label={view.muted ? "Unmute microphone" : "Mute microphone"}>
@@ -997,7 +946,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
         onDoubleClick={spot.hasCustomSpot ? spot.resetSpot : undefined}
         title="Drag to move · Double-click to reset spot"
         className={cn(
-          "flex items-center gap-3 border-b border-line/60 px-3.5 py-3 select-none touch-none",
+          "flex items-center gap-3 groove-b px-3.5 py-3 select-none touch-none",
           spot.dragging ? "cursor-grabbing" : "cursor-grab",
         )}
       >
@@ -1097,27 +1046,12 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
           className="voice-hud-frame mx-3.5 mt-1.5 flex items-center gap-2.5 rounded-xl px-2.5 py-1.5"
         >
           <VoiceSpectrumBars />
-          <ProceduralCanvas
-            height={22}
-            prefer2D
-            active={!reducedMotion}
-            className="block h-[22px] min-w-0 flex-1"
-            onDrawCanvas2D={(ctx, frame) => {
-              const snap = getVoiceTelemetry();
-              drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-                width: frame.width,
-                height: frame.height,
-                darkTheme: isDarkThemeActive(),
-                phaseSec: frame.elapsedSec,
-                reducedMotion: frame.reducedMotion,
-              });
-            }}
-          />
+          <AcousticString height={22} active={!reducedMotion} className="h-[22px] min-w-0 flex-1" />
         </div>
       ) : null}
 
       {sizeOpen ? (
-        <div className="border-b border-line/60 bg-sunken/45 px-3.5 py-2.5" data-no-drag>
+        <div className="groove-b bg-sunken/45 px-3.5 py-2.5" data-no-drag>
           <AvatarSizeControls
             size={avatarSize}
             mode="card"
@@ -1435,7 +1369,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
   };
   const pushToTalk = view.mode === "push-to-talk";
   return (
-    <footer className="border-t border-line px-3 py-2.5">
+    <footer className="groove-t px-3 py-2.5">
       {typing ? (
         <form
           className="mb-2 flex items-center gap-1.5"
@@ -1512,7 +1446,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
 function Ended(props: { view: CallView; onClose: () => void; onAgain: () => void }) {
   const { view } = props;
   return (
-    <footer className="flex items-center gap-2 border-t border-line px-4 py-3">
+    <footer className="flex items-center gap-2 groove-t px-4 py-3">
       <p className="min-w-0 flex-1 truncate text-xs text-muted">{view.status === "failed" ? "The call did not start." : view.endedReason ?? "The call ended."}</p>
       {view.status === "failed" ? (
         <button type="button" className="rounded-md px-2 py-1 text-xs font-medium text-accent-text hover:bg-hover" onClick={props.onAgain}>

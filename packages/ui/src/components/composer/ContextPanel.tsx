@@ -285,7 +285,7 @@ function PressureNotice({ pressure }: { pressure: string }) {
 }
 
 function SectionSeparator() {
-  return <hr aria-hidden="true" className="mx-3.5 border-t border-line" />;
+  return <hr aria-hidden="true" className="mx-3.5 groove-t" />;
 }
 
 function SectionHeader({ title, aside }: { title: ReactNode; aside?: ReactNode }) {
@@ -358,7 +358,7 @@ function SessionTokensSection({ usage, providerName }: { usage: SessionUsage; pr
   return (
     <section className="p-3.5 py-3">
       <SectionHeader title="Tokens" aside={modelCountLabel} />
-      <dl className="mt-1.5 divide-y divide-line text-xs">
+      <dl className="mt-1.5 grooves text-xs">
         {rows.map((row) => (
           <TokenMetricLine key={row.id} label={row.label} hint={row.hint} value={row.value} isStrong={row.strong} />
         ))}

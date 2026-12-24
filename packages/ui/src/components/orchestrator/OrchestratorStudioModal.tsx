@@ -149,7 +149,7 @@ export function OrchestratorStrategyControls({
   const activeHedge = draft.hedgePolicy ?? "adaptive-voi";
 
   return (
-    <div className="flex flex-col gap-3.5 rounded-xl border border-line/75 bg-raised/70 p-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.05)]">
+    <div className="plate flex flex-col gap-3.5 rounded-xl p-4">
       <div className="flex flex-col gap-1.5">
         <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] text-subtle uppercase">
           Orchestration Strategy
@@ -161,12 +161,8 @@ export function OrchestratorStrategyControls({
               type="button"
               onClick={() => onUpdate({ strategy: st.value })}
               title={st.description}
-              className={cn(
-                "rounded-lg border px-2.5 py-2 text-left transition-[background-color,border-color,color,transform] duration-150 ease-out active:scale-[0.985]",
-                draft.strategy === st.value
-                  ? "border-brand-line bg-brand-soft/65 text-fg shadow-[inset_0_1px_0_oklch(1_0_0/0.06)]"
-                  : "border-line/70 bg-sunken/50 text-muted hover:border-line-strong hover:bg-sunken/80 hover:text-fg",
-              )}
+              data-on={draft.strategy === st.value || undefined}
+              className={cn("choice rounded-lg px-2.5 py-2 text-left", draft.strategy === st.value && "text-fg")}
             >
               <div className="text-xs font-semibold">{st.label}</div>
               <div className="mt-0.5 line-clamp-1 text-[10.5px] opacity-80">{st.description}</div>
@@ -197,12 +193,9 @@ export function OrchestratorStrategyControls({
                   title={opt.description}
                   aria-pressed={activeRegime === opt.value}
                   onClick={() => onUpdate({ executionRegime: opt.value })}
-                  className={cn(
-                    "h-6 rounded-md border px-2 text-[11px] font-medium transition-colors",
-                    activeRegime === opt.value
-                      ? "border-cyber-line bg-cyber-soft/80 text-cyber-text"
-                      : "border-line/70 bg-raised/50 text-muted hover:text-fg",
-                  )}
+                  data-on={activeRegime === opt.value || undefined}
+                  data-tone="cyber"
+                  className={cn("choice h-6 rounded-md px-2 text-[11px] font-medium", activeRegime === opt.value && "text-cyber-text")}
                 >
                   {opt.label}
                 </button>
@@ -270,12 +263,8 @@ export function OrchestratorStrategyControls({
                 type="button"
                 title={opt.description}
                 onClick={() => onUpdate({ verificationPolicy: opt.value })}
-                className={cn(
-                  "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
-                  draft.verificationPolicy === opt.value
-                    ? "border-brand-line bg-brand-soft/65 text-brand-text"
-                    : "border-line/70 bg-sunken/50 text-muted hover:text-fg",
-                )}
+                data-on={draft.verificationPolicy === opt.value || undefined}
+                className={cn("choice h-7 rounded-lg px-2 text-xs font-medium", draft.verificationPolicy === opt.value && "text-brand-text")}
               >
                 {opt.label}
               </button>
@@ -313,7 +302,7 @@ export function OrchestratorStrategyControls({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 groove-t pt-3">
         <div className="min-w-0">
           <div className="text-xs font-medium text-fg">Maximum Coordination Waves</div>
           <div className="text-2xs text-subtle">Adaptive multi-wave depth before final synthesis</div>
@@ -325,10 +314,8 @@ export function OrchestratorStrategyControls({
               type="button"
               onClick={() => onUpdate({ maxWaves: n })}
               className={cn(
-                "inline-flex size-7 items-center justify-center rounded-lg border font-mono text-xs font-semibold tabular-nums transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.95]",
-                draft.maxWaves === n
-                  ? "border-brand bg-brand text-brand-fg shadow-sm"
-                  : "border-line/70 bg-sunken/60 text-muted hover:border-line-strong hover:text-fg",
+                "inline-flex size-7 items-center justify-center rounded-lg font-mono text-xs font-semibold tabular-nums",
+                draft.maxWaves === n ? "key key-brand" : "choice",
               )}
             >
               {n}
@@ -439,7 +426,7 @@ export function OrchestratorStudioContent() {
   return (
     <>
       {/* Top Studio Header */}
-      <header className="flex shrink-0 flex-col gap-2.5 border-b border-line/80 bg-sunken/45 px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.06)] sm:px-6 sm:py-3.5">
+      <header className="flex shrink-0 flex-col gap-2.5 groove-b bg-sunken/35 px-4 py-3 sm:px-6 sm:py-3.5">
         {/* Row 1: Pinned Title Bar */}
         <div className="flex min-w-0 items-center justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -494,7 +481,7 @@ export function OrchestratorStudioContent() {
           <div
             data-telemetry-strip="true"
             className={cn(
-              "flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2.5",
+              "flex flex-wrap items-center gap-1.5 groove-t pt-2.5",
               fleetBadges.length === 0 && "sm:hidden",
             )}
           >
@@ -539,7 +526,7 @@ export function OrchestratorStudioContent() {
       </header>
 
       {/* Responsive Narrow-Viewport Pane Switcher (< 1024px) */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-line/70 bg-sunken/30 px-4 py-2 sm:px-5 lg:hidden">
+      <div className="flex shrink-0 items-center gap-1.5 groove-b bg-sunken/30 px-4 py-2 sm:px-5 lg:hidden">
         <button
           type="button"
           onClick={() => setMobilePane("models")}
@@ -576,7 +563,7 @@ export function OrchestratorStudioContent() {
           )}
         >
           {/* Sticky Filter & Search Bar (optional filter — all models visible immediately) */}
-          <div className="flex shrink-0 flex-col gap-2.5 border-b border-line/60 px-4 py-3 sm:px-6">
+          <div className="flex shrink-0 flex-col gap-2.5 groove-b px-4 py-3 sm:px-6">
             <div className="relative flex items-center">
               <MagnifyingGlassIcon size={14} className="pointer-events-none absolute left-3 text-subtle" />
               <input
@@ -605,12 +592,8 @@ export function OrchestratorStudioContent() {
                   key={tab.id}
                   type="button"
                   onClick={() => setCategory(tab.id)}
-                  className={cn(
-                    "h-7 rounded-lg px-2.5 text-xs font-medium transition-colors",
-                    category === tab.id
-                      ? "bg-brand-soft text-brand-text shadow-[inset_0_0_0_1px_var(--brand-line)]"
-                      : "text-muted hover:bg-hover hover:text-fg",
-                  )}
+                  data-on={category === tab.id || undefined}
+                  className={cn("h-7 rounded-lg px-2.5 text-xs font-medium", category === tab.id ? "choice text-brand-text" : "key key-ghost")}
                 >
                   {tab.label}
                 </button>
@@ -637,7 +620,7 @@ export function OrchestratorStudioContent() {
                       key={preset.id}
                       type="button"
                       onClick={() => controller.applyOrchestratorPreset(preset)}
-                      className="group flex flex-col items-start gap-1 rounded-xl border border-line/75 bg-raised/75 px-3.5 py-2.5 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-brand-line hover:bg-raised hover:shadow-[var(--ao-contact)]"
+                      className="plate plate-press group flex flex-col items-start gap-1 rounded-xl px-3.5 py-2.5 text-left"
                     >
                       <div className="flex w-full items-center justify-between gap-2">
                         <span className="truncate text-xs font-semibold text-fg group-hover:text-brand-text">
@@ -699,14 +682,8 @@ export function OrchestratorStudioContent() {
                         return (
                           <div
                             key={entry.refKey}
-                            className={cn(
-                              "flex flex-col gap-2.5 rounded-xl border p-3.5 transition-[border-color,background-color,box-shadow] duration-150 sm:flex-row sm:items-center sm:justify-between",
-                              isLead
-                                ? "border-brand-line bg-brand-soft/45 shadow-[var(--shadow-soft)]"
-                                : execCount > 0
-                                  ? "border-cyber/45 bg-cyber-soft/35"
-                                  : "border-line/70 bg-raised/65 hover:border-line-strong hover:bg-raised",
-                            )}
+                            data-tone={isLead ? "brand" : execCount > 0 ? "cyber" : undefined}
+                            className="plate flex flex-col gap-2.5 rounded-xl p-3.5 sm:flex-row sm:items-center sm:justify-between"
                           >
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
@@ -738,10 +715,8 @@ export function OrchestratorStudioContent() {
                                       : `Set ${entry.displayLabel} as Orchestrator Lead`
                                 }
                                 className={cn(
-                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40",
-                                  isLead
-                                    ? "border-brand bg-brand text-brand-fg shadow-sm"
-                                    : "border-line/80 bg-raised text-muted hover:border-brand-line hover:text-fg",
+                                  "key inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40",
+                                  isLead ? "key-brand" : "key-secondary text-muted hover:text-fg",
                                 )}
                               >
                                 {isLead ? <CheckIcon size={12} /> : <BrainIcon size={12} />}
@@ -758,10 +733,8 @@ export function OrchestratorStudioContent() {
                                     : `Add ${entry.displayLabel} as an Executor agent`
                                 }
                                 className={cn(
-                                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40",
-                                  execCount > 0
-                                    ? "border-cyber/70 bg-cyber-soft text-fg hover:border-cyber"
-                                    : "border-line/80 bg-raised text-muted hover:border-cyber/60 hover:text-fg",
+                                  "key inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium tabular-nums disabled:cursor-not-allowed disabled:opacity-40",
+                                  execCount > 0 ? "key-cyber" : "key-secondary text-muted hover:text-fg",
                                 )}
                               >
                                 <PlusIcon size={12} />
@@ -820,19 +793,19 @@ export function OrchestratorStudioContent() {
 
               {draft.orchestrator || blueprint ? (
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
+                  <div className="plate rounded-xl px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Families</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-fg tabular-nums">
                       {ensemble.distinctFamilyCount}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
+                  <div className="plate rounded-xl px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Synergies</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-brand-text tabular-nums">
                       {syncedBlueprint ? syncedBlueprint.synergies.length : blueprintLoading ? "…" : "0"}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-line/70 bg-raised/75 px-3 py-2 shadow-[var(--ao-contact)]">
+                  <div className="plate rounded-xl px-3 py-2">
                     <div className="font-mono text-[10px] text-subtle uppercase">Max Context</div>
                     <div className="mt-0.5 font-mono text-sm font-semibold text-cyber-text tabular-nums">
                       {formatContextCompact(ensemble.maxContextTokens) || "Auto"}
@@ -895,7 +868,7 @@ export function OrchestratorStudioContent() {
                     return (
                       <div
                         key={item.key}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-line/75 bg-raised/80 px-3.5 py-2.5 shadow-[var(--ao-contact)]"
+                        className="plate flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
@@ -968,7 +941,7 @@ export function OrchestratorStudioContent() {
                   {syncedBlueprint.synergies.map((syn) => (
                     <div
                       key={syn.id}
-                      className="rounded-xl border border-brand-line/35 bg-raised/70 px-3.5 py-2.5 shadow-[var(--rim-top)]"
+                      className="plate rounded-xl px-3.5 py-2.5"
                     >
                       <div className="flex items-center gap-2 text-xs font-semibold text-fg">
                         <ShieldCheckIcon size={13} className="shrink-0 text-brand-text" />
@@ -1002,7 +975,7 @@ export function OrchestratorStudioContent() {
 
             {/* Collapsible Compiled Briefing Inspector */}
             {briefingSyncedBlueprint ? (
-              <div className="rounded-xl border border-line/70 bg-raised/50">
+              <div className="plate overflow-hidden rounded-xl">
                 <button
                   type="button"
                   onClick={() => setShowBriefing((v) => !v)}
@@ -1015,13 +988,13 @@ export function OrchestratorStudioContent() {
                   {showBriefing ? <CaretDownIcon size={12} /> : <CaretRightIcon size={12} />}
                 </button>
                 {showBriefing ? (
-                  <pre className="max-h-[260px] overflow-auto border-t border-line/60 bg-sunken/80 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
+                  <pre className="max-h-[260px] overflow-auto groove-t bg-sunken/80 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
                     {briefingSyncedBlueprint.compiledSystemBriefing}
                   </pre>
                 ) : null}
               </div>
             ) : blueprintLoading && draft.orchestrator ? (
-              <div className="flex items-center gap-2 rounded-xl border border-line/60 bg-raised/40 px-3.5 py-2.5 text-xs text-subtle">
+              <div className="plate flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs text-subtle">
                 <Spinner size={12} className="shrink-0 text-brand-text" />
                 <span>Updating compiled orchestrator briefing for current setup…</span>
               </div>
@@ -1031,7 +1004,7 @@ export function OrchestratorStudioContent() {
       </div>
 
       {/* Clean Spacious Footer */}
-      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-sunken/45 px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.04)] sm:px-6 sm:py-3.5">
+      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 groove-t bg-sunken/35 px-4 py-3 sm:px-6 sm:py-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted">
           {draft.orchestrator ? (
             <>

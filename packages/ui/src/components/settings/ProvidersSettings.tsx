@@ -1029,7 +1029,7 @@ export function LocalRuntimeSection({
         />
       </Row>
       {localRt.config.channel === "custom" || Boolean(localRt.config.llamaServerPath) ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/30 px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 groove-t bg-sunken/30 px-5 py-2.5">
           <input
             type="text"
             aria-label="Custom llama-server binary path"
@@ -1049,7 +1049,7 @@ export function LocalRuntimeSection({
         </div>
       ) : null}
       {localRt.instances.length > 0 ? (
-        <div className="border-t border-line bg-sunken/40 px-5 py-2.5">
+        <div className="groove-t bg-sunken/40 px-5 py-2.5">
           <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">Resident GPU instances</p>
           <div className="flex flex-col gap-1.5">
             {localRt.instances.map((inst) => {
@@ -1182,7 +1182,7 @@ export function LocalRuntimeSection({
         );
       })}
       {updateInfo?.recommendedAssetUrl && updateInfo.updateAvailable ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-sunken/30 px-6 py-2.5 text-xs text-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2 groove-t bg-sunken/30 px-6 py-2.5 text-xs text-muted">
           <span>
             Available llama.cpp release:{" "}
             <a className="underline" href={updateInfo.releaseUrl ?? updateInfo.recommendedAssetUrl} target="_blank" rel="noreferrer">
@@ -1197,7 +1197,7 @@ export function LocalRuntimeSection({
         </div>
       ) : null}
       {note ? (
-        <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{note}</div>
+        <div className="groove-t px-6 py-2.5 text-xs text-muted">{note}</div>
       ) : null}
     </Section>
   );
@@ -1553,7 +1553,7 @@ export function ProvidersSettings() {
           </Button>
         </Row>
         {ambientVars.length > 0 ? (
-          <div className="border-t border-line px-4 py-3">
+          <div className="groove-t px-4 py-3">
             <div className="rounded-lg border border-line bg-warn-soft p-3 text-xs leading-relaxed text-warn-text">
               <p className="flex items-center gap-2 font-medium">
                 <WarningIcon size={14} /> Ambient API keys detected ({ambientVars.join(", ")})
@@ -1582,7 +1582,7 @@ export function ProvidersSettings() {
               ? `${provider.subscriptionSummary}. Sign in with ${provider.vendorName} — Ancilla sets up everything automatically.`
               : `${provider.subscriptionSummary}.`;
           return (
-            <div key={provider.id} className="border-t border-line">
+            <div key={provider.id} className="groove-t">
               <Row
                 label={
                   <span className="inline-flex flex-wrap items-center gap-2">
@@ -1622,7 +1622,7 @@ export function ProvidersSettings() {
               {accounts.map((acct) => {
                 const acctBadge = authBadge(acct.auth, provider.binary.available, canAutoProvision);
                 return (
-                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/40 px-5 py-2.5">
+                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 groove-t bg-sunken/40 px-5 py-2.5">
                     <div className="min-w-0 flex-1">
                       <p className="flex items-center gap-2 text-xs font-medium text-fg">
                         <span>{acct.name}</span>
@@ -1780,7 +1780,7 @@ export function ProvidersSettings() {
             );
           })}
           {fleetStatus ? (
-            <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{fleetStatus}</div>
+            <div className="groove-t px-6 py-2.5 text-xs text-muted">{fleetStatus}</div>
           ) : null}
         </Section>
       ) : null}

@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
+import { AcousticString } from "../voice/VoiceVisuals.js";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import {
-  drawAcousticRibbon2D,
-  getVoiceTelemetry,
-  isDarkThemeActive,
-  ProceduralCanvas,
   useReducedMotionPreference,
   useVoiceTelemetry,
 } from "../../rendering/index.js";
@@ -261,7 +258,7 @@ export function CompanionHud() {
     <div className="flex h-screen w-screen flex-col ancilla-atmosphere overflow-hidden text-fg select-none">
       <header
         data-tauri-drag-region
-        className="ancilla-surface-glass flex shrink-0 items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-line px-3 py-2"
+        className="ancilla-surface-glass flex shrink-0 items-center justify-between gap-2 rounded-none border-x-0 border-t-0 groove-b px-3 py-2"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {profile ? (
@@ -287,23 +284,7 @@ export function CompanionHud() {
               </p>
               {voice.live || audioLive ? (
                 <span data-live="true" className="voice-hud-frame hidden shrink-0 items-center rounded-md px-1 py-0.5 min-[360px]:inline-flex">
-                  <ProceduralCanvas
-                    width={42}
-                    height={12}
-                    prefer2D
-                    active={!reducedMotion}
-                    className="block h-3 w-[42px]"
-                    onDrawCanvas2D={(ctx, frame) => {
-                      const snap = getVoiceTelemetry();
-                      drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-                        width: frame.width,
-                        height: frame.height,
-                        darkTheme: isDarkThemeActive(),
-                        phaseSec: frame.elapsedSec,
-                        reducedMotion: frame.reducedMotion,
-                      });
-                    }}
-                  />
+                  <AcousticString width={42} height={12} active={!reducedMotion} className="h-3 w-[42px]" />
                 </span>
               ) : null}
             </div>

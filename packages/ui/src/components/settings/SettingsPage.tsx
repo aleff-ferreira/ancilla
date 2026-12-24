@@ -223,7 +223,7 @@ function ResearchRows({ config, scope, controller }: { config: ResearchConfig; s
 
 function Fact({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-line px-5 py-2.5 first:border-t-0">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 groove-t px-5 py-2.5 first:border-t-0 first:shadow-none">
       <span className="text-sm text-muted">{label}</span>
       <span className="min-w-0 font-mono text-xs tabular-nums [overflow-wrap:anywhere] text-fg">{value}</span>
     </div>

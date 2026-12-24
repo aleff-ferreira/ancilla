@@ -386,7 +386,7 @@ function PanelHeaderBar({
     <header
       data-drag-region
       {...overlayDragAttrs}
-      className="flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4 shadow-[var(--rim-top)]"
+      className="flex h-12 shrink-0 items-center gap-2 groove-b pr-2.5 pl-4"
     >
       {isCrumbView && selectedAgent ? (
         <PanelBreadcrumbNav
@@ -674,7 +674,7 @@ function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement
   const partsList = summaryParts(runViewModel);
 
   return (
-    <div className="shrink-0 border-b border-line/75 px-4 pt-2 pb-2.5">
+    <div className="shrink-0 groove-b px-4 pt-2 pb-2.5">
       <p
         className="m-0 flex items-center gap-2 truncate text-xs leading-5 whitespace-nowrap text-muted"
         data-summary=""
@@ -725,7 +725,7 @@ function ShortcutFooterTray({
   const isNarrowInspector = isInspectorMode && !isSplitLayout;
 
   return (
-    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden border-t border-line/70 bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
+    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
       {isNarrowInspector ? (
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>

@@ -97,7 +97,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
         </div>
       </Field>
       <Field label="Dials" hint="Each moves what it says and how it is told to sound. Choosing a voice sets them to that voice's own.">
-        <div className="ancilla-surface-sunken divide-y divide-line rounded-xl px-3">
+        <div className="ancilla-surface-sunken grooves rounded-xl px-3">
           {DIALS.map((d) => (
             <Dial key={d.key} dial={d} value={draft.voice[d.key]} onChange={(value) => onChange({ voice: { [d.key]: value } })} />
           ))}

@@ -532,7 +532,7 @@ export function PixelStudio(props: PixelStudioProps) {
         </aside>
       </div>
 
-      <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4 @min-[560px]:flex-row @min-[560px]:items-end">
+      <div className="mt-4 flex flex-col gap-3 groove-t pt-4 @min-[560px]:flex-row @min-[560px]:items-end">
         <div className="min-w-0 flex-1">
           <label htmlFor={nameId} className="text-sm font-medium text-fg">
             Name

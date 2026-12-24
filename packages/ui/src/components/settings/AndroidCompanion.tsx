@@ -229,7 +229,7 @@ function CompanionControls() {
         )}
         <Button size="sm" variant="ghost" disabled={busy || !wifi} onClick={() => void perform("status")}>Refresh hotspot status</Button>
       </div>
-      <div className="space-y-2 border-t border-line pt-3">
+      <div className="space-y-2 groove-t pt-3">
         <p className="text-muted">To pair a new phone, join the same network or enable Tailscale remote access, then scan the pairing QR inside Ancilla.</p>
         <Button size="sm" disabled={busy} onClick={() => void perform("pair")}>{pairing ? "Generate new pairing QR" : "Pair phone"}</Button>
         {pairing ? <div className="space-y-2">
@@ -237,7 +237,7 @@ function CompanionControls() {
           <p>Pairing code <strong className="font-mono">{pairing.pairCode}</strong></p>
         </div> : null}
       </div>
-      <div className="space-y-2 border-t border-line pt-3">
+      <div className="space-y-2 groove-t pt-3">
         <h3 className="font-medium">Tailscale remote access</h3>
         <p className="text-muted">
           Expose this Ancilla host over your private Tailscale network without colliding with existing HTTPS services.
@@ -266,7 +266,7 @@ function CompanionControls() {
           ) : null}
         </div>
       </div>
-      <div className="space-y-2 border-t border-line pt-3">
+      <div className="space-y-2 groove-t pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
             <h3 className="font-medium">Machines on your account</h3>

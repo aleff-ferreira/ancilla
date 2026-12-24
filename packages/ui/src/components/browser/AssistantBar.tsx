@@ -56,7 +56,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
   }, [siteQuestionOrigin]);
 
   return (
-    <section aria-label="The assistant's browsing" className="shrink-0 border-t border-line bg-raised">
+    <section aria-label="The assistant's browsing" className="shrink-0 groove-t bg-raised">
       {job ? (
         <div className="space-y-2.5 px-3 py-2.5">
           <div className="flex items-start gap-2.5">
@@ -85,7 +85,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
           ) : null}
           {job.question && isActionQuestion(job.question) ? <ActionQuestionCard question={job.question} busy={props.busy} onPickNative={props.onPickNative} onPickNativeFiles={props.onPickNativeFiles} onAnswer={props.onAction} /> : null}
           {job.question && !isActionQuestion(job.question) ? (
-            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 rounded-xl border border-line-strong/80 bg-bg p-3 shadow-card">
+            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 plate rounded-xl p-3">
               <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
                 It wants to open <span className="font-semibold">{job.question.origin}</span>
                 {job.question.kind === "local" ? " (a page on this computer or your network)" : ""}. Allow it?
@@ -137,7 +137,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
         </div>
       ) : null}
       {!job ? (
-        <div className="border-t border-line px-3 py-2">
+        <div className="groove-t px-3 py-2">
           <button type="button" aria-expanded={props.sitesOpen} onClick={props.onToggleSites} className="text-xs font-medium text-muted transition-colors hover:text-fg">
             Sites it may open{sites ? ` (${sites.length})` : ""}
           </button>

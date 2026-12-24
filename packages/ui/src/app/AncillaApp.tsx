@@ -3,7 +3,8 @@
  * and high-level shell layout.
  */
 
-import React, { Suspense, lazy, useEffect, useState, type ReactElement } from "react";
+import React, { Suspense, lazy, useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { MotionConfig } from "motion/react";
 import type { AncillaClient } from "../client.js";
 import { AddProjectDialog } from "../components/sidebar/AddProjectDialog.js";
 import { ArchivedThreadsModal } from "../components/sidebar/ArchivedThreadsModal.js";
@@ -36,6 +37,7 @@ import { ControllerProvider, useApp, useController } from "./context.js";
 import { FrameProvider, FrameStrip, WindowControls, type WindowFrame } from "./frame.js";
 import { crewShortcut, windowTitle } from "./crew-shortcuts.js";
 import { LightGovernor } from "./LightGovernor.js";
+import { useTravel } from "./travel.js";
 
 declare global {
   interface WindowEventMap {
@@ -79,11 +81,13 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
             <ThemeSync />
             <LightGovernor />
             <ZoomSync />
-            <Suspense fallback={null}>
-              <CompanionHud />
-            </Suspense>
-            <CallDock />
-            <Toasts />
+            <Stillness>
+              <Suspense fallback={null}>
+                <CompanionHud />
+              </Suspense>
+              <CallDock />
+              <Toasts />
+            </Stillness>
           </TooltipProvider>
         </FrameProvider>
       </ControllerProvider>
@@ -101,22 +105,30 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
           <WindowTitleSync />
           <AwaySync />
           <PlanSync />
-          <Shell />
-          <DeviceLoginModal />
-          <ProviderLoginModal />
-          <ActivityDrawerHost />
-          <CommandPalette />
-          <OrchestratorStudioModal />
-          <AddProjectDialog />
-          <ArchivedThreadsModal />
-          <WhatsNew />
-          <CallDock />
-          <Toasts />
+          <Stillness>
+            <Shell />
+            <DeviceLoginModal />
+            <ProviderLoginModal />
+            <ActivityDrawerHost />
+            <CommandPalette />
+            <OrchestratorStudioModal />
+            <AddProjectDialog />
+            <ArchivedThreadsModal />
+            <WhatsNew />
+            <CallDock />
+            <Toasts />
+          </Stillness>
           <WindowControls />
         </TooltipProvider>
       </FrameProvider>
     </ControllerProvider>
   );
+}
+
+/** Calm effects hold the motion library still too, as the system's own setting already does. */
+function Stillness({ children }: { children: ReactNode }): ReactElement {
+  const calm = useApp((s) => s.prefs.visualEffects === "calm");
+  return <MotionConfig reducedMotion={calm ? "always" : "user"}>{children}</MotionConfig>;
 }
 
 function ThemeSync(): null {
@@ -381,11 +393,13 @@ function Shell(): ReactElement {
 }
 
 function Main(): ReactElement | null {
-  const { route, sessionsLoaded, showWelcome } = useApp((s) => ({
+  const { route: wanted, sessionsLoaded, showWelcome } = useApp((s) => ({
     route: s.route,
     sessionsLoaded: s.sessionsLoaded,
     showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId && s.env?.museFound !== false,
   }));
+
+  const route = useTravel(wanted);
 
   if (!sessionsLoaded) return null;
 

@@ -170,7 +170,7 @@ export function MeaningSearch(props: { bump: number; changed: () => void }) {
         </div>
       ) : null}
       {open ? (
-        <div className="space-y-3 border-t border-line px-4 py-3">
+        <div className="space-y-3 groove-t px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted">Start from</span>
             {PRESETS.map((p) => (

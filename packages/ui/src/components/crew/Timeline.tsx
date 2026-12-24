@@ -1245,7 +1245,7 @@ export function Timeline(props: TimelineProps) {
   return (
     <section
       aria-label="Timeline"
-      className="shrink-0 border-b border-line"
+      className="shrink-0 groove-b"
       data-collapsed={collapsed || undefined}
     >
       <div className="flex h-[30px] items-center gap-2 pr-4 pl-3 shadow-[var(--rim-top)]">

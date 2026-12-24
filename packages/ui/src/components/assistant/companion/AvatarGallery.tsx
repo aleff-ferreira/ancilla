@@ -201,7 +201,7 @@ export function AvatarGallery(props: { hue?: number; glow?: number; section?: st
   return (
     <div className="h-[100dvh] ancilla-atmosphere overflow-y-auto p-5 text-fg sm:p-8">
       <div className="mx-auto max-w-[1280px]">
-        <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line/70 pb-4">
+        <header className="mb-5 flex flex-wrap items-center justify-between gap-3 groove-b pb-4">
           <h1 className="text-lg font-semibold tracking-[-0.015em] text-fg">The assistant&apos;s face</h1>
           <nav aria-label="Avatar gallery sections" className="ancilla-surface-sunken flex flex-wrap items-center gap-1 rounded-xl p-1">
             {GALLERY_SECTIONS.map((item) => {

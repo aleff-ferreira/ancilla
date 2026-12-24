@@ -110,7 +110,7 @@ export function FilesPanel(props: { sessionId: string; cwd: string }) {
       <header
         data-drag-region
         {...dragSurface}
-        className="flex h-12 shrink-0 items-center gap-1 border-b border-line pr-2 pl-2"
+        className="flex h-12 shrink-0 items-center gap-1 groove-b pr-2 pl-2"
       >
         <Tip label={isTreeActive ? "Back to the open file" : "Show files"}>
           <IconButton
@@ -403,7 +403,7 @@ function FileTree(props: { sessionId: string; cwd: string }) {
 
   return (
     <section className="flex h-full flex-col">
-      <header className="shrink-0 border-b border-line px-2 py-1.5">
+      <header className="shrink-0 groove-b px-2 py-1.5">
         <div className="flex items-center gap-1.5">
           <FileSearchInput
             query={filterQuery}
@@ -655,7 +655,7 @@ export function FileView(props: {
 
   return (
     <div className="flex h-full flex-col file-view-root">
-      <header className="flex h-9 shrink-0 items-center gap-1 border-b border-line pr-1.5 pl-3">
+      <header className="flex h-9 shrink-0 items-center gap-1 groove-b pr-1.5 pl-3">
         <nav aria-label="Path" className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs text-subtle">
           {pathParts.map((part, index) => {
             const isLastCrumb = index === pathParts.length - 1;
@@ -1008,7 +1008,7 @@ function SourceView({
         />
       </pre>
       {truncated ? (
-        <p className="border-t border-line px-4 py-2 text-xs text-subtle">
+        <p className="groove-t px-4 py-2 text-xs text-subtle">
           This file is large, so only its start is shown.
         </p>
       ) : null}
