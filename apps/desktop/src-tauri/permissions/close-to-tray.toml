@@ -1,0 +1,12 @@
+# The shell's own commands that the page calls. The UI comes from the local server, which Tauri counts as a remote page:
+# there a command of the app's own is refused unless a permission here grants it (see capabilities/main.json).
+
+[[permission]]
+identifier = "allow-close-hides-window"
+description = "Ask whether a close of this window only hides it."
+commands.allow = ["close_hides_window"]
+
+[[permission]]
+identifier = "allow-keep-window-for-update"
+description = "Keep this window's page while it holds a downloaded update."
+commands.allow = ["keep_window_for_update"]
