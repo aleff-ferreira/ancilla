@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { AncillaStore } from "@ancilla/daemon";
 import { isDeviceTokenPathAllowed } from "../src/cloud/policy.js";
 import { MachineControlService, MockMachineBackend } from "../src/machine/index.js";
-import { ApiAgentHost } from "../src/providers/apiAgentHost.js";
+import { ApiAgentHost, type ApiAgentHostConfig } from "../src/providers/apiAgentHost.js";
 import {
   computeHarnessBudget,
   estimateHistoryTokens,
@@ -404,13 +404,12 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
       await warmWindowsPowerShell();
       let step = 0;
       const seenToolMsgs: string[] = [];
-      const host = new ApiAgentHost({
+      const config: ApiAgentHostConfig = {
         accountName: "local",
         apiKind: "openai",
         baseUrl: "http://127.0.0.1:9999/v1",
         defaultModelId: "qwen4",
         local: true,
-        shellTimeoutMs: process.platform === "win32" ? 8000 : 800,
         killEscalationMs: 250,
         resolveApiKey: () => null,
         brainFactory: () => ({
@@ -437,6 +436,9 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
               return;
             }
             if (step === 4) {
+              // Only the sleeps are meant to time out. The `exit 1` calls above run a real login shell, which a cold or
+              // loaded runner can take longer than this to start. The host reads the limit on each call.
+              config.shellTimeoutMs = process.platform === "win32" ? 8000 : 800;
               yield { type: "tool", call: { id: "t1", name: "shell", arguments: JSON.stringify({ command: "sleep 30 # --a" }) } };
               yield { type: "done", reason: "tool" };
               return;
@@ -455,7 +457,8 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
             yield { type: "done", reason: "stop" };
           },
         }),
-      });
+      };
+      const host = new ApiAgentHost(config);
       await host.start("test");
       const evs: Array<{ method: string }> = [];
       host.connection.onNotification((n) => evs.push({ method: n.method }));
@@ -473,14 +476,14 @@ describe("M3 Area 4: Tri-state effort, model metadata, cellgemma gating, reasoni
       );
 
       assert.equal(seenToolMsgs.length, 6);
-      assert.match(seenToolMsgs[0]!, /^\[exit 1\]/);
+      for (const message of seenToolMsgs.slice(0, 3)) assert.match(message, /^\[exit 1\]/);
+      for (const message of seenToolMsgs.slice(3)) assert.match(message, /^\[timed out\]/);
       assert.doesNotMatch(seenToolMsgs[0]!, /Loop warning:/);
       assert.doesNotMatch(seenToolMsgs[1]!, /Loop warning:/);
       assert.match(
         seenToolMsgs[2]!,
         /\[Loop warning: shell failed 3 times on the same target with minor argument tweaks/,
       );
-      assert.match(seenToolMsgs[3]!, /^\[timed out\]/);
       assert.match(seenToolMsgs[5]!, /\[Loop warning: shell failed 3 times on the same target with minor argument tweaks/);
       await host.close();
     } finally {
