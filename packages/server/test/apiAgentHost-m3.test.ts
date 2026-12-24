@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1097,6 +1098,225 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
         await host.close();
         await machineService.dispose();
       }
+    }
+  });
+});
+
+/** The process ID a command has written to `file`, once the whole line is there. */
+function pidIn(file: string): number | undefined {
+  if (!existsSync(file)) return undefined;
+  const line = /^(\d+)\r?\n/.exec(readFileSync(file, "utf8"));
+  return line ? Number(line[1]) : undefined;
+}
+
+/** Whether a process has ended, even if nothing has collected it yet. */
+function hasEnded(pid: number): boolean {
+  try {
+    if (process.platform !== "win32") {
+      return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+    }
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Blocks the event loop until `done`, so that no timer and no exit is heard of before then. */
+function holdEventLoop(done: () => boolean): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const giveUp = Date.now() + 60_000;
+  while (!done() && Date.now() < giveUp) Atomics.wait(pause, 0, 0, 20);
+  // A moment for the news of an exit to arrive.
+  Atomics.wait(pause, 0, 0, 100);
+}
+
+/**
+ * Runs `commands` through the shell tool, one a round, in one turn. A command with an entry in `overdue` gets a time
+ * limit that has certainly passed when the event loop next looks: the loop is held from the moment the shell is
+ * spawned until that entry says so, however long the shell takes to get there.
+ */
+async function startShellTurn(workDir: string, commands: readonly string[], overdue: Array<() => boolean> = []) {
+  await warmWindowsPowerShell();
+  /** What the model was told by each call, and what the transcript shows for it. */
+  const told: string[] = [];
+  const shown: string[] = [];
+  let round = 0;
+  let spawned = 0;
+  let turnEnded = false;
+  const config: ApiAgentHostConfig = {
+    accountName: "local",
+    apiKind: "openai",
+    baseUrl: "http://127.0.0.1:9999/v1",
+    defaultModelId: "qwen4",
+    local: true,
+    killEscalationMs: 250,
+    resolveApiKey: () => null,
+    brainFactory: () => ({
+      id: "test:shell",
+      label: "shell",
+      capabilities: { tools: true, speculative: true, local: true },
+      async *stream(req) {
+        const last = req.messages.at(-1);
+        if (last?.role === "tool") told.push(last.content);
+        const command = commands[round];
+        round += 1;
+        if (command === undefined) {
+          yield { type: "text", delta: "Done." };
+          yield { type: "done", reason: "stop" };
+          return;
+        }
+        yield { type: "tool", call: { id: `s${round}`, name: "shell", arguments: JSON.stringify({ command }) } };
+        yield { type: "done", reason: "tool" };
+      },
+    }),
+  };
+  // The host reads the limit once a call, right before it spawns the shell, so the microtask runs right after.
+  Object.defineProperty(config, "shellTimeoutMs", {
+    get(): number | undefined {
+      const until = overdue[spawned];
+      spawned += 1;
+      if (!until) return undefined;
+      queueMicrotask(() => holdEventLoop(until));
+      return 1;
+    },
+  });
+  const host = new ApiAgentHost(config);
+  await host.start("test");
+  host.connection.onNotification((n) => {
+    const item = (n.params as { item?: { kind?: string; visibleOutput?: string } } | undefined)?.item;
+    if (n.method === "item/completed" && item?.kind === "toolCall") shown.push(item.visibleOutput ?? "");
+    if (n.method === "turn/completed") turnEnded = true;
+  });
+  const { session } = (await host.connection.command("session/start", { workspaceRoot: workDir, approvalMode: "allowAll" })) as {
+    session: { sessionId: string };
+  };
+  await host.connection.command("turn/start", { sessionId: session.sessionId, input: [{ type: "text", text: "Run." }] });
+  return {
+    told,
+    shown,
+    ended: () => waitFor(() => turnEnded, "the shell turn to end", 60_000),
+    cancel: () => host.connection.command("turn/interrupt", { sessionId: session.sessionId }),
+    close: () => host.close(),
+  };
+}
+
+type ShellTurn = Awaited<ReturnType<typeof startShellTurn>>;
+
+/** Ends whatever the commands of a test left running, and removes its folder. */
+async function removeShellDir(workDir: string): Promise<void> {
+  for (const name of ["left.pid", "stubborn.pid"]) {
+    const pid = pidIn(join(workDir, name));
+    try {
+      if (pid && !hasEnded(pid)) process.kill(pid, "SIGKILL");
+    } catch {
+      /* it ended by itself just now */
+    }
+  }
+  await rm(workDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+}
+
+describe("M3 shell tool: exit status, time limit, cancel and background processes", () => {
+  const posixOnly = { skip: process.platform === "win32" };
+  /** Starts a process that ignores SIGTERM and holds the output pipes, then waits in the foreground. */
+  const stubborn = "(trap '' TERM; echo > armed; exec sleep 300) & echo $! > stubborn.pid; sleep 300";
+  const armed = (workDir: string) => () => existsSync(join(workDir, "armed")) && pidIn(join(workDir, "stubborn.pid")) !== undefined;
+
+  it("reports a shell killed by a signal as a failed command, not as exit 0", posixOnly, async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-shell-signal-"));
+    let turn: ShellTurn | undefined;
+    try {
+      turn = await startShellTurn(workDir, ["kill -KILL $$ # a", "kill -KILL $$ # b", "kill -KILL $$ # c", "kill -SEGV $$"]);
+      await turn.ended();
+      assert.match(turn.told[0]!, /^\[exit 137\] killed by SIGKILL\n/);
+      assert.match(turn.told[3]!, /^\[exit 139\] killed by SIGSEGV\n/);
+      // The loop guard counts it as a failure.
+      assert.match(turn.told[2]!, /\[Loop warning: shell failed 3 times on the same target/);
+    } finally {
+      await turn?.close();
+      await removeShellDir(workDir);
+    }
+  });
+
+  it("answers when the shell exits, and what it left in the background runs on and can still write", posixOnly, async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-shell-background-"));
+    let turn: ShellTurn | undefined;
+    try {
+      // The background process holds the pipes until the test lets it go, then writes to them.
+      const command =
+        "(for i in $(seq 1200); do [ -e go ] && break; sleep 0.05; done; echo late; echo > survived) & echo $! > left.pid; echo started";
+      turn = await startShellTurn(workDir, [command]);
+      await turn.ended();
+      assert.equal(turn.told[0], "[exit 0]\nstarted");
+      assert.equal(hasEnded(pidIn(join(workDir, "left.pid"))!), false, "the background process is left running");
+      await writeFile(join(workDir, "go"), "");
+      // A closed pipe would have killed it on "echo late".
+      await waitFor(() => existsSync(join(workDir, "survived")), "the background process to write after the answer", 30_000);
+    } finally {
+      await turn?.close();
+      await removeShellDir(workDir);
+    }
+  });
+
+  it("does not call a command timed out that had exited before a stalled loop got to its timer", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-shell-stall-"));
+    let turn: ShellTurn | undefined;
+    try {
+      const exited = (name: string) => () => {
+        const pid = pidIn(join(workDir, name));
+        return pid !== undefined && hasEnded(pid);
+      };
+      const commands =
+        process.platform === "win32"
+          ? ["Set-Content -Path first.pid -Value $PID; Write-Output done"]
+          : [
+              "echo $$ > first.pid; echo done",
+              // The same with a background process holding the pipes: the limit must not reach it either.
+              "sleep 300 & echo $! > left.pid; echo $$ > second.pid; echo done",
+            ];
+      turn = await startShellTurn(workDir, commands, [exited("first.pid"), exited("second.pid")]);
+      await turn.ended();
+      assert.deepEqual(turn.told, commands.map(() => "[exit 0]\ndone"));
+      if (process.platform !== "win32") {
+        assert.equal(hasEnded(pidIn(join(workDir, "left.pid"))!), false, "the background process is left running");
+      }
+    } finally {
+      await turn?.close();
+      await removeShellDir(workDir);
+    }
+  });
+
+  it("stops the whole process group at the time limit, also what ignores SIGTERM and outlives the shell", posixOnly, async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-shell-limit-"));
+    let turn: ShellTurn | undefined;
+    try {
+      turn = await startShellTurn(workDir, [stubborn], [armed(workDir)]);
+      await turn.ended();
+      assert.match(turn.told[0]!, /^\[timed out\]\n/);
+      const pid = pidIn(join(workDir, "stubborn.pid"))!;
+      await waitFor(() => hasEnded(pid), "the process that ignores SIGTERM to be killed", 30_000);
+    } finally {
+      await turn?.close();
+      await removeShellDir(workDir);
+    }
+  });
+
+  it("stops the whole process group of the running command on cancel, and nothing an earlier one left", posixOnly, async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ancilla-shell-cancel-"));
+    let turn: ShellTurn | undefined;
+    try {
+      turn = await startShellTurn(workDir, ["sleep 300 & echo $! > left.pid", stubborn]);
+      await waitFor(armed(workDir), "the second command to be under way", 60_000);
+      await turn.cancel();
+      const { shown } = turn;
+      const pid = pidIn(join(workDir, "stubborn.pid"))!;
+      await waitFor(() => hasEnded(pid), "the process that ignores SIGTERM to be killed", 30_000);
+      await waitFor(() => shown.length === 2, "the cancelled call to answer", 30_000);
+      assert.match(shown[1]!, /^\[exit 143\]/);
+      assert.equal(hasEnded(pidIn(join(workDir, "left.pid"))!), false, "the earlier background process is left running");
+    } finally {
+      await turn?.close();
+      await removeShellDir(workDir);
     }
   });
 });

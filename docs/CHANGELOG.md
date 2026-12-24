@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The API agent's shell tool says how a command really ended (`packages/server/src/providers/apiAgentHost.ts`, `packages/daemon/src/providers/processTree.ts`).** A command that was killed, as in a crash, read as `exit 0`. A server that a command started with `&` held the call for as long as it ran, past the time limit and through a cancel. Now the call answers when the command has ended, and the server goes on running. At the time limit, or when you cancel, everything that the running command started is stopped, also what ignores the first request.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.

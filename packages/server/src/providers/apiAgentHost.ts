@@ -3,6 +3,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
+import { constants as osConstants } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   API_CAPABILITIES,
@@ -106,6 +107,8 @@ const DEFAULT_READ_IMAGES_PER_CALL = 16;
 const MAX_CONSECUTIVE_CONTINUATION_NUDGES = 2;
 const MAX_TOTAL_CONTINUATION_NUDGES = 16;
 const CMD_TIMEOUT_MS = 90_000;
+/** How long output may keep arriving once the shell has exited, while something else still holds its pipes. */
+const SHELL_DRAIN_GRACE_MS = 250;
 const VISUAL_TOOL_TIMEOUT_MS = 600_000;
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
 export const DEFAULT_RESTART_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 5_000, 9_000];
@@ -5472,13 +5475,17 @@ export class ApiAgentHost implements AgentHost {
         let streamSent = 0;
         let timedOut = false;
         let settled = false;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
+        // For the time limit and a cancelled turn: stops the shell and everything in its process group. Once the shell
+        // has exited this does nothing. The command is over then, and what it left running in the background stays.
         const terminateWithEscalation = (): void => {
           void killProcessTree(child, { detached: isPosix, graceMs: escalationMs });
         };
 
         const cleanupTimers = (): void => {
           clearTimeout(timer);
+          clearTimeout(drainTimer);
           signal.removeEventListener("abort", onAbort);
         };
 
@@ -5499,8 +5506,13 @@ export class ApiAgentHost implements AgentHost {
         child.stdout.on("data", append);
         child.stderr.on("data", append);
         const timer = setTimeout(() => {
-          timedOut = true;
-          terminateWithEscalation();
+          // A stalled event loop runs this before it has heard of an exit that already happened. An immediate runs
+          // after that news is in, so a command that had finished is not reported as timed out.
+          setImmediate(() => {
+            if (settled || child.exitCode !== null || child.signalCode !== null) return;
+            timedOut = true;
+            terminateWithEscalation();
+          });
         }, timeoutMs);
         timer.unref?.();
         const onAbort = (): void => {
@@ -5513,17 +5525,36 @@ export class ApiAgentHost implements AgentHost {
           cleanupTimers();
           rejectCmd(err);
         });
-        child.on("close", (code) => {
+        const finish = (code: number | null, killedBy: NodeJS.Signals | null): void => {
           if (settled) return;
           settled = true;
           cleanupTimers();
-          const header = timedOut ? "[timed out]" : `[exit ${code ?? 0}]`;
+          // A process left in the background may still hold the pipes. What it writes from now on is read and dropped,
+          // because closing this end would kill it on its next write. The pipes no longer keep this process alive.
+          for (const stream of [child.stdout, child.stderr]) {
+            stream.off("data", append);
+            stream.on("data", () => undefined).on("error", () => undefined);
+            (stream as { unref?: () => void }).unref?.();
+          }
+          // A shell killed by a signal has no exit code. It reads as 128 plus the signal, as a shell would report it.
+          const header = timedOut
+            ? "[timed out]"
+            : killedBy
+              ? `[exit ${128 + osConstants.signals[killedBy]}] killed by ${killedBy}`
+              : `[exit ${code}]`;
           const trimmed = out.trim();
           const body = trimmed
             ? truncateToolOutput(trimmed, limits.maxCmdOutputChars, "command", "rerun targeted command if full output is needed")
             : "(no output)";
           resolveCmd({ output: `${header}\n${body}` });
+        };
+        // The answer waits for the shell, not for every holder of its pipes: a server started with `&` would hold it
+        // for as long as it lives. The immediate lets output still in a pipe be read first, after a stall too.
+        child.on("exit", (code, killedBy) => {
+          clearTimeout(timer);
+          drainTimer = setTimeout(() => setImmediate(finish, code, killedBy), SHELL_DRAIN_GRACE_MS);
         });
+        child.on("close", finish);
       });
     }
 
