@@ -25,13 +25,19 @@ import {
   parseWaveDecision,
   stripThinkBlocks,
 } from "./parse.js";
-import { planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
+import { LEAD_AGENT_KEY, leadAsExecutor, planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
+import { PROGRAM_OPTION, checksItself, computeAnswer, sameResult, type ComputedAnswer } from "./programs.js";
 import {
+  INDEPENDENT_PROJECT_INSTRUCTIONS,
   INDEPENDENT_SOLUTION_INSTRUCTIONS,
   buildClaimJudgePrompt,
   buildConvergencePrompt,
   buildExecutorTaskPrompt,
+  buildIndependentPrompt,
   buildOrchestratorWavePrompt,
+  buildSettleAnswersPrompt,
+  buildSettleVersionsPrompt,
+  GIT_HISTORY_WORDS,
   buildSynthesisPrompt,
   extractSalientExcerpts,
   WAVE_RETRY_NUDGE,
@@ -50,6 +56,7 @@ import type {
   CandidatePatchBundle,
   HarborVerificationSummary,
   HostIntegritySnapshot,
+  PromotionResult,
   TaintTag,
   TxnRunHandle,
   TxnWorktreeLease,
@@ -89,6 +96,7 @@ import type {
   SynthesisCoherenceReport,
 } from "./types.js";
 import type { OrchestratorBudgetLedger } from "./txnTypes.js";
+import { compareVersions, describeDifferences, type ChangedFiles } from "./versions.js";
 
 function isoAt(ms: number): string {
   return new Date(ms).toISOString();
@@ -851,10 +859,21 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
     rationale = `Exploration ongoing (${score}/100; mission coverage ${Math.round(missionCoverage * 100)}%, marginal info gain ${Math.round(marginalGain * 100)}%).`;
   }
 
+  // The rounds that these figures weigh are those of a planned run. A converging team has converged once it has one result.
+  const oneResult = view.settledBy !== undefined;
+  if (oneResult) {
+    status = "converged";
+    recommendation = "ready-to-synthesize";
+    rationale =
+      view.settledBy === "agreement"
+        ? "Agents reached the same result separately."
+        : "What the agents differed on was settled into one result.";
+  }
+
   return {
-    score,
+    score: oneResult ? 100 : score,
     verificationCoverage: Number(verificationCoverage.toFixed(3)),
-    agreementScore: Number(agreementScore.toFixed(3)),
+    agreementScore: oneResult ? 1 : Number(agreementScore.toFixed(3)),
     diversityScore: Number(diversityScore.toFixed(3)),
     certaintyScore: certaintyScore !== null ? Number(certaintyScore.toFixed(3)) : null,
     marginalGain: Number(marginalGain.toFixed(3)),
@@ -1333,6 +1352,7 @@ function buildIndependentSolutionWave(
   executors: readonly CompiledExecutorSpec[],
   maxDispatches: number,
   access: OrchestratorRunView["config"]["workspaceAccess"],
+  instructions: string,
 ): OrchestratorWaveDecision {
   return {
     thought: "Every agent solves the complete request on its own; the Lead then reconciles their answers.",
@@ -1341,7 +1361,8 @@ function buildIndependentSolutionWave(
     dispatches: executors.slice(0, maxDispatches).map((ex) => ({
       agentKey: ex.agentKey,
       taskTitle: "Independent answer",
-      instructions: INDEPENDENT_SOLUTION_INSTRUCTIONS,
+      instructions,
+      independent: true,
       mode: clampModeToAccess(ex.executionMode, access),
       dependsOnArtifacts: [],
       verifyArtifactId: null,
@@ -1392,6 +1413,58 @@ function finalAnswerWriters(blueprint: OrchestratorTeamBlueprint): FinalWriter[]
   };
   return isFrontierModel(member) && !isFrontierModel(blueprint.orchestrator) ? [stand, lead] : [lead, stand];
 }
+
+/** An agent's version of the project, held back from it until the team has settled on one result. */
+interface HeldVersion {
+  artifact: OrchestratorArtifact;
+  candidate: CandidatePatchBundle;
+  files: ChangedFiles;
+  checks: VersionChecks;
+}
+
+/** What the project's own tests say about a version: in words, and whether it broke something that worked. */
+interface VersionChecks {
+  note: string | null;
+  broke: boolean;
+}
+
+/** The project as the run found it, for running its tests without anyone's changes. */
+const NO_CHANGES: CandidatePatchBundle = {
+  leaseId: "start",
+  slot: "start",
+  filesModified: [],
+  filesAdded: [],
+  filesDeleted: [],
+  patchBytes: "",
+  nonTestPatchBytes: "",
+  candidateTree: null,
+  touchedBaselineTests: [],
+  suspiciousTestPatterns: [],
+  diffHash: "",
+};
+
+/** The wave that settles a project's versions: who does it, what their copy starts from, what lies beside it. */
+interface Settlement {
+  wave: number;
+  start: HeldVersion | null;
+  others: Array<{ name: string; candidate: CandidatePatchBundle | null; files: string[] }>;
+  prompt: (executor: CompiledExecutorSpec, folders: readonly string[]) => string;
+}
+
+/** Changes that a watcher sees in the project itself, as opposed to what the user tells the run. */
+const SEEN_IN_PROJECT = /^(?:git:head|workspace:)/;
+
+/** Most rounds of independent work that one process starts when changes during the run void the work before. */
+const MAX_INDEPENDENT_ROUNDS = 3;
+
+/** An agent that does a whole request, not a part of one, needs more time than a part does. */
+const WHOLE_REQUEST_TIMEOUT_FLOOR_MS = 20 * 60_000;
+
+/** Most differing files copied for the agent that settles them; beyond that, a version's patch shows the rest. */
+const MAX_LAID_OUT_FILES = 500;
+
+/** Longest patch quoted in the answer when it could not be applied to the project. */
+const MAX_QUOTED_PATCH_CHARS = 30_000;
 
 /** Longest a claim judgment may run before findings are matched by wording instead. */
 const CLAIM_JUDGE_TIMEOUT_MS = 120_000;
@@ -2001,6 +2074,9 @@ function computeTriggeredSynergies(view: OrchestratorRunView): string[] {
   if (view.finalAnswerAuthor) {
     tags.push(`Final answer by ${view.finalAnswerAuthor}`);
   }
+  if (view.agreeingAgents) {
+    tags.push(`Same result from ${view.agreeingAgents} agents`);
+  }
   const contributingExecKeys = new Set(view.blackboard.map((a) => a.agentKey));
   const contributingFamilies = new Set<string>([view.blueprint.orchestrator.profile.family]);
   for (const art of view.blackboard) {
@@ -2428,8 +2504,8 @@ export async function runOrchestratorEngine(
   // The Lead's latest judgment of which findings agree or conflict; wording decides wherever it is silent.
   let claimJudgment: ClaimJudgment | null = null;
   let judgedClaimsSignature = "";
-  const poolClaims = (): ClaimPoolSummary =>
-    poolBlackboardClaims({
+  const poolClaims = (): ClaimPoolSummary => {
+    const pool = poolBlackboardClaims({
       blackboard: view.blackboard,
       blueprint,
       waves: view.waves,
@@ -2437,12 +2513,22 @@ export async function runOrchestratorEngine(
       hasWorkspace: input.hasWorkspace,
       judgment: claimJudgment,
     });
+    if (view.settledBy === undefined) return pool;
+    // The team's one result decides whatever its agents differed on.
+    return {
+      ...pool,
+      faultLines: pool.faultLines.map((f) =>
+        f.status === "resolved" ? f : { ...f, status: "resolved", resolutionSummary: "Settled in the team's one result." },
+      ),
+    };
+  };
   const refreshClaimJudgment = async (): Promise<void> => {
     // Only the coordinated team has agents to compare; the single and handoff regimes avoid extra Lead calls.
     // A converging run reconciles differences in its final answer, so it does not pay for a judgment.
     if (
       !deps.judgeClaims ||
       canConverge() ||
+      canSettle() ||
       tm.getRegime() !== "coordinated-team" ||
       config.strategy === "fast-delegate" ||
       signal.aborted ||
@@ -2520,7 +2606,7 @@ export async function runOrchestratorEngine(
     }
   };
 
-  const checkpoint = async (): Promise<void> => {
+  const checkpoint = async (options: { durable?: boolean } = {}): Promise<void> => {
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
     view.resilience = tm.buildSummary();
@@ -2531,7 +2617,7 @@ export async function runOrchestratorEngine(
     view.synergiesTriggered = computeTriggeredSynergies(view);
     const snap = cloneView(view);
     deps.onUpdate(snap);
-    await deps.onCheckpoint(snap);
+    await deps.onCheckpoint(snap, options);
   };
 
   if (blueprint.executors.length === 0) {
@@ -2552,11 +2638,10 @@ export async function runOrchestratorEngine(
   // or debating further.
   let converging = false;
   /**
-   * Runs without a workspace converge. Workspace runs, strict verification, an explicit coordinated-team regime
-   * ("Team DAG") and benchmarks keep the Lead-planned waves with their verification and debate.
+   * A team converges by default. Strict verification, an explicit coordinated-team regime ("Team DAG") and
+   * benchmarks keep the Lead-planned waves with their verification and debate.
    */
-  const canConverge = (): boolean =>
-    !input.hasWorkspace &&
+  const teamConverges = (): boolean =>
     config.executionRegime !== "coordinated-team" &&
     tm.getRegime() === "coordinated-team" &&
     CONVERGING_STRATEGIES.has(config.strategy) &&
@@ -2564,6 +2649,20 @@ export async function runOrchestratorEngine(
     !input.taskProfile &&
     blueprint.executors.length >= 2 &&
     !blueprint.executors.some((e) => e.executionMode === "visual");
+  /** Without a project: independent answers, then one reconciliation. */
+  const canConverge = (): boolean => !input.hasWorkspace && teamConverges();
+  /**
+   * In a project: independent versions in copies of their own, then one agent settles the differences by running
+   * them. Needs those copies, unless the team may only read.
+   */
+  const canSettle = (): boolean =>
+    input.hasWorkspace &&
+    teamConverges() &&
+    (config.workspaceAccess === "read-only" ||
+      (txnRun !== null &&
+        txnRun.txnMode !== "degraded-in-place" &&
+        deps.txnManager?.changedFiles !== undefined &&
+        deps.txnManager.layOutVersions !== undefined));
   /** The latest answer of each agent that still stands, in team order so that finishing order changes nothing. */
   const standingAnswers = (): OrchestratorArtifact[] => {
     const latest = new Map(
@@ -2614,6 +2713,432 @@ export async function runOrchestratorEngine(
   let synthesisInvalidatedByChange = false;
   let txnRun: TxnRunHandle | null = null;
   let runHostEscapeDetected = false;
+  /** Whether agents' changes have reached the project in this run. */
+  let projectChanged = false;
+  const stoppedByUser = (): string =>
+    `Orchestration stopped by user.${projectChanged ? " Changes that had already been made to the project stay." : ""}`;
+
+  // A converging project run. Every agent does the whole request in a copy of its own; nothing reaches the project
+  // until one agent has settled what the versions differ on.
+  const heldVersions = new Map<string, HeldVersion>();
+  const settleWaves = new Set<number>();
+  const triedSettlers = new Set<string>();
+  let settlingWork = "";
+  let settlement: Settlement | null = null;
+  let independentRounds = 0;
+
+  // What the user told the run after it began, each with the state epoch from which an agent can know it.
+  const userChanges: Array<{ text: string; epoch: number }> = (input.resumeFromView?.resilience?.changeEvents ?? [])
+    .filter((ev) => ev.kind !== "permission" && !SEEN_IN_PROJECT.test(ev.premiseId))
+    .map((ev) => ({ text: ev.summary, epoch: 0 }));
+  /** The request, with what the user has added to it since. */
+  const requestNow = (): string =>
+    userChanges.length === 0
+      ? input.prompt
+      : `${input.prompt}\n\nThe user has added since:\n${userChanges.map((c) => `- ${c.text}`).join("\n")}`;
+  /** What the user has said that some of these results cannot take into account, because work on them had begun. */
+  const newsFor = (results: readonly OrchestratorArtifact[]): string[] => {
+    const begun = new Map(view.waves.flatMap((w) => w.dispatches).map((d) => [d.artifactId, d.startEpoch ?? 1]));
+    return userChanges.filter((c) => results.some((a) => c.epoch > (begun.get(a.artifactId) ?? 1))).map((c) => c.text);
+  };
+
+  /** What each agent last handed in for the whole request, in team order. */
+  const handedIn = (): OrchestratorArtifact[] =>
+    blueprint.executors.flatMap(
+      (e) =>
+        view.blackboard.findLast(
+          (a) => a.agentKey === e.agentKey && !settleWaves.has(a.wave) && a.verifiedArtifactId === null && isArtifactActive(a),
+        ) ?? [],
+    );
+
+  /** The settled result, unless an agent has handed in something newer since. */
+  const settledArtifact = (): OrchestratorArtifact | null => {
+    const settled = view.blackboard.findLast((a) => settleWaves.has(a.wave) && !a.salvagedPartial && isArtifactActive(a));
+    return settled && handedIn().every((a) => a.wave < settled.wave) ? settled : null;
+  };
+
+  /** The team's work as it stands: the settled result, or else what each agent handed in. */
+  const workSoFar = (): OrchestratorArtifact[] => {
+    const settled = settledArtifact();
+    return settled ? [settled] : handedIn();
+  };
+
+  /** The result already in the project; a resumed run does not make it again. */
+  const appliedArtifact = (): OrchestratorArtifact | null =>
+    view.blackboard.find((a) => a.artifactId === view.versions?.appliedArtifactId) ?? null;
+
+  /** A check of a version in a copy of its own, without what the user did in the project while it ran. */
+  const ofVersion = (outcome: HarborVerificationSummary): HarborVerificationSummary =>
+    holdsChanges() && outcome.testStatus ? { ...outcome, status: outcome.testStatus } : outcome;
+  let testsAtStart: Promise<HarborVerificationSummary> | null = null;
+  const judgedVersions = new Map<string, Promise<VersionChecks>>();
+  const judgeVersion = (
+    candidate: CandidatePatchBundle,
+    outcome: HarborVerificationSummary | null,
+    abort: AbortSignal,
+  ): Promise<VersionChecks> => {
+    const known = judgedVersions.get(candidate.diffHash);
+    // A pass counts even if the same version failed before: tests may be flaky.
+    if (known && outcome?.status !== "passed") return known;
+    // Tests that cannot be run say nothing about the version.
+    const judged = checkVersion(candidate, outcome, abort).catch((): VersionChecks => ({ note: null, broke: false }));
+    judgedVersions.set(candidate.diffHash, judged);
+    return judged;
+  };
+  /**
+   * What the project's own tests say about a version. They count against it only if they did better without its
+   * changes, and not if it updated them to fit a change the request may well ask for.
+   */
+  const checkVersion = async (
+    candidate: CandidatePatchBundle,
+    outcome: HarborVerificationSummary | null,
+    abort: AbortSignal,
+  ): Promise<VersionChecks> => {
+    if (candidate.suspiciousTestPatterns.length > 0) {
+      return { note: "it changes existing tests in a way that may only weaken them", broke: true };
+    }
+    if (outcome?.status === "passed") return { note: "the project's own tests pass", broke: false };
+    const ran = (check: HarborVerificationSummary): boolean => check.status !== "error" && check.status !== "skipped";
+    if (!outcome || !ran(outcome) || !txnRun || !deps.txnManager) return { note: null, broke: false };
+    const run = txnRun;
+    const txn = deps.txnManager;
+    testsAtStart ??= txn.runHarborCheck({ run, candidate: NO_CHANGES, stage: "E_strict", command: config.harborTestCommand, signal });
+    const before = await testsAtStart;
+    if (!ran(before)) return { note: null, broke: false };
+    const worse = (outcome.passedTests ?? 0) < (before.passedTests ?? 0);
+    if (outcome.exitCode === 0) {
+      // The tests succeeded, but none were counted, or not all: that may just be how this project is.
+      return worse ? { note: "fewer of the project's own tests run with its changes", broke: true } : { note: null, broke: false };
+    }
+    if (before.exitCode !== 0 && !worse) {
+      return { note: "some of the project's own tests fail, as they did before anyone changed anything", broke: false };
+    }
+    if (candidate.touchedBaselineTests.length > 0) {
+      const updated = await txn.runHarborCheck({ run, candidate, stage: "E_candidate", command: config.harborTestCommand, signal: abort });
+      if (updated.exitCode === 0) {
+        return { note: "the project's tests pass as this version updated them; the original ones fail", broke: false };
+      }
+    }
+    return { note: "the project's own tests pass without its changes and fail with them", broke: true };
+  };
+
+  /** Lower is stronger: a guess from the model's name. */
+  const tierRank = (spec: CompiledOrchestratorSpec | CompiledExecutorSpec): number =>
+    ({ frontier: 0, balanced: 1, specialist: 2, fast: 3, visual: 3 })[spec.profile.tier];
+  /** Lower is more trusted: the stronger tier, and between equals the model the user made Lead. */
+  const distrust = (spec: CompiledOrchestratorSpec | CompiledExecutorSpec): number => {
+    const isLead = spec.providerId === blueprint.orchestrator.providerId && spec.modelId === blueprint.orchestrator.modelId;
+    return tierRank(spec) * 2 + (isLead ? 0 : 1);
+  };
+
+  /**
+   * The versions, the most trusted first: one that broke the project's tests comes last, then the model decides. What
+   * agents had done when they were cut off counts only if none has finished.
+   */
+  const rankedVersions = (): HeldVersion[] => {
+    const doubt = (v: HeldVersion): number => distrust(executorByKey.get(v.artifact.agentKey)!) + (v.checks.broke ? 100 : 0);
+    const versions = handedIn().flatMap((a) => heldVersions.get(a.artifactId) ?? []);
+    const finished = versions.filter((v) => !v.artifact.salvagedPartial);
+    return (finished.length > 0 ? finished : versions.filter((v) => v.candidate.filesModified.length > 0)).sort((a, b) => doubt(a) - doubt(b));
+  };
+
+  /** Agents that can settle: the Lead with tools of its own, or a member. The Lead goes before members of its tier. */
+  const nextSettler = (mode: "workspace-write" | "read-only"): CompiledExecutorSpec | null => {
+    const lead = leadAsExecutor(blueprint.orchestrator, tm.getWorkspaceAccess());
+    return (
+      [lead, ...blueprint.executors]
+        .filter(
+          (e) =>
+            e.profile.supportsTools &&
+            !triedSettlers.has(`${e.providerId}:${e.modelId}`) &&
+            (mode === "read-only" ? e.executionMode !== "pure-inference" : e.executionMode === "workspace-write") &&
+            resolveEffectiveDispatchMode(mode, e) === mode,
+        )
+        .sort((a, b) => distrust(a) - distrust(b))[0] ?? null
+    );
+  };
+
+  /**
+   * Answers from the most to the least trusted. What an answer rests on says more than who gave it: a program that
+   * passed checks of its own comes before one that made none, that before an answer worked out in words, and last one
+   * whose checks failed. Between equals, the stronger model.
+   */
+  const byTrust = (answers: readonly OrchestratorArtifact[]): OrchestratorArtifact[] => {
+    const doubt = (a: OrchestratorArtifact): number => {
+      const evidence = a.program === undefined ? 2 : a.programNotes === undefined ? 1 : a.programNotes.length === 0 ? 0 : 3;
+      return evidence * 100 + distrust(executorByKey.get(a.agentKey) ?? blueprint.orchestrator);
+    };
+    return [...answers].sort((a, b) => doubt(a) - doubt(b));
+  };
+
+  /**
+   * The most trusted answer, when another agent reached the very same one separately: two readings of a request rarely
+   * go wrong in the same way. One of them must be as strong as whoever would judge it otherwise, because weak models
+   * do share misreadings; and a line of prose does not count, as it may be a stock phrase.
+   */
+  const agreedResult = (): { text: string; agents: number } | null => {
+    // An answer whose own checks failed is evidence for the writer, not a vote.
+    const sound = canConverge() ? standingAnswers().filter((a) => !a.programNotes?.length && !a.salvagedPartial) : [];
+    const best = byTrust(sound)[0];
+    if (!best) return null;
+    const agreeing = sound.filter((a) => sameResult(a.content, best.content));
+    const strongest = Math.min(...agreeing.map((a) => tierRank(executorByKey.get(a.agentKey)!)));
+    const substantial = agreeing.some((a) => a.program !== undefined) || best.content.trim().split("\n").length > 2;
+    const complete = newsFor(agreeing).length === 0;
+    return agreeing.length > 1 && substantial && complete && strongest <= tierRank(finalAnswerWriters(blueprint)[0]!.spec)
+      ? { text: best.content, agents: agreeing.length }
+      : null;
+  };
+
+  /** The full answers a converging team has to reconcile when no agent has settled them. */
+  const teamAnswers = (): OrchestratorArtifact[] => (canConverge() ? standingAnswers() : canSettle() ? handedIn() : []);
+
+  /**
+   * Puts the team's one result into the project and returns the answer that goes with it: the settled one, the one
+   * all agents reached, or else the most trusted agent's own. Null when there are only answers to reconcile.
+   */
+  const concludeVersions = async (): Promise<{ text: string; author: string; settled: boolean; partial: string | null } | null> => {
+    if (!view.versions) return null;
+    const work = handedIn();
+    let settled = appliedArtifact() ?? settledArtifact();
+    if (work.length === 0 && !settled) {
+      const why = "What the agents had done no longer held after the changes during the run, so the project was left as it is";
+      return { text: `${why}.`, author: "", settled: false, partial: `${why}.` };
+    }
+    const versions = rankedVersions();
+    // A settled result that still breaks the project's tests gives way to a version that does not.
+    const sound = versions.some((v) => v.candidate.filesModified.length > 0 && !v.checks.broke);
+    const settledBroke = settled !== null && sound && heldVersions.get(settled.artifactId)?.checks.broke === true;
+    if (settledBroke) settled = null;
+    if (!settled && work.length > 1 && !versions.some((v) => v.candidate.filesModified.length > 0)) return null;
+    // Of what nobody has finished, the agent that was to settle it got furthest.
+    const cutOff = view.blackboard.findLast((a) => settleWaves.has(a.wave) && a.salvagedPartial === true && heldVersions.has(a.artifactId));
+    const unfinished = !settled && versions.length > 0 && versions.every((v) => v.artifact.salvagedPartial);
+    const chosen = settled ?? (unfinished ? cutOff : undefined) ?? versions[0]?.artifact ?? work[0]!;
+    const version = heldVersions.get(chosen.artifactId);
+    const notes: string[] = [];
+    let partial: string | null = null;
+    /** Says first what keeps the result from being all that was asked for. */
+    const lacks = (sentence: string): void => {
+      notes.push(sentence);
+      partial = sentence;
+    };
+    let quotedPatch = "";
+
+    const unanimous = versions.length > 1 && compareVersions(versions.map((v) => v.files)).differing.length === 0;
+    if (!settled && !unfinished && work.length > 1 && !(unanimous && version && version.candidate.filesModified.length > 0)) {
+      const why = settledBroke ? "The settled result broke the project's own tests" : "The team's results could not be settled into one";
+      notes.push(`${why}, so this is ${chosen.callsign}'s own.`);
+      partial = `${why}.`;
+    }
+    const late = newsFor([chosen]);
+    if (late.length > 0) lacks(`This came too late to be part of the result: ${late.join("; ")}`);
+    const keep = async (candidate: CandidatePatchBundle): Promise<string | null> =>
+      (txnRun ? await deps.txnManager?.keepResult?.(txnRun, candidate).catch(() => null) : null) ?? null;
+    if (version && unfinished) {
+      const kept = await keep(version.candidate);
+      lacks(`No agent had finished when it was cut off, so your project was left as it is.${kept ? ` What ${chosen.callsign} had done until then is kept in ${kept}.` : ""}`);
+    } else if (version && version.candidate.filesModified.length > 0) {
+      const weakened = version.candidate.suspiciousTestPatterns.length > 0;
+      const refusal = await applyVersion(version, weakened);
+      if (refusal !== null) {
+        const kept = await keep(version.candidate);
+        lacks(`The changes were not applied to the project: ${refusal}.${kept ? ` They are kept in ${kept}.` : ""}`);
+        const patch = version.candidate.patchBytes.trim();
+        if (patch && patch.length <= MAX_QUOTED_PATCH_CHARS) quotedPatch = `\n\nThe changes, as a patch:\n\n~~~~diff\n${patch}\n~~~~`;
+      } else {
+        const tests = version.candidate.touchedBaselineTests;
+        if (weakened && tests.length > 0) {
+          notes.push(`Its edits to existing tests were left out, because they may only weaken them: ${tests.join(", ")}.`);
+        } else if (version.checks.note && version.artifact.harbor?.status === "failed") {
+          notes.push(`On this result, ${version.checks.note}${tests.length > 0 ? `. It changes these tests: ${tests.join(", ")}` : ""}.`);
+        }
+        if (version.checks.broke) partial = `On this result, ${version.checks.note}.`;
+      }
+    }
+    const leftOut = leftOutOf(chosen);
+    if (leftOut.length > 0) {
+      const sentence = `Not copied into the project, because git ignores it or it may hold secrets or build output: ${leftOut.join(", ")}.`;
+      // Build output that only the answer mentions was made to check the work. Files, or what the request names, are missing.
+      if (leftOut.some((name) => !name.endsWith("/") || speaksOf(name, requestNow()))) lacks(sentence);
+      else notes.push(sentence);
+    }
+    if ([chosen, ...handedIn()].some((a) => heldVersions.get(a.artifactId)?.candidate.usedGit)) {
+      const sentence =
+        txnRun?.txnMode === "git-worktree"
+          ? "Commits, branches and tags that agents make stay in their copies: your project has the changed files, but nothing was committed."
+          : "A git repository that agents make stays in their copies: your folder has the files, but it is not a repository.";
+      if (GIT_HISTORY_WORDS.test(requestNow())) lacks(sentence);
+      else if (GIT_HISTORY_WORDS.test(chosen.content)) notes.push(sentence);
+    }
+    const quoted = (sentence: string): string => `> *${sentence}*`;
+    const aside = runHostEscapeDetected
+      ? [quoted("Files in the project changed while the agents worked. If that was not you, an agent has worked outside its own copy.")]
+      : [];
+    const text = [...notes.map(quoted), `${chosen.content.trim()}${quotedPatch}`, ...aside].join("\n\n");
+    return { text, author: chosen.agentKey === LEAD_AGENT_KEY ? "" : chosen.callsign, settled: settled !== null, partial };
+  };
+
+  /**
+   * What agents wrote that no copy hands over, such as an ignored `.env` or a `build` folder, if the request or the
+   * answer speaks of it. Whatever else their tools left behind is nobody's concern.
+   */
+  const leftOutOf = (answer: OrchestratorArtifact): string[] => {
+    const candidates = [...handedIn(), answer].flatMap((a) => heldVersions.get(a.artifactId)?.candidate.leftOut ?? []);
+    return [...new Set(candidates)].filter((name) => speaksOf(name, requestNow()) || speaksOf(name, answer.content)).slice(0, 8);
+  };
+  const speaksOf = (name: string, text: string): boolean => {
+    const literal = (part: string): string => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const bare = name.replace(/\/$/, "");
+    const leaf = bare.split("/").at(-1)!;
+    // A folder counts as "build/" or in code marks, not as the word "build"; a file by its name with its extension.
+    return new RegExp(`(?<![\\w.-])(?:${literal(bare)}/|\`${literal(bare)}\`${leaf.includes(".") ? `|${literal(leaf)}(?![\\w-]|\\.\\w)` : ""})`).test(text);
+  };
+
+  /** Applies a version to the project, unless it already is; returns why not when it cannot be. */
+  const applyVersion = async (version: HeldVersion, withoutTests: boolean): Promise<string | null> => {
+    if (view.versions?.appliedArtifactId === version.artifact.artifactId) return null;
+    if (signal.aborted) return "the run was stopped before the team had one result";
+    if (tm.getWorkspaceAccess() === "read-only") return "agents may only read it now";
+    if (config.harborPolicy === "strict" && version.checks.broke) return version.checks.note ?? "it does not pass the project's own tests";
+    if (!txnRun || !deps.txnManager || !view.versions) return "its copies are gone";
+    const promotion = await deps.txnManager
+      .promoteCandidate(txnRun, version.candidate, { stripBaselineTests: withoutTests })
+      .catch((error: unknown): PromotionResult => ({ promoted: false, filesPromoted: [], conflicts: [], reason: error instanceof Error ? error.message : String(error) }));
+    if (!promotion.promoted) return (promotion.reason ?? `conflicts in ${promotion.conflicts.join(", ")}`).replace(/\.$/, "");
+    view.versions.appliedArtifactId = version.artifact.artifactId;
+    // Saved at once: a run that is resumed after a crash must not make the same changes twice.
+    await checkpoint({ durable: true });
+    deps.onEvent?.("candidate_promoted", { artifactId: version.artifact.artifactId, filesPromoted: promotion.filesPromoted });
+    return null;
+  };
+
+  /** In a converging project run no agent's changes reach the project before the team has one result. */
+  const holdsChanges = (): boolean => view.versions !== undefined;
+
+  /** How long an agent may work on a dispatch. Its GPU is reserved for as long. */
+  const dispatchTimeoutMs = (rec: Pick<OrchestratorDispatchRecord, "mode">, ex: CompiledExecutorSpec): number => {
+    const usesImagesAndTools =
+      ex.locality !== "cloud" && ex.profile.hasVision && ex.profile.supportsTools && rec.mode !== "pure-inference" && rec.mode !== "visual";
+    return Math.max(
+      config.executorTimeoutMs,
+      usesImagesAndTools ? LOCAL_MULTIMODAL_EXECUTOR_TIMEOUT_FLOOR_MS : 0,
+      holdsChanges() ? WHOLE_REQUEST_TIMEOUT_FLOOR_MS : 0,
+    );
+  };
+
+  /**
+   * The wave that settles the team's versions or answers, or does what the user has added since they were begun. Null
+   * when nothing is left to do.
+   */
+  const planSettlement = (wave: number): OrchestratorWaveDecision | null => {
+    settlement = null;
+    const settled = settledArtifact();
+    const work = workSoFar();
+    const added = newsFor(work);
+    const workId = [...work.map((a) => a.artifactId), added.length].join(" ");
+    if (workId !== settlingWork) triedSettlers.clear();
+    settlingWork = workId;
+    if (work.length === 0 || appliedArtifact() || triedSettlers.size >= 2) return null;
+    if (added.length === 0 && (settled || work.length < 2)) return null;
+    const ranOut = view.waves.some((w) => settleWaves.has(w.wave) && w.dispatches.some((d) => d.status === "timed_out"));
+    if (ranOut) return null;
+    // A settled answer has no version of its own: what was added then starts from the project as the agents had it.
+    const ofSettled = settled && heldVersions.get(settled.artifactId);
+    const held = ofSettled ? [ofSettled] : settled ? rankedVersions().slice(0, 1) : rankedVersions();
+    const comparison = compareVersions(held.map((v) => v.files));
+    // Versions that are all the same are one version.
+    const versions = comparison.differing.length === 0 ? held.slice(0, 1) : held;
+    const changed = versions.some((v) => v.candidate.filesModified.length > 0);
+    const unfinished = versions.length > 0 && versions.every((v) => v.artifact.salvagedPartial === true);
+    if (changed && !unfinished && held.length > 1 && versions.length === 1 && added.length === 0) {
+      deps.log?.(`orchestrator: ${held.length} agents made the same changes on their own; nothing to settle.`);
+      return null;
+    }
+    const mode = (changed || added.length > 0) && versions.length > 0 && tm.getWorkspaceAccess() !== "read-only" ? "workspace-write" : "read-only";
+    const settler = nextSettler(mode);
+    if (!settler) return null;
+    triedSettlers.add(`${settler.providerId}:${settler.modelId}`);
+    executorByKey.set(settler.agentKey, settler);
+    settleWaves.add(wave);
+
+    const report = (a: OrchestratorArtifact): string => {
+      const caveat = a.salvagedPartial
+        ? "[This agent was cut off; the report is incomplete.]\n"
+        : a.certainty?.shouldVerify
+          ? "[By its own token probabilities, this agent was unsure.]\n"
+          : "";
+      return `${caveat}${a.content}`;
+    };
+    const files = comparison.differing.slice(0, MAX_LAID_OUT_FILES).map((d) => d.path);
+    // With changes to come, there must be a version to start from, even one that has none so far.
+    const [start = null, ...rest] = mode === "workspace-write" ? versions : [];
+    settlement = {
+      wave,
+      start,
+      others:
+        files.length > 0
+          ? [
+              ...rest.map((v, i) => ({ name: String(i + 2), candidate: v.candidate, files })),
+              { name: "original", candidate: null, files },
+            ]
+          : [],
+      prompt: (executor, folders) =>
+        start
+          ? buildSettleVersionsPrompt({
+              executor,
+              objective: requestNow(),
+              added,
+              threadContext: input.threadContext,
+              versions: versions.map((v) => ({ report: report(v.artifact), checks: v.checks.note })),
+              readers: work.filter((a) => !heldVersions.has(a.artifactId)).map(report),
+              unfinished,
+              differences: describeDifferences(comparison),
+              agreedFiles: comparison.agreed,
+              folders: folders.slice(0, -1),
+              originalFolder: folders.at(-1) ?? "",
+            })
+          : buildSettleAnswersPrompt({
+              executor,
+              objective: requestNow(),
+              added,
+              threadContext: input.threadContext,
+              answers: work.map(report),
+            }),
+    };
+    deps.onEvent?.("versions_compared", {
+      versions: versions.length,
+      agreedFiles: comparison.agreed.length,
+      differingFiles: comparison.differing.length,
+      settler: settler.modelId,
+    });
+    return {
+      thought:
+        added.length > 0
+          ? "The user added to the request; one agent does that too, on top of the team's work."
+          : unfinished
+            ? "No agent finished in its time; one agent goes on from what they had done."
+            : start
+            ? "The agents' versions of the project differ; one agent settles the differences by running them."
+            : "The agents' answers are in; one agent looks their differences up in the project.",
+      action: "refine",
+      waveGoal: added.length > 0 ? "Do what was added" : "Settle the differences",
+      dispatches: [
+        {
+          agentKey: settler.agentKey,
+          taskTitle: "Settle the team's work into one result",
+          instructions: start
+            ? "Settle what the team's versions differ on by running them, and complete the request."
+            : "Check what the team's answers differ on in the project, and write the one answer.",
+          mode,
+          dependsOnArtifacts: work.map((a) => a.artifactId),
+          verifyArtifactId: null,
+          expectedOutput: null,
+        },
+      ],
+      synthesisGuidance: null,
+    };
+  };
 
   // Decouple wave dispatch planning capacity from concurrent execution slot semaphore so every selected
   // model can be planned in a wave while AsyncSemaphore(config.maxParallel) safely queues execution slots.
@@ -2805,8 +3330,16 @@ export async function runOrchestratorEngine(
   };
 
   // Hydrate persisted state when resuming an interrupted or partial run.
-  if (input.resumeFromView) {
+  // Changes held back in a converging project run were lost with its process: that work starts over.
+  const lostVersions =
+    input.resumeFromView?.versions?.appliedArtifactId === null &&
+    input.resumeFromView.blackboard.some((a) => a.mode === "workspace-write" && a.filesModified.length > 0);
+  if (input.resumeFromView && lostVersions) {
+    view.usage = input.resumeFromView.usage ? { ...input.resumeFromView.usage } : { ...ZERO_USAGE };
+    deps.log?.(`orchestrator: resumed run ${input.runId} starts over; its changes had not been applied to the project.`);
+  } else if (input.resumeFromView) {
     const prior = input.resumeFromView;
+    if (prior.versions) view.versions = { ...prior.versions };
     view.waves = prior.waves.map((w) => JSON.parse(JSON.stringify(w)) as OrchestratorWaveRecord);
     view.blackboard = prior.blackboard.map((a) => JSON.parse(JSON.stringify(a)) as OrchestratorArtifact);
     view.missionChecklist = (prior.missionChecklist ?? []).map((m) => ({ ...m }));
@@ -2898,6 +3431,7 @@ export async function runOrchestratorEngine(
           actionFingerprint: art.actionFingerprint ?? `resumed:${art.artifactId}`,
           justificationKind: "primary",
           costCategory: art.costCategory ?? "primary",
+          ownCopy: view.versions !== undefined,
           timestamp: art.createdAt,
         });
       }
@@ -2909,8 +3443,16 @@ export async function runOrchestratorEngine(
   }
 
   const processChangeEvent = (ev: OrchestratorChangeEvent): void => {
+    if (holdsChanges() && SEEN_IN_PROJECT.test(ev.premiseId)) {
+      // Agents in copies of their own go on. Whether their result still fits is checked file by file when it is applied.
+      deps.log?.(`orchestrator: ${ev.summary}; the agents work in copies, so they go on.`);
+      return;
+    }
     const prevAccess = tm.getWorkspaceAccess();
     const impact = tm.applyChangeEvent(ev);
+    if (ev.kind !== "permission" && !SEEN_IN_PROJECT.test(ev.premiseId) && ev.summary.trim()) {
+      userChanges.push({ text: ev.summary.trim(), epoch: tm.getStateEpoch() });
+    }
     if (ev.kind === "permission" && (ev.newWorkspaceAccess || tm.getWorkspaceAccess() !== prevAccess)) {
       deps.onPermissionChange?.(tm.getWorkspaceAccess());
     }
@@ -3202,6 +3744,7 @@ export async function runOrchestratorEngine(
     let lastRestartEpoch = -1;
     let lastEmptyRecoveryEpoch = -1;
     let finalSynthesis: string | null = null;
+    let concluded: Awaited<ReturnType<typeof concludeVersions>> = null;
 
     const buildEpochPrimaryRecoveryDecision = (reason: string): OrchestratorWaveDecision => {
       const fallbackPrimary = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
@@ -3312,6 +3855,7 @@ export async function runOrchestratorEngine(
         const uncoveredReqsBeforeWave = tm.getUncoveredRequirements();
         if (
           waveNum > 1 &&
+          !holdsChanges() &&
           (dirtyBeforeWave.length > 0 || uncoveredReqsBeforeWave.length > 0) &&
           (config.recoveryPolicy ?? "adaptive") !== "off"
         ) {
@@ -3461,10 +4005,36 @@ export async function runOrchestratorEngine(
         }
 
         // 3b. Converging team: independent answers, then one reconciliation. No Lead planning.
+        // A run that a Lead has planned so far, such as one begun by an earlier version, stays with its Lead.
+        if (!decision && canSettle() && (holdsChanges() || view.waves.length === 0)) {
+          // The work before is void if it was cut off, or if the user changed what it rested on: then it starts again,
+          // from the project as it is now. Agents that failed would only fail again.
+          const failed = independentRounds > 0 && view.waves.at(-1)!.dispatches.every((d) => d.status === "failed" || d.status === "timed_out");
+          if (handedIn().length === 0 && !failed && independentRounds < MAX_INDEPENDENT_ROUNDS) {
+            if (independentRounds > 0 && txnRun && deps.txnManager?.refreshBaseSnapshot) {
+              txnRun = await deps.txnManager.refreshBaseSnapshot(txnRun, signal);
+              testsAtStart = null;
+              judgedVersions.clear();
+            }
+            independentRounds += 1;
+            view.versions = { wave: waveNum, appliedArtifactId: null };
+            decision = buildIndependentSolutionWave(blueprint.executors, maxWaveDispatches, tm.getWorkspaceAccess(), INDEPENDENT_PROJECT_INSTRUCTIONS);
+          } else {
+            converging = true;
+            decision = planSettlement(waveNum) ?? {
+              thought: "The team has one result.",
+              action: "synthesize",
+              waveGoal: "Converge",
+              dispatches: [],
+              synthesisGuidance: null,
+            };
+          }
+        }
         if (!decision && canConverge()) {
           const answers = standingAnswers();
           if (view.waves.length === 0) {
-            decision = buildIndependentSolutionWave(blueprint.executors, maxWaveDispatches, tm.getWorkspaceAccess());
+            const instructions = deps.runProgram ? `${INDEPENDENT_SOLUTION_INSTRUCTIONS}\n\n${PROGRAM_OPTION}` : INDEPENDENT_SOLUTION_INSTRUCTIONS;
+            decision = buildIndependentSolutionWave(blueprint.executors, maxWaveDispatches, tm.getWorkspaceAccess(), instructions);
           } else if (answers.length > 0) {
             converging = true;
             // A member's own token uncertainty still earns a targeted audit, whose verdict the Lead sees.
@@ -3774,6 +4344,7 @@ export async function runOrchestratorEngine(
           recentlyChangedArtifactIds.clear();
         }
         if (
+          !holdsChanges() &&
           (tm.getDirtyPrimaryArtifacts().length > 0 || tm.getUncoveredRequirements().length > 0) &&
           !budgetLedger.exceeded &&
           waveNum <= config.maxWaves &&
@@ -4291,6 +4862,7 @@ export async function runOrchestratorEngine(
             correlationGroup: corrGroup,
             ...(d.supersedesArtifactId ? { supersedesArtifactId: d.supersedesArtifactId } : {}),
             ...(d.hedgeForArtifactId ? { hedgeForArtifactId: d.hedgeForArtifactId } : {}),
+            ...(d.independent ? { independent: true } : {}),
             startEpoch: tm.getStateEpoch(),
             premiseSnapshot: snap.versions,
             actionFingerprint: fp,
@@ -4325,7 +4897,7 @@ export async function runOrchestratorEngine(
                   : "executing";
       await checkpoint();
 
-      const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; filesRead?: string[]; mediaMarkdown?: string[] }>();
+      const partialSalvageCandidates = new Map<string, { text: string; toolTrace: string[]; filesModified?: string[]; filesRead?: string[]; mediaMarkdown?: string[]; candidate?: CandidatePatchBundle }>();
       const pendingWavePromotions: Array<{
         rec: OrchestratorDispatchRecord;
         artifact: OrchestratorArtifact;
@@ -4386,22 +4958,13 @@ export async function runOrchestratorEngine(
           executionMode: c.executionMode,
           reasoningEffort: c.reasoningEffort,
         }));
-        const isSelfHostedMultimodalToolExecutor =
-          (ex.locality === "local" || ex.locality === "tailnet") &&
-          ex.profile.hasVision &&
-          ex.profile.supportsTools &&
-          rec.mode !== "pure-inference" &&
-          rec.mode !== "visual";
-        const effectiveTimeoutMs = isSelfHostedMultimodalToolExecutor
-          ? Math.max(config.executorTimeoutMs, LOCAL_MULTIMODAL_EXECUTOR_TIMEOUT_FLOOR_MS)
-          : config.executorTimeoutMs;
         return {
           runId: input.runId,
           dispatchId: rec.dispatchId,
           epoch: reqEpoch,
           hint,
           candidates,
-          timeoutMs: effectiveTimeoutMs,
+          timeoutMs: dispatchTimeoutMs(rec, ex),
           ...(excludeHostIds && excludeHostIds.length > 0 ? { excludeHostIds } : {}),
           ...(excludeAccountIds && excludeAccountIds.length > 0 ? { excludeAccountIds } : {}),
           signal: reqSignal,
@@ -4608,7 +5171,18 @@ export async function runOrchestratorEngine(
             ? (view.blackboard.find((a) => a.artifactId === rec.verifyArtifactId) ?? null)
             : null;
 
-          const promptText = buildExecutorTaskPrompt({
+          const settling = settlement?.wave === waveNum ? settlement : null;
+          let promptText = settling
+            ? settling.prompt(ex, [])
+            : rec.independent
+              ? buildIndependentPrompt({
+                  executor: ex,
+                  mode: rec.mode,
+                  objective: requestNow(),
+                  threadContext: input.threadContext,
+                  instructions: rec.instructions,
+                })
+              : buildExecutorTaskPrompt({
             executor: ex,
             orchestratorLabel: blueprint.orchestrator.displayLabel,
             topologyName: blueprint.topologyName,
@@ -4643,6 +5217,10 @@ export async function runOrchestratorEngine(
               rec.worktreeSlot = wtLease.slot;
               rec.warmTurnIndex = 0;
               beforeHostSnap = await deps.txnManager.snapshotHostIntegrity(txnRun.repoRoot);
+              if (settling) {
+                const folders = await deps.txnManager.layOutVersions!(txnRun, wtLease, settling.start?.candidate ?? null, settling.others);
+                promptText = settling.prompt(ex, folders);
+              }
               const maxWarm = config.warmMicroLoopMaxTurns ?? 2;
               if (maxWarm > 0 && rec.verifyArtifactId === null) {
                 warmLeaseKey = `${input.runId}:${rec.dispatchId}`;
@@ -4653,15 +5231,7 @@ export async function runOrchestratorEngine(
             const isVerifyDispatch = rec.verifyArtifactId !== null;
             // Fresh Verifier Invariant: never pass a warmLeaseKey on verify dispatches!
             const effectiveWarmKey = isVerifyDispatch ? null : warmLeaseKey;
-            const isSelfHostedMultimodalToolExecutor =
-              (ex.locality === "local" || ex.locality === "tailnet") &&
-              ex.profile.hasVision &&
-              ex.profile.supportsTools &&
-              rec.mode !== "pure-inference" &&
-              rec.mode !== "visual";
-            const effectiveTimeoutMs = isSelfHostedMultimodalToolExecutor
-              ? Math.max(config.executorTimeoutMs, LOCAL_MULTIMODAL_EXECUTOR_TIMEOUT_FLOOR_MS)
-              : config.executorTimeoutMs;
+            const effectiveTimeoutMs = dispatchTimeoutMs(rec, ex);
             const executeTurn = (
               turnPrompt: string,
               targetExecutor: CompiledExecutorSpec = ex,
@@ -4900,6 +5470,128 @@ export async function runOrchestratorEngine(
               }
             }
 
+            /** Another turn of this dispatch, with a lease of its own on a shared model server; null when it got none. */
+            const followUpTurn = async (prompt: string): Promise<ExecutorRunResult | null> => {
+              let microRes: ExecutorRunResult;
+              if (deps.placementCoordinator) {
+                let microLease: PlacementLeaseGrant;
+                try {
+                  const baseReq = buildPlacementRequest(rec, startEpoch, dispatchSignal);
+                  const dispatchVisionRequired = dispatchNeedsVision.get(rec.dispatchId) === true;
+                  const needsTools = rec.mode === "read-only" || rec.mode === "workspace-write";
+                  const microReq: PlacementLeaseRequest = effectiveWarmKey
+                    ? {
+                        ...baseReq,
+                        hint: buildExecutorPlacementHint(effectiveExecutor, dispatchVisionRequired, false, needsTools),
+                        candidates: [
+                          {
+                            agentKey: effectiveExecutor.agentKey,
+                            providerId: effectiveExecutor.providerId,
+                            accountId: effectiveExecutor.accountId,
+                            modelId: effectiveExecutor.modelId,
+                            role: effectiveExecutor.role,
+                            executionMode: effectiveExecutor.executionMode,
+                            reasoningEffort: effectiveExecutor.reasoningEffort,
+                          },
+                        ],
+                      }
+                    : baseReq;
+                  microLease = await deps.placementCoordinator.acquireLease(microReq);
+                } catch (leaseErr) {
+                  deps.log?.(
+                    `orchestrator: no lease for a follow-up turn of ${rec.dispatchId}: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+                  );
+                  return null;
+                }
+
+                let microLeaseOutcome: PlacementLeaseOutcome = "cancelled";
+                try {
+                  if (dispatchSignal.aborted) {
+                    microLeaseOutcome = "cancelled";
+                    microRes = { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled." };
+                  } else {
+                    const microSelectedAccountId = microLease.selected.accountId;
+                    const microMatchedSpec = blueprint.executors.find(
+                      (c) =>
+                        c.providerId === microLease.selected.providerId &&
+                        c.accountId === microSelectedAccountId &&
+                        c.modelId === microLease.selected.modelId,
+                    );
+                    const microInferredLocality: ModelLocality =
+                      microMatchedSpec?.locality ??
+                      (microSelectedAccountId === "api-mesh-local" || microSelectedAccountId === "api-calderon-local"
+                        ? "local"
+                        : microSelectedAccountId?.startsWith("api-mesh-")
+                          ? "tailnet"
+                          : microLease.hostId.startsWith("cloud:")
+                            ? "cloud"
+                            : effectiveExecutor.locality);
+                    effectiveExecutor = {
+                      ...effectiveExecutor,
+                      providerId: microLease.selected.providerId,
+                      accountId: microSelectedAccountId,
+                      modelId: microLease.selected.modelId,
+                      locality: microInferredLocality,
+                    };
+                    activePlacement = {
+                      leaseId: microLease.leaseId,
+                      hostId: microLease.hostId,
+                      gpuIds: [...microLease.gpuIds],
+                    };
+                    rec.hostId = microLease.hostId;
+                    rec.gpuIds = [...microLease.gpuIds];
+                    if (microLease.placementReason) rec.placementReason = microLease.placementReason;
+                    emitUpdate();
+
+                    microRes = await executeTurn(prompt, effectiveExecutor, activePlacement);
+                    microLeaseOutcome = classifyPlacementOutcome(microRes, null, dispatchSignal.aborted);
+                  }
+                } catch (microErr) {
+                  microLeaseOutcome = classifyPlacementOutcome(null, microErr, dispatchSignal.aborted);
+                  throw microErr;
+                } finally {
+                  await microLease.release(microLeaseOutcome).catch(() => undefined);
+                }
+              } else {
+                microRes = await executeTurn(prompt, effectiveExecutor, activePlacement);
+              }
+              totalToolCalls += microRes.toolCalls;
+              totalCallTokens += microRes.usage?.totalTokens ?? 0;
+              if (microRes.usage) {
+                rec.usage = rec.usage ? addUsage(rec.usage, microRes.usage) : microRes.usage;
+                view.usage = addUsage(view.usage, microRes.usage);
+                recordBudgetUsage(budgetLedger, {
+                  usage: microRes.usage,
+                  locality: effectiveExecutor.locality,
+                  isLocalWeight: effectiveExecutor.profile.isLocalWeight,
+                  family: effectiveExecutor.profile.family,
+                });
+              }
+              return microRes;
+            };
+
+            // An answer given as a program is run, and what it returns is the answer.
+            let computed: ComputedAnswer | null = null;
+            const runProgram = canConverge() && rec.independent ? deps.runProgram : undefined;
+            if (runProgram && result.status === "completed") {
+              computed = await computeAnswer({
+                reply: result.text,
+                prompt: promptText,
+                run: (code) => {
+                  rec.activity = "Running its program";
+                  emitUpdate();
+                  return runProgram({ code, input: requestNow(), signal: dispatchSignal });
+                },
+                ask: async (prompt) => {
+                  if (dispatchSignal.aborted || budgetLedger.exceeded) return null;
+                  const again = await followUpTurn(prompt);
+                  return again?.status === "completed" ? again.text : null;
+                },
+              });
+              const failed = computed.failure ? `\n\n[Run on the request, this program failed: ${computed.failure}]` : "";
+              result = { ...result, text: `${computed.text.trimEnd()}${failed}` };
+            }
+
             let candidateBundle: CandidatePatchBundle | null = null;
             let harborOutcome: HarborVerificationSummary | null = null;
             let hostEscapeDetected = Boolean(result.hostEscapeDetected);
@@ -4931,16 +5623,18 @@ export async function runOrchestratorEngine(
               }
 
               const harborEnabled = config.harborPolicy !== "off";
-              if (harborEnabled && !hostEscapeDetected && candidateBundle.filesModified.length > 0 && !dispatchSignal.aborted) {
+              if (harborEnabled && (!hostEscapeDetected || holdsChanges()) && candidateBundle.filesModified.length > 0 && !dispatchSignal.aborted) {
                 rec.activity = "Verifying in E_strict Harbor";
                 emitUpdate();
-                harborOutcome = await deps.txnManager.runHarborCheck({
-                  run: txnRun,
-                  candidate: candidateBundle,
-                  stage: "E_strict",
-                  command: config.harborTestCommand,
-                  signal: dispatchSignal,
-                });
+                harborOutcome = ofVersion(
+                  await deps.txnManager.runHarborCheck({
+                    run: txnRun,
+                    candidate: candidateBundle,
+                    stage: "E_strict",
+                    command: config.harborTestCommand,
+                    signal: dispatchSignal,
+                  }),
+                );
                 view.harborSummary = harborOutcome;
                 if (harborOutcome.hostEscapeDetected) {
                   hostEscapeDetected = true;
@@ -4961,7 +5655,7 @@ export async function runOrchestratorEngine(
                 const maxWarmTurns = Math.max(0, Math.min(4, config.warmMicroLoopMaxTurns ?? 2));
                 if (
                   harborOutcome.status === "failed" &&
-                  !hostEscapeDetected &&
+                  (holdsChanges() ? (await judgeVersion(candidateBundle, harborOutcome, dispatchSignal)).broke : !hostEscapeDetected) &&
                   result.warmSessionEligible !== false &&
                   maxWarmTurns > 0 &&
                   !budgetLedger.exceeded &&
@@ -4988,105 +5682,16 @@ export async function runOrchestratorEngine(
                     rec.activity = `Warm micro-loop repair (${mTurn}/${maxWarmTurns})`;
                     emitUpdate();
                     const repairPrompt = [
-                      `E_strict Harbor verification failed (exit code ${harborOutcome.exitCode ?? "unknown"}).`,
-                      `Fix ONLY the production code in your isolated worktree without modifying, skipping, or weakening baseline tests.`,
+                      holdsChanges()
+                        ? `The project's own tests fail with your changes (exit code ${harborOutcome.exitCode ?? "unknown"}).`
+                        : `E_strict Harbor verification failed (exit code ${harborOutcome.exitCode ?? "unknown"}).`,
+                      holdsChanges()
+                        ? `These tests passed before your changes. If your change broke something, fix it. If the request itself changes what a test expects, update that test and say so. Then give your complete final report again.`
+                        : `Fix ONLY the production code in your isolated worktree without modifying, skipping, or weakening baseline tests.`,
                       harborOutcome.outputExcerpt ? `\nHarbor output:\n\`\`\`\n${harborOutcome.outputExcerpt.slice(-2400)}\n\`\`\`` : "",
                     ].join("\n");
-                    let microRes: ExecutorRunResult;
-                    if (deps.placementCoordinator) {
-                      let microLease: PlacementLeaseGrant;
-                      try {
-                        const baseReq = buildPlacementRequest(rec, startEpoch, dispatchSignal);
-                        const dispatchVisionRequired = dispatchNeedsVision.get(rec.dispatchId) === true;
-                        const needsTools = rec.mode === "read-only" || rec.mode === "workspace-write";
-                        const microReq: PlacementLeaseRequest = effectiveWarmKey
-                          ? {
-                              ...baseReq,
-                              hint: buildExecutorPlacementHint(effectiveExecutor, dispatchVisionRequired, false, needsTools),
-                              candidates: [
-                                {
-                                  agentKey: effectiveExecutor.agentKey,
-                                  providerId: effectiveExecutor.providerId,
-                                  accountId: effectiveExecutor.accountId,
-                                  modelId: effectiveExecutor.modelId,
-                                  role: effectiveExecutor.role,
-                                  executionMode: effectiveExecutor.executionMode,
-                                  reasoningEffort: effectiveExecutor.reasoningEffort,
-                                },
-                              ],
-                            }
-                          : baseReq;
-                        microLease = await deps.placementCoordinator.acquireLease(microReq);
-                      } catch (leaseErr) {
-                        deps.log?.(
-                          `orchestrator: warm micro-loop lease failed for ${rec.dispatchId} turn ${mTurn}: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
-                        );
-                        break;
-                      }
-
-                      let microLeaseOutcome: PlacementLeaseOutcome = "cancelled";
-                      try {
-                        if (dispatchSignal.aborted) {
-                          microLeaseOutcome = "cancelled";
-                          microRes = { status: "cancelled", text: "", usage: null, toolCalls: 0, error: "Cancelled." };
-                        } else {
-                          const microSelectedAccountId = microLease.selected.accountId;
-                          const microMatchedSpec = blueprint.executors.find(
-                            (c) =>
-                              c.providerId === microLease.selected.providerId &&
-                              c.accountId === microSelectedAccountId &&
-                              c.modelId === microLease.selected.modelId,
-                          );
-                          const microInferredLocality: ModelLocality =
-                            microMatchedSpec?.locality ??
-                            (microSelectedAccountId === "api-mesh-local" || microSelectedAccountId === "api-calderon-local"
-                              ? "local"
-                              : microSelectedAccountId?.startsWith("api-mesh-")
-                                ? "tailnet"
-                                : microLease.hostId.startsWith("cloud:")
-                                  ? "cloud"
-                                  : effectiveExecutor.locality);
-                          effectiveExecutor = {
-                            ...effectiveExecutor,
-                            providerId: microLease.selected.providerId,
-                            accountId: microSelectedAccountId,
-                            modelId: microLease.selected.modelId,
-                            locality: microInferredLocality,
-                          };
-                          activePlacement = {
-                            leaseId: microLease.leaseId,
-                            hostId: microLease.hostId,
-                            gpuIds: [...microLease.gpuIds],
-                          };
-                          rec.hostId = microLease.hostId;
-                          rec.gpuIds = [...microLease.gpuIds];
-                          if (microLease.placementReason) rec.placementReason = microLease.placementReason;
-                          emitUpdate();
-
-                          microRes = await executeTurn(repairPrompt, effectiveExecutor, activePlacement);
-                          microLeaseOutcome = classifyPlacementOutcome(microRes, null, dispatchSignal.aborted);
-                        }
-                      } catch (microErr) {
-                        microLeaseOutcome = classifyPlacementOutcome(null, microErr, dispatchSignal.aborted);
-                        throw microErr;
-                      } finally {
-                        await microLease.release(microLeaseOutcome).catch(() => undefined);
-                      }
-                    } else {
-                      microRes = await executeTurn(repairPrompt, effectiveExecutor, activePlacement);
-                    }
-                    totalToolCalls += microRes.toolCalls;
-                    totalCallTokens += microRes.usage?.totalTokens ?? 0;
-                    if (microRes.usage) {
-                      rec.usage = rec.usage ? addUsage(rec.usage, microRes.usage) : microRes.usage;
-                      view.usage = addUsage(view.usage, microRes.usage);
-                      recordBudgetUsage(budgetLedger, {
-                        usage: microRes.usage,
-                        locality: effectiveExecutor.locality,
-                        isLocalWeight: effectiveExecutor.profile.isLocalWeight,
-                        family: effectiveExecutor.profile.family,
-                      });
-                    }
+                    const microRes = await followUpTurn(repairPrompt);
+                    if (!microRes) break;
                     if (microRes.status !== "completed" || !microRes.text.trim()) {
                       break;
                     }
@@ -5096,7 +5701,7 @@ export async function runOrchestratorEngine(
                       if (!hc.intact) {
                         hostEscapeDetected = true;
                         runHostEscapeDetected = true;
-                        break;
+                        if (!holdsChanges()) break;
                       }
                     }
                     candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease);
@@ -5104,20 +5709,25 @@ export async function runOrchestratorEngine(
 
                     rec.activity = `Re-verifying in E_strict Harbor (${mTurn}/${maxWarmTurns})`;
                     emitUpdate();
-                    harborOutcome = await deps.txnManager.runHarborCheck({
-                      run: txnRun,
-                      candidate: candidateBundle,
-                      stage: "E_strict",
-                      command: config.harborTestCommand,
-                      signal: dispatchSignal,
-                    });
+                    harborOutcome = ofVersion(
+                      await deps.txnManager.runHarborCheck({
+                        run: txnRun,
+                        candidate: candidateBundle,
+                        stage: "E_strict",
+                        command: config.harborTestCommand,
+                        signal: dispatchSignal,
+                      }),
+                    );
                     view.harborSummary = harborOutcome;
                     if (harborOutcome.hostEscapeDetected) {
                       hostEscapeDetected = true;
                       runHostEscapeDetected = true;
-                      break;
+                      if (!holdsChanges()) break;
                     }
                     if (harborOutcome.status === "passed" || harborOutcome.status === "tampered") {
+                      break;
+                    }
+                    if (holdsChanges() && !(await judgeVersion(candidateBundle, harborOutcome, dispatchSignal)).broke) {
                       break;
                     }
                     lyap = lyapunov.observe({
@@ -5141,6 +5751,11 @@ export async function runOrchestratorEngine(
               }
             }
 
+            if (wtLease && txnRun && deps.txnManager && holdsChanges() && result.status !== "completed" && !signal.aborted) {
+              // Cut off at its time limit or by an error, an agent may have done most of the work all the same.
+              candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease).catch(() => candidateBundle);
+            }
+
             activeLeases.delete(rec.dispatchId);
             drainPendingChanges();
 
@@ -5150,7 +5765,8 @@ export async function runOrchestratorEngine(
             const prevToolCalls = isSerialRetry ? rec.toolCalls : 0;
             rec.toolCalls = result.status === "completed" ? totalToolCalls : Math.max(prevToolCalls, totalToolCalls);
             const callTokens = totalCallTokens;
-            const authoritativeFilesModified = [...mergedFilesModified];
+            // The captured patch says exactly what changed; what a provider reports may name the copy's own folder.
+            const authoritativeFilesModified = candidateBundle ? [...candidateBundle.filesModified] : [...mergedFilesModified];
 
             if ((leaseAbort.signal.aborted || rec.abortedStale) && !signal.aborted) {
               rec.abortedStale = true;
@@ -5230,7 +5846,14 @@ export async function runOrchestratorEngine(
               // so parallel sibling worktrees and Harbor checks never observe mid-wave mutations to M (zero false host escapes).
               let promotionNote: string | null = null;
               let eligibleForWavePromotion = false;
-              if (candidateBundle && txnRun && deps.txnManager && candidateBundle.filesModified.length > 0) {
+              const heldChecks =
+                candidateBundle && holdsChanges() ? await judgeVersion(candidateBundle, harborOutcome, dispatchSignal) : null;
+              if (heldChecks && !heldChecks.broke && harborOutcome?.status === "tampered") {
+                // Tests that cannot be counted are not tests that were tampered with.
+                harborOutcome = { ...harborOutcome, status: "skipped", outputExcerpt: "The test command succeeded, but no tests were counted." };
+                view.harborSummary = harborOutcome;
+              }
+              if (candidateBundle && !heldChecks && txnRun && deps.txnManager && candidateBundle.filesModified.length > 0) {
                 const harborAllowsPromotion =
                   !hostEscapeDetected &&
                   (!harborOutcome ||
@@ -5304,6 +5927,10 @@ export async function runOrchestratorEngine(
                 hostEscapeDetected,
                 createdAt: rec.endedAt,
               });
+              if (computed?.program !== undefined) {
+                artifact.program = computed.program;
+                if (computed.notes.length > 0 || checksItself(computed.program)) artifact.programNotes = computed.notes;
+              }
 
               if (harborOutcome && deps.recordHarborRun) {
                 deps.recordHarborRun({
@@ -5375,9 +6002,10 @@ export async function runOrchestratorEngine(
                       ? "repaired"
                       : "primary",
                 costCategory: costCat,
+                ownCopy: holdsChanges(),
                 timestamp: rec.endedAt,
               });
-              if (autoEvents.length > 0 || artifact.filesModified.length > 0) {
+              if (autoEvents.length > 0 || (artifact.filesModified.length > 0 && !holdsChanges())) {
                 recentlyChangedArtifactIds.add(artifactId);
               }
 
@@ -5474,7 +6102,22 @@ export async function runOrchestratorEngine(
               }
 
               view.blackboard.push(artifact);
-              if (eligibleForWavePromotion && candidateBundle) {
+              if (candidateBundle && heldChecks && txnRun && deps.txnManager?.changedFiles) {
+                heldVersions.set(artifactId, {
+                  artifact,
+                  candidate: candidateBundle,
+                  files: await deps.txnManager.changedFiles(txnRun, candidateBundle),
+                  checks: heldChecks,
+                });
+                deps.onEvent?.("version_held", {
+                  artifactId,
+                  agentKey: rec.agentKey,
+                  modelId: effectiveExecutor.modelId,
+                  tree: candidateBundle.candidateTree,
+                  files: candidateBundle.filesModified,
+                  checks: heldChecks.note,
+                });
+              } else if (eligibleForWavePromotion && candidateBundle) {
                 pendingWavePromotions.push({ rec, artifact, candidate: candidateBundle });
               }
               if (
@@ -5532,10 +6175,12 @@ export async function runOrchestratorEngine(
               rec.activity = rec.status === "cancelled" ? "Cancelled" : "Failed";
               const partialBody = (result.partialText ?? result.text ?? "").trim();
               const trace = result.toolTrace ?? [];
-              if (rec.status !== "cancelled" && (partialBody.length >= 40 || (result.toolCalls > 0 && trace.length > 0))) {
+              const begun = candidateBundle !== null && holdsChanges() && candidateBundle.filesModified.length > 0 ? candidateBundle : null;
+              if (rec.status !== "cancelled" && (begun || partialBody.length >= 40 || (result.toolCalls > 0 && trace.length > 0))) {
                 const existing = partialSalvageCandidates.get(rec.dispatchId);
                 const richerThanExisting =
                   !existing ||
+                  (begun !== null && !existing.candidate) ||
                   partialBody.length > existing.text.length ||
                   trace.length > existing.toolTrace.length;
                 if (richerThanExisting) {
@@ -5545,6 +6190,7 @@ export async function runOrchestratorEngine(
                     filesModified: authoritativeFilesModified,
                     filesRead: result.filesRead,
                     mediaMarkdown: result.mediaMarkdown,
+                    ...(begun ? { candidate: begun } : existing?.candidate ? { candidate: existing.candidate } : {}),
                   });
                 }
               }
@@ -6037,6 +6683,10 @@ export async function runOrchestratorEngine(
         await promoteMutex.run(signal, async () => {
           if (!txnRun || !deps.txnManager) return;
           const stripBaselineTests = config.harborPolicy !== "off";
+          const sayLeftOutTests = ({ artifact, candidate }: (typeof pendingWavePromotions)[number]): void => {
+            if (!stripBaselineTests || candidate.touchedBaselineTests.length === 0) return;
+            artifact.content = `${artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- Changes to existing tests were not applied to the project: ${candidate.touchedBaselineTests.join(", ")}`;
+          };
           const acceptedEntries: typeof pendingWavePromotions = [];
           const acceptedCandidates: CandidatePatchBundle[] = [];
 
@@ -6060,6 +6710,7 @@ export async function runOrchestratorEngine(
             const only = acceptedEntries[0]!;
             const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests });
             if (promo.promoted) {
+              sayLeftOutTests(only);
               anyPromoted = promo.filesPromoted.length > 0;
               deps.onEvent?.("candidate_promoted", {
                 dispatchId: only.rec.dispatchId,
@@ -6076,6 +6727,7 @@ export async function runOrchestratorEngine(
               if (batchPromo.promoted) {
                 anyPromoted = batchPromo.filesPromoted.length > 0;
                 for (const entry of acceptedEntries) {
+                  sayLeftOutTests(entry);
                   deps.onEvent?.("candidate_promoted", {
                     dispatchId: entry.rec.dispatchId,
                     filesPromoted: entry.candidate.filesModified,
@@ -6092,6 +6744,7 @@ export async function runOrchestratorEngine(
               for (const entry of acceptedEntries) {
                 const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests });
                 if (promo.promoted) {
+                  sayLeftOutTests(entry);
                   if (promo.filesPromoted.length > 0) anyPromoted = true;
                   deps.onEvent?.("candidate_promoted", {
                     dispatchId: entry.rec.dispatchId,
@@ -6106,6 +6759,7 @@ export async function runOrchestratorEngine(
             }
           }
 
+          projectChanged ||= anyPromoted;
           if (anyPromoted && deps.txnManager.refreshBaseSnapshot) {
             try {
               txnRun = await deps.txnManager.refreshBaseSnapshot(txnRun, signal);
@@ -6194,11 +6848,20 @@ export async function runOrchestratorEngine(
           justificationKind,
           costCategory: salvageCostCat,
           timestamp: salvagedAt,
+          ownCopy: holdsChanges(),
         });
-        if (autoEvents.length > 0 || artifact.filesModified.length > 0) {
+        if (autoEvents.length > 0 || (artifact.filesModified.length > 0 && !holdsChanges())) {
           recentlyChangedArtifactIds.add(artifactId);
         }
         view.blackboard.push(artifact);
+        if (salvage.candidate && txnRun && deps.txnManager?.changedFiles) {
+          heldVersions.set(artifactId, {
+            artifact,
+            candidate: salvage.candidate,
+            files: await deps.txnManager.changedFiles(txnRun, salvage.candidate),
+            checks: { note: "its author was cut off before it was finished", broke: false },
+          });
+        }
         rec.artifactId = artifactId;
         rec.preview = artifact.summary;
       }
@@ -6239,7 +6902,7 @@ export async function runOrchestratorEngine(
         finalizeEpisodeLearning();
         view.status = "cancelled";
         view.phase = "done";
-        view.failure = "Orchestration stopped by user.";
+        view.failure = stoppedByUser();
         view.endedAt = isoAt(deps.now());
         await checkpoint();
         return { status: "cancelled", view: cloneView(view), synthesis: null, failure: view.failure };
@@ -6266,7 +6929,9 @@ export async function runOrchestratorEngine(
         (config.recoveryPolicy ?? "adaptive") !== "off" &&
         waveNum <= config.maxWaves &&
         synthCycle < 2 &&
-        (tm.getDirtyPrimaryArtifacts().length > 0 || tm.getUncoveredRequirements().length > 0)
+        (holdsChanges()
+          ? newsFor(workSoFar()).length > 0 && !appliedArtifact()
+          : tm.getDirtyPrimaryArtifacts().length > 0 || tm.getUncoveredRequirements().length > 0)
       ) {
         continue;
       }
@@ -6337,7 +7002,35 @@ export async function runOrchestratorEngine(
 
       const synthStartEpoch = tm.getStateEpoch();
       finalSynthesis = null;
-      if (canBypassLeadSynthesis) {
+      delete view.agreeingAgents;
+      delete view.settledBy;
+      const agreed = agreedResult();
+      concluded = canSettle() ? await concludeVersions() : null;
+      if (agreed) {
+        deps.log?.(`orchestrator: ${agreed.agents} agents reached the same result separately; that is the answer.`);
+        view.agreeingAgents = agreed.agents;
+        view.settledBy = "agreement";
+        delete view.finalAnswerAuthor;
+        finalSynthesis = agreed.text;
+        view.synthesisCoherence = evaluateSynthesisCoherence({
+          synthesisText: finalSynthesis,
+          claimPool: poolClaims(),
+          blackboard: activePrimaryArtifacts,
+          blueprint,
+        });
+      } else if (concluded) {
+        finalSynthesis = concluded.text;
+        if (concluded.author) view.finalAnswerAuthor = concluded.author;
+        else delete view.finalAnswerAuthor;
+        if (concluded.partial && !partialReason) partialReason = concluded.partial;
+        if (!concluded.partial) view.settledBy = concluded.settled ? "agent" : "agreement";
+        view.synthesisCoherence = evaluateSynthesisCoherence({
+          synthesisText: finalSynthesis,
+          claimPool: poolClaims(),
+          blackboard: activePrimaryArtifacts,
+          blueprint,
+        });
+      } else if (canBypassLeadSynthesis) {
         const authoritative = activePrimaryArtifacts[activePrimaryArtifacts.length - 1]!;
         finalSynthesis = authoritative.content.trim();
         view.synthesisCoherence = evaluateSynthesisCoherence({
@@ -6352,7 +7045,7 @@ export async function runOrchestratorEngine(
 
         const artifactWeights = computeArtifactWeights(view);
         // However the rounds ended (converged, budget, stop), a converging run reconciles the answers it has.
-        const answers = canConverge() ? standingAnswers() : [];
+        const answers = teamAnswers();
         const writers: FinalWriter[] =
           answers.length > 0 ? finalAnswerWriters(blueprint) : [{ spec: blueprint.orchestrator, member: null }];
         let author = writers[0]!.spec;
@@ -6360,11 +7053,14 @@ export async function runOrchestratorEngine(
         const convergencePromptFor = (writer: CompiledOrchestratorSpec): string =>
           buildConvergencePrompt({
             author: writer,
-            objective: input.prompt,
+            objective: requestNow(),
             threadContext: input.threadContext,
-            answers: answers.map((a) =>
-              a.salvagedPartial ? `[This analyst was cut off; the answer is incomplete.]\n${a.content}` : a.content,
-            ),
+            answers: answers.map((a) => ({
+              text: a.salvagedPartial ? `[This analyst was cut off; the answer is incomplete.]\n${a.content}` : a.content,
+              ...(a.program === undefined ? {} : { program: a.program }),
+              ...(a.programNotes === undefined ? {} : { failedChecks: a.programNotes }),
+            })),
+            mayCompute: deps.runProgram !== undefined && canConverge(),
             audits: view.blackboard
               .filter((v) => isArtifactActive(v) && v.verdict !== null && answers.some((a) => a.artifactId === v.verifiedArtifactId))
               .map((v) => ({
@@ -6408,13 +7104,41 @@ export async function runOrchestratorEngine(
             expectJsonSchema: false,
           });
 
+        /** A writer's reply as the answer itself: an analyst's result it adopts, or what a program of its own returns. */
+        const finishReply = async (
+          reply: OrchestratorControlResponse,
+          prompt: string,
+          writer: CompiledOrchestratorSpec,
+        ): Promise<OrchestratorControlResponse> => {
+          const adopted = /(?:^|\n)[^\w\n]*USE ANALYST (\d+)[^\w\n]*$/i.exec(stripThinkBlocks(reply.text).trim());
+          const chosen = adopted ? answers[Number(adopted[1]) - 1] : undefined;
+          if (chosen) return { ...reply, text: chosen.content };
+          const runProgram = canConverge() ? deps.runProgram : undefined;
+          if (!runProgram) return reply;
+          let usage = reply.usage;
+          const computed = await computeAnswer({
+            reply: stripThinkBlocks(reply.text),
+            prompt,
+            run: (code) => runProgram({ code, input: requestNow(), signal: synthSignal }),
+            ask: async (repair) => {
+              const again = await write(writer, repair);
+              usage = usage && again.usage ? addUsage(usage, again.usage) : (again.usage ?? usage);
+              return stripThinkBlocks(again.text);
+            },
+          });
+          if (computed.failure) throw new Error(`its program failed: ${computed.failure}`);
+          return { ...reply, usage, text: computed.text };
+        };
+
         try {
           let synthRes: OrchestratorControlResponse;
           for (let attempt = 0; ; attempt += 1) {
             const { spec, member } = writers[attempt]!;
             author = spec;
             try {
-              synthRes = await write(author, attempt === 0 ? synthesisPrompt : convergencePromptFor(author));
+              const prompt = attempt === 0 ? synthesisPrompt : convergencePromptFor(author);
+              synthRes = await write(author, prompt);
+              if (answers.length > 0) synthRes = await finishReply(synthRes, prompt, author);
               if (answers.length > 0 && !stripThinkBlocks(synthRes.text).trim()) throw new Error("empty reply");
               if (member) {
                 view.finalAnswerAuthor = member.callsign;
@@ -6456,13 +7180,14 @@ export async function runOrchestratorEngine(
           }
           const cleaned = stripThinkBlocks(synthRes.text);
           finalSynthesis = cleaned || synthRes.text.trim() || null;
+          if (answers.length > 0 && finalSynthesis) view.settledBy = "writer";
 
           // Post-Synthesis Coherence Gate + at most 1 bounded repair pass (Hardening Note #7).
           if (finalSynthesis && !staleAfterSynth) {
             const activeForCoherence = view.blackboard.filter((a) => isArtifactActive(a));
             const initialCoherence = evaluateSynthesisCoherence({
               synthesisText: finalSynthesis,
-              claimPool: synthClaimPool,
+              claimPool: view.settledBy === undefined ? synthClaimPool : poolClaims(),
               blackboard: activeForCoherence,
               blueprint,
             });
@@ -6611,7 +7336,7 @@ export async function runOrchestratorEngine(
             finalizeEpisodeLearning();
             view.status = "cancelled";
             view.phase = "done";
-            view.failure = "Orchestration stopped by user.";
+            view.failure = stoppedByUser();
             view.endedAt = isoAt(deps.now());
             await checkpoint();
             return { status: "cancelled", view: cloneView(view), synthesis: null, failure: view.failure };
@@ -6653,11 +7378,12 @@ export async function runOrchestratorEngine(
       break;
     }
 
-    if (hardStopSignal.aborted && !input.stopWritesSynthesis) {
+    // Stopped while the one result was being applied, the run is complete, and its answer says what was done.
+    if (hardStopSignal.aborted && !input.stopWritesSynthesis && !appliedArtifact()) {
       finalizeEpisodeLearning();
       view.status = "cancelled";
       view.phase = "done";
-      view.failure = "Orchestration stopped by user.";
+      view.failure = stoppedByUser();
       view.endedAt = isoAt(deps.now());
       await checkpoint();
       return { status: "cancelled", view: cloneView(view), synthesis: null, failure: view.failure };
@@ -6680,12 +7406,8 @@ export async function runOrchestratorEngine(
 
     if (!finalSynthesis) {
       // In a converging run every member answered the whole request: one full answer beats a summary of claims.
-      const standing = canConverge() ? standingAnswers() : [];
-      const own =
-        standing.find((a) => {
-          const ex = executorByKey.get(a.agentKey);
-          return ex !== undefined && isFrontierModel(ex);
-        }) ?? standing[0];
+      const standing = teamAnswers();
+      const own = byTrust(standing)[0];
       finalSynthesis = own
         ? `> *The team's answers could not be reconciled, so this is one analyst's own answer.*\n\n${own.content}`
         : buildFallbackSynthesisFromBlackboard(
@@ -6719,13 +7441,15 @@ export async function runOrchestratorEngine(
     }
 
     finalizeEpisodeLearning();
+    // A converging project run applies one result and says in its answer what was wrong with it, if anything.
     const hadTamperOrEscape =
-      runHostEscapeDetected || activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered");
+      !concluded &&
+      (runHostEscapeDetected || activeArts.some((a) => a.hostEscapeDetected || a.harbor?.status === "tampered"));
     if (hadTamperOrEscape && !partialReason) {
       partialReason = "One or more candidate patches were blocked by E_strict Harbor tamper or host-integrity checks.";
     }
     // A converging run decides every difference, and any audit it had, in the final answer.
-    const reconciled = canConverge() && standingAnswers().length > 0;
+    const reconciled = concluded !== null || teamAnswers().length > 0;
     const unresolvedContradictionsFinal = reconciled
       ? 0
       : findUnresolvedVerifications(view).filter((v) => isActionableVerificationIssue(v)).length;
@@ -6739,7 +7463,13 @@ export async function runOrchestratorEngine(
     ) {
       partialReason = `Unresolved contradiction(s) or open high-severity fault line(s) remain (${unresolvedContradictionsFinal} verification contradiction(s), ${openHighFaultLinesFinal} open high-severity fault line(s)).`;
     }
-    const hadFailures = view.waves.some((w) => w.dispatches.some((d) => d.status === "failed" || d.status === "timed_out"));
+    const hadFailures = view.waves.some(
+      (w) =>
+        // A second agent may settle what the first could not, and a round that started again makes up for the one before.
+        !(concluded?.settled && settleWaves.has(w.wave)) &&
+        !(view.versions && w.wave < view.versions.wave) &&
+        w.dispatches.some((d) => d.status === "failed" || d.status === "timed_out"),
+    );
     const finalStatus: "completed" | "partial" = partialReason || hadFailures ? "partial" : "completed";
     view.synthesis = finalSynthesis;
     view.status = finalStatus;

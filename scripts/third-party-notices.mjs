@@ -92,11 +92,14 @@ async function collectServerDependencies() {
   };
 
   const compilation = await esbuildInstance.build({
-    entryPoints: [path.join(repositoryRoot, "packages", "server", "src", "cli.ts")],
+    // The server and the workers shipped beside it.
+    entryPoints: ["cli.ts", "voice/engines/asr-worker.ts", "orchestrator/compute-worker.ts"].map((entry) =>
+      path.join(repositoryRoot, "packages", "server", "src", entry),
+    ),
     bundle: true,
     platform: "node",
     format: "cjs",
-    outfile: path.join(repositoryRoot, "server.cjs"),
+    outdir: repositoryRoot,
     write: false,
     metafile: true,
     logLevel: "error",

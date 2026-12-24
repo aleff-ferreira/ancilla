@@ -1,5 +1,7 @@
 // Generated tasks with exact ground truth. Each is seeded, so a held-out set is just a new seed range, and
 // scored by code, never by a model.
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
 export function rng(seed) {
   let a = seed >>> 0 || 1;
@@ -409,6 +411,50 @@ export function ledgerTask(seed, { items = 70 } = {}) {
       const given = reply?.totals ?? {};
       const right = DEPARTMENTS.filter((d) => Math.abs(Number(given[d]) - totals[d]) < 0.011).length;
       return { score: right / DEPARTMENTS.length, exact: right === DEPARTMENTS.length ? 1 : 0, parsed: Boolean(reply) };
+    },
+  };
+}
+
+const gridText = (grid) => grid.map((row) => row.join(" ")).join("\n");
+
+/** The grid below the line "Test n:" of an answer. */
+function gridUnder(answer, n) {
+  const at = answer.search(new RegExp(`Test\\s*${n}\\b`, "i"));
+  const rows = [];
+  for (const line of at < 0 ? [] : answer.slice(at).split("\n").slice(1)) {
+    const cells = line.replace(/[`*|,[\]]/g, " ").trim();
+    if (/^\d(\s*\d)*$/.test(cells)) rows.push((cells.includes(" ") ? cells.split(/\s+/) : [...cells]).map(Number));
+    else if (rows.length > 0) break;
+  }
+  return rows;
+}
+
+/**
+ * Hard induction puzzles from a clone of a public ARC dataset (https://github.com/arcprize/ARC-AGI-2, folder
+ * data/evaluation): find the rule behind a few worked examples and apply it. `index` counts in a fixed shuffled order.
+ */
+export function arcTask(dir, index) {
+  const names = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+  const random = rng(20261224);
+  for (let i = names.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    [names[i], names[j]] = [names[j], names[i]];
+  }
+  const { train, test } = JSON.parse(readFileSync(join(dir, names[index]), "utf8"));
+  const prompt = [
+    "Each example shows an input grid and the output grid that one hidden rule makes from it. Digits are colours. Work out the rule and apply it to each test input.",
+    ...train.map((p, i) => `Example ${i + 1} input:\n${gridText(p.input)}\n\nExample ${i + 1} output:\n${gridText(p.output)}`),
+    ...test.map((p, i) => `Test ${i + 1} input:\n${gridText(p.input)}`),
+    `Give the output grid for each test: a line "Test 1:" and below it the grid, one row per line, digits separated by single spaces${test.length > 1 ? "; then the same for the other tests" : ""}. Nothing after the last grid.`,
+  ].join("\n\n");
+  return {
+    id: `arc-${names[index].slice(0, 8)}`,
+    family: "arc",
+    prompt,
+    truth: test.map((p) => p.output),
+    score(answer) {
+      const solved = test.every((p, i) => JSON.stringify(gridUnder(answer, i + 1)) === JSON.stringify(p.output));
+      return { score: solved ? 1 : 0, exact: solved ? 1 : 0 };
     },
   };
 }

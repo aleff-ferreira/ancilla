@@ -44,6 +44,7 @@
       "resources/server.cjs",
       "resources/windows-private-wifi.ps1",
       "resources/asr-worker.cjs",
+      "resources/compute-worker.cjs",
       "resources/frontend",
       "resources/local-voice",
       "resources/frontend-assets.json",

@@ -1,4 +1,5 @@
 import type { ProviderIsolationTier } from "../providers/types.js";
+import type { ChangedFiles } from "./versions.js";
 
 export type WorkspaceTxnMode = "git-worktree" | "nongit-shadow" | "degraded-in-place";
 
@@ -24,6 +25,8 @@ export interface HarborVerificationSummary {
   command: string[];
   outputExcerpt?: string;
   digest: string;
+  /** What the tests themselves show, whatever else changed in the project while they ran. */
+  testStatus?: HarborStatus;
 }
 
 export interface OrchestratorBudgetLedger {
@@ -68,6 +71,13 @@ export interface TxnRunHandle {
   /** Baseline `"scripts"` digests for root + workspace subpackage `package.json` files pinned under E_strict. */
   baselinePackageScriptsMap?: Record<string, { digest: string; scripts: Record<string, unknown> }>;
   baselineFileHashes: Record<string, string> | null;
+  /** In a git project, an index that matches the project as the run found it: it tells which files changed since. */
+  baseIndex?: string | null;
+  /**
+   * In a plain folder, a copy of the project as the run found it. In a git project, the run's own repository, which
+   * reads the user's and holds everything that is recorded for the run.
+   */
+  baseDir?: string | null;
   isPnpm: boolean;
   createdAt: string;
 }
@@ -99,11 +109,18 @@ export interface CandidatePatchBundle {
   touchedBaselineTests: string[];
   suspiciousTestPatterns: string[];
   diffHash: string;
+  /** What the agent wrote that never reaches the project, because git ignores it or it holds secrets or build output. */
+  leftOut?: string[];
+  /** The agent committed, or made a branch, a tag or a repository. Its copy has a history of its own, so that ends there. */
+  usedGit?: boolean;
   /** Used in nongit-shadow mode for promotion without git apply: relative path -> UTF-8/base64 payload or null for deletion. */
   shadowChanges?: Array<{
     relPath: string;
     action: "modify" | "add" | "delete";
     contentBase64: string | null;
+    executable?: boolean;
+    /** The file went along with its folder. */
+    folderGone?: boolean;
   }>;
 }
 
@@ -141,6 +158,19 @@ export interface WorkspaceTxnManager {
   acquireWorktree(run: TxnRunHandle, slot: string): Promise<TxnWorktreeLease>;
   extractCandidatePatch(run: TxnRunHandle, lease: TxnWorktreeLease): Promise<CandidatePatchBundle>;
   snapshotHostIntegrity(repoRoot: string): Promise<HostIntegritySnapshot>;
+  /** What a candidate makes of every file it changes, so that equal results are recognised without a model. */
+  changedFiles?(run: TxnRunHandle, candidate: CandidatePatchBundle): Promise<ChangedFiles>;
+  /**
+   * Prepares a fresh worktree for settling versions: `start` is applied to it as ordinary uncommitted edits, and
+   * each entry of `others` gets a folder with the listed files as that version left them, next to its whole patch.
+   * The folders lie in the worktree's private folder, which no patch ever includes. Returns their relative paths.
+   */
+  layOutVersions?(
+    run: TxnRunHandle,
+    lease: TxnWorktreeLease,
+    start: CandidatePatchBundle | null,
+    others: ReadonlyArray<{ name: string; candidate: CandidatePatchBundle | null; files: readonly string[] }>,
+  ): Promise<string[]>;
   verifyHostIntegrity(repoRoot: string, before: HostIntegritySnapshot): Promise<HostIntegrityCheckResult>;
   runHarborCheck(spec: HarborCheckSpec): Promise<HarborCheckOutcome>;
   checkMergeCompatibility(run: TxnRunHandle, candidates: readonly CandidatePatchBundle[]): Promise<MergeCompatibilityResult>;
@@ -149,6 +179,8 @@ export interface WorkspaceTxnManager {
     candidate: CandidatePatchBundle,
     options?: { stripBaselineTests?: boolean },
   ): Promise<PromotionResult>;
+  /** Saves a result that could not be applied where the user finds it, and returns the folder. */
+  keepResult?(run: TxnRunHandle, candidate: CandidatePatchBundle): Promise<string>;
   /** Atomically merges and promotes a compatible batch of wave candidates (including non-overlapping same-file edits). */
   promoteBatch?(
     run: TxnRunHandle,

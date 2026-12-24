@@ -1,3 +1,4 @@
+import { runProgram } from "./compute.js";
 import { randomUUID } from "node:crypto";
 import {
   OrchestratorChangeChannel,
@@ -375,7 +376,7 @@ export class OrchestratorJobManager {
               }
               scheduleBroadcast(view);
             },
-            onCheckpoint: async (view) => {
+            onCheckpoint: async (view, options) => {
               if (!isInFlight(view.status)) {
                 return;
               }
@@ -388,12 +389,13 @@ export class OrchestratorJobManager {
                   failure: view.failure,
                   startedAt: view.startedAt,
                   endedAt: view.endedAt,
-                }, { checkpoint: true });
+                }, { checkpoint: !options?.durable });
               }
             },
             now: () => this.now(),
             log: this.options.log,
             changeSource: job.changeChannel,
+            runProgram: (request) => runProgram(request),
             onPermissionChange: (access) => {
               job.effectiveWorkspaceAccess = access;
             },

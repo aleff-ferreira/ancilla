@@ -39,6 +39,7 @@ async function prepareResourceDirectories() {
   await fs.rm(path.join(tauriResourcesDir, "server.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "sentinel.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "asr-worker.cjs"), { force: true });
+  await fs.rm(path.join(tauriResourcesDir, "compute-worker.cjs"), { force: true });
   await fs.rm(path.join(tauriResourcesDir, "retain-frontend-assets.ps1"), { force: true });
   await fs.mkdir(legalStagingDir, { recursive: true });
 }
@@ -113,16 +114,15 @@ async function buildServerBundle() {
   });
 }
 
-async function buildAsrWorkerBundle() {
-  const asrEntry = path.join(repositoryRoot, "packages", "server", "src", "voice", "engines", "asr-worker.ts");
-  const asrOutput = path.join(tauriResourcesDir, "asr-worker.cjs");
-
+/** A worker thread's script cannot live inside the server's bundle: each gets a file of its own beside it. */
+async function buildWorkerBundle(...source) {
+  const entry = path.join(repositoryRoot, "packages", "server", "src", ...source);
   await esbuild.build({
-    entryPoints: [asrEntry],
+    entryPoints: [entry],
     bundle: true,
     platform: "node",
     format: "cjs",
-    outfile: asrOutput,
+    outfile: path.join(tauriResourcesDir, `${path.basename(entry, ".ts")}.cjs`),
     logLevel: "info",
   });
 }
@@ -143,6 +143,7 @@ await fs.writeFile(path.join(tauriResourcesDir, "frontend-assets.json"), JSON.st
 await fs.copyFile(path.join(scriptDirectory, "retain-frontend-assets.cjs"), path.join(tauriResourcesDir, "retain-frontend-assets.cjs"));
 await stageLegalArtifacts();
 await buildServerBundle();
-await buildAsrWorkerBundle();
+await buildWorkerBundle("voice", "engines", "asr-worker.ts");
+await buildWorkerBundle("orchestrator", "compute-worker.ts");
 
 console.log("bundled desktop resources into src-tauri/resources");

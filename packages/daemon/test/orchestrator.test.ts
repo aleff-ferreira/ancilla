@@ -1155,6 +1155,7 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
     const catalog = buildWorkstationCatalog();
     const baseConfig = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: [
           { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
@@ -1587,6 +1588,7 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
     const catalog = buildWorkstationCatalog();
     const multiCfg = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: [
           { providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" },
@@ -1721,6 +1723,7 @@ describe("runOrchestratorEngine execution, synergy enforcement & edge cases", ()
     // Same-model self-audit must NOT falsely claim "Certainty-Gated Cross-Model Audit"
     const selfCfg = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: [{ providerId: "api", accountId: "api-mesh-local", modelId: "cellgemma", executionMode: "pure-inference" }],
         strategy: "adaptive",
@@ -2439,6 +2442,7 @@ describe("emergent convergence, closed-loop refine/debate, serial stall recovery
     const catalog = buildWorkstationCatalog();
     const config = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
         executors: [
           { providerId: "api", accountId: "api-mesh-local", modelId: "medgemma", executionMode: "read-only" },
@@ -3743,6 +3747,7 @@ describe("Selected-executor participation, verification integrity, parser harden
     const catalog = buildWorkstationCatalog();
     const threeExecConfig = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
         executors: [
           { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
@@ -4591,6 +4596,7 @@ describe("Selected-executor participation, verification integrity, parser harden
     const catalog = buildWorkstationCatalog();
     const threeCfg = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra" },
         executors: [
           { providerId: "codex", accountId: null, modelId: "gpt-6.2-astra", executionMode: "read-only" },
@@ -5118,6 +5124,7 @@ describe("Selected-executor participation, verification integrity, parser harden
         prompt: "Single model self check",
         config: normalizeOrchestratorConfig(
           {
+            executionRegime: "coordinated-team",
             orchestrator: { providerId: "codex", accountId: null, modelId: "gpt-5" },
             executors: [{ providerId: "codex", accountId: null, modelId: "gpt-5", executionMode: "read-only" }],
             strategy: "adaptive",
@@ -5315,6 +5322,7 @@ describe("M2 F3 & F4: Accurate Vision Slot Concurrency & Subset Co-Host Packing"
 
     const cfg = normalizeOrchestratorConfig(
       {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "muse", accountId: null, modelId: "muse-wonder-1.0" },
         executors: [
           { providerId: "api", accountId: "api-mesh-local", modelId: "qwen4", executionMode: "read-only" },

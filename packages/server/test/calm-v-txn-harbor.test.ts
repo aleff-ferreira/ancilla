@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -183,7 +183,7 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
 
     try {
       assert.equal(wt.preserveSymlinks, true, "npm workspace must enable NODE_PRESERVE_SYMLINKS=1");
-      assert.ok(wt.allowedReadOnlyLinkRoots.length === 1);
+      assert.deepEqual(wt.allowedReadOnlyLinkRoots, [realpathSync.native(join(repo, "node_modules")), run.baseDir]);
 
       // Edit @scope/a inside the worktree ONLY
       writeFileSync(join(wt.worktreePath, "packages", "pkgA", "index.cjs"), 'module.exports = { tag: "WORKTREE_EDITED" };\n', "utf8");
@@ -361,7 +361,7 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       // Now cand2 tries to promote against M where src/math.mjs already changed -> concurrent-edit guard aborts!
       const promo2 = await txn.promoteCandidate(run, cand2);
       assert.equal(promo2.promoted, false);
-      assert.match(promo2.reason ?? "", /concurrent/i);
+      assert.match(promo2.reason ?? "", /changed while the agents worked: src\/math\.mjs \(edited meanwhile\)/);
 
       await txn.releaseWorktree(wt1);
       await txn.releaseWorktree(wt2);
@@ -463,10 +463,29 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       const leakedWt = await txnWithStore.acquireWorktree(runOrphan, "leaked");
       assert.equal(existsSync(leakedWt.worktreePath), true);
 
+      // Versions before 1.2.0 made copies that are linked to the user's repository.
+      const linked = join(stageDir, "linked");
+      git(repo, "worktree", "add", "--detach", linked, "HEAD");
+      store.insertOrchestratorTxnLease({
+        leaseId: "lease_linked",
+        runId: "run-orphan",
+        repoRoot: repo,
+        gitCommonDir: join(repo, ".git"),
+        txnMode: "git-worktree",
+        worktreePath: linked,
+        linksManifest: [],
+        baseCommit: null,
+        status: "active",
+        createdAt: "2026-01-01T00:00:00Z",
+        cleanedAt: null,
+      });
+
       // Simulate server restart: new manager instance with same store reaps orphaned active lease!
       const freshManager = new NodeWorkspaceTxnManager({ dataDir, stageBaseDir: stageDir, store });
       const reaped = await freshManager.reapOrphanedLeases();
-      assert.equal(reaped.reaped, 1);
+      assert.equal(reaped.reaped, 3, "the copy, the repository that all copies of the run read, and the linked copy");
+      assert.equal(existsSync(linked), false);
+      assert.equal(git(repo, "worktree", "list").trim().split("\n").length, 1);
       assert.equal(reaped.failed, 0);
       assert.equal(existsSync(leakedWt.worktreePath), false, "reaper must remove leaked worktree directory");
       assert.equal(store.listActiveOrchestratorTxnLeases().length, 0);
