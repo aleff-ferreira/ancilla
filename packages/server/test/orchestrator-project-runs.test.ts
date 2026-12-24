@@ -17,6 +17,7 @@ import {
   type OrchestratorChangeEvent,
   type OrchestratorConfig,
   type OrchestratorRunView,
+  type PlannedDispatch,
 } from "@ancilla/daemon";
 import { GIT_TXN_FLAGS, NodeWorkspaceTxnManager } from "../src/orchestrator/workspaceTxn.js";
 
@@ -101,6 +102,8 @@ async function run(params: {
   threadContext?: string;
   config?: Partial<OrchestratorConfig>;
   writer?: string;
+  /** The waves as the Lead plans them, one after the other; then it asks for the answer. */
+  plans?: Array<Partial<PlannedDispatch>[]>;
   stopAfterFirstWave?: boolean;
   resumeFromView?: OrchestratorRunView;
   onUpdate?: (view: OrchestratorRunView) => void;
@@ -161,6 +164,12 @@ async function run(params: {
       txnManager,
       callOrchestrator: async (req) => {
         leadCalls.push(req.kind);
+        if (params.plans && req.kind !== "synthesize") {
+          const dispatches = (params.plans.shift() ?? []).map((d) => ({
+            taskTitle: "Work", instructions: "Do it.", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: "Findings", ...d,
+          }));
+          return { text: JSON.stringify({ thought: "Plan.", action: dispatches.length ? "dispatch" : "synthesize", waveGoal: "Work", dispatches }), usage: null };
+        }
         return { text: params.writer ?? "Written by the Lead.", usage: null };
       },
       runExecutor: async (req) => {
@@ -332,6 +341,35 @@ describe("Orchestrator runs in a project", () => {
     assert.equal(read(repo, "src/add.mjs"), FIXED);
     assert.equal(read(repo, "test/add.test.mjs"), TEST);
     assert.ok(view.blackboard.some((a) => a.content.includes("Changes to existing tests were not applied to the project: test/add.test.mjs")));
+  });
+
+  it("lets a check that was planned behind a change see the change", async () => {
+    const planned = (): Array<Partial<PlannedDispatch>[]> => [
+      [
+        { agentKey: "strong", taskTitle: "Fix add", mode: "workspace-write" },
+        { agentKey: "small", taskTitle: "Try the fixed code", dependsOnDispatchIndices: [0] },
+        { agentKey: "third", taskTitle: "Sum up the check", dependsOnDispatchIndices: [1] },
+      ],
+    ];
+    const config = { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1 } as const;
+    const seen: string[] = [];
+    const look: Agent = (root) => {
+      seen.push(read(root, "src/add.mjs"));
+      return "Tried it.";
+    };
+    const repo = project();
+    const done = await run({ repo, plans: planned(), config, agents: { strong: edit("src/add.mjs", FIXED), small: look, third: look } });
+    assert.deepEqual(seen, [FIXED, FIXED]);
+    assert.deepEqual(done.view.waves.map((w) => w.dispatches.map((d) => d.agentKey)), [["strong"], ["small", "third"]]);
+    const [check, summary] = done.view.waves[1]!.dispatches;
+    assert.deepEqual(check!.dependsOnArtifacts, ["A1"], "it reads the report on the change");
+    assert.deepEqual(summary!.dependsOnDispatchIds, [check!.dispatchId], "and is still followed by its own successor");
+    assert.equal(done.leadCalls.filter((kind) => kind !== "synthesize").length, 1, "the plan was made once");
+
+    // Nothing to check when the change failed.
+    seen.length = 0;
+    const failed = await run({ repo: project(), plans: planned(), config, agents: { strong: refuse, small: look, third: look } });
+    assert.equal(failed.requests.some((req) => req.taskTitle === "Try the fixed code"), false);
   });
 
   it("does not hold a test that failed before the run against anyone", async () => {

@@ -435,6 +435,9 @@ export interface ImplicitDependencyAuditReport {
  * Assumption-based Truth Maintenance System (ATMS) + CAVEAT correlation-domain propagation +
  * Salsa early-cutoff + Async-RBench epoch/duplicate fencing + REVISE implicit dependency auditing.
  */
+/** How the ids of events begin that stand for the team's own changes to files. */
+const OWN_WRITE_EVENT = "auto-write:";
+
 export class OrchestratorTruthMaintenanceGraph {
   private epoch = 1;
   private effectiveWorkspaceAccess: OrchestratorWorkspaceAccess;
@@ -802,6 +805,46 @@ export class OrchestratorTruthMaintenanceGraph {
     return { decision: "admit", reason: "Fresh commit at current epoch." };
   }
 
+  /** Whether nothing has changed since that epoch but the files that the team itself has changed. */
+  onlyOwnWritesSince(epoch: number): boolean {
+    return this.changeEvents.every(
+      (ev) => ev.eventId.startsWith(OWN_WRITE_EVENT) || (this.changeEventEpochs.get(ev.eventId) ?? this.epoch) <= epoch,
+    );
+  }
+
+  /** Everything that the given artifacts were built on, directly or through others. */
+  private foundationsOf(artifactIds: readonly string[]): Set<string> {
+    const found = new Set<string>();
+    const open = [...artifactIds];
+    for (let id = open.pop(); id !== undefined; id = open.pop()) {
+      const art = this.artifacts.get(id);
+      if (!art) continue;
+      const sources = [art.verifiedArtifactId, art.supersedesArtifactId, ...(art.justifications ?? []).flatMap((j) => j.sourceArtifactIds)];
+      for (const source of sources) {
+        if (!source || found.has(source)) continue;
+        found.add(source);
+        open.push(source);
+      }
+    }
+    return found;
+  }
+
+  /**
+   * What the changes that these artifacts made to files do not void. First, all that they were built on: a repair does
+   * not make the audit that asked for it wrong. Then, while nothing has come from outside, all of earlier waves, since
+   * later work is done on top of it, and mere findings. Only work done side by side can have missed such a change.
+   */
+  private standsAfter(artifactIds: readonly string[]): Set<string> {
+    const stands = this.foundationsOf(artifactIds);
+    if (this.onlyOwnWritesSince(0)) {
+      const waves = new Set(artifactIds.map((id) => this.artifacts.get(id)?.wave));
+      for (const art of this.artifacts.values()) {
+        if (!waves.has(art.wave) || art.filesModified.length === 0) stands.add(art.artifactId);
+      }
+    }
+    return stands;
+  }
+
   /**
    * Registers an admitted artifact into the ATMS justification graph and checks for
    * workspace read/write conflicts against earlier active artifacts.
@@ -888,6 +931,7 @@ export class OrchestratorTruthMaintenanceGraph {
 
     // Automatic read/write conflict detection (enabled when dependencyAudit is active):
     // if this artifact modified files that earlier active artifacts read, emit synthetic workspace evidence updates.
+    const stands = this.standsAfter([artifact.artifactId]).add(artifact.artifactId);
     const emittedEvents: OrchestratorChangeEvent[] = [];
     for (const modFile of opts.ownCopy ? [] : artifact.filesModified) {
       const normMod = normalizeWorkspacePath(modFile);
@@ -904,14 +948,14 @@ export class OrchestratorTruthMaintenanceGraph {
             (other) =>
               other.artifactId !== artifact.artifactId &&
               isArtifactActive(other) &&
-              !opts.dependsOnArtifacts.includes(other.artifactId) &&
+              !stands.has(other.artifactId) &&
               ((other.filesRead ?? []).some((rf) => normalizeWorkspacePath(rf) === normMod) ||
                 (other.justifications ?? []).some((j) => j.premiseIds.includes(pid))),
           )
         : [];
       if (readers.length > 0 && existingPremise) {
         const ev: OrchestratorChangeEvent = {
-          eventId: `auto-write:${artifact.artifactId}:${normMod}:e${this.epoch + 1}`,
+          eventId: `${OWN_WRITE_EVENT}${artifact.artifactId}:${normMod}:e${this.epoch + 1}`,
           kind: "evidence",
           premiseId: pid,
           action: "update",
@@ -922,19 +966,21 @@ export class OrchestratorTruthMaintenanceGraph {
           affectedFiles: [normMod],
           timestamp: opts.timestamp,
         };
-        this.applyChangeEvent(ev, new Set([artifact.artifactId]));
+        this.applyChangeEvent(ev, stands);
         this.costBreakdown.implicitDepsCaught += readers.length;
         // This artifact IS the author of the new epoch for `normMod`; keep its epoch, ownership,
         // and recorded premise version/digest synced so subsequent unrelated change events or
         // implicit-dependency audits never falsely self-invalidate the writer against its own edit.
+        // The same goes for the work that stands.
         artifact.epoch = this.epoch;
         this.justificationEpoch.set(justificationId, this.epoch);
-        const updatedPremise = this.premises.get(pid);
-        if (updatedPremise && primaryJustification.premiseIds.includes(pid)) {
-          primaryJustification.premiseVersions[pid] = updatedPremise.version;
-          const digMap = this.justificationDigests.get(justificationId) ?? {};
-          digMap[pid] = updatedPremise.digest;
-          this.justificationDigests.set(justificationId, digMap);
+        const updatedPremise = this.premises.get(pid)!;
+        for (const id of stands) {
+          for (const j of this.artifacts.get(id)?.justifications ?? []) {
+            if (!j.premiseIds.includes(pid)) continue;
+            j.premiseVersions[pid] = updatedPremise.version;
+            this.justificationDigests.set(j.justificationId, { ...this.justificationDigests.get(j.justificationId), [pid]: updatedPremise.digest });
+          }
         }
         this.fileLastModified.set(normMod, {
           epoch: this.epoch,
@@ -1594,9 +1640,10 @@ export class OrchestratorTruthMaintenanceGraph {
 
     const caughtArtifactIds: string[] = [];
     const reasons: Record<string, string> = {};
+    const stands = this.standsAfter(changedArtifactIds);
 
     for (const art of this.artifacts.values()) {
-      if (changedSet.has(art.artifactId)) continue;
+      if (changedSet.has(art.artifactId) || stands.has(art.artifactId)) continue;
       if (!isArtifactActive(art)) continue;
       if (art.verifiedArtifactId !== null) continue;
       // Never falsely invalidate anticipatory hedge artifacts or artifacts that already survived via ATMS/early cutoff.

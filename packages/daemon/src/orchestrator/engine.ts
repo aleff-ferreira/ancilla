@@ -5,6 +5,7 @@ import {
   LyapunovProgressGuard,
   collectJudgeableClaims,
   computeCompetencePosterior,
+  foundationsOf,
   createBudgetLedger,
   evaluateVerificationVoC,
   inferCalibrationDomain,
@@ -605,6 +606,15 @@ function tokenizeForNovelty(text: string): Set<string> {
   return new Set(tokens.slice(0, 600));
 }
 
+/** The checks that a repair or debate has read since. What is open then is how the repair fares, not the old check. */
+function answeredVerifications(view: Pick<OrchestratorRunView, "waves">): Set<string> {
+  return new Set(
+    view.waves
+      .filter((w) => w.kind === "refine" || w.kind === "debate" || w.kind === "repair")
+      .flatMap((w) => w.dispatches.flatMap((d) => (d.status === "completed" && !d.verifyArtifactId ? d.dependsOnArtifacts : []))),
+  );
+}
+
 function findUnresolvedVerifications(
   view: Pick<OrchestratorRunView, "blackboard" | "waves"> & { blueprint?: OrchestratorRunView["blueprint"] },
 ): OrchestratorArtifact[] {
@@ -650,7 +660,8 @@ function findUnresolvedVerifications(
       ) {
         return true;
       }
-      return false;
+      // After a second repair, the check of the last version also settles what the first repair had answered.
+      return foundationsOf(view.waves, later.verifiedArtifactId).has(v.artifactId);
     });
     return !verifiedLater;
   });
@@ -1089,6 +1100,47 @@ function hasActionableIssues(
   return Boolean(claimPool?.faultLines.some((f) => f.status !== "resolved"));
 }
 
+interface StepsAfterChanges {
+  /** The wave whose steps they follow, and what it was for. */
+  wave: number;
+  decision: OrchestratorWaveDecision;
+  steps: Array<{ step: PlannedDispatch; after: number[] }>;
+}
+
+/** Takes the steps out of a wave that follow a change to files in the same wave. Indices stay within each part. */
+function splitAfterChanges(
+  dispatches: readonly PlannedDispatch[],
+  changesFiles: (d: PlannedDispatch) => boolean,
+): { now: PlannedDispatch[]; later: StepsAfterChanges["steps"] } {
+  const waits = new Set<number>();
+  dispatches.forEach((d, i) => {
+    if (d.dependsOnDispatchIndices?.some((j) => j < i && (waits.has(j) || changesFiles(dispatches[j]!)))) waits.add(i);
+  });
+  const order = [dispatches.flatMap((_, i) => (waits.has(i) ? [] : [i])), [...waits]];
+  const indices = (i: number, part: number): number[] =>
+    (dispatches[i]!.dependsOnDispatchIndices ?? []).map((j) => order[part]!.indexOf(j)).filter((j) => j >= 0);
+  return {
+    now: order[0]!.map((i) => ({ ...dispatches[i]!, dependsOnDispatchIndices: indices(i, 0) })),
+    later: order[1]!.map((i) => ({ step: { ...dispatches[i]!, dependsOnDispatchIndices: indices(i, 1) }, after: indices(i, 0) })),
+  };
+}
+
+/** Those steps, now that the changes they follow are in the project; null if one of the changes failed. */
+function stepsThatFollow(planned: StepsAfterChanges, waves: readonly OrchestratorWaveRecord[]): OrchestratorWaveDecision | null {
+  const made = waves.find((w) => w.wave === planned.wave)?.dispatches ?? [];
+  const dispatches: PlannedDispatch[] = [];
+  for (const { step, after } of planned.steps) {
+    const read = new Set(step.dependsOnArtifacts);
+    for (const i of after) {
+      const artifactId = made[i]?.status === "completed" ? made[i].artifactId : null;
+      if (!artifactId) return null;
+      read.add(artifactId);
+    }
+    dispatches.push({ ...step, dependsOnArtifacts: [...read] });
+  }
+  return { ...planned.decision, dispatches };
+}
+
 type AutoRefinementResult =
   | { kind: "decision"; decision: OrchestratorWaveDecision; addressedVerificationId: string; repairedRootId: string }
   | { kind: "capped"; cappedRootId: string; reason: string };
@@ -1105,9 +1157,11 @@ function buildAutoRefinementDecision(
     currentEpoch?: number;
   },
 ): AutoRefinementResult | null {
+  const answered = answeredVerifications(view);
   const unresolved = findUnresolvedVerifications(view).filter(
     (v) =>
       !attemptedRefineVerificationIds.has(v.artifactId) &&
+      !answered.has(v.artifactId) &&
       (v.verdict === "contradicted" ||
         (opts.includeIssuesFound &&
           v.verdict === "issues-found" &&
@@ -2519,8 +2573,11 @@ function buildAutoRecoveryWaveDecision(params: {
   const threshold = view.config.restartBlastRadiusThreshold ?? 0.62;
   const effectiveThreshold = tm.getCostBreakdown().implicitDepsCaught >= 2 ? Math.min(threshold, 0.5) : threshold;
 
+  // A fresh start is for news from outside. What the team changed itself is its progress, and would be thrown away.
+  const overtakenByOwnWork = tm.onlyOwnWritesSince(Math.min(...dirty.map((a) => a.epoch ?? 1)));
   const shouldRestart =
-    recoveryPolicy === "restart" || (recoveryPolicy === "adaptive" && blastRadius >= effectiveThreshold);
+    recoveryPolicy === "restart" ||
+    (recoveryPolicy === "adaptive" && blastRadius >= effectiveThreshold && !overtakenByOwnWork);
 
   if (shouldRestart) {
     tm.supersedeAllForRestart(
@@ -4117,6 +4174,7 @@ export async function runOrchestratorEngine(
     let lastRestartEpoch = -1;
     let lastEmptyRecoveryEpoch = -1;
     let finalSynthesis: string | null = null;
+    const next: { afterChanges: StepsAfterChanges | null } = { afterChanges: null };
     let concluded: Awaited<ReturnType<typeof concludeVersions>> = null;
 
     const buildEpochPrimaryRecoveryDecision = (reason: string): OrchestratorWaveDecision => {
@@ -4155,7 +4213,9 @@ export async function runOrchestratorEngine(
       for (; ; waveNum += 1) {
         // Compare the last wave's findings before anything is decided from them.
         await refreshClaimJudgment();
-        if (waveNum > config.maxWaves) {
+        if (waveNum > config.maxWaves && next.afterChanges) {
+          view.maxWaves = Math.max(view.maxWaves, waveNum);
+        } else if (waveNum > config.maxWaves) {
           const activeBoardForGrace = view.blackboard.filter((a) => isArtifactActive(a));
           const unresolvedForGrace = findUnresolvedVerifications(view).filter((v) =>
             isActionableVerificationIssue(v),
@@ -4268,6 +4328,12 @@ export async function runOrchestratorEngine(
             decision = autoRec.decision;
           }
         }
+
+        // What the last plan put after its changes comes next, now that they are in the project. If one of them failed,
+        // or something else comes first, the Lead plans anew.
+        const following = !decision && next.afterChanges ? stepsThatFollow(next.afterChanges, view.waves) : null;
+        next.afterChanges = null;
+        if (following) decision = following;
 
         // 2. Direct single-agent regime: bypass permanent Lead orchestrator planning completely!
         if (!decision && tm.getRegime() === "direct-single") {
@@ -4994,6 +5060,7 @@ export async function runOrchestratorEngine(
         : priorityVerifyIds.size > 0;
       if (
         waveNum >= 2 &&
+        !following &&
         decision.action !== "synthesize" &&
         decision.action !== "verify" &&
         decision.action !== "refine" &&
@@ -5134,6 +5201,21 @@ export async function runOrchestratorEngine(
         }
         hasVerificationWave = false;
         forcedParticipationAgentKeys.clear();
+      }
+
+      // An agent works on a copy, and its changes reach the project when the wave ends. A step that follows them, such as
+      // a check, would still look at the project without them, so it takes the next wave.
+      if (txnRun && txnRun.txnMode !== "degraded-in-place" && deps.txnManager) {
+        const { now, later } = splitAfterChanges(
+          decision.dispatches,
+          (d) =>
+            resolveEffectiveDispatchMode(d.mode, executorByKey.get(d.agentKey)!, `${d.taskTitle}\n${d.instructions}\n${input.prompt}`) ===
+            "workspace-write",
+        );
+        if (later.length > 0) {
+          next.afterChanges = { wave: waveNum, decision, steps: later };
+          decision = { ...decision, dispatches: now };
+        }
       }
 
       const waveKind: OrchestratorWaveRecord["kind"] =

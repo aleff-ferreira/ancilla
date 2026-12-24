@@ -2049,7 +2049,7 @@ describe("Orchestrator truth-maintenance, fencing, and adaptive hedging", () => 
       verifiedArtifactId: null,
       createdAt: "2026-12-11T00:00:01.000Z",
     });
-    const readerArt = mkArt("A1", ["src/a.ts"], []);
+    const readerArt = mkArt("A1", ["src/a.ts"], ["src/b.ts"]);
     tm.registerArtifact(readerArt, {
       premiseIds: ["req:mission"],
       premiseSnapshot: { "req:mission": 1 },

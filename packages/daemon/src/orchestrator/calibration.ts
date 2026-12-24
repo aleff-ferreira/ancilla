@@ -659,6 +659,46 @@ export function collectJudgeableClaims(
  * - Isolates single-artifact Hidden-Profile `unsharedEvidence` and protects tool/Harbor-grounded
  *   minority findings (`unshared-grounded`).
  */
+/** Everything that an artifact was built on, directly or through others, by the dispatches that made it. */
+export function foundationsOf(waves: readonly OrchestratorWaveRecord[], artifactId: string): Set<string> {
+  const made = new Map(waves.flatMap((w) => w.dispatches.flatMap((d) => (d.artifactId ? [[d.artifactId, d] as const] : []))));
+  const found = new Set<string>();
+  const open = [artifactId];
+  for (let id = open.pop(); id !== undefined; id = open.pop()) {
+    const d = made.get(id);
+    for (const source of d ? [...d.dependsOnArtifacts, d.verifyArtifactId, d.supersedesArtifactId] : []) {
+      if (!source || found.has(source)) continue;
+      found.add(source);
+      open.push(source);
+    }
+  }
+  return found;
+}
+
+/**
+ * The files that the team changed between two findings: after what the earlier agent could see, up to the later one.
+ * Changes reach the project when their wave ends; an agent sees its own at once.
+ */
+function filesChangedBetween(a: OrchestratorArtifact, b: OrchestratorArtifact, blackboard: readonly OrchestratorArtifact[]): string[] {
+  const [early, late] = a.wave <= b.wave ? [a, b] : [b, a];
+  if (early.wave === late.wave) return [];
+  return blackboard
+    .filter((art) => art !== early && art.wave >= early.wave && (art === late || art.wave < late.wave))
+    .flatMap((art) => art.filesModified);
+}
+
+/** A file name, and not "e.g." or "1.2". */
+const FILE_NAME = /[\w-]{2,}\.[a-z]\w{0,5}\b/i;
+
+/** Whether a finding is about one of these files, or names none and so speaks of the project as a whole. */
+function isAbout(statement: string, locators: Iterable<string>, files: readonly string[]): boolean {
+  const text = [statement, ...locators].join(" ").toLowerCase();
+  const names = files.map((f) => f.toLowerCase().split("/").pop()!);
+  const stems = names.map((n) => n.replace(/\.[^.]*$/, "")).filter((s) => s.length >= 4);
+  if ([...names, ...stems].some((n) => new RegExp(`(?<![\\w-])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(text))) return true;
+  return !FILE_NAME.test(text);
+}
+
 export function poolBlackboardClaims(params: {
   blackboard: readonly OrchestratorArtifact[];
   blueprint?: OrchestratorTeamBlueprint | null;
@@ -697,9 +737,8 @@ export function poolBlackboardClaims(params: {
       if (later.verifiedArtifactId === null || later.verdict !== "verified") return false;
       if (later.verifiedArtifactId === v.verifiedArtifactId) return true;
       const deps = depsByArtifact.get(later.verifiedArtifactId);
-      return Boolean(
-        deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId))),
-      );
+      if (deps && (deps.has(v.artifactId) || (v.verifiedArtifactId !== null && deps.has(v.verifiedArtifactId)))) return true;
+      return foundationsOf(params.waves ?? [], later.verifiedArtifactId).has(v.artifactId);
     });
   };
 
@@ -1158,6 +1197,12 @@ export function poolBlackboardClaims(params: {
   // 3. Close competing hypotheses across distinct artifacts (< 0.15 pooledConfidence delta)
   const faultLines: FaultLineRecord[] = [];
   const seenFaultPairKeys = new Set<string>();
+  const movedOn = (a: CandidateEntry, b: CandidateEntry): boolean => {
+    const files = filesChangedBetween(a.artifact, b.artifact, params.blackboard);
+    if (files.length === 0) return false;
+    const early = a.artifact.wave <= b.artifact.wave ? a : b;
+    return isAbout(early.claim.statement, early.locators, files);
+  };
 
   for (let i = 0; i < clustersAcc.length; i += 1) {
     for (let j = i + 1; j < clustersAcc.length; j += 1) {
@@ -1166,6 +1211,9 @@ export function poolBlackboardClaims(params: {
       const sumA = claimClusters[i]!;
       const sumB = claimClusters[j]!;
       const overlap = tokenJaccard(cA.tokens, cB.tokens);
+      // "It crashes" and, after the repair, "it does not": the project has moved on, and nobody disagrees.
+      const sameState = cA.entries.some((eA) => cB.entries.some((eB) => !movedOn(eA, eB)));
+      if (!sameState) continue;
       // Wording decides only where the judge did not compare every pair.
       const allJudged = cA.entries.every((eA) => cB.entries.every((eB) => isJudgedPair(eA, eB)));
       const judgedOpposed = cA.entries.some((eA) => cB.entries.some((eB) => isJudgedConflict(eA, eB)));
