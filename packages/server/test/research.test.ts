@@ -140,7 +140,8 @@ describe("research routes", () => {
       assert.ok(["queued", "running"].includes(started.json.run.status));
       assert.equal(started.json.run.config.maxRounds, 2, "per-run overrides land in the stored config");
       assert.equal(started.json.run.report, null);
-      await waitFor(async () => (await get(base, `/api/research/${runId}`)).run.status === "completed", "run completion");
+      // The outcome and the report are stored first, the report's file is written after that, and a slow disk takes its time.
+      await waitFor(async () => (await get(base, `/api/research/${runId}`)).run.reportPath !== null, "the run to end with its report file");
     }, 300);
     assert.ok(broadcasts.length >= 1, "at least one research-run broadcast");
     assert.ok(broadcasts.every((b) => b.sessionId === "s1" && b.run.runId === runId));
