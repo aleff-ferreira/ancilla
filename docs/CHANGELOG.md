@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- **The main database now uses SQLite's write-ahead log (`packages/daemon/src/store.ts`).** A write to `ancilla.db` flushes the disk once instead of four times, so a slow disk stalls the server less. While the server runs, recent changes sit in `ancilla.db-wal`, so copy the data folder only with the server stopped. For a data folder on a network share, `ANCILLA_DB_JOURNAL=rollback` keeps the old journal.
+- **What streams in during a turn or a run no longer waits for the disk (`packages/daemon/src/store.ts`, `packages/server/src/{orchestrator,research}/jobManager.ts`).** The transcript, usage and a run's progress reach the disk with the next write that is flushed. What you type, how a turn or run ends, settings and deletions are flushed as they are written. Quitting or crashing the app loses nothing; a power cut or an operating system crash can lose the latest output of a turn or run that was still going.
+
 ### Fixed
 
 - **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
+- **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
 - **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; releases up to 1.1.0 cannot read the new ones.
 
 ## 1.1.0
