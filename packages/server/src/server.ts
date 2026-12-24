@@ -2484,9 +2484,13 @@ export class AncillaServer {
    * data folder is this server's: held, shared with another server of this process, taken over, or not lockable.
    */
   private openStore(): void {
-    this.store = new AncillaStore(
-      this.options.dataDir === ":memory:" ? ":memory:" : join(this.options.dataDir, DB_FILE),
-    );
+    const onDisk = this.options.dataDir !== ":memory:";
+    // For a data folder on a network share, where SQLite's write-ahead log cannot work.
+    const journal = process.env["ANCILLA_DB_JOURNAL"]?.trim().toLowerCase() === "rollback" ? "rollback" : "wal";
+    this.store = new AncillaStore(onDisk ? join(this.options.dataDir, DB_FILE) : ":memory:", { journal });
+    if (onDisk && journal === "wal" && this.store.connectionInfo().journalMode !== "wal") {
+      this.log(`${DB_FILE} could not be switched to write-ahead logging and keeps its rollback journal until a later start.`);
+    }
     this.researchJobs = new ResearchJobManager({
       store: this.store,
       engine: this.researchEngine,

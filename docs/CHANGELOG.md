@@ -14,6 +14,8 @@
 
 - **The interface makes way for local models (`packages/ui/src/app/LightGovernor.tsx`, `packages/ui/src/rendering/scheduler.ts`).** While a local model loads, answers or has a queue, surfaces draw at half rate and the page drops its blurs. A window that is not in use also draws at half rate.
 - **Crew, timeline, voice, loader and the grid behind a thread are redrawn (`packages/ui/src/components/{crew,voice,ui}/`, `packages/ui/src/rendering/substrate.ts`).** Work in flight is a pulse in a guide that stops where it is when work waits. The voice is a string moved by the eight measured bands and still in silence. The grid carries one wave when a message is sent or a request arrives, and draws nothing the rest of the time.
+- **The main database now uses SQLite's write-ahead log (`packages/daemon/src/store.ts`).** A write to `ancilla.db` flushes the disk once instead of four times, so a slow disk stalls the server less. While the server runs, recent changes sit in `ancilla.db-wal`, so copy the data folder only with the server stopped. For a data folder on a network share, `ANCILLA_DB_JOURNAL=rollback` keeps the old journal.
+- **What streams in during a turn or a run no longer waits for the disk (`packages/daemon/src/store.ts`, `packages/server/src/{orchestrator,research}/jobManager.ts`).** The transcript, usage and a run's progress reach the disk with the next write that is flushed. What you type, how a turn or run ends, settings and deletions are flushed as they are written. Quitting or crashing the app loses nothing; a power cut or an operating system crash can lose the latest output of a turn or run that was still going.
 
 ### Fixed
 
@@ -23,6 +25,7 @@
 - **The scrim behind a window fades out, and the remaining notices close the gap when one leaves (`packages/ui/src/components/ui/{overlays,Toasts}.tsx`).**
 - **Forced colors show what is chosen, pressed and focused (`apps/web/src/theme.css`).** Switches, buttons and the selected thread had no visible state.
 - **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
+- **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
 
 ## 1.1.0
 
