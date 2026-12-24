@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; versions up to 1.2.0 cannot read the new ones.
-
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
@@ -36,6 +30,7 @@ This release includes everything under 1.1.0, which was not published on its own
 - **Python caches stay out of your project (`packages/server/src/orchestrator/workspaceTxn.ts`).** `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache` folders that agents left behind could be copied into it.
 - **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
 - **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
+- **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; versions before 1.2.0 cannot read the new ones.
 
 ### Changed
 
