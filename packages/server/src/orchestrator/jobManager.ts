@@ -579,7 +579,12 @@ export class OrchestratorJobManager {
   /** How a run ends if it has to end now: as its engine says, or else before its time. */
   private endOf(job: ActiveOrchestratorJob): OrchestratorRunView {
     if (job.outcome) return job.outcome;
-    return this.endEarly(job, job.cutOff ? job.checkpointed : job.latestView);
+    const { latestView, checkpointed } = job;
+    if (!job.cutOff) return this.endEarly(job, latestView);
+    // What the user has told the run since its last checkpoint is not lost along with the work.
+    const [then, now] = [checkpointed.resilience, latestView.resilience];
+    const resilience = then && now ? { ...then, changeEvents: now.changeEvents, effectiveWorkspaceAccess: now.effectiveWorkspaceAccess } : then;
+    return this.endEarly(job, { ...checkpointed, resilience });
   }
 
   /** How a run ends before its time: cut off by the close, or else stopped by the user. */

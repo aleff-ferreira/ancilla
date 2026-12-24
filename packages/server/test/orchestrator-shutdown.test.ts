@@ -333,6 +333,67 @@ describe("closing Ancilla while an Orchestrator run is at work", () => {
     await next.close();
   });
 
+  it("gives a run back the round that it lost, even if it has only that one", async () => {
+    for (const config of [{ strategy: "fast-delegate" }, { maxWaves: 1 }] satisfies Array<Partial<OrchestratorConfig>>) {
+      let closed = false;
+      const everyone = TEAM.map(({ agentKey }) => ({ agentKey }));
+      const app = rig({ config, plans: [everyone, everyone], agent: (req, root) => (closed ? `Answer of ${req.executor.agentKey}.` : atWork(req, root)) });
+      // Closed twice in the same round: that one still counts for nothing.
+      for (const lost of [1, 2]) {
+        const start = app.open();
+        if (lost === 1) start.start();
+        else start.resume();
+        await waitFor(() => app.asked.filter((req) => req.wave === lost).length === TEAM.length || !start.manager.isActive(RUN), "the round", AMPLE_MS);
+        assert.ok(start.manager.isActive(RUN), start.stored().failure ?? "");
+        await start.close();
+      }
+      closed = true;
+      app.askedSince();
+      const last = app.open();
+      last.resume();
+      const done = await last.end();
+      assert.deepEqual([done.status, done.failure, done.synthesis], ["completed", null, "Written by the Lead."]);
+      assert.deepEqual(app.askedSince(), ["3 small read-only", "3 strong read-only", "3 third read-only"]);
+      await last.close();
+    }
+  });
+
+  it("keeps what the user has told a run since its last checkpoint, and a run that may only read does not write again", async () => {
+    const repo = project();
+    let closed = false;
+    const app = rig({
+      repo,
+      config: PLANNED,
+      plans: [[{ agentKey: "strong", mode: "workspace-write" }], [{ agentKey: "strong", mode: "workspace-write" }]],
+      agent: (req, root) => (closed ? "Looked at it." : atWork(req, root)),
+    });
+    const first = app.open();
+    first.start();
+    await waitFor(() => app.asked.length === 1, "the first round", AMPLE_MS);
+    first.manager.injectChange(RUN, { kind: "requirement", action: "add", premiseId: "req:more", summary: "Also add subtract." });
+    first.manager.injectChange(RUN, { kind: "permission", action: "revoke", premiseId: "perm:workspace", summary: "Only read from now on.", newWorkspaceAccess: "read-only" });
+    await first.manager.close(AMPLE_MS);
+    assert.equal(first.manager.injectChange(RUN, { kind: "requirement", action: "add", premiseId: "req:late", summary: "Too late." }), null);
+    const { resilience } = first.stored().state;
+    assert.equal(resilience?.effectiveWorkspaceAccess, "read-only");
+    first.store.close();
+
+    closed = true;
+    app.askedSince();
+    const next = app.open();
+    next.resume();
+    const done = await next.end();
+    assert.deepEqual(app.asked.filter((req) => req.mode !== "read-only"), []);
+    assert.ok(app.asked.length > 0);
+    assert.match(app.leadPrompts.at(-1)!, /Also add subtract\./);
+    assert.deepEqual(
+      done.state.resilience?.changeEvents.map((ev) => ev.summary),
+      ["Also add subtract.", "Only read from now on."],
+      "still on record, for the case that it is cut off again",
+    );
+    await next.close();
+  });
+
   it("leaves a run cancelled that the user has stopped, with or without an answer, also if Ancilla closes right after", async () => {
     for (const writeAnswer of [false, true]) {
       const writing = deferred();
