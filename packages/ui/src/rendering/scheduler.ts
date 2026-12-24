@@ -77,6 +77,20 @@ const PACE_FRAMES = 120;
 const SLOWEST_DISPLAY_MS = 1000 / 45;
 /** How long nothing must be drawn before a level of quality is given back untested. */
 const REST_RECOVERY_MS = 30_000;
+/** Longer than this is no frame but a pause: the machine slept, or the window was out of sight. */
+const PAUSE_MS = 2_000;
+/**
+ * Frames that take this long at the lowest quality show no motion any more, they only stutter. After so many in a row everything
+ * holds still, as with the Calm setting, and is tried again after a while, each time twice as long.
+ */
+const STANDSTILL_FRAME_MS = 50;
+const STANDSTILL_STREAK = 20;
+const STILL_MS = 30_000;
+const LONGEST_STILL_MS = 30 * 60_000;
+/** While nothing is drawn here, the stylesheet's own motion can still be too much. So a few frames are timed now and then. */
+const FIRST_LOOK_MS = 2_000;
+const LOOK_EVERY_MS = 15_000;
+const LOOK_FRAMES = 6;
 const MULTI_CANVAS_DPR_CLAMP_THRESHOLD = 12;
 const MULTI_CANVAS_LOW_QUALITY_THRESHOLD = 24;
 const MAX_VRAM_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -99,6 +113,14 @@ class RenderScheduler {
   /** How many punctual frames in a row win back a level now, and for how many the last one has lasted if it is not held yet. */
   private recovery = FAST_STREAK_RECOVERY;
   private onTrial: number | null = null;
+  private crawlStreak = 0;
+  private still = false;
+  private stillMs = STILL_MS;
+  private stillTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How many more frames in a row must pass quickly before the look is over. */
+  private looking = 0;
+  private lookTimer: ReturnType<typeof setTimeout> | null = null;
+  private lookMs = FIRST_LOOK_MS;
   private readonly recentMs: number[] = [];
   private restTimer: ReturnType<typeof setTimeout> | null = null;
   private qualityLevel = 0; // 0: high (scale 2), 1: medium (scale 1.35), 2: low (scale 1.0)
@@ -131,6 +153,32 @@ class RenderScheduler {
     if (quality === this.toldQuality) return;
     this.toldQuality = quality;
     for (const listener of this.qualityListeners) listener(quality);
+  }
+
+  private readonly stillListeners = new Set<(still: boolean) => void>();
+
+  /** Calls back when this machine cannot show motion at all, so that nothing is asked to move, and when it is tried again. */
+  subscribeStill(listener: (still: boolean) => void): () => void {
+    this.stillListeners.add(listener);
+    listener(this.still);
+    return () => this.stillListeners.delete(listener);
+  }
+
+  private tellStill(still: boolean): void {
+    this.still = still;
+    for (const listener of this.stillListeners) listener(still);
+  }
+
+  private holdStill(): void {
+    this.onTrial = null;
+    this.stillTimer = setTimeout(() => {
+      this.onTrial = 0;
+      this.looking = LOOK_FRAMES;
+      this.tellStill(false);
+    }, this.stillMs);
+    (this.stillTimer as unknown as { unref?: () => void }).unref?.();
+    this.stillMs = Math.min(this.stillMs * 2, LONGEST_STILL_MS);
+    this.tellStill(true);
   }
 
   private readonly handleFocus = () => {
@@ -312,6 +360,7 @@ class RenderScheduler {
   private pausedReason(): "idle" | "hidden" | "reduced-motion" | null {
     if (this.reducedMotion) return "reduced-motion";
     if (this.hidden) return "hidden";
+    if (this.looking > 0) return null;
     for (const s of this.surfaces.values()) {
       if (s.active && s.visible) return null;
     }
@@ -355,17 +404,18 @@ class RenderScheduler {
       return;
     }
     if (this.rafId === null) {
-      this.stopResting();
       // The wait for the first frame says nothing about the pace, and lateness does not add up across a rest.
       this.lastTickMs = 0;
       this.slowStreak = 0;
+      this.crawlStreak = 0;
       this.rafId = requestAnimationFrame(this.tick);
     }
   }
 
   /** Nothing is drawn now, so no frame can show that the machine keeps up again: it is taken on trust, a level at a time. */
   private rest(): void {
-    if (this.qualityLevel === 0 || this.restTimer !== null) return;
+    this.lookLater();
+    if (this.still || this.qualityLevel === 0 || this.restTimer !== null) return;
     this.restTimer = setTimeout(() => {
       this.restTimer = null;
       this.qualityLevel -= 1;
@@ -374,6 +424,17 @@ class RenderScheduler {
       this.rest();
     }, REST_RECOVERY_MS);
     (this.restTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private lookLater(): void {
+    if (this.lookTimer !== null || this.pausedReason() !== "idle" || getEffectsPreference() !== "auto") return;
+    this.lookTimer = setTimeout(() => {
+      this.lookTimer = null;
+      this.looking = LOOK_FRAMES;
+      this.syncLoop();
+    }, this.lookMs);
+    (this.lookTimer as unknown as { unref?: () => void }).unref?.();
+    this.lookMs = LOOK_EVERY_MS;
   }
 
   private stopResting(): void {
@@ -402,16 +463,22 @@ class RenderScheduler {
     this.lastTickMs = now;
     const clampedDt = Math.max(0.5, Math.min(50, rawDt));
 
-    if (rawDt > 0 && rawDt < 120) {
+    if (rawDt > 0 && rawDt < PAUSE_MS) {
       this.frameMsEma = this.frameMsEma * 0.85 + rawDt * 0.15;
       const stretch = this.displayStretch(rawDt);
       if (this.onTrial !== null && (this.onTrial += 1) >= HELD_FRAMES) {
         this.onTrial = null;
         this.recovery = FAST_STREAK_RECOVERY;
+        this.stillMs = STILL_MS;
       }
+      // A very long frame counts for several, or the slowest machines would be the last to be helped.
+      const late = Math.max(1, Math.min(4, Math.floor(rawDt / 40)));
+      const crawls = rawDt > STANDSTILL_FRAME_MS;
+      this.crawlStreak = crawls && this.qualityLevel === DPR_SCALES.length - 1 ? this.crawlStreak + late : 0;
+      if (this.looking > 0) this.looking = crawls ? LOOK_FRAMES : this.looking - 1;
       if (rawDt > SLOW_FRAME_THRESHOLD_MS * stretch) {
         this.droppedFrames += 1;
-        this.slowStreak += 1;
+        this.slowStreak += late;
         this.fastStreak = 0;
         if (this.slowStreak >= SLOW_STREAK_LIMIT && this.qualityLevel < DPR_SCALES.length - 1) {
           this.qualityLevel += 1;
@@ -433,6 +500,7 @@ class RenderScheduler {
         }
       }
       this.tellQuality();
+      if (this.crawlStreak >= STANDSTILL_STREAK && !this.still && getEffectsPreference() === "auto") this.holdStill();
     }
 
     if ((this.yielding || this.unfocused) && getEffectsPreference() !== "full" && now - this.lastDrawnMs < YIELD_INTERVAL_MS) {
@@ -443,6 +511,7 @@ class RenderScheduler {
     this.lastDrawnMs = now;
 
     const runnable = this.runnableSurfaces();
+    if (runnable.length > 0) this.stopResting();
     const budget = this.resolveEffectiveBudget(runnable.length);
 
     let throttledCount = 0;
@@ -529,6 +598,8 @@ class RenderScheduler {
       this.rafId = null;
     }
     this.stopResting();
+    if (this.stillTimer !== null) clearTimeout(this.stillTimer);
+    if (this.lookTimer !== null) clearTimeout(this.lookTimer);
     this.observer?.disconnect();
     this.observer = null;
     this.surfaces.clear();

@@ -166,8 +166,16 @@ async function frames(count: number, ms = 1000 / 60, after?: () => void): Promis
     after?.();
   }
 }
-/** Lets time pass in which the browser was asked for no frame. */
-const rest = async (ms: number) => { page.now += ms; await act(async () => mock.timers.tick(ms)); };
+/** Lets time pass in which nothing draws. The few frames that are asked for to look at the pace come on time. */
+const rest = async (ms: number) => {
+  for (let left = ms; left > 0; ) {
+    const step = Math.min(left, page.frames.size > 0 ? 1000 / 60 : 500);
+    await frames(1, step);
+    left -= step;
+  }
+};
+/** How many surfaces want to draw. */
+const drawing = () => renderScheduler.getMetrics().activeCount;
 const prefer = (effects: "auto" | "calm") => act(async () => setEffectsPreference(effects));
 
 const mounted: (() => Promise<void>)[] = [];
@@ -216,7 +224,7 @@ describe("A surface that draws", () => {
   it("shows its picture at every width while it is being resized", async () => {
     const { canvas } = await field();
     await frames(120);
-    assert.equal(page.frames.size, 0, "it is at rest");
+    assert.equal(drawing(), 0, "it is at rest");
     for (let width = 199; width > 180; width -= 1) {
       page.now += 8;
       await resize(canvas, width, 60);
@@ -233,7 +241,7 @@ describe("A surface that draws", () => {
       await endGpuProcess();
       await frames(60);
       assert.equal(canvas.shows, "stage", effects);
-      assert.equal(page.frames.size, 0, "and it rests again");
+      assert.equal(drawing(), 0, "and it rests again");
     }
   });
 
@@ -259,7 +267,7 @@ describe("A surface that draws", () => {
       await frames(30);
       await rest(60_000);
       await frames(60);
-      assert.equal(page.frames.size, 0, "nobody has touched anything for a while");
+      assert.equal(drawing(), 0, "nobody has touched anything for a while");
       const drawings = canvases.map((c) => c.drawings);
       await turnTheme(effects === "auto" ? "light" : "dark");
       await frames(4);
@@ -275,7 +283,7 @@ describe("A surface that draws", () => {
     assert.deepEqual([canvas.width, drawn.at(-1)?.quality], [50, "low"]);
     moving = false;
     await frames(2);
-    assert.deepEqual([canvas.width, drawn.at(-1)?.quality, page.frames.size], [100, "high", 0]);
+    assert.deepEqual([canvas.width, drawn.at(-1)?.quality, drawing()], [100, "high", 0]);
   });
 
   it("needs more pixels where the page zooms itself, up to the two that a screen has", () => {
@@ -347,9 +355,8 @@ describe("A companion's picture", () => {
     const warn = mock.method(console, "warn", () => {});
     const host = await avatar({ spec: HALO });
     await frames(3);
-    const asked = page.asked;
     await frames(60);
-    assert.deepEqual([flat(host), page.asked - asked], [true, 0]);
+    assert.deepEqual([flat(host), drawing()], [true, 0]);
     assert.equal(warn.mock.callCount(), 1);
     warn.mock.restore();
   });
@@ -522,6 +529,47 @@ describe("The pace of the frames", () => {
     scheduler.dispose();
   });
 
+  it("holds everything still where even the lowest quality only stutters, and is tried again, each time later", async () => {
+    const { scheduler, surface } = loop();
+    const held: boolean[] = [];
+    // The page takes the motion away, as the Calm setting does.
+    scheduler.subscribeStill((still) => { held.push(still); surface.setActive(!still); });
+    await frames(300, 40);
+    assert.deepEqual(held, [false], "slow, but it moves");
+    await frames(20, 60);
+    assert.deepEqual(held, [false, true]);
+    await rest(29_000);
+    assert.equal(held.length, 2);
+    await rest(1_000);
+    assert.deepEqual(held.slice(2), [false]);
+    await frames(6, 300);
+    assert.deepEqual(held.slice(2), [false, true], "the longer a frame takes, the fewer it needs");
+    await rest(59_000);
+    assert.equal(held.length, 4, "it waits a minute the second time");
+    await rest(1_000);
+    assert.equal(held.at(-1), false);
+    await frames(800);
+    await frames(12, 300);
+    assert.equal(held.at(-1), true);
+    await rest(30_000);
+    assert.equal(held.at(-1), false, "and half a minute again after it had kept up");
+    scheduler.dispose();
+  });
+
+  it("is looked at now and then while nothing draws, for the stylesheet moves things too", async () => {
+    const { scheduler, surface } = loop();
+    const held: boolean[] = [];
+    scheduler.subscribeStill((still) => held.push(still));
+    surface.setActive(false);
+    await rest(60_000);
+    const looked = scheduler.getMetrics().totalFrames;
+    assert.ok(looked >= 4 * 7 && looked <= 5 * 8, `${looked} frames in a minute`);
+    // Something begins to move that is too much for this machine.
+    await frames(100, 200);
+    assert.deepEqual(held, [false, true]);
+    scheduler.dispose();
+  });
+
   it("gives quality back while nothing is drawn, a level for every half minute, and counts anew after a frame", async () => {
     const { scheduler, surface, told, works } = loop();
     await frames(24, 40);
@@ -630,8 +678,6 @@ describe("A page that may not use the GPU any more", () => {
     // Nobody touches anything for a while.
     await rest(60_000);
     await frames(60);
-    const asked = page.asked;
-    await rest(60_000);
-    assert.equal(page.asked, asked);
+    assert.equal(drawing(), 0);
   });
 });

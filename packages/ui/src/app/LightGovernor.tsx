@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { orchestratorLive } from "../model/orchestrator.js";
 import type { AppState } from "../model/store.js";
 import { renderScheduler, setEffectsPreference, type EffectsPreference, type RenderQuality } from "../rendering/index.js";
@@ -28,8 +28,13 @@ export function sheetQuality(effects: EffectsPreference, busy: boolean, pace: Re
 
 /** Hands the renderer what it must respect: the effects the user chose, and local inference, which comes first. */
 export function LightGovernor(): null {
-  const effects = useApp((s) => s.prefs.visualEffects);
+  const chosen = useApp((s) => s.prefs.visualEffects);
   const busy = useApp(localInferenceBusy);
+  const [still, setStill] = useState(false);
+  // Where even the lowest quality only stutters, holding still is what is left.
+  const effects = chosen === "auto" && still ? "calm" : chosen;
+
+  useEffect(() => renderScheduler.subscribeStill(setStill), []);
 
   useEffect(() => {
     setEffectsPreference(effects);
