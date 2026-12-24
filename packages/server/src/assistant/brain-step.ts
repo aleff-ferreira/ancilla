@@ -17,6 +17,10 @@ const MAX_READ_CHARS = 16_000;
 const MAX_CHECK_CHARS = 16_000;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
+/** How long output may keep arriving once a check has exited, while something else still holds its pipes. */
+const CHECK_DRAIN_GRACE_MS = 250;
+/** How long a check, or what it left running, gets to stop once asked before it is killed. */
+const CHECK_KILL_GRACE_MS = 2_000;
 const DEFAULT_READ_STEP_TIMEOUT_MS = 180_000;
 const DEFAULT_WRITE_STEP_TIMEOUT_MS = 300_000;
 const DEFAULT_ROUND_TIMEOUT_MS = 90_000;
@@ -395,7 +399,13 @@ export function scrubbedCheckEnv(): NodeJS.ProcessEnv {
   return clean;
 }
 
-const defaultCheckExec: CheckExecFn = (program, args, cwd, signal, timeoutMs) =>
+/**
+ * Runs one `run_check` command. It answers when the check itself has exited, with that exit as the verdict, not when
+ * every holder of its output pipes is gone. A check verifies and then is over, so what it leaves in its process group
+ * is stopped. A process that moved to a group of its own, and on Windows anything the check started, is not stopped
+ * here, and the answer does not wait for it either.
+ */
+export const defaultCheckExec: CheckExecFn = (program, args, cwd, signal, timeoutMs) =>
   new Promise((resolveExec) => {
     if (signal.aborted) {
       resolveExec({ exitCode: null, output: "Cancelled.", timedOut: false });
@@ -419,57 +429,66 @@ const defaultCheckExec: CheckExecFn = (program, args, cwd, signal, timeoutMs) =>
     let out = "";
     let timedOut = false;
     let settled = false;
-    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const append = (chunk: Buffer): void => {
       if (out.length >= MAX_CHECK_CHARS) return;
       out += chunk.toString("utf8").slice(0, MAX_CHECK_CHARS - out.length);
     };
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
-    const killGroupOrChild = (sig: NodeJS.Signals): void => {
-      try {
-        if (isPosix && child.pid) {
-          process.kill(-child.pid, sig);
-        } else {
-          child.kill(sig);
-        }
-      } catch {
+    /** Signals the check's process group, or else the check alone. False when there was nothing left to signal. */
+    const signalCheck = (sig: NodeJS.Signals): boolean => {
+      if (isPosix && child.pid) {
         try {
-          child.kill(sig);
+          process.kill(-child.pid, sig);
+          return true;
         } catch {
-          /* process already exited */
+          /* no group left: try the check itself */
         }
       }
+      return child.kill(sig);
     };
-    const stopChild = (): void => {
-      killGroupOrChild("SIGTERM");
-      if (!killEscalationTimer) {
-        killEscalationTimer = setTimeout(() => {
-          killGroupOrChild("SIGKILL");
-        }, 2_000);
-        killEscalationTimer.unref?.();
-      }
+    // For the time limit, a cancel, and what an exited check left running. The answer does not call the kill off: a
+    // process that ignores the request can outlast the check, and need not hold its pipes.
+    const stopCheck = (): void => {
+      if (signalCheck("SIGTERM")) killTimer ??= setTimeout(() => signalCheck("SIGKILL"), CHECK_KILL_GRACE_MS);
     };
     const timer = setTimeout(() => {
-      timedOut = true;
-      stopChild();
+      // A stalled event loop runs this before it has heard of an exit that already happened. An immediate runs after
+      // that news is in, so a check that had exited is not reported as timed out.
+      setImmediate(() => {
+        if (settled || child.exitCode !== null || child.signalCode !== null) return;
+        timedOut = true;
+        stopCheck();
+      });
     }, timeoutMs);
     timer.unref?.();
-    const onAbort = (): void => stopChild();
+    const onAbort = (): void => stopCheck();
     signal.addEventListener("abort", onAbort, { once: true });
     const finish = (exitCode: number | null, extraError?: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killEscalationTimer) {
-        clearTimeout(killEscalationTimer);
-        killEscalationTimer = null;
-      }
+      clearTimeout(drainTimer);
       signal.removeEventListener("abort", onAbort);
+      // Something out of reach may still hold the pipes. What it writes now is read and dropped, because closing this
+      // end would kill it on its next write. The pipes no longer keep this process alive.
+      for (const stream of [child.stdout, child.stderr]) {
+        stream?.off("data", append);
+        stream?.on("data", () => undefined).on("error", () => undefined);
+        (stream as { unref?: () => void } | null)?.unref?.();
+      }
       const text = extraError && out.trim() === "" ? extraError : out;
       resolveExec({ exitCode, output: text, timedOut });
     };
     child.on("error", (err) => finish(null, err.message));
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      stopCheck();
+      // The immediate lets output still in a pipe be read first, after a stall too.
+      drainTimer = setTimeout(() => setImmediate(finish, code), CHECK_DRAIN_GRACE_MS);
+    });
     child.on("close", (code) => finish(code));
   });
 

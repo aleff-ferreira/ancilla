@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A check that passed is no longer reported as timed out (`packages/server/src/assistant/brain-step.ts`).** While the assistant changed a project, a test run or a build that left a process behind, such as a server that a test did not stop, was held until the time limit and then read `timed out`. Now the check's own result counts, as soon as the check ends. What it leaves running is stopped then, and killed two seconds later if it ignores that. On Windows, and for a process that has detached itself, Ancilla cannot stop it; the answer no longer waits for it.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
